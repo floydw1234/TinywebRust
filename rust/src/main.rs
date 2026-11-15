@@ -7,7 +7,9 @@
 
 pub mod api;
 pub mod discovery;
+pub mod encryption;
 pub mod gossip;
+pub mod keystore;
 pub mod proto;
 pub mod store;
 pub mod validation;
