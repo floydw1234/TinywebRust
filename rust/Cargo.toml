@@ -1,0 +1,13 @@
+[package]
+name = "tinyweb"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+description = "Rust port of TinyWeb (C edition) — skeleton"
+
+[dependencies]
+prost = "0.13"
+rusqlite = { version = "0.32", features = ["bundled"] }
+
+[build-dependencies]
+prost-build = "0.13"
