@@ -24,7 +24,7 @@ export default function App() {
       .then(() => {
         if (!cancelled) refreshIdentity()
       })
-      .catch(() => undefined)
+      .catch((e) => console.error('KeyStore init failed:', e))
     const unsub = subscribeRawCalls((calls) => setRawCalls([...calls]))
     return () => {
       cancelled = true
