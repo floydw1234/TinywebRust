@@ -13,6 +13,7 @@ export default function Dashboard({ identity, onIdentityChanged, rawCalls }: Pro
   const [baseUrl, setBaseUrlState] = useState(getBaseUrl())
   const [importHex, setImportHex] = useState('')
   const [identityMsg, setIdentityMsg] = useState('')
+  const [identityErr, setIdentityErr] = useState('')
   const [loginResult, setLoginResult] = useState('')
   const [health, setHealth] = useState<unknown>(null)
   const [healthErr, setHealthErr] = useState('')
@@ -45,18 +46,30 @@ export default function Dashboard({ identity, onIdentityChanged, rawCalls }: Pro
   useEffect(() => {
     void refreshHealth()
     void refreshPeers()
+    void keyStore.init().then(() => {
+      const err = keyStore.getLoadError()
+      if (err) setIdentityErr(`Stored identity could not be loaded: ${err}`)
+    })
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [])
 
   const doGenerate = async () => {
     if (identity && !window.confirm('Replace the current identity with a new keypair? The old key will be overwritten in local storage.')) return
-    await keyStore.generateKeypair()
-    await keyStore.saveKeypair('')
-    setIdentityMsg('New identity generated and saved to local storage.')
-    onIdentityChanged()
+    setIdentityErr('')
+    try {
+      await keyStore.generateKeypair()
+      await keyStore.saveKeypair('')
+      setIdentityMsg('New identity generated and saved to local storage.')
+      onIdentityChanged()
+    } catch (e) {
+      console.error('Generate identity failed:', e)
+      setIdentityMsg('')
+      setIdentityErr(`Generate failed: ${e instanceof Error ? e.message : String(e)}`)
+    }
   }
 
   const doImport = async () => {
+    setIdentityErr('')
     try {
       await keyStore.importKey(importHex)
       await keyStore.saveKeypair('')
@@ -64,16 +77,24 @@ export default function Dashboard({ identity, onIdentityChanged, rawCalls }: Pro
       setIdentityMsg('Identity imported and saved to local storage.')
       onIdentityChanged()
     } catch (e) {
-      setIdentityMsg(`Import failed: ${e instanceof Error ? e.message : String(e)}`)
+      console.error('Import identity failed:', e)
+      setIdentityMsg('')
+      setIdentityErr(`Import failed: ${e instanceof Error ? e.message : String(e)}`)
     }
   }
 
   const doDelete = async () => {
     if (!window.confirm('Delete the stored identity from this browser?')) return
-    keyStore.cleanup()
-    keyStore.deleteStoredKeypair()
-    setIdentityMsg('Identity deleted.')
-    onIdentityChanged()
+    setIdentityErr('')
+    try {
+      keyStore.cleanup()
+      keyStore.deleteStoredKeypair()
+      setIdentityMsg('Identity deleted.')
+      onIdentityChanged()
+    } catch (e) {
+      console.error('Delete identity failed:', e)
+      setIdentityErr(`Delete failed: ${e instanceof Error ? e.message : String(e)}`)
+    }
   }
 
   const doLogin = async () => {
@@ -175,6 +196,7 @@ export default function Dashboard({ identity, onIdentityChanged, rawCalls }: Pro
             Import
           </button>
         </div>
+        {identityErr && <p className="status-line status-bad">{identityErr}</p>}
         {identityMsg && <p className="status-line">{identityMsg}</p>}
         {loginResult && <p className="status-line">{loginResult}</p>}
         <p className="status-line">

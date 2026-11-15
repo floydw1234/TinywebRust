@@ -14,8 +14,19 @@ import sodium from 'libsodium-wrappers'
 
 const STORAGE_KEY = 'tinyweb_keypair'
 
+// Salt length for the sealed-key blob: 16 bytes, the value of libsodium's
+// crypto_pwhash_SALTBYTES. The standard libsodium-wrappers build does not
+// export the crypto_pwhash constants (they exist only in the -sumo build),
+// and the seal below never calls crypto_pwhash itself — it derives the
+// secretbox key with BLAKE2b generichash over salt || passphrase — so the
+// length is spelled out here. Referencing sodium.crypto_pwhash_SALTBYTES
+// yielded undefined and made randombytes_buf throw, which silently broke
+// identity generation. The stored format is unchanged.
+const SALT_BYTES = 16
+
 class KeyStore {
   private initialized = false
+  private loadError: string | null = null
   private signPublicKey: Uint8Array | null = null
   private signSecretKey: Uint8Array | null = null
 
@@ -35,9 +46,17 @@ class KeyStore {
       if (localStorage.getItem(STORAGE_KEY) && !this.isKeypairLoaded()) {
         await this.loadKeypair('')
       }
-    } catch {
-      // Keys may be sealed with a non-empty passphrase; leave unloaded.
+    } catch (e) {
+      // Keys may be sealed with a non-empty passphrase; leave unloaded, but
+      // never fail silently — record it so the UI can show what happened.
+      this.loadError = e instanceof Error ? e.message : String(e)
+      console.error('KeyStore: failed to auto-load stored keypair:', e)
     }
+  }
+
+  /** The last auto-load failure, if any, so the UI can surface it. */
+  getLoadError(): string | null {
+    return this.loadError
   }
 
   async generateKeypair(): Promise<void> {
@@ -52,7 +71,7 @@ class KeyStore {
     await sodium.ready
     const actualPassphrase = passphrase || ''
 
-    const salt = sodium.randombytes_buf(sodium.crypto_pwhash_SALTBYTES)
+    const salt = sodium.randombytes_buf(SALT_BYTES)
     const keyMaterial = new Uint8Array(salt.length + actualPassphrase.length)
     keyMaterial.set(salt, 0)
     keyMaterial.set(new TextEncoder().encode(actualPassphrase), salt.length)
@@ -95,6 +114,7 @@ class KeyStore {
     } else if (this.signSecretKey.length === 64) {
       this.signPublicKey = this.signSecretKey.slice(32, 64)
     }
+    this.loadError = null
   }
 
   /**
@@ -151,6 +171,7 @@ class KeyStore {
 
   deleteStoredKeypair(): void {
     localStorage.removeItem(STORAGE_KEY)
+    this.loadError = null
   }
 
   cleanup(): void {
