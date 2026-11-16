@@ -1,219 +1,100 @@
-import { useEffect, useRef, useState } from 'react'
+import { useEffect, useState } from 'react'
+import QRCode from 'qrcode'
+import { getSetupStatus, type SetupStatus } from '../api'
 
-type Step = 'welcome' | 'details' | 'creating' | 'recovery' | 'done'
-
-/**
- * Fake first-run setup — a pure front-end simulation of the iPhone
- * app's "Set up a new family" flow (JoinPeopleViews.swift /
- * AppModel.swift), so the unboxing wording can be clicked through
- * in the browser. No API calls, no real keys, nothing is written
- * to localStorage and no identity is touched.
- */
-
-// Invented placeholder words for the sample recovery card, grouped
-// like the app groups its secret (chunks of four, AppModel.groupedRecoverySecret).
-const SAMPLE_RECOVERY_WORDS = [
-  'sample', 'apple', 'harbour', 'meadow',
-  'sample', 'river', 'copper', 'willow',
-  'sample', 'lantern', 'meadow', 'harbour',
-  'sample', 'willow', 'apple', 'river',
-]
-
-function groupedSampleWords(): string[] {
-  const lines: string[] = []
-  for (let i = 0; i < SAMPLE_RECOVERY_WORDS.length; i += 4) {
-    lines.push(SAMPLE_RECOVERY_WORDS.slice(i, i + 4).join(' '))
-  }
-  return lines
-}
-
-/**
- * Mirror of AppModel.sanitizedDeviceLabel: the node only accepts
- * letters, digits and `._-` (1-64 chars); anything else becomes a
- * dash, leading/trailing `-`/`.` are trimmed, and an empty label
- * falls back to "iPhone".
- */
-function sanitizedDeviceLabel(raw: string): string {
-  const cleaned = raw
-    .replace(/[^A-Za-z0-9._-]/g, '-')
-    .replace(/^[-.]+/, '')
-    .replace(/[-.]+$/, '')
-  if (!cleaned) return 'iPhone'
-  return cleaned.slice(0, 64)
-}
+/** Payload the phone scans to find this dev node for first-run setup. */
+const SETUP_PAYLOAD = 'tinyweb://v1/setup?node=https://dev.tinyweb.win/api'
 
 export default function Setup() {
-  const [step, setStep] = useState<Step>('welcome')
-  const [name, setName] = useState('')
-  const [label, setLabel] = useState('iPhone')
+  const [status, setStatus] = useState<SetupStatus | null>(null)
   const [error, setError] = useState('')
-  const [savedConfirmed, setSavedConfirmed] = useState(false)
-  const timer = useRef<number | null>(null)
+  const [qrDataUrl, setQrDataUrl] = useState('')
+  const [qrError, setQrError] = useState('')
 
   useEffect(() => {
+    let cancelled = false
+    getSetupStatus()
+      .then((s) => {
+        if (!cancelled) setStatus(s)
+      })
+      .catch((e: unknown) => {
+        if (!cancelled) setError(e instanceof Error ? e.message : String(e))
+      })
     return () => {
-      if (timer.current !== null) window.clearTimeout(timer.current)
+      cancelled = true
     }
   }, [])
 
-  const trimmedName = name.trim()
-  const effectiveLabel = sanitizedDeviceLabel(label.trim())
-  const labelWasSanitized = label.trim() !== '' && label.trim() !== effectiveLabel
+  const isFresh = status !== null && status.member_count === 0
 
-  const startOver = () => {
-    if (timer.current !== null) window.clearTimeout(timer.current)
-    setStep('welcome')
-    setName('')
-    setLabel('iPhone')
-    setError('')
-    setSavedConfirmed(false)
+  useEffect(() => {
+    if (!isFresh) return
+    let cancelled = false
+    QRCode.toDataURL(SETUP_PAYLOAD, { width: 1024, margin: 2 })
+      .then((url) => {
+        if (!cancelled) setQrDataUrl(url)
+      })
+      .catch((e: unknown) => {
+        if (!cancelled) setQrError(e instanceof Error ? e.message : String(e))
+      })
+    return () => {
+      cancelled = true
+    }
+  }, [isFresh])
+
+  if (error) {
+    return (
+      <div className="card">
+        <h2>Set up a new family</h2>
+        <p className="status-line status-bad">Could not load setup status: {error}</p>
+      </div>
+    )
   }
 
-  const submitDetails = () => {
-    // Same plain-language check as AppModel.submitFounderSetup:
-    // "Enter your name." — shown inline, never a silent failure.
-    if (!trimmedName) {
-      setError('Enter your name.')
-      return
-    }
-    setError('')
-    setStep('creating')
-    timer.current = window.setTimeout(() => setStep('recovery'), 1400)
+  if (!status) {
+    return (
+      <div className="card">
+        <h2>Set up a new family</h2>
+        <p className="status-line">Loading…</p>
+      </div>
+    )
+  }
+
+  if (!isFresh) {
+    return (
+      <div className="card">
+        <h2>Set up a new family</h2>
+        <p className="status-line">
+          This family is already set up — {status.member_count} member
+          {status.member_count === 1 ? '' : 's'} enrolled.
+        </p>
+      </div>
+    )
   }
 
   return (
-    <div>
-      <div className="banner">
-        Fake setup — for review only. Nothing here is sent to the node, no keys are made, and
-        nothing is saved in this browser.
-      </div>
-
-      {step === 'welcome' && (
-        <div className="card">
-          <h2>Set up a new family</h2>
-          <p className="status-line">This phone will be the parent phone for your family.</p>
-          <div className="row" style={{ marginTop: 10 }}>
-            <button onClick={() => setStep('details')}>Set up a new family</button>
-          </div>
-        </div>
-      )}
-
-      {step === 'details' && (
-        <div className="card">
-          <h2>Set up a new family</h2>
-          <p className="status-line">This phone will be the parent phone for your family.</p>
-
-          <label className="field" htmlFor="setup-name">Your name</label>
+    <div className="card">
+      <h2>Set up a new family</h2>
+      <p className="status-line">Scan with the TinyWeb app to set up this family.</p>
+      {qrError && <p className="status-line status-bad">Could not render QR code: {qrError}</p>}
+      {qrDataUrl ? (
+        <>
           <div className="row">
-            <input
-              id="setup-name"
-              type="text"
-              value={name}
-              onChange={(e) => {
-                setName(e.target.value)
-                if (error) setError('')
-              }}
-              style={{ width: 260 }}
-              placeholder="Your name"
-              autoFocus
+            <img
+              src={qrDataUrl}
+              alt={`QR code: ${SETUP_PAYLOAD}`}
+              style={{ width: 280, height: 280 }}
             />
           </div>
-          {error && <p className="status-line status-bad">{error}</p>}
-
-          <label className="field" htmlFor="setup-label">Label for this phone</label>
+          <p className="mono">{SETUP_PAYLOAD}</p>
           <div className="row">
-            <input
-              id="setup-label"
-              type="text"
-              value={label}
-              onChange={(e) => setLabel(e.target.value)}
-              style={{ width: 260 }}
-              placeholder="Label for this phone"
-            />
-            <button onClick={submitDetails}>Set up a new family</button>
+            <a href={qrDataUrl} download="tinyweb-setup-qr.png">
+              <button type="button">Download QR image</button>
+            </a>
           </div>
-          {labelWasSanitized && (
-            <p className="status-line">
-              Labels can only use letters, numbers and ._- — we’ll use “{effectiveLabel}” for
-              this phone.
-            </p>
-          )}
-
-          <div className="row" style={{ marginTop: 10 }}>
-            <button className="secondary" onClick={() => setStep('welcome')}>
-              Back
-            </button>
-          </div>
-        </div>
-      )}
-
-      {step === 'creating' && (
-        <div className="card">
-          <h2>Setting up your family…</h2>
-          <p className="status-line">Just a moment — getting your family ready.</p>
-        </div>
-      )}
-
-      {step === 'recovery' && (
-        <div className="card">
-          <h2>Your family's recovery card</h2>
-          <p className="status-line status-ok">Family created — save your recovery card.</p>
-          <p className="status-line">
-            Save or print this recovery card and keep it somewhere safe. It is the only way back
-            into your family if this phone is lost.
-          </p>
-
-          <div className="banner">
-            Sample only — these are made-up words, not a real recovery card. A real card is
-            never shown in this test page.
-          </div>
-          <div className="pairing-code" style={{ fontSize: 16, letterSpacing: 1 }}>
-            {groupedSampleWords().map((line, i) => (
-              <div key={i}>{line}</div>
-            ))}
-          </div>
-
-          <label className="row" style={{ margin: '10px 0' }}>
-            <input
-              type="checkbox"
-              checked={savedConfirmed}
-              onChange={(e) => setSavedConfirmed(e.target.checked)}
-            />
-            <span>I've saved it</span>
-          </label>
-
-          <div className="row">
-            <button onClick={() => setStep('done')} disabled={!savedConfirmed}>
-              Continue
-            </button>
-            <button className="secondary" onClick={startOver}>
-              Start over
-            </button>
-          </div>
-          {!savedConfirmed && (
-            <p className="status-line">Tick "I've saved it" to continue.</p>
-          )}
-        </div>
-      )}
-
-      {step === 'done' && (
-        <div className="card">
-          <h2>✓ Enrolled</h2>
-          <p className="status-line status-ok">Enrolled.</p>
-          <p className="status-line">
-            Name: <strong>{trimmedName}</strong>
-          </p>
-          <p className="status-line">
-            This phone: <strong>{effectiveLabel}</strong>
-          </p>
-          <p className="status-line">
-            That’s the end of the pretend setup — in the real app this is where your family
-            opens. Nothing was created or saved here.
-          </p>
-          <div className="row" style={{ marginTop: 10 }}>
-            <button onClick={startOver}>Start over</button>
-          </div>
-        </div>
+        </>
+      ) : (
+        !qrError && <p className="status-line">Preparing QR code…</p>
       )}
     </div>
   )
