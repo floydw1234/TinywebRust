@@ -8,8 +8,9 @@ import Messages from './pages/Messages'
 import Location from './pages/Location'
 import Events from './pages/Events'
 import Enroll from './pages/Enroll'
+import Setup from './pages/Setup'
 
-type Tab = 'dashboard' | 'messages' | 'location' | 'events' | 'enroll'
+type Tab = 'dashboard' | 'messages' | 'location' | 'events' | 'enroll' | 'setup'
 
 export default function App() {
   const [tab, setTab] = useState<Tab>('dashboard')
@@ -117,6 +118,9 @@ export default function App() {
           <button className={tab === 'enroll' ? 'active' : ''} onClick={() => setTab('enroll')}>
             Enroll
           </button>
+          <button className={tab === 'setup' ? 'active' : ''} onClick={() => setTab('setup')}>
+            Setup
+          </button>
         </nav>
         <span className="identity-chip">
           {identity ? `identity: ${shortHex(identity)}` : 'no identity'}
@@ -131,6 +135,7 @@ export default function App() {
         {tab === 'location' && <Location identity={identity} />}
         {tab === 'events' && <Events identity={identity} />}
         {tab === 'enroll' && <Enroll onIdentityChanged={refreshIdentity} />}
+        {tab === 'setup' && <Setup />}
       </main>
 
       <footer className="last-call">
