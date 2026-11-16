@@ -1,0 +1,425 @@
+# TinyWeb setup and enrollment HTTP API
+
+All endpoints are unauthenticated unless stated otherwise. Request and
+response bodies are JSON unless stated otherwise. Successful and error
+responses have `Content-Type: application/json`. Every error body has the
+shape:
+
+```json
+{"error": "<message>"}
+```
+
+Public keys and signatures are encoded as hex strings. A public key is
+32 bytes, so its hex form is 64 characters. An Ed25519 signature is
+64 bytes, so its hex form is 128 characters. The node emits lowercase
+hex; hex decoding accepts upper- or lowercase digits but rejects odd
+lengths and non-hex characters. Certificate fields are the hex encoding
+of the raw serialized bytes described below.
+
+Wrong-method requests to a known path return HTTP 405 with
+`{"error": "Method Not Allowed"}`. Unknown paths return HTTP 404 with
+`{"error": "Not Found"}`.
+
+## POST /setup/founder
+
+Phone-driven first-run setup. This is the HTTP counterpart of the
+`bootstrap-founder` CLI subcommand: the phone generates all keys
+locally, and only public keys and the member-signed device certificate
+reach the node.
+
+Unauthenticated. It only succeeds while the household has no member at
+all. If the household already has **any** member, it refuses with
+HTTP 409 (this check runs after the body parses as JSON, before field
+validation):
+
+```json
+{"error": "Household already has a member; founder setup is only available on a fresh node"}
+```
+
+### Request
+
+All six fields are required.
+
+| Field | Type | Encoding / rules |
+| --- | --- | --- |
+| `display_name` | string | Stored trimmed; must be non-empty after trimming. |
+| `device_label` | string | 1-64 characters of `[A-Za-z0-9._-]`, never `.` or `..`; must equal the `label` inside `device_cert`. |
+| `member_pubkey` | string | Hex, 32 bytes (64 hex chars). The founding member's Ed25519 public key. |
+| `device_pubkey` | string | Hex, 32 bytes. The first device's Ed25519 public key. |
+| `device_cert` | string | Hex of the serialized `DeviceCertificate` protobuf (see "Device certificates" below). Must bind exactly `member_pubkey` + `device_pubkey`. |
+| `recovery_pubkey` | string | Hex, 32 bytes. The household recovery (backup card) public key. |
+
+Example:
+
+```json
+{
+  "display_name": "Founder",
+  "device_label": "phone",
+  "member_pubkey": "<64 hex chars>",
+  "device_pubkey": "<64 hex chars>",
+  "device_cert": "<hex of serialized DeviceCertificate>",
+  "recovery_pubkey": "<64 hex chars>"
+}
+```
+
+### Validation (bad input -> HTTP 400)
+
+In order (the body must parse as JSON before the fresh-household
+check above can run):
+
+1. The body must be valid JSON, else `{"error": "Invalid JSON body"}`.
+2. `display_name` must be a string and non-empty after trimming, else
+   `{"error": "Missing or invalid display_name"}`.
+3. `device_label` must be a string satisfying the device label rules
+   above (the same `validate_device_label` rules the member keystore
+   applies when a device key is created), else
+   `{"error": "Missing or invalid device_label"}` or
+   `{"error": "Invalid device label"}`.
+4. `member_pubkey`, `device_pubkey`, and `recovery_pubkey` must each be
+   hex decoding to exactly 32 bytes, else
+   `{"error": "Missing or invalid member_pubkey"}` /
+   `{"error": "Missing or invalid device_pubkey"}` /
+   `{"error": "Missing or invalid recovery_pubkey"}`.
+5. `device_cert` must be present (`{"error": "Missing device_cert"}`),
+   must be hex (`{"error": "Invalid device_cert"}`), and must decode as
+   a `DeviceCertificate` protobuf
+   (`{"error": "Invalid device certificate"}`).
+6. The certificate's `member_pubkey` and `device_pubkey` must equal the
+   request's, else
+   `{"error": "Device certificate does not match member/device pubkey"}`.
+7. The certificate's `label` must equal `device_label`, else
+   `{"error": "Device label does not match device certificate"}`.
+8. The certificate must verify at the current time: the Ed25519
+   signature by the member key over the device-certificate digest (see
+   below) must verify, and the certificate must not be expired
+   (`expires_at` of 0 never expires; otherwise it is valid strictly
+   before `expires_at`), else
+   `{"error": "Device certificate rejected"}`.
+
+A rejected request creates no records. A store failure returns
+HTTP 500 `{"error": "Internal error"}`.
+
+### Success
+
+HTTP 200:
+
+```json
+{"member_pubkey": "<64 hex chars>", "device_pubkey": "<64 hex chars>"}
+```
+
+echoing the request's member and device public keys.
+
+### Records created
+
+Exactly the records `bootstrap-founder`
+(`bootstrap_founder_in_store`) creates, so an HTTP-created founder is
+indistinguishable from a CLI-bootstrapped founder in the database:
+
+- `users`: one row, `pubkey` = hex text of `member_pubkey`,
+  `username` = the (trimmed) `display_name`, `is_active = 1`.
+- `devices`: one row for (`member_pubkey`, `device_pubkey`) with
+  `label` = the certificate label, `cert` = the serialized certificate
+  bytes, `cert_hash` = SHA-256 of those bytes, `status = 'active'`,
+  and `issued_at` / `expires_at` taken from the certificate.
+- `recovery_approvers`: one row, `recovery_pubkey` = the request's
+  recovery key, `label = 'backup card'`. (The recovery key is **not**
+  copied into the enrollment row below; that column stays NULL, as in
+  the CLI path.)
+- `enrollments`: one audit row with `member_pubkey`, `device_pubkey`,
+  `cert_hash`, `approver_kind = 'founder'`,
+  `approver_member_pubkey = NULL`, `approver_device_pubkey = NULL`,
+  `recovery_pubkey = NULL`, `approval_signature` empty (zero bytes),
+  and `approval_timestamp` = `created_at` = the setup time (epoch
+  seconds). There is no founder/parent flag column anywhere: founder
+  status **is** this `approver_kind = 'founder'` enrollment record
+  plus the active user/device/recovery rows above.
+
+## GET /setup/status
+
+Unauthenticated first-run probe. No parameters.
+
+HTTP 200:
+
+```json
+{"fresh": true, "member_count": 0}
+```
+
+- `fresh` (boolean): true iff there are zero members.
+- `member_count` (number): the number of rows in `users` (any active
+  state).
+
+After a successful `POST /setup/founder` the same call returns
+`{"fresh": false, "member_count": 1}`. A store failure returns
+HTTP 500 `{"error": "Internal error"}`.
+
+## Device certificates
+
+A device certificate is the `DeviceCertificate` protobuf message
+(`content.proto`: `member_pubkey`, `device_pubkey`, `label`,
+`issued_at`, `expires_at`, `signature`) stating "device key D belongs
+to member M", signed by the member key. It is constructed locally by
+the joining/founding device with `identity::create_device_certificate`
+(or `issue_device_certificate`); the member secret never leaves the
+device.
+
+The signature is Ed25519 by the member key over:
+
+```
+SHA256("TWDEVCERT\0" || member_pubkey || device_pubkey
+       || issued_at (u64 LE) || expires_at (u64 LE) || SHA256(label))
+```
+
+Verification (`identity::verify_device_certificate`) checks the field
+lengths (32-byte keys, 64-byte signature), that signature against the
+certificate's own `member_pubkey`, and expiry.
+
+The **serialized protobuf bytes** of the certificate are what the node
+stores in `devices.cert` (and in a pending `pairing_codes.cert`), and:
+
+```
+cert_hash = SHA256(serialized DeviceCertificate bytes)
+```
+
+The hex form of those same serialized bytes is the `device_cert`
+request field of both `POST /setup/founder` and `POST /enroll/begin`.
+
+## POST /enroll/begin
+
+The joining device opens a pairing. Unauthenticated by design: the
+device has no credentials yet, the pairing code it gets back is the
+capability, and nothing is enrolled until an approver signs (see
+`POST /enroll/approve`).
+
+### Request
+
+```json
+{
+  "member_pubkey": "<64 hex chars>",
+  "device_pubkey": "<64 hex chars>",
+  "display_name": "New Member",
+  "device_cert": "<hex of serialized DeviceCertificate>"
+}
+```
+
+- `member_pubkey`, `device_pubkey`: hex, 32 bytes each. Required.
+- `display_name`: string. Unlike `/setup/founder`, this field is
+  optional in effect: it is trimmed, and a missing, non-string, or
+  empty value falls back to `"Member"`. It is the name the member is
+  registered under if the pairing completes.
+- `device_cert`: hex of the serialized member-signed
+  `DeviceCertificate`. Required. Its `member_pubkey`/`device_pubkey`
+  must equal the request's.
+
+### Responses
+
+Success, HTTP 200:
+
+```json
+{
+  "status": "pending",
+  "code": "<32 hex chars>",
+  "expires_at": 1700000600,
+  "member_pubkey": "<64 hex chars>",
+  "device_pubkey": "<64 hex chars>"
+}
+```
+
+- `code`: the pairing code, 16 random bytes hex-encoded (32 chars),
+  shown by the joining device to the approver (typed, QR, or link).
+  Only SHA-256 of the code is stored server-side; the code itself is
+  returned exactly once, here.
+- `expires_at`: epoch seconds; the pairing lives 600 seconds
+  (`PAIRING_CODE_TTL_SECONDS`). Opening a new pairing for the same
+  (member, device) pair expires any earlier still-pending one.
+
+Errors (all `{"error": ...}`):
+
+| HTTP | Message | Cause |
+| --- | --- | --- |
+| 400 | `Invalid JSON body` | Body is not valid JSON. |
+| 400 | `Missing or invalid member_pubkey` | Missing, non-hex, or not 32 bytes. |
+| 400 | `Missing or invalid device_pubkey` | Missing, non-hex, or not 32 bytes. |
+| 400 | `Missing device_cert` | Field missing or not a string. |
+| 400 | `Invalid device_cert` | Not hex. |
+| 400 | `Invalid device certificate` | Does not decode as a `DeviceCertificate`. |
+| 400 | `Device certificate does not match member/device pubkey` | Certificate names different keys. |
+| 400 | `Device already enrolled` | This (member, device) pair is already trusted. |
+| 400 | `Device certificate rejected` | Signature/expiry verification failed when storing the pairing. |
+| 500 | `Internal error` | Store failure. |
+
+## GET /enroll/status
+
+The joining device polls its pairing. Unauthenticated; the pairing
+code is the capability.
+
+### Request
+
+Query parameter: `GET /enroll/status?code=<pairing code>`. The code is
+matched case-insensitively (surrounding whitespace ignored), via its
+SHA-256. A missing `code` parameter returns HTTP 400
+`{"error": "Missing code"}`.
+
+### Responses
+
+Unknown code, HTTP 200 — note there are no other fields:
+
+```json
+{"status": "unknown"}
+```
+
+Known code, HTTP 200:
+
+```json
+{
+  "status": "pending",
+  "member_pubkey": "<64 hex chars>",
+  "device_pubkey": "<64 hex chars>",
+  "expires_at": 1700000600
+}
+```
+
+- `status` is exactly one of:
+  - `"pending"` — pairing open, not yet approved, not yet expired.
+  - `"approved"` — the pairing completed (stored status `used` is
+    reported as `approved`).
+  - `"expired"` — the pairing passed `expires_at` unapproved (a
+    pending pairing past its expiry is marked expired on read).
+- `member_pubkey` / `device_pubkey`: the **joining** member and device
+  keys from the pairing.
+- `expires_at`: epoch seconds at which the pairing expires.
+
+A store failure returns HTTP 500 `{"error": "Internal error"}`.
+
+### What /enroll/status does NOT expose (approval details)
+
+`/enroll/status` returns only the four fields above. In particular it
+does **not** return, for a pending (or any) enrollment:
+
+- the joiner's `display_name`,
+- the device label,
+- the device certificate or its `cert_hash`,
+- the approval digest inputs beyond the two public keys.
+
+So **an enrolled device cannot fetch a pending enrollment's details
+by pairing code over HTTP**. There is no other HTTP endpoint that
+returns pairing details either: the routes are exactly
+`/enroll/begin`, `/enroll/approve`, and `/enroll/status`. The full
+pairing record — joiner member/device pubkeys, `display_name`,
+serialized certificate, `cert_hash`, status, timestamps — exists only
+server-side, in the `pairing_codes` table
+(`Store::pairing_get` / `PairingRecord`), where `/enroll/approve`
+reads the `cert_hash` it needs.
+
+Consequence for approvers: to sign an approval, the approver's device
+must obtain the joiner's member pubkey, device pubkey, and the
+certificate (to compute `cert_hash = SHA256(cert bytes)`, or the hash
+itself) **out of band** — e.g. from the QR/link payload the joining
+device presents alongside the pairing code — and not from this node.
+The pairing code alone, polled over HTTP, is not enough to construct
+an approval signature.
+
+## POST /enroll/approve
+
+An approver completes a pairing. Unauthenticated at the transport
+level; authorization is the approval signature itself plus the
+approver-standing checks below. On success the member + device are
+enrolled atomically (user row if new, device row active with its
+certificate stored, `enrollments` audit row, pairing marked used).
+
+### Request
+
+```json
+{
+  "code": "<pairing code from /enroll/begin>",
+  "timestamp": 1700000000,
+  "signature": "<128 hex chars>",
+  "approver_member_pubkey": "<64 hex chars>",
+  "approver_device_pubkey": "<64 hex chars>"
+}
+```
+
+- `code` (string, required): the pairing code.
+- `timestamp` (number, required): epoch seconds the signature covers.
+  Must lie within the request window at approval time: not more than
+  60 seconds in the future and not more than 300 seconds in the past.
+- `signature` (string, required): hex, exactly 64 bytes — Ed25519 over
+  the enrollment approval digest (below).
+- Exactly one approver form must be present:
+  - **Parent path:** both `approver_member_pubkey` and
+    `approver_device_pubkey` (hex, 32 bytes each), and no
+    `recovery_pubkey`. The signature is by `approver_device_pubkey`.
+  - **Recovery path:** `recovery_pubkey` (hex, 32 bytes), and neither
+    approver field. The signature is by the recovery key.
+
+The approval digest is:
+
+```
+SHA256("TWENROLLAPPROVE\0" || member_pubkey || device_pubkey
+       || cert_hash || timestamp (u64 LE))
+```
+
+where `member_pubkey`/`device_pubkey` are the **joining** member and
+device keys, and `cert_hash` is the SHA-256 of the joining device's
+serialized certificate as defined above. The server takes all three
+from the stored pairing record, never from the request body.
+
+### Approver-standing checks
+
+Parent path, in order:
+
+1. `approver_member_pubkey` must be a registered, active user, else
+   HTTP 403 `{"error": "Approver is not an enrolled member"}`.
+2. The approver device must not be revoked, else HTTP 403
+   `{"error": "Approver device revoked"}`.
+3. The approver device must be a currently trusted device of the
+   approver (active row whose stored certificate still verifies),
+   else HTTP 403 `{"error": "Approver device not trusted"}`.
+4. The signature must verify against `approver_device_pubkey`, else
+   HTTP 401 `{"error": "Invalid approval signature"}`.
+
+Recovery path:
+
+1. `recovery_pubkey` must be a registered recovery approver (e.g. the
+   key stored by founding setup), else HTTP 403
+   `{"error": "Unknown recovery key"}`.
+2. The signature must verify against `recovery_pubkey`, else HTTP 401
+   `{"error": "Invalid approval signature"}`.
+
+### Responses
+
+Success, HTTP 200:
+
+```json
+{
+  "status": "approved",
+  "member_pubkey": "<joining member, 64 hex chars>",
+  "device_pubkey": "<joining device, 64 hex chars>",
+  "approver": "parent"
+}
+```
+
+`approver` is `"parent"` for the parent path or `"recovery"` for the
+recovery path. The audit row records `approver_kind` accordingly,
+plus the approver member/device keys (parent) or the recovery key
+(recovery), the signature, and its timestamp.
+
+Errors (all `{"error": ...}`):
+
+| HTTP | Message | Cause |
+| --- | --- | --- |
+| 400 | `Invalid JSON body` | Body is not valid JSON. |
+| 400 | `Missing pairing code` | `code` missing or not a string. |
+| 400 | `Missing or invalid timestamp` | `timestamp` missing or not a u64. |
+| 400 | `Missing or invalid signature` | Missing, non-hex, or not 64 bytes. |
+| 404 | `Unknown pairing code` | No pairing for this code (also if it vanishes before completion). |
+| 400 | `Pairing code already used` | The pairing already completed. |
+| 400 | `Pairing code expired` | Pairing expired (at/after `expires_at`). |
+| 400 | `Approval timestamp outside window` | Outside now-300s .. now+60s. |
+| 400 | `Provide approver keys or a recovery key` | Neither approver form, both forms, or a partial parent form. |
+| 403 | `Approver is not an enrolled member` | Parent path: approver member not registered/active. |
+| 403 | `Approver device revoked` | Parent path: approver device revoked. |
+| 403 | `Approver device not trusted` | Parent path: approver device not currently trusted. |
+| 403 | `Unknown recovery key` | Recovery path: key not a registered approver. |
+| 401 | `Invalid approval signature` | Signature does not verify. |
+| 400 | `Enrollment could not be completed` | Stored certificate fails re-verification at completion, or another completion failure. |
+| 500 | `Internal error` | Store failure. |

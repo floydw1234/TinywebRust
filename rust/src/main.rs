@@ -345,7 +345,9 @@ pub struct FounderBootstrap {
 /// Create the founding member, their first device, and the
 /// household recovery approver directly in `store`
 /// (DESIGN.md §3.2 first-boot: the setup path is the
-/// authorization, so this is a CLI, never an HTTP endpoint).
+/// authorization. The phone-driven HTTP counterpart,
+/// `POST /setup/founder`, writes exactly these records from
+/// client-supplied keys.)
 /// Refuses when the household already has any member — after
 /// the founder exists, every join goes through the pairing
 /// flow with an approver's signature.

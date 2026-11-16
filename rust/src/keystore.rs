@@ -741,7 +741,7 @@ impl MemberKeystore {
 /// [`MemberKeystore::save`], so they are kept to a conservative
 /// alphabet: 1–[`MAX_DEVICE_LABEL_LEN`] characters of
 /// `[A-Za-z0-9._-]`, and never `.` or `..`.
-fn validate_device_label(label: &str) -> Result<()> {
+pub(crate) fn validate_device_label(label: &str) -> Result<()> {
     let ok = !label.is_empty()
         && label.len() <= MAX_DEVICE_LABEL_LEN
         && label != "."

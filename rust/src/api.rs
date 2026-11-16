@@ -40,8 +40,8 @@ use crate::proto::{
     Message, MessageList,
 };
 use crate::store::{
-    DeviceStatus, EventRecord, GroupRecord, PermissionScope, Store, PERMISSION_VIEW_LOCATION,
-    PUBKEY_SIZE,
+    DeviceStatus, EnrollmentRecord, EventRecord, GroupRecord, PermissionScope, Store,
+    PERMISSION_VIEW_LOCATION, PUBKEY_SIZE,
 };
 use crate::validation::{
     self, GossipValidationConfig,
@@ -485,6 +485,10 @@ pub enum Route {
     EnrollApprove,
     /// `GET /enroll/status` (Phase B3, DESIGN.md §5)
     EnrollStatus,
+    /// `POST /setup/founder` (first-run setup)
+    SetupFounder,
+    /// `GET /setup/status` (first-run setup)
+    SetupStatus,
     /// `GET|POST /groups` (Phase C1, DESIGN.md §5)
     Groups,
     /// `POST /groups/:id/members` (Phase C1, DESIGN.md §5)
@@ -529,6 +533,8 @@ pub fn route(path: &str) -> Route {
         "/enroll/begin" => Route::EnrollBegin,
         "/enroll/approve" => Route::EnrollApprove,
         "/enroll/status" => Route::EnrollStatus,
+        "/setup/founder" => Route::SetupFounder,
+        "/setup/status" => Route::SetupStatus,
         "/groups" => Route::Groups,
         "/content/submit" => Route::ContentSubmit,
         "/content/recent" => Route::ContentRecent,
@@ -590,7 +596,9 @@ pub fn route(path: &str) -> Route {
 fn allowed_methods_for(path: &str) -> &'static str {
     match path {
         "/messages/submit" | "/gossip/message" | "/location/update" | "/enroll/begin"
-        | "/enroll/approve" | "/devices/revoke" | "/content/submit" => "POST, OPTIONS",
+        | "/enroll/approve" | "/setup/founder" | "/devices/revoke" | "/content/submit" => {
+            "POST, OPTIONS"
+        }
         "/groups" => "GET, POST, OPTIONS",
         _ if path.starts_with("/groups/") => "GET, POST, DELETE, OPTIONS",
         "/events" => "GET, POST, OPTIONS",
@@ -604,7 +612,8 @@ fn allowed_methods_for(path: &str) -> &'static str {
         | "/users"
         | "/devices"
         | "/household/devices"
-        | "/enroll/status" => "GET, OPTIONS",
+        | "/enroll/status"
+        | "/setup/status" => "GET, OPTIONS",
         _ if path.starts_with("/location/") => "GET, OPTIONS",
         _ => "GET, POST, OPTIONS",
     }
@@ -713,6 +722,7 @@ fn reason_phrase(status: u16) -> &'static str {
         404 => "Not Found",
         405 => "Method Not Allowed",
         413 => "Payload Too Large",
+        409 => "Conflict",
         422 => "Unprocessable Entity",
         500 => "Internal Server Error",
         _ => "OK",
@@ -956,6 +966,14 @@ pub fn handle_request(state: &ApiState, request: &Request) -> Response {
         },
         Route::EnrollStatus => match request.method.as_str() {
             "GET" => handle_enroll_status(state, request),
+            _ => Response::json_error(405, "Method Not Allowed"),
+        },
+        Route::SetupFounder => match request.method.as_str() {
+            "POST" => handle_setup_founder(state, request),
+            _ => Response::json_error(405, "Method Not Allowed"),
+        },
+        Route::SetupStatus => match request.method.as_str() {
+            "GET" => handle_setup_status(state),
             _ => Response::json_error(405, "Method Not Allowed"),
         },
         Route::Groups => match request.method.as_str() {
@@ -2023,6 +2041,186 @@ fn handle_enroll_status(state: &ApiState, request: &Request) -> Response {
             "member_pubkey": hex_encode(&record.member_pubkey),
             "device_pubkey": hex_encode(&record.device_pubkey),
             "expires_at": record.expires_at,
+        })
+        .to_string(),
+    )
+}
+
+// -- first-run setup -------------------------------------------------------
+
+fn setup_reject(reason: &str) {
+    eprintln!("api setup: rejected founder: {reason}");
+}
+
+/// `GET /setup/status` — unauthenticated first-run probe.
+/// Replies `{"fresh": bool, "member_count": number}`; `fresh`
+/// is true iff the household has zero members.
+fn handle_setup_status(state: &ApiState) -> Response {
+    let store = state.store.lock().unwrap();
+    match store.user_count() {
+        Ok(count) => Response::json(
+            200,
+            json!({
+                "fresh": count == 0,
+                "member_count": count,
+            })
+            .to_string(),
+        ),
+        Err(e) => {
+            setup_reject(&format!("store error counting members: {e}"));
+            Response::json_error(500, "Internal error")
+        }
+    }
+}
+
+/// `POST /setup/founder` — phone-driven first-run setup, the
+/// HTTP counterpart of the `bootstrap-founder` CLI. Unauthenticated:
+/// it only runs while the household has no member at all, and
+/// refuses with 409 once any member exists. Body (JSON):
+/// `display_name`, `device_label`, `member_pubkey` (hex),
+/// `device_pubkey` (hex), `device_cert` (hex of the serialized
+/// member-signed `DeviceCertificate`, exactly the bytes the node
+/// stores for enrolled devices), and `recovery_pubkey` (hex).
+/// On success it writes exactly the records
+/// `bootstrap_founder_in_store` writes: an active founder user row,
+/// the first device active with its certificate stored, the
+/// recovery key registered as a `backup card` approver, and a
+/// `founder` enrollment audit record with an empty approval
+/// signature. Replies `{"member_pubkey": hex, "device_pubkey": hex}`.
+fn handle_setup_founder(state: &ApiState, request: &Request) -> Response {
+    let now = now_epoch();
+    let Some(body) = json_body(request) else {
+        setup_reject("body is not valid JSON");
+        return Response::json_error(400, "Invalid JSON body");
+    };
+    let store = state.store.lock().unwrap();
+    match store.user_count() {
+        Ok(0) => {}
+        Ok(count) => {
+            setup_reject(&format!(
+                "household already has {count} member(s); setup only runs on an empty node"
+            ));
+            return Response::json_error(
+                409,
+                "Household already has a member; founder setup is only available on a fresh node",
+            );
+        }
+        Err(e) => {
+            setup_reject(&format!("store error counting members: {e}"));
+            return Response::json_error(500, "Internal error");
+        }
+    }
+    let Some(display_name) = body.get("display_name").and_then(|v| v.as_str()) else {
+        setup_reject("missing or invalid display_name");
+        return Response::json_error(400, "Missing or invalid display_name");
+    };
+    let display_name = display_name.trim().to_string();
+    if display_name.is_empty() {
+        setup_reject("display_name is empty");
+        return Response::json_error(400, "Missing or invalid display_name");
+    }
+    let Some(device_label) = body.get("device_label").and_then(|v| v.as_str()) else {
+        setup_reject("missing or invalid device_label");
+        return Response::json_error(400, "Missing or invalid device_label");
+    };
+    if let Err(e) = crate::keystore::validate_device_label(device_label) {
+        setup_reject(&format!("invalid device_label: {e}"));
+        return Response::json_error(400, "Invalid device label");
+    }
+    let Some(member_pubkey) = json_hex_32(&body, "member_pubkey") else {
+        setup_reject("missing or invalid member_pubkey");
+        return Response::json_error(400, "Missing or invalid member_pubkey");
+    };
+    let Some(device_pubkey) = json_hex_32(&body, "device_pubkey") else {
+        setup_reject("missing or invalid device_pubkey");
+        return Response::json_error(400, "Missing or invalid device_pubkey");
+    };
+    let Some(recovery_pubkey) = json_hex_32(&body, "recovery_pubkey") else {
+        setup_reject("missing or invalid recovery_pubkey");
+        return Response::json_error(400, "Missing or invalid recovery_pubkey");
+    };
+    let context = format!(
+        "member={} device={}",
+        hex_encode(&member_pubkey),
+        hex_encode(&device_pubkey)
+    );
+    let Some(cert_hex) = body.get("device_cert").and_then(|v| v.as_str()) else {
+        setup_reject(&format!("{context}: missing device_cert"));
+        return Response::json_error(400, "Missing device_cert");
+    };
+    let Some(cert_bytes) = hex_decode(cert_hex) else {
+        setup_reject(&format!("{context}: device_cert is not hex"));
+        return Response::json_error(400, "Invalid device_cert");
+    };
+    let cert = match DeviceCertificate::decode(cert_bytes.as_slice()) {
+        Ok(c) => c,
+        Err(_) => {
+            setup_reject(&format!("{context}: device_cert does not decode"));
+            return Response::json_error(400, "Invalid device certificate");
+        }
+    };
+    if cert.member_pubkey != member_pubkey[..] || cert.device_pubkey != device_pubkey[..] {
+        setup_reject(&format!(
+            "{context}: device certificate names different keys than the request"
+        ));
+        return Response::json_error(
+            400,
+            "Device certificate does not match member/device pubkey",
+        );
+    }
+    if cert.label != device_label {
+        setup_reject(&format!(
+            "{context}: device_label does not match the device certificate label"
+        ));
+        return Response::json_error(
+            400,
+            "Device label does not match device certificate",
+        );
+    }
+    if let Err(e) = crate::identity::verify_device_certificate(&cert, now) {
+        setup_reject(&format!("{context}: device certificate rejected: {e}"));
+        return Response::json_error(400, "Device certificate rejected");
+    }
+    // All validation is done before any write, and the writes
+    // below are exactly the founding bootstrap's, in its order.
+    if let Err(e) = store.user_register(&member_pubkey, &display_name) {
+        setup_reject(&format!("{context}: store error registering founder: {e}"));
+        return Response::json_error(500, "Internal error");
+    }
+    if let Err(e) = store.device_add(&cert, now) {
+        setup_reject(&format!("{context}: store error recording device: {e}"));
+        return Response::json_error(500, "Internal error");
+    }
+    if let Err(e) = store.recovery_approver_add(&recovery_pubkey, "backup card", now) {
+        setup_reject(&format!(
+            "{context}: store error registering recovery key: {e}"
+        ));
+        return Response::json_error(500, "Internal error");
+    }
+    let cert_hash: [u8; 32] = Sha256::digest(cert.encode_to_vec()).into();
+    if let Err(e) = store.enrollment_insert(&EnrollmentRecord {
+        id: 0,
+        member_pubkey,
+        device_pubkey,
+        cert_hash,
+        approver_kind: "founder".to_string(),
+        approver_member_pubkey: None,
+        approver_device_pubkey: None,
+        recovery_pubkey: None,
+        approval_signature: Vec::new(),
+        approval_timestamp: now,
+        created_at: now,
+    }) {
+        setup_reject(&format!(
+            "{context}: store error writing enrollment record: {e}"
+        ));
+        return Response::json_error(500, "Internal error");
+    }
+    Response::json(
+        200,
+        json!({
+            "member_pubkey": hex_encode(&member_pubkey),
+            "device_pubkey": hex_encode(&device_pubkey),
         })
         .to_string(),
     )
@@ -4034,6 +4232,37 @@ mod tests {
         (resp.status, value)
     }
 
+    fn setup_founder(
+        state: &ApiState,
+        id: &TestIdentity,
+        name: &str,
+        label: &str,
+        recovery_pk: &[u8; 32],
+    ) -> (u16, serde_json::Value) {
+        let mut req = bare_request("POST", "/setup/founder");
+        req.body = json!({
+            "display_name": name,
+            "device_label": label,
+            "member_pubkey": hex_encode(&id.member_pk),
+            "device_pubkey": hex_encode(&id.device_pk),
+            "device_cert": hex_encode(&id.cert.encode_to_vec()),
+            "recovery_pubkey": hex_encode(recovery_pk),
+        })
+        .to_string()
+        .into_bytes();
+        let resp = handle_request(state, &req);
+        let value: serde_json::Value =
+            serde_json::from_slice(&resp.body).unwrap_or(serde_json::Value::Null);
+        (resp.status, value)
+    }
+
+    fn setup_status(state: &ApiState) -> (u16, serde_json::Value) {
+        let resp = handle_request(state, &bare_request("GET", "/setup/status"));
+        let value: serde_json::Value =
+            serde_json::from_slice(&resp.body).unwrap_or(serde_json::Value::Null);
+        (resp.status, value)
+    }
+
     fn enroll_status(state: &ApiState, code: &str) -> String {
         let mut req = bare_request("GET", "/enroll/status");
         req.query = format!("code={code}");
@@ -4506,6 +4735,212 @@ mod tests {
             .query_row("SELECT COUNT(*) FROM pairing_codes", [], |r| r.get(0))
             .unwrap();
         assert_eq!(count, 0);
+    }
+
+    // -- first-run setup -------------------------------------------
+
+    #[test]
+    fn setup_founder_on_empty_node_creates_bootstrap_equivalent_records() {
+        let state = empty_state();
+        let now = now_epoch();
+        let founder = make_identity(11, 12, "phone", now);
+        let recovery = SigningKey::from_bytes(&[99u8; 32]);
+        let recovery_pk = recovery.verifying_key().to_bytes();
+
+        let (status, body) = setup_founder(&state, &founder, "Founder", "phone", &recovery_pk);
+        assert_eq!(status, 200, "setup body: {body}");
+        assert_eq!(body["member_pubkey"], hex_encode(&founder.member_pk));
+        assert_eq!(body["device_pubkey"], hex_encode(&founder.device_pk));
+
+        let store = state.store.lock().unwrap();
+        assert_eq!(store.user_count().unwrap(), 1);
+        assert!(store.user_exists(&founder.member_pk));
+        let (username, is_active): (String, i64) = store
+            .connection()
+            .query_row(
+                "SELECT username, is_active FROM users WHERE pubkey = ?1",
+                rusqlite::params![hex_encode(&founder.member_pk)],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(username, "Founder");
+        assert_eq!(is_active, 1);
+
+        let cert_bytes = founder.cert.encode_to_vec();
+        let cert_hash: [u8; 32] = Sha256::digest(&cert_bytes).into();
+        let device = store
+            .device_get(&founder.member_pk, &founder.device_pk)
+            .unwrap()
+            .expect("founder device stored");
+        assert_eq!(device.label, "phone");
+        assert_eq!(device.status, crate::store::DeviceStatus::Active);
+        assert_eq!(device.cert, cert_bytes);
+        assert_eq!(device.cert_hash, cert_hash);
+        assert!(store
+            .device_is_trusted(&founder.member_pk, &founder.device_pk, now_epoch())
+            .unwrap());
+
+        assert!(store.recovery_approver_is_registered(&recovery_pk).unwrap());
+        let recovery_label: String = store
+            .connection()
+            .query_row(
+                "SELECT label FROM recovery_approvers WHERE recovery_pubkey = ?1",
+                rusqlite::params![&recovery_pk[..]],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(recovery_label, "backup card");
+
+        let enrollments = store.enrollments_for_member(&founder.member_pk).unwrap();
+        assert_eq!(enrollments.len(), 1);
+        assert_eq!(enrollments[0].approver_kind, "founder");
+        assert_eq!(enrollments[0].approver_member_pubkey, None);
+        assert_eq!(enrollments[0].approver_device_pubkey, None);
+        assert_eq!(enrollments[0].recovery_pubkey, None);
+        assert!(enrollments[0].approval_signature.is_empty());
+        assert_eq!(enrollments[0].cert_hash, cert_hash);
+        assert_eq!(enrollments[0].approval_timestamp, enrollments[0].created_at);
+        assert!(enrollments[0].created_at > 0);
+    }
+
+    #[test]
+    fn setup_founder_second_run_is_refused_409() {
+        let state = empty_state();
+        let now = now_epoch();
+        let founder = make_identity(11, 12, "phone", now);
+        let recovery_pk = SigningKey::from_bytes(&[99u8; 32])
+            .verifying_key()
+            .to_bytes();
+        let (status, _) = setup_founder(&state, &founder, "Founder", "phone", &recovery_pk);
+        assert_eq!(status, 200);
+
+        let second = make_identity(21, 22, "phone", now_epoch());
+        let (status, body) = setup_founder(&state, &second, "Second", "phone", &recovery_pk);
+        assert_eq!(status, 409, "second setup body: {body}");
+        assert!(body["error"]
+            .as_str()
+            .unwrap()
+            .contains("already has a member"));
+        let store = state.store.lock().unwrap();
+        assert_eq!(store.user_count().unwrap(), 1);
+        assert!(!store.user_exists(&second.member_pk));
+    }
+
+    #[test]
+    fn setup_founder_bad_input_is_400_and_creates_nothing() {
+        let now = now_epoch();
+        let recovery_pk = SigningKey::from_bytes(&[99u8; 32])
+            .verifying_key()
+            .to_bytes();
+
+        // A device label that breaks the keystore label rules.
+        let state = empty_state();
+        let founder = make_identity(11, 12, "phone", now);
+        let (status, body) =
+            setup_founder(&state, &founder, "Founder", "bad label!", &recovery_pk);
+        assert_eq!(status, 400, "label body: {body}");
+        assert_eq!(
+            state.store.lock().unwrap().user_count().unwrap(),
+            0
+        );
+
+        // A label that does not match the certificate's label.
+        let state = empty_state();
+        let (status, _) = setup_founder(&state, &founder, "Founder", "tablet", &recovery_pk);
+        assert_eq!(status, 400);
+        assert_eq!(state.store.lock().unwrap().user_count().unwrap(), 0);
+
+        // A certificate signed for different keys than the body names.
+        let state = empty_state();
+        let other = make_identity(31, 32, "phone", now);
+        let mut req = bare_request("POST", "/setup/founder");
+        req.body = json!({
+            "display_name": "Founder",
+            "device_label": "phone",
+            "member_pubkey": hex_encode(&founder.member_pk),
+            "device_pubkey": hex_encode(&founder.device_pk),
+            "device_cert": hex_encode(&other.cert.encode_to_vec()),
+            "recovery_pubkey": hex_encode(&recovery_pk),
+        })
+        .to_string()
+        .into_bytes();
+        assert_eq!(handle_request(&state, &req).status, 400);
+        assert_eq!(state.store.lock().unwrap().user_count().unwrap(), 0);
+
+        // A certificate whose member signature does not verify.
+        let state = empty_state();
+        let mut tampered = founder.cert.clone();
+        tampered.signature[0] ^= 0xFF;
+        let mut req = bare_request("POST", "/setup/founder");
+        req.body = json!({
+            "display_name": "Founder",
+            "device_label": "phone",
+            "member_pubkey": hex_encode(&founder.member_pk),
+            "device_pubkey": hex_encode(&founder.device_pk),
+            "device_cert": hex_encode(&tampered.encode_to_vec()),
+            "recovery_pubkey": hex_encode(&recovery_pk),
+        })
+        .to_string()
+        .into_bytes();
+        assert_eq!(handle_request(&state, &req).status, 400);
+        assert_eq!(state.store.lock().unwrap().user_count().unwrap(), 0);
+    }
+
+    #[test]
+    fn setup_created_founder_device_can_approve_a_subsequent_enrollment() {
+        let state = empty_state();
+        let now = now_epoch();
+        let founder = make_identity(11, 12, "phone", now);
+        let recovery_pk = SigningKey::from_bytes(&[99u8; 32])
+            .verifying_key()
+            .to_bytes();
+        let (status, _) = setup_founder(&state, &founder, "Founder", "phone", &recovery_pk);
+        assert_eq!(status, 200);
+
+        let newcomer = make_identity(21, 22, "phone", now_epoch());
+        let (status, begin) = enroll_begin(&state, &newcomer, "New Member");
+        assert_eq!(status, 200, "begin body: {begin}");
+        let code = begin["code"].as_str().unwrap().to_string();
+        let resp = approve_as_parent(&state, &code, &founder, &newcomer, now_epoch());
+        assert_eq!(
+            resp.status, 200,
+            "approve body: {}",
+            String::from_utf8_lossy(&resp.body)
+        );
+        assert_eq!(enroll_status(&state, &code), "approved");
+        let store = state.store.lock().unwrap();
+        assert!(store.user_exists(&newcomer.member_pk));
+        assert!(store
+            .device_is_trusted(&newcomer.member_pk, &newcomer.device_pk, now_epoch())
+            .unwrap());
+        let enrollments = store.enrollments_for_member(&newcomer.member_pk).unwrap();
+        assert_eq!(enrollments.len(), 1);
+        assert_eq!(enrollments[0].approver_kind, "parent");
+        assert_eq!(
+            enrollments[0].approver_device_pubkey,
+            Some(founder.device_pk)
+        );
+    }
+
+    #[test]
+    fn setup_status_reports_fresh_before_and_not_fresh_after() {
+        let state = empty_state();
+        let (status, body) = setup_status(&state);
+        assert_eq!(status, 200);
+        assert_eq!(body["fresh"], true);
+        assert_eq!(body["member_count"], 0);
+
+        let founder = make_identity(11, 12, "phone", now_epoch());
+        let recovery_pk = SigningKey::from_bytes(&[99u8; 32])
+            .verifying_key()
+            .to_bytes();
+        let (status, _) = setup_founder(&state, &founder, "Founder", "phone", &recovery_pk);
+        assert_eq!(status, 200);
+
+        let (status, body) = setup_status(&state);
+        assert_eq!(status, 200);
+        assert_eq!(body["fresh"], false);
+        assert_eq!(body["member_count"], 1);
     }
 
     // -- Phase C1: groups & devices --------------------------------
