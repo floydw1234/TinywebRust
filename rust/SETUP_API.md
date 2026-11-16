@@ -183,12 +183,57 @@ cert_hash = SHA256(serialized DeviceCertificate bytes)
 The hex form of those same serialized bytes is the `device_cert`
 request field of both `POST /setup/founder` and `POST /enroll/begin`.
 
+## POST /enroll/invite
+
+An enrolled parent member mints a single-use invite code that a
+joining member can redeem for immediate approval, so joining can
+happen from a QR code the parent shows. Signed: the request
+carries the parent's TWREQUEST headers (`X-User-Pubkey`,
+`X-Signature`, `X-Timestamp`, member key over
+`SHA256("TWREQUEST\0" || method || path || query || timestamp || pubkey)`),
+exactly like other signed endpoints. No request body is required.
+
+Only parent members may mint. This codebase has no separate
+parent role column: a parent approver is an enrolled member in
+good standing, the same standing `POST /enroll/approve`'s parent
+path and `GET /enroll/pending` require — a registered member
+with at least one device on record. The founding member
+qualifies as the enrolled founding parent.
+
+### Responses
+
+Success, HTTP 200:
+
+```json
+{"code": "<32 hex chars>", "expires_at": 1700086400}
+```
+
+- `code`: the invite code, 16 random bytes hex-encoded (32
+  chars, the same strength as pairing codes), shown once here
+  for the parent to display as a QR. Only SHA-256 of the code
+  is stored server-side (`invite_codes` table).
+- `expires_at`: epoch seconds; the invite lives 24 hours
+  (`INVITE_CODE_TTL_SECONDS`, 86400 seconds).
+
+Errors (all `{"error": ...}`):
+
+| HTTP | Message | Cause |
+| --- | --- | --- |
+| 401 | `<auth reason>` (e.g. `Missing X-User-Pubkey header`, `Invalid signature`, `User not registered`) | Missing/invalid/expired TWREQUEST headers, or an unregistered key. |
+| 403 | `Only enrolled parent members may mint invites` | Registered member with no device on record (not an enrolled parent member). |
+| 500 | `Internal error` | Store failure or randomness failure. |
+
+Wrong-method requests return HTTP 405
+`{"error": "Method Not Allowed"}`.
+
 ## POST /enroll/begin
 
 The joining device opens a pairing. Unauthenticated by design: the
 device has no credentials yet, the pairing code it gets back is the
 capability, and nothing is enrolled until an approver signs (see
-`POST /enroll/approve`).
+`POST /enroll/approve`) — unless the request carries a valid
+`invite_code` (see `POST /enroll/invite`), in which case the
+enrollment is created already approved.
 
 ### Request
 
@@ -197,7 +242,8 @@ capability, and nothing is enrolled until an approver signs (see
   "member_pubkey": "<64 hex chars>",
   "device_pubkey": "<64 hex chars>",
   "display_name": "New Member",
-  "device_cert": "<hex of serialized DeviceCertificate>"
+  "device_cert": "<hex of serialized DeviceCertificate>",
+  "invite_code": "<32 hex chars>"
 }
 ```
 
@@ -209,6 +255,14 @@ capability, and nothing is enrolled until an approver signs (see
 - `device_cert`: hex of the serialized member-signed
   `DeviceCertificate`. Required. Its `member_pubkey`/`device_pubkey`
   must equal the request's.
+- `invite_code`: string, optional. An invite code minted by
+  `POST /enroll/invite`. Matched case-insensitively (surrounding
+  whitespace ignored), via its SHA-256. When absent or `null`,
+  behavior is exactly the pre-invite flow below. When present it
+  must be a valid, unexpired, unused invite: an invalid, expired,
+  or used code fails the whole begin call with a 4xx (see the
+  error table) and creates nothing — it never falls back silently
+  to a pending pairing.
 
 ### Responses
 
@@ -231,6 +285,19 @@ Success, HTTP 200:
 - `expires_at`: epoch seconds; the pairing lives 600 seconds
   (`PAIRING_CODE_TTL_SECONDS`). Opening a new pairing for the same
   (member, device) pair expires any earlier still-pending one.
+- `status`: `"pending"` in the ordinary flow. With a valid
+  `invite_code`, the same 200 response instead has
+  `"status": "approved"`: the pairing was created and completed
+  in this one call, the invite was consumed (single-use), and
+  the enrollment audit row records `approver_kind = "parent"`
+  with `approver_member_pubkey` = the minting parent (no device
+  approval signature is stored — the signed mint was the
+  authorization — so `approver_device_pubkey` is NULL and
+  `approval_signature` is empty, with `approval_timestamp` =
+  the begin time). `GET /enroll/status?code=<pairing code>`
+  then reports `"approved"` immediately, and the rest of the
+  joiner flow proceeds exactly as for a parent-approved
+  enrollment.
 
 Errors (all `{"error": ...}`):
 
@@ -245,6 +312,10 @@ Errors (all `{"error": ...}`):
 | 400 | `Device certificate does not match member/device pubkey` | Certificate names different keys. |
 | 400 | `Device already enrolled` | This (member, device) pair is already trusted. |
 | 400 | `Device certificate rejected` | Signature/expiry verification failed when storing the pairing. |
+| 400 | `Invalid invite code` | `invite_code` present but not a non-empty string, or no invite for that code. |
+| 400 | `Invite code already used` | `invite_code` was already consumed by an earlier begin. |
+| 400 | `Invite code expired` | `invite_code` at/past its 24-hour expiry (marked expired on this read). |
+| 400 | `Enrollment could not be completed` | Invite was valid but completing the enrollment failed (e.g. certificate re-verification at completion). The invite is not consumed. |
 | 500 | `Internal error` | Store failure. |
 
 ## GET /enroll/status
