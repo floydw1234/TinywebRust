@@ -485,6 +485,8 @@ pub enum Route {
     EnrollApprove,
     /// `GET /enroll/status` (Phase B3, DESIGN.md §5)
     EnrollStatus,
+    /// `GET /enroll/pending` — signed approver lookup by pairing code.
+    EnrollPending,
     /// `POST /setup/founder` (first-run setup)
     SetupFounder,
     /// `GET /setup/status` (first-run setup)
@@ -533,6 +535,7 @@ pub fn route(path: &str) -> Route {
         "/enroll/begin" => Route::EnrollBegin,
         "/enroll/approve" => Route::EnrollApprove,
         "/enroll/status" => Route::EnrollStatus,
+        "/enroll/pending" => Route::EnrollPending,
         "/setup/founder" => Route::SetupFounder,
         "/setup/status" => Route::SetupStatus,
         "/groups" => Route::Groups,
@@ -613,6 +616,7 @@ fn allowed_methods_for(path: &str) -> &'static str {
         | "/devices"
         | "/household/devices"
         | "/enroll/status"
+        | "/enroll/pending"
         | "/setup/status" => "GET, OPTIONS",
         _ if path.starts_with("/location/") => "GET, OPTIONS",
         _ => "GET, POST, OPTIONS",
@@ -966,6 +970,10 @@ pub fn handle_request(state: &ApiState, request: &Request) -> Response {
         },
         Route::EnrollStatus => match request.method.as_str() {
             "GET" => handle_enroll_status(state, request),
+            _ => Response::json_error(405, "Method Not Allowed"),
+        },
+        Route::EnrollPending => match request.method.as_str() {
+            "GET" => handle_enroll_pending(state, request),
             _ => Response::json_error(405, "Method Not Allowed"),
         },
         Route::SetupFounder => match request.method.as_str() {
@@ -2040,6 +2048,83 @@ fn handle_enroll_status(state: &ApiState, request: &Request) -> Response {
             "status": status,
             "member_pubkey": hex_encode(&record.member_pubkey),
             "device_pubkey": hex_encode(&record.device_pubkey),
+            "expires_at": record.expires_at,
+        })
+        .to_string(),
+    )
+}
+
+/// `GET /enroll/pending?code=...` — an enrolled approver looks
+/// up who is asking to join, by the pairing code the joining
+/// phone shows them. Signed (TWREQUEST, member key) and restricted
+/// to enrolled members (registered with at least one device on
+/// record, the same gate as `GET /household/devices`): the code
+/// alone is not a capability here, and an unenrolled caller learns
+/// nothing. Only a still-pending pairing returns joiner details
+/// (`display_name`, the device label from its certificate, both
+/// public keys, and `cert_hash` — everything an approver needs to
+/// sign `POST /enroll/approve`); unknown, expired and already-used
+/// codes return only their `status`, with no joiner details.
+fn handle_enroll_pending(state: &ApiState, request: &Request) -> Response {
+    let store = state.store.lock().unwrap();
+    let requester = match validate_request_auth(request, &store) {
+        Ok(k) => k,
+        Err(e) => {
+            enroll_reject("pending", &format!("unauthenticated lookup: {}", e.error_string()));
+            return Response::json_error(401, e.error_string());
+        }
+    };
+    if !is_enrolled(&store, &requester) {
+        enroll_reject(
+            "pending",
+            &format!("{} is registered but not enrolled", hex_encode(&requester)),
+        );
+        return Response::json_error(403, "Not enrolled");
+    }
+    let Some(code) = request.query_var("code") else {
+        return Response::json_error(400, "Missing code");
+    };
+    let code_hash = pairing_code_hash(&code);
+    let now = now_epoch();
+    let record = match store.pairing_get(&code_hash) {
+        Ok(r) => r,
+        Err(e) => {
+            enroll_reject("pending", &format!("store error loading pairing: {e}"));
+            return Response::json_error(500, "Internal error");
+        }
+    };
+    let Some(mut record) = record else {
+        return Response::json(200, "{\"status\":\"unknown\"}");
+    };
+    if record.status == "pending" && now >= record.expires_at {
+        let _ = store.pairing_mark_expired(&code_hash);
+        record.status = "expired".to_string();
+    }
+    if record.status == "used" {
+        return Response::json(200, "{\"status\":\"approved\"}");
+    }
+    if record.status != "pending" {
+        return Response::json(
+            200,
+            json!({ "status": record.status }).to_string(),
+        );
+    }
+    let cert = match DeviceCertificate::decode(record.cert.as_slice()) {
+        Ok(c) => c,
+        Err(e) => {
+            enroll_reject("pending", &format!("stored certificate does not decode: {e}"));
+            return Response::json_error(500, "Internal error");
+        }
+    };
+    Response::json(
+        200,
+        json!({
+            "status": "pending",
+            "display_name": record.display_name,
+            "device_label": cert.label,
+            "member_pubkey": hex_encode(&record.member_pubkey),
+            "device_pubkey": hex_encode(&record.device_pubkey),
+            "cert_hash": hex_encode(&record.cert_hash),
             "expires_at": record.expires_at,
         })
         .to_string(),
@@ -4707,6 +4792,117 @@ mod tests {
         assert_eq!(resp.status, 401);
         let store = state.store.lock().unwrap();
         assert!(!store.user_exists(&newcomer.member_pk));
+    }
+
+    fn enroll_pending(
+        state: &ApiState,
+        signing: &SigningKey,
+        pubkey: &[u8; 32],
+        code: &str,
+    ) -> Response {
+        let mut req = signed_request(
+            signing,
+            pubkey,
+            "GET",
+            "/enroll/pending",
+            &format!("code={code}"),
+            now_epoch(),
+        );
+        req.path = "/enroll/pending".to_string();
+        handle_request(state, &req)
+    }
+
+    #[test]
+    fn enroll_pending_lookup_returns_joiner_details_for_enrolled_member() {
+        let (state, founder, _recovery) = founder_and_state();
+        let now = now_epoch();
+        let newcomer = make_identity(21, 22, "Kid iPhone", now);
+        let (status, begin) = enroll_begin(&state, &newcomer, "Alex");
+        assert_eq!(status, 200);
+        let code = begin["code"].as_str().unwrap().to_string();
+        let resp = enroll_pending(&state, &founder.member, &founder.member_pk, &code);
+        assert_eq!(resp.status, 200, "body: {}", String::from_utf8_lossy(&resp.body));
+        let v: serde_json::Value = serde_json::from_slice(&resp.body).unwrap();
+        assert_eq!(v["status"], "pending");
+        assert_eq!(v["display_name"], "Alex");
+        assert_eq!(v["device_label"], "Kid iPhone");
+        assert_eq!(v["member_pubkey"], hex_encode(&newcomer.member_pk));
+        assert_eq!(v["device_pubkey"], hex_encode(&newcomer.device_pk));
+        let cert_hash: [u8; 32] = Sha256::digest(newcomer.cert.encode_to_vec()).into();
+        assert_eq!(v["cert_hash"], hex_encode(&cert_hash));
+        assert!(v["expires_at"].as_u64().unwrap() > now);
+    }
+
+    #[test]
+    fn enroll_pending_lookup_requires_enrolled_member() {
+        let (state, founder, _recovery) = founder_and_state();
+        let now = now_epoch();
+        let newcomer = make_identity(21, 22, "phone", now);
+        let (status, begin) = enroll_begin(&state, &newcomer, "Alex");
+        assert_eq!(status, 200);
+        let code = begin["code"].as_str().unwrap().to_string();
+        // Unauthenticated.
+        let mut bare = bare_request("GET", "/enroll/pending");
+        bare.query = format!("code={code}");
+        assert_eq!(handle_request(&state, &bare).status, 401);
+        // Correctly self-signed but not registered.
+        let stranger = make_identity(41, 42, "phone", now);
+        let resp = enroll_pending(&state, &stranger.member, &stranger.member_pk, &code);
+        assert_eq!(resp.status, 401);
+        // Registered but with no device (not enrolled).
+        {
+            let store = state.store.lock().unwrap();
+            store.user_register(&stranger.member_pk, "Stranger").unwrap();
+        }
+        let resp = enroll_pending(&state, &stranger.member, &stranger.member_pk, &code);
+        assert_eq!(resp.status, 403);
+        assert!(String::from_utf8(resp.body).unwrap().contains("Not enrolled"));
+        // Founder still succeeds after those refusals.
+        let resp = enroll_pending(&state, &founder.member, &founder.member_pk, &code);
+        assert_eq!(resp.status, 200);
+    }
+
+    #[test]
+    fn enroll_pending_lookup_reports_unknown_expired_and_used_without_details() {
+        let (state, founder, _recovery) = founder_and_state();
+        let now = now_epoch();
+        let resp = enroll_pending(
+            &state,
+            &founder.member,
+            &founder.member_pk,
+            "00000000000000000000000000000000",
+        );
+        assert_eq!(resp.status, 200);
+        let v: serde_json::Value = serde_json::from_slice(&resp.body).unwrap();
+        assert_eq!(v["status"], "unknown");
+        assert!(v.get("display_name").is_none());
+        assert!(v.get("cert_hash").is_none());
+
+        let newcomer = make_identity(21, 22, "phone", now);
+        let (status, begin) = enroll_begin(&state, &newcomer, "Alex");
+        assert_eq!(status, 200);
+        let code = begin["code"].as_str().unwrap().to_string();
+        {
+            let store = state.store.lock().unwrap();
+            store.connection().execute("UPDATE pairing_codes SET expires_at = 1", []).unwrap();
+        }
+        let resp = enroll_pending(&state, &founder.member, &founder.member_pk, &code);
+        let v: serde_json::Value = serde_json::from_slice(&resp.body).unwrap();
+        assert_eq!(v["status"], "expired");
+        assert!(v.get("display_name").is_none());
+
+        let second = make_identity(31, 32, "tablet", now_epoch());
+        let (status, begin) = enroll_begin(&state, &second, "Sam");
+        assert_eq!(status, 200);
+        let code2 = begin["code"].as_str().unwrap().to_string();
+        assert_eq!(approve_as_parent(&state, &code2, &founder, &second, now_epoch()).status, 200);
+        let resp = enroll_pending(&state, &founder.member, &founder.member_pk, &code2);
+        let v: serde_json::Value = serde_json::from_slice(&resp.body).unwrap();
+        assert_eq!(v["status"], "approved");
+        assert!(v.get("cert_hash").is_none());
+        // Missing code is a plain 400.
+        let req = signed_request(&founder.member, &founder.member_pk, "GET", "/enroll/pending", "", now_epoch());
+        assert_eq!(handle_request(&state, &req).status, 400);
     }
 
     #[test]

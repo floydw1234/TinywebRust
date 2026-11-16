@@ -300,23 +300,68 @@ does **not** return, for a pending (or any) enrollment:
 - the device certificate or its `cert_hash`,
 - the approval digest inputs beyond the two public keys.
 
-So **an enrolled device cannot fetch a pending enrollment's details
-by pairing code over HTTP**. There is no other HTTP endpoint that
-returns pairing details either: the routes are exactly
-`/enroll/begin`, `/enroll/approve`, and `/enroll/status`. The full
-pairing record — joiner member/device pubkeys, `display_name`,
-serialized certificate, `cert_hash`, status, timestamps — exists only
-server-side, in the `pairing_codes` table
+`/enroll/status` itself never returns those details. An enrolled
+approver can fetch them with the signed lookup below
+(`GET /enroll/pending`); the full pairing record otherwise exists
+only server-side, in the `pairing_codes` table
 (`Store::pairing_get` / `PairingRecord`), where `/enroll/approve`
 reads the `cert_hash` it needs.
 
-Consequence for approvers: to sign an approval, the approver's device
-must obtain the joiner's member pubkey, device pubkey, and the
-certificate (to compute `cert_hash = SHA256(cert bytes)`, or the hash
-itself) **out of band** — e.g. from the QR/link payload the joining
-device presents alongside the pairing code — and not from this node.
-The pairing code alone, polled over HTTP, is not enough to construct
-an approval signature.
+## GET /enroll/pending
+
+An enrolled approver looks up who is asking to join, by the pairing
+code the joining phone shows them. Signed: the request carries the
+approver's TWREQUEST headers (`X-User-Pubkey`, `X-Signature`,
+`X-Timestamp`, member key over
+`SHA256("TWREQUEST\0" || method || path || query || timestamp || pubkey)`),
+exactly like other signed endpoints. Restricted to enrolled members
+(a registered member with at least one device on record).
+
+### Request
+
+Query parameter: `GET /enroll/pending?code=<pairing code>`. The code
+is matched case-insensitively (surrounding whitespace ignored), via
+its SHA-256. A missing `code` parameter returns HTTP 400
+`{"error": "Missing code"}`.
+
+### Responses
+
+Unauthenticated (missing/invalid/expired TWREQUEST headers, or an
+unregistered key) returns HTTP 401 with the auth reason, e.g.
+`{"error": "Missing X-User-Pubkey header"}`. A registered member with
+no device on record returns HTTP 403 `{"error": "Not enrolled"}`.
+
+Unknown code, HTTP 200 — no other fields:
+
+```json
+{"status": "unknown"}
+```
+
+Pending pairing, HTTP 200:
+
+```json
+{
+  "status": "pending",
+  "display_name": "Alex",
+  "device_label": "Kid iPhone",
+  "member_pubkey": "<64 hex chars>",
+  "device_pubkey": "<64 hex chars>",
+  "cert_hash": "<64 hex chars>",
+  "expires_at": 1700000600
+}
+```
+
+- `display_name`: the name the joiner will be registered under.
+- `device_label`: the label inside the joiner's device certificate.
+- `member_pubkey` / `device_pubkey`: the joining keys.
+- `cert_hash`: SHA-256 of the joining device's serialized
+  certificate — the value the approver signs over in
+  `POST /enroll/approve`.
+- `expires_at`: epoch seconds at which the pairing expires.
+
+Already-used codes return `{"status": "approved"}` and expired codes
+return `{"status": "expired"}`, with no joiner details. A store
+failure returns HTTP 500 `{"error": "Internal error"}`.
 
 ## POST /enroll/approve
 
