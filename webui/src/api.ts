@@ -176,6 +176,18 @@ export async function getPeers(): Promise<unknown> {
   return r.json ?? r.text
 }
 
+export interface SetupStatus {
+  fresh: boolean
+  member_count: number
+}
+
+/** GET /setup/status — whether the node still awaits first-run setup. Unauthenticated, like /health. */
+export async function getSetupStatus(): Promise<SetupStatus> {
+  const r = await rawFetch('GET', '/setup/status')
+  throwIfError(r, 'Failed to get setup status')
+  return r.json as SetupStatus
+}
+
 /** POST /auth/login — verifies the signed request against the node's user registry. */
 export async function login(): Promise<unknown> {
   const r = await rawFetch('POST', '/auth/login', {
