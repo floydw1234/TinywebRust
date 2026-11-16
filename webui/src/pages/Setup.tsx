@@ -87,11 +87,6 @@ export default function Setup() {
             />
           </div>
           <p className="mono">{SETUP_PAYLOAD}</p>
-          <div className="row">
-            <a href={qrDataUrl} download="tinyweb-setup-qr.png">
-              <button type="button">Download QR image</button>
-            </a>
-          </div>
         </>
       ) : (
         !qrError && <p className="status-line">Preparing QR code…</p>
