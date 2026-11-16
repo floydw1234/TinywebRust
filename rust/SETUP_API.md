@@ -212,7 +212,7 @@ Success, HTTP 200:
   chars, the same strength as pairing codes), shown once here
   for the parent to display as a QR. Only SHA-256 of the code
   is stored server-side (`invite_codes` table).
-- `expires_at`: epoch seconds; the invite lives 24 hours
+- `expires_at`: epoch seconds; the invite lives 10 minutes
   (`INVITE_CODE_TTL_SECONDS`, 86400 seconds).
 
 Errors (all `{"error": ...}`):
@@ -314,7 +314,7 @@ Errors (all `{"error": ...}`):
 | 400 | `Device certificate rejected` | Signature/expiry verification failed when storing the pairing. |
 | 400 | `Invalid invite code` | `invite_code` present but not a non-empty string, or no invite for that code. |
 | 400 | `Invite code already used` | `invite_code` was already consumed by an earlier begin. |
-| 400 | `Invite code expired` | `invite_code` at/past its 24-hour expiry (marked expired on this read). |
+| 400 | `Invite code expired` | `invite_code` at/past its 10-minute expiry (marked expired on this read). |
 | 400 | `Enrollment could not be completed` | Invite was valid but completing the enrollment failed (e.g. certificate re-verification at completion). The invite is not consumed. |
 | 500 | `Internal error` | Store failure. |
 

@@ -1654,7 +1654,7 @@ pub const PAIRING_CODE_TTL_SECONDS: u64 = 600;
 pub const PAIRING_CODE_BYTES: usize = 16;
 
 /// Invite code lifetime: single-use, 24 hours.
-pub const INVITE_CODE_TTL_SECONDS: u64 = 24 * 60 * 60;
+pub const INVITE_CODE_TTL_SECONDS: u64 = 10 * 60;
 
 /// A fresh pairing code and the hash the store keys it by. The
 /// code itself is returned to the joining device exactly once
