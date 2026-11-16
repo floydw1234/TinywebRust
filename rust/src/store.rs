@@ -621,6 +621,32 @@ pub struct InviteRecord {
     pub used_at: Option<u64>,
 }
 
+/// One row of the `presence_challenges` table: a single-use
+/// Bluetooth presence challenge bound to one pending enrollment.
+/// The enrollment is identified by its canonical id — the pairing
+/// `code_hash` (SHA-256 of the normalized pairing code, the
+/// `pairing_codes` primary key). Only SHA-256 of the 32-byte nonce
+/// is stored, so a database leak does not leak usable nonces. At
+/// most one live challenge exists per enrollment: minting a new
+/// one replaces the old. A challenge is consumed exactly once by
+/// a successful presence-verified approval and otherwise dies at
+/// `expires_at` (2 minutes after creation).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PresenceChallengeRecord {
+    /// Canonical enrollment id: the pairing `code_hash`.
+    pub code_hash: [u8; 32],
+    /// SHA-256 of the 32-byte nonce (the lookup/comparison key).
+    pub nonce_hash: [u8; 32],
+    /// `pending`, `used`, or `expired`.
+    pub status: String,
+    /// Challenge creation time (epoch seconds).
+    pub created_at: u64,
+    /// Challenge expiry (epoch seconds).
+    pub expires_at: u64,
+    /// When the challenge was consumed, if it was.
+    pub used_at: Option<u64>,
+}
+
 /// One row of the `enrollments` table (Phase B3): the audit
 /// record of one completed enrollment — the UserRegistration
 /// (content type 1) and device certificate (content type 3) a
@@ -800,6 +826,7 @@ const CREATE_NODE_TRUST: &str = "CREATE TABLE IF NOT EXISTS node_trust ( node_pu
 const CREATE_DEVICES: &str = "CREATE TABLE IF NOT EXISTS devices ( member_pubkey BLOB NOT NULL, device_pubkey BLOB NOT NULL, label TEXT NOT NULL DEFAULT '', cert BLOB NOT NULL, cert_hash BLOB NOT NULL, status TEXT NOT NULL DEFAULT 'active', issued_at INTEGER NOT NULL DEFAULT 0, expires_at INTEGER NOT NULL DEFAULT 0, revoked_at INTEGER, created_at INTEGER NOT NULL DEFAULT (strftime('%s','now')), updated_at INTEGER NOT NULL DEFAULT (strftime('%s','now')), PRIMARY KEY (member_pubkey, device_pubkey));";
 const CREATE_PAIRING_CODES: &str = "CREATE TABLE IF NOT EXISTS pairing_codes ( code_hash BLOB PRIMARY KEY, member_pubkey BLOB NOT NULL, device_pubkey BLOB NOT NULL, display_name TEXT NOT NULL DEFAULT '', cert BLOB NOT NULL, cert_hash BLOB NOT NULL, status TEXT NOT NULL DEFAULT 'pending', created_at INTEGER NOT NULL, expires_at INTEGER NOT NULL, used_at INTEGER);";
 const CREATE_INVITE_CODES: &str = "CREATE TABLE IF NOT EXISTS invite_codes ( code_hash BLOB PRIMARY KEY, minter_member_pubkey BLOB NOT NULL, status TEXT NOT NULL DEFAULT 'pending', created_at INTEGER NOT NULL, expires_at INTEGER NOT NULL, used_at INTEGER);";
+const CREATE_PRESENCE_CHALLENGES: &str = "CREATE TABLE IF NOT EXISTS presence_challenges ( code_hash BLOB PRIMARY KEY, nonce_hash BLOB NOT NULL, status TEXT NOT NULL DEFAULT 'pending', created_at INTEGER NOT NULL, expires_at INTEGER NOT NULL, used_at INTEGER);";
 const CREATE_ENROLLMENTS: &str = "CREATE TABLE IF NOT EXISTS enrollments ( id INTEGER PRIMARY KEY AUTOINCREMENT, member_pubkey BLOB NOT NULL, device_pubkey BLOB NOT NULL, cert_hash BLOB NOT NULL, approver_kind TEXT NOT NULL, approver_member_pubkey BLOB, approver_device_pubkey BLOB, recovery_pubkey BLOB, approval_signature BLOB NOT NULL, approval_timestamp INTEGER NOT NULL DEFAULT 0, created_at INTEGER NOT NULL);";
 const CREATE_RECOVERY_APPROVERS: &str = "CREATE TABLE IF NOT EXISTS recovery_approvers ( recovery_pubkey BLOB PRIMARY KEY, label TEXT NOT NULL DEFAULT '', created_at INTEGER NOT NULL);";
 const CREATE_MESSAGE_SESSIONS: &str = "CREATE TABLE IF NOT EXISTS message_sessions ( message_id INTEGER PRIMARY KEY, session_id BLOB NOT NULL, message_index INTEGER NOT NULL, FOREIGN KEY (message_id) REFERENCES user_messages(id) ON DELETE CASCADE);";
@@ -2485,6 +2512,70 @@ impl Store {
         Ok(changed > 0)
     }
 
+    /// Create the `presence_challenges` table if needed.
+    pub fn presence_challenges_init(&self) -> Result<()> {
+        self.conn.execute_batch(CREATE_PRESENCE_CHALLENGES)?;
+        Ok(())
+    }
+
+    /// Mint (or replace) the live presence challenge for an
+    /// enrollment (the store half of
+    /// `POST /enroll/presence-challenge`). `code_hash` is the
+    /// canonical enrollment id; `nonce_hash` is SHA-256 of the
+    /// 32-byte nonce. One live challenge per enrollment: any
+    /// previous row for this enrollment is replaced.
+    pub fn presence_challenge_create(
+        &self,
+        code_hash: &[u8; 32],
+        nonce_hash: &[u8; 32],
+        now: u64,
+        expires_at: u64,
+    ) -> Result<()> {
+        self.presence_challenges_init()?;
+        self.conn.execute(
+            "INSERT INTO presence_challenges (code_hash, nonce_hash, status, created_at, expires_at, used_at) VALUES (?, ?, 'pending', ?, ?, NULL) ON CONFLICT(code_hash) DO UPDATE SET nonce_hash=excluded.nonce_hash, status='pending', created_at=excluded.created_at, expires_at=excluded.expires_at, used_at=NULL",
+            params![&code_hash[..], &nonce_hash[..], now as i64, expires_at as i64],
+        )?;
+        Ok(())
+    }
+
+    /// The presence challenge for an enrollment, if any.
+    pub fn presence_challenge_get(
+        &self,
+        code_hash: &[u8; 32],
+    ) -> Result<Option<PresenceChallengeRecord>> {
+        self.presence_challenges_init()?;
+        let mut stmt = self.conn.prepare(
+            "SELECT code_hash, nonce_hash, status, created_at, expires_at, used_at FROM presence_challenges WHERE code_hash = ?",
+        )?;
+        let mut rows = stmt.query(params![&code_hash[..]])?;
+        match rows.next()? {
+            Some(row) => Ok(Some(presence_challenge_from_row(row)?)),
+            None => Ok(None),
+        }
+    }
+
+    /// Mark a still-pending presence challenge expired.
+    pub fn presence_challenge_mark_expired(&self, code_hash: &[u8; 32]) -> Result<bool> {
+        self.presence_challenges_init()?;
+        let changed = self.conn.execute(
+            "UPDATE presence_challenges SET status='expired' WHERE code_hash = ? AND status = 'pending'",
+            params![&code_hash[..]],
+        )?;
+        Ok(changed > 0)
+    }
+
+    /// Consume a still-pending presence challenge. Returns whether
+    /// a row changed, so a challenge is consumed at most once.
+    pub fn presence_challenge_consume(&self, code_hash: &[u8; 32], now: u64) -> Result<bool> {
+        self.presence_challenges_init()?;
+        let changed = self.conn.execute(
+            "UPDATE presence_challenges SET status='used', used_at = ? WHERE code_hash = ? AND status = 'pending'",
+            params![now as i64, &code_hash[..]],
+        )?;
+        Ok(changed > 0)
+    }
+
     /// Consume a still-pending invite. Returns whether a row
     /// changed, so a code is consumed at most once however many
     /// begins race (callers hold the API store lock, but the
@@ -3641,6 +3732,21 @@ fn pairing_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<PairingRecord> 
         created_at: row.get::<_, i64>(7)? as u64,
         expires_at: row.get::<_, i64>(8)? as u64,
         used_at: row.get::<_, Option<i64>>(9)?.map(|v| v as u64),
+    })
+}
+
+fn presence_challenge_from_row(
+    row: &rusqlite::Row<'_>,
+) -> rusqlite::Result<PresenceChallengeRecord> {
+    let code_blob: Vec<u8> = row.get(0)?;
+    let nonce_blob: Vec<u8> = row.get(1)?;
+    Ok(PresenceChallengeRecord {
+        code_hash: blob_to_array(&code_blob),
+        nonce_hash: blob_to_array(&nonce_blob),
+        status: row.get(2)?,
+        created_at: row.get::<_, i64>(3)? as u64,
+        expires_at: row.get::<_, i64>(4)? as u64,
+        used_at: row.get::<_, Option<i64>>(5)?.map(|v| v as u64),
     })
 }
 

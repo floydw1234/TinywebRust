@@ -489,6 +489,10 @@ pub enum Route {
     EnrollPending,
     /// `POST /enroll/invite` — signed parent-minted single-use invite.
     EnrollInvite,
+    /// `POST /enroll/presence-challenge` — signed parent-minted
+    /// single-use Bluetooth presence challenge for a pending
+    /// enrollment.
+    EnrollPresenceChallenge,
     /// `POST /setup/founder` (first-run setup)
     SetupFounder,
     /// `GET /setup/status` (first-run setup)
@@ -539,6 +543,7 @@ pub fn route(path: &str) -> Route {
         "/enroll/status" => Route::EnrollStatus,
         "/enroll/pending" => Route::EnrollPending,
         "/enroll/invite" => Route::EnrollInvite,
+        "/enroll/presence-challenge" => Route::EnrollPresenceChallenge,
         "/setup/founder" => Route::SetupFounder,
         "/setup/status" => Route::SetupStatus,
         "/groups" => Route::Groups,
@@ -602,7 +607,8 @@ pub fn route(path: &str) -> Route {
 fn allowed_methods_for(path: &str) -> &'static str {
     match path {
         "/messages/submit" | "/gossip/message" | "/location/update" | "/enroll/begin"
-        | "/enroll/approve" | "/enroll/invite" | "/setup/founder" | "/devices/revoke"
+        | "/enroll/approve" | "/enroll/invite" | "/enroll/presence-challenge"
+        | "/setup/founder" | "/devices/revoke"
         | "/content/submit" => {
             "POST, OPTIONS"
         }
@@ -982,6 +988,10 @@ pub fn handle_request(state: &ApiState, request: &Request) -> Response {
         },
         Route::EnrollInvite => match request.method.as_str() {
             "POST" => handle_enroll_invite(state, request),
+            _ => Response::json_error(405, "Method Not Allowed"),
+        },
+        Route::EnrollPresenceChallenge => match request.method.as_str() {
+            "POST" => handle_enroll_presence_challenge(state, request),
             _ => Response::json_error(405, "Method Not Allowed"),
         },
         Route::SetupFounder => match request.method.as_str() {
@@ -1656,6 +1666,11 @@ pub const PAIRING_CODE_BYTES: usize = 16;
 /// Invite code lifetime: single-use, 24 hours.
 pub const INVITE_CODE_TTL_SECONDS: u64 = 10 * 60;
 
+/// Presence challenge lifetime: single-use, 2 minutes.
+pub const PRESENCE_CHALLENGE_TTL_SECONDS: u64 = 120;
+/// Presence nonce entropy: 32 random bytes.
+pub const PRESENCE_NONCE_BYTES: usize = 32;
+
 /// A fresh pairing code and the hash the store keys it by. The
 /// code itself is returned to the joining device exactly once
 /// (in the begin response) and never stored or logged.
@@ -1941,6 +1956,106 @@ fn handle_enroll_invite(state: &ApiState, request: &Request) -> Response {
     }
 }
 
+/// `POST /enroll/presence-challenge` — an enrolled parent member
+/// creates a Bluetooth presence challenge for a pending enrollment.
+/// Signed (TWREQUEST, member key) and restricted to parent members
+/// (the same standing as `POST /enroll/invite`: a registered member
+/// with at least one device on record). Body (JSON): `code` (the
+/// pairing code; `pairing_code` accepted as an alias). Creates a
+/// 32-byte random nonce, stores only SHA-256 of it bound to the
+/// enrollment's canonical id (`code_hash`, the pairing primary
+/// key), single-use, 2-minute expiry; minting replaces any live
+/// challenge for that enrollment. Replies
+/// `{"nonce": "<hex>", "expires_at": <epoch seconds>}`.
+fn handle_enroll_presence_challenge(state: &ApiState, request: &Request) -> Response {
+    let now = now_epoch();
+    let store = state.store.lock().unwrap();
+    let requester = match validate_request_auth(request, &store) {
+        Ok(k) => k,
+        Err(e) => {
+            enroll_reject(
+                "presence-challenge",
+                &format!("unauthenticated mint: {}", e.error_string()),
+            );
+            return Response::json_error(401, e.error_string());
+        }
+    };
+    if !is_enrolled(&store, &requester) {
+        enroll_reject(
+            "presence-challenge",
+            &format!(
+                "{} is not an enrolled parent member",
+                hex_encode(&requester)
+            ),
+        );
+        return Response::json_error(
+            403,
+            "Only enrolled parent members may create presence challenges",
+        );
+    }
+    let Some(body) = json_body(request) else {
+        enroll_reject("presence-challenge", "body is not valid JSON");
+        return Response::json_error(400, "Invalid JSON body");
+    };
+    let code = body
+        .get("code")
+        .or_else(|| body.get("pairing_code"))
+        .and_then(|v| v.as_str());
+    let Some(code) = code else {
+        enroll_reject("presence-challenge", "missing pairing code");
+        return Response::json_error(400, "Missing pairing code");
+    };
+    let code_hash = pairing_code_hash(code);
+    let record = match store.pairing_get(&code_hash) {
+        Ok(Some(r)) => r,
+        Ok(None) => {
+            enroll_reject("presence-challenge", "unknown pairing code");
+            return Response::json_error(404, "Unknown pairing code");
+        }
+        Err(e) => {
+            enroll_reject(
+                "presence-challenge",
+                &format!("store error loading pairing: {e}"),
+            );
+            return Response::json_error(500, "Internal error");
+        }
+    };
+    if record.status == "used" {
+        enroll_reject("presence-challenge", "pairing code already used");
+        return Response::json_error(400, "Pairing code already used");
+    }
+    if record.status == "expired" || now >= record.expires_at {
+        if record.status == "pending" {
+            let _ = store.pairing_mark_expired(&code_hash);
+        }
+        enroll_reject("presence-challenge", "pairing code expired");
+        return Response::json_error(400, "Pairing code expired");
+    }
+    let mut nonce = [0u8; PRESENCE_NONCE_BYTES];
+    if getrandom::getrandom(&mut nonce).is_err() {
+        return Response::json_error(500, "Internal error");
+    }
+    let nonce_hash: [u8; 32] = Sha256::digest(nonce).into();
+    let expires_at = now + PRESENCE_CHALLENGE_TTL_SECONDS;
+    match store.presence_challenge_create(&code_hash, &nonce_hash, now, expires_at) {
+        Ok(()) => Response::json(
+            200,
+            json!({
+                "nonce": hex_encode(&nonce),
+                "expires_at": expires_at,
+            })
+            .to_string(),
+        ),
+        Err(e) => {
+            enroll_reject(
+                "presence-challenge",
+                &format!("store error minting challenge: {e}"),
+            );
+            Response::json_error(500, "Internal error")
+        }
+    }
+}
+
 /// `POST /enroll/approve` — an approver completes a pairing.
 /// Body (JSON): `code`, `timestamp`, `signature` (hex), plus
 /// either the parent path (`approver_member_pubkey` +
@@ -1975,6 +2090,37 @@ fn handle_enroll_approve(state: &ApiState, request: &Request) -> Response {
     else {
         enroll_reject("approve", "missing or invalid signature");
         return Response::json_error(400, "Missing or invalid signature");
+    };
+    // Optional Bluetooth presence proof. When either presence
+    // field is present (non-null), both must be present and valid;
+    // verification itself runs after the approver is known (the
+    // transcript binds the parent device key). Approvals with
+    // neither field are unchanged (phase-1 compatibility).
+    let presence_requested = [body.get("presence_signature"), body.get("presence_nonce")]
+        .into_iter()
+        .any(|v| matches!(v, Some(v) if !v.is_null()));
+    let presence: Option<([u8; 32], Vec<u8>)> = if presence_requested {
+        let Some(nonce) = body
+            .get("presence_nonce")
+            .and_then(|v| v.as_str())
+            .and_then(hex_decode)
+            .and_then(|b| <[u8; 32]>::try_from(b.as_slice()).ok())
+        else {
+            enroll_reject("approve", "missing or invalid presence_nonce");
+            return Response::json_error(400, "Missing or invalid presence_nonce");
+        };
+        let Some(sig) = body
+            .get("presence_signature")
+            .and_then(|v| v.as_str())
+            .and_then(hex_decode)
+            .filter(|s| s.len() == 64)
+        else {
+            enroll_reject("approve", "missing or invalid presence_signature");
+            return Response::json_error(400, "Missing or invalid presence_signature");
+        };
+        Some((nonce, sig))
+    } else {
+        None
     };
 
     let store = state.store.lock().unwrap();
@@ -2142,6 +2288,69 @@ fn handle_enroll_approve(state: &ApiState, request: &Request) -> Response {
             );
         }
     };
+
+    // Presence proof: verified before approving, after the
+    // approver (and thus the parent device key the transcript
+    // binds) and the approval signature are known. On success the
+    // challenge is consumed so it cannot be reused. Any failure
+    // is a clear 4xx and approves nothing.
+    if let Some((nonce_bytes, presence_signature)) = &presence {
+        let Some(parent_device_pubkey) = approval.approver_device_pubkey else {
+            enroll_reject(&context, "presence proof requires a parent approver");
+            return Response::json_error(
+                400,
+                "Presence proof requires a parent approver",
+            );
+        };
+        let challenge = match store.presence_challenge_get(&code_hash) {
+            Ok(Some(c)) => c,
+            Ok(None) => {
+                enroll_reject(&context, "no live presence challenge for this enrollment");
+                return Response::json_error(400, "No live presence challenge");
+            }
+            Err(e) => {
+                enroll_reject(&context, &format!("store error loading presence challenge: {e}"));
+                return Response::json_error(500, "Internal error");
+            }
+        };
+        if challenge.status == "used" {
+            enroll_reject(&context, "presence challenge already used");
+            return Response::json_error(400, "Presence challenge already used");
+        }
+        if challenge.status == "expired" || now >= challenge.expires_at {
+            if challenge.status == "pending" {
+                let _ = store.presence_challenge_mark_expired(&code_hash);
+            }
+            enroll_reject(&context, "presence challenge expired");
+            return Response::json_error(400, "Presence challenge expired");
+        }
+        let presented_hash: [u8; 32] = Sha256::digest(nonce_bytes).into();
+        if presented_hash != challenge.nonce_hash {
+            enroll_reject(&context, "presence nonce does not match challenge");
+            return Response::json_error(400, "Presence nonce mismatch");
+        }
+        if let Err(e) = crate::identity::verify_presence_proof(
+            &record.device_pubkey,
+            nonce_bytes,
+            &code_hash,
+            &parent_device_pubkey,
+            presence_signature,
+        ) {
+            enroll_reject(&context, &format!("presence signature rejected: {e}"));
+            return Response::json_error(401, "Invalid presence signature");
+        }
+        match store.presence_challenge_consume(&code_hash, now) {
+            Ok(true) => {}
+            Ok(false) => {
+                enroll_reject(&context, "presence challenge already used");
+                return Response::json_error(400, "Presence challenge already used");
+            }
+            Err(e) => {
+                enroll_reject(&context, &format!("store error consuming presence challenge: {e}"));
+                return Response::json_error(500, "Internal error");
+            }
+        }
+    }
 
     match store.pairing_complete(&code_hash, &approval, now) {
         Ok(crate::store::PairingCompleteOutcome::Completed) => Response::json(
@@ -5327,6 +5536,372 @@ mod tests {
         // The ordinary parent approval still completes it.
         let resp = approve_as_parent(&state, &code, &founder, &newcomer, now_epoch());
         assert_eq!(resp.status, 200);
+        assert_eq!(enroll_status(&state, &code), "approved");
+    }
+
+    // -- presence challenges -------------------------------------
+
+    fn mint_presence_challenge(
+        state: &ApiState,
+        id: &TestIdentity,
+        code: &str,
+    ) -> (u16, serde_json::Value) {
+        let mut req = signed_request(
+            &id.member,
+            &id.member_pk,
+            "POST",
+            "/enroll/presence-challenge",
+            "",
+            now_epoch(),
+        );
+        req.body = json!({ "code": code }).to_string().into_bytes();
+        let resp = handle_request(state, &req);
+        let value: serde_json::Value =
+            serde_json::from_slice(&resp.body).unwrap_or(serde_json::Value::Null);
+        (resp.status, value)
+    }
+
+    /// Joiner device signature over the presence transcript for
+    /// `code`'s enrollment (canonical id = pairing code_hash).
+    fn presence_signature(
+        joiner: &TestIdentity,
+        nonce_hex: &str,
+        code: &str,
+        parent: &TestIdentity,
+    ) -> String {
+        let nonce_vec = hex_decode(nonce_hex).unwrap();
+        let nonce: [u8; 32] = nonce_vec.as_slice().try_into().unwrap();
+        let enrollment_id = pairing_code_hash(code);
+        let digest =
+            crate::identity::presence_digest(&nonce, &enrollment_id, &parent.device_pk);
+        hex_encode(&joiner.device.sign(&digest).to_bytes())
+    }
+
+    fn approve_as_parent_with_presence(
+        state: &ApiState,
+        code: &str,
+        approver: &TestIdentity,
+        target: &TestIdentity,
+        timestamp: u64,
+        nonce_hex: &str,
+        presence_sig_hex: &str,
+    ) -> Response {
+        let cert_hash: [u8; 32] = Sha256::digest(target.cert.encode_to_vec()).into();
+        let digest = crate::identity::enrollment_approval_digest(
+            &target.member_pk,
+            &target.device_pk,
+            &cert_hash,
+            timestamp,
+        );
+        let signature = approver.device.sign(&digest).to_bytes();
+        approve_with_body(
+            state,
+            json!({
+                "code": code,
+                "timestamp": timestamp,
+                "signature": hex_encode(&signature),
+                "approver_member_pubkey": hex_encode(&approver.member_pk),
+                "approver_device_pubkey": hex_encode(&approver.device_pk),
+                "presence_nonce": nonce_hex,
+                "presence_signature": presence_sig_hex,
+            }),
+        )
+    }
+
+    #[test]
+    fn presence_challenge_mint_by_parent_succeeds_and_stores_only_the_hash() {
+        let (state, founder, _recovery) = founder_and_state();
+        let now = now_epoch();
+        let newcomer = make_identity(21, 22, "phone", now);
+        let (status, begin) = enroll_begin(&state, &newcomer, "New Member");
+        assert_eq!(status, 200);
+        let code = begin["code"].as_str().unwrap().to_string();
+        let before = now_epoch();
+        let (status, body) = mint_presence_challenge(&state, &founder, &code);
+        let after = now_epoch();
+        assert_eq!(status, 200, "mint body: {body}");
+        let nonce = body["nonce"].as_str().unwrap().to_string();
+        assert_eq!(nonce.len(), 64);
+        assert!(nonce.chars().all(|c| c.is_ascii_hexdigit()));
+        let expires_at = body["expires_at"].as_u64().unwrap();
+        assert!(expires_at >= before + PRESENCE_CHALLENGE_TTL_SECONDS);
+        assert!(expires_at <= after + PRESENCE_CHALLENGE_TTL_SECONDS);
+        // Only the hash is stored, bound to this enrollment.
+        let store = state.store.lock().unwrap();
+        let record = store
+            .presence_challenge_get(&pairing_code_hash(&code))
+            .unwrap()
+            .expect("challenge stored");
+        let nonce_bytes = hex_decode(&nonce).unwrap();
+        let expected_hash: [u8; 32] = Sha256::digest(&nonce_bytes).into();
+        assert_eq!(record.nonce_hash, expected_hash);
+        assert_ne!(record.nonce_hash.to_vec(), nonce_bytes);
+        assert_eq!(record.status, "pending");
+        assert_eq!(record.expires_at, expires_at);
+        // A second mint replaces the first: one live challenge.
+        drop(store);
+        let (status, body2) = mint_presence_challenge(&state, &founder, &code);
+        assert_eq!(status, 200);
+        assert_ne!(body2["nonce"].as_str().unwrap(), nonce);
+        let store = state.store.lock().unwrap();
+        let record2 = store
+            .presence_challenge_get(&pairing_code_hash(&code))
+            .unwrap()
+            .unwrap();
+        let nonce2 = hex_decode(body2["nonce"].as_str().unwrap()).unwrap();
+        let hash2: [u8; 32] = Sha256::digest(&nonce2).into();
+        assert_eq!(record2.nonce_hash, hash2);
+    }
+
+    #[test]
+    fn presence_challenge_mint_by_non_parent_is_refused() {
+        let (state, _founder, _recovery) = founder_and_state();
+        let now = now_epoch();
+        let newcomer = make_identity(21, 22, "phone", now);
+        let (status, begin) = enroll_begin(&state, &newcomer, "New Member");
+        assert_eq!(status, 200);
+        let code = begin["code"].as_str().unwrap().to_string();
+        // Unauthenticated.
+        let mut bare = bare_request("POST", "/enroll/presence-challenge");
+        bare.body = json!({ "code": code }).to_string().into_bytes();
+        assert_eq!(handle_request(&state, &bare).status, 401);
+        // Correctly self-signed but never registered.
+        let stranger = make_identity(41, 42, "phone", now);
+        let (status, _body) = mint_presence_challenge(&state, &stranger, &code);
+        assert_eq!(status, 401);
+        // Registered but no device: not an enrolled parent.
+        {
+            let store = state.store.lock().unwrap();
+            store.user_register(&stranger.member_pk, "Stranger").unwrap();
+        }
+        let (status, body) = mint_presence_challenge(&state, &stranger, &code);
+        assert_eq!(status, 403, "mint body: {body}");
+        assert!(body["error"]
+            .as_str()
+            .unwrap()
+            .contains("Only enrolled parent members"));
+        // No challenge was created by any refused attempt.
+        let store = state.store.lock().unwrap();
+        store.presence_challenges_init().unwrap();
+        let count: i64 = store
+            .connection()
+            .query_row("SELECT COUNT(*) FROM presence_challenges", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(count, 0);
+    }
+
+    #[test]
+    fn approve_with_valid_presence_signature_succeeds_and_consumes_challenge() {
+        let (state, founder, _recovery) = founder_and_state();
+        let now = now_epoch();
+        let newcomer = make_identity(21, 22, "phone", now);
+        let (status, begin) = enroll_begin(&state, &newcomer, "New Member");
+        assert_eq!(status, 200);
+        let code = begin["code"].as_str().unwrap().to_string();
+        let (status, mint) = mint_presence_challenge(&state, &founder, &code);
+        assert_eq!(status, 200, "mint body: {mint}");
+        let nonce = mint["nonce"].as_str().unwrap().to_string();
+        let sig = presence_signature(&newcomer, &nonce, &code, &founder);
+        let resp = approve_as_parent_with_presence(
+            &state,
+            &code,
+            &founder,
+            &newcomer,
+            now_epoch(),
+            &nonce,
+            &sig,
+        );
+        assert_eq!(
+            resp.status, 200,
+            "approve body: {}",
+            String::from_utf8_lossy(&resp.body)
+        );
+        assert_eq!(enroll_status(&state, &code), "approved");
+        let store = state.store.lock().unwrap();
+        assert!(store.user_exists(&newcomer.member_pk));
+        let challenge = store
+            .presence_challenge_get(&pairing_code_hash(&code))
+            .unwrap()
+            .unwrap();
+        assert_eq!(challenge.status, "used");
+        assert!(challenge.used_at.is_some());
+    }
+
+    #[test]
+    fn approve_with_wrong_presence_signature_is_refused() {
+        let (state, founder, _recovery) = founder_and_state();
+        let now = now_epoch();
+        let newcomer = make_identity(21, 22, "phone", now);
+        let (status, begin) = enroll_begin(&state, &newcomer, "New Member");
+        assert_eq!(status, 200);
+        let code = begin["code"].as_str().unwrap().to_string();
+        let (status, mint) = mint_presence_challenge(&state, &founder, &code);
+        assert_eq!(status, 200);
+        let nonce = mint["nonce"].as_str().unwrap().to_string();
+        // Signed by the wrong key (the parent member key, not the
+        // joiner device key).
+        let nonce_bytes: [u8; 32] = hex_decode(&nonce)
+            .unwrap()
+            .as_slice()
+            .try_into()
+            .unwrap();
+        let digest = crate::identity::presence_digest(
+            &nonce_bytes,
+            &pairing_code_hash(&code),
+            &founder.device_pk,
+        );
+        let bad_sig = hex_encode(&founder.member.sign(&digest).to_bytes());
+        let resp = approve_as_parent_with_presence(
+            &state,
+            &code,
+            &founder,
+            &newcomer,
+            now_epoch(),
+            &nonce,
+            &bad_sig,
+        );
+        assert!((400..500).contains(&resp.status), "status {}", resp.status);
+        assert!(String::from_utf8_lossy(&resp.body).contains("presence"));
+        let store = state.store.lock().unwrap();
+        assert!(!store.user_exists(&newcomer.member_pk));
+        drop(store);
+        assert_eq!(enroll_status(&state, &code), "pending");
+    }
+
+    #[test]
+    fn approve_with_expired_presence_challenge_is_refused() {
+        let (state, founder, _recovery) = founder_and_state();
+        let now = now_epoch();
+        let newcomer = make_identity(21, 22, "phone", now);
+        let (status, begin) = enroll_begin(&state, &newcomer, "New Member");
+        assert_eq!(status, 200);
+        let code = begin["code"].as_str().unwrap().to_string();
+        let (status, mint) = mint_presence_challenge(&state, &founder, &code);
+        assert_eq!(status, 200);
+        let nonce = mint["nonce"].as_str().unwrap().to_string();
+        // Force the challenge past its 2-minute expiry.
+        {
+            let store = state.store.lock().unwrap();
+            store
+                .connection()
+                .execute("UPDATE presence_challenges SET expires_at = 1", [])
+                .unwrap();
+        }
+        let sig = presence_signature(&newcomer, &nonce, &code, &founder);
+        let resp = approve_as_parent_with_presence(
+            &state,
+            &code,
+            &founder,
+            &newcomer,
+            now_epoch(),
+            &nonce,
+            &sig,
+        );
+        assert!((400..500).contains(&resp.status), "status {}", resp.status);
+        assert!(String::from_utf8_lossy(&resp.body).contains("Presence challenge expired"));
+        let store = state.store.lock().unwrap();
+        assert!(!store.user_exists(&newcomer.member_pk));
+    }
+
+    #[test]
+    fn approve_with_reused_presence_challenge_is_refused() {
+        let (state, founder, _recovery) = founder_and_state();
+        let now = now_epoch();
+        let newcomer = make_identity(21, 22, "phone", now);
+        let (status, begin) = enroll_begin(&state, &newcomer, "New Member");
+        assert_eq!(status, 200);
+        let code = begin["code"].as_str().unwrap().to_string();
+        let (status, mint) = mint_presence_challenge(&state, &founder, &code);
+        assert_eq!(status, 200);
+        let nonce = mint["nonce"].as_str().unwrap().to_string();
+        let sig = presence_signature(&newcomer, &nonce, &code, &founder);
+        let resp = approve_as_parent_with_presence(
+            &state,
+            &code,
+            &founder,
+            &newcomer,
+            now_epoch(),
+            &nonce,
+            &sig,
+        );
+        assert_eq!(resp.status, 200);
+        // Replaying the identical presence proof approves nothing
+        // more: the challenge was consumed (and the pairing used).
+        let resp = approve_as_parent_with_presence(
+            &state,
+            &code,
+            &founder,
+            &newcomer,
+            now_epoch(),
+            &nonce,
+            &sig,
+        );
+        assert!((400..500).contains(&resp.status), "status {}", resp.status);
+        let store = state.store.lock().unwrap();
+        assert_eq!(
+            store
+                .presence_challenge_get(&pairing_code_hash(&code))
+                .unwrap()
+                .unwrap()
+                .status,
+            "used"
+        );
+        assert_eq!(store.enrollments_for_member(&newcomer.member_pk).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn approve_with_challenge_for_different_enrollment_is_refused() {
+        let (state, founder, _recovery) = founder_and_state();
+        let now = now_epoch();
+        let first = make_identity(21, 22, "phone", now);
+        let (status, begin) = enroll_begin(&state, &first, "First");
+        assert_eq!(status, 200);
+        let code_first = begin["code"].as_str().unwrap().to_string();
+        let second = make_identity(31, 32, "tablet", now);
+        let (status, begin) = enroll_begin(&state, &second, "Second");
+        assert_eq!(status, 200);
+        let code_second = begin["code"].as_str().unwrap().to_string();
+        // Challenge minted for the first enrollment only.
+        let (status, mint) = mint_presence_challenge(&state, &founder, &code_first);
+        assert_eq!(status, 200);
+        let nonce = mint["nonce"].as_str().unwrap().to_string();
+        let sig = presence_signature(&first, &nonce, &code_first, &founder);
+        // Presented to approve the second enrollment: refused.
+        let resp = approve_as_parent_with_presence(
+            &state,
+            &code_second,
+            &founder,
+            &second,
+            now_epoch(),
+            &nonce,
+            &sig,
+        );
+        assert!((400..500).contains(&resp.status), "status {}", resp.status);
+        let store = state.store.lock().unwrap();
+        assert!(!store.user_exists(&second.member_pk));
+        drop(store);
+        assert_eq!(enroll_status(&state, &code_second), "pending");
+        assert_eq!(enroll_status(&state, &code_first), "pending");
+    }
+
+    #[test]
+    fn approve_without_presence_fields_is_unchanged() {
+        let (state, founder, _recovery) = founder_and_state();
+        let now = now_epoch();
+        let newcomer = make_identity(21, 22, "phone", now);
+        let (status, begin) = enroll_begin(&state, &newcomer, "New Member");
+        assert_eq!(status, 200);
+        let code = begin["code"].as_str().unwrap().to_string();
+        // Even with a live challenge minted, a phase-1 approval
+        // carrying no presence fields still succeeds.
+        let (status, _mint) = mint_presence_challenge(&state, &founder, &code);
+        assert_eq!(status, 200);
+        let resp = approve_as_parent(&state, &code, &founder, &newcomer, now_epoch());
+        assert_eq!(
+            resp.status, 200,
+            "approve body: {}",
+            String::from_utf8_lossy(&resp.body)
+        );
         assert_eq!(enroll_status(&state, &code), "approved");
     }
 

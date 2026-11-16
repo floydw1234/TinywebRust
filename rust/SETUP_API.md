@@ -434,6 +434,76 @@ Already-used codes return `{"status": "approved"}` and expired codes
 return `{"status": "expired"}`, with no joiner details. A store
 failure returns HTTP 500 `{"error": "Internal error"}`.
 
+## POST /enroll/presence-challenge
+
+An enrolled parent member creates a Bluetooth presence challenge
+for a pending enrollment, so the approver can prove the joining
+device was physically nearby before approving. Signed: the request
+carries the parent's TWREQUEST headers (`X-User-Pubkey`,
+`X-Signature`, `X-Timestamp`, member key over
+`SHA256("TWREQUEST\0" || method || path || query || timestamp || pubkey)`),
+exactly like other signed endpoints.
+
+Only parent members may mint. A parent is an enrolled member in
+good standing, the same standing `POST /enroll/invite` and
+`POST /enroll/approve`'s parent path require — a registered member
+with at least one device on record.
+
+### Request
+
+```json
+{"code": "<pairing code from /enroll/begin>"}
+```
+
+- `code` (string, required): the pairing code naming the pending
+  enrollment. (`pairing_code` is accepted as an alias.)
+
+### Behaviour
+
+Creates a presence challenge: 32 random bytes, stored only as
+SHA-256 (table `presence_challenges`), bound to that enrollment,
+single-use, with a 2-minute expiry
+(`PRESENCE_CHALLENGE_TTL_SECONDS` = 120 seconds). One live
+challenge per enrollment: a new request replaces the old one, so
+the old nonce can no longer be used.
+
+The enrollment is bound by its canonical identifier,
+`enrollment_id_bytes` = the 32-byte `code_hash` — SHA-256 of the
+normalized (trimmed, lowercased) pairing-code ASCII bytes. This is
+the `pairing_codes` primary key and `PairingRecord.code_hash`; the
+plaintext pairing code is never stored, so it cannot be that
+identifier. The same `code_hash` is used in the presence
+transcript (see `POST /enroll/approve`).
+
+### Responses
+
+Success, HTTP 200:
+
+```json
+{"nonce": "<64 hex chars>", "expires_at": 1700000120}
+```
+
+- `nonce`: the 32-byte challenge nonce, hex-encoded (64 chars),
+  shown only here. The parent passes it (e.g. over Bluetooth) to
+  the joining device, which signs it (see below).
+- `expires_at`: epoch seconds; the challenge lives 120 seconds.
+
+Errors (all `{"error": ...}`):
+
+| HTTP | Message | Cause |
+| --- | --- | --- |
+| 400 | `Invalid JSON body` | Body is not valid JSON. |
+| 400 | `Missing pairing code` | `code` missing or not a string. |
+| 401 | `<auth reason>` | Missing/invalid/expired TWREQUEST headers, or an unregistered key. |
+| 403 | `Only enrolled parent members may create presence challenges` | Registered member with no device on record (not an enrolled parent member). |
+| 404 | `Unknown pairing code` | No pairing for this code. |
+| 400 | `Pairing code already used` | The pairing already completed. |
+| 400 | `Pairing code expired` | Pairing expired (at/after its `expires_at`). |
+| 500 | `Internal error` | Store failure or randomness failure. |
+
+Wrong-method requests return HTTP 405
+`{"error": "Method Not Allowed"}`.
+
 ## POST /enroll/approve
 
 An approver completes a pairing. Unauthenticated at the transport
@@ -466,6 +536,17 @@ certificate stored, `enrollments` audit row, pairing marked used).
     `recovery_pubkey`. The signature is by `approver_device_pubkey`.
   - **Recovery path:** `recovery_pubkey` (hex, 32 bytes), and neither
     approver field. The signature is by the recovery key.
+- `presence_nonce` (string, optional): hex, exactly 32 bytes — the
+  hex echo of the nonce issued by
+  `POST /enroll/presence-challenge` for this enrollment.
+- `presence_signature` (string, optional): hex, exactly 64 bytes —
+  Ed25519 by the **joiner device key** over the presence transcript
+  (below). When `presence_signature` is present, the node verifies
+  the presence proof before approving (see "Presence proof");
+  when neither presence field is present, approval works exactly
+  as before (phase-1 compatibility). If either presence field is
+  present, both must be present and valid. Presence proofs are
+  only valid on the parent path.
 
 The approval digest is:
 
@@ -478,6 +559,42 @@ where `member_pubkey`/`device_pubkey` are the **joining** member and
 device keys, and `cert_hash` is the SHA-256 of the joining device's
 serialized certificate as defined above. The server takes all three
 from the stored pairing record, never from the request body.
+
+### Presence proof
+
+When `presence_signature` is present, before approving the node
+MUST verify all of the following; any failure is a clear 4xx, no
+approval happens, and the failure is never silent:
+
+1. A live (unexpired, unused) challenge exists for this enrollment
+   whose stored SHA-256 matches `presence_nonce`.
+2. The signature verifies under the **joiner device public key**
+   over the presence transcript:
+
+   ```
+   SHA256("TWPRESENCE\0" || nonce_bytes || enrollment_id_bytes
+          || parent_device_pubkey_bytes)
+   ```
+
+   - `nonce_bytes`: the raw 32 bytes of `presence_nonce` (hex
+     decoded).
+   - `enrollment_id_bytes`: the enrollment/pairing identifier as
+     this codebase canonically represents it — the 32-byte
+     `code_hash`, i.e. SHA-256 of the normalized (trimmed,
+     lowercased) pairing-code ASCII bytes, the `pairing_codes`
+     primary key (`PairingRecord.code_hash`). Chosen because the
+     plaintext pairing code is never stored, so `code_hash` is
+     the only enrollment identifier the node persists.
+   - `parent_device_pubkey_bytes`: the 32-byte
+     `approver_device_pubkey` (parent path only).
+
+   The Ed25519 signature is over that 32-byte SHA-256 digest,
+   exactly as with the other domain-separated digests in this API.
+
+On success the challenge is consumed (marked used) so it cannot
+be reused, and approval proceeds. Approvals without the presence
+fields keep working exactly as before; invite-code behaviour is
+unchanged.
 
 ### Approver-standing checks
 
@@ -537,5 +654,13 @@ Errors (all `{"error": ...}`):
 | 403 | `Approver device not trusted` | Parent path: approver device not currently trusted. |
 | 403 | `Unknown recovery key` | Recovery path: key not a registered approver. |
 | 401 | `Invalid approval signature` | Signature does not verify. |
+| 400 | `Missing or invalid presence_nonce` | A presence field is present but `presence_nonce` is missing, non-hex, or not 32 bytes. |
+| 400 | `Missing or invalid presence_signature` | A presence field is present but `presence_signature` is missing, non-hex, or not 64 bytes. |
+| 400 | `Presence proof requires a parent approver` | Presence fields present on the recovery path. |
+| 400 | `No live presence challenge` | No challenge was minted for this enrollment. |
+| 400 | `Presence challenge already used` | The challenge was already consumed. |
+| 400 | `Presence challenge expired` | Challenge at/past its 2-minute expiry. |
+| 400 | `Presence nonce mismatch` | `presence_nonce` does not match the live challenge for this enrollment (includes a challenge issued for a different enrollment). |
+| 401 | `Invalid presence signature` | Presence signature does not verify under the joiner device key. |
 | 400 | `Enrollment could not be completed` | Stored certificate fails re-verification at completion, or another completion failure. |
 | 500 | `Internal error` | Store failure. |

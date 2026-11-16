@@ -342,6 +342,60 @@ pub fn enrollment_approval_digest(
     hasher.finalize().into()
 }
 
+/// Domain separator for the presence-proof signing digest.
+pub const PRESENCE_DOMAIN: &[u8] = b"TWPRESENCE\0";
+
+/// Signing digest for a Bluetooth presence proof:
+/// `SHA256("TWPRESENCE\0" || nonce_bytes || enrollment_id_bytes
+/// || parent_device_pubkey_bytes)`.
+///
+/// `nonce_bytes` is the raw 32-byte challenge nonce (not hex).
+/// `enrollment_id_bytes` is the enrollment/pairing identifier as
+/// this codebase canonically represents it: the 32-byte
+/// `code_hash` — `SHA256` of the normalized (trimmed, lowercased)
+/// pairing-code ASCII bytes — which is the `pairing_codes` primary
+/// key and `PairingRecord::code_hash`. The plaintext pairing code
+/// itself is never stored, so it cannot be the stored identifier.
+/// `parent_device_pubkey_bytes` is the approving parent's device
+/// public key (32 bytes). The joiner *device* key signs this
+/// digest, proving that device was physically present when the
+/// parent approved.
+pub fn presence_digest(
+    nonce_bytes: &[u8; 32],
+    enrollment_id_bytes: &[u8; 32],
+    parent_device_pubkey: &[u8; SIGN_PUBKEY_SIZE],
+) -> [u8; 32] {
+    let mut hasher = Sha256::new();
+    hasher.update(PRESENCE_DOMAIN);
+    hasher.update(nonce_bytes);
+    hasher.update(enrollment_id_bytes);
+    hasher.update(parent_device_pubkey);
+    hasher.finalize().into()
+}
+
+/// Verify a presence proof signed by the joiner device key over
+/// [`presence_digest`]. Every rejection is logged.
+pub fn verify_presence_proof(
+    joiner_device_pubkey: &[u8; SIGN_PUBKEY_SIZE],
+    nonce_bytes: &[u8; 32],
+    enrollment_id_bytes: &[u8; 32],
+    parent_device_pubkey: &[u8; SIGN_PUBKEY_SIZE],
+    signature: &[u8],
+) -> Result<()> {
+    let digest = presence_digest(nonce_bytes, enrollment_id_bytes, parent_device_pubkey);
+    match verify_signature(joiner_device_pubkey, &digest, signature) {
+        Ok(()) => Ok(()),
+        Err(e) => {
+            eprintln!(
+                "identity: rejected presence proof joiner_device={} parent_device={}: {e}",
+                hex(joiner_device_pubkey),
+                hex(parent_device_pubkey)
+            );
+            Err(e)
+        }
+    }
+}
+
 /// Verify an enrollment approval signed by `signer_pubkey` (an
 /// approving parent's device key, or the household recovery key)
 /// over [`enrollment_approval_digest`]. Every rejection is logged
