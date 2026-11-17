@@ -624,30 +624,6 @@ pub struct PairingRecord {
     pub used_at: Option<u64>,
 }
 
-/// One row of the `invite_codes` table: a single-use invite
-/// minted by an enrolled parent member. Like pairing codes,
-/// only the SHA-256 of the code is stored, so a database leak
-/// does not leak usable invites. An invite is created by
-/// `POST /enroll/invite`, consumed exactly once by a
-/// `POST /enroll/begin` carrying it, and otherwise dies at
-/// `expires_at` (24 hours after minting).
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct InviteRecord {
-    /// SHA-256 of the invite code (the lookup key).
-    pub code_hash: [u8; 32],
-    /// Member key of the parent who minted the invite.
-    pub minter_member_pubkey: [u8; PUBKEY_SIZE],
-    /// `pending`, `used`, or `expired`.
-    pub status: String,
-    /// Invite creation time (epoch seconds).
-    pub created_at: u64,
-    /// Invite expiry (epoch seconds); begins at or after this
-    /// instant are rejected.
-    pub expires_at: u64,
-    /// When the invite was consumed, if it was.
-    pub used_at: Option<u64>,
-}
-
 /// One row of the `presence_challenges` table: a single-use
 /// Bluetooth presence challenge bound to one pending enrollment.
 /// The enrollment is identified by its canonical id — the pairing
@@ -852,7 +828,6 @@ const CREATE_IDX_PEERS_PUBKEY: &str =
 const CREATE_NODE_TRUST: &str = "CREATE TABLE IF NOT EXISTS node_trust ( node_pubkey BLOB PRIMARY KEY, hostname TEXT, trusted_at INTEGER NOT NULL, source TEXT NOT NULL DEFAULT '');";
 const CREATE_DEVICES: &str = "CREATE TABLE IF NOT EXISTS devices ( member_pubkey BLOB NOT NULL, device_pubkey BLOB NOT NULL, label TEXT NOT NULL DEFAULT '', cert BLOB NOT NULL, cert_hash BLOB NOT NULL, status TEXT NOT NULL DEFAULT 'active', issued_at INTEGER NOT NULL DEFAULT 0, expires_at INTEGER NOT NULL DEFAULT 0, revoked_at INTEGER, created_at INTEGER NOT NULL DEFAULT (strftime('%s','now')), updated_at INTEGER NOT NULL DEFAULT (strftime('%s','now')), PRIMARY KEY (member_pubkey, device_pubkey));";
 const CREATE_PAIRING_CODES: &str = "CREATE TABLE IF NOT EXISTS pairing_codes ( code_hash BLOB PRIMARY KEY, member_pubkey BLOB NOT NULL, device_pubkey BLOB NOT NULL, display_name TEXT NOT NULL DEFAULT '', cert BLOB NOT NULL, cert_hash BLOB NOT NULL, status TEXT NOT NULL DEFAULT 'pending', created_at INTEGER NOT NULL, expires_at INTEGER NOT NULL, used_at INTEGER);";
-const CREATE_INVITE_CODES: &str = "CREATE TABLE IF NOT EXISTS invite_codes ( code_hash BLOB PRIMARY KEY, minter_member_pubkey BLOB NOT NULL, status TEXT NOT NULL DEFAULT 'pending', created_at INTEGER NOT NULL, expires_at INTEGER NOT NULL, used_at INTEGER);";
 const CREATE_PRESENCE_CHALLENGES: &str = "CREATE TABLE IF NOT EXISTS presence_challenges ( code_hash BLOB PRIMARY KEY, nonce_hash BLOB NOT NULL, status TEXT NOT NULL DEFAULT 'pending', created_at INTEGER NOT NULL, expires_at INTEGER NOT NULL, used_at INTEGER);";
 const CREATE_ENROLLMENTS: &str = "CREATE TABLE IF NOT EXISTS enrollments ( id INTEGER PRIMARY KEY AUTOINCREMENT, member_pubkey BLOB NOT NULL, device_pubkey BLOB NOT NULL, cert_hash BLOB NOT NULL, approver_kind TEXT NOT NULL, approver_member_pubkey BLOB, approver_device_pubkey BLOB, recovery_pubkey BLOB, approval_signature BLOB NOT NULL, approval_timestamp INTEGER NOT NULL DEFAULT 0, created_at INTEGER NOT NULL);";
 const CREATE_RECOVERY_APPROVERS: &str = "CREATE TABLE IF NOT EXISTS recovery_approvers ( recovery_pubkey BLOB PRIMARY KEY, label TEXT NOT NULL DEFAULT '', created_at INTEGER NOT NULL);";
@@ -2491,57 +2466,6 @@ impl Store {
         Ok(changed > 0)
     }
 
-    /// Create the `invite_codes` table if needed (lazy, like
-    /// [`Store::pairings_init`]).
-    pub fn invites_init(&self) -> Result<()> {
-        self.conn.execute_batch(CREATE_INVITE_CODES)?;
-        Ok(())
-    }
-
-    /// Mint a single-use invite for `minter` (the store half of
-    /// `POST /enroll/invite`). `code_hash` is the SHA-256 of the
-    /// code shown once to the parent; the code itself is never
-    /// stored.
-    pub fn invite_create(
-        &self,
-        code_hash: &[u8; 32],
-        minter_member_pubkey: &[u8; PUBKEY_SIZE],
-        now: u64,
-        expires_at: u64,
-    ) -> Result<()> {
-        self.invites_init()?;
-        self.conn.execute(
-            "INSERT INTO invite_codes (code_hash, minter_member_pubkey, status, created_at, expires_at, used_at) VALUES (?, ?, 'pending', ?, ?, NULL)",
-            params![&code_hash[..], &minter_member_pubkey[..], now as i64, expires_at as i64],
-        )?;
-        Ok(())
-    }
-
-    /// The invite recorded for a code hash, `Ok(None)` when the
-    /// code is unknown.
-    pub fn invite_get(&self, code_hash: &[u8; 32]) -> Result<Option<InviteRecord>> {
-        self.invites_init()?;
-        let mut stmt = self.conn.prepare(
-            "SELECT code_hash, minter_member_pubkey, status, created_at, expires_at, used_at FROM invite_codes WHERE code_hash = ?",
-        )?;
-        let mut rows = stmt.query(params![&code_hash[..]])?;
-        match rows.next()? {
-            Some(row) => Ok(Some(invite_from_row(row)?)),
-            None => Ok(None),
-        }
-    }
-
-    /// Mark a still-pending invite expired. Returns whether a
-    /// row changed.
-    pub fn invite_mark_expired(&self, code_hash: &[u8; 32]) -> Result<bool> {
-        self.invites_init()?;
-        let changed = self.conn.execute(
-            "UPDATE invite_codes SET status='expired' WHERE code_hash = ? AND status = 'pending'",
-            params![&code_hash[..]],
-        )?;
-        Ok(changed > 0)
-    }
-
     /// Create the `presence_challenges` table if needed.
     pub fn presence_challenges_init(&self) -> Result<()> {
         self.conn.execute_batch(CREATE_PRESENCE_CHALLENGES)?;
@@ -2601,19 +2525,6 @@ impl Store {
         self.presence_challenges_init()?;
         let changed = self.conn.execute(
             "UPDATE presence_challenges SET status='used', used_at = ? WHERE code_hash = ? AND status = 'pending'",
-            params![now as i64, &code_hash[..]],
-        )?;
-        Ok(changed > 0)
-    }
-
-    /// Consume a still-pending invite. Returns whether a row
-    /// changed, so a code is consumed at most once however many
-    /// begins race (callers hold the API store lock, but the
-    /// conditional update keeps the guarantee at this layer too).
-    pub fn invite_consume(&self, code_hash: &[u8; 32], now: u64) -> Result<bool> {
-        self.invites_init()?;
-        let changed = self.conn.execute(
-            "UPDATE invite_codes SET status='used', used_at = ? WHERE code_hash = ? AND status = 'pending'",
             params![now as i64, &code_hash[..]],
         )?;
         Ok(changed > 0)
@@ -3995,19 +3906,6 @@ fn presence_challenge_from_row(
     Ok(PresenceChallengeRecord {
         code_hash: blob_to_array(&code_blob),
         nonce_hash: blob_to_array(&nonce_blob),
-        status: row.get(2)?,
-        created_at: row.get::<_, i64>(3)? as u64,
-        expires_at: row.get::<_, i64>(4)? as u64,
-        used_at: row.get::<_, Option<i64>>(5)?.map(|v| v as u64),
-    })
-}
-
-fn invite_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<InviteRecord> {
-    let code_blob: Vec<u8> = row.get(0)?;
-    let minter_blob: Vec<u8> = row.get(1)?;
-    Ok(InviteRecord {
-        code_hash: blob_to_array(&code_blob),
-        minter_member_pubkey: blob_to_array(&minter_blob),
         status: row.get(2)?,
         created_at: row.get::<_, i64>(3)? as u64,
         expires_at: row.get::<_, i64>(4)? as u64,

@@ -183,57 +183,12 @@ cert_hash = SHA256(serialized DeviceCertificate bytes)
 The hex form of those same serialized bytes is the `device_cert`
 request field of both `POST /setup/founder` and `POST /enroll/begin`.
 
-## POST /enroll/invite
-
-An enrolled parent member mints a single-use invite code that a
-joining member can redeem for immediate approval, so joining can
-happen from a QR code the parent shows. Signed: the request
-carries the parent's TWREQUEST headers (`X-User-Pubkey`,
-`X-Signature`, `X-Timestamp`, member key over
-`SHA256("TWREQUEST\0" || method || path || query || timestamp || pubkey)`),
-exactly like other signed endpoints. No request body is required.
-
-Only parent members may mint. This codebase has no separate
-parent role column: a parent approver is an enrolled member in
-good standing, the same standing `POST /enroll/approve`'s parent
-path and `GET /enroll/pending` require — a registered member
-with at least one device on record. The founding member
-qualifies as the enrolled founding parent.
-
-### Responses
-
-Success, HTTP 200:
-
-```json
-{"code": "<32 hex chars>", "expires_at": 1700086400}
-```
-
-- `code`: the invite code, 16 random bytes hex-encoded (32
-  chars, the same strength as pairing codes), shown once here
-  for the parent to display as a QR. Only SHA-256 of the code
-  is stored server-side (`invite_codes` table).
-- `expires_at`: epoch seconds; the invite lives 10 minutes
-  (`INVITE_CODE_TTL_SECONDS`, 86400 seconds).
-
-Errors (all `{"error": ...}`):
-
-| HTTP | Message | Cause |
-| --- | --- | --- |
-| 401 | `<auth reason>` (e.g. `Missing X-User-Pubkey header`, `Invalid signature`, `User not registered`) | Missing/invalid/expired TWREQUEST headers, or an unregistered key. |
-| 403 | `Only enrolled parent members may mint invites` | Registered member with no device on record (not an enrolled parent member). |
-| 500 | `Internal error` | Store failure or randomness failure. |
-
-Wrong-method requests return HTTP 405
-`{"error": "Method Not Allowed"}`.
-
 ## POST /enroll/begin
 
 The joining device opens a pairing. Unauthenticated by design: the
 device has no credentials yet, the pairing code it gets back is the
-capability, and nothing is enrolled until an approver signs (see
-`POST /enroll/approve`) — unless the request carries a valid
-`invite_code` (see `POST /enroll/invite`), in which case the
-enrollment is created already approved.
+capability, and nothing is enrolled until an approver signs with
+a valid presence proof (see `POST /enroll/approve`).
 
 ### Request
 
@@ -242,8 +197,7 @@ enrollment is created already approved.
   "member_pubkey": "<64 hex chars>",
   "device_pubkey": "<64 hex chars>",
   "display_name": "New Member",
-  "device_cert": "<hex of serialized DeviceCertificate>",
-  "invite_code": "<32 hex chars>"
+  "device_cert": "<hex of serialized DeviceCertificate>"
 }
 ```
 
@@ -255,14 +209,6 @@ enrollment is created already approved.
 - `device_cert`: hex of the serialized member-signed
   `DeviceCertificate`. Required. Its `member_pubkey`/`device_pubkey`
   must equal the request's.
-- `invite_code`: string, optional. An invite code minted by
-  `POST /enroll/invite`. Matched case-insensitively (surrounding
-  whitespace ignored), via its SHA-256. When absent or `null`,
-  behavior is exactly the pre-invite flow below. When present it
-  must be a valid, unexpired, unused invite: an invalid, expired,
-  or used code fails the whole begin call with a 4xx (see the
-  error table) and creates nothing — it never falls back silently
-  to a pending pairing.
 
 ### Responses
 
@@ -285,19 +231,7 @@ Success, HTTP 200:
 - `expires_at`: epoch seconds; the pairing lives 600 seconds
   (`PAIRING_CODE_TTL_SECONDS`). Opening a new pairing for the same
   (member, device) pair expires any earlier still-pending one.
-- `status`: `"pending"` in the ordinary flow. With a valid
-  `invite_code`, the same 200 response instead has
-  `"status": "approved"`: the pairing was created and completed
-  in this one call, the invite was consumed (single-use), and
-  the enrollment audit row records `approver_kind = "parent"`
-  with `approver_member_pubkey` = the minting parent (no device
-  approval signature is stored — the signed mint was the
-  authorization — so `approver_device_pubkey` is NULL and
-  `approval_signature` is empty, with `approval_timestamp` =
-  the begin time). `GET /enroll/status?code=<pairing code>`
-  then reports `"approved"` immediately, and the rest of the
-  joiner flow proceeds exactly as for a parent-approved
-  enrollment.
+- `status`: `"pending"`.
 
 Errors (all `{"error": ...}`):
 
@@ -312,10 +246,6 @@ Errors (all `{"error": ...}`):
 | 400 | `Device certificate does not match member/device pubkey` | Certificate names different keys. |
 | 400 | `Device already enrolled` | This (member, device) pair is already trusted. |
 | 400 | `Device certificate rejected` | Signature/expiry verification failed when storing the pairing. |
-| 400 | `Invalid invite code` | `invite_code` present but not a non-empty string, or no invite for that code. |
-| 400 | `Invite code already used` | `invite_code` was already consumed by an earlier begin. |
-| 400 | `Invite code expired` | `invite_code` at/past its 10-minute expiry (marked expired on this read). |
-| 400 | `Enrollment could not be completed` | Invite was valid but completing the enrollment failed (e.g. certificate re-verification at completion). The invite is not consumed. |
 | 500 | `Internal error` | Store failure. |
 
 ## GET /enroll/status
@@ -445,8 +375,8 @@ carries the parent's TWREQUEST headers (`X-User-Pubkey`,
 exactly like other signed endpoints.
 
 Only parent members may mint. A parent is an enrolled member in
-good standing, the same standing `POST /enroll/invite` and
-`POST /enroll/approve`'s parent path require — a registered member
+good standing, the same standing
+`POST /enroll/approve`'s parent path requires — a registered member
 with at least one device on record.
 
 ### Request
@@ -520,7 +450,9 @@ certificate stored, `enrollments` audit row, pairing marked used).
   "timestamp": 1700000000,
   "signature": "<128 hex chars>",
   "approver_member_pubkey": "<64 hex chars>",
-  "approver_device_pubkey": "<64 hex chars>"
+  "approver_device_pubkey": "<64 hex chars>",
+  "presence_nonce": "<64 hex chars>",
+  "presence_signature": "<128 hex chars>"
 }
 ```
 
@@ -536,17 +468,15 @@ certificate stored, `enrollments` audit row, pairing marked used).
     `recovery_pubkey`. The signature is by `approver_device_pubkey`.
   - **Recovery path:** `recovery_pubkey` (hex, 32 bytes), and neither
     approver field. The signature is by the recovery key.
-- `presence_nonce` (string, optional): hex, exactly 32 bytes — the
+- `presence_nonce` (string, required): hex, exactly 32 bytes — the
   hex echo of the nonce issued by
   `POST /enroll/presence-challenge` for this enrollment.
-- `presence_signature` (string, optional): hex, exactly 64 bytes —
+- `presence_signature` (string, required): hex, exactly 64 bytes —
   Ed25519 by the **joiner device key** over the presence transcript
-  (below). When `presence_signature` is present, the node verifies
-  the presence proof before approving (see "Presence proof");
-  when neither presence field is present, approval works exactly
-  as before (phase-1 compatibility). If either presence field is
-  present, both must be present and valid. Presence proofs are
-  only valid on the parent path.
+  (below). The node verifies the presence proof before approving
+  (see "Presence proof"); an approval carrying neither field, or
+  only one of them, is rejected. Presence proofs are only valid
+  on the parent path.
 
 The approval digest is:
 
@@ -562,9 +492,10 @@ from the stored pairing record, never from the request body.
 
 ### Presence proof
 
-When `presence_signature` is present, before approving the node
-MUST verify all of the following; any failure is a clear 4xx, no
-approval happens, and the failure is never silent:
+Before approving, the node MUST verify all of the following;
+any failure is a clear 4xx, no approval happens, and the failure
+is never silent. An approval with no presence fields at all is
+rejected with `Missing presence proof`:
 
 1. A live (unexpired, unused) challenge exists for this enrollment
    whose stored SHA-256 matches `presence_nonce`.
@@ -592,9 +523,7 @@ approval happens, and the failure is never silent:
    exactly as with the other domain-separated digests in this API.
 
 On success the challenge is consumed (marked used) so it cannot
-be reused, and approval proceeds. Approvals without the presence
-fields keep working exactly as before; invite-code behaviour is
-unchanged.
+be reused, and approval proceeds.
 
 ### Approver-standing checks
 
@@ -654,6 +583,7 @@ Errors (all `{"error": ...}`):
 | 403 | `Approver device not trusted` | Parent path: approver device not currently trusted. |
 | 403 | `Unknown recovery key` | Recovery path: key not a registered approver. |
 | 401 | `Invalid approval signature` | Signature does not verify. |
+| 400 | `Missing presence proof` | Neither `presence_nonce` nor `presence_signature` is present. |
 | 400 | `Missing or invalid presence_nonce` | A presence field is present but `presence_nonce` is missing, non-hex, or not 32 bytes. |
 | 400 | `Missing or invalid presence_signature` | A presence field is present but `presence_signature` is missing, non-hex, or not 64 bytes. |
 | 400 | `Presence proof requires a parent approver` | Presence fields present on the recovery path. |

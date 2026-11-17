@@ -487,8 +487,6 @@ pub enum Route {
     EnrollStatus,
     /// `GET /enroll/pending` — signed approver lookup by pairing code.
     EnrollPending,
-    /// `POST /enroll/invite` — signed parent-minted single-use invite.
-    EnrollInvite,
     /// `POST /enroll/presence-challenge` — signed parent-minted
     /// single-use Bluetooth presence challenge for a pending
     /// enrollment.
@@ -544,7 +542,6 @@ pub fn route(path: &str) -> Route {
         "/enroll/approve" => Route::EnrollApprove,
         "/enroll/status" => Route::EnrollStatus,
         "/enroll/pending" => Route::EnrollPending,
-        "/enroll/invite" => Route::EnrollInvite,
         "/enroll/presence-challenge" => Route::EnrollPresenceChallenge,
         "/setup/founder" => Route::SetupFounder,
         "/setup/status" => Route::SetupStatus,
@@ -610,7 +607,7 @@ pub fn route(path: &str) -> Route {
 fn allowed_methods_for(path: &str) -> &'static str {
     match path {
         "/messages/submit" | "/gossip/message" | "/location/update" | "/enroll/begin"
-        | "/enroll/approve" | "/enroll/invite" | "/enroll/presence-challenge"
+        | "/enroll/approve" | "/enroll/presence-challenge"
         | "/setup/founder" | "/devices/revoke"
         | "/content/submit" => {
             "POST, OPTIONS"
@@ -988,10 +985,6 @@ pub fn handle_request(state: &ApiState, request: &Request) -> Response {
         },
         Route::EnrollPending => match request.method.as_str() {
             "GET" => handle_enroll_pending(state, request),
-            _ => Response::json_error(405, "Method Not Allowed"),
-        },
-        Route::EnrollInvite => match request.method.as_str() {
-            "POST" => handle_enroll_invite(state, request),
             _ => Response::json_error(405, "Method Not Allowed"),
         },
         Route::EnrollPresenceChallenge => match request.method.as_str() {
@@ -1671,9 +1664,6 @@ pub const PAIRING_CODE_TTL_SECONDS: u64 = 600;
 /// link/QR the joining device shows the parent.
 pub const PAIRING_CODE_BYTES: usize = 16;
 
-/// Invite code lifetime: single-use, 24 hours.
-pub const INVITE_CODE_TTL_SECONDS: u64 = 10 * 60;
-
 /// Presence challenge lifetime: single-use, 2 minutes.
 pub const PRESENCE_CHALLENGE_TTL_SECONDS: u64 = 120;
 /// Presence nonce entropy: 32 random bytes.
@@ -1719,11 +1709,8 @@ fn enroll_reject(context: &str, reason: &str) {
 /// made locally — its member key never leaves the device).
 /// Replies `{status:"pending", code, expires_at, ...}`; the
 /// device shows the code to the parent (typed or as a QR/link).
-/// With a valid `invite_code` (see [`handle_enroll_invite`]) the
-/// pairing is instead completed immediately as a parent approval
-/// by the minting parent, the invite is consumed, and the reply
-/// status is `"approved"`; an invalid, expired, or used invite
-/// fails the whole call with a 4xx and creates nothing.
+/// Nothing is enrolled until a parent approves with a valid
+/// Bluetooth presence proof (see [`handle_enroll_approve`]).
 fn handle_enroll_begin(state: &ApiState, request: &Request) -> Response {
     let now = now_epoch();
     let Some(body) = json_body(request) else {
@@ -1794,44 +1781,6 @@ fn handle_enroll_begin(state: &ApiState, request: &Request) -> Response {
             return Response::json_error(500, "Internal error");
         }
     }
-    // Optional invite: when present it must be a valid, unexpired,
-    // unused invite, validated before anything is created so a bad
-    // invite fails the whole call and consumes/creates nothing.
-    let invite: Option<([u8; PUBKEY_SIZE], [u8; PUBKEY_SIZE])> =
-        match body.get("invite_code") {
-            None | Some(serde_json::Value::Null) => None,
-            Some(value) => {
-                let Some(invite_code) = value.as_str().map(|s| s.trim()).filter(|s| !s.is_empty())
-                else {
-                    enroll_reject(&context, "invite_code is not a non-empty string");
-                    return Response::json_error(400, "Invalid invite code");
-                };
-                let invite_hash = pairing_code_hash(invite_code);
-                let record = match store.invite_get(&invite_hash) {
-                    Ok(Some(r)) => r,
-                    Ok(None) => {
-                        enroll_reject(&context, "unknown invite code");
-                        return Response::json_error(400, "Invalid invite code");
-                    }
-                    Err(e) => {
-                        enroll_reject(&context, &format!("store error loading invite: {e}"));
-                        return Response::json_error(500, "Internal error");
-                    }
-                };
-                if record.status == "used" {
-                    enroll_reject(&context, "invite code already used");
-                    return Response::json_error(400, "Invite code already used");
-                }
-                if record.status == "expired" || now >= record.expires_at {
-                    if record.status == "pending" {
-                        let _ = store.invite_mark_expired(&invite_hash);
-                    }
-                    enroll_reject(&context, "invite code expired");
-                    return Response::json_error(400, "Invite code expired");
-                }
-                Some((record.minter_member_pubkey, invite_hash))
-            }
-        };
     let Some((code, code_hash)) = generate_pairing_code() else {
         return Response::json_error(500, "Internal error");
     };
@@ -1842,133 +1791,25 @@ fn handle_enroll_begin(state: &ApiState, request: &Request) -> Response {
         enroll_reject(&context, &format!("pairing not created: {e}"));
         return Response::json_error(400, "Device certificate rejected");
     }
-    let Some((minter, invite_hash)) = invite else {
-        return Response::json(
-            200,
-            json!({
-                "status": "pending",
-                "code": code,
-                "expires_at": expires_at,
-                "member_pubkey": hex_encode(&member_pubkey),
-                "device_pubkey": hex_encode(&device_pubkey),
-            })
-            .to_string(),
-        );
-    };
-    // Invite path: complete the pairing at once as a parent
-    // approval by the minting parent. The mint itself was the
-    // parent's signed authorization, so there is no device
-    // approval signature to store (empty, like the founder row);
-    // the approver member is the minter.
-    let approval = crate::store::PairingApproval {
-        approver_kind: "parent".to_string(),
-        approver_member_pubkey: Some(minter),
-        approver_device_pubkey: None,
-        recovery_pubkey: None,
-        approval_signature: Vec::new(),
-        approval_timestamp: now,
-    };
-    match store.pairing_complete(&code_hash, &approval, now) {
-        Ok(crate::store::PairingCompleteOutcome::Completed) => {
-            match store.invite_consume(&invite_hash, now) {
-                Ok(true) => {}
-                Ok(false) => {
-                    enroll_reject(&context, "invite was not pending at consumption");
-                }
-                Err(e) => {
-                    enroll_reject(&context, &format!("store error consuming invite: {e}"));
-                }
-            }
-            Response::json(
-                200,
-                json!({
-                    "status": "approved",
-                    "code": code,
-                    "expires_at": expires_at,
-                    "member_pubkey": hex_encode(&member_pubkey),
-                    "device_pubkey": hex_encode(&device_pubkey),
-                })
-                .to_string(),
-            )
-        }
-        Ok(crate::store::PairingCompleteOutcome::AlreadyUsed) => {
-            enroll_reject(&context, "pairing already used before invite completion");
-            Response::json_error(400, "Pairing code already used")
-        }
-        Ok(crate::store::PairingCompleteOutcome::Expired) => {
-            enroll_reject(&context, "pairing expired before invite completion");
-            Response::json_error(400, "Pairing code expired")
-        }
-        Ok(crate::store::PairingCompleteOutcome::UnknownCode) => {
-            enroll_reject(&context, "pairing vanished before invite completion");
-            Response::json_error(404, "Unknown pairing code")
-        }
-        Err(e) => {
-            enroll_reject(&context, &format!("invite enrollment completion failed: {e}"));
-            Response::json_error(400, "Enrollment could not be completed")
-        }
-    }
-}
-
-/// `POST /enroll/invite` — an enrolled parent member mints a
-/// single-use invite code for a joining member. Signed
-/// (TWREQUEST, member key, exactly like other authenticated
-/// endpoints) and restricted to parent members: this codebase
-/// has no separate parent role — a "parent" approver is an
-/// enrolled member in good standing, the same standing
-/// `POST /enroll/approve`'s parent path and
-/// `GET /enroll/pending` require (registered with at least one
-/// device on record; the founder qualifies as the enrolled
-/// founding parent). The plaintext code is returned exactly
-/// once, here; only its SHA-256 is stored, like pairing codes.
-/// Replies `{"code": ..., "expires_at": ...}` with a 24-hour
-/// expiry. The parent shows the code as a QR; the joiner
-/// presents it as `invite_code` to `POST /enroll/begin`.
-fn handle_enroll_invite(state: &ApiState, request: &Request) -> Response {
-    let now = now_epoch();
-    let store = state.store.lock().unwrap();
-    let requester = match validate_request_auth(request, &store) {
-        Ok(k) => k,
-        Err(e) => {
-            enroll_reject("invite", &format!("unauthenticated mint: {}", e.error_string()));
-            return Response::json_error(401, e.error_string());
-        }
-    };
-    if !is_enrolled(&store, &requester) {
-        enroll_reject(
-            "invite",
-            &format!(
-                "{} is not an enrolled parent member",
-                hex_encode(&requester)
-            ),
-        );
-        return Response::json_error(403, "Only enrolled parent members may mint invites");
-    }
-    let Some((code, code_hash)) = generate_pairing_code() else {
-        return Response::json_error(500, "Internal error");
-    };
-    let expires_at = now + INVITE_CODE_TTL_SECONDS;
-    match store.invite_create(&code_hash, &requester, now, expires_at) {
-        Ok(()) => Response::json(
-            200,
-            json!({
-                "code": code,
-                "expires_at": expires_at,
-            })
-            .to_string(),
-        ),
-        Err(e) => {
-            enroll_reject("invite", &format!("store error minting invite: {e}"));
-            Response::json_error(500, "Internal error")
-        }
-    }
+    Response::json(
+        200,
+        json!({
+            "status": "pending",
+            "code": code,
+            "expires_at": expires_at,
+            "member_pubkey": hex_encode(&member_pubkey),
+            "device_pubkey": hex_encode(&device_pubkey),
+        })
+        .to_string(),
+    )
 }
 
 /// `POST /enroll/presence-challenge` — an enrolled parent member
 /// creates a Bluetooth presence challenge for a pending enrollment.
 /// Signed (TWREQUEST, member key) and restricted to parent members
-/// (the same standing as `POST /enroll/invite`: a registered member
-/// with at least one device on record). Body (JSON): `code` (the
+/// (the same standing as `POST /enroll/approve`'s parent path:
+/// a registered member with at least one device on record).
+/// Body (JSON): `code` (the
 /// pairing code; `pairing_code` accepted as an alias). Creates a
 /// 32-byte random nonce, stores only SHA-256 of it bound to the
 /// enrollment's canonical id (`code_hash`, the pairing primary
@@ -2072,9 +1913,13 @@ fn handle_enroll_presence_challenge(state: &ApiState, request: &Request) -> Resp
 /// key (or the recovery key) over the enrollment approval
 /// digest, binding the joining member key, device key, and
 /// certificate hash at `timestamp` (see
-/// `crate::identity::enrollment_approval_digest`). On success
-/// the member + device are enrolled atomically and can use the
-/// whole API immediately — one join lights up every feature.
+/// `crate::identity::enrollment_approval_digest`). Every
+/// approval must also carry a valid Bluetooth presence proof
+/// (`presence_nonce` + `presence_signature`, see
+/// [`handle_enroll_presence_challenge`]); an approval without
+/// one is rejected. On success the member + device are
+/// enrolled atomically and can use the whole API immediately —
+/// one join lights up every feature.
 fn handle_enroll_approve(state: &ApiState, request: &Request) -> Response {
     let now = now_epoch();
     let Some(body) = json_body(request) else {
@@ -2099,11 +1944,12 @@ fn handle_enroll_approve(state: &ApiState, request: &Request) -> Response {
         enroll_reject("approve", "missing or invalid signature");
         return Response::json_error(400, "Missing or invalid signature");
     };
-    // Optional Bluetooth presence proof. When either presence
+    // Bluetooth presence proof (required). When either presence
     // field is present (non-null), both must be present and valid;
     // verification itself runs after the approver is known (the
-    // transcript binds the parent device key). Approvals with
-    // neither field are unchanged (phase-1 compatibility).
+    // transcript binds the parent device key). An approval
+    // carrying neither field is rejected below, once the approver
+    // form is known.
     let presence_requested = [body.get("presence_signature"), body.get("presence_nonce")]
         .into_iter()
         .any(|v| matches!(v, Some(v) if !v.is_null()));
@@ -2296,6 +2142,13 @@ fn handle_enroll_approve(state: &ApiState, request: &Request) -> Response {
             );
         }
     };
+
+    // Presence proof is required: without both presence fields
+    // there is no way to approve, on either approver path.
+    if presence.is_none() {
+        enroll_reject(&context, "missing presence proof");
+        return Response::json_error(400, "Missing presence proof");
+    }
 
     // Presence proof: verified before approving, after the
     // approver (and thus the parent device key the transcript
@@ -4848,9 +4701,34 @@ mod tests {
         handle_request(state, &req)
     }
 
-    /// A parent approval: the approver's device key signs the
-    /// enrollment approval digest for `target`'s certificate.
+    /// A parent approval with a valid presence proof: mints a
+    /// presence challenge as `approver`, has `target`'s device
+    /// sign it, and approves with both proofs. When the challenge
+    /// cannot be minted (expired/used pairing, unenrolled
+    /// approver), falls back to a proof-less approval so the
+    /// pairing/approver rejection under test still surfaces.
     fn approve_as_parent(
+        state: &ApiState,
+        code: &str,
+        approver: &TestIdentity,
+        target: &TestIdentity,
+        timestamp: u64,
+    ) -> Response {
+        let (mint_status, mint) = mint_presence_challenge(state, approver, code);
+        if mint_status == 200 {
+            let nonce = mint["nonce"].as_str().unwrap().to_string();
+            let sig = presence_signature(target, &nonce, code, approver);
+            return approve_as_parent_with_presence(
+                state, code, approver, target, timestamp, &nonce, &sig,
+            );
+        }
+        approve_as_parent_without_presence(state, code, approver, target, timestamp)
+    }
+
+    /// A parent approval carrying no presence proof: the
+    /// approver's device key signs the enrollment approval
+    /// digest for `target`'s certificate.
+    fn approve_as_parent_without_presence(
         state: &ApiState,
         code: &str,
         approver: &TestIdentity,
@@ -5201,34 +5079,24 @@ mod tests {
     }
 
     #[test]
-    fn enroll_recovery_key_can_approve_a_replacement_member() {
+    fn enroll_recovery_key_without_presence_is_rejected() {
         let (state, _founder, recovery) = founder_and_state();
         let now = now_epoch();
-        // Both parents lost their phones: a brand-new member
-        // identity gets in on the backup card alone.
+        // A recovery approval carries no presence proof, so it is
+        // rejected like any other proof-less approval.
         let replacement = make_identity(51, 52, "phone", now);
         let (status, begin) = enroll_begin(&state, &replacement, "Replacement");
         assert_eq!(status, 200);
         let code = begin["code"].as_str().unwrap().to_string();
         let resp = approve_as_recovery(&state, &code, &recovery, &replacement, now_epoch());
         assert_eq!(
-            resp.status, 200,
+            resp.status, 400,
             "approve body: {}",
             String::from_utf8_lossy(&resp.body)
         );
-        let v: serde_json::Value = serde_json::from_slice(&resp.body).unwrap();
-        assert_eq!(v["approver"], "recovery");
+        assert!(String::from_utf8_lossy(&resp.body).contains("Missing presence proof"));
         let store = state.store.lock().unwrap();
-        assert!(store.user_exists(&replacement.member_pk));
-        let enrollments = store
-            .enrollments_for_member(&replacement.member_pk)
-            .unwrap();
-        assert_eq!(enrollments.len(), 1);
-        assert_eq!(enrollments[0].approver_kind, "recovery");
-        assert_eq!(
-            enrollments[0].recovery_pubkey,
-            Some(recovery.verifying_key().to_bytes())
-        );
+        assert!(!store.user_exists(&replacement.member_pk));
         drop(store);
 
         // An unregistered "recovery" key approves nothing.
@@ -5418,224 +5286,52 @@ mod tests {
         assert_eq!(count, 0);
     }
 
-    // -- invites ---------------------------------------------------
+    // -- invites (removed) ---------------------------------------
 
-    fn mint_invite(state: &ApiState, id: &TestIdentity) -> (u16, serde_json::Value) {
+    #[test]
+    fn invite_endpoint_is_gone() {
+        assert_eq!(route("/enroll/invite"), Route::NotFound);
+        let (state, founder, _recovery) = founder_and_state();
         let req = signed_request(
-            &id.member,
-            &id.member_pk,
+            &founder.member,
+            &founder.member_pk,
             "POST",
             "/enroll/invite",
             "",
             now_epoch(),
         );
-        let resp = handle_request(state, &req);
-        let value: serde_json::Value =
-            serde_json::from_slice(&resp.body).unwrap_or(serde_json::Value::Null);
-        (resp.status, value)
+        assert_eq!(handle_request(&state, &req).status, 404);
+        let bare = bare_request("POST", "/enroll/invite");
+        assert_eq!(handle_request(&state, &bare).status, 404);
     }
 
-    fn enroll_begin_with_invite(
-        state: &ApiState,
-        id: &TestIdentity,
-        name: &str,
-        invite_code: &str,
-    ) -> (u16, serde_json::Value) {
+    #[test]
+    fn enroll_begin_with_invite_code_is_not_auto_approved() {
+        let (state, _founder, _recovery) = founder_and_state();
+        let now = now_epoch();
+        let newcomer = make_identity(21, 22, "phone", now);
         let mut req = bare_request("POST", "/enroll/begin");
         req.body = json!({
-            "member_pubkey": hex_encode(&id.member_pk),
-            "device_pubkey": hex_encode(&id.device_pk),
-            "display_name": name,
-            "device_cert": hex_encode(&id.cert.encode_to_vec()),
-            "invite_code": invite_code,
+            "member_pubkey": hex_encode(&newcomer.member_pk),
+            "device_pubkey": hex_encode(&newcomer.device_pk),
+            "display_name": "New Member",
+            "device_cert": hex_encode(&newcomer.cert.encode_to_vec()),
+            "invite_code": "00000000000000000000000000000000",
         })
         .to_string()
         .into_bytes();
-        let resp = handle_request(state, &req);
-        let value: serde_json::Value =
-            serde_json::from_slice(&resp.body).unwrap_or(serde_json::Value::Null);
-        (resp.status, value)
-    }
-
-    #[test]
-    fn invite_mint_by_parent_succeeds_and_stores_only_the_hash() {
-        let (state, founder, _recovery) = founder_and_state();
-        let before = now_epoch();
-        let (status, body) = mint_invite(&state, &founder);
-        let after = now_epoch();
-        assert_eq!(status, 200, "mint body: {body}");
-        let code = body["code"].as_str().unwrap().to_string();
-        assert_eq!(code.len(), 32);
-        assert!(code.chars().all(|c| c.is_ascii_hexdigit()));
-        let expires_at = body["expires_at"].as_u64().unwrap();
-        assert!(expires_at >= before + INVITE_CODE_TTL_SECONDS);
-        assert!(expires_at <= after + INVITE_CODE_TTL_SECONDS);
-        // Only the hash is stored, keyed to the minting parent.
-        let store = state.store.lock().unwrap();
-        let record = store
-            .invite_get(&pairing_code_hash(&code))
-            .unwrap()
-            .expect("invite stored");
-        assert_eq!(record.minter_member_pubkey, founder.member_pk);
-        assert_eq!(record.status, "pending");
-        assert_eq!(record.expires_at, expires_at);
-        assert_eq!(record.used_at, None);
-        assert_ne!(record.code_hash.to_vec(), code.as_bytes().to_vec());
-    }
-
-    #[test]
-    fn invite_mint_by_non_parent_is_refused() {
-        let (state, _founder, _recovery) = founder_and_state();
-        let now = now_epoch();
-        // Unauthenticated: no TWREQUEST headers at all.
-        let bare = bare_request("POST", "/enroll/invite");
-        assert_eq!(handle_request(&state, &bare).status, 401);
-        // Correctly self-signed but never registered.
-        let stranger = make_identity(41, 42, "phone", now);
-        let (status, _body) = mint_invite(&state, &stranger);
-        assert_eq!(status, 401);
-        // Registered but with no device on record: not an
-        // enrolled parent member.
-        {
-            let store = state.store.lock().unwrap();
-            store.user_register(&stranger.member_pk, "Stranger").unwrap();
-        }
-        let (status, body) = mint_invite(&state, &stranger);
-        assert_eq!(status, 403, "mint body: {body}");
-        assert!(body["error"]
-            .as_str()
-            .unwrap()
-            .contains("Only enrolled parent members"));
-        // No invite was created by any refused attempt.
-        let store = state.store.lock().unwrap();
-        store.invites_init().unwrap();
-        let count: i64 = store
-            .connection()
-            .query_row("SELECT COUNT(*) FROM invite_codes", [], |r| r.get(0))
-            .unwrap();
-        assert_eq!(count, 0);
-    }
-
-    #[test]
-    fn enroll_begin_with_invite_is_immediately_approved() {
-        let (state, founder, _recovery) = founder_and_state();
-        let now = now_epoch();
-        let (status, mint) = mint_invite(&state, &founder);
-        assert_eq!(status, 200);
-        let invite_code = mint["code"].as_str().unwrap().to_string();
-
-        let newcomer = make_identity(21, 22, "phone", now);
-        let (status, begin) =
-            enroll_begin_with_invite(&state, &newcomer, "New Member", &invite_code);
-        assert_eq!(status, 200, "begin body: {begin}");
-        assert_eq!(begin["status"], "approved");
-        let pairing_code = begin["code"].as_str().unwrap().to_string();
-        assert_eq!(enroll_status(&state, &pairing_code), "approved");
-        // The rest of the flow is the parent-approved one: the
-        // member is enrolled and can use the signed API at once.
-        {
-            let store = state.store.lock().unwrap();
-            assert!(store.user_exists(&newcomer.member_pk));
-            assert!(store
-                .device_is_trusted(&newcomer.member_pk, &newcomer.device_pk, now_epoch())
-                .unwrap());
-            let enrollments = store
-                .enrollments_for_member(&newcomer.member_pk)
-                .unwrap();
-            assert_eq!(enrollments.len(), 1);
-            assert_eq!(enrollments[0].approver_kind, "parent");
-            assert_eq!(
-                enrollments[0].approver_member_pubkey,
-                Some(founder.member_pk)
-            );
-            let invite = store
-                .invite_get(&pairing_code_hash(&invite_code))
-                .unwrap()
-                .unwrap();
-            assert_eq!(invite.status, "used");
-            assert!(invite.used_at.is_some());
-        }
-        let req = signed_request(
-            &newcomer.member,
-            &newcomer.member_pk,
-            "GET",
-            "/users",
-            "",
-            now_epoch(),
-        );
-        assert_eq!(handle_request(&state, &req).status, 200);
-    }
-
-    #[test]
-    fn invite_is_single_use() {
-        let (state, founder, _recovery) = founder_and_state();
-        let now = now_epoch();
-        let (status, mint) = mint_invite(&state, &founder);
-        assert_eq!(status, 200);
-        let invite_code = mint["code"].as_str().unwrap().to_string();
-        let first = make_identity(21, 22, "phone", now);
-        let (status, _begin) =
-            enroll_begin_with_invite(&state, &first, "First", &invite_code);
-        assert_eq!(status, 200);
-        let second = make_identity(31, 32, "phone", now);
-        let (status, body) =
-            enroll_begin_with_invite(&state, &second, "Second", &invite_code);
-        assert_eq!(status, 400, "second begin body: {body}");
-        assert!(body["error"]
-            .as_str()
-            .unwrap()
-            .contains("Invite code already used"));
-        let store = state.store.lock().unwrap();
-        assert!(!store.user_exists(&second.member_pk));
-    }
-
-    #[test]
-    fn invite_expired_or_unknown_is_refused() {
-        let (state, founder, _recovery) = founder_and_state();
-        let now = now_epoch();
-        // Unknown invite: clear 4xx, nothing created.
-        let newcomer = make_identity(21, 22, "phone", now);
-        let (status, body) = enroll_begin_with_invite(
-            &state,
-            &newcomer,
-            "New Member",
-            "00000000000000000000000000000000",
-        );
-        assert_eq!(status, 400, "begin body: {body}");
-        assert!(body["error"].as_str().unwrap().contains("Invalid invite code"));
-        {
-            let store = state.store.lock().unwrap();
-            assert!(!store.user_exists(&newcomer.member_pk));
-        }
-        // Expired invite: minted, then forced past its expiry.
-        let (status, mint) = mint_invite(&state, &founder);
-        assert_eq!(status, 200);
-        let invite_code = mint["code"].as_str().unwrap().to_string();
-        {
-            let store = state.store.lock().unwrap();
-            store
-                .connection()
-                .execute("UPDATE invite_codes SET expires_at = 1", [])
-                .unwrap();
-        }
-        let (status, body) =
-            enroll_begin_with_invite(&state, &newcomer, "New Member", &invite_code);
-        assert_eq!(status, 400, "begin body: {body}");
-        assert!(body["error"].as_str().unwrap().contains("Invite code expired"));
+        let resp = handle_request(&state, &req);
+        assert_eq!(resp.status, 200);
+        let begin: serde_json::Value = serde_json::from_slice(&resp.body).unwrap();
+        assert_eq!(begin["status"], "pending");
+        let code = begin["code"].as_str().unwrap().to_string();
+        assert_eq!(enroll_status(&state, &code), "pending");
         let store = state.store.lock().unwrap();
         assert!(!store.user_exists(&newcomer.member_pk));
-        assert_eq!(
-            store
-                .invite_get(&pairing_code_hash(&invite_code))
-                .unwrap()
-                .unwrap()
-                .status,
-            "expired"
-        );
     }
 
     #[test]
-    fn enroll_begin_without_invite_is_unchanged() {
+    fn enroll_begin_is_pending_until_presence_approval() {
         let (state, founder, _recovery) = founder_and_state();
         let now = now_epoch();
         let newcomer = make_identity(21, 22, "phone", now);
@@ -5648,7 +5344,6 @@ mod tests {
             let store = state.store.lock().unwrap();
             assert!(!store.user_exists(&newcomer.member_pk));
         }
-        // The ordinary parent approval still completes it.
         let resp = approve_as_parent(&state, &code, &founder, &newcomer, now_epoch());
         assert_eq!(resp.status, 200);
         assert_eq!(enroll_status(&state, &code), "approved");
@@ -6000,24 +5695,59 @@ mod tests {
     }
 
     #[test]
-    fn approve_without_presence_fields_is_unchanged() {
+    fn approve_without_presence_fields_is_rejected() {
         let (state, founder, _recovery) = founder_and_state();
         let now = now_epoch();
         let newcomer = make_identity(21, 22, "phone", now);
         let (status, begin) = enroll_begin(&state, &newcomer, "New Member");
         assert_eq!(status, 200);
         let code = begin["code"].as_str().unwrap().to_string();
-        // Even with a live challenge minted, a phase-1 approval
-        // carrying no presence fields still succeeds.
+        // Even with a live challenge minted, an approval carrying
+        // no presence fields is rejected and enrolls nothing.
         let (status, _mint) = mint_presence_challenge(&state, &founder, &code);
         assert_eq!(status, 200);
-        let resp = approve_as_parent(&state, &code, &founder, &newcomer, now_epoch());
+        let resp =
+            approve_as_parent_without_presence(&state, &code, &founder, &newcomer, now_epoch());
         assert_eq!(
-            resp.status, 200,
+            resp.status, 400,
             "approve body: {}",
             String::from_utf8_lossy(&resp.body)
         );
-        assert_eq!(enroll_status(&state, &code), "approved");
+        assert!(String::from_utf8_lossy(&resp.body).contains("Missing presence proof"));
+        {
+            let store = state.store.lock().unwrap();
+            assert!(!store.user_exists(&newcomer.member_pk));
+        }
+        assert_eq!(enroll_status(&state, &code), "pending");
+
+        // Only one presence field is likewise rejected.
+        let (status, mint) = mint_presence_challenge(&state, &founder, &code);
+        assert_eq!(status, 200);
+        let nonce = mint["nonce"].as_str().unwrap().to_string();
+        let cert_hash: [u8; 32] = Sha256::digest(newcomer.cert.encode_to_vec()).into();
+        let timestamp = now_epoch();
+        let digest = crate::identity::enrollment_approval_digest(
+            &newcomer.member_pk,
+            &newcomer.device_pk,
+            &cert_hash,
+            timestamp,
+        );
+        let signature = founder.device.sign(&digest).to_bytes();
+        let resp = approve_with_body(
+            &state,
+            json!({
+                "code": code,
+                "timestamp": timestamp,
+                "signature": hex_encode(&signature),
+                "approver_member_pubkey": hex_encode(&founder.member_pk),
+                "approver_device_pubkey": hex_encode(&founder.device_pk),
+                "presence_nonce": nonce,
+            }),
+        );
+        assert_eq!(resp.status, 400);
+        assert!(String::from_utf8_lossy(&resp.body).contains("presence"));
+        let store = state.store.lock().unwrap();
+        assert!(!store.user_exists(&newcomer.member_pk));
     }
 
     // -- first-run setup -------------------------------------------
