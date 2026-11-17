@@ -278,6 +278,19 @@ const PROTO_DEFINITION = `
     bytes actor_device_pubkey = 6;
     bytes signature = 7;
   }
+
+  message CallSignal {
+    bytes call_id = 1;
+    string kind = 2;
+    bytes from_member_pubkey = 3;
+    bytes from_device_pubkey = 4;
+    bytes to_member_pubkey = 5;
+    bytes to_device_pubkey = 6;
+    string media_fingerprint = 7;
+    string payload = 8;
+    uint64 created_at = 9;
+    bytes signature = 10;
+  }
 `
 
 interface Types {
@@ -295,6 +308,7 @@ interface Types {
   BlobAnnouncement: protobuf.Type
   WatchLibraryItem: protobuf.Type
   WatchProgress: protobuf.Type
+  CallSignal: protobuf.Type
 }
 
 let cached: Types | null = null
@@ -317,6 +331,7 @@ function types(): Types {
     BlobAnnouncement: root.lookupType('tinyweb.BlobAnnouncement'),
     WatchLibraryItem: root.lookupType('tinyweb.WatchLibraryItem'),
     WatchProgress: root.lookupType('tinyweb.WatchProgress'),
+    CallSignal: root.lookupType('tinyweb.CallSignal'),
   }
   return cached
 }
@@ -1009,6 +1024,43 @@ export interface WatchProgressData {
   actorMemberPubkey: Uint8Array
   actorDevicePubkey: Uint8Array
   signature: Uint8Array
+}
+
+// ---- CallSignal (content.proto; Calls C1) ----
+
+/** CONTENT_CALL_SIGNAL in envelope.proto. */
+export const CONTENT_CALL_SIGNAL = 168
+
+export interface CallSignalData {
+  callId: Uint8Array // 16 bytes
+  kind: string // invite|accept|decline|end|candidate
+  fromMemberPubkey: Uint8Array
+  fromDevicePubkey: Uint8Array
+  toMemberPubkey: Uint8Array
+  toDevicePubkey: Uint8Array
+  mediaFingerprint: string
+  payload: string
+  createdAt: number
+  signature: Uint8Array
+}
+
+export function serializeCallSignal(s: CallSignalData): Uint8Array {
+  const t = types()
+  const proto = {
+    call_id: s.callId,
+    kind: s.kind || '',
+    from_member_pubkey: s.fromMemberPubkey,
+    from_device_pubkey: s.fromDevicePubkey,
+    to_member_pubkey: s.toMemberPubkey,
+    to_device_pubkey: s.toDevicePubkey,
+    media_fingerprint: s.mediaFingerprint || '',
+    payload: s.payload || '',
+    created_at: s.createdAt,
+    signature: s.signature,
+  }
+  const err = t.CallSignal.verify(proto)
+  if (err) throw new Error(`Invalid CallSignal: ${err}`)
+  return new Uint8Array(t.CallSignal.encode(t.CallSignal.create(proto)).finish())
 }
 
 export function serializeWatchProgress(p: WatchProgressData): Uint8Array {
