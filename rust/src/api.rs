@@ -529,6 +529,8 @@ pub enum Route {
     WatchItems,
     /// `GET /watch/progress` — own Watch resume progress.
     WatchProgress,
+    /// `POST /watch/stream-token` — issue a playback token.
+    WatchStreamToken,
     /// No route matched: C replies 404.
     NotFound,
 }
@@ -567,6 +569,7 @@ pub fn route(path: &str) -> Route {
         "/household/config" => Route::HouseholdConfig,
         "/watch/items" => Route::WatchItems,
         "/watch/progress" => Route::WatchProgress,
+        "/watch/stream-token" => Route::WatchStreamToken,
         _ => {
             if let Some(rest) = path.strip_prefix("/blobs/") {
                 if !rest.is_empty() && !rest.contains('/') {
@@ -640,6 +643,7 @@ fn allowed_methods_for(path: &str) -> &'static str {
         "/locations" => "GET, OPTIONS",
         "/household/config" => "GET, POST, OPTIONS",
         "/watch/items" | "/watch/progress" => "GET, OPTIONS",
+        "/watch/stream-token" => "POST, OPTIONS",
         _ if path.starts_with("/blobs/") => "GET, PUT, OPTIONS",
         _ if path.starts_with("/events/") => "GET, POST, PUT, DELETE, OPTIONS",
         "/content/recent" => "GET, OPTIONS",
@@ -1121,6 +1125,10 @@ pub fn handle_request(state: &ApiState, request: &Request) -> Response {
         },
         Route::WatchProgress => match request.method.as_str() {
             "GET" => handle_watch_progress(state, request),
+            _ => Response::json_error(405, "Method Not Allowed"),
+        },
+        Route::WatchStreamToken => match request.method.as_str() {
+            "POST" => handle_watch_stream_token(state, request),
             _ => Response::json_error(405, "Method Not Allowed"),
         },
         Route::NotFound => Response::json_error(404, "Not Found"),
@@ -3686,6 +3694,109 @@ fn authenticate_enrolled(
     Ok(requester)
 }
 
+/// Stream token lifetime: 6 hours from issue.
+pub const STREAM_TOKEN_TTL_SECONDS: u64 = 6 * 60 * 60;
+/// Stream token entropy: 32 random bytes, hex-encoded for
+/// transport (64 hex chars). Only SHA-256 of the raw bytes
+/// is stored.
+pub const STREAM_TOKEN_BYTES: usize = 32;
+
+/// Whether the request carries normal signed-auth headers.
+/// When they are present (even invalid), header auth decides
+/// and any `stream_token` parameter is ignored; the token
+/// path is only for players that cannot sign at all.
+fn has_auth_headers(request: &Request) -> bool {
+    request
+        .header("X-User-Pubkey")
+        .is_some_and(|v| !v.is_empty())
+}
+
+/// Validate a `?stream_token=` playback token for one blob
+/// as of `now`. On success returns the issuing member.
+/// Any mismatch, expiry, or unknown token is `None` (the
+/// caller replies 401); an expired token is swept lazily.
+fn stream_token_member(
+    state: &ApiState,
+    request: &Request,
+    blob_id: &[u8; 32],
+    now: u64,
+) -> Option<[u8; PUBKEY_SIZE]> {
+    let token_str = request.query_var("stream_token")?;
+    let raw = hex_decode(&token_str)?;
+    if raw.len() != STREAM_TOKEN_BYTES {
+        return None;
+    }
+    let token_hash: [u8; 32] = Sha256::digest(&raw).into();
+    let store = state.store.lock().unwrap();
+    let record = store.stream_token_get(&token_hash).ok()??;
+    if now >= record.expires_at {
+        let _ = store.stream_token_delete(&token_hash);
+        return None;
+    }
+    if record.blob_id != blob_id[..] {
+        return None;
+    }
+    Some(record.member_pubkey)
+}
+
+/// `POST /watch/stream-token` — issue a short-lived playback
+/// token for one streamable blob. Authenticated like other
+/// member endpoints (enrolled members). Body:
+/// `{"blob_id": "<hex>"}`. The blob must exist, be uploaded,
+/// and have a live (non-tombstoned) announcement, else 404.
+/// Success: `200 {"stream_token": "<hex>", "expires_at": n}`
+/// with a 6-hour TTL. Only SHA-256 of the token is stored.
+fn handle_watch_stream_token(state: &ApiState, request: &Request) -> Response {
+    let requester = match authenticate_enrolled(state, request, "stream-token") {
+        Ok(k) => k,
+        Err(r) => return r,
+    };
+    let Some(body) = json_body(request) else {
+        return Response::json_error(400, "Invalid JSON body");
+    };
+    let Some(blob_id) = json_hex_32(&body, "blob_id") else {
+        return Response::json_error(400, "Missing or invalid blob_id");
+    };
+    let announced = {
+        let store = state.store.lock().unwrap();
+        match store.blob_get(&blob_id) {
+            Ok(row) => row,
+            Err(_) => return Response::json_error(500, "Store error"),
+        }
+    };
+    match announced {
+        Some(row) if !row.deleted => {}
+        _ => return Response::json_error(404, "Blob not found"),
+    }
+    if !crate::blobs::blob_has_bytes(&state.blob_dir, &blob_id) {
+        return Response::json_error(404, "Blob not found");
+    }
+    let mut raw = [0u8; STREAM_TOKEN_BYTES];
+    if getrandom::getrandom(&mut raw).is_err() {
+        return Response::json_error(500, "Internal error");
+    }
+    let now = now_epoch();
+    let expires_at = now + STREAM_TOKEN_TTL_SECONDS;
+    let token_hash: [u8; 32] = Sha256::digest(raw).into();
+    {
+        let store = state.store.lock().unwrap();
+        if store
+            .stream_token_create(&token_hash, &requester, &blob_id, now, expires_at)
+            .is_err()
+        {
+            return Response::json_error(500, "Store error");
+        }
+    }
+    Response::json(
+        200,
+        json!({
+            "stream_token": hex_encode(&raw),
+            "expires_at": expires_at,
+        })
+        .to_string(),
+    )
+}
+
 /// `PUT /blobs/:id` — upload one blob's ciphertext. The id
 /// is the SHA-256 of the ciphertext: the node recomputes it,
 /// checks the length against the signed announcement, and
@@ -3787,13 +3898,31 @@ fn handle_blob_put(state: &ApiState, request: &Request, blob_id_hex: &str) -> Re
 /// messages: the node cannot tell whether the caller can
 /// decrypt, and does not try.
 fn handle_blob_get(state: &ApiState, request: &Request, blob_id_hex: &str) -> Response {
-    let _requester = match authenticate_enrolled(state, request, "get") {
-        Ok(k) => k,
-        Err(r) => return r,
-    };
-    let blob_id = match parse_blob_id("get", blob_id_hex) {
-        Ok(id) => id,
-        Err(r) => return r,
+    // Playback token: only when no signed-auth headers are
+    // present, `?stream_token=` authenticates as the issuing
+    // member for this blob only. Any token failure is 401.
+    // A token never authorizes any other endpoint or blob.
+    let (_requester, blob_id) = if !has_auth_headers(request)
+        && request.query_var("stream_token").is_some()
+    {
+        let blob_id = match parse_blob_id("get", blob_id_hex) {
+            Ok(id) => id,
+            Err(_) => return Response::json_error(401, "Invalid stream token"),
+        };
+        match stream_token_member(state, request, &blob_id, now_epoch()) {
+            Some(k) => (k, blob_id),
+            None => return Response::json_error(401, "Invalid stream token"),
+        }
+    } else {
+        let requester = match authenticate_enrolled(state, request, "get") {
+            Ok(k) => k,
+            Err(r) => return r,
+        };
+        let blob_id = match parse_blob_id("get", blob_id_hex) {
+            Ok(id) => id,
+            Err(r) => return r,
+        };
+        (requester, blob_id)
     };
     let announced = {
         let store = state.store.lock().unwrap();
@@ -8843,6 +8972,200 @@ mod tests {
         assert_eq!(v["count"], 1, "child progress: {v}");
         assert_eq!(v["progress"][0]["position_seconds"], 20);
         assert_eq!(v["progress"][0]["member_pubkey"], hex_encode(&child.member_pk));
+        let _ = std::fs::remove_dir_all(&state.blob_dir);
+    }
+
+    // -- Stream tokens (playback) ---------------------------
+
+    fn issue_stream_token(
+        state: &ApiState,
+        member: &GroupTestMember,
+        blob_hex: &str,
+    ) -> Response {
+        handle_request(
+            state,
+            &signed_json(
+                member,
+                "POST",
+                "/watch/stream-token",
+                json!({ "blob_id": blob_hex }),
+            ),
+        )
+    }
+
+    fn get_blob_with_token(blob_hex: &str, token: &str, range: Option<&str>) -> Request {
+        let mut req = Request {
+            method: "GET".to_string(),
+            path: format!("/blobs/{blob_hex}"),
+            query: format!("stream_token={token}"),
+            headers: HashMap::new(),
+            body: Vec::new(),
+        };
+        if let Some(r) = range {
+            req.headers.insert("range".to_string(), r.to_string());
+        }
+        req
+    }
+
+    #[test]
+    fn stream_token_route_pin() {
+        assert_eq!(route("/watch/stream-token"), Route::WatchStreamToken);
+        assert_eq!(STREAM_TOKEN_TTL_SECONDS, 6 * 60 * 60);
+        assert_eq!(STREAM_TOKEN_BYTES, 32);
+    }
+
+    #[test]
+    fn stream_token_issue_use_round_trip_with_range() {
+        let (state, parent, child) = blob_state("stream-roundtrip");
+        let now = now_epoch();
+        let file: Vec<u8> = (0u8..100).collect();
+        let blob_hex = seed_watch_item(&state, &parent, file.clone(), now);
+
+        // Unauthenticated issue refused; unknown blob is 404.
+        let mut bare = bare_request("POST", "/watch/stream-token");
+        bare.body = json!({ "blob_id": blob_hex }).to_string().into_bytes();
+        assert_eq!(handle_request(&state, &bare).status, 401);
+        let resp = issue_stream_token(&state, &parent, &hex_encode(&[9u8; 32]));
+        assert_eq!(resp.status, 404, "unknown: {}", String::from_utf8_lossy(&resp.body));
+
+        // Issue as one enrolled member; usable by the player
+        // with no signed headers at all.
+        let resp = issue_stream_token(&state, &child, &blob_hex);
+        assert_eq!(resp.status, 200, "issue: {}", String::from_utf8_lossy(&resp.body));
+        let v: serde_json::Value = serde_json::from_slice(&resp.body).unwrap();
+        let token = v["stream_token"].as_str().unwrap().to_string();
+        assert_eq!(token.len(), 64, "token: {token}");
+        assert!(hex_decode(&token).is_some_and(|b| b.len() == 32));
+        let expires_at = v["expires_at"].as_u64().unwrap();
+        assert!(expires_at > now && expires_at <= now + STREAM_TOKEN_TTL_SECONDS + 5,
+            "expires_at {expires_at} vs now {now}");
+        // Store holds only the hash, bound to member + blob.
+        {
+            let raw = hex_decode(&token).unwrap();
+            let hash: [u8; 32] = Sha256::digest(&raw).into();
+            let store = state.store.lock().unwrap();
+            let record = store.stream_token_get(&hash).unwrap().unwrap();
+            assert_eq!(record.member_pubkey, child.member_pk);
+            assert_eq!(record.blob_id, hex_decode(&blob_hex).unwrap());
+            assert_eq!(record.expires_at, expires_at);
+            // The plaintext token appears nowhere as a hash key.
+            assert_ne!(record.token_hash.to_vec(), raw);
+        }
+
+        // Full GET with only the token.
+        let got = handle_request(&state, &get_blob_with_token(&blob_hex, &token, None));
+        assert_eq!(got.status, 200, "get: {}", String::from_utf8_lossy(&got.body));
+        assert_eq!(got.body, file);
+        assert_eq!(got.content_type.as_deref(), Some("video/mp4"));
+        // Ranged GET with only the token.
+        let r = handle_request(&state, &get_blob_with_token(&blob_hex, &token, Some("bytes=10-19")));
+        assert_eq!(r.status, 206);
+        assert_eq!(r.body, file[10..20].to_vec());
+        assert_eq!(header_of(&r, "Content-Range"), "bytes 10-19/100");
+        // Normal header auth is unaffected.
+        let signed = get_blob(&state, &parent, &blob_hex);
+        assert_eq!(signed.status, 200);
+        assert_eq!(signed.body, file);
+        let _ = std::fs::remove_dir_all(&state.blob_dir);
+    }
+
+    #[test]
+    fn stream_token_refused_for_other_blob() {
+        let (state, parent, _child) = blob_state("stream-crossblob");
+        let now = now_epoch();
+        let file_a: Vec<u8> = (0u8..50).collect();
+        let blob_a = seed_watch_item(&state, &parent, file_a.clone(), now);
+        // A second announced + uploaded blob (no item needed).
+        let file_b = b"second file bytes".to_vec();
+        let rec_b = library_announcement(&parent, &file_b, now);
+        let blob_b = hex_encode(&rec_b.blob_id);
+        assert_eq!(submit_blob(&state, &parent, &rec_b).status, 202);
+        assert_eq!(put_blob(&state, &parent, &blob_b, &file_b).status, 200);
+
+        let resp = issue_stream_token(&state, &parent, &blob_a);
+        assert_eq!(resp.status, 200);
+        let v: serde_json::Value = serde_json::from_slice(&resp.body).unwrap();
+        let token = v["stream_token"].as_str().unwrap().to_string();
+        // Token for A works for A, never for B.
+        assert_eq!(handle_request(&state, &get_blob_with_token(&blob_a, &token, None)).status, 200);
+        let cross = handle_request(&state, &get_blob_with_token(&blob_b, &token, None));
+        assert_eq!(cross.status, 401, "cross-blob: {}", String::from_utf8_lossy(&cross.body));
+        // A correctly-scoped token for B still works.
+        let resp = issue_stream_token(&state, &parent, &blob_b);
+        let v: serde_json::Value = serde_json::from_slice(&resp.body).unwrap();
+        let token_b = v["stream_token"].as_str().unwrap().to_string();
+        let got = handle_request(&state, &get_blob_with_token(&blob_b, &token_b, None));
+        assert_eq!(got.status, 200);
+        assert_eq!(got.body, file_b);
+        let _ = std::fs::remove_dir_all(&state.blob_dir);
+    }
+
+    #[test]
+    fn stream_token_expired_and_unknown_refused() {
+        let (state, parent, _child) = blob_state("stream-expiry");
+        let now = now_epoch();
+        let file: Vec<u8> = (0u8..20).collect();
+        let blob_hex = seed_watch_item(&state, &parent, file, now);
+        let resp = issue_stream_token(&state, &parent, &blob_hex);
+        assert_eq!(resp.status, 200);
+        let v: serde_json::Value = serde_json::from_slice(&resp.body).unwrap();
+        let token = v["stream_token"].as_str().unwrap().to_string();
+        assert_eq!(handle_request(&state, &get_blob_with_token(&blob_hex, &token, None)).status, 200);
+        // Force the token past its 6-hour expiry (too long to
+        // wait out), the way other expiry tests do.
+        {
+            let store = state.store.lock().unwrap();
+            store.connection().execute("UPDATE stream_tokens SET expires_at = 1", []).unwrap();
+        }
+        let resp = handle_request(&state, &get_blob_with_token(&blob_hex, &token, None));
+        assert_eq!(resp.status, 401, "expired: {}", String::from_utf8_lossy(&resp.body));
+        // The expired token was swept lazily on lookup.
+        {
+            let raw = hex_decode(&token).unwrap();
+            let hash: [u8; 32] = Sha256::digest(&raw).into();
+            let store = state.store.lock().unwrap();
+            assert!(store.stream_token_get(&hash).unwrap().is_none());
+        }
+        // Unknown and malformed tokens refused.
+        let unknown = hex_encode(&[7u8; 32]);
+        assert_eq!(handle_request(&state, &get_blob_with_token(&blob_hex, &unknown, None)).status, 401);
+        assert_eq!(handle_request(&state, &get_blob_with_token(&blob_hex, "abcd", None)).status, 401);
+        assert_eq!(handle_request(&state, &get_blob_with_token(&blob_hex, "not-hex!", None)).status, 401);
+        // Announced but never uploaded: issue is 404.
+        let pending = b"announced only, no bytes";
+        let rec = library_announcement(&parent, pending, now);
+        assert_eq!(submit_blob(&state, &parent, &rec).status, 202);
+        let resp = issue_stream_token(&state, &parent, &hex_encode(&rec.blob_id));
+        assert_eq!(resp.status, 404, "not uploaded: {}", String::from_utf8_lossy(&resp.body));
+        let _ = std::fs::remove_dir_all(&state.blob_dir);
+    }
+
+    #[test]
+    fn stream_token_cannot_call_other_endpoints() {
+        let (state, parent, _child) = blob_state("stream-scope");
+        let now = now_epoch();
+        let file: Vec<u8> = (0u8..20).collect();
+        let blob_hex = seed_watch_item(&state, &parent, file, now);
+        let resp = issue_stream_token(&state, &parent, &blob_hex);
+        assert_eq!(resp.status, 200);
+        let v: serde_json::Value = serde_json::from_slice(&resp.body).unwrap();
+        let token = v["stream_token"].as_str().unwrap().to_string();
+        // Token as the only credential on other endpoints: 401.
+        let mut req = bare_request("GET", "/watch/items");
+        req.query = format!("stream_token={token}");
+        assert_eq!(handle_request(&state, &req).status, 401);
+        let mut req = bare_request("GET", "/watch/progress");
+        req.query = format!("stream_token={token}");
+        assert_eq!(handle_request(&state, &req).status, 401);
+        let mut req = bare_request("POST", "/watch/stream-token");
+        req.query = format!("stream_token={token}");
+        req.body = json!({ "blob_id": blob_hex }).to_string().into_bytes();
+        assert_eq!(handle_request(&state, &req).status, 401);
+        // The blob endpoint without any credential stays 401.
+        let path = format!("/blobs/{blob_hex}");
+        assert_eq!(handle_request(&state, &bare_request("GET", &path)).status, 401);
+        // Wrong-method on the issue endpoint is 405.
+        assert_eq!(handle_request(&state, &signed_get(&parent, "/watch/stream-token", "")).status, 405);
         let _ = std::fs::remove_dir_all(&state.blob_dir);
     }
 

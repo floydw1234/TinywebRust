@@ -926,3 +926,70 @@ member's own progress rows:
 "position_seconds": 42, "watched": true,
 "updated_at": 1700000000}], "count": 1}
 ```
+
+### Stream tokens for media playback
+
+Signed member headers expire within about a minute, but a
+video player (AVPlayer, a `<video>` tag) cannot sign
+requests and a movie runs far past any window. The flow:
+the signed app calls `POST /watch/stream-token` once, then
+hands the player a blob URL carrying the token.
+
+#### POST /watch/stream-token
+
+Authenticated like other member endpoints (signed
+TWREQUEST headers; the caller must be an enrolled member).
+Unauthenticated requests return `401`.
+
+Request body:
+
+```json
+{"blob_id": "<64 hex chars>"}
+```
+
+The blob must be one the caller may stream: it must exist,
+be uploaded, and have a live (non-tombstoned) announcement.
+Library media and poster blobs qualify, as does any other
+blob satisfying those three conditions. Unknown,
+tombstoned, or announced-but-not-yet-uploaded blobs return
+`404`. A missing or non-hex `blob_id` returns `400`.
+
+Success, HTTP 200:
+
+```json
+{"stream_token": "<64 hex chars>", "expires_at": 1700021600}
+```
+
+- `stream_token`: 32 random bytes, hex-encoded (64 chars).
+  Shown only here; treat it as a credential.
+- `expires_at`: epoch seconds; the token lives 6 hours
+  (`STREAM_TOKEN_TTL_SECONDS` = 21600) from issue.
+
+Only SHA-256 of the raw 32 token bytes is stored
+server-side (table `stream_tokens`, with the issuing
+member pubkey, the blob id, and the expiry), so tokens
+survive a node restart within their TTL and a database
+leak does not leak usable tokens.
+
+#### Playback: GET /blobs/:id?stream_token=<token>
+
+```text
+GET /blobs/<blob id>?stream_token=<stream_token>
+```
+
+When the normal auth headers are absent, the
+`stream_token` query parameter authenticates the request
+as the issuing member **for that blob only**: the SHA-256
+of the presented token must match a stored token, the
+token must not be expired, and the token's blob id must
+equal `:id`. Any mismatch, expiry, or unknown/malformed
+token returns `401`. Range behavior is unchanged (see
+"Range streaming" above), so players can seek with
+`Range` headers exactly as with signed requests.
+
+When signed headers are present they decide as usual and
+the parameter is ignored. A stream token never authorizes
+any other endpoint or any other blob: presenting one to
+e.g. `GET /watch/items` still returns `401`. Expired
+tokens are refused and swept lazily on lookup; no
+background cleanup runs.

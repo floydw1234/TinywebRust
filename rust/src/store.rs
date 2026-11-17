@@ -756,6 +756,27 @@ pub struct PresenceChallengeRecord {
     pub used_at: Option<u64>,
 }
 
+/// One row of the `stream_tokens` table: a short-lived,
+/// narrowly-scoped token authorizing `GET /blobs/:id` for one
+/// blob without signed headers. Only SHA-256 of the 32-byte
+/// token is stored, so a database leak does not leak usable
+/// tokens. A token is issued by `POST /watch/stream-token`,
+/// bound to one member and one blob, and dies at `expires_at`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StreamTokenRecord {
+    /// SHA-256 of the 32-byte token (the lookup key).
+    pub token_hash: [u8; 32],
+    /// The member the token was issued to.
+    pub member_pubkey: [u8; PUBKEY_SIZE],
+    /// The single blob the token authorizes.
+    pub blob_id: Vec<u8>,
+    /// Token creation time (epoch seconds).
+    pub created_at: u64,
+    /// Token expiry (epoch seconds); lookups at or after
+    /// this instant are refused.
+    pub expires_at: u64,
+}
+
 /// One row of the `enrollments` table (Phase B3): the audit
 /// record of one completed enrollment — the UserRegistration
 /// (content type 1) and device certificate (content type 3) a
@@ -930,6 +951,7 @@ const CREATE_NODE_TRUST: &str = "CREATE TABLE IF NOT EXISTS node_trust ( node_pu
 const CREATE_DEVICES: &str = "CREATE TABLE IF NOT EXISTS devices ( member_pubkey BLOB NOT NULL, device_pubkey BLOB NOT NULL, label TEXT NOT NULL DEFAULT '', cert BLOB NOT NULL, cert_hash BLOB NOT NULL, status TEXT NOT NULL DEFAULT 'active', issued_at INTEGER NOT NULL DEFAULT 0, expires_at INTEGER NOT NULL DEFAULT 0, revoked_at INTEGER, created_at INTEGER NOT NULL DEFAULT (strftime('%s','now')), updated_at INTEGER NOT NULL DEFAULT (strftime('%s','now')), PRIMARY KEY (member_pubkey, device_pubkey));";
 const CREATE_PAIRING_CODES: &str = "CREATE TABLE IF NOT EXISTS pairing_codes ( code_hash BLOB PRIMARY KEY, member_pubkey BLOB NOT NULL, device_pubkey BLOB NOT NULL, display_name TEXT NOT NULL DEFAULT '', cert BLOB NOT NULL, cert_hash BLOB NOT NULL, status TEXT NOT NULL DEFAULT 'pending', created_at INTEGER NOT NULL, expires_at INTEGER NOT NULL, used_at INTEGER);";
 const CREATE_PRESENCE_CHALLENGES: &str = "CREATE TABLE IF NOT EXISTS presence_challenges ( code_hash BLOB PRIMARY KEY, nonce_hash BLOB NOT NULL, status TEXT NOT NULL DEFAULT 'pending', created_at INTEGER NOT NULL, expires_at INTEGER NOT NULL, used_at INTEGER);";
+const CREATE_STREAM_TOKENS: &str = "CREATE TABLE IF NOT EXISTS stream_tokens ( token_hash BLOB PRIMARY KEY, member_pubkey BLOB NOT NULL, blob_id BLOB NOT NULL, created_at INTEGER NOT NULL, expires_at INTEGER NOT NULL);";
 const CREATE_ENROLLMENTS: &str = "CREATE TABLE IF NOT EXISTS enrollments ( id INTEGER PRIMARY KEY AUTOINCREMENT, member_pubkey BLOB NOT NULL, device_pubkey BLOB NOT NULL, cert_hash BLOB NOT NULL, approver_kind TEXT NOT NULL, approver_member_pubkey BLOB, approver_device_pubkey BLOB, approval_signature BLOB NOT NULL, approval_timestamp INTEGER NOT NULL DEFAULT 0, created_at INTEGER NOT NULL);";
 const CREATE_RECOVERY_APPROVERS: &str = "CREATE TABLE IF NOT EXISTS recovery_approvers ( recovery_pubkey BLOB PRIMARY KEY, label TEXT NOT NULL DEFAULT '', created_at INTEGER NOT NULL);";
 const CREATE_MESSAGE_SESSIONS: &str = "CREATE TABLE IF NOT EXISTS message_sessions ( message_id INTEGER PRIMARY KEY, session_id BLOB NOT NULL, message_index INTEGER NOT NULL, FOREIGN KEY (message_id) REFERENCES user_messages(id) ON DELETE CASCADE);";
@@ -2647,6 +2669,61 @@ impl Store {
         let changed = self.conn.execute(
             "UPDATE presence_challenges SET status='used', used_at = ? WHERE code_hash = ? AND status = 'pending'",
             params![now as i64, &code_hash[..]],
+        )?;
+        Ok(changed > 0)
+    }
+
+    // -- stream tokens (Watch playback) ----------------------
+
+    /// Create the `stream_tokens` table if needed.
+    pub fn stream_tokens_init(&self) -> Result<()> {
+        self.conn.execute_batch(CREATE_STREAM_TOKENS)?;
+        Ok(())
+    }
+
+    /// Store a newly issued stream token (the store half of
+    /// `POST /watch/stream-token`). `token_hash` is SHA-256 of
+    /// the 32-byte token; the token itself is never stored.
+    pub fn stream_token_create(
+        &self,
+        token_hash: &[u8; 32],
+        member_pubkey: &[u8; PUBKEY_SIZE],
+        blob_id: &[u8],
+        now: u64,
+        expires_at: u64,
+    ) -> Result<()> {
+        self.stream_tokens_init()?;
+        self.conn.execute(
+            "INSERT INTO stream_tokens (token_hash, member_pubkey, blob_id, created_at, expires_at) VALUES (?, ?, ?, ?, ?)",
+            params![&token_hash[..], &member_pubkey[..], blob_id, now as i64, expires_at as i64],
+        )?;
+        Ok(())
+    }
+
+    /// The stream token recorded for a token hash, `Ok(None)`
+    /// when unknown.
+    pub fn stream_token_get(
+        &self,
+        token_hash: &[u8; 32],
+    ) -> Result<Option<StreamTokenRecord>> {
+        self.stream_tokens_init()?;
+        let mut stmt = self.conn.prepare(
+            "SELECT token_hash, member_pubkey, blob_id, created_at, expires_at FROM stream_tokens WHERE token_hash = ?",
+        )?;
+        let mut rows = stmt.query(params![&token_hash[..]])?;
+        match rows.next()? {
+            Some(row) => Ok(Some(stream_token_from_row(row)?)),
+            None => Ok(None),
+        }
+    }
+
+    /// Delete one stream token (lazy sweep of an expired
+    /// token on lookup). Returns whether a row changed.
+    pub fn stream_token_delete(&self, token_hash: &[u8; 32]) -> Result<bool> {
+        self.stream_tokens_init()?;
+        let changed = self.conn.execute(
+            "DELETE FROM stream_tokens WHERE token_hash = ?",
+            params![&token_hash[..]],
         )?;
         Ok(changed > 0)
     }
@@ -4605,6 +4682,18 @@ fn pairing_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<PairingRecord> 
         created_at: row.get::<_, i64>(7)? as u64,
         expires_at: row.get::<_, i64>(8)? as u64,
         used_at: row.get::<_, Option<i64>>(9)?.map(|v| v as u64),
+    })
+}
+
+fn stream_token_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<StreamTokenRecord> {
+    let hash_blob: Vec<u8> = row.get(0)?;
+    let member_blob: Vec<u8> = row.get(1)?;
+    Ok(StreamTokenRecord {
+        token_hash: blob_to_array(&hash_blob),
+        member_pubkey: blob_to_array(&member_blob),
+        blob_id: row.get(2)?,
+        created_at: row.get::<_, i64>(3)? as u64,
+        expires_at: row.get::<_, i64>(4)? as u64,
     })
 }
 
