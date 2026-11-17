@@ -300,6 +300,7 @@ pub fn envelope_content_type_name(content_type: u32) -> &'static str {
         160 => "MediaAddToAlbumRequest",
         162 => "CalendarEvent",
         163 => "MessageReaction",
+        164 => "MemberLocation",
         161 => "CollaborativeProjectCreate",
         _ => "Unknown",
     }
@@ -1055,6 +1056,17 @@ impl IngestPipeline {
             let store = self.store.lock().unwrap();
             crate::reactions::verify_reaction_envelope(&store, envelope, now_epoch())
                 .map_err(|e| Error::Validation(format!("message reaction rejected: {e}")))?;
+        }
+
+        // 2e. Member locations get the same content-level
+        // verification: record signature, acting device
+        // enrolled/trusted (which also means a member can only
+        // publish their own location), and the per-member
+        // version rule.
+        if header.content_type == crate::locations::CONTENT_MEMBER_LOCATION {
+            let store = self.store.lock().unwrap();
+            crate::locations::verify_location_envelope(&store, envelope, now_epoch())
+                .map_err(|e| Error::Validation(format!("member location rejected: {e}")))?;
         }
 
         // 3. Deduplication: SHA-256 of the serialized envelope.

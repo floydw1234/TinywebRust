@@ -446,3 +446,38 @@ message MessageReaction {
   bytes signature = 8;             // 64 bytes Ed25519, by actor device key
 }
 
+// Member location record: ONE message for the whole lifecycle
+// of one member's shared location. Publish and stop-sharing
+// are all this same record re-issued with a later updated_at;
+// a node keeps ONLY the newest version per member (a
+// projection, like MessageReaction — never an append-only
+// trail), and a version with sharing_off = true is the
+// tombstone: that member shares nothing and the projection
+// holds no location for them. V1 is current location +
+// freshness only; there is no history.
+//
+// The record is the payload of a CONTENT_MEMBER_LOCATION
+// (164) envelope, carried in the clear (signed but NOT
+// encrypted — the same deliberate, reversible choice as
+// CalendarEvent / MessageReaction: locations live only on
+// the family box; encrypting location payloads under group
+// sessions can come later without changing this record).
+// The signature covers a domain-separated digest ("TWLOC")
+// of fields 1-6 and 8 (see rust/src/locations.rs
+// `location_digest` for the exact byte order) and is made by
+// the publishing member's device key (field 6). The actor
+// (fields 5-6) is the member publishing their OWN location:
+// a member publishes only their own location. The envelope
+// header sender is the same device key, and the header
+// timestamp is the record's updated_at (its version clock).
+message MemberLocation {
+  double latitude = 1;             // Degrees, -90..90; meaningless when sharing_off
+  double longitude = 2;            // Degrees, -180..180; meaningless when sharing_off
+  double accuracy = 3;             // Accuracy radius in meters; meaningless when sharing_off
+  uint64 updated_at = 4;           // Seconds since epoch; version clock
+  bytes actor_member_pubkey = 5;   // 32 bytes: publishing member
+  bytes actor_device_pubkey = 6;   // 32 bytes: that member's device (signer)
+  bytes signature = 7;             // 64 bytes Ed25519, by actor device key
+  bool sharing_off = 8;            // true = tombstone: member shares nothing
+}
+

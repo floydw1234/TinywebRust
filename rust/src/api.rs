@@ -37,11 +37,11 @@ use sha2::{Digest, Sha256};
 use crate::gossip::GossipService;
 use crate::proto::{
     CalendarEvent, ClientRequest, ConversationList, DeviceCertificate, Envelope, GroupKeyShare,
-    Message, MessageList, MessageReaction,
+    MemberLocation, Message, MessageList, MessageReaction,
 };
 use crate::store::{
-    DeviceStatus, EnrollmentRecord, EventRecord, GroupRecord, PermissionScope, ReactionRecord,
-    Store, PERMISSION_VIEW_LOCATION, PUBKEY_SIZE,
+    DeviceStatus, EnrollmentRecord, EventRecord, GroupRecord, LocationRecord, PermissionScope,
+    ReactionRecord, Store, PERMISSION_VIEW_LOCATION, PUBKEY_SIZE,
 };
 use crate::validation::{
     self, GossipValidationConfig,
@@ -519,6 +519,8 @@ pub enum Route {
     Event { event_id: String },
     /// `GET /reactions` — current reactions for one thread context.
     Reactions,
+    /// `GET /locations` — current location per sharing member.
+    Locations,
     /// No route matched: C replies 404.
     NotFound,
 }
@@ -553,6 +555,7 @@ pub fn route(path: &str) -> Route {
         "/household/devices" => Route::HouseholdDevices,
         "/events" => Route::Events,
         "/reactions" => Route::Reactions,
+        "/locations" => Route::Locations,
         _ => {
             if let Some(rest) = path.strip_prefix("/events/") {
                 if !rest.is_empty() && !rest.contains('/') {
@@ -616,6 +619,7 @@ fn allowed_methods_for(path: &str) -> &'static str {
         _ if path.starts_with("/groups/") => "GET, POST, DELETE, OPTIONS",
         "/events" => "GET, POST, OPTIONS",
         "/reactions" => "GET, OPTIONS",
+        "/locations" => "GET, OPTIONS",
         _ if path.starts_with("/events/") => "GET, POST, PUT, DELETE, OPTIONS",
         "/content/recent" => "GET, OPTIONS",
         "/gossip/peers"
@@ -1049,6 +1053,10 @@ pub fn handle_request(state: &ApiState, request: &Request) -> Response {
         },
         Route::Reactions => match request.method.as_str() {
             "GET" => handle_list_reactions(state, request),
+            _ => Response::json_error(405, "Method Not Allowed"),
+        },
+        Route::Locations => match request.method.as_str() {
+            "GET" => handle_list_locations(state, request),
             _ => Response::json_error(405, "Method Not Allowed"),
         },
         Route::NotFound => Response::json_error(404, "Not Found"),
@@ -3226,6 +3234,13 @@ fn content_reject(context: &str, reason: &str) {
 ///   requester must be the reacting member. The stored
 ///   envelope is folded into the reactions projection before
 ///   replying. (Signed but not encrypted, like events.)
+/// - 164 (`CONTENT_MEMBER_LOCATION`): a member location
+///   version, verified in full by
+///   [`crate::locations::verify_location_envelope`]; the
+///   requester must be the publishing member (a member
+///   publishes only their own location). The stored envelope
+///   is folded into the locations projection before replying.
+///   (Signed but not encrypted, like events/reactions.)
 /// Anything else is refused and logged — the typed endpoints
 /// (messages, location) remain the path for their own types.
 fn handle_content_submit(state: &ApiState, request: &Request) -> Response {
@@ -3266,6 +3281,7 @@ fn handle_content_submit(state: &ApiState, request: &Request) -> Response {
     // one store lock; storage happens below on success.
     let mut event_submit: Option<CalendarEvent> = None;
     let mut reaction_submit: Option<MessageReaction> = None;
+    let mut location_submit: Option<MemberLocation> = None;
     let share_audit: Option<(GroupKeyShare, [u8; PUBKEY_SIZE], [u8; PUBKEY_SIZE], [u8; PUBKEY_SIZE], [u8; PUBKEY_SIZE])> = {
         let store = state.store.lock().unwrap();
         match content_type {
@@ -3419,6 +3435,35 @@ fn handle_content_submit(state: &ApiState, request: &Request) -> Response {
                 reaction_submit = Some(reaction);
                 None
             }
+            crate::locations::CONTENT_MEMBER_LOCATION => {
+                let location =
+                    match crate::locations::verify_location_envelope(&store, &envelope, now) {
+                        Ok(l) => l,
+                        Err(e) => {
+                            content_reject("submit location", &format!("location rejected: {e}"));
+                            return Response::json_error(
+                                403,
+                                &format!("Member location rejected: {e}"),
+                            );
+                        }
+                    };
+                if location.actor_member_pubkey != requester.as_slice() {
+                    content_reject(
+                        "submit location",
+                        &format!(
+                            "location actor member {} is not the requester {}",
+                            hex_encode(&location.actor_member_pubkey),
+                            hex_encode(&requester)
+                        ),
+                    );
+                    return Response::json_error(
+                        403,
+                        "Location actor must be the requesting member",
+                    );
+                }
+                location_submit = Some(location);
+                None
+            }
             other => {
                 content_reject(
                     "submit",
@@ -3473,6 +3518,9 @@ fn handle_content_submit(state: &ApiState, request: &Request) -> Response {
         }
         if reaction_submit.is_some() {
             let _ = store.reactions_project_pending();
+        }
+        if location_submit.is_some() {
+            let _ = store.locations_project_pending();
         }
     }
     // Rebroadcast to peer nodes, as the message path does; the
@@ -3898,6 +3946,60 @@ fn handle_list_reactions(state: &ApiState, request: &Request) -> Response {
             )
         }
         Err(_) => Response::json_error(500, "Store error"),
+    }
+}
+
+// -- member locations -------------------------------------------
+
+fn locations_reject(context: &str, reason: &str) {
+    eprintln!("api locations: rejected {context}: {reason}");
+}
+
+fn location_json(location: &LocationRecord) -> serde_json::Value {
+    json!({
+        "member_pubkey": hex_encode(&location.actor_member_pubkey),
+        "latitude": location.latitude,
+        "longitude": location.longitude,
+        "accuracy": location.accuracy,
+        "updated_at": location.updated_at,
+    })
+}
+
+/// `GET /locations` — the current location per member: the
+/// newest location version held for each member who is
+/// sharing. Members with no record, and members whose newest
+/// version is a `sharing_off` tombstone, are absent.
+///
+/// Why a dedicated endpoint: submission reuses the generic
+/// `POST /content/submit` (content type 164), but the generic
+/// `GET /content/recent` fetch is keyed by envelope
+/// sender/recipient and location envelopes are addressed to
+/// no key (like events/reactions), so it cannot serve every
+/// member's current location; this projection-backed
+/// endpoint can. Any authenticated household member may read
+/// it (the same household visibility events/reactions have).
+fn handle_list_locations(state: &ApiState, request: &Request) -> Response {
+    if let Err(r) = authenticate(state, request) {
+        return r;
+    }
+    let records = {
+        let store = state.store.lock().unwrap();
+        store.locations_list()
+    };
+    match records {
+        Ok(records) => {
+            let locations: Vec<serde_json::Value> =
+                records.iter().map(location_json).collect();
+            let count = locations.len();
+            Response::json(
+                200,
+                json!({ "locations": locations, "count": count }).to_string(),
+            )
+        }
+        Err(_) => {
+            locations_reject("list", "store error");
+            Response::json_error(500, "Store error")
+        }
     }
 }
 
@@ -7702,6 +7804,195 @@ mod tests {
 
         // Nothing was stored.
         let (_, list) = list_reactions(&state, &a, "context=group-1&include_removed=1");
+        assert_eq!(list["count"], 0);
+    }
+
+    // -- Member locations -----------------------------------------
+
+    fn sample_location(
+        latitude: f64,
+        longitude: f64,
+        accuracy: f64,
+        sharing_off: bool,
+        updated_at: u64,
+    ) -> MemberLocation {
+        MemberLocation {
+            latitude,
+            longitude,
+            accuracy,
+            updated_at,
+            actor_member_pubkey: Vec::new(),
+            actor_device_pubkey: Vec::new(),
+            signature: Vec::new(),
+            sharing_off,
+        }
+    }
+
+    fn build_location_for(member: &GroupTestMember, location: &MemberLocation) -> Envelope {
+        crate::locations::build_location_envelope(&member.ks, "phone", location).unwrap()
+    }
+
+    fn send_location(
+        state: &ApiState,
+        member: &GroupTestMember,
+        envelope: &Envelope,
+    ) -> Response {
+        let mut req = signed_request(
+            &member.signing,
+            &member.member_pk,
+            "POST",
+            "/content/submit",
+            "",
+            now_epoch(),
+        );
+        req.body = envelope.encode_to_vec();
+        handle_request(state, &req)
+    }
+
+    fn list_locations(
+        state: &ApiState,
+        member: &GroupTestMember,
+    ) -> (u16, serde_json::Value) {
+        let resp = handle_request(state, &signed_get(member, "/locations", ""));
+        let value: serde_json::Value =
+            serde_json::from_slice(&resp.body).unwrap_or(serde_json::Value::Null);
+        (resp.status, value)
+    }
+
+    #[test]
+    fn location_content_type_and_route_pin() {
+        // Pinned: next free value after CONTENT_MESSAGE_REACTION
+        // (163); the phone apps depend on this number.
+        assert_eq!(crate::locations::CONTENT_MEMBER_LOCATION, 164);
+        assert_eq!(route("/locations"), Route::Locations);
+    }
+
+    #[test]
+    fn location_submit_fetch_supersede_stale_and_tombstone_via_api() {
+        let state = empty_state();
+        let a = group_test_member(&state, "A");
+        let b = group_test_member(&state, "B");
+        let now = now_epoch();
+
+        // Nobody is sharing yet; unauthenticated reads refuse.
+        let (status, list) = list_locations(&state, &b);
+        assert_eq!(status, 200);
+        assert_eq!(list["count"], 0, "list: {list}");
+        let unauthenticated = handle_request(
+            &state,
+            &Request {
+                method: "GET".to_string(),
+                path: "/locations".to_string(),
+                query: String::new(),
+                headers: HashMap::new(),
+                body: Vec::new(),
+            },
+        );
+        assert_eq!(unauthenticated.status, 401);
+
+        // Submit + fetch: A publishes, B (another member) reads
+        // the current locations.
+        let resp = send_location(
+            &state,
+            &a,
+            &build_location_for(&a, &sample_location(39.7392, -104.9903, 12.5, false, now)),
+        );
+        assert_eq!(resp.status, 202, "submit: {}", String::from_utf8_lossy(&resp.body));
+        let (status, list) = list_locations(&state, &b);
+        assert_eq!(status, 200);
+        assert_eq!(list["count"], 1, "list: {list}");
+        assert_eq!(
+            list["locations"][0]["member_pubkey"],
+            hex_encode(&a.member_pk)
+        );
+        assert_eq!(list["locations"][0]["latitude"], 39.7392);
+        assert_eq!(list["locations"][0]["longitude"], -104.9903);
+        assert_eq!(list["locations"][0]["accuracy"], 12.5);
+        assert_eq!(list["locations"][0]["updated_at"], now);
+
+        // Supersede: a newer updated_at replaces the fix.
+        let resp = send_location(
+            &state,
+            &a,
+            &build_location_for(&a, &sample_location(39.75, -104.99, 8.0, false, now + 10)),
+        );
+        assert_eq!(resp.status, 202, "supersede: {}", String::from_utf8_lossy(&resp.body));
+        let (_, list) = list_locations(&state, &b);
+        assert_eq!(list["count"], 1);
+        assert_eq!(list["locations"][0]["latitude"], 39.75);
+        assert_eq!(list["locations"][0]["updated_at"], now + 10);
+
+        // An older version is rejected and changes nothing.
+        let resp = send_location(
+            &state,
+            &a,
+            &build_location_for(&a, &sample_location(38.0, -103.0, 5.0, false, now + 5)),
+        );
+        assert_eq!(resp.status, 403, "stale: {}", String::from_utf8_lossy(&resp.body));
+        let (_, list) = list_locations(&state, &b);
+        assert_eq!(list["locations"][0]["latitude"], 39.75);
+
+        // A second member's location is a separate entry.
+        let resp = send_location(
+            &state,
+            &b,
+            &build_location_for(&b, &sample_location(40.0, -105.0, 20.0, false, now + 20)),
+        );
+        assert_eq!(resp.status, 202);
+        let (_, list) = list_locations(&state, &a);
+        assert_eq!(list["count"], 2, "list: {list}");
+
+        // Tombstone: A's newer sharing_off version removes A
+        // from GET /locations; B's entry is untouched.
+        let resp = send_location(
+            &state,
+            &a,
+            &build_location_for(&a, &sample_location(0.0, 0.0, 0.0, true, now + 30)),
+        );
+        assert_eq!(resp.status, 202, "tombstone: {}", String::from_utf8_lossy(&resp.body));
+        let (_, list) = list_locations(&state, &b);
+        assert_eq!(list["count"], 1, "list: {list}");
+        assert_eq!(
+            list["locations"][0]["member_pubkey"],
+            hex_encode(&b.member_pk)
+        );
+    }
+
+    #[test]
+    fn location_bad_signatures_and_wrong_actor_via_api() {
+        let state = empty_state();
+        let a = group_test_member(&state, "A");
+        let b = group_test_member(&state, "B");
+        let now = now_epoch();
+        let envelope =
+            build_location_for(&a, &sample_location(39.7392, -104.9903, 12.5, false, now));
+
+        // Record signature corrupted, envelope re-signed so
+        // only the record-level check can catch it (403).
+        let mut record =
+            MemberLocation::decode(envelope.payload_ciphertext.as_slice()).unwrap();
+        record.signature[0] ^= 0xFF;
+        let mut forged = envelope.clone();
+        forged.payload_ciphertext = record.encode_to_vec();
+        forged.signature = Vec::new();
+        let digest = validation::compute_envelope_signing_digest(&forged).unwrap();
+        forged.signature = device_signing(&a).sign(&digest).to_bytes().to_vec();
+        let resp = send_location(&state, &a, &forged);
+        assert_eq!(resp.status, 403, "forged: {}", String::from_utf8_lossy(&resp.body));
+
+        // Envelope signature stripped: validation refuses (400).
+        let mut tampered = envelope.clone();
+        tampered.signature = vec![0u8; 64];
+        let resp = send_location(&state, &a, &tampered);
+        assert_eq!(resp.status, 400, "tampered: {}", String::from_utf8_lossy(&resp.body));
+
+        // A's envelope under B's request auth: a member cannot
+        // publish another member's location (403).
+        let resp = send_location(&state, &b, &envelope);
+        assert_eq!(resp.status, 403, "wrong requester: {}", String::from_utf8_lossy(&resp.body));
+
+        // Nothing was stored.
+        let (_, list) = list_locations(&state, &a);
         assert_eq!(list["count"], 0);
     }
 

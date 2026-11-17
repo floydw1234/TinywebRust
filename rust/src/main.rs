@@ -23,6 +23,7 @@ pub mod events;
 pub mod gossip;
 pub mod identity;
 pub mod keystore;
+pub mod locations;
 pub mod proto;
 pub mod reactions;
 pub mod sessions;

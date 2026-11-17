@@ -76,6 +76,14 @@ enum ContentType {
   // (content.proto MessageReaction). Signed but not encrypted,
   // like CONTENT_CALENDAR_EVENT. Next free value after 162.
   CONTENT_MESSAGE_REACTION = 163;
+  // Member location: the versioned location record
+  // (content.proto MemberLocation). Signed but not encrypted,
+  // like CONTENT_CALENDAR_EVENT / CONTENT_MESSAGE_REACTION.
+  // Next free value after 163. Note: 33 above
+  // (CONTENT_LOCATION_UPDATE) is the legacy C-era one-shot
+  // location sketch; member locations take this new value
+  // rather than overloading it (enum values are forever).
+  CONTENT_MEMBER_LOCATION = 164;
 }
 
 message EnvelopeHeader {

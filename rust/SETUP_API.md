@@ -594,3 +594,160 @@ Errors (all `{"error": ...}`):
 | 401 | `Invalid presence signature` | Presence signature does not verify under the joiner device key. |
 | 400 | `Enrollment could not be completed` | Stored certificate fails re-verification at completion, or another completion failure. |
 | 500 | `Internal error` | Store failure. |
+
+## Member locations
+
+A member may publish their current location to the family box.
+Per-person opt-in lives on the member's phone; the box simply
+stores the newest signed update per member. Locations live only
+on the family box — nothing about this feature phones home
+anywhere else.
+
+V1 is current location + freshness only. There is **no history**:
+the store keeps only the newest record per member (a rebuildable
+projection of the envelope store, like message reactions), never
+an append-only trail.
+
+### The record
+
+Locations are a signed content type, submitted through the
+generic content path (below) — there is no location-specific
+submit endpoint. The content type is pinned:
+
+```
+CONTENT_MEMBER_LOCATION = 164
+```
+
+(next free value after `CONTENT_MESSAGE_REACTION` = 163; the
+phone apps depend on this exact number.)
+
+The record is the `MemberLocation` protobuf message
+(`content.proto`):
+
+| Field | Number | Type | Meaning |
+| --- | --- | --- | --- |
+| `latitude` | 1 | double | Degrees, -90..90. Meaningless when `sharing_off`. |
+| `longitude` | 2 | double | Degrees, -180..180. Meaningless when `sharing_off`. |
+| `accuracy` | 3 | double | Accuracy radius in meters. Meaningless when `sharing_off`. |
+| `updated_at` | 4 | uint64 | Seconds since epoch; the version clock. |
+| `actor_member_pubkey` | 5 | bytes (32) | The publishing member. |
+| `actor_device_pubkey` | 6 | bytes (32) | That member's device; the signer. |
+| `signature` | 7 | bytes (64) | Ed25519 by the actor device key, over the digest below. |
+| `sharing_off` | 8 | bool | Tombstone: this member shares nothing. Coordinates are meaningless. |
+
+The signature is Ed25519 by the actor device key over:
+
+```
+SHA256("TWLOC\0"
+       || latitude   (f64 LE, 8 bytes)
+       || longitude  (f64 LE, 8 bytes)
+       || accuracy   (f64 LE, 8 bytes)
+       || updated_at (u64 LE, 8 bytes)
+       || actor_member_pubkey (32 bytes)
+       || actor_device_pubkey (32 bytes)
+       || sharing_off (1 byte: 0 or 1))
+```
+
+in exactly that order. The `signature` field itself is excluded.
+Every field is fixed-size, so no length prefixes appear (the same
+convention `reaction_digest` uses: length prefixes only for its
+string fields). This holds for tombstones too: the (meaningless)
+coordinate values a tombstone carries are still hashed. The
+implementation is `location_digest` in `rust/src/locations.rs`;
+the apps must reproduce it byte for byte.
+
+### Envelope
+
+The record rides in the clear as the payload of a
+`CONTENT_MEMBER_LOCATION` (164) envelope — signed but **not**
+encrypted, the same deliberate choice as calendar events and
+reactions. The envelope has a zero-filled 24-byte payload nonce,
+no key wraps, no recipients and no group; the ephemeral key and
+the header sender are the actor device key, and the header
+timestamp is the record's `updated_at`. Build one with
+`locations::build_location_envelope` (it fills in the actor
+fields and computes both signatures).
+
+### Authorization and versioning
+
+- The actor must be the member themselves: a member publishes
+  only their own location. The acting device must be an
+  enrolled, currently trusted device of that member — a device
+  is only ever trusted for its own member, so a record naming
+  someone else as the actor is rejected even when every
+  signature on it verifies. On `POST /content/submit` the
+  record's actor must additionally equal the request's
+  authenticated member.
+- Per member, the version with the greatest `updated_at` wins.
+  An older version is rejected as stale; a different payload at
+  the same `updated_at` is rejected as a conflict (the identical
+  payload at the same clock is a re-arrival and is accepted).
+  Tombstones take part in the rule like any other version, so a
+  fix older than a tombstone cannot resurrect a member who
+  stopped sharing.
+- On a live (non-tombstone) update the coordinates must be a
+  real fix: finite latitude in -90..90, finite longitude in
+  -180..180, finite non-negative accuracy.
+
+### POST /content/submit (content type 164)
+
+Submits one location version. Authenticated (TWREQUEST headers,
+as on other signed endpoints). The body is the serialized
+`Envelope` protobuf described above.
+
+Success is HTTP 202 `{"status": "accepted"}` (or
+`{"status": "duplicate"}` for a byte-identical re-submission).
+The stored envelope is folded into the locations projection
+before the reply, so a following `GET /locations` already
+reflects it.
+
+Errors (all `{"error": ...}`):
+
+| HTTP | Cause |
+| --- | --- |
+| 400 | Empty/oversize body, body is not an `Envelope`, envelope validation fails (including a bad envelope signature), or the content type is not accepted on this path. |
+| 401 | Missing/invalid/expired TWREQUEST auth headers, or an unregistered key. |
+| 403 | `Member location rejected: <reason>` — bad record signature, actor device not enrolled/trusted, stale or conflicting version, invalid coordinates — or the record's actor is not the requesting member. |
+| 500 | Store failure. |
+
+Gossip ingest applies the same verification
+(`locations::verify_location_envelope`) to location envelopes
+relayed from peer nodes.
+
+### GET /locations
+
+Returns the current location per member. Authenticated:
+any household member may read it (the same household visibility
+events and reactions have); unauthenticated requests return
+HTTP 401.
+
+No parameters. Success, HTTP 200:
+
+```json
+{
+  "locations": [
+    {
+      "member_pubkey": "<64 hex chars>",
+      "latitude": 39.7392,
+      "longitude": -104.9903,
+      "accuracy": 12.5,
+      "updated_at": 1700000100
+    }
+  ],
+  "count": 1
+}
+```
+
+- `member_pubkey`: hex, 32 bytes — the publishing member.
+- `latitude` / `longitude`: degrees (JSON numbers).
+- `accuracy`: accuracy radius in meters (JSON number).
+- `updated_at`: epoch seconds of the held version — the
+  freshness signal; clients decide staleness from it.
+- `count`: the number of entries in `locations`.
+
+Entries are ordered by member pubkey. Members with no record,
+and members whose newest version is a `sharing_off` tombstone,
+are **absent** — there is no entry (not even a null one) for a
+member who is not sharing. A store failure returns HTTP 500
+`{"error": "Store error"}`. Wrong-method requests return
+HTTP 405 `{"error": "Method Not Allowed"}`.
