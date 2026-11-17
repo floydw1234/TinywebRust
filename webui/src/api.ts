@@ -694,6 +694,25 @@ export async function requestStreamToken(blobIdHex: string): Promise<{ stream_to
   return r.json as { stream_token: string; expires_at: number }
 }
 
+// ---- Call signaling (Calls C1) ----
+
+export interface CallSignalRow {
+  call_id: string // hex, 16 bytes
+  kind: string // invite|accept|decline|end|candidate
+  from_member_pubkey: string // hex
+  from_device_pubkey: string // hex
+  media_fingerprint: string
+  payload: string
+  created_at: number
+}
+
+/** GET /calls/signals?since= — signals addressed to the caller's device, oldest first. */
+export async function getCallSignals(since: number): Promise<CallSignalRow[]> {
+  const r = await rawFetch('GET', `/calls/signals?since=${Math.max(0, Math.floor(since))}`, { signed: true })
+  throwIfError(r, 'Failed to fetch call signals')
+  return (r.json?.signals || []) as CallSignalRow[]
+}
+
 /** Playback URL the <video> element loads (gate cookie + stream token). */
 export function blobStreamUrl(blobIdHex: string, streamToken: string): string {
   return `${getBaseUrl()}/blobs/${blobIdHex}?stream_token=${encodeURIComponent(streamToken)}`
