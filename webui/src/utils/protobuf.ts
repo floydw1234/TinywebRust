@@ -220,6 +220,64 @@ const PROTO_DEFINITION = `
     bool deleted = 15;
     bytes signature = 16;
   }
+
+  message BlobKeyWrap {
+    bytes recipient_member_pubkey = 1;
+    bytes recipient_device_pubkey = 2;
+    bytes ephemeral_pubkey = 3;
+    bytes key_nonce = 4;
+    bytes wrapped_key = 5;
+  }
+
+  message BlobAnnouncement {
+    bytes blob_id = 1;
+    uint64 size = 2;
+    string kind = 3;
+    string filename = 4;
+    bytes sender_member_pubkey = 5;
+    bytes sender_device_pubkey = 6;
+    uint64 created_at = 7;
+    uint64 updated_at = 8;
+    bool deleted = 9;
+    bytes group_id = 10;
+    bytes session_id = 11;
+    repeated BlobKeyWrap key_wraps = 12;
+    bytes signature = 13;
+    bytes actor_member_pubkey = 14;
+    bytes actor_device_pubkey = 15;
+    bool library = 16;
+  }
+
+  message WatchLibraryItem {
+    bytes item_id = 1;
+    string title = 2;
+    string kind = 3;
+    string show_title = 4;
+    uint32 season = 5;
+    uint32 episode = 6;
+    uint64 runtime_seconds = 7;
+    bytes media_blob_id = 8;
+    bytes poster_blob_id = 9;
+    string format = 10;
+    bytes added_by_member_pubkey = 11;
+    bytes added_by_device_pubkey = 12;
+    uint64 created_at = 13;
+    uint64 updated_at = 14;
+    bool deleted = 15;
+    bytes signature = 16;
+    bytes actor_member_pubkey = 17;
+    bytes actor_device_pubkey = 18;
+  }
+
+  message WatchProgress {
+    bytes item_id = 1;
+    uint64 position_seconds = 2;
+    bool watched = 3;
+    uint64 updated_at = 4;
+    bytes actor_member_pubkey = 5;
+    bytes actor_device_pubkey = 6;
+    bytes signature = 7;
+  }
 `
 
 interface Types {
@@ -234,6 +292,9 @@ interface Types {
   GroupKeyShare: protobuf.Type
   ConversationMetadata: protobuf.Type
   CalendarEvent: protobuf.Type
+  BlobAnnouncement: protobuf.Type
+  WatchLibraryItem: protobuf.Type
+  WatchProgress: protobuf.Type
 }
 
 let cached: Types | null = null
@@ -253,6 +314,9 @@ function types(): Types {
     GroupKeyShare: root.lookupType('tinyweb.GroupKeyShare'),
     ConversationMetadata: root.lookupType('tinyweb.ConversationMetadata'),
     CalendarEvent: root.lookupType('tinyweb.CalendarEvent'),
+    BlobAnnouncement: root.lookupType('tinyweb.BlobAnnouncement'),
+    WatchLibraryItem: root.lookupType('tinyweb.WatchLibraryItem'),
+    WatchProgress: root.lookupType('tinyweb.WatchProgress'),
   }
   return cached
 }
@@ -820,4 +884,145 @@ export function deserializeCalendarEvent(bytes: Uint8Array): CalendarEventData {
     deleted: !!e.deleted,
     signature: asBytes(e.signature),
   }
+}
+
+// ---- Watch library (content.proto; SETUP_API.md Watch + blobs) ----
+
+/** CONTENT_BLOB_ANNOUNCEMENT in envelope.proto. */
+export const CONTENT_BLOB_ANNOUNCEMENT = 165
+/** CONTENT_WATCH_LIBRARY_ITEM in envelope.proto. */
+export const CONTENT_WATCH_LIBRARY_ITEM = 166
+/** CONTENT_WATCH_PROGRESS in envelope.proto. */
+export const CONTENT_WATCH_PROGRESS = 167
+
+export interface BlobKeyWrapData {
+  recipientMemberPubkey: Uint8Array
+  recipientDevicePubkey: Uint8Array
+  ephemeralPubkey: Uint8Array
+  keyNonce: Uint8Array
+  wrappedKey: Uint8Array
+}
+
+export interface BlobAnnouncementData {
+  blobId: Uint8Array // 32 bytes: SHA-256 of the file bytes
+  size: number
+  kind: string
+  filename: string
+  senderMemberPubkey: Uint8Array
+  senderDevicePubkey: Uint8Array
+  createdAt: number
+  updatedAt: number
+  deleted: boolean
+  groupId: Uint8Array
+  sessionId: Uint8Array
+  keyWraps: BlobKeyWrapData[]
+  signature: Uint8Array
+  actorMemberPubkey: Uint8Array
+  actorDevicePubkey: Uint8Array
+  library: boolean
+}
+
+export function serializeBlobAnnouncement(a: BlobAnnouncementData): Uint8Array {
+  const t = types()
+  const proto = {
+    blob_id: a.blobId,
+    size: a.size,
+    kind: a.kind || '',
+    filename: a.filename || '',
+    sender_member_pubkey: a.senderMemberPubkey,
+    sender_device_pubkey: a.senderDevicePubkey,
+    created_at: a.createdAt,
+    updated_at: a.updatedAt,
+    deleted: a.deleted || false,
+    group_id: a.groupId || new Uint8Array(0),
+    session_id: a.sessionId || new Uint8Array(0),
+    key_wraps: (a.keyWraps || []).map((w) => ({
+      recipient_member_pubkey: w.recipientMemberPubkey,
+      recipient_device_pubkey: w.recipientDevicePubkey,
+      ephemeral_pubkey: w.ephemeralPubkey,
+      key_nonce: w.keyNonce,
+      wrapped_key: w.wrappedKey,
+    })),
+    signature: a.signature,
+    actor_member_pubkey: a.actorMemberPubkey,
+    actor_device_pubkey: a.actorDevicePubkey,
+    library: a.library || false,
+  }
+  const err = t.BlobAnnouncement.verify(proto)
+  if (err) throw new Error(`Invalid BlobAnnouncement: ${err}`)
+  return new Uint8Array(t.BlobAnnouncement.encode(t.BlobAnnouncement.create(proto)).finish())
+}
+
+export interface WatchLibraryItemData {
+  itemId: Uint8Array // 16 bytes
+  title: string
+  kind: string // 'movie' | 'episode'
+  showTitle: string
+  season: number
+  episode: number
+  runtimeSeconds: number
+  mediaBlobId: Uint8Array // 32 bytes
+  posterBlobId: Uint8Array // 32 bytes or empty
+  format: string
+  addedByMemberPubkey: Uint8Array
+  addedByDevicePubkey: Uint8Array
+  createdAt: number
+  updatedAt: number
+  deleted: boolean
+  signature: Uint8Array
+  actorMemberPubkey: Uint8Array
+  actorDevicePubkey: Uint8Array
+}
+
+export function serializeWatchLibraryItem(item: WatchLibraryItemData): Uint8Array {
+  const t = types()
+  const proto = {
+    item_id: item.itemId,
+    title: item.title || '',
+    kind: item.kind || '',
+    show_title: item.showTitle || '',
+    season: item.season || 0,
+    episode: item.episode || 0,
+    runtime_seconds: item.runtimeSeconds || 0,
+    media_blob_id: item.mediaBlobId,
+    poster_blob_id: item.posterBlobId || new Uint8Array(0),
+    format: item.format || '',
+    added_by_member_pubkey: item.addedByMemberPubkey,
+    added_by_device_pubkey: item.addedByDevicePubkey,
+    created_at: item.createdAt,
+    updated_at: item.updatedAt,
+    deleted: item.deleted || false,
+    signature: item.signature,
+    actor_member_pubkey: item.actorMemberPubkey,
+    actor_device_pubkey: item.actorDevicePubkey,
+  }
+  const err = t.WatchLibraryItem.verify(proto)
+  if (err) throw new Error(`Invalid WatchLibraryItem: ${err}`)
+  return new Uint8Array(t.WatchLibraryItem.encode(t.WatchLibraryItem.create(proto)).finish())
+}
+
+export interface WatchProgressData {
+  itemId: Uint8Array // 16 bytes
+  positionSeconds: number
+  watched: boolean
+  updatedAt: number
+  actorMemberPubkey: Uint8Array
+  actorDevicePubkey: Uint8Array
+  signature: Uint8Array
+}
+
+export function serializeWatchProgress(p: WatchProgressData): Uint8Array {
+  const t = types()
+  const proto = {
+    item_id: p.itemId,
+    position_seconds: p.positionSeconds || 0,
+    watched: p.watched || false,
+    updated_at: p.updatedAt,
+    actor_member_pubkey: p.actorMemberPubkey,
+    actor_device_pubkey: p.actorDevicePubkey,
+    signature: p.signature,
+  }
+  const err = t.WatchProgress.verify(proto)
+  if (err) throw new Error(`Invalid WatchProgress: ${err}`)
+  return new Uint8Array(t.WatchProgress.encode(t.WatchProgress.create(proto)).finish())
 }

@@ -641,3 +641,110 @@ export async function revokeDeviceAsParent(
   throwIfError(r, 'Failed to revoke device')
   return r.json as RevokeDeviceResult
 }
+
+// ---- Watch library (SETUP_API.md) ----
+
+export interface WatchItem {
+  item_id: string // hex, 16 bytes
+  title: string
+  kind: string // 'movie' | 'episode'
+  show_title: string
+  season: number
+  episode: number
+  runtime_seconds: number
+  media_blob_id: string // hex, 32 bytes
+  poster_blob_id: string // hex, 32 bytes, or ''
+  format: string
+  added_by_member_pubkey: string
+  added_by_device_pubkey: string
+  created_at: number
+  updated_at: number
+}
+
+export interface WatchProgressRow {
+  item_id: string
+  member_pubkey: string
+  position_seconds: number
+  watched: boolean
+  updated_at: number
+}
+
+/** GET /watch/items — the whole library (enrolled members only). */
+export async function getWatchItems(): Promise<WatchItem[]> {
+  const r = await rawFetch('GET', '/watch/items', { signed: true })
+  throwIfError(r, 'Failed to list Watch items')
+  return (r.json?.items || []) as WatchItem[]
+}
+
+/** GET /watch/progress — only the authenticated member's own rows. */
+export async function getWatchProgress(): Promise<WatchProgressRow[]> {
+  const r = await rawFetch('GET', '/watch/progress', { signed: true })
+  throwIfError(r, 'Failed to get Watch progress')
+  return (r.json?.progress || []) as WatchProgressRow[]
+}
+
+/** POST /watch/stream-token — a 6-hour playback token for one blob. */
+export async function requestStreamToken(blobIdHex: string): Promise<{ stream_token: string; expires_at: number }> {
+  const r = await rawFetch('POST', '/watch/stream-token', {
+    signed: true,
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ blob_id: blobIdHex }),
+  })
+  throwIfError(r, 'Failed to get stream token')
+  return r.json as { stream_token: string; expires_at: number }
+}
+
+/** Playback URL the <video> element loads (gate cookie + stream token). */
+export function blobStreamUrl(blobIdHex: string, streamToken: string): string {
+  return `${getBaseUrl()}/blobs/${blobIdHex}?stream_token=${encodeURIComponent(streamToken)}`
+}
+
+/** GET /blobs/:id bytes with signed auth (poster images). */
+export async function fetchBlobBytes(blobIdHex: string): Promise<Uint8Array> {
+  const r = await rawFetch('GET', `/blobs/${blobIdHex}`, { signed: true })
+  throwIfError(r, 'Failed to fetch blob')
+  return r.bytes
+}
+
+/**
+ * PUT /blobs/:id with upload progress. XMLHttpRequest because
+ * fetch cannot report upload progress; headers are the usual
+ * TWREQUEST auth for the path the node sees.
+ */
+export async function uploadBlob(
+  blobIdHex: string,
+  bytes: Uint8Array,
+  onProgress: (percent: number) => void,
+): Promise<unknown> {
+  const base = getBaseUrl()
+  const url = `${base}/blobs/${blobIdHex}`
+  const auth = await signRequest('PUT', `/blobs/${blobIdHex}`, '')
+  return new Promise((resolve, reject) => {
+    const xhr = new XMLHttpRequest()
+    xhr.open('PUT', url)
+    xhr.setRequestHeader('X-User-Pubkey', auth['X-User-Pubkey'])
+    xhr.setRequestHeader('X-Signature', auth['X-Signature'])
+    xhr.setRequestHeader('X-Timestamp', auth['X-Timestamp'])
+    xhr.setRequestHeader('Content-Type', 'application/octet-stream')
+    xhr.upload.onprogress = (e) => {
+      if (e.lengthComputable && e.total > 0) onProgress(Math.round((e.loaded / e.total) * 100))
+    }
+    xhr.onload = () => {
+      let json: { error?: string } | null = null
+      try {
+        json = JSON.parse(xhr.responseText)
+      } catch {
+        /* not JSON */
+      }
+      if (xhr.status >= 200 && xhr.status < 300) {
+        onProgress(100)
+        resolve(json ?? xhr.responseText)
+      } else {
+        reject(new Error(`Blob upload failed: ${json?.error || xhr.responseText || `HTTP ${xhr.status}`}`))
+      }
+    }
+    xhr.onerror = () => reject(new Error(`Blob upload failed: network error uploading to ${url}`))
+    const body = new Uint8Array(bytes)
+    xhr.send(body.buffer as ArrayBuffer)
+  })
+}
