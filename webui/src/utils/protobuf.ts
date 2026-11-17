@@ -291,6 +291,40 @@ const PROTO_DEFINITION = `
     uint64 created_at = 9;
     bytes signature = 10;
   }
+
+  message TvState {
+    bytes item_id = 1;
+    string status = 2;
+    uint64 position_seconds = 3;
+    uint64 stamped_at = 4;
+    bytes remote_member_pubkey = 5;
+    bytes remote_device_pubkey = 6;
+    bytes session_id = 7;
+    uint64 updated_at = 8;
+    bytes actor_member_pubkey = 9;
+    bytes actor_device_pubkey = 10;
+    bytes signature = 11;
+  }
+
+  message CouchSeat {
+    bytes session_id = 1;
+    bool seated = 2;
+    uint64 updated_at = 3;
+    bytes actor_member_pubkey = 4;
+    bytes actor_device_pubkey = 5;
+    bytes signature = 6;
+  }
+
+  message CouchChat {
+    bytes session_id = 1;
+    bytes message_id = 2;
+    string kind = 3;
+    string text = 4;
+    uint64 created_at = 5;
+    bytes actor_member_pubkey = 6;
+    bytes actor_device_pubkey = 7;
+    bytes signature = 8;
+  }
 `
 
 interface Types {
@@ -309,6 +343,9 @@ interface Types {
   WatchLibraryItem: protobuf.Type
   WatchProgress: protobuf.Type
   CallSignal: protobuf.Type
+  TvState: protobuf.Type
+  CouchSeat: protobuf.Type
+  CouchChat: protobuf.Type
 }
 
 let cached: Types | null = null
@@ -332,6 +369,9 @@ function types(): Types {
     WatchLibraryItem: root.lookupType('tinyweb.WatchLibraryItem'),
     WatchProgress: root.lookupType('tinyweb.WatchProgress'),
     CallSignal: root.lookupType('tinyweb.CallSignal'),
+    TvState: root.lookupType('tinyweb.TvState'),
+    CouchSeat: root.lookupType('tinyweb.CouchSeat'),
+    CouchChat: root.lookupType('tinyweb.CouchChat'),
   }
   return cached
 }
@@ -1077,4 +1117,99 @@ export function serializeWatchProgress(p: WatchProgressData): Uint8Array {
   const err = t.WatchProgress.verify(proto)
   if (err) throw new Error(`Invalid WatchProgress: ${err}`)
   return new Uint8Array(t.WatchProgress.encode(t.WatchProgress.create(proto)).finish())
+}
+
+// ---- Watch Together TV (content.proto; SETUP_API.md "Watch Together") ----
+
+/** CONTENT_TV_STATE in envelope.proto. */
+export const CONTENT_TV_STATE = 169
+/** CONTENT_COUCH_SEAT in envelope.proto. */
+export const CONTENT_COUCH_SEAT = 170
+/** CONTENT_COUCH_CHAT in envelope.proto. */
+export const CONTENT_COUCH_CHAT = 171
+
+export interface TvStateData {
+  itemId: Uint8Array // 16 bytes, or empty when off
+  status: string // 'playing' | 'paused' | 'off'
+  positionSeconds: number
+  stampedAt: number
+  remoteMemberPubkey: Uint8Array // 32 bytes
+  remoteDevicePubkey: Uint8Array // 32 bytes
+  sessionId: Uint8Array // 16 bytes, or empty when never on
+  updatedAt: number
+  actorMemberPubkey: Uint8Array
+  actorDevicePubkey: Uint8Array
+  signature: Uint8Array
+}
+
+export function serializeTvState(s: TvStateData): Uint8Array {
+  const t = types()
+  const proto = {
+    item_id: s.itemId,
+    status: s.status || '',
+    position_seconds: s.positionSeconds || 0,
+    stamped_at: s.stampedAt || 0,
+    remote_member_pubkey: s.remoteMemberPubkey,
+    remote_device_pubkey: s.remoteDevicePubkey,
+    session_id: s.sessionId || new Uint8Array(0),
+    updated_at: s.updatedAt,
+    actor_member_pubkey: s.actorMemberPubkey,
+    actor_device_pubkey: s.actorDevicePubkey,
+    signature: s.signature,
+  }
+  const err = t.TvState.verify(proto)
+  if (err) throw new Error(`Invalid TvState: ${err}`)
+  return new Uint8Array(t.TvState.encode(t.TvState.create(proto)).finish())
+}
+
+export interface CouchSeatData {
+  sessionId: Uint8Array // 16 bytes
+  seated: boolean
+  updatedAt: number
+  actorMemberPubkey: Uint8Array
+  actorDevicePubkey: Uint8Array
+  signature: Uint8Array
+}
+
+export function serializeCouchSeat(s: CouchSeatData): Uint8Array {
+  const t = types()
+  const proto = {
+    session_id: s.sessionId,
+    seated: s.seated || false,
+    updated_at: s.updatedAt,
+    actor_member_pubkey: s.actorMemberPubkey,
+    actor_device_pubkey: s.actorDevicePubkey,
+    signature: s.signature,
+  }
+  const err = t.CouchSeat.verify(proto)
+  if (err) throw new Error(`Invalid CouchSeat: ${err}`)
+  return new Uint8Array(t.CouchSeat.encode(t.CouchSeat.create(proto)).finish())
+}
+
+export interface CouchChatData {
+  sessionId: Uint8Array // 16 bytes
+  messageId: Uint8Array // 16 bytes
+  kind: string // 'text' | 'remote_request'
+  text: string
+  createdAt: number
+  actorMemberPubkey: Uint8Array
+  actorDevicePubkey: Uint8Array
+  signature: Uint8Array
+}
+
+export function serializeCouchChat(c: CouchChatData): Uint8Array {
+  const t = types()
+  const proto = {
+    session_id: c.sessionId,
+    message_id: c.messageId,
+    kind: c.kind || '',
+    text: c.text || '',
+    created_at: c.createdAt,
+    actor_member_pubkey: c.actorMemberPubkey,
+    actor_device_pubkey: c.actorDevicePubkey,
+    signature: c.signature,
+  }
+  const err = t.CouchChat.verify(proto)
+  if (err) throw new Error(`Invalid CouchChat: ${err}`)
+  return new Uint8Array(t.CouchChat.encode(t.CouchChat.create(proto)).finish())
 }
