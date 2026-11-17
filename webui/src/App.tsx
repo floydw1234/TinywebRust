@@ -7,10 +7,11 @@ import Dashboard from './pages/Dashboard'
 import Messages from './pages/Messages'
 import Location from './pages/Location'
 import Events from './pages/Events'
+import Watch from './pages/Watch'
 import Enroll from './pages/Enroll'
 import Setup from './pages/Setup'
 
-type Tab = 'dashboard' | 'messages' | 'location' | 'events' | 'enroll' | 'setup'
+type Tab = 'dashboard' | 'messages' | 'location' | 'events' | 'watch' | 'enroll' | 'setup'
 
 export default function App() {
   const [tab, setTab] = useState<Tab>('dashboard')
@@ -115,6 +116,9 @@ export default function App() {
           <button className={tab === 'events' ? 'active' : ''} onClick={() => setTab('events')}>
             Events
           </button>
+          <button className={tab === 'watch' ? 'active' : ''} onClick={() => setTab('watch')}>
+            Watch
+          </button>
           <button className={tab === 'enroll' ? 'active' : ''} onClick={() => setTab('enroll')}>
             Enroll
           </button>
@@ -134,6 +138,7 @@ export default function App() {
         {tab === 'messages' && <Messages identity={identity} />}
         {tab === 'location' && <Location identity={identity} />}
         {tab === 'events' && <Events identity={identity} />}
+        {tab === 'watch' && <Watch identity={identity} />}
         {tab === 'enroll' && <Enroll onIdentityChanged={refreshIdentity} />}
         {tab === 'setup' && <Setup />}
       </main>
