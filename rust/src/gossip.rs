@@ -1102,6 +1102,24 @@ impl IngestPipeline {
                 .map_err(|e| Error::Validation(format!("call signal rejected: {e}")))?;
         }
 
+        if header.content_type == crate::tv::CONTENT_TV_STATE {
+            let store = self.store.lock().unwrap();
+            crate::tv::verify_tv_state_envelope(&store, envelope, now_epoch())
+                .map_err(|e| Error::Validation(format!("tv state rejected: {e}")))?;
+        }
+
+        if header.content_type == crate::tv::CONTENT_COUCH_SEAT {
+            let store = self.store.lock().unwrap();
+            crate::tv::verify_couch_seat_envelope(&store, envelope, now_epoch())
+                .map_err(|e| Error::Validation(format!("couch seat rejected: {e}")))?;
+        }
+
+        if header.content_type == crate::tv::CONTENT_COUCH_CHAT {
+            let store = self.store.lock().unwrap();
+            crate::tv::verify_couch_chat_envelope(&store, envelope, now_epoch())
+                .map_err(|e| Error::Validation(format!("couch chat rejected: {e}")))?;
+        }
+
         // 3. Deduplication: SHA-256 of the serialized envelope.
         let digest = store::location_store_compute_digest_envelope(envelope);
         let expires_at = validation::gossip_validation_expiration(envelope, &self.config);

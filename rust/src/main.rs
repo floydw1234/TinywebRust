@@ -30,6 +30,7 @@ pub mod proto;
 pub mod reactions;
 pub mod sessions;
 pub mod store;
+pub mod tv;
 pub mod validation;
 pub mod watch;
 

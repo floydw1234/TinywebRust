@@ -652,3 +652,81 @@ message CallSignal {
   bytes signature = 10;            // 64 bytes Ed25519, by the from device key
 }
 
+// Watch Together TV state (Watch Together): ONE record for
+// the household's single living-room TV. Turn-on, play/pause,
+// seek, turn-off and remote passes are this same record
+// re-issued with a later updated_at; a node keeps ONLY the
+// newest version (single row, like locations per member).
+//
+// The record is the payload of a CONTENT_TV_STATE (169)
+// envelope, carried in the clear (signed but NOT encrypted —
+// the events/reactions/locations precedent). The signature
+// covers a domain-separated digest ("TWTV") of fields 1-10
+// (see rust/src/tv.rs tv_state_digest) and is made by the
+// acting member's device key (field 10). The remote pair
+// (fields 5-6) is who currently holds the remote; the actor
+// (fields 9-10) issues THIS version. Control authority
+// (holder-or-parent, remote-pass rule) is enforced by the
+// node at verification — see rust/src/tv.rs and
+// rust/SETUP_API.md. The envelope header sender is the actor
+// device key and the header timestamp is the record's
+// updated_at (its version clock).
+message TvState {
+  bytes item_id = 1;               // 16 bytes: WatchLibraryItem.item_id; empty = TV off
+  string status = 2;               // "playing" | "paused" | "off"
+  uint64 position_seconds = 3;     // Position that was true at stamped_at
+  uint64 stamped_at = 4;           // Seconds since epoch: when position_seconds was true
+  bytes remote_member_pubkey = 5;  // 32 bytes: member holding the remote
+  bytes remote_device_pubkey = 6;  // 32 bytes: that member's device holding the remote
+  bytes session_id = 7;            // 16 bytes: one continuous viewing (fresh on turn-on / item change)
+  uint64 updated_at = 8;           // Seconds since epoch; the version clock
+  bytes actor_member_pubkey = 9;   // 32 bytes: member issuing this version
+  bytes actor_device_pubkey = 10;  // 32 bytes: that member's device (signer)
+  bytes signature = 11;            // 64 bytes Ed25519, by the actor device key
+}
+
+// Watch Together couch seat: a member sits down / leaves
+// while the TV is on. Updates are this same record re-issued
+// with a later updated_at; a node keeps ONLY the newest
+// version per (member, session_id). seated = false is the
+// leave tombstone.
+//
+// The record is the payload of a CONTENT_COUCH_SEAT (170)
+// envelope, carried in the clear, signed by the member's own
+// device (a member seats only themselves). The signature
+// covers a domain-separated digest ("TWSEAT") of fields 1-5
+// (see rust/src/tv.rs couch_seat_digest). The envelope header
+// sender is the actor device key and the header timestamp is
+// the record's updated_at (its version clock).
+message CouchSeat {
+  bytes session_id = 1;            // 16 bytes: TvState.session_id this seat belongs to
+  bool seated = 2;                 // true = sitting down (heartbeat re-issues this); false = left
+  uint64 updated_at = 3;           // Seconds since epoch; the version clock / heartbeat time
+  bytes actor_member_pubkey = 4;   // 32 bytes: member taking/leaving the seat
+  bytes actor_device_pubkey = 5;   // 32 bytes: that member's device (signer)
+  bytes signature = 6;             // 64 bytes Ed25519, by the actor device key
+}
+
+// Watch Together couch chat: a short live chat line sent
+// during a viewing (Twitch-style). Every line is a distinct
+// record (random message_id); there is no version rule —
+// lines are kept and read back in created_at order.
+//
+// The record is the payload of a CONTENT_COUCH_CHAT (171)
+// envelope, carried in the clear, signed by the sending
+// member's device. The signature covers a domain-separated
+// digest ("TWCHAT") of fields 1-7 (see rust/src/tv.rs
+// couch_chat_digest). The envelope header sender is the
+// actor device key and the header timestamp is the record's
+// created_at.
+message CouchChat {
+  bytes session_id = 1;            // 16 bytes: TvState.session_id the line belongs to
+  bytes message_id = 2;            // 16 bytes, random per line
+  string kind = 3;                 // "text" | "remote_request"
+  string text = 4;                 // The line; at most 500 characters
+  uint64 created_at = 5;           // Seconds since epoch
+  bytes actor_member_pubkey = 6;   // 32 bytes: member sending the line
+  bytes actor_device_pubkey = 7;   // 32 bytes: that member's device (signer)
+  bytes signature = 8;             // 64 bytes Ed25519, by the actor device key
+}
+

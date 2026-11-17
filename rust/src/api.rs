@@ -533,6 +533,12 @@ pub enum Route {
     WatchStreamToken,
     /// `GET /calls/signals` — call signals addressed to the caller.
     CallSignals,
+    /// `GET /watch/tv` — current living-room TV state.
+    WatchTv,
+    /// `GET /watch/couch` — currently seated members for the TV session.
+    WatchCouch,
+    /// `GET /watch/chat` — couch chat lines for one session.
+    WatchChat,
     /// No route matched: C replies 404.
     NotFound,
 }
@@ -573,6 +579,9 @@ pub fn route(path: &str) -> Route {
         "/watch/progress" => Route::WatchProgress,
         "/watch/stream-token" => Route::WatchStreamToken,
         "/calls/signals" => Route::CallSignals,
+        "/watch/tv" => Route::WatchTv,
+        "/watch/couch" => Route::WatchCouch,
+        "/watch/chat" => Route::WatchChat,
         _ => {
             if let Some(rest) = path.strip_prefix("/blobs/") {
                 if !rest.is_empty() && !rest.contains('/') {
@@ -648,6 +657,7 @@ fn allowed_methods_for(path: &str) -> &'static str {
         "/watch/items" | "/watch/progress" => "GET, OPTIONS",
         "/watch/stream-token" => "POST, OPTIONS",
         "/calls/signals" => "GET, OPTIONS",
+        "/watch/tv" | "/watch/couch" | "/watch/chat" => "GET, OPTIONS",
         _ if path.starts_with("/blobs/") => "GET, PUT, OPTIONS",
         _ if path.starts_with("/events/") => "GET, POST, PUT, DELETE, OPTIONS",
         "/content/recent" => "GET, OPTIONS",
@@ -1137,6 +1147,18 @@ pub fn handle_request(state: &ApiState, request: &Request) -> Response {
         },
         Route::CallSignals => match request.method.as_str() {
             "GET" => handle_call_signals(state, request),
+            _ => Response::json_error(405, "Method Not Allowed"),
+        },
+        Route::WatchTv => match request.method.as_str() {
+            "GET" => handle_watch_tv(state, request),
+            _ => Response::json_error(405, "Method Not Allowed"),
+        },
+        Route::WatchCouch => match request.method.as_str() {
+            "GET" => handle_watch_couch(state, request),
+            _ => Response::json_error(405, "Method Not Allowed"),
+        },
+        Route::WatchChat => match request.method.as_str() {
+            "GET" => handle_watch_chat(state, request),
             _ => Response::json_error(405, "Method Not Allowed"),
         },
         Route::NotFound => Response::json_error(404, "Not Found"),
@@ -3288,6 +3310,12 @@ fn content_reject(context: &str, reason: &str) {
 ///   stored envelope is folded into the call-signals
 ///   projection before replying and kept only briefly
 ///   (transient relay traffic, never content).
+/// - 169/170/171 (`CONTENT_TV_STATE` /
+///   `CONTENT_COUCH_SEAT` / `CONTENT_COUCH_CHAT`): Watch
+///   Together records, verified in full by the `tv` module;
+///   the requester must be the record's acting member. The
+///   stored envelope is folded into the tv/couch projection
+///   before replying. (Signed but not encrypted.)
 /// Anything else is refused and logged — the typed endpoints
 /// (messages, location) remain the path for their own types.
 fn handle_content_submit(state: &ApiState, request: &Request) -> Response {
@@ -3333,6 +3361,9 @@ fn handle_content_submit(state: &ApiState, request: &Request) -> Response {
     let mut watch_item_submit: Option<crate::proto::WatchLibraryItem> = None;
     let mut watch_progress_submit: Option<crate::proto::WatchProgress> = None;
     let mut call_signal_submit: Option<crate::proto::CallSignal> = None;
+    let mut tv_state_submit: Option<crate::proto::TvState> = None;
+    let mut couch_seat_submit: Option<crate::proto::CouchSeat> = None;
+    let mut couch_chat_submit: Option<crate::proto::CouchChat> = None;
     let share_audit: Option<(GroupKeyShare, [u8; PUBKEY_SIZE], [u8; PUBKEY_SIZE], [u8; PUBKEY_SIZE], [u8; PUBKEY_SIZE])> = {
         let store = state.store.lock().unwrap();
         match content_type {
@@ -3599,6 +3630,51 @@ fn handle_content_submit(state: &ApiState, request: &Request) -> Response {
                 call_signal_submit = Some(signal);
                 None
             }
+            crate::tv::CONTENT_TV_STATE => {
+                let state_rec = match crate::tv::verify_tv_state_envelope(&store, &envelope, now) {
+                    Ok(s) => s,
+                    Err(e) => {
+                        content_reject("submit tv state", &format!("tv state rejected: {e}"));
+                        return Response::json_error(403, &format!("TV state rejected: {e}"));
+                    }
+                };
+                if state_rec.actor_member_pubkey != requester.as_slice() {
+                    content_reject("submit tv state", "tv actor is not the requester");
+                    return Response::json_error(403, "TV state actor must be the requesting member");
+                }
+                tv_state_submit = Some(state_rec);
+                None
+            }
+            crate::tv::CONTENT_COUCH_SEAT => {
+                let seat = match crate::tv::verify_couch_seat_envelope(&store, &envelope, now) {
+                    Ok(s) => s,
+                    Err(e) => {
+                        content_reject("submit couch seat", &format!("couch seat rejected: {e}"));
+                        return Response::json_error(403, &format!("Couch seat rejected: {e}"));
+                    }
+                };
+                if seat.actor_member_pubkey != requester.as_slice() {
+                    content_reject("submit couch seat", "seat actor is not the requester");
+                    return Response::json_error(403, "Couch seat actor must be the requesting member");
+                }
+                couch_seat_submit = Some(seat);
+                None
+            }
+            crate::tv::CONTENT_COUCH_CHAT => {
+                let chat = match crate::tv::verify_couch_chat_envelope(&store, &envelope, now) {
+                    Ok(c) => c,
+                    Err(e) => {
+                        content_reject("submit couch chat", &format!("couch chat rejected: {e}"));
+                        return Response::json_error(403, &format!("Couch chat rejected: {e}"));
+                    }
+                };
+                if chat.actor_member_pubkey != requester.as_slice() {
+                    content_reject("submit couch chat", "chat actor is not the requester");
+                    return Response::json_error(403, "Couch chat actor must be the requesting member");
+                }
+                couch_chat_submit = Some(chat);
+                None
+            }
             other => {
                 content_reject(
                     "submit",
@@ -3675,6 +3751,15 @@ fn handle_content_submit(state: &ApiState, request: &Request) -> Response {
         }
         if call_signal_submit.is_some() {
             let _ = store.call_signals_project_pending();
+        }
+        if tv_state_submit.is_some() {
+            let _ = store.tv_state_project_pending();
+        }
+        if couch_seat_submit.is_some() {
+            let _ = store.couch_seats_project_pending();
+        }
+        if couch_chat_submit.is_some() {
+            let _ = store.couch_chat_project_pending();
         }
     }
     // A blob tombstone reclaims the out-of-band bytes at once
@@ -4123,6 +4208,104 @@ fn handle_watch_progress(state: &ApiState, request: &Request) -> Response {
             Response::json(200, json!({ "progress": progress, "count": count }).to_string())
         }
         Err(_) => { watch_reject("progress", "store error"); Response::json_error(500, "Store error") }
+    }
+}
+
+fn tv_reject(context: &str, reason: &str) {
+    eprintln!("api tv: rejected {context}: {reason}");
+}
+
+/// `GET /watch/tv` — the current TV state, or an off state
+/// if none has ever been published. Any enrolled member.
+fn handle_watch_tv(state: &ApiState, request: &Request) -> Response {
+    if let Err(r) = authenticate_enrolled(state, request, "watch tv") { return r; }
+    let record = { let store = state.store.lock().unwrap(); store.tv_state_get() };
+    match record {
+        Ok(Some(s)) => Response::json(200, json!({
+            "item_id": hex_encode(&s.item_id),
+            "status": s.status,
+            "position_seconds": s.position_seconds,
+            "stamped_at": s.stamped_at,
+            "remote_member_pubkey": hex_encode(&s.remote_member_pubkey),
+            "remote_device_pubkey": hex_encode(&s.remote_device_pubkey),
+            "session_id": hex_encode(&s.session_id),
+            "updated_at": s.updated_at,
+            "actor_member_pubkey": hex_encode(&s.actor_member_pubkey),
+            "actor_device_pubkey": hex_encode(&s.actor_device_pubkey),
+        }).to_string()),
+        Ok(None) => Response::json(200, json!({
+            "item_id": "",
+            "status": "off",
+            "position_seconds": 0,
+            "stamped_at": 0,
+            "remote_member_pubkey": "",
+            "remote_device_pubkey": "",
+            "session_id": "",
+            "updated_at": 0,
+            "actor_member_pubkey": "",
+            "actor_device_pubkey": "",
+        }).to_string()),
+        Err(_) => { tv_reject("tv", "store error"); Response::json_error(500, "Store error") }
+    }
+}
+
+/// `GET /watch/couch` — currently seated members for the
+/// CURRENT TV session: newest record per member, only
+/// seated=true, only within the last 120 seconds.
+fn handle_watch_couch(state: &ApiState, request: &Request) -> Response {
+    if let Err(r) = authenticate_enrolled(state, request, "watch couch") { return r; }
+    let now = now_epoch();
+    let result = {
+        let store = state.store.lock().unwrap();
+        match store.tv_state_get() {
+            Ok(Some(s)) if s.status != "off" && !s.item_id.is_empty() => store.couch_seats_current(&s.session_id, now),
+            Ok(_) => Ok(Vec::new()),
+            Err(e) => Err(e),
+        }
+    };
+    match result {
+        Ok(records) => {
+            let seats: Vec<serde_json::Value> = records.iter().map(|s| json!({
+                "member_pubkey": hex_encode(&s.actor_member_pubkey),
+                "updated_at": s.updated_at,
+            })).collect();
+            let count = seats.len();
+            Response::json(200, json!({ "seats": seats, "count": count }).to_string())
+        }
+        Err(_) => { tv_reject("couch", "store error"); Response::json_error(500, "Store error") }
+    }
+}
+
+/// `GET /watch/chat?session=<hex>&since=<unix>` — lines for
+/// that session with created_at > since, ordered by
+/// created_at then message_id. Any enrolled member.
+fn handle_watch_chat(state: &ApiState, request: &Request) -> Response {
+    if let Err(r) = authenticate_enrolled(state, request, "watch chat") { return r; }
+    let Some(session) = request.query_var("session").and_then(|v| hex_decode(&v)).filter(|b| b.len() == crate::tv::ID_SIZE) else {
+        tv_reject("chat", "missing or invalid session query variable");
+        return Response::json_error(400, "Missing or invalid session");
+    };
+    let since: u64 = match request.query_var("since") {
+        Some(v) => match v.parse::<u64>() {
+            Ok(n) => n,
+            Err(_) => { tv_reject("chat", "invalid since query variable"); return Response::json_error(400, "Invalid since"); }
+        },
+        None => 0,
+    };
+    let records = { let store = state.store.lock().unwrap(); store.couch_chat_list(&session, since) };
+    match records {
+        Ok(records) => {
+            let lines: Vec<serde_json::Value> = records.iter().map(|l| json!({
+                "message_id": hex_encode(&l.message_id),
+                "member_pubkey": hex_encode(&l.actor_member_pubkey),
+                "kind": l.kind,
+                "text": l.text,
+                "created_at": l.created_at,
+            })).collect();
+            let count = lines.len();
+            Response::json(200, json!({ "lines": lines, "count": count }).to_string())
+        }
+        Err(_) => { tv_reject("chat", "store error"); Response::json_error(500, "Store error") }
     }
 }
 
@@ -8949,6 +9132,83 @@ mod tests {
         assert_eq!(crate::watch::CONTENT_WATCH_PROGRESS, 167);
         assert_eq!(route("/watch/items"), Route::WatchItems);
         assert_eq!(route("/watch/progress"), Route::WatchProgress);
+    }
+
+    #[test]
+    fn watch_tv_couch_and_chat_flow() {
+        assert_eq!(crate::tv::CONTENT_TV_STATE, 169);
+        assert_eq!(crate::tv::CONTENT_COUCH_SEAT, 170);
+        assert_eq!(crate::tv::CONTENT_COUCH_CHAT, 171);
+        assert_eq!(route("/watch/tv"), Route::WatchTv);
+        assert_eq!(route("/watch/couch"), Route::WatchCouch);
+        assert_eq!(route("/watch/chat"), Route::WatchChat);
+        let (state, parent, child) = blob_state("watch-tv");
+        let carol = group_test_member(&state, "Carol");
+        let base = now_epoch();
+        let get_json = |member: &GroupTestMember, path: &str, query: &str| -> (u16, serde_json::Value) {
+            let resp = handle_request(&state, &signed_get(member, path, query));
+            let v: serde_json::Value = serde_json::from_slice(&resp.body).unwrap_or(serde_json::Value::Null);
+            (resp.status, v)
+        };
+        // No state yet: off state.
+        let (status, v) = get_json(&child, "/watch/tv", "");
+        assert_eq!(status, 200);
+        assert_eq!(v["status"], "off");
+        assert_eq!(v["item_id"], "");
+        assert_eq!(handle_request(&state, &bare_request("GET", "/watch/tv")).status, 401);
+
+        let mk_tv = |status: &str, pos: u64, remote: &GroupTestMember, at: u64| crate::proto::TvState {
+            item_id: if status == "off" { Vec::new() } else { vec![7u8; 16] },
+            status: status.into(), position_seconds: pos, stamped_at: at,
+            remote_member_pubkey: remote.member_pk.to_vec(), remote_device_pubkey: remote.device_pk.to_vec(),
+            session_id: vec![1u8; 16], updated_at: at,
+            actor_member_pubkey: Vec::new(), actor_device_pubkey: Vec::new(), signature: Vec::new(),
+        };
+        // Turn-on by child (non-holder while off) -> child holds remote.
+        let env = crate::tv::build_tv_state_envelope(&child.ks, "phone", &mk_tv("playing", 0, &child, base)).unwrap();
+        assert_eq!(submit_content(&state, &child, &env).status, 202);
+        let (_, v) = get_json(&parent, "/watch/tv", "");
+        assert_eq!(v["status"], "playing");
+        assert_eq!(v["item_id"], hex_encode(&[7u8; 16]));
+        assert_eq!(v["remote_member_pubkey"], hex_encode(&child.member_pk));
+        assert_eq!(v["session_id"], hex_encode(&[1u8; 16]));
+        // Non-holder non-parent control rejected.
+        let env = crate::tv::build_tv_state_envelope(&carol.ks, "phone", &mk_tv("paused", 5, &carol, base + 1)).unwrap();
+        assert_eq!(submit_content(&state, &carol, &env).status, 403);
+        // Holder pause accepted; stale rejected with 403.
+        let env = crate::tv::build_tv_state_envelope(&child.ks, "phone", &mk_tv("paused", 42, &child, base + 1)).unwrap();
+        assert_eq!(submit_content(&state, &child, &env).status, 202);
+        let env = crate::tv::build_tv_state_envelope(&child.ks, "phone", &mk_tv("playing", 0, &child, base)).unwrap();
+        assert_eq!(submit_content(&state, &child, &env).status, 403);
+        // Seats: child + carol sit; couch lists both.
+        for (member, at) in [(&child, base + 2), (&carol, base + 2)] {
+            let seat = crate::proto::CouchSeat { session_id: vec![1u8; 16], seated: true, updated_at: at, actor_member_pubkey: Vec::new(), actor_device_pubkey: Vec::new(), signature: Vec::new() };
+            let env = crate::tv::build_couch_seat_envelope(&member.ks, "phone", &seat).unwrap();
+            assert_eq!(submit_content(&state, member, &env).status, 202);
+        }
+        let (_, v) = get_json(&parent, "/watch/couch", "");
+        assert_eq!(v["count"], 2, "couch: {v}");
+        // Chat: post + fetch ordering, since filter.
+        for (member, msg, text, at) in [(&child, 2u8, "second", base + 3), (&carol, 1, "first", base + 2)] {
+            let chat = crate::proto::CouchChat { session_id: vec![1u8; 16], message_id: vec![msg; 16], kind: "text".into(), text: text.into(), created_at: at, actor_member_pubkey: Vec::new(), actor_device_pubkey: Vec::new(), signature: Vec::new() };
+            let env = crate::tv::build_couch_chat_envelope(&member.ks, "phone", &chat).unwrap();
+            assert_eq!(submit_content(&state, member, &env).status, 202);
+        }
+        let q = format!("session={}&since=0", hex_encode(&[1u8; 16]));
+        let (_, v) = get_json(&parent, "/watch/chat", &q);
+        assert_eq!(v["count"], 2, "chat: {v}");
+        assert_eq!(v["lines"][0]["text"], "first");
+        assert_eq!(v["lines"][1]["text"], "second");
+        // Over-long chat rejected.
+        let chat = crate::proto::CouchChat { session_id: vec![1u8; 16], message_id: vec![9u8; 16], kind: "text".into(), text: "x".repeat(501), created_at: base + 4, actor_member_pubkey: Vec::new(), actor_device_pubkey: Vec::new(), signature: Vec::new() };
+        let env = crate::tv::build_couch_chat_envelope(&child.ks, "phone", &chat).unwrap();
+        assert_eq!(submit_content(&state, &child, &env).status, 403);
+        // Parent takeover.
+        let env = crate::tv::build_tv_state_envelope(&parent.ks, "phone", &mk_tv("paused", 42, &parent, base + 5)).unwrap();
+        assert_eq!(submit_content(&state, &parent, &env).status, 202);
+        let (_, v) = get_json(&child, "/watch/tv", "");
+        assert_eq!(v["remote_member_pubkey"], hex_encode(&parent.member_pk));
+        let _ = std::fs::remove_dir_all(&state.blob_dir);
     }
 
     #[test]

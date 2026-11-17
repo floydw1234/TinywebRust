@@ -1118,3 +1118,274 @@ returned, oldest first. Success, HTTP 200:
 A store failure returns HTTP 500 `{"error": "Store
 error"}`. Wrong-method requests return HTTP 405
 `{"error": "Method Not Allowed"}`.
+
+## Watch Together (living-room TV)
+
+The living room has ONE TV. Three signed record types model
+it, all in the house style of events (162), reactions (163),
+locations (164), watch items/progress (166/167) and call
+signals (168): a protobuf payload in a clear envelope —
+signed, NOT encrypted; an Ed25519 device signature over a
+SHA256 digest with a domain prefix; submission via
+`POST /content/submit`; and a version clock of `updated_at`
+unix seconds where a strictly greater clock wins and a stale
+version is rejected with the same error shape as watch
+progress (`403` on submit, `TV state rejected: stale tv
+version: …` / `Couch seat rejected: stale tv version: …`).
+Every record rides in the clear as its envelope payload with
+a zero-filled 24-byte payload nonce, no key wraps, no
+recipients and no group; the ephemeral key and the header
+sender are the actor device key. For TV state and couch
+seats the header timestamp is the record's `updated_at` (its
+version clock); for couch chat it is the record's
+`created_at`. Build envelopes with
+`tv::build_tv_state_envelope`,
+`tv::build_couch_seat_envelope` and
+`tv::build_couch_chat_envelope` (they fill in the actor
+fields and compute both signatures). Gossip ingest applies
+the same verification (`tv::verify_tv_state_envelope`,
+`tv::verify_couch_seat_envelope`,
+`tv::verify_couch_chat_envelope`) to relayed envelopes. On
+`POST /content/submit` the record's actor must equal the
+request's authenticated member. A bad record or envelope
+signature, an unenrolled actor device, a stale version, a
+control-authority violation, or an invalid field is refused
+with HTTP 403 (`<record> rejected: <reason>`); envelope
+validation failures are 400. Success is HTTP 202
+`{"status": "accepted"}` (or `{"status": "duplicate"}` for a
+byte-identical re-submission), and the stored envelope is
+folded into the tv/couch projection before the reply, so a
+following read already reflects it.
+
+### How "parent" is determined
+
+TV control authority (below) uses the same parent
+determination the node already uses for parent-only
+household config (`POST /household/config`):
+`Store::is_household_parent` — a member is a household
+parent iff they are a recorded parent of any household
+member (a row in `parent_links` naming them as
+`parent_member_pubkey`) OR they are the founding
+(first-registered, active) member. There is no separate TV
+parent flag.
+
+### TV state (content type 169)
+
+`CONTENT_TV_STATE = 169` (next free after
+`CONTENT_CALL_SIGNAL` = 168), payload message `TvState`
+(`content.proto`), carried in the clear in its envelope.
+
+| Field | Number | Type | Meaning |
+| --- | --- | --- | --- |
+| `item_id` | 1 | bytes (16) or empty | `WatchLibraryItem.item_id` on the TV; empty = TV off. |
+| `status` | 2 | string | `"playing"` \| `"paused"` \| `"off"`. |
+| `position_seconds` | 3 | uint64 | The position that was true at `stamped_at`. |
+| `stamped_at` | 4 | uint64 | Seconds since epoch; when `position_seconds` was true. |
+| `remote_member_pubkey` | 5 | bytes (32) | Member holding the remote. |
+| `remote_device_pubkey` | 6 | bytes (32) | That member's device holding the remote. |
+| `session_id` | 7 | bytes (16) | One continuous viewing; the publisher mints a fresh one when the TV turns on or the item changes. |
+| `updated_at` | 8 | uint64 | Seconds since epoch; the version clock. |
+| `actor_member_pubkey` | 9 | bytes (32) | Member issuing this version. |
+| `actor_device_pubkey` | 10 | bytes (32) | That member's device; the signer. |
+| `signature` | 11 | bytes (64) | Ed25519 by the actor device key, over the digest below. |
+
+An on (`playing`/`paused`) state must name a 16-byte
+`item_id` and a 16-byte `session_id`; an `off` state must
+have an empty `item_id`. The store keeps only the newest
+TV state (single row, like locations per member).
+
+Digest (the `signature` field itself is excluded; `lp` is a
+u32 LE length prefix plus bytes):
+
+```
+SHA256("TWTV\0"
+       || item_id (raw bytes, as-is: 0 or 16 bytes)
+       || status (lp: u32 LE length + UTF-8 bytes)
+       || position_seconds (u64 LE)
+       || stamped_at (u64 LE)
+       || remote_member_pubkey (32 bytes)
+       || remote_device_pubkey (32 bytes)
+       || session_id (raw bytes, as-is: 0 or 16 bytes)
+       || updated_at (u64 LE)
+       || actor_member_pubkey (32 bytes)
+       || actor_device_pubkey (32 bytes))
+```
+
+in exactly that order. The implementation is
+`tv_state_digest` in `rust/src/tv.rs`; the apps must
+reproduce it byte for byte.
+
+Control authority, checked at verification against the held
+state:
+
+- If the stored state is off (or none), any enrolled member
+  may publish a turn-on and becomes the remote holder (the
+  published `remote_*` names them). Naming a *different*
+  member as remote holder in a turn-on is a remote pass and
+  is allowed only from a parent (there is no current
+  holder).
+- If the TV is on, a new state is accepted ONLY from (a) the
+  current remote holder (the actor member+device exactly
+  matching the held `remote_member_pubkey` /
+  `remote_device_pubkey`), or (b) a household parent (see
+  "How parent is determined" above). A parent publish may
+  take the remote (`remote_*` = the parent's) or change
+  playback. Everyone else is rejected:
+  `403 {"error": "TV state rejected: actor not authorized: only the remote holder or a parent may control the TV while it is on"}`.
+- A publish whose `remote_*` names a DIFFERENT member than
+  the actor is a remote pass — allowed only from the current
+  holder or a parent. While the TV is on, the named remote
+  holder must be a registered member whose named device is
+  enrolled and currently trusted for them (a pass must land
+  on a member's actual device).
+- Version rule: per the single held row, the greatest
+  `updated_at` wins. An older version, or a different
+  payload at the same `updated_at`, is rejected as stale
+  (the identical payload at the same clock is a re-arrival
+  and is accepted), exactly as watch progress.
+
+#### GET /watch/tv
+
+Returns the current TV state. Authenticated: any enrolled
+member may read it; unauthenticated requests return 401 and
+registered-but-not-enrolled members 403. No parameters.
+Success, HTTP 200 — when a state is held, all fields of the
+held version:
+
+```json
+{
+  "item_id": "<32 hex chars>",
+  "status": "playing",
+  "position_seconds": 42,
+  "stamped_at": 1700000000,
+  "remote_member_pubkey": "<64 hex chars>",
+  "remote_device_pubkey": "<64 hex chars>",
+  "session_id": "<32 hex chars>",
+  "updated_at": 1700000000,
+  "actor_member_pubkey": "<64 hex chars>",
+  "actor_device_pubkey": "<64 hex chars>"
+}
+```
+
+All ids/pubkeys are lowercase hex; `position_seconds` is
+the position that was true at `stamped_at` (clients advance
+it locally while `status` is `"playing"`). When no state
+has ever been published, the same shape is returned as an
+off state: `"item_id": ""`, `"status": "off"`,
+`"position_seconds": 0`, `"stamped_at": 0`,
+`"remote_member_pubkey": ""`, `"remote_device_pubkey": ""`,
+`"session_id": ""`, `"updated_at": 0`,
+`"actor_member_pubkey": ""`, `"actor_device_pubkey": ""`.
+A store failure returns HTTP 500 `{"error": "Store error"}`.
+Wrong-method requests return HTTP 405
+`{"error": "Method Not Allowed"}`.
+
+### Couch seat (content type 170)
+
+`CONTENT_COUCH_SEAT = 170`, payload message `CouchSeat`
+(`content.proto`), in the clear, signed by the member's own
+device (a member seats only themselves: the acting device
+must be an enrolled, currently trusted device of the actor
+member). A member sits down / leaves while the TV is on;
+clients heartbeat by re-issuing `seated = true` with a later
+`updated_at`.
+
+| Field | Number | Type | Meaning |
+| --- | --- | --- | --- |
+| `session_id` | 1 | bytes (16) | The `TvState.session_id` this seat belongs to. |
+| `seated` | 2 | bool | `true` = sitting down; `false` = left (the leave tombstone). |
+| `updated_at` | 3 | uint64 | Seconds since epoch; the version clock / heartbeat time. |
+| `actor_member_pubkey` | 4 | bytes (32) | Member taking/leaving the seat. |
+| `actor_device_pubkey` | 5 | bytes (32) | That member's device; the signer. |
+| `signature` | 6 | bytes (64) | Ed25519 by the actor device key, over the digest below. |
+
+Digest (signature excluded):
+
+```
+SHA256("TWSEAT\0"
+       || session_id (raw 16 bytes)
+       || seated (1 byte: 0 or 1)
+       || updated_at (u64 LE)
+       || actor_member_pubkey (32 bytes)
+       || actor_device_pubkey (32 bytes))
+```
+
+The implementation is `couch_seat_digest` in
+`rust/src/tv.rs`. Version rule: newest per (member,
+session) wins, stale/conflicting versions rejected exactly
+as TV state.
+
+#### GET /watch/couch
+
+Returns the currently seated members for the CURRENT TV
+session. Authenticated: any enrolled member. No parameters.
+The result is the newest seat record per member for the
+held TV state's `session_id`, only `seated = true`, and
+only seats with `updated_at` within the last 120 seconds of
+the node's current time (clients heartbeat; stale seats
+vanish). When the TV is off (or no state is held) the result
+is empty. Success, HTTP 200 (shape mirrors `GET /locations`):
+
+```json
+{"seats": [{"member_pubkey": "<64 hex chars>", "updated_at": 1700000000}], "count": 1}
+```
+
+Entries are ordered by member pubkey. A store failure
+returns HTTP 500 `{"error": "Store error"}`. Wrong-method
+requests return HTTP 405 `{"error": "Method Not Allowed"}`.
+
+### Couch chat (content type 171)
+
+`CONTENT_COUCH_CHAT = 171`, payload message `CouchChat`
+(`content.proto`), in the clear, signed by the sending
+member's device. A short live chat line during a viewing;
+any enrolled member may post lines and read them (it is the
+family's living room).
+
+| Field | Number | Type | Meaning |
+| --- | --- | --- | --- |
+| `session_id` | 1 | bytes (16) | The `TvState.session_id` the line belongs to. |
+| `message_id` | 2 | bytes (16) | Random per line. |
+| `kind` | 3 | string | `"text"` \| `"remote_request"`. |
+| `text` | 4 | string | The line; at most 500 characters — longer is rejected. |
+| `created_at` | 5 | uint64 | Seconds since epoch. |
+| `actor_member_pubkey` | 6 | bytes (32) | Member sending the line. |
+| `actor_device_pubkey` | 7 | bytes (32) | That member's device; the signer. |
+| `signature` | 8 | bytes (64) | Ed25519 by the actor device key, over the digest below. |
+
+Digest (signature excluded; `lp` is a u32 LE length prefix
+plus bytes):
+
+```
+SHA256("TWCHAT\0"
+       || session_id (raw 16 bytes)
+       || message_id (raw 16 bytes)
+       || kind (lp)
+       || text (lp)
+       || created_at (u64 LE)
+       || actor_member_pubkey (32 bytes)
+       || actor_device_pubkey (32 bytes))
+```
+
+The implementation is `couch_chat_digest` in
+`rust/src/tv.rs`. There is no version rule: every line is a
+distinct note. The 500-character cap counts characters, not
+bytes. Lines for old sessions are kept (storage is tiny).
+
+#### GET /watch/chat?session=<hex>&since=<unix>
+
+Returns lines for that session with `created_at > since`,
+ordered by `created_at` then `message_id`. Authenticated:
+any enrolled member. `session` (32 hex chars, 16 bytes) is
+required — a missing or invalid value returns HTTP 400
+`{"error": "Missing or invalid session"}`. `since` (unix
+seconds) defaults to 0; a non-numeric value returns HTTP
+400 `{"error": "Invalid since"}`. Success, HTTP 200:
+
+```json
+{"lines": [{"message_id": "<32 hex chars>", "member_pubkey": "<64 hex chars>", "kind": "text", "text": "hello", "created_at": 1700000000}], "count": 1}
+```
+
+A store failure returns HTTP 500 `{"error": "Store error"}`.
+Wrong-method requests return HTTP 405
+`{"error": "Method Not Allowed"}`.

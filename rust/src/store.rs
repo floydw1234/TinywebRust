@@ -31,7 +31,7 @@ use crate::proto::{
     ConversationList, ConversationSummary, DeviceCertificate, DeviceRevocation, Envelope,
     EnvelopeHeader, MemberLocation, Message, MessageHeader, MessageReaction,
     MessageRecipientKeyWrap, RecipientKeyWrap, StoredEnvelope, WatchLibraryItem, WatchProgress,
-    CallSignal,
+    CallSignal, CouchChat, CouchSeat, TvState,
 };
 
 /// Ed25519 public key size (`PUBKEY_SIZE` in the C headers).
@@ -634,6 +634,54 @@ pub struct CallSignalRecord {
     pub payload_bytes: Vec<u8>,
 }
 
+/// One row of the `tv_state` projection: the single held
+/// version of the living-room TV state (Watch Together).
+/// Derived from `CONTENT_TV_STATE` envelopes; only the
+/// newest version is ever held (single row).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TvStateRecord {
+    pub item_id: Vec<u8>,
+    pub status: String,
+    pub position_seconds: u64,
+    pub stamped_at: u64,
+    pub remote_member_pubkey: Vec<u8>,
+    pub remote_device_pubkey: Vec<u8>,
+    pub session_id: Vec<u8>,
+    pub updated_at: u64,
+    pub actor_member_pubkey: Vec<u8>,
+    pub actor_device_pubkey: Vec<u8>,
+    pub envelope_digest: [u8; GOSSIP_SEEN_DIGEST_SIZE],
+    pub payload: Vec<u8>,
+}
+
+/// One row of the `couch_seats` projection: the newest held
+/// seat version of one member in one viewing session.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CouchSeatRecord {
+    pub session_id: Vec<u8>,
+    pub seated: bool,
+    pub updated_at: u64,
+    pub actor_member_pubkey: Vec<u8>,
+    pub actor_device_pubkey: Vec<u8>,
+    pub envelope_digest: [u8; GOSSIP_SEEN_DIGEST_SIZE],
+    pub payload: Vec<u8>,
+}
+
+/// One row of the `couch_chat` projection: one live chat
+/// line during a viewing. Append-only; kept.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CouchChatRecord {
+    pub session_id: Vec<u8>,
+    pub message_id: Vec<u8>,
+    pub kind: String,
+    pub text: String,
+    pub created_at: u64,
+    pub actor_member_pubkey: Vec<u8>,
+    pub actor_device_pubkey: Vec<u8>,
+    pub envelope_digest: [u8; GOSSIP_SEEN_DIGEST_SIZE],
+    pub payload: Vec<u8>,
+}
+
 /// One row of the `watch_progress` projection: the newest
 /// held version of one member's progress on one item.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1002,6 +1050,13 @@ const CREATE_WATCH_PROGRESS_META: &str = "CREATE TABLE IF NOT EXISTS watch_progr
 const CREATE_CALL_SIGNALS: &str = "CREATE TABLE IF NOT EXISTS call_signals ( id INTEGER PRIMARY KEY AUTOINCREMENT, call_id BLOB NOT NULL, kind TEXT NOT NULL DEFAULT '', from_member_pubkey BLOB NOT NULL, from_device_pubkey BLOB NOT NULL, to_member_pubkey BLOB NOT NULL, to_device_pubkey BLOB NOT NULL, media_fingerprint TEXT NOT NULL DEFAULT '', payload TEXT NOT NULL DEFAULT '', created_at INTEGER NOT NULL DEFAULT 0, envelope_digest BLOB NOT NULL, payload_bytes BLOB NOT NULL);";
 const CREATE_CALL_SIGNALS_META: &str = "CREATE TABLE IF NOT EXISTS call_signals_meta ( key TEXT PRIMARY KEY, value INTEGER NOT NULL);";
 const CREATE_IDX_CALL_SIGNALS_TO: &str = "CREATE INDEX IF NOT EXISTS idx_call_signals_to ON call_signals(to_device_pubkey, created_at);";
+const CREATE_TV_STATE: &str = "CREATE TABLE IF NOT EXISTS tv_state ( id INTEGER PRIMARY KEY CHECK (id = 1), item_id BLOB, status TEXT NOT NULL DEFAULT 'off', position_seconds INTEGER NOT NULL DEFAULT 0, stamped_at INTEGER NOT NULL DEFAULT 0, remote_member_pubkey BLOB, remote_device_pubkey BLOB, session_id BLOB, updated_at INTEGER NOT NULL DEFAULT 0, actor_member_pubkey BLOB, actor_device_pubkey BLOB, envelope_digest BLOB NOT NULL, payload BLOB NOT NULL);";
+const CREATE_TV_STATE_META: &str = "CREATE TABLE IF NOT EXISTS tv_state_meta ( key TEXT PRIMARY KEY, value INTEGER NOT NULL);";
+const CREATE_COUCH_SEATS: &str = "CREATE TABLE IF NOT EXISTS couch_seats ( actor_member_pubkey BLOB NOT NULL, session_id BLOB NOT NULL, seated INTEGER NOT NULL DEFAULT 0, updated_at INTEGER NOT NULL DEFAULT 0, actor_device_pubkey BLOB NOT NULL, envelope_digest BLOB NOT NULL, payload BLOB NOT NULL, PRIMARY KEY (actor_member_pubkey, session_id));";
+const CREATE_COUCH_SEATS_META: &str = "CREATE TABLE IF NOT EXISTS couch_seats_meta ( key TEXT PRIMARY KEY, value INTEGER NOT NULL);";
+const CREATE_COUCH_CHAT: &str = "CREATE TABLE IF NOT EXISTS couch_chat ( id INTEGER PRIMARY KEY AUTOINCREMENT, session_id BLOB NOT NULL, message_id BLOB NOT NULL, kind TEXT NOT NULL DEFAULT '', text TEXT NOT NULL DEFAULT '', created_at INTEGER NOT NULL DEFAULT 0, actor_member_pubkey BLOB NOT NULL, actor_device_pubkey BLOB NOT NULL, envelope_digest BLOB NOT NULL, payload BLOB NOT NULL);";
+const CREATE_COUCH_CHAT_META: &str = "CREATE TABLE IF NOT EXISTS couch_chat_meta ( key TEXT PRIMARY KEY, value INTEGER NOT NULL);";
+const CREATE_IDX_COUCH_CHAT_SESSION: &str = "CREATE INDEX IF NOT EXISTS idx_couch_chat_session ON couch_chat(session_id, created_at, message_id);";
 
 /// The base Apps enabled by default (Phase D1
 /// `GET /household/config`): every base App on. A parent
@@ -4501,6 +4556,146 @@ impl Store {
         Ok(out)
     }
 
+    // -- Watch Together: TV state, couch seats, couch chat --
+
+    pub fn tv_init(&self) -> Result<()> {
+        self.conn.execute_batch(CREATE_TV_STATE)?;
+        self.conn.execute_batch(CREATE_TV_STATE_META)?;
+        self.conn.execute_batch(CREATE_COUCH_SEATS)?;
+        self.conn.execute_batch(CREATE_COUCH_SEATS_META)?;
+        self.conn.execute_batch(CREATE_COUCH_CHAT)?;
+        self.conn.execute_batch(CREATE_COUCH_CHAT_META)?;
+        self.conn.execute_batch(CREATE_IDX_COUCH_CHAT_SESSION)?;
+        Ok(())
+    }
+
+    pub fn tv_state_project_pending(&self) -> Result<usize> {
+        self.tv_init()?;
+        self.watch_project_generic(crate::tv::CONTENT_TV_STATE, "tv_state_meta", &|payload, digest| {
+            let record = match TvState::decode(payload) { Ok(r) => r, Err(e) => { eprintln!("tv: projection skipped: {e}"); return Ok(false); } };
+            self.tv_state_apply_version(&record, digest)
+        })
+    }
+
+    pub fn couch_seats_project_pending(&self) -> Result<usize> {
+        self.tv_init()?;
+        self.watch_project_generic(crate::tv::CONTENT_COUCH_SEAT, "couch_seats_meta", &|payload, digest| {
+            let record = match CouchSeat::decode(payload) { Ok(r) => r, Err(e) => { eprintln!("tv: projection skipped: {e}"); return Ok(false); } };
+            self.couch_seat_apply_version(&record, digest)
+        })
+    }
+
+    pub fn couch_chat_project_pending(&self) -> Result<usize> {
+        self.tv_init()?;
+        self.watch_project_generic(crate::tv::CONTENT_COUCH_CHAT, "couch_chat_meta", &|payload, digest| {
+            let record = match CouchChat::decode(payload) { Ok(r) => r, Err(e) => { eprintln!("tv: projection skipped: {e}"); return Ok(false); } };
+            self.couch_chat_apply(&record, digest)
+        })
+    }
+
+    pub fn tv_state_apply_version(&self, record: &TvState, envelope_digest: &[u8; GOSSIP_SEEN_DIGEST_SIZE]) -> Result<bool> {
+        self.tv_init()?;
+        if let Some(current) = self.tv_state_row()? {
+            if record.updated_at < current.updated_at { return Ok(false); }
+            if record.updated_at == current.updated_at {
+                if record.encode_to_vec() == current.payload { return Ok(false); }
+                if envelope_digest[..] <= current.envelope_digest[..] { return Ok(false); }
+            }
+        }
+        self.conn.execute(
+            "INSERT INTO tv_state (id, item_id, status, position_seconds, stamped_at, remote_member_pubkey, remote_device_pubkey, session_id, updated_at, actor_member_pubkey, actor_device_pubkey, envelope_digest, payload) VALUES (1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(id) DO UPDATE SET item_id=excluded.item_id, status=excluded.status, position_seconds=excluded.position_seconds, stamped_at=excluded.stamped_at, remote_member_pubkey=excluded.remote_member_pubkey, remote_device_pubkey=excluded.remote_device_pubkey, session_id=excluded.session_id, updated_at=excluded.updated_at, actor_member_pubkey=excluded.actor_member_pubkey, actor_device_pubkey=excluded.actor_device_pubkey, envelope_digest=excluded.envelope_digest, payload=excluded.payload",
+            params![&record.item_id[..], record.status, record.position_seconds as i64, record.stamped_at as i64, &record.remote_member_pubkey[..], &record.remote_device_pubkey[..], &record.session_id[..], record.updated_at as i64, &record.actor_member_pubkey[..], &record.actor_device_pubkey[..], &envelope_digest[..], record.encode_to_vec()],
+        )?;
+        Ok(true)
+    }
+
+    fn tv_state_row(&self) -> Result<Option<TvStateRecord>> {
+        self.tv_init()?;
+        let mut stmt = self.conn.prepare("SELECT item_id, status, position_seconds, stamped_at, remote_member_pubkey, remote_device_pubkey, session_id, updated_at, actor_member_pubkey, actor_device_pubkey, envelope_digest, payload FROM tv_state WHERE id = 1")?;
+        let mut rows = stmt.query(params![])?;
+        match rows.next()? { Some(row) => Ok(Some(tv_state_from_row(row)?)), None => Ok(None) }
+    }
+
+    /// The single held TV state (projection brought current
+    /// first), `Ok(None)` when no state has ever been held.
+    pub fn tv_state_get(&self) -> Result<Option<TvStateRecord>> {
+        self.tv_state_project_pending()?;
+        self.tv_state_row()
+    }
+
+    pub fn couch_seat_apply_version(&self, record: &CouchSeat, envelope_digest: &[u8; GOSSIP_SEEN_DIGEST_SIZE]) -> Result<bool> {
+        self.tv_init()?;
+        if record.session_id.len() != crate::tv::ID_SIZE || record.actor_member_pubkey.len() != PUBKEY_SIZE { return Ok(false); }
+        if let Some(current) = self.couch_seat_row(&record.actor_member_pubkey, &record.session_id)? {
+            if record.updated_at < current.updated_at { return Ok(false); }
+            if record.updated_at == current.updated_at {
+                if record.encode_to_vec() == current.payload { return Ok(false); }
+                if envelope_digest[..] <= current.envelope_digest[..] { return Ok(false); }
+            }
+        }
+        self.conn.execute(
+            "INSERT INTO couch_seats (actor_member_pubkey, session_id, seated, updated_at, actor_device_pubkey, envelope_digest, payload) VALUES (?, ?, ?, ?, ?, ?, ?) ON CONFLICT(actor_member_pubkey, session_id) DO UPDATE SET seated=excluded.seated, updated_at=excluded.updated_at, actor_device_pubkey=excluded.actor_device_pubkey, envelope_digest=excluded.envelope_digest, payload=excluded.payload",
+            params![&record.actor_member_pubkey[..], &record.session_id[..], record.seated as i64, record.updated_at as i64, &record.actor_device_pubkey[..], &envelope_digest[..], record.encode_to_vec()],
+        )?;
+        Ok(true)
+    }
+
+    fn couch_seat_row(&self, member: &[u8], session_id: &[u8]) -> Result<Option<CouchSeatRecord>> {
+        self.tv_init()?;
+        let mut stmt = self.conn.prepare("SELECT session_id, seated, updated_at, actor_member_pubkey, actor_device_pubkey, envelope_digest, payload FROM couch_seats WHERE actor_member_pubkey = ? AND session_id = ?")?;
+        let mut rows = stmt.query(params![member, session_id])?;
+        match rows.next()? { Some(row) => Ok(Some(couch_seat_from_row(row)?)), None => Ok(None) }
+    }
+
+    pub fn couch_seat_get(&self, member: &[u8], session_id: &[u8]) -> Result<Option<CouchSeatRecord>> {
+        self.couch_seats_project_pending()?;
+        self.couch_seat_row(member, session_id)
+    }
+
+    /// Currently seated members for `session_id`: newest
+    /// record per member, only `seated = true`, and only
+    /// seats with `updated_at` within the last
+    /// [`crate::tv::COUCH_SEAT_FRESH_SECONDS`] of `now`
+    /// (clients heartbeat; stale seats vanish). Ordered by
+    /// member pubkey.
+    pub fn couch_seats_current(&self, session_id: &[u8], now: u64) -> Result<Vec<CouchSeatRecord>> {
+        self.couch_seats_project_pending()?;
+        let cutoff = now.saturating_sub(crate::tv::COUCH_SEAT_FRESH_SECONDS);
+        let mut stmt = self.conn.prepare("SELECT session_id, seated, updated_at, actor_member_pubkey, actor_device_pubkey, envelope_digest, payload FROM couch_seats WHERE session_id = ? AND seated = 1 AND updated_at >= ? ORDER BY actor_member_pubkey ASC")?;
+        let rows = stmt.query_map(params![session_id, cutoff as i64], couch_seat_from_row)?;
+        let mut out = Vec::new();
+        for r in rows { out.push(r?); }
+        Ok(out)
+    }
+
+    pub fn couch_chat_apply(&self, record: &CouchChat, envelope_digest: &[u8; GOSSIP_SEEN_DIGEST_SIZE]) -> Result<bool> {
+        self.tv_init()?;
+        if record.session_id.len() != crate::tv::ID_SIZE || record.message_id.len() != crate::tv::ID_SIZE { return Ok(false); }
+        let exists: bool = {
+            let mut stmt = self.conn.prepare("SELECT 1 FROM couch_chat WHERE envelope_digest = ? LIMIT 1")?;
+            let mut rows = stmt.query(params![&envelope_digest[..]])?;
+            rows.next()?.is_some()
+        };
+        if exists { return Ok(false); }
+        self.conn.execute(
+            "INSERT INTO couch_chat (session_id, message_id, kind, text, created_at, actor_member_pubkey, actor_device_pubkey, envelope_digest, payload) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            params![&record.session_id[..], &record.message_id[..], record.kind, record.text, record.created_at as i64, &record.actor_member_pubkey[..], &record.actor_device_pubkey[..], &envelope_digest[..], record.encode_to_vec()],
+        )?;
+        Ok(true)
+    }
+
+    /// Chat lines for `session_id` with `created_at > since`,
+    /// ordered by `created_at` then `message_id`. Lines for
+    /// old sessions are kept (storage is tiny).
+    pub fn couch_chat_list(&self, session_id: &[u8], since: u64) -> Result<Vec<CouchChatRecord>> {
+        self.couch_chat_project_pending()?;
+        let mut stmt = self.conn.prepare("SELECT session_id, message_id, kind, text, created_at, actor_member_pubkey, actor_device_pubkey, envelope_digest, payload FROM couch_chat WHERE session_id = ? AND created_at > ? ORDER BY created_at ASC, message_id ASC")?;
+        let rows = stmt.query_map(params![session_id, since as i64], couch_chat_from_row)?;
+        let mut out = Vec::new();
+        for r in rows { out.push(r?); }
+        Ok(out)
+    }
+
     // -- household config (Phase D1) ------------------------
 
     /// Create the household-config table if needed.
@@ -5072,6 +5267,45 @@ fn call_signal_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<CallSignalR
         media_fingerprint: row.get(6)?, payload: row.get(7)?,
         created_at: row.get::<_, i64>(8)? as u64,
         envelope_digest, payload_bytes: row.get(10)?,
+    })
+}
+
+fn tv_state_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<TvStateRecord> {
+    let digest_blob: Vec<u8> = row.get(10)?;
+    let mut envelope_digest = [0u8; GOSSIP_SEEN_DIGEST_SIZE];
+    if digest_blob.len() == GOSSIP_SEEN_DIGEST_SIZE { envelope_digest.copy_from_slice(&digest_blob); }
+    Ok(TvStateRecord {
+        item_id: row.get::<_, Option<Vec<u8>>>(0)?.unwrap_or_default(), status: row.get(1)?,
+        position_seconds: row.get::<_, i64>(2)? as u64, stamped_at: row.get::<_, i64>(3)? as u64,
+        remote_member_pubkey: row.get::<_, Option<Vec<u8>>>(4)?.unwrap_or_default(),
+        remote_device_pubkey: row.get::<_, Option<Vec<u8>>>(5)?.unwrap_or_default(),
+        session_id: row.get::<_, Option<Vec<u8>>>(6)?.unwrap_or_default(),
+        updated_at: row.get::<_, i64>(7)? as u64,
+        actor_member_pubkey: row.get::<_, Option<Vec<u8>>>(8)?.unwrap_or_default(),
+        actor_device_pubkey: row.get::<_, Option<Vec<u8>>>(9)?.unwrap_or_default(),
+        envelope_digest, payload: row.get(11)?,
+    })
+}
+
+fn couch_seat_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<CouchSeatRecord> {
+    let digest_blob: Vec<u8> = row.get(5)?;
+    let mut envelope_digest = [0u8; GOSSIP_SEEN_DIGEST_SIZE];
+    if digest_blob.len() == GOSSIP_SEEN_DIGEST_SIZE { envelope_digest.copy_from_slice(&digest_blob); }
+    Ok(CouchSeatRecord {
+        session_id: row.get(0)?, seated: row.get::<_, i64>(1)? != 0,
+        updated_at: row.get::<_, i64>(2)? as u64, actor_member_pubkey: row.get(3)?,
+        actor_device_pubkey: row.get(4)?, envelope_digest, payload: row.get(6)?,
+    })
+}
+
+fn couch_chat_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<CouchChatRecord> {
+    let digest_blob: Vec<u8> = row.get(7)?;
+    let mut envelope_digest = [0u8; GOSSIP_SEEN_DIGEST_SIZE];
+    if digest_blob.len() == GOSSIP_SEEN_DIGEST_SIZE { envelope_digest.copy_from_slice(&digest_blob); }
+    Ok(CouchChatRecord {
+        session_id: row.get(0)?, message_id: row.get(1)?, kind: row.get(2)?, text: row.get(3)?,
+        created_at: row.get::<_, i64>(4)? as u64, actor_member_pubkey: row.get(5)?,
+        actor_device_pubkey: row.get(6)?, envelope_digest, payload: row.get(8)?,
     })
 }
 

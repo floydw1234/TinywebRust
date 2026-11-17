@@ -103,6 +103,19 @@ enum ContentType {
   // CallSignal). Signed but not payload-encrypted, like
   // CONTENT_WATCH_PROGRESS. Next free value after 167.
   CONTENT_CALL_SIGNAL = 168;
+  // Watch Together TV state: the single living-room TV's
+  // current state (content.proto TvState). Signed but not
+  // payload-encrypted, like CONTENT_WATCH_PROGRESS.
+  // Next free value after 168.
+  CONTENT_TV_STATE = 169;
+  // Watch Together couch seat: a member seated/left record
+  // (content.proto CouchSeat). Signed but not
+  // payload-encrypted. Next free value after 169.
+  CONTENT_COUCH_SEAT = 170;
+  // Watch Together couch chat: a short live chat line during
+  // a viewing (content.proto CouchChat). Signed but not
+  // payload-encrypted. Next free value after 170.
+  CONTENT_COUCH_CHAT = 171;
 }
 
 message EnvelopeHeader {
