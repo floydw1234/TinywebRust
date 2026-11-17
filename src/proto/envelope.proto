@@ -72,6 +72,10 @@ enum ContentType {
   // overloading it (DESIGN.md §2.2: enum values are forever, new
   // features take new values).
   CONTENT_CALENDAR_EVENT = 162;
+  // Message reactions: the versioned reaction record
+  // (content.proto MessageReaction). Signed but not encrypted,
+  // like CONTENT_CALENDAR_EVENT. Next free value after 162.
+  CONTENT_MESSAGE_REACTION = 163;
 }
 
 message EnvelopeHeader {

@@ -416,3 +416,33 @@ message CollaborativeProjectCreate {
   bytes project_data = 5;
 }
 
+// Message reaction record: ONE message for the whole lifecycle
+// of one member's reaction to one message. Set, change and
+// remove are all this same record re-issued with a later
+// updated_at; a node keeps the version with the greatest
+// updated_at per (target_id, actor_member_pubkey), and a
+// version with removed = true means that member has no
+// reaction on that target.
+//
+// The record is the payload of a CONTENT_MESSAGE_REACTION
+// (163) envelope, carried in the clear (signed but NOT
+// encrypted — the same deliberate, reversible choice as
+// CalendarEvent: the family box can read its own reactions;
+// encrypting reaction payloads under group sessions can come
+// later without changing this record). The signature covers
+// a domain-separated digest ("TWREACT") of fields 1-7 and is
+// made by the reacting member's device key (field 7). The
+// envelope header sender is the same device key, and the
+// header timestamp is the record's updated_at (its version
+// clock).
+message MessageReaction {
+  string target_id = 1;            // Message id being reacted to
+  string context = 2;              // DM partner member id or group id
+  string emoji = 3;                // Reaction emoji; "" when removed
+  bool removed = 4;                // true = reaction taken back
+  uint64 updated_at = 5;           // Seconds since epoch; version clock
+  bytes actor_member_pubkey = 6;   // 32 bytes: reacting member
+  bytes actor_device_pubkey = 7;   // 32 bytes: that member's device (signer)
+  bytes signature = 8;             // 64 bytes Ed25519, by actor device key
+}
+

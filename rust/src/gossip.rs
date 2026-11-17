@@ -299,6 +299,7 @@ pub fn envelope_content_type_name(content_type: u32) -> &'static str {
         159 => "SharedAlbumCreate",
         160 => "MediaAddToAlbumRequest",
         162 => "CalendarEvent",
+        163 => "MessageReaction",
         161 => "CollaborativeProjectCreate",
         _ => "Unknown",
     }
@@ -1044,6 +1045,16 @@ impl IngestPipeline {
             let store = self.store.lock().unwrap();
             crate::events::verify_event_envelope(&store, envelope, now_epoch())
                 .map_err(|e| Error::Validation(format!("calendar event rejected: {e}")))?;
+        }
+
+        // 2d. Message reactions get the same content-level
+        // verification: record signature, acting device
+        // enrolled/trusted, and the per-(target, member)
+        // version rule.
+        if header.content_type == crate::reactions::CONTENT_MESSAGE_REACTION {
+            let store = self.store.lock().unwrap();
+            crate::reactions::verify_reaction_envelope(&store, envelope, now_epoch())
+                .map_err(|e| Error::Validation(format!("message reaction rejected: {e}")))?;
         }
 
         // 3. Deduplication: SHA-256 of the serialized envelope.

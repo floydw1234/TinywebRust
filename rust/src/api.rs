@@ -37,11 +37,11 @@ use sha2::{Digest, Sha256};
 use crate::gossip::GossipService;
 use crate::proto::{
     CalendarEvent, ClientRequest, ConversationList, DeviceCertificate, Envelope, GroupKeyShare,
-    Message, MessageList,
+    Message, MessageList, MessageReaction,
 };
 use crate::store::{
-    DeviceStatus, EnrollmentRecord, EventRecord, GroupRecord, PermissionScope, Store,
-    PERMISSION_VIEW_LOCATION, PUBKEY_SIZE,
+    DeviceStatus, EnrollmentRecord, EventRecord, GroupRecord, PermissionScope, ReactionRecord,
+    Store, PERMISSION_VIEW_LOCATION, PUBKEY_SIZE,
 };
 use crate::validation::{
     self, GossipValidationConfig,
@@ -519,6 +519,8 @@ pub enum Route {
     Events,
     /// `GET|PUT|POST|DELETE /events/:id` (Phase C3)
     Event { event_id: String },
+    /// `GET /reactions` — current reactions for one thread context.
+    Reactions,
     /// No route matched: C replies 404.
     NotFound,
 }
@@ -553,6 +555,7 @@ pub fn route(path: &str) -> Route {
         "/devices/revoke" => Route::RevokeDevice,
         "/household/devices" => Route::HouseholdDevices,
         "/events" => Route::Events,
+        "/reactions" => Route::Reactions,
         _ => {
             if let Some(rest) = path.strip_prefix("/events/") {
                 if !rest.is_empty() && !rest.contains('/') {
@@ -615,6 +618,7 @@ fn allowed_methods_for(path: &str) -> &'static str {
         "/groups" => "GET, POST, OPTIONS",
         _ if path.starts_with("/groups/") => "GET, POST, DELETE, OPTIONS",
         "/events" => "GET, POST, OPTIONS",
+        "/reactions" => "GET, OPTIONS",
         _ if path.starts_with("/events/") => "GET, POST, PUT, DELETE, OPTIONS",
         "/content/recent" => "GET, OPTIONS",
         "/gossip/peers"
@@ -1048,6 +1052,10 @@ pub fn handle_request(state: &ApiState, request: &Request) -> Response {
             "GET" => handle_get_event(state, request, &event_id),
             "PUT" | "POST" => handle_update_event(state, request, &event_id),
             "DELETE" => handle_delete_event(state, request, &event_id),
+            _ => Response::json_error(405, "Method Not Allowed"),
+        },
+        Route::Reactions => match request.method.as_str() {
+            "GET" => handle_list_reactions(state, request),
             _ => Response::json_error(405, "Method Not Allowed"),
         },
         Route::NotFound => Response::json_error(404, "Not Found"),
@@ -3359,6 +3367,12 @@ fn content_reject(context: &str, reason: &str) {
 ///   [`crate::events::verify_event_envelope`]; the requester
 ///   must be the record's acting member. The stored envelope
 ///   is folded into the events projection before replying.
+/// - 163 (`CONTENT_MESSAGE_REACTION`): a message reaction
+///   version, verified in full by
+///   [`crate::reactions::verify_reaction_envelope`]; the
+///   requester must be the reacting member. The stored
+///   envelope is folded into the reactions projection before
+///   replying. (Signed but not encrypted, like events.)
 /// Anything else is refused and logged — the typed endpoints
 /// (messages, location) remain the path for their own types.
 fn handle_content_submit(state: &ApiState, request: &Request) -> Response {
@@ -3398,6 +3412,7 @@ fn handle_content_submit(state: &ApiState, request: &Request) -> Response {
     // Per-type authorization and content verification, under
     // one store lock; storage happens below on success.
     let mut event_submit: Option<CalendarEvent> = None;
+    let mut reaction_submit: Option<MessageReaction> = None;
     let share_audit: Option<(GroupKeyShare, [u8; PUBKEY_SIZE], [u8; PUBKEY_SIZE], [u8; PUBKEY_SIZE], [u8; PUBKEY_SIZE])> = {
         let store = state.store.lock().unwrap();
         match content_type {
@@ -3522,6 +3537,35 @@ fn handle_content_submit(state: &ApiState, request: &Request) -> Response {
                 event_submit = Some(event);
                 None
             }
+            crate::reactions::CONTENT_MESSAGE_REACTION => {
+                let reaction =
+                    match crate::reactions::verify_reaction_envelope(&store, &envelope, now) {
+                        Ok(r) => r,
+                        Err(e) => {
+                            content_reject("submit reaction", &format!("reaction rejected: {e}"));
+                            return Response::json_error(
+                                403,
+                                &format!("Message reaction rejected: {e}"),
+                            );
+                        }
+                    };
+                if reaction.actor_member_pubkey != requester.as_slice() {
+                    content_reject(
+                        "submit reaction",
+                        &format!(
+                            "reaction actor member {} is not the requester {}",
+                            hex_encode(&reaction.actor_member_pubkey),
+                            hex_encode(&requester)
+                        ),
+                    );
+                    return Response::json_error(
+                        403,
+                        "Reaction actor must be the requesting member",
+                    );
+                }
+                reaction_submit = Some(reaction);
+                None
+            }
             other => {
                 content_reject(
                     "submit",
@@ -3573,6 +3617,9 @@ fn handle_content_submit(state: &ApiState, request: &Request) -> Response {
             // right away (the projection pass would catch it on
             // the next read regardless).
             let _ = store.events_project_pending();
+        }
+        if reaction_submit.is_some() {
+            let _ = store.reactions_project_pending();
         }
     }
     // Rebroadcast to peer nodes, as the message path does; the
@@ -3927,6 +3974,74 @@ fn handle_list_events(state: &ApiState, request: &Request) -> Response {
             Response::json(
                 200,
                 json!({ "events": events, "count": count }).to_string(),
+            )
+        }
+        Err(_) => Response::json_error(500, "Store error"),
+    }
+}
+
+// -- reactions --------------------------------------------------
+
+fn reactions_reject(context: &str, reason: &str) {
+    eprintln!("api reactions: rejected {context}: {reason}");
+}
+
+fn reaction_json(reaction: &ReactionRecord) -> serde_json::Value {
+    json!({
+        "target_id": reaction.target_id,
+        "context": reaction.context,
+        "emoji": reaction.emoji,
+        "removed": reaction.removed,
+        "actor_member_pubkey": hex_encode(&reaction.actor_member_pubkey),
+        "updated_at": reaction.updated_at,
+    })
+}
+
+/// `GET /reactions?context=<id>[&target_id=<id>][&include_removed=1]`
+/// — the current reactions for one thread: the newest version
+/// per (target_id, reacting member) in `context` (a DM partner
+/// member id or a group id). Removed reactions are hidden
+/// unless `include_removed=1`.
+///
+/// Why a dedicated endpoint: submission reuses the generic
+/// `POST /content/submit` (content type 163), but the generic
+/// `GET /content/recent` fetch is keyed by envelope
+/// sender/recipient — it can only return envelopes a key sent
+/// or was addressed to, and reaction envelopes are addressed
+/// to no key (like events). It therefore cannot serve a
+/// thread's reactions, from all members, to a thread reader;
+/// this projection-backed endpoint can. Any authenticated
+/// household member may read a context's reactions (the same
+/// household visibility events have).
+fn handle_list_reactions(state: &ApiState, request: &Request) -> Response {
+    if let Err(r) = authenticate(state, request) {
+        return r;
+    }
+    let Some(context) = request.query_var("context").filter(|c| !c.is_empty()) else {
+        reactions_reject("list", "missing or empty context query variable");
+        return Response::json_error(400, "Missing or invalid context");
+    };
+    let target_id = request.query_var("target_id").filter(|t| !t.is_empty());
+    let include_removed = matches!(
+        request.query_var("include_removed").as_deref(),
+        Some("1") | Some("true")
+    );
+    let records = {
+        let store = state.store.lock().unwrap();
+        store.reactions_for_context(&context, include_removed)
+    };
+    match records {
+        Ok(records) => {
+            let reactions: Vec<serde_json::Value> = records
+                .iter()
+                .filter(|r| target_id.as_deref().map_or(true, |t| r.target_id == t))
+                .map(reaction_json)
+                .collect();
+            let count = reactions.len();
+            Response::json(
+                200,
+                json!({ "context": context, "reactions": reactions, "count": count })
+                    .to_string(),
             )
         }
         Err(_) => Response::json_error(500, "Store error"),
@@ -7672,6 +7787,192 @@ mod tests {
         let value: serde_json::Value =
             serde_json::from_slice(&resp.body).unwrap_or(serde_json::Value::Null);
         (resp.status, value)
+    }
+
+    // -- Message reactions --------------------------------------
+
+    fn sample_reaction(
+        target_id: &str,
+        emoji: &str,
+        removed: bool,
+        updated_at: u64,
+    ) -> MessageReaction {
+        MessageReaction {
+            target_id: target_id.to_string(),
+            context: "group-1".to_string(),
+            emoji: emoji.to_string(),
+            removed,
+            updated_at,
+            actor_member_pubkey: Vec::new(),
+            actor_device_pubkey: Vec::new(),
+            signature: Vec::new(),
+        }
+    }
+
+    fn build_reaction_for(member: &GroupTestMember, reaction: &MessageReaction) -> Envelope {
+        crate::reactions::build_reaction_envelope(&member.ks, "phone", reaction).unwrap()
+    }
+
+    fn send_reaction(
+        state: &ApiState,
+        member: &GroupTestMember,
+        envelope: &Envelope,
+    ) -> Response {
+        let mut req = signed_request(
+            &member.signing,
+            &member.member_pk,
+            "POST",
+            "/content/submit",
+            "",
+            now_epoch(),
+        );
+        req.body = envelope.encode_to_vec();
+        handle_request(state, &req)
+    }
+
+    fn list_reactions(
+        state: &ApiState,
+        member: &GroupTestMember,
+        query: &str,
+    ) -> (u16, serde_json::Value) {
+        let resp = handle_request(state, &signed_get(member, "/reactions", query));
+        let value: serde_json::Value =
+            serde_json::from_slice(&resp.body).unwrap_or(serde_json::Value::Null);
+        (resp.status, value)
+    }
+
+    #[test]
+    fn reaction_content_type_and_route_pin() {
+        // Pinned: next free value after CONTENT_CALENDAR_EVENT
+        // (162); the iPhone app build depends on this number.
+        assert_eq!(crate::reactions::CONTENT_MESSAGE_REACTION, 163);
+        assert_eq!(route("/reactions"), Route::Reactions);
+    }
+
+    #[test]
+    fn reaction_submit_fetch_supersede_and_removal_via_api() {
+        let state = empty_state();
+        let a = group_test_member(&state, "A");
+        let b = group_test_member(&state, "B");
+        let now = now_epoch();
+
+        // Submit + fetch: A reacts, B (another member) reads
+        // the thread's reactions.
+        let resp = send_reaction(
+            &state,
+            &a,
+            &build_reaction_for(&a, &sample_reaction("msg-1", "❤️", false, now)),
+        );
+        assert_eq!(resp.status, 202, "submit: {}", String::from_utf8_lossy(&resp.body));
+        let (status, list) = list_reactions(&state, &b, "context=group-1");
+        assert_eq!(status, 200);
+        assert_eq!(list["count"], 1, "list: {list}");
+        assert_eq!(list["reactions"][0]["target_id"], "msg-1");
+        assert_eq!(list["reactions"][0]["emoji"], "❤️");
+        assert_eq!(list["reactions"][0]["removed"], false);
+        assert_eq!(
+            list["reactions"][0]["actor_member_pubkey"],
+            hex_encode(&a.member_pk)
+        );
+        // A target filter narrows the thread to one message.
+        let (_, list) = list_reactions(&state, &b, "context=group-1&target_id=msg-1");
+        assert_eq!(list["count"], 1);
+        let (_, list) = list_reactions(&state, &b, "context=group-1&target_id=other");
+        assert_eq!(list["count"], 0);
+        // Missing context is a 400.
+        let (status, _) = list_reactions(&state, &b, "");
+        assert_eq!(status, 400);
+
+        // Supersede: a newer updated_at replaces the emoji.
+        let resp = send_reaction(
+            &state,
+            &a,
+            &build_reaction_for(&a, &sample_reaction("msg-1", "🎉", false, now + 10)),
+        );
+        assert_eq!(resp.status, 202, "supersede: {}", String::from_utf8_lossy(&resp.body));
+        let (_, list) = list_reactions(&state, &b, "context=group-1");
+        assert_eq!(list["count"], 1);
+        assert_eq!(list["reactions"][0]["emoji"], "🎉");
+        assert_eq!(list["reactions"][0]["updated_at"], now + 10);
+
+        // An older version is rejected and changes nothing.
+        let resp = send_reaction(
+            &state,
+            &a,
+            &build_reaction_for(&a, &sample_reaction("msg-1", "👎", false, now + 5)),
+        );
+        assert_eq!(resp.status, 403, "stale: {}", String::from_utf8_lossy(&resp.body));
+        let (_, list) = list_reactions(&state, &b, "context=group-1");
+        assert_eq!(list["reactions"][0]["emoji"], "🎉");
+
+        // A second member's reaction on the same target is a
+        // separate (target, member) entry.
+        let resp = send_reaction(
+            &state,
+            &b,
+            &build_reaction_for(&b, &sample_reaction("msg-1", "👍", false, now + 20)),
+        );
+        assert_eq!(resp.status, 202);
+        let (_, list) = list_reactions(&state, &a, "context=group-1");
+        assert_eq!(list["count"], 2, "list: {list}");
+
+        // Removal: A's newer removed=true version hides A's
+        // reaction; with include_removed it shows as removed.
+        let resp = send_reaction(
+            &state,
+            &a,
+            &build_reaction_for(&a, &sample_reaction("msg-1", "", true, now + 30)),
+        );
+        assert_eq!(resp.status, 202, "remove: {}", String::from_utf8_lossy(&resp.body));
+        let (_, list) = list_reactions(&state, &b, "context=group-1");
+        assert_eq!(list["count"], 1, "list: {list}");
+        assert_eq!(list["reactions"][0]["emoji"], "👍");
+        let (_, list) = list_reactions(&state, &b, "context=group-1&include_removed=1");
+        assert_eq!(list["count"], 2);
+        let a_entry = list["reactions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|r| r["actor_member_pubkey"] == hex_encode(&a.member_pk))
+            .unwrap();
+        assert_eq!(a_entry["removed"], true);
+    }
+
+    #[test]
+    fn reaction_bad_signature_rejected_via_api() {
+        let state = empty_state();
+        let a = group_test_member(&state, "A");
+        let b = group_test_member(&state, "B");
+        let now = now_epoch();
+        let envelope = build_reaction_for(&a, &sample_reaction("msg-1", "❤️", false, now));
+
+        // Record signature corrupted, envelope re-signed so
+        // only the record-level check can catch it (403).
+        let mut record =
+            MessageReaction::decode(envelope.payload_ciphertext.as_slice()).unwrap();
+        record.signature[0] ^= 0xFF;
+        let mut forged = envelope.clone();
+        forged.payload_ciphertext = record.encode_to_vec();
+        forged.signature = Vec::new();
+        let digest = validation::compute_envelope_signing_digest(&forged).unwrap();
+        forged.signature = device_signing(&a).sign(&digest).to_bytes().to_vec();
+        let resp = send_reaction(&state, &a, &forged);
+        assert_eq!(resp.status, 403, "forged: {}", String::from_utf8_lossy(&resp.body));
+
+        // Envelope signature stripped: validation refuses (400).
+        let mut tampered = envelope.clone();
+        tampered.signature = vec![0u8; 64];
+        let resp = send_reaction(&state, &a, &tampered);
+        assert_eq!(resp.status, 400, "tampered: {}", String::from_utf8_lossy(&resp.body));
+
+        // A's envelope under B's request auth: actor is not
+        // the requester (403).
+        let resp = send_reaction(&state, &b, &envelope);
+        assert_eq!(resp.status, 403, "wrong requester: {}", String::from_utf8_lossy(&resp.body));
+
+        // Nothing was stored.
+        let (_, list) = list_reactions(&state, &a, "context=group-1&include_removed=1");
+        assert_eq!(list["count"], 0);
     }
 
     #[test]
