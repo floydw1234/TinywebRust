@@ -301,6 +301,7 @@ pub fn envelope_content_type_name(content_type: u32) -> &'static str {
         162 => "CalendarEvent",
         163 => "MessageReaction",
         164 => "MemberLocation",
+        165 => "BlobAnnouncement",
         161 => "CollaborativeProjectCreate",
         _ => "Unknown",
     }
@@ -1067,6 +1068,17 @@ impl IngestPipeline {
             let store = self.store.lock().unwrap();
             crate::locations::verify_location_envelope(&store, envelope, now_epoch())
                 .map_err(|e| Error::Validation(format!("member location rejected: {e}")))?;
+        }
+
+        // 2f. Blob announcements get the same content-level
+        // verification: record signature, acting device
+        // enrolled/trusted, sender/parent authorization, and
+        // the per-blob version rule. (The blob bytes never
+        // travel by gossip; only this announcement does.)
+        if header.content_type == crate::blobs::CONTENT_BLOB_ANNOUNCEMENT {
+            let store = self.store.lock().unwrap();
+            crate::blobs::verify_blob_envelope(&store, envelope, now_epoch())
+                .map_err(|e| Error::Validation(format!("blob announcement rejected: {e}")))?;
         }
 
         // 3. Deduplication: SHA-256 of the serialized envelope.

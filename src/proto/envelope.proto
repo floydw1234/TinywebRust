@@ -84,6 +84,12 @@ enum ContentType {
   // location sketch; member locations take this new value
   // rather than overloading it (enum values are forever).
   CONTENT_MEMBER_LOCATION = 164;
+  // Blob announcement: the versioned blob record
+  // (content.proto BlobAnnouncement). Signed but not
+  // payload-encrypted, like CONTENT_CALENDAR_EVENT /
+  // CONTENT_MESSAGE_REACTION / CONTENT_MEMBER_LOCATION.
+  // Next free value after 164.
+  CONTENT_BLOB_ANNOUNCEMENT = 165;
 }
 
 message EnvelopeHeader {

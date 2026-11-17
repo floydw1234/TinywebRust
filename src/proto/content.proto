@@ -481,3 +481,74 @@ message MemberLocation {
   bool sharing_off = 8;            // true = tombstone: member shares nothing
 }
 
+// Per-recipient wrap of one blob's fresh symmetric key
+// (Phase D1). Produced on the sending device with the same
+// crypto_box wrap machinery as a group session share
+// (rust/src/encryption.rs wrap_key_for_recipient): the blob
+// key is sealed to one recipient device. The ephemeral key
+// is per wrap, because every wrap seals independently.
+message BlobKeyWrap {
+  bytes recipient_member_pubkey = 1; // 32 bytes Ed25519
+  bytes recipient_device_pubkey = 2; // 32 bytes Ed25519 (wrap target)
+  bytes ephemeral_pubkey = 3;        // 32 bytes, per-wrap ephemeral
+  bytes key_nonce = 4;               // 24 bytes nonce for the key box
+  bytes wrapped_key = 5;             // Sealed blob key + MAC (48 bytes)
+}
+
+// Blob announcement record (Phase D1): ONE message for the
+// whole lifecycle of one blob. The blob itself is ciphertext
+// stored out of band over HTTP (PUT/GET /blobs/:id); this
+// record is the signed announcement that makes the blob
+// findable and tells recipients how to get its key. The blob
+// id is the SHA-256 of the ciphertext, so the announcement
+// commits to exactly one byte string.
+//
+// The record is the payload of a CONTENT_BLOB_ANNOUNCEMENT
+// (165) envelope, carried in the clear (signed but NOT
+// payload-encrypted) — the deliberate choice documented in
+// rust/src/blobs.rs: the key wraps inside it are themselves
+// sealed to recipient devices and the optional session
+// reference names no key material, so the family box can
+// build its rebuildable blob index (id, size, sender,
+// tombstone state) from announcements without ever holding
+// a blob key or blob plaintext. Encrypting announcement
+// payloads under group sessions later changes the transport,
+// not this record.
+//
+// Key distribution (exactly one of the two): either
+// key_wraps carries one BlobKeyWrap per recipient device —
+// for a group post, the same device set a B4 session share
+// would reach (conversation members' trusted devices plus
+// non-member parents at full visibility, see
+// sessions::compute_distribution) — or session_id (with
+// group_id) references the sender session whose distribution
+// already delivered the key material the blob key is bound
+// to on the clients. The signature covers a
+// domain-separated digest ("TWBLOB") of fields 1-15 (see
+// rust/src/blobs.rs blob_digest) and is made by the acting
+// member's device key (field 15). The sender (fields 5-6)
+// created the blob and never changes; the actor (fields
+// 14-15) issues THIS version: the sender on creation, and on
+// a tombstone (deleted = true) either the sender or a
+// recorded parent of the sender. The envelope header sender
+// is the actor device key, the header timestamp is the
+// record's updated_at (its version clock), and the header
+// group_id is the record's group_id.
+message BlobAnnouncement {
+  bytes blob_id = 1;               // 32 bytes: SHA-256 of the ciphertext
+  uint64 size = 2;                 // Ciphertext size in bytes
+  string kind = 3;                 // "photo" | "video" | "file" (coarse class, not a format)
+  string filename = 4;             // Original filename (metadata; may be empty)
+  bytes sender_member_pubkey = 5;  // 32 bytes: member who sent the blob
+  bytes sender_device_pubkey = 6;  // 32 bytes: device that sent it
+  uint64 created_at = 7;           // Seconds since epoch
+  uint64 updated_at = 8;           // Seconds since epoch; the version clock
+  bool deleted = 9;                // Tombstone: this version deletes the blob
+  bytes group_id = 10;             // 16 bytes conversation id, or empty
+  bytes session_id = 11;           // 16 bytes sender-session id, or empty
+  repeated BlobKeyWrap key_wraps = 12; // Per-device blob-key wraps (empty in session mode)
+  bytes signature = 13;            // 64 bytes Ed25519, by the actor device key
+  bytes actor_member_pubkey = 14;  // 32 bytes: member issuing this version
+  bytes actor_device_pubkey = 15;  // 32 bytes: that member's device (signer)
+}
+

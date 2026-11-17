@@ -36,8 +36,8 @@ use sha2::{Digest, Sha256};
 
 use crate::gossip::GossipService;
 use crate::proto::{
-    CalendarEvent, ClientRequest, ConversationList, DeviceCertificate, Envelope, GroupKeyShare,
-    MemberLocation, Message, MessageList, MessageReaction,
+    BlobAnnouncement, CalendarEvent, ClientRequest, ConversationList, DeviceCertificate,
+    Envelope, GroupKeyShare, MemberLocation, Message, MessageList, MessageReaction,
 };
 use crate::store::{
     DeviceStatus, EnrollmentRecord, EventRecord, GroupRecord, LocationRecord, PermissionScope,
@@ -521,6 +521,10 @@ pub enum Route {
     Reactions,
     /// `GET /locations` — current location per sharing member.
     Locations,
+    /// `PUT|GET /blobs/:id` — blob ciphertext transfer (Phase D1).
+    Blob { blob_id: String },
+    /// `GET|POST /household/config` — enabled Apps (Phase D1).
+    HouseholdConfig,
     /// No route matched: C replies 404.
     NotFound,
 }
@@ -556,7 +560,15 @@ pub fn route(path: &str) -> Route {
         "/events" => Route::Events,
         "/reactions" => Route::Reactions,
         "/locations" => Route::Locations,
+        "/household/config" => Route::HouseholdConfig,
         _ => {
+            if let Some(rest) = path.strip_prefix("/blobs/") {
+                if !rest.is_empty() && !rest.contains('/') {
+                    return Route::Blob {
+                        blob_id: rest.to_string(),
+                    };
+                }
+            }
             if let Some(rest) = path.strip_prefix("/events/") {
                 if !rest.is_empty() && !rest.contains('/') {
                     return Route::Event {
@@ -620,6 +632,8 @@ fn allowed_methods_for(path: &str) -> &'static str {
         "/events" => "GET, POST, OPTIONS",
         "/reactions" => "GET, OPTIONS",
         "/locations" => "GET, OPTIONS",
+        "/household/config" => "GET, POST, OPTIONS",
+        _ if path.starts_with("/blobs/") => "GET, PUT, OPTIONS",
         _ if path.starts_with("/events/") => "GET, POST, PUT, DELETE, OPTIONS",
         "/content/recent" => "GET, OPTIONS",
         "/gossip/peers"
@@ -650,6 +664,11 @@ pub struct ApiState {
     pub store: Arc<Mutex<Store>>,
     pub gossip: Option<Arc<Mutex<GossipService>>>,
     pub validation_config: GossipValidationConfig,
+    /// Directory holding blob ciphertext files, named by
+    /// blob id (Phase D1). Defaults to a per-process scratch
+    /// dir; the node binary points it at `state/blobs` and
+    /// tests point it at a scratch dir of their own.
+    pub blob_dir: std::path::PathBuf,
 }
 
 impl ApiState {
@@ -662,6 +681,24 @@ impl ApiState {
             store,
             gossip,
             validation_config,
+            blob_dir: std::env::temp_dir()
+                .join(format!("tinyweb-blobs-{}", std::process::id())),
+        }
+    }
+
+    /// [`ApiState::new`] with an explicit blob directory
+    /// (the node binary's `state/blobs`).
+    pub fn with_blob_dir(
+        store: Arc<Mutex<Store>>,
+        gossip: Option<Arc<Mutex<GossipService>>>,
+        validation_config: GossipValidationConfig,
+        blob_dir: std::path::PathBuf,
+    ) -> Self {
+        ApiState {
+            store,
+            gossip,
+            validation_config,
+            blob_dir,
         }
     }
 }
@@ -1057,6 +1094,16 @@ pub fn handle_request(state: &ApiState, request: &Request) -> Response {
         },
         Route::Locations => match request.method.as_str() {
             "GET" => handle_list_locations(state, request),
+            _ => Response::json_error(405, "Method Not Allowed"),
+        },
+        Route::Blob { blob_id } => match request.method.as_str() {
+            "PUT" => handle_blob_put(state, request, &blob_id),
+            "GET" => handle_blob_get(state, request, &blob_id),
+            _ => Response::json_error(405, "Method Not Allowed"),
+        },
+        Route::HouseholdConfig => match request.method.as_str() {
+            "GET" => handle_household_config_get(state, request),
+            "POST" => handle_household_config_set(state, request),
             _ => Response::json_error(405, "Method Not Allowed"),
         },
         Route::NotFound => Response::json_error(404, "Not Found"),
@@ -3193,6 +3240,14 @@ fn content_reject(context: &str, reason: &str) {
 ///   publishes only their own location). The stored envelope
 ///   is folded into the locations projection before replying.
 ///   (Signed but not encrypted, like events/reactions.)
+/// - 165 (`CONTENT_BLOB_ANNOUNCEMENT`): a blob announcement
+///   version, verified in full by
+///   [`crate::blobs::verify_blob_envelope`]; the requester
+///   must be the record's acting member. The stored envelope
+///   is folded into the blobs projection before replying,
+///   and a tombstone sweeps the blob's bytes. (Signed but
+///   not encrypted, like events/reactions/locations; the
+///   blob bytes themselves move via `PUT /blobs/:id`.)
 /// Anything else is refused and logged — the typed endpoints
 /// (messages, location) remain the path for their own types.
 fn handle_content_submit(state: &ApiState, request: &Request) -> Response {
@@ -3234,6 +3289,7 @@ fn handle_content_submit(state: &ApiState, request: &Request) -> Response {
     let mut event_submit: Option<CalendarEvent> = None;
     let mut reaction_submit: Option<MessageReaction> = None;
     let mut location_submit: Option<MemberLocation> = None;
+    let mut blob_submit: Option<BlobAnnouncement> = None;
     let share_audit: Option<(GroupKeyShare, [u8; PUBKEY_SIZE], [u8; PUBKEY_SIZE], [u8; PUBKEY_SIZE], [u8; PUBKEY_SIZE])> = {
         let store = state.store.lock().unwrap();
         match content_type {
@@ -3416,6 +3472,35 @@ fn handle_content_submit(state: &ApiState, request: &Request) -> Response {
                 location_submit = Some(location);
                 None
             }
+            crate::blobs::CONTENT_BLOB_ANNOUNCEMENT => {
+                let blob =
+                    match crate::blobs::verify_blob_envelope(&store, &envelope, now) {
+                        Ok(b) => b,
+                        Err(e) => {
+                            content_reject("submit blob", &format!("blob rejected: {e}"));
+                            return Response::json_error(
+                                403,
+                                &format!("Blob announcement rejected: {e}"),
+                            );
+                        }
+                    };
+                if blob.actor_member_pubkey != requester.as_slice() {
+                    content_reject(
+                        "submit blob",
+                        &format!(
+                            "blob actor member {} is not the requester {}",
+                            hex_encode(&blob.actor_member_pubkey),
+                            hex_encode(&requester)
+                        ),
+                    );
+                    return Response::json_error(
+                        403,
+                        "Blob actor must be the requesting member",
+                    );
+                }
+                blob_submit = Some(blob);
+                None
+            }
             other => {
                 content_reject(
                     "submit",
@@ -3474,6 +3559,19 @@ fn handle_content_submit(state: &ApiState, request: &Request) -> Response {
         if location_submit.is_some() {
             let _ = store.locations_project_pending();
         }
+        if blob_submit.is_some() {
+            let _ = store.blobs_project_pending();
+        }
+    }
+    // A blob tombstone reclaims the out-of-band bytes at once
+    // (the sweep is idempotent and also runs lazily on blob
+    // reads/writes, so a tombstone that arrived by gossip is
+    // swept on the next blob request too).
+    if blob_submit.as_ref().map(|b| b.deleted).unwrap_or(false) {
+        let store = state.store.lock().unwrap();
+        if let Err(e) = crate::blobs::sweep_tombstoned_blobs(&store, &state.blob_dir) {
+            eprintln!("api blobs: tombstone sweep failed: {e}");
+        }
     }
     // Rebroadcast to peer nodes, as the message path does; the
     // outcome is identical from the client's view.
@@ -3482,6 +3580,263 @@ fn handle_content_submit(state: &ApiState, request: &Request) -> Response {
         let _ = service.broadcast_envelope(&envelope);
     }
     Response::json(202, "{\"status\":\"accepted\"}")
+}
+
+// -- blobs + household config (Phase D1) --------------------
+
+fn blobs_reject(context: &str, reason: &str) {
+    eprintln!("api blobs: rejected {context}: {reason}");
+}
+
+fn parse_blob_id(context: &str, blob_id_hex: &str) -> Result<[u8; 32], Response> {
+    match hex_decode_32(blob_id_hex) {
+        Some(id) => Ok(id),
+        None => {
+            blobs_reject(context, &format!("invalid blob id {blob_id_hex}"));
+            Err(Response::json_error(400, "Invalid blob id"))
+        }
+    }
+}
+
+/// Authenticate + require enrollment (a registered member
+/// with a device on record), the gate for blob transfer and
+/// household config reads.
+fn authenticate_enrolled(
+    state: &ApiState,
+    request: &Request,
+    context: &str,
+) -> Result<[u8; PUBKEY_SIZE], Response> {
+    let requester = authenticate(state, request)?;
+    let enrolled = {
+        let store = state.store.lock().unwrap();
+        is_enrolled(&store, &requester)
+    };
+    if !enrolled {
+        blobs_reject(
+            context,
+            &format!("{} is registered but not enrolled", hex_encode(&requester)),
+        );
+        return Err(Response::json_error(403, "Not enrolled"));
+    }
+    Ok(requester)
+}
+
+/// `PUT /blobs/:id` — upload one blob's ciphertext. The id
+/// is the SHA-256 of the ciphertext: the node recomputes it,
+/// checks the length against the signed announcement, and
+/// refuses (logged) a hash mismatch, a size mismatch, an
+/// oversize body, an unknown/tombstoned announcement, or a
+/// collision with different existing bytes. Re-uploading
+/// identical bytes is idempotent. The node never inspects
+/// the bytes beyond hashing them.
+fn handle_blob_put(state: &ApiState, request: &Request, blob_id_hex: &str) -> Response {
+    let _requester = match authenticate_enrolled(state, request, "put") {
+        Ok(k) => k,
+        Err(r) => return r,
+    };
+    let blob_id = match parse_blob_id("put", blob_id_hex) {
+        Ok(id) => id,
+        Err(r) => return r,
+    };
+    // Oversize: the declared length (when sent) and the
+    // received length are both checked against the 2 GiB cap.
+    if let Some(declared) = request
+        .header("Content-Length")
+        .and_then(|v| v.parse::<u64>().ok())
+    {
+        if let Err(e) = crate::blobs::check_blob_len(declared, crate::blobs::MAX_BLOB_BYTES) {
+            blobs_reject("put", &format!("blob {}: {e}", blob_id_hex));
+            return Response::json_error(413, "Blob too large");
+        }
+    }
+    if let Err(e) =
+        crate::blobs::check_blob_len(request.body.len() as u64, crate::blobs::MAX_BLOB_BYTES)
+    {
+        blobs_reject("put", &format!("blob {}: {e}", blob_id_hex));
+        return Response::json_error(413, "Blob too large");
+    }
+    let announced = {
+        let store = state.store.lock().unwrap();
+        // A gossip-arrived tombstone is swept lazily here too.
+        let _ = crate::blobs::sweep_tombstoned_blobs(&store, &state.blob_dir);
+        match store.blob_get(&blob_id) {
+            Ok(row) => row,
+            Err(_) => return Response::json_error(500, "Store error"),
+        }
+    };
+    let Some(announced) = announced else {
+        blobs_reject("put", &format!("blob {blob_id_hex} has no announcement"));
+        return Response::json_error(404, "Blob not announced");
+    };
+    if announced.deleted {
+        blobs_reject("put", &format!("blob {blob_id_hex} is tombstoned"));
+        return Response::json_error(404, "Blob not found");
+    }
+    if request.body.len() as u64 != announced.size {
+        blobs_reject(
+            "put",
+            &format!(
+                "blob {blob_id_hex} size mismatch: announced {} bytes, received {}",
+                announced.size,
+                request.body.len()
+            ),
+        );
+        return Response::json_error(400, "Blob size does not match announcement");
+    }
+    let digest: [u8; 32] = Sha256::digest(&request.body).into();
+    if digest != blob_id {
+        blobs_reject(
+            "put",
+            &format!(
+                "blob {blob_id_hex} hash mismatch: received bytes hash to {}",
+                hex_encode(&digest)
+            ),
+        );
+        return Response::json_error(400, "Blob hash does not match id");
+    }
+    match crate::blobs::blob_store_bytes(&state.blob_dir, &blob_id, &request.body) {
+        Ok(()) => Response::json(
+            200,
+            json!({
+                "status": "stored",
+                "blob_id": blob_id_hex.to_ascii_lowercase(),
+                "size": announced.size,
+            })
+            .to_string(),
+        ),
+        Err(e) if matches!(e, crate::blobs::Error::Malformed(_)) => {
+            blobs_reject("put", &format!("blob {blob_id_hex}: {e}"));
+            Response::json_error(409, "Blob id collides with different existing bytes")
+        }
+        Err(e) => {
+            blobs_reject("put", &format!("blob {blob_id_hex}: {e}"));
+            Response::json_error(500, "Blob storage failed")
+        }
+    }
+}
+
+/// `GET /blobs/:id` — download one blob's ciphertext.
+/// Enrolled members only; an unknown (or tombstoned, or
+/// announced-but-never-uploaded) id is a 404. Possession of
+/// a key wrap is the decryption gate, exactly as with
+/// messages: the node cannot tell whether the caller can
+/// decrypt, and does not try.
+fn handle_blob_get(state: &ApiState, request: &Request, blob_id_hex: &str) -> Response {
+    let _requester = match authenticate_enrolled(state, request, "get") {
+        Ok(k) => k,
+        Err(r) => return r,
+    };
+    let blob_id = match parse_blob_id("get", blob_id_hex) {
+        Ok(id) => id,
+        Err(r) => return r,
+    };
+    let announced = {
+        let store = state.store.lock().unwrap();
+        let _ = crate::blobs::sweep_tombstoned_blobs(&store, &state.blob_dir);
+        match store.blob_get(&blob_id) {
+            Ok(row) => row,
+            Err(_) => return Response::json_error(500, "Store error"),
+        }
+    };
+    match announced {
+        Some(row) if !row.deleted => {}
+        Some(_) => {
+            blobs_reject("get", &format!("blob {blob_id_hex} is tombstoned"));
+            return Response::json_error(404, "Blob not found");
+        }
+        None => {
+            blobs_reject("get", &format!("unknown blob {blob_id_hex}"));
+            return Response::json_error(404, "Blob not found");
+        }
+    }
+    match crate::blobs::blob_read_bytes(&state.blob_dir, &blob_id) {
+        Ok(Some(bytes)) => Response {
+            status: 200,
+            content_type: Some("application/octet-stream".to_string()),
+            body: bytes,
+            extra_headers: Vec::new(),
+        },
+        Ok(None) => {
+            blobs_reject(
+                "get",
+                &format!("blob {blob_id_hex} is announced but its bytes are not held"),
+            );
+            Response::json_error(404, "Blob not found")
+        }
+        Err(e) => {
+            blobs_reject("get", &format!("blob {blob_id_hex}: {e}"));
+            Response::json_error(500, "Blob storage failed")
+        }
+    }
+}
+
+fn household_reject(context: &str, reason: &str) {
+    eprintln!("api household: rejected {context}: {reason}");
+}
+
+/// `GET /household/config` — `{"enabled_apps": [...]}`:
+/// the family's enabled Apps. Any enrolled member may read
+/// it. The phone apps treat a failure/404 as "show all Apps
+/// with a visible warning", so this must be a correct 200.
+fn handle_household_config_get(state: &ApiState, request: &Request) -> Response {
+    if let Err(r) = authenticate_enrolled(state, request, "config get") {
+        return r;
+    }
+    let apps = {
+        let store = state.store.lock().unwrap();
+        store.household_enabled_apps()
+    };
+    match apps {
+        Ok(apps) => Response::json(200, json!({ "enabled_apps": apps }).to_string()),
+        Err(_) => Response::json_error(500, "Store error"),
+    }
+}
+
+/// `POST /household/config` — replace the enabled-Apps
+/// list. Parent-only: the requester must be a recorded
+/// parent of a household member or the founding member.
+/// Body (JSON): `{"enabled_apps": ["messages", ...]}`.
+fn handle_household_config_set(state: &ApiState, request: &Request) -> Response {
+    let requester = match authenticate_enrolled(state, request, "config set") {
+        Ok(k) => k,
+        Err(r) => return r,
+    };
+    let is_parent = {
+        let store = state.store.lock().unwrap();
+        store.is_household_parent(&requester).unwrap_or(false)
+    };
+    if !is_parent {
+        household_reject(
+            "config set",
+            &format!("{} is not a household parent", hex_encode(&requester)),
+        );
+        return Response::json_error(403, "Only a parent may update the household config");
+    }
+    let Some(body) = json_body(request) else {
+        household_reject("config set", "body is not valid JSON");
+        return Response::json_error(400, "Invalid JSON body");
+    };
+    let Some(apps_value) = body.get("enabled_apps").and_then(|v| v.as_array()) else {
+        household_reject("config set", "missing or invalid enabled_apps");
+        return Response::json_error(400, "Missing or invalid enabled_apps");
+    };
+    let mut apps: Vec<String> = Vec::new();
+    for value in apps_value {
+        let Some(app) = value.as_str().filter(|s| !s.is_empty()) else {
+            household_reject("config set", "enabled_apps holds a non-string or empty entry");
+            return Response::json_error(400, "Invalid enabled_apps entry");
+        };
+        apps.push(app.to_string());
+    }
+    let now = now_epoch();
+    let result = {
+        let store = state.store.lock().unwrap();
+        store.household_set_enabled_apps(&apps, &requester, now)
+    };
+    match result {
+        Ok(()) => Response::json(200, json!({ "enabled_apps": apps }).to_string()),
+        Err(_) => Response::json_error(500, "Store error"),
+    }
 }
 
 // -- events (Phase C3, DESIGN.md §5) -------------------------------
@@ -7850,6 +8205,306 @@ mod tests {
         // (163); the phone apps depend on this number.
         assert_eq!(crate::locations::CONTENT_MEMBER_LOCATION, 164);
         assert_eq!(route("/locations"), Route::Locations);
+    }
+
+    // -- blobs + household config (Phase D1) ----------------
+
+    fn blob_scratch(tag: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "tinyweb-api-blob-{}-{}-{}",
+            std::process::id(),
+            tag,
+            now_epoch()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn blob_state(tag: &str) -> (ApiState, GroupTestMember, GroupTestMember) {
+        let mut state = empty_state();
+        state.blob_dir = blob_scratch(tag);
+        let parent = group_test_member(&state, "Parent");
+        let child = group_test_member(&state, "Child");
+        state
+            .store
+            .lock()
+            .unwrap()
+            .parent_link_add(&parent.member_pk, &child.member_pk)
+            .unwrap();
+        (state, parent, child)
+    }
+
+    fn blob_announcement(
+        sender: &GroupTestMember,
+        ciphertext: &[u8],
+        updated_at: u64,
+        deleted: bool,
+    ) -> BlobAnnouncement {
+        let blob_id: [u8; 32] = Sha256::digest(ciphertext).into();
+        BlobAnnouncement {
+            blob_id: blob_id.to_vec(),
+            size: ciphertext.len() as u64,
+            kind: "photo".to_string(),
+            filename: "cat.jpg".to_string(),
+            sender_member_pubkey: sender.member_pk.to_vec(),
+            sender_device_pubkey: sender.device_pk.to_vec(),
+            created_at: updated_at,
+            updated_at,
+            deleted,
+            group_id: Vec::new(),
+            session_id: Vec::new(),
+            key_wraps: if deleted {
+                Vec::new()
+            } else {
+                vec![crate::proto::BlobKeyWrap {
+                    recipient_member_pubkey: sender.member_pk.to_vec(),
+                    recipient_device_pubkey: sender.device_pk.to_vec(),
+                    ephemeral_pubkey: sender.device_pk.to_vec(),
+                    key_nonce: vec![7u8; 24],
+                    wrapped_key: vec![6u8; 48],
+                }]
+            },
+            signature: Vec::new(),
+            actor_member_pubkey: Vec::new(),
+            actor_device_pubkey: Vec::new(),
+        }
+    }
+
+    fn submit_blob(
+        state: &ApiState,
+        actor: &GroupTestMember,
+        record: &BlobAnnouncement,
+    ) -> Response {
+        let envelope = crate::blobs::build_blob_envelope(&actor.ks, "phone", record).unwrap();
+        let mut req = signed_request(
+            &actor.signing,
+            &actor.member_pk,
+            "POST",
+            "/content/submit",
+            "",
+            now_epoch(),
+        );
+        req.body = envelope.encode_to_vec();
+        handle_request(state, &req)
+    }
+
+    fn put_blob(
+        state: &ApiState,
+        member: &GroupTestMember,
+        blob_id_hex: &str,
+        bytes: &[u8],
+    ) -> Response {
+        let path = format!("/blobs/{blob_id_hex}");
+        let mut req = signed_request(
+            &member.signing,
+            &member.member_pk,
+            "PUT",
+            &path,
+            "",
+            now_epoch(),
+        );
+        req.body = bytes.to_vec();
+        handle_request(state, &req)
+    }
+
+    fn get_blob(
+        state: &ApiState,
+        member: &GroupTestMember,
+        blob_id_hex: &str,
+    ) -> Response {
+        let path = format!("/blobs/{blob_id_hex}");
+        handle_request(state, &signed_get(member, &path, ""))
+    }
+
+    #[test]
+    fn blob_content_type_and_route_pin() {
+        assert_eq!(crate::blobs::CONTENT_BLOB_ANNOUNCEMENT, 165);
+        let id = "ab".repeat(32);
+        assert_eq!(
+            route(&format!("/blobs/{id}")),
+            Route::Blob { blob_id: id }
+        );
+        assert_eq!(route("/household/config"), Route::HouseholdConfig);
+    }
+
+    #[test]
+    fn blob_upload_download_round_trip_byte_exact() {
+        let (state, parent, _child) = blob_state("roundtrip");
+        let ciphertext: Vec<u8> = (0u8..=255).collect();
+        let now = now_epoch();
+        let record = blob_announcement(&parent, &ciphertext, now, false);
+        let blob_id_hex = hex_encode(&record.blob_id);
+        assert_eq!(submit_blob(&state, &parent, &record).status, 202);
+
+        // Announced but not yet uploaded: download is a 404.
+        assert_eq!(get_blob(&state, &parent, &blob_id_hex).status, 404);
+
+        let put = put_blob(&state, &parent, &blob_id_hex, &ciphertext);
+        assert_eq!(put.status, 200, "put: {}", String::from_utf8_lossy(&put.body));
+        // Idempotent re-upload of identical bytes.
+        assert_eq!(put_blob(&state, &parent, &blob_id_hex, &ciphertext).status, 200);
+
+        let got = get_blob(&state, &parent, &blob_id_hex);
+        assert_eq!(got.status, 200);
+        assert_eq!(got.body, ciphertext);
+        assert_eq!(
+            got.content_type.as_deref(),
+            Some("application/octet-stream")
+        );
+        let _ = std::fs::remove_dir_all(&state.blob_dir);
+    }
+
+    #[test]
+    fn blob_wrong_hash_and_size_and_oversize_refused() {
+        let (state, parent, _child) = blob_state("refusals");
+        let ciphertext = b"the real ciphertext";
+        let record = blob_announcement(&parent, ciphertext, now_epoch(), false);
+        let blob_id_hex = hex_encode(&record.blob_id);
+        assert_eq!(submit_blob(&state, &parent, &record).status, 202);
+
+        // Same length, different bytes: hash mismatch.
+        let wrong = vec![b'x'; ciphertext.len()];
+        let resp = put_blob(&state, &parent, &blob_id_hex, &wrong);
+        assert_eq!(resp.status, 400, "wrong-hash: {}", String::from_utf8_lossy(&resp.body));
+        // Shorter body: size mismatch.
+        let resp = put_blob(&state, &parent, &blob_id_hex, b"short");
+        assert_eq!(resp.status, 400);
+        // Declared oversize (2 GiB cap) with a small body: 413.
+        let path = format!("/blobs/{blob_id_hex}");
+        let mut req = signed_request(
+            &parent.signing,
+            &parent.member_pk,
+            "PUT",
+            &path,
+            "",
+            now_epoch(),
+        );
+        req.headers.insert(
+            "content-length".to_string(),
+            (crate::blobs::MAX_BLOB_BYTES + 1).to_string(),
+        );
+        req.body = ciphertext.to_vec();
+        assert_eq!(handle_request(&state, &req).status, 413);
+        // Nothing was stored by any refusal.
+        assert_eq!(get_blob(&state, &parent, &blob_id_hex).status, 404);
+        let _ = std::fs::remove_dir_all(&state.blob_dir);
+    }
+
+    #[test]
+    fn blob_unknown_404_and_bad_signature_refused() {
+        let (state, parent, _child) = blob_state("unknown");
+        let unknown = hex_encode(&[9u8; 32]);
+        assert_eq!(get_blob(&state, &parent, &unknown).status, 404);
+        assert_eq!(put_blob(&state, &parent, &unknown, b"data").status, 404);
+        // Unauthenticated download refuses before the lookup.
+        let path = format!("/blobs/{unknown}");
+        assert_eq!(
+            handle_request(&state, &bare_request("GET", &path)).status,
+            401
+        );
+
+        // A tampered record signature is refused at submit.
+        let record = blob_announcement(&parent, b"sig bytes", now_epoch(), false);
+        let mut envelope =
+            crate::blobs::build_blob_envelope(&parent.ks, "phone", &record).unwrap();
+        let mut rec =
+            BlobAnnouncement::decode(envelope.payload_ciphertext.as_slice()).unwrap();
+        rec.signature[0] ^= 0xFF;
+        envelope.payload_ciphertext = rec.encode_to_vec();
+        envelope.signature = Vec::new();
+        let dsign = device_signing(&parent);
+        let digest = validation::compute_envelope_signing_digest(&envelope).unwrap();
+        envelope.signature = dsign.sign(&digest).to_bytes().to_vec();
+        let mut req = signed_request(
+            &parent.signing,
+            &parent.member_pk,
+            "POST",
+            "/content/submit",
+            "",
+            now_epoch(),
+        );
+        req.body = envelope.encode_to_vec();
+        assert_eq!(handle_request(&state, &req).status, 403);
+        let _ = std::fs::remove_dir_all(&state.blob_dir);
+    }
+
+    #[test]
+    fn blob_tombstone_removes_bytes() {
+        let (state, parent, child) = blob_state("tombstone");
+        let now = now_epoch();
+        // Sender tombstone.
+        let ciphertext = b"tombstone me";
+        let record = blob_announcement(&child, ciphertext, now, false);
+        let blob_id_hex = hex_encode(&record.blob_id);
+        assert_eq!(submit_blob(&state, &child, &record).status, 202);
+        assert_eq!(put_blob(&state, &child, &blob_id_hex, ciphertext).status, 200);
+        assert!(crate::blobs::blob_has_bytes(&state.blob_dir, &record.blob_id));
+        let mut tomb = record.clone();
+        tomb.deleted = true;
+        tomb.updated_at = now + 10;
+        tomb.key_wraps = Vec::new();
+        assert_eq!(submit_blob(&state, &child, &tomb).status, 202);
+        assert!(!crate::blobs::blob_has_bytes(&state.blob_dir, &record.blob_id));
+        assert_eq!(get_blob(&state, &child, &blob_id_hex).status, 404);
+
+        // Parent tombstone of the child's second blob.
+        let ciphertext2 = b"parent deletes this";
+        let record2 = blob_announcement(&child, ciphertext2, now, false);
+        let blob2_hex = hex_encode(&record2.blob_id);
+        assert_eq!(submit_blob(&state, &child, &record2).status, 202);
+        assert_eq!(put_blob(&state, &child, &blob2_hex, ciphertext2).status, 200);
+        let mut tomb2 = record2.clone();
+        tomb2.deleted = true;
+        tomb2.updated_at = now + 10;
+        tomb2.key_wraps = Vec::new();
+        assert_eq!(submit_blob(&state, &parent, &tomb2).status, 202);
+        assert!(!crate::blobs::blob_has_bytes(&state.blob_dir, &record2.blob_id));
+        let _ = std::fs::remove_dir_all(&state.blob_dir);
+    }
+
+    #[test]
+    fn household_config_default_parent_update_nonparent_refused() {
+        let (state, parent, child) = blob_state("config");
+        // Default: all base Apps, correct 200 for any member.
+        let resp = handle_request(&state, &signed_get(&child, "/household/config", ""));
+        assert_eq!(resp.status, 200, "get: {}", String::from_utf8_lossy(&resp.body));
+        let v: serde_json::Value = serde_json::from_slice(&resp.body).unwrap();
+        assert_eq!(
+            v["enabled_apps"],
+            json!(["messages", "calendar", "photos", "location", "files"])
+        );
+        // Non-parent update refused.
+        let resp = handle_request(
+            &state,
+            &signed_json(
+                &child,
+                "POST",
+                "/household/config",
+                json!({ "enabled_apps": ["messages"] }),
+            ),
+        );
+        assert_eq!(resp.status, 403, "non-parent: {}", String::from_utf8_lossy(&resp.body));
+        // Parent update replaces the list and reads back.
+        let resp = handle_request(
+            &state,
+            &signed_json(
+                &parent,
+                "POST",
+                "/household/config",
+                json!({ "enabled_apps": ["messages", "photos"] }),
+            ),
+        );
+        assert_eq!(resp.status, 200, "parent: {}", String::from_utf8_lossy(&resp.body));
+        let resp = handle_request(&state, &signed_get(&child, "/household/config", ""));
+        let v: serde_json::Value = serde_json::from_slice(&resp.body).unwrap();
+        assert_eq!(v["enabled_apps"], json!(["messages", "photos"]));
+        // Unauthenticated read refuses (phones warn on this).
+        assert_eq!(
+            handle_request(&state, &bare_request("GET", "/household/config")).status,
+            401
+        );
+        let _ = std::fs::remove_dir_all(&state.blob_dir);
     }
 
     #[test]

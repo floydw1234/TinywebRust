@@ -17,6 +17,7 @@
 //! `nodes` table itself is still created by the store schema.
 
 pub mod api;
+pub mod blobs;
 pub mod discovery;
 pub mod encryption;
 pub mod events;
@@ -297,11 +298,18 @@ pub fn private_key_path() -> PathBuf {
     PathBuf::from("state/keys/node_private.key")
 }
 
+/// `state/blobs/` — blob ciphertext files, named by blob id
+/// (Phase D1; the node's data dir for out-of-band bytes).
+pub fn blob_dir() -> PathBuf {
+    PathBuf::from("state/blobs")
+}
+
 /// Create `state/`, `state/storage/` and `state/keys/`
 /// (C `state_paths_ensure_directories`).
 pub fn ensure_state_directories() -> std::io::Result<()> {
     std::fs::create_dir_all("state/storage")?;
     std::fs::create_dir_all("state/keys")?;
+    std::fs::create_dir_all(blob_dir())?;
     Ok(())
 }
 
@@ -828,10 +836,11 @@ fn run() -> i32 {
     };
 
     // HTTP API (C `start_http_api` / `gossip_api_start`).
-    let api_state = api::ApiState::new(
+    let api_state = api::ApiState::with_blob_dir(
         store.clone(),
         Some(service.clone()),
         validation_config,
+        blob_dir(),
     );
     let mut api_server = match api::ApiServer::start(config.api_port, api_state) {
         Ok(s) => s,

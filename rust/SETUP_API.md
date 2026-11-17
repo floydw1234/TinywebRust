@@ -748,3 +748,71 @@ are **absent** — there is no entry (not even a null one) for a
 member who is not sharing. A store failure returns HTTP 500
 `{"error": "Store error"}`. Wrong-method requests return
 HTTP 405 `{"error": "Method Not Allowed"}`.
+
+## Blob transfer and household config (Phase D1)
+
+Blobs are content-addressed ciphertext: `id = SHA-256(ciphertext)`.
+The bytes move out of band over HTTP — never through gossip.
+The node stores ciphertext only and can never read family
+files. A signed announcement (content type 165, below) makes a
+blob findable; the envelope store is the source of truth and
+the SQLite `blobs` table is a rebuildable projection of it.
+
+### Blob announcement (content type 165)
+
+`CONTENT_BLOB_ANNOUNCEMENT = 165`, payload message
+`BlobAnnouncement` (in `content.proto`), carried in the clear
+in its envelope (signed, not payload-encrypted — see the
+record comment in `content.proto` and `rust/src/blobs.rs`).
+Submit it with `POST /content/submit` exactly like the other
+versioned records. A `deleted = true` version is the
+tombstone: it may be issued by the sender or by a recorded
+parent of the sender, and submitting it sweeps the blob's
+byte file from the node.
+
+### PUT /blobs/:id
+
+Upload the ciphertext whose SHA-256 is `:id` (lowercase hex).
+Authenticated as any member endpoint; the caller must be an
+enrolled member. The node verifies the received bytes hash to
+`:id` and their length equals the announced `size`. Refusals
+(all logged): `404` no live announcement; `400` hash or size
+mismatch; `413` body over the 2 GiB cap; `409` the id already
+holds different bytes. Re-uploading identical bytes is
+idempotent (`200 {"status":"stored","blob_id":...,"size":n}`).
+
+### GET /blobs/:id
+
+Download the ciphertext byte-exact. Authenticated; enrolled
+members only. Unknown, tombstoned, or announced-but-not-yet-
+uploaded ids return `404`. Success is `200` with
+`Content-Type: application/octet-stream`. The node cannot tell
+whether the caller can decrypt; possession of a key wrap is
+the gate, as with messages.
+
+### GET /household/config
+
+Returns the family's enabled Apps. Authenticated; any
+enrolled member may read it. Success, HTTP 200:
+
+```json
+{"enabled_apps": ["messages", "calendar", "photos", "location", "files"]}
+```
+
+That list is the store default (every base App enabled) until
+a parent replaces it. Both phone apps consume this contract:
+a failure/404 means "show all Apps with a visible warning" on
+their side, so a correct 200 matters.
+
+### POST /household/config
+
+Parent-only replacement of the enabled-Apps list (a recorded
+parent of a household member, or the founding member).
+Authenticated; non-parents get `403`. Body:
+
+```json
+{"enabled_apps": ["messages", "photos"]}
+```
+
+Success is `200` with the stored list, which later
+`GET /household/config` calls return verbatim.

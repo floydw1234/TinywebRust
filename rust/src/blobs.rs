@@ -1,0 +1,797 @@
+//! Blob announcements and blob byte storage (Phase D1).
+//!
+//! A blob is family file ciphertext identified by its
+//! SHA-256 (`blob id = SHA256(ciphertext)`). The bytes move
+//! out of band over HTTP (`PUT/GET /blobs/:id` in the API
+//! module) — never through gossip. This module owns the
+//! signed announcement record that makes a blob findable,
+//! the rebuildable index projection lives in the store
+//! module, and the byte files live under the node data dir
+//! named by blob id (hex).
+//!
+//! The node stores ciphertext only: it holds no blob key and
+//! no blob plaintext, so it can never read family files.
+//!
+//! Payload protection choice (the message precedent, split
+//! by context): chat *message* payloads are encrypted because
+//! their content is private message text, and the node never
+//! needs to read them. A blob announcement is in the
+//! identity/control class with calendar events, reactions
+//! and locations instead: its key wraps are themselves
+//! sealed to recipient devices, its optional session
+//! reference names no key material, and the node must read
+//! the clear fields (blob id, size, sender, tombstone state)
+//! to build its rebuildable index and to check uploads
+//! against the announced size. So the record rides in the
+//! clear, signed by the sender's device key — exactly the
+//! events/reactions/locations envelope style. The blob bytes
+//! themselves stay encrypted per blob on the sending device
+//! under a fresh key; only wraps of that key travel, here.
+//! This is reversible: wrapping announcement payloads under
+//! group sessions later changes the transport, not the
+//! record (the index would then be built by recipients, not
+//! the node — a trade this phase does not make).
+//!
+//! Key distribution reuses the Phase B4 session machinery:
+//! a blob posted into a group is encrypted under a fresh key
+//! wrapped for the same device set a session share would
+//! reach (`sessions::compute_distribution`: trusted devices
+//! of the conversation members, plus non-member parents at
+//! `full` visibility — the parental visibility rule), one
+//! [`BlobKeyWrap`] per device, produced with
+//! `encryption::wrap_key_for_recipient`. Alternatively the
+//! record references a sender session (`group_id` +
+//! `session_id`) whose B4 distribution already delivered
+//! the key material the clients bind the blob key to.
+//!
+//! Authorization: the actor issuing a version must sign with
+//! an enrolled, currently trusted device. A first version
+//! must be issued by the sender themselves; a tombstone may
+//! also be issued by a recorded parent of the sender (the
+//! same `parent_links` relation events use). Every
+//! rejection is logged with its reason — nothing fails
+//! silently.
+//!
+//! The blob layer is format-agnostic: `kind` is only the
+//! coarse class (`photo`/`video`/`file`) the sender claims,
+//! and no filename extension or media format is ever
+//! inspected here. (Any format allowlist belongs to a Watch
+//! feature at add time, not to this layer.)
+
+use std::fmt;
+use std::path::{Path, PathBuf};
+
+use ed25519_dalek::{Signature, Signer, SigningKey, Verifier, VerifyingKey};
+use prost::Message as _;
+use sha2::{Digest, Sha256};
+
+use crate::encryption::{wrap_key_for_recipient, SYMMETRIC_KEY_SIZE};
+use crate::keystore::{self, MemberKeystore};
+use crate::proto::{BlobAnnouncement, BlobKeyWrap, Envelope, EnvelopeHeader};
+use crate::sessions::{GROUP_ID_SIZE, SESSION_ID_SIZE};
+use crate::store::{Store, PUBKEY_SIZE};
+use crate::validation;
+
+/// `CONTENT_BLOB_ANNOUNCEMENT` (`envelope.proto`). The next
+/// free content type after `CONTENT_MEMBER_LOCATION` (164);
+/// pinned by `content_type_is_165` below because the phone
+/// apps depend on this exact number.
+pub const CONTENT_BLOB_ANNOUNCEMENT: u32 = 165;
+
+/// Domain separator for the blob signing digest.
+pub const BLOB_DOMAIN: &[u8] = b"TWBLOB\0";
+
+/// Blob id size in bytes (a SHA-256 digest).
+pub const BLOB_ID_SIZE: usize = 32;
+
+/// Hard cap on one blob's ciphertext size (2 GiB).
+pub const MAX_BLOB_BYTES: u64 = 2 * 1024 * 1024 * 1024;
+
+/// Error type for blob operations.
+#[derive(Debug)]
+pub enum Error {
+    /// Keystore failure (not loaded, I/O, crypto).
+    Keystore(keystore::Error),
+    /// Store failure.
+    Store(crate::store::Error),
+    /// Encryption failure (wrapping a blob key).
+    Encryption(crate::encryption::Error),
+    /// Structurally invalid input.
+    Malformed(String),
+    /// A signature (record or envelope) does not verify.
+    BadSignature,
+    /// The acting device is not an enrolled, currently
+    /// trusted device of the acting member.
+    ActorNotEnrolled(String),
+    /// The acting member may not issue this version.
+    NotAuthorized(String),
+    /// A newer (or conflicting same-clock) version is already
+    /// held; this one changes nothing.
+    StaleVersion(String),
+    /// Blob byte storage (filesystem) failure.
+    Io(String),
+}
+
+impl fmt::Display for Error {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Error::Keystore(e) => write!(f, "keystore error: {e}"),
+            Error::Store(e) => write!(f, "store error: {e}"),
+            Error::Encryption(e) => write!(f, "encryption error: {e}"),
+            Error::Malformed(m) => write!(f, "malformed: {m}"),
+            Error::BadSignature => write!(f, "signature does not verify"),
+            Error::ActorNotEnrolled(m) => {
+                write!(f, "acting device not enrolled/trusted: {m}")
+            }
+            Error::NotAuthorized(m) => write!(f, "actor not authorized: {m}"),
+            Error::StaleVersion(m) => write!(f, "stale blob version: {m}"),
+            Error::Io(m) => write!(f, "blob storage error: {m}"),
+        }
+    }
+}
+
+impl std::error::Error for Error {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Error::Keystore(e) => Some(e),
+            Error::Store(e) => Some(e),
+            Error::Encryption(e) => Some(e),
+            _ => None,
+        }
+    }
+}
+
+impl From<keystore::Error> for Error {
+    fn from(e: keystore::Error) -> Self {
+        Error::Keystore(e)
+    }
+}
+
+impl From<crate::store::Error> for Error {
+    fn from(e: crate::store::Error) -> Self {
+        Error::Store(e)
+    }
+}
+
+impl From<crate::encryption::Error> for Error {
+    fn from(e: crate::encryption::Error) -> Self {
+        Error::Encryption(e)
+    }
+}
+
+/// Blob result alias.
+pub type Result<T> = std::result::Result<T, Error>;
+
+fn malformed(msg: &str) -> Error {
+    Error::Malformed(msg.to_string())
+}
+
+fn hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+fn key_arg<'a>(field: &'a [u8], name: &str) -> Result<&'a [u8; PUBKEY_SIZE]> {
+    <&[u8; PUBKEY_SIZE]>::try_from(field)
+        .map_err(|_| malformed(&format!("{name} is not {PUBKEY_SIZE} bytes")))
+}
+
+fn sign_digest_with(signing: &SigningKey, digest: &[u8; 32]) -> Vec<u8> {
+    signing.sign(digest).to_bytes().to_vec()
+}
+
+fn verify_digest_signature(
+    pubkey: &[u8; PUBKEY_SIZE],
+    digest: &[u8; 32],
+    signature: &[u8],
+) -> Result<()> {
+    let signature = <&[u8; 64]>::try_from(signature)
+        .map_err(|_| malformed("signature is not 64 bytes"))?;
+    let verifying_key = VerifyingKey::from_bytes(pubkey)
+        .map_err(|e| malformed(&format!("signer public key is invalid: {e}")))?;
+    verifying_key
+        .verify(digest, &Signature::from_bytes(signature))
+        .map_err(|_| Error::BadSignature)
+}
+
+/// The signing digest of a [`BlobAnnouncement`] record:
+/// `SHA256("TWBLOB\0" || fields 1-12, 14, 15 in order)`.
+/// The signature field (13) itself is excluded. Another
+/// client must reproduce this byte for byte:
+///
+/// 1. `blob_id` — raw 32 bytes
+/// 2. `size` — u64 little-endian (8 bytes)
+/// 3. `kind` — u32 LE length prefix, then UTF-8 bytes
+/// 4. `filename` — u32 LE length prefix, then UTF-8 bytes
+/// 5. `sender_member_pubkey` — raw 32 bytes
+/// 6. `sender_device_pubkey` — raw 32 bytes
+/// 7. `created_at` — u64 little-endian (8 bytes)
+/// 8. `updated_at` — u64 little-endian (8 bytes)
+/// 9. `deleted` — one byte, 0 or 1
+/// 10. `group_id` — u32 LE length prefix, then raw bytes
+/// 11. `session_id` — u32 LE length prefix, then raw bytes
+/// 12. `key_wraps` — u32 LE count, then per wrap, in order:
+///     recipient_member_pubkey raw 32, recipient_device
+///     raw 32, ephemeral_pubkey raw 32, key_nonce raw 24,
+///     wrapped_key u32 LE length prefix + bytes
+/// 14. `actor_member_pubkey` — raw 32 bytes
+/// 15. `actor_device_pubkey` — raw 32 bytes
+///
+/// Variable-length fields are length-prefixed so field
+/// boundaries can never blur (the `reaction_digest` rule).
+pub fn blob_digest(announcement: &BlobAnnouncement) -> [u8; 32] {
+    fn put_len_prefixed(hasher: &mut Sha256, bytes: &[u8]) {
+        hasher.update((bytes.len() as u32).to_le_bytes());
+        hasher.update(bytes);
+    }
+    let mut hasher = Sha256::new();
+    hasher.update(BLOB_DOMAIN);
+    hasher.update(&announcement.blob_id);
+    hasher.update(announcement.size.to_le_bytes());
+    put_len_prefixed(&mut hasher, announcement.kind.as_bytes());
+    put_len_prefixed(&mut hasher, announcement.filename.as_bytes());
+    hasher.update(&announcement.sender_member_pubkey);
+    hasher.update(&announcement.sender_device_pubkey);
+    hasher.update(announcement.created_at.to_le_bytes());
+    hasher.update(announcement.updated_at.to_le_bytes());
+    hasher.update([announcement.deleted as u8]);
+    put_len_prefixed(&mut hasher, &announcement.group_id);
+    put_len_prefixed(&mut hasher, &announcement.session_id);
+    hasher.update((announcement.key_wraps.len() as u32).to_le_bytes());
+    for wrap in &announcement.key_wraps {
+        hasher.update(&wrap.recipient_member_pubkey);
+        hasher.update(&wrap.recipient_device_pubkey);
+        hasher.update(&wrap.ephemeral_pubkey);
+        hasher.update(&wrap.key_nonce);
+        put_len_prefixed(&mut hasher, &wrap.wrapped_key);
+    }
+    hasher.update(&announcement.actor_member_pubkey);
+    hasher.update(&announcement.actor_device_pubkey);
+    hasher.finalize().into()
+}
+
+/// Wrap one blob's fresh symmetric key for one recipient
+/// device, with the B4 wrap machinery. The blob key never
+/// leaves the sending device unwrapped.
+pub fn build_blob_key_wrap(
+    recipient_member_pubkey: &[u8; PUBKEY_SIZE],
+    recipient_device_pubkey: &[u8; PUBKEY_SIZE],
+    blob_key: &[u8; SYMMETRIC_KEY_SIZE],
+) -> Result<BlobKeyWrap> {
+    let (ephemeral, wrap) = wrap_key_for_recipient(recipient_device_pubkey, blob_key)?;
+    Ok(BlobKeyWrap {
+        recipient_member_pubkey: recipient_member_pubkey.to_vec(),
+        recipient_device_pubkey: recipient_device_pubkey.to_vec(),
+        ephemeral_pubkey: ephemeral,
+        key_nonce: wrap.key_nonce,
+        wrapped_key: wrap.wrapped_key,
+    })
+}
+
+/// Build one signed blob envelope issuing `announcement` as
+/// a new version, signed by the device key `device_label` of
+/// member `actor`. The record's actor fields are filled in
+/// from the keystore (any values the caller put there are
+/// replaced); on a first version the caller sets the sender
+/// fields to their own keys (the builder leaves them as the
+/// caller set them, so a parent-issued tombstone keeps the
+/// original sender). The record signature is computed here.
+/// The record rides in the clear as the envelope payload —
+/// no envelope key wraps, a zero-filled payload nonce, and
+/// the actor device key as the ephemeral key, exactly like
+/// an event/reaction/location envelope. The envelope's
+/// header timestamp is the record's `updated_at` (its
+/// version clock) and its header group is the record's
+/// group.
+pub fn build_blob_envelope(
+    actor: &MemberKeystore,
+    device_label: &str,
+    announcement: &BlobAnnouncement,
+) -> Result<Envelope> {
+    let actor_member_pubkey = actor.member_public_key()?;
+    let device_keystore = actor
+        .device_keystore(device_label)
+        .ok_or_else(|| malformed(&format!("no device key labelled {device_label:?}")))?;
+    let secret = device_keystore.get_private_key()?;
+    let device_signing = SigningKey::from_keypair_bytes(&secret)
+        .map_err(|e| malformed(&format!("device secret is not a valid keypair: {e}")))?;
+    build_blob_envelope_with_keys(&actor_member_pubkey, &device_signing, announcement)
+}
+
+/// [`build_blob_envelope`] with the acting member's pubkey
+/// and device signing key given directly.
+pub fn build_blob_envelope_with_keys(
+    actor_member_pubkey: &[u8; PUBKEY_SIZE],
+    device_signing: &SigningKey,
+    announcement: &BlobAnnouncement,
+) -> Result<Envelope> {
+    let actor_device_pubkey = device_signing.verifying_key().to_bytes();
+
+    let mut record = announcement.clone();
+    record.actor_member_pubkey = actor_member_pubkey.to_vec();
+    record.actor_device_pubkey = actor_device_pubkey.to_vec();
+    let digest = blob_digest(&record);
+    record.signature = sign_digest_with(device_signing, &digest);
+
+    let mut envelope = Envelope {
+        header: Some(EnvelopeHeader {
+            version: 1,
+            content_type: CONTENT_BLOB_ANNOUNCEMENT,
+            schema_version: 1,
+            timestamp: record.updated_at,
+            sender_pubkey: actor_device_pubkey.to_vec(),
+            recipients_pubkey: Vec::new(),
+            group_id: record.group_id.clone(),
+        }),
+        payload_nonce: vec![0u8; 24],
+        ephemeral_pubkey: actor_device_pubkey.to_vec(),
+        payload_ciphertext: record.encode_to_vec(),
+        keywraps: Vec::new(),
+        signature: Vec::new(),
+    };
+    let envelope_digest = validation::compute_envelope_signing_digest(&envelope)
+        .ok_or_else(|| malformed("blob envelope signing digest cannot be computed"))?;
+    envelope.signature = sign_digest_with(device_signing, &envelope_digest);
+    Ok(envelope)
+}
+
+/// Verify a blob envelope for ingest (gossip) or submission
+/// (API): structure, header/payload agreement, the envelope
+/// signature, the record signature, the acting device's
+/// enrollment, the actor authorization rule, and the
+/// version rule against what the store already holds. Every
+/// rejection is logged with its reason before the error is
+/// returned. Returns the parsed record on success.
+pub fn verify_blob_envelope(
+    store: &Store,
+    envelope: &Envelope,
+    now: u64,
+) -> Result<BlobAnnouncement> {
+    match verify_blob_envelope_inner(store, envelope, now) {
+        Ok(record) => Ok(record),
+        Err(e) => {
+            let sender = envelope
+                .header
+                .as_ref()
+                .map(|h| hex(&h.sender_pubkey))
+                .unwrap_or_else(|| "none".to_string());
+            eprintln!("blobs: rejected blob announcement sender={sender}: {e}");
+            Err(e)
+        }
+    }
+}
+
+fn verify_blob_envelope_inner(
+    store: &Store,
+    envelope: &Envelope,
+    now: u64,
+) -> Result<BlobAnnouncement> {
+    let header = envelope
+        .header
+        .as_ref()
+        .ok_or_else(|| malformed("blob envelope has no header"))?;
+    if header.content_type != CONTENT_BLOB_ANNOUNCEMENT {
+        return Err(malformed(&format!(
+            "content type {} is not a blob announcement",
+            header.content_type
+        )));
+    }
+    let record = BlobAnnouncement::decode(envelope.payload_ciphertext.as_slice())
+        .map_err(|e| malformed(&format!("blob payload does not decode: {e}")))?;
+    if record.blob_id.len() != BLOB_ID_SIZE {
+        return Err(malformed("blob_id is not 32 bytes"));
+    }
+    if record.size > MAX_BLOB_BYTES {
+        return Err(malformed("announced size exceeds the 2 GiB blob cap"));
+    }
+    if record.kind.is_empty() {
+        return Err(malformed("blob kind is empty"));
+    }
+    if !record.group_id.is_empty() && record.group_id.len() != GROUP_ID_SIZE {
+        return Err(malformed("group_id is neither empty nor 16 bytes"));
+    }
+    if !record.session_id.is_empty() && record.session_id.len() != SESSION_ID_SIZE {
+        return Err(malformed("session_id is neither empty nor 16 bytes"));
+    }
+    if !record.deleted {
+        // Key distribution: per-recipient wraps, or a
+        // group-session reference. A live announcement with
+        // neither gives recipients no way to get the key.
+        let has_session = !record.session_id.is_empty();
+        if record.key_wraps.is_empty() && !has_session {
+            return Err(malformed(
+                "blob announcement carries no key wraps and no session reference",
+            ));
+        }
+        if has_session && record.group_id.is_empty() {
+            return Err(malformed("session reference without a group_id"));
+        }
+    }
+    for wrap in &record.key_wraps {
+        key_arg(&wrap.recipient_member_pubkey, "wrap recipient_member_pubkey")?;
+        key_arg(&wrap.recipient_device_pubkey, "wrap recipient_device_pubkey")?;
+        key_arg(&wrap.ephemeral_pubkey, "wrap ephemeral_pubkey")?;
+        if wrap.key_nonce.len() != 24 {
+            return Err(malformed("wrap key_nonce is not 24 bytes"));
+        }
+        if wrap.wrapped_key.is_empty() {
+            return Err(malformed("wrap wrapped_key is empty"));
+        }
+    }
+    let sender_member = key_arg(&record.sender_member_pubkey, "sender_member_pubkey")?;
+    let _sender_device = key_arg(&record.sender_device_pubkey, "sender_device_pubkey")?;
+    let actor_member = key_arg(&record.actor_member_pubkey, "actor_member_pubkey")?;
+    let actor_device = key_arg(&record.actor_device_pubkey, "actor_device_pubkey")?;
+    if record.signature.len() != 64 {
+        return Err(malformed("blob signature is not 64 bytes"));
+    }
+    if record.updated_at < record.created_at {
+        return Err(malformed("blob updated_at is before its created_at"));
+    }
+
+    // Header and payload must agree about who issued this
+    // version; the wraps ride inside the record, so the
+    // envelope itself carries none.
+    if header.sender_pubkey != record.actor_device_pubkey {
+        return Err(malformed("header sender is not the blob's actor device"));
+    }
+    if !header.recipients_pubkey.is_empty() {
+        return Err(malformed("blob envelope must not name recipients"));
+    }
+    if header.group_id != record.group_id {
+        return Err(malformed("header group_id is not the blob's group_id"));
+    }
+    if !envelope.keywraps.is_empty() {
+        return Err(malformed("blob envelope must not carry key wraps"));
+    }
+    if header.timestamp != record.updated_at {
+        return Err(malformed(
+            "header timestamp is not the blob's updated_at (its version clock)",
+        ));
+    }
+
+    // Both signatures must verify: the envelope signature and
+    // the record signature, both by the actor device.
+    if !validation::verify_envelope_signature(envelope) {
+        return Err(Error::BadSignature);
+    }
+    let digest = blob_digest(&record);
+    verify_digest_signature(actor_device, &digest, &record.signature)?;
+
+    // The sender must be registered and the acting device
+    // must be an enrolled, currently trusted device of the
+    // acting member.
+    if !store.user_exists(sender_member) {
+        return Err(Error::ActorNotEnrolled(format!(
+            "sender member={} is not registered",
+            hex(sender_member)
+        )));
+    }
+    if !store.device_is_trusted(actor_member, actor_device, now)? {
+        return Err(Error::ActorNotEnrolled(format!(
+            "member={} device={}",
+            hex(actor_member),
+            hex(actor_device)
+        )));
+    }
+
+    // Authorization + version rule, against the projection.
+    store.blobs_project_pending()?;
+    let existing = store.blob_get(&record.blob_id)?;
+    match &existing {
+        None => {
+            if actor_member != sender_member {
+                return Err(Error::NotAuthorized(format!(
+                    "first version of blob {} issued by member={} but sender is member={}",
+                    hex(&record.blob_id),
+                    hex(actor_member),
+                    hex(sender_member)
+                )));
+            }
+        }
+        Some(current) => {
+            if current.sender_member_pubkey != *sender_member {
+                return Err(Error::NotAuthorized(format!(
+                    "version of blob {} names sender member={} but the blob's sender is member={}",
+                    hex(&record.blob_id),
+                    hex(sender_member),
+                    hex(&current.sender_member_pubkey)
+                )));
+            }
+            // Only a tombstone may come from anyone but the
+            // sender: a recorded parent of the sender.
+            if actor_member != sender_member {
+                if !record.deleted {
+                    return Err(Error::NotAuthorized(format!(
+                        "member={} may not re-issue blob {} of sender member={} (only its tombstone, as a parent)",
+                        hex(actor_member),
+                        hex(&record.blob_id),
+                        hex(sender_member)
+                    )));
+                }
+                let parents = store.parents_of(sender_member)?;
+                if !parents.contains(actor_member) {
+                    return Err(Error::NotAuthorized(format!(
+                        "member={} is neither the sender of blob {} nor a recorded parent of member={}",
+                        hex(actor_member),
+                        hex(&record.blob_id),
+                        hex(sender_member)
+                    )));
+                }
+            }
+            if record.updated_at < current.updated_at {
+                return Err(Error::StaleVersion(format!(
+                    "blob {} version at {} is older than the held version at {}",
+                    hex(&record.blob_id),
+                    record.updated_at,
+                    current.updated_at
+                )));
+            }
+            if record.updated_at == current.updated_at
+                && record.encode_to_vec() != current.payload
+            {
+                return Err(Error::StaleVersion(format!(
+                    "blob {} already has a different version at {}",
+                    hex(&record.blob_id),
+                    record.updated_at
+                )));
+            }
+        }
+    }
+    Ok(record)
+}
+
+// ---------------------------------------------------------------------------
+// Blob byte storage (files named by id under the data dir)
+// ---------------------------------------------------------------------------
+
+/// The on-disk path of one blob's ciphertext file.
+pub fn blob_path(dir: &Path, blob_id: &[u8]) -> PathBuf {
+    dir.join(hex(blob_id))
+}
+
+/// Check a received body length against the blob cap.
+/// Split out so the oversize rule is testable without
+/// allocating a 2 GiB body.
+pub fn check_blob_len(len: u64, cap: u64) -> Result<()> {
+    if len > cap {
+        return Err(Error::Malformed(format!(
+            "blob body of {len} bytes exceeds the {cap}-byte cap"
+        )));
+    }
+    Ok(())
+}
+
+/// Store ciphertext bytes for `blob_id` (already verified:
+/// SHA-256 of `bytes` equals `blob_id`, length equals the
+/// announced size). Idempotent for identical bytes; a
+/// colliding file with different bytes is refused. Writes
+/// via a temporary file + rename so a partial upload never
+/// masquerades as a complete blob.
+pub fn blob_store_bytes(dir: &Path, blob_id: &[u8; BLOB_ID_SIZE], bytes: &[u8]) -> Result<()> {
+    std::fs::create_dir_all(dir)
+        .map_err(|e| Error::Io(format!("cannot create blob dir {}: {e}", dir.display())))?;
+    let path = blob_path(dir, blob_id);
+    if path.exists() {
+        let existing = std::fs::read(&path)
+            .map_err(|e| Error::Io(format!("cannot read existing blob {}: {e}", hex(blob_id))))?;
+        if existing == bytes {
+            return Ok(());
+        }
+        return Err(Error::Malformed(format!(
+            "blob id {} collides with different existing bytes ({} stored, {} received)",
+            hex(blob_id),
+            existing.len(),
+            bytes.len()
+        )));
+    }
+    let tmp = dir.join(format!(".{}.tmp-{}", hex(blob_id), std::process::id()));
+    std::fs::write(&tmp, bytes)
+        .map_err(|e| Error::Io(format!("cannot write blob {}: {e}", hex(blob_id))))?;
+    std::fs::rename(&tmp, &path)
+        .map_err(|e| Error::Io(format!("cannot commit blob {}: {e}", hex(blob_id))))?;
+    Ok(())
+}
+
+/// Read one blob's ciphertext bytes, `Ok(None)` when no file
+/// is held for the id.
+pub fn blob_read_bytes(dir: &Path, blob_id: &[u8]) -> Result<Option<Vec<u8>>> {
+    let path = blob_path(dir, blob_id);
+    match std::fs::read(&path) {
+        Ok(bytes) => Ok(Some(bytes)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(Error::Io(format!(
+            "cannot read blob {}: {e}",
+            hex(blob_id)
+        ))),
+    }
+}
+
+/// Whether ciphertext bytes are held for `blob_id`.
+pub fn blob_has_bytes(dir: &Path, blob_id: &[u8]) -> bool {
+    blob_path(dir, blob_id).exists()
+}
+
+/// Delete one blob's byte file; returns whether a file went.
+pub fn blob_delete_bytes(dir: &Path, blob_id: &[u8]) -> Result<bool> {
+    let path = blob_path(dir, blob_id);
+    match std::fs::remove_file(&path) {
+        Ok(()) => Ok(true),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(Error::Io(format!(
+            "cannot delete blob {}: {e}",
+            hex(blob_id)
+        ))),
+    }
+}
+
+/// Reclaim the bytes of every tombstoned blob in the index
+/// projection. Returns how many files were deleted. The
+/// announcement envelopes stay (the envelope store is the
+/// source of truth); only the out-of-band bytes go.
+pub fn sweep_tombstoned_blobs(store: &Store, dir: &Path) -> Result<usize> {
+    let mut swept = 0usize;
+    for record in store.blobs_list(true)? {
+        if record.deleted && blob_delete_bytes(dir, &record.blob_id)? {
+            eprintln!("blobs: swept tombstoned blob {}", hex(&record.blob_id));
+            swept += 1;
+        }
+    }
+    Ok(swept)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::keystore::MemberKeystore;
+
+    fn make_member(store: &Store, name: &str) -> MemberKeystore {
+        let mut ks = MemberKeystore::new();
+        ks.generate_member_key().unwrap();
+        ks.add_device_key("phone").unwrap();
+        let member_pk = ks.member_public_key().unwrap();
+        let now = 1_700_000_000;
+        let cert = crate::identity::issue_device_certificate(&ks, "phone", now, 0).unwrap();
+        store.user_register(&member_pk, name).unwrap();
+        store.device_add(&cert, now).unwrap();
+        ks
+    }
+
+    fn test_store() -> Store {
+        let store = Store::open_in_memory().unwrap();
+        store.init_schema().unwrap();
+        store
+    }
+
+    fn scratch_dir(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "tinyweb-blob-test-{}-{}",
+            std::process::id(),
+            tag
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn base_announcement(
+        sender: &MemberKeystore,
+        ciphertext: &[u8],
+        updated_at: u64,
+    ) -> BlobAnnouncement {
+        let blob_id: [u8; 32] = Sha256::digest(ciphertext).into();
+        let member_pk = sender.member_public_key().unwrap();
+        let device_pk = sender.device_public_key("phone").unwrap();
+        BlobAnnouncement {
+            blob_id: blob_id.to_vec(),
+            size: ciphertext.len() as u64,
+            kind: "photo".to_string(),
+            filename: "cat.jpg".to_string(),
+            sender_member_pubkey: member_pk.to_vec(),
+            sender_device_pubkey: device_pk.to_vec(),
+            created_at: updated_at,
+            updated_at,
+            deleted: false,
+            group_id: Vec::new(),
+            session_id: Vec::new(),
+            key_wraps: vec![BlobKeyWrap {
+                recipient_member_pubkey: member_pk.to_vec(),
+                recipient_device_pubkey: device_pk.to_vec(),
+                ephemeral_pubkey: device_pk.to_vec(),
+                key_nonce: vec![7u8; 24],
+                wrapped_key: vec![6u8; 48],
+            }],
+            signature: Vec::new(),
+            actor_member_pubkey: Vec::new(),
+            actor_device_pubkey: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn content_type_is_165() {
+        // Pinned: next free value after CONTENT_MEMBER_LOCATION
+        // (164). The phone apps depend on this number.
+        assert_eq!(CONTENT_BLOB_ANNOUNCEMENT, 165);
+    }
+
+    #[test]
+    fn build_and_verify_round_trip() {
+        let store = test_store();
+        let alice = make_member(&store, "Alice");
+        let record = base_announcement(&alice, b"ciphertext-bytes", 1_700_000_100);
+        let envelope = build_blob_envelope(&alice, "phone", &record).unwrap();
+        assert_eq!(
+            envelope.header.as_ref().unwrap().content_type,
+            CONTENT_BLOB_ANNOUNCEMENT
+        );
+        let verified = verify_blob_envelope(&store, &envelope, 1_700_000_200).unwrap();
+        assert_eq!(verified.filename, "cat.jpg");
+        assert_eq!(verified.kind, "photo");
+        store.gossip_store_save_envelope(&envelope, u64::MAX / 2).unwrap();
+        let again = verify_blob_envelope(&store, &envelope, 1_700_000_300).unwrap();
+        assert_eq!(again, verified);
+        let row = store.blob_get(&verified.blob_id).unwrap().unwrap();
+        assert_eq!(row.size, verified.size);
+        assert!(!row.deleted);
+    }
+
+    #[test]
+    fn tampered_record_signature_is_rejected() {
+        let store = test_store();
+        let alice = make_member(&store, "Alice");
+        let record = base_announcement(&alice, b"ciphertext-bytes", 1_700_000_100);
+        let mut envelope = build_blob_envelope(&alice, "phone", &record).unwrap();
+        let mut rec = BlobAnnouncement::decode(envelope.payload_ciphertext.as_slice()).unwrap();
+        rec.signature[0] ^= 0xFF;
+        envelope.payload_ciphertext = rec.encode_to_vec();
+        // Re-sign the envelope only; the record sig stays bad.
+        envelope.signature = Vec::new();
+        let secret = alice
+            .device_keystore("phone")
+            .unwrap()
+            .get_private_key()
+            .unwrap();
+        let signing = SigningKey::from_keypair_bytes(&secret).unwrap();
+        let digest = validation::compute_envelope_signing_digest(&envelope).unwrap();
+        envelope.signature = signing.sign(&digest).to_bytes().to_vec();
+        let err = verify_blob_envelope(&store, &envelope, 1_700_000_200).unwrap_err();
+        assert!(matches!(err, Error::BadSignature), "got {err}");
+    }
+
+    #[test]
+    fn blob_bytes_round_trip_and_sweep() {
+        let store = test_store();
+        let alice = make_member(&store, "Alice");
+        let dir = scratch_dir("bytes");
+        let ciphertext = b"hello blob world";
+        let record = base_announcement(&alice, ciphertext, 1_700_000_100);
+        let envelope = build_blob_envelope(&alice, "phone", &record).unwrap();
+        store.gossip_store_save_envelope(&envelope, u64::MAX / 2).unwrap();
+        let mut blob_id = [0u8; 32];
+        blob_id.copy_from_slice(&record.blob_id);
+        blob_store_bytes(&dir, &blob_id, ciphertext).unwrap();
+        // Idempotent re-store of identical bytes.
+        blob_store_bytes(&dir, &blob_id, ciphertext).unwrap();
+        assert_eq!(
+            blob_read_bytes(&dir, &blob_id).unwrap().unwrap(),
+            ciphertext.to_vec()
+        );
+        // A tombstone by the sender reclaims the bytes.
+        let mut tomb = record.clone();
+        tomb.deleted = true;
+        tomb.updated_at = 1_700_000_200;
+        tomb.key_wraps = Vec::new();
+        let tomb_env = build_blob_envelope(&alice, "phone", &tomb).unwrap();
+        verify_blob_envelope(&store, &tomb_env, 1_700_000_300).unwrap();
+        store.gossip_store_save_envelope(&tomb_env, u64::MAX / 2).unwrap();
+        assert_eq!(sweep_tombstoned_blobs(&store, &dir).unwrap(), 1);
+        assert!(!blob_has_bytes(&dir, &blob_id));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn oversize_len_check() {
+        assert!(check_blob_len(MAX_BLOB_BYTES, MAX_BLOB_BYTES).is_ok());
+        assert!(check_blob_len(MAX_BLOB_BYTES + 1, MAX_BLOB_BYTES).is_err());
+        assert!(check_blob_len(11, 10).is_err());
+    }
+}
