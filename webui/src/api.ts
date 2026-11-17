@@ -683,6 +683,59 @@ export async function getWatchProgress(): Promise<WatchProgressRow[]> {
   return (r.json?.progress || []) as WatchProgressRow[]
 }
 
+// ---- Watch Together TV (SETUP_API.md "Watch Together") ----
+
+export interface TvStateRow {
+  item_id: string // hex, 16 bytes; '' when off
+  status: string // 'playing' | 'paused' | 'off'
+  position_seconds: number
+  stamped_at: number
+  remote_member_pubkey: string // hex; '' when never on
+  remote_device_pubkey: string // hex; '' when never on
+  session_id: string // hex, 16 bytes; '' when never on
+  updated_at: number
+  actor_member_pubkey: string
+  actor_device_pubkey: string
+}
+
+/** GET /watch/tv — the held TV state (documented off shape when never published). */
+export async function getWatchTv(): Promise<TvStateRow> {
+  const r = await rawFetch('GET', '/watch/tv', { signed: true })
+  throwIfError(r, 'Failed to get TV state')
+  return r.json as TvStateRow
+}
+
+export interface CouchSeatRow {
+  member_pubkey: string // hex
+  updated_at: number
+}
+
+/** GET /watch/couch — currently seated members for the current TV session. */
+export async function getWatchCouch(): Promise<CouchSeatRow[]> {
+  const r = await rawFetch('GET', '/watch/couch', { signed: true })
+  throwIfError(r, 'Failed to get couch seats')
+  return (r.json?.seats || []) as CouchSeatRow[]
+}
+
+export interface CouchChatLine {
+  message_id: string // hex, 16 bytes
+  member_pubkey: string // hex
+  kind: string // 'text' | 'remote_request'
+  text: string
+  created_at: number
+}
+
+/** GET /watch/chat?session=<hex>&since=<unix> — chat lines for one session. */
+export async function getWatchChat(sessionHex: string, since = 0): Promise<CouchChatLine[]> {
+  const r = await rawFetch(
+    'GET',
+    `/watch/chat?session=${encodeURIComponent(sessionHex)}&since=${Math.max(0, Math.floor(since))}`,
+    { signed: true },
+  )
+  throwIfError(r, 'Failed to get couch chat')
+  return (r.json?.lines || []) as CouchChatLine[]
+}
+
 /** POST /watch/stream-token — a 6-hour playback token for one blob. */
 export async function requestStreamToken(blobIdHex: string): Promise<{ stream_token: string; expires_at: number }> {
   const r = await rawFetch('POST', '/watch/stream-token', {

@@ -11,6 +11,7 @@ import {
   type WatchItem,
   type WatchProgressRow,
 } from '../api'
+import TvPanel from './TvPanel'
 import { fromHex, toHex } from '../utils/hex'
 import {
   buildLibraryBlobEnvelope,
@@ -305,6 +306,8 @@ export default function Watch({ identity }: Props) {
         </div>
       )}
       {playErr && <p className="status-line status-bad">{playErr}</p>}
+
+      <TvPanel identity={identity} items={items} />
 
       <div className="card">
         <h2>Library</h2>
