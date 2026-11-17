@@ -31,6 +31,7 @@ use crate::proto::{
     ConversationList, ConversationSummary, DeviceCertificate, DeviceRevocation, Envelope,
     EnvelopeHeader, MemberLocation, Message, MessageHeader, MessageReaction,
     MessageRecipientKeyWrap, RecipientKeyWrap, StoredEnvelope, WatchLibraryItem, WatchProgress,
+    CallSignal,
 };
 
 /// Ed25519 public key size (`PUBKEY_SIZE` in the C headers).
@@ -614,6 +615,25 @@ pub struct WatchItemRecord {
     pub payload: Vec<u8>,
 }
 
+/// One row of the `call_signals` projection: one transient
+/// WebRTC setup note (Calls C1). Signals are append-only relay
+/// traffic — every note is its own row, oldest first — and
+/// rows past the retention horizon are pruned on projection.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CallSignalRecord {
+    pub call_id: Vec<u8>,
+    pub kind: String,
+    pub from_member_pubkey: Vec<u8>,
+    pub from_device_pubkey: Vec<u8>,
+    pub to_member_pubkey: Vec<u8>,
+    pub to_device_pubkey: Vec<u8>,
+    pub media_fingerprint: String,
+    pub payload: String,
+    pub created_at: u64,
+    pub envelope_digest: [u8; GOSSIP_SEEN_DIGEST_SIZE],
+    pub payload_bytes: Vec<u8>,
+}
+
 /// One row of the `watch_progress` projection: the newest
 /// held version of one member's progress on one item.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -979,6 +999,9 @@ const CREATE_WATCH_ITEMS: &str = "CREATE TABLE IF NOT EXISTS watch_items ( item_
 const CREATE_WATCH_ITEMS_META: &str = "CREATE TABLE IF NOT EXISTS watch_items_meta ( key TEXT PRIMARY KEY, value INTEGER NOT NULL);";
 const CREATE_WATCH_PROGRESS: &str = "CREATE TABLE IF NOT EXISTS watch_progress ( actor_member_pubkey BLOB NOT NULL, item_id BLOB NOT NULL, position_seconds INTEGER NOT NULL DEFAULT 0, watched INTEGER NOT NULL DEFAULT 0, updated_at INTEGER NOT NULL DEFAULT 0, actor_device_pubkey BLOB NOT NULL, envelope_digest BLOB NOT NULL, payload BLOB NOT NULL, PRIMARY KEY (actor_member_pubkey, item_id));";
 const CREATE_WATCH_PROGRESS_META: &str = "CREATE TABLE IF NOT EXISTS watch_progress_meta ( key TEXT PRIMARY KEY, value INTEGER NOT NULL);";
+const CREATE_CALL_SIGNALS: &str = "CREATE TABLE IF NOT EXISTS call_signals ( id INTEGER PRIMARY KEY AUTOINCREMENT, call_id BLOB NOT NULL, kind TEXT NOT NULL DEFAULT '', from_member_pubkey BLOB NOT NULL, from_device_pubkey BLOB NOT NULL, to_member_pubkey BLOB NOT NULL, to_device_pubkey BLOB NOT NULL, media_fingerprint TEXT NOT NULL DEFAULT '', payload TEXT NOT NULL DEFAULT '', created_at INTEGER NOT NULL DEFAULT 0, envelope_digest BLOB NOT NULL, payload_bytes BLOB NOT NULL);";
+const CREATE_CALL_SIGNALS_META: &str = "CREATE TABLE IF NOT EXISTS call_signals_meta ( key TEXT PRIMARY KEY, value INTEGER NOT NULL);";
+const CREATE_IDX_CALL_SIGNALS_TO: &str = "CREATE INDEX IF NOT EXISTS idx_call_signals_to ON call_signals(to_device_pubkey, created_at);";
 
 /// The base Apps enabled by default (Phase D1
 /// `GET /household/config`): every base App on. A parent
@@ -4333,6 +4356,151 @@ impl Store {
         Ok(out)
     }
 
+    // -- call signals (Calls C1) ---------------------------
+
+    pub fn call_signals_init(&self) -> Result<()> {
+        self.conn.execute_batch(CREATE_CALL_SIGNALS)?;
+        self.conn.execute_batch(CREATE_CALL_SIGNALS_META)?;
+        self.conn.execute_batch(CREATE_IDX_CALL_SIGNALS_TO)?;
+        Ok(())
+    }
+
+    /// Fold every held call-signal envelope not yet projected
+    /// into `call_signals`, in envelope order. Append-only: a
+    /// re-projected envelope is never duplicated (guarded by
+    /// envelope digest). Rows past the retention horizon (by
+    /// the newest projected `created_at`) are pruned here, so
+    /// the table holds no call history.
+    pub fn call_signals_project_pending(&self) -> Result<usize> {
+        self.call_signals_init()?;
+        let watermark: i64 = {
+            let mut stmt = self
+                .conn
+                .prepare("SELECT value FROM call_signals_meta WHERE key = 'last_envelope_id'")?;
+            let mut rows = stmt.query(params![])?;
+            match rows.next()? {
+                Some(row) => row.get(0)?,
+                None => 0,
+            }
+        };
+        let mut stmt = self.conn.prepare(
+            "SELECT id, version, content_type, schema_version, timestamp, sender, group_id, payload_nonce, ephemeral_pubkey, encrypted_payload, signature FROM gossip_envelopes WHERE content_type = ? AND id > ? ORDER BY id ASC",
+        )?;
+        let rows = stmt.query_map(
+            params![crate::calls::CONTENT_CALL_SIGNAL as i64, watermark],
+            |row| {
+                Ok((
+                    row.get::<_, i64>(0)?,
+                    row.get::<_, i64>(1)?,
+                    row.get::<_, i64>(2)?,
+                    row.get::<_, i64>(3)?,
+                    row.get::<_, i64>(4)?,
+                    row.get::<_, Vec<u8>>(5)?,
+                    row.get::<_, Option<Vec<u8>>>(6)?,
+                    row.get::<_, Vec<u8>>(7)?,
+                    row.get::<_, Vec<u8>>(8)?,
+                    row.get::<_, Vec<u8>>(9)?,
+                    row.get::<_, Vec<u8>>(10)?,
+                ))
+            },
+        )?;
+        let mut raw = Vec::new();
+        for r in rows {
+            raw.push(r?);
+        }
+        drop(stmt);
+        let mut max_id = watermark;
+        let mut applied = 0usize;
+        let mut newest: u64 = 0;
+        for (id, v, ct, sv, ts, sender, gid, nonce, eph, payload, sig) in &raw {
+            max_id = max_id.max(*id);
+            let envelope = self.reconstruct_envelope(
+                *id, *v as u32, *ct as u32, *sv as u32, *ts as u64, sender,
+                gid.as_deref(), nonce, eph, payload, sig,
+            )?;
+            let Some(envelope) = envelope else {
+                eprintln!("calls: projection skipped envelope {id}: cannot reconstruct");
+                continue;
+            };
+            let digest = location_store_compute_digest_envelope(&envelope);
+            let record = match CallSignal::decode(envelope.payload_ciphertext.as_slice()) {
+                Ok(r) => r,
+                Err(e) => {
+                    eprintln!("calls: projection skipped envelope {id}: {e}");
+                    continue;
+                }
+            };
+            newest = newest.max(record.created_at);
+            let exists: bool = {
+                let mut stmt = self
+                    .conn
+                    .prepare("SELECT 1 FROM call_signals WHERE envelope_digest = ? LIMIT 1")?;
+                let mut rows = stmt.query(params![&digest[..]])?;
+                rows.next()?.is_some()
+            };
+            if exists {
+                continue;
+            }
+            self.conn.execute(
+                "INSERT INTO call_signals (call_id, kind, from_member_pubkey, from_device_pubkey, to_member_pubkey, to_device_pubkey, media_fingerprint, payload, created_at, envelope_digest, payload_bytes) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                params![
+                    &record.call_id[..],
+                    record.kind,
+                    &record.from_member_pubkey[..],
+                    &record.from_device_pubkey[..],
+                    &record.to_member_pubkey[..],
+                    &record.to_device_pubkey[..],
+                    record.media_fingerprint,
+                    record.payload,
+                    record.created_at as i64,
+                    &digest[..],
+                    envelope.payload_ciphertext
+                ],
+            )?;
+            applied += 1;
+        }
+        if max_id > watermark {
+            self.conn.execute(
+                "INSERT INTO call_signals_meta (key, value) VALUES ('last_envelope_id', ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                params![max_id],
+            )?;
+        }
+        if newest > 0 {
+            let cutoff = newest.saturating_sub(crate::calls::CALL_SIGNAL_RETENTION_SECONDS) as i64;
+            self.conn.execute(
+                "DELETE FROM call_signals WHERE created_at < ?",
+                params![cutoff],
+            )?;
+        }
+        Ok(applied)
+    }
+
+    /// Signals addressed to `to_device` (and member
+    /// `to_member`) with `created_at > since`, oldest first.
+    /// A member only ever receives their own signals: the API
+    /// layer passes the authenticated member and their own
+    /// trusted devices.
+    pub fn call_signals_for_device(
+        &self,
+        to_member: &[u8],
+        to_device: &[u8],
+        since: u64,
+    ) -> Result<Vec<CallSignalRecord>> {
+        self.call_signals_project_pending()?;
+        let mut stmt = self.conn.prepare(
+            "SELECT call_id, kind, from_member_pubkey, from_device_pubkey, to_member_pubkey, to_device_pubkey, media_fingerprint, payload, created_at, envelope_digest, payload_bytes FROM call_signals WHERE to_member_pubkey = ? AND to_device_pubkey = ? AND created_at > ? ORDER BY created_at ASC, id ASC",
+        )?;
+        let rows = stmt.query_map(
+            params![to_member, to_device, since as i64],
+            call_signal_from_row,
+        )?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r?);
+        }
+        Ok(out)
+    }
+
     // -- household config (Phase D1) ------------------------
 
     /// Create the household-config table if needed.
@@ -4890,6 +5058,20 @@ fn watch_item_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<WatchItemRec
         added_by_device_pubkey: row.get(11)?, created_at: row.get::<_, i64>(12)? as u64,
         updated_at: row.get::<_, i64>(13)? as u64, deleted: row.get::<_, i64>(14)? != 0,
         envelope_digest, payload: row.get(16)?,
+    })
+}
+
+fn call_signal_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<CallSignalRecord> {
+    let digest_blob: Vec<u8> = row.get(9)?;
+    let mut envelope_digest = [0u8; GOSSIP_SEEN_DIGEST_SIZE];
+    if digest_blob.len() == GOSSIP_SEEN_DIGEST_SIZE { envelope_digest.copy_from_slice(&digest_blob); }
+    Ok(CallSignalRecord {
+        call_id: row.get(0)?, kind: row.get(1)?,
+        from_member_pubkey: row.get(2)?, from_device_pubkey: row.get(3)?,
+        to_member_pubkey: row.get(4)?, to_device_pubkey: row.get(5)?,
+        media_fingerprint: row.get(6)?, payload: row.get(7)?,
+        created_at: row.get::<_, i64>(8)? as u64,
+        envelope_digest, payload_bytes: row.get(10)?,
     })
 }
 

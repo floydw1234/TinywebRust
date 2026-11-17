@@ -531,6 +531,8 @@ pub enum Route {
     WatchProgress,
     /// `POST /watch/stream-token` — issue a playback token.
     WatchStreamToken,
+    /// `GET /calls/signals` — call signals addressed to the caller.
+    CallSignals,
     /// No route matched: C replies 404.
     NotFound,
 }
@@ -570,6 +572,7 @@ pub fn route(path: &str) -> Route {
         "/watch/items" => Route::WatchItems,
         "/watch/progress" => Route::WatchProgress,
         "/watch/stream-token" => Route::WatchStreamToken,
+        "/calls/signals" => Route::CallSignals,
         _ => {
             if let Some(rest) = path.strip_prefix("/blobs/") {
                 if !rest.is_empty() && !rest.contains('/') {
@@ -644,6 +647,7 @@ fn allowed_methods_for(path: &str) -> &'static str {
         "/household/config" => "GET, POST, OPTIONS",
         "/watch/items" | "/watch/progress" => "GET, OPTIONS",
         "/watch/stream-token" => "POST, OPTIONS",
+        "/calls/signals" => "GET, OPTIONS",
         _ if path.starts_with("/blobs/") => "GET, PUT, OPTIONS",
         _ if path.starts_with("/events/") => "GET, POST, PUT, DELETE, OPTIONS",
         "/content/recent" => "GET, OPTIONS",
@@ -1129,6 +1133,10 @@ pub fn handle_request(state: &ApiState, request: &Request) -> Response {
         },
         Route::WatchStreamToken => match request.method.as_str() {
             "POST" => handle_watch_stream_token(state, request),
+            _ => Response::json_error(405, "Method Not Allowed"),
+        },
+        Route::CallSignals => match request.method.as_str() {
+            "GET" => handle_call_signals(state, request),
             _ => Response::json_error(405, "Method Not Allowed"),
         },
         Route::NotFound => Response::json_error(404, "Not Found"),
@@ -3273,6 +3281,13 @@ fn content_reject(context: &str, reason: &str) {
 ///   and a tombstone sweeps the blob's bytes. (Signed but
 ///   not encrypted, like events/reactions/locations; the
 ///   blob bytes themselves move via `PUT /blobs/:id`.)
+/// - 168 (`CONTENT_CALL_SIGNAL`): a transient call signal,
+///   verified in full by
+///   [`crate::calls::verify_call_signal_envelope`]; the
+///   requester must be the signal's sending member. The
+///   stored envelope is folded into the call-signals
+///   projection before replying and kept only briefly
+///   (transient relay traffic, never content).
 /// Anything else is refused and logged — the typed endpoints
 /// (messages, location) remain the path for their own types.
 fn handle_content_submit(state: &ApiState, request: &Request) -> Response {
@@ -3317,6 +3332,7 @@ fn handle_content_submit(state: &ApiState, request: &Request) -> Response {
     let mut blob_submit: Option<BlobAnnouncement> = None;
     let mut watch_item_submit: Option<crate::proto::WatchLibraryItem> = None;
     let mut watch_progress_submit: Option<crate::proto::WatchProgress> = None;
+    let mut call_signal_submit: Option<crate::proto::CallSignal> = None;
     let share_audit: Option<(GroupKeyShare, [u8; PUBKEY_SIZE], [u8; PUBKEY_SIZE], [u8; PUBKEY_SIZE], [u8; PUBKEY_SIZE])> = {
         let store = state.store.lock().unwrap();
         match content_type {
@@ -3568,6 +3584,21 @@ fn handle_content_submit(state: &ApiState, request: &Request) -> Response {
                 watch_progress_submit = Some(progress);
                 None
             }
+            crate::calls::CONTENT_CALL_SIGNAL => {
+                let signal = match crate::calls::verify_call_signal_envelope(&store, &envelope, now) {
+                    Ok(s) => s,
+                    Err(e) => {
+                        content_reject("submit call signal", &format!("call signal rejected: {e}"));
+                        return Response::json_error(403, &format!("Call signal rejected: {e}"));
+                    }
+                };
+                if signal.from_member_pubkey != requester.as_slice() {
+                    content_reject("submit call signal", "signal sender is not the requester");
+                    return Response::json_error(403, "Call signal sender must be the requesting member");
+                }
+                call_signal_submit = Some(signal);
+                None
+            }
             other => {
                 content_reject(
                     "submit",
@@ -3583,7 +3614,13 @@ fn handle_content_submit(state: &ApiState, request: &Request) -> Response {
 
     // Dedup + store, mirroring gossip ingest steps 3-4.
     let digest = crate::store::location_store_compute_digest_envelope(&envelope);
-    let expires_at = match &event_submit {
+    let expires_at = match &call_signal_submit {
+        // Call signals are transient relay traffic: the
+        // envelope itself expires shortly after the signal.
+        Some(signal) => signal
+            .created_at
+            .saturating_add(crate::calls::CALL_SIGNAL_RETENTION_SECONDS),
+        None => match &event_submit {
         // Events are retained until their end + a grace
         // period (DESIGN.md §4.3), not on the chat TTL.
         Some(event) => crate::events::event_expires_at(
@@ -3591,6 +3628,7 @@ fn handle_content_submit(state: &ApiState, request: &Request) -> Response {
             validation::gossip_validation_expiration(&envelope, &state.validation_config),
         ),
         None => validation::gossip_validation_expiration(&envelope, &state.validation_config),
+        },
     };
     {
         let store = state.store.lock().unwrap();
@@ -3634,6 +3672,9 @@ fn handle_content_submit(state: &ApiState, request: &Request) -> Response {
         }
         if watch_progress_submit.is_some() {
             let _ = store.watch_progress_project_pending();
+        }
+        if call_signal_submit.is_some() {
+            let _ = store.call_signals_project_pending();
         }
     }
     // A blob tombstone reclaims the out-of-band bytes at once
@@ -4083,6 +4124,79 @@ fn handle_watch_progress(state: &ApiState, request: &Request) -> Response {
         }
         Err(_) => { watch_reject("progress", "store error"); Response::json_error(500, "Store error") }
     }
+}
+
+fn calls_reject(context: &str, reason: &str) {
+    eprintln!("api calls: rejected {context}: {reason}");
+}
+
+/// `GET /calls/signals?since=<unix seconds>` — signals
+/// addressed TO the caller's device(s) with
+/// `created_at > since`, oldest first. Authenticated: the
+/// caller is a member (TWREQUEST), and the node's device
+/// registry maps that member to their device(s) — a member
+/// can only ever receive their own signals, so the result
+/// is exactly the signals whose `to_device` is one of the
+/// caller's enrolled devices and whose `to_member` is the
+/// caller. Signals are transient relay traffic, never
+/// content: they appear in no content listing.
+fn handle_call_signals(state: &ApiState, request: &Request) -> Response {
+    let requester = match authenticate_enrolled(state, request, "call signals") {
+        Ok(k) => k,
+        Err(r) => return r,
+    };
+    let since: u64 = match request.query_var("since") {
+        Some(v) => match v.parse::<u64>() {
+            Ok(n) => n,
+            Err(_) => {
+                calls_reject("signals", "invalid since query variable");
+                return Response::json_error(400, "Invalid since");
+            }
+        },
+        None => 0,
+    };
+    let devices = {
+        let store = state.store.lock().unwrap();
+        match store.device_list(&requester) {
+            Ok(d) => d,
+            Err(_) => return Response::json_error(500, "Store error"),
+        }
+    };
+    let mut records = Vec::new();
+    {
+        let store = state.store.lock().unwrap();
+        for device in &devices {
+            match store.call_signals_for_device(
+                &requester,
+                &device.device_pubkey,
+                since,
+            ) {
+                Ok(mut rows) => records.append(&mut rows),
+                Err(_) => return Response::json_error(500, "Store error"),
+            }
+        }
+    }
+    records.sort_by(|a, b| {
+        a.created_at
+            .cmp(&b.created_at)
+            .then_with(|| a.envelope_digest.cmp(&b.envelope_digest))
+    });
+    let signals: Vec<serde_json::Value> = records
+        .iter()
+        .map(|s| {
+            json!({
+                "call_id": hex_encode(&s.call_id),
+                "kind": s.kind,
+                "from_member_pubkey": hex_encode(&s.from_member_pubkey),
+                "from_device_pubkey": hex_encode(&s.from_device_pubkey),
+                "media_fingerprint": s.media_fingerprint,
+                "payload": s.payload,
+                "created_at": s.created_at,
+            })
+        })
+        .collect();
+    let count = signals.len();
+    Response::json(200, json!({ "signals": signals, "count": count }).to_string())
 }
 
 fn household_reject(context: &str, reason: &str) {
@@ -4681,7 +4795,9 @@ fn handle_content_recent(state: &ApiState, request: &Request) -> Response {
     };
     let envelopes: Vec<serde_json::Value> = stored
         .iter()
-        .filter(|s| s.content_type == content_type)
+        // Call signals are transient relay traffic, never
+        // content: they never appear in a content listing.
+        .filter(|s| s.content_type == content_type && s.content_type != crate::calls::CONTENT_CALL_SIGNAL)
         .take(limit as usize)
         .map(|s| {
             json!({
@@ -8973,6 +9089,146 @@ mod tests {
         assert_eq!(v["progress"][0]["position_seconds"], 20);
         assert_eq!(v["progress"][0]["member_pubkey"], hex_encode(&child.member_pk));
         let _ = std::fs::remove_dir_all(&state.blob_dir);
+    }
+
+    // -- Call signals (Calls C1) ----------------------------
+
+    fn sample_call_signal(
+        to: &GroupTestMember,
+        kind: &str,
+        payload: &str,
+        created_at: u64,
+    ) -> crate::proto::CallSignal {
+        crate::proto::CallSignal {
+            call_id: vec![7u8; 16],
+            kind: kind.to_string(),
+            from_member_pubkey: Vec::new(),
+            from_device_pubkey: Vec::new(),
+            to_member_pubkey: to.member_pk.to_vec(),
+            to_device_pubkey: to.device_pk.to_vec(),
+            media_fingerprint: "AA:BB:CC:DD".to_string(),
+            payload: payload.to_string(),
+            created_at,
+            signature: Vec::new(),
+        }
+    }
+
+    fn build_call_for(
+        member: &GroupTestMember,
+        signal: &crate::proto::CallSignal,
+    ) -> Envelope {
+        crate::calls::build_call_signal_envelope(&member.ks, "phone", signal).unwrap()
+    }
+
+    fn fetch_signals(
+        state: &ApiState,
+        member: &GroupTestMember,
+        query: &str,
+    ) -> (u16, serde_json::Value) {
+        let resp = handle_request(state, &signed_get(member, "/calls/signals", query));
+        let value: serde_json::Value =
+            serde_json::from_slice(&resp.body).unwrap_or(serde_json::Value::Null);
+        (resp.status, value)
+    }
+
+    #[test]
+    fn call_signal_content_type_and_route_pin() {
+        // Pinned: next free value after CONTENT_WATCH_PROGRESS
+        // (167); the phone apps depend on this number.
+        assert_eq!(crate::calls::CONTENT_CALL_SIGNAL, 168);
+        assert_eq!(route("/calls/signals"), Route::CallSignals);
+    }
+
+    #[test]
+    fn call_signal_submit_fetch_round_trip_and_isolation() {
+        let state = empty_state();
+        let a = group_test_member(&state, "A");
+        let b = group_test_member(&state, "B");
+        let c = group_test_member(&state, "C");
+        let now = now_epoch();
+
+        // A invites B; B fetches it addressed to B's device.
+        let invite = build_call_for(&a, &sample_call_signal(&b, "invite", "v=0 offer-sdp", now));
+        let resp = submit_content(&state, &a, &invite);
+        assert_eq!(resp.status, 202, "invite: {}", String::from_utf8_lossy(&resp.body));
+        let (status, list) = fetch_signals(&state, &b, &format!("since={}", now - 10));
+        assert_eq!(status, 200);
+        assert_eq!(list["count"], 1, "list: {list}");
+        assert_eq!(list["signals"][0]["call_id"], hex_encode(&[7u8; 16]));
+        assert_eq!(list["signals"][0]["kind"], "invite");
+        assert_eq!(list["signals"][0]["from_member_pubkey"], hex_encode(&a.member_pk));
+        assert_eq!(list["signals"][0]["from_device_pubkey"], hex_encode(&a.device_pk));
+        assert_eq!(list["signals"][0]["media_fingerprint"], "AA:BB:CC:DD");
+        assert_eq!(list["signals"][0]["payload"], "v=0 offer-sdp");
+        assert_eq!(list["signals"][0]["created_at"], now);
+
+        // A third member sees nothing; the sender sees nothing
+        // addressed to them either.
+        let (_, list) = fetch_signals(&state, &c, &format!("since={}", now - 10));
+        assert_eq!(list["count"], 0, "third member: {list}");
+        let (_, list) = fetch_signals(&state, &a, &format!("since={}", now - 10));
+        assert_eq!(list["count"], 0, "sender: {list}");
+
+        // since is exclusive: at the invite's own second it
+        // drops out.
+        let (_, list) = fetch_signals(&state, &b, &format!("since={now}"));
+        assert_eq!(list["count"], 0, "since exclusive: {list}");
+
+        // B answers with accept + a candidate; A fetches both,
+        // oldest first, payloads passed through untouched.
+        let accept = build_call_for(&b, &sample_call_signal(&a, "accept", "v=0 answer-sdp", now + 1));
+        assert_eq!(submit_content(&state, &b, &accept).status, 202);
+        let candidate_json = "{\"candidate\":\"candidate:1 1 udp 2122260223 192.0.2.10 54321 typ host\",\"sdpMid\":\"0\",\"sdpMLineIndex\":0}";
+        let candidate = build_call_for(&b, &sample_call_signal(&a, "candidate", candidate_json, now + 2));
+        assert_eq!(submit_content(&state, &b, &candidate).status, 202);
+        let (_, list) = fetch_signals(&state, &a, &format!("since={}", now - 10));
+        assert_eq!(list["count"], 2, "a list: {list}");
+        assert_eq!(list["signals"][0]["kind"], "accept");
+        assert_eq!(list["signals"][0]["payload"], "v=0 answer-sdp");
+        assert_eq!(list["signals"][1]["kind"], "candidate");
+        assert_eq!(list["signals"][1]["payload"], candidate_json);
+        assert_eq!(list["signals"][1]["from_member_pubkey"], hex_encode(&b.member_pk));
+
+        // Signals never appear in a content listing, even when
+        // the call type is asked for by name.
+        let (_, recent) = fetch_content(&state, &b, &b.device_pk, crate::calls::CONTENT_CALL_SIGNAL);
+        assert_eq!(recent["count"], 0, "recent: {recent}");
+
+        // Unauthenticated fetch refused; bad since is a 400.
+        assert_eq!(handle_request(&state, &bare_request("GET", "/calls/signals")).status, 401);
+        let (status, _) = fetch_signals(&state, &b, "since=abc");
+        assert_eq!(status, 400);
+    }
+
+    #[test]
+    fn call_signal_bad_signature_refused_via_api() {
+        let state = empty_state();
+        let a = group_test_member(&state, "A");
+        let b = group_test_member(&state, "B");
+        let now = now_epoch();
+        let envelope = build_call_for(&a, &sample_call_signal(&b, "invite", "v=0 sdp", now));
+
+        // Record signature corrupted, envelope re-signed so
+        // only the record-level check can catch it (403).
+        let mut record =
+            crate::proto::CallSignal::decode(envelope.payload_ciphertext.as_slice()).unwrap();
+        record.signature[0] ^= 0xFF;
+        let mut forged = envelope.clone();
+        forged.payload_ciphertext = record.encode_to_vec();
+        forged.signature = Vec::new();
+        let digest = validation::compute_envelope_signing_digest(&forged).unwrap();
+        forged.signature = device_signing(&a).sign(&digest).to_bytes().to_vec();
+        let resp = submit_content(&state, &a, &forged);
+        assert_eq!(resp.status, 403, "forged: {}", String::from_utf8_lossy(&resp.body));
+
+        // A's envelope under B's request auth: sender is not
+        // the requester (403).
+        let resp = submit_content(&state, &b, &envelope);
+        assert_eq!(resp.status, 403, "wrong requester: {}", String::from_utf8_lossy(&resp.body));
+
+        // Nothing was stored.
+        let (_, list) = fetch_signals(&state, &b, &format!("since={}", now - 10));
+        assert_eq!(list["count"], 0);
     }
 
     // -- Stream tokens (playback) ---------------------------

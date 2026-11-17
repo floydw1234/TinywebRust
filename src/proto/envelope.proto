@@ -99,6 +99,10 @@ enum ContentType {
   // progress record (content.proto WatchProgress). Signed
   // but not payload-encrypted. Next free value after 166.
   CONTENT_WATCH_PROGRESS = 167;
+  // Call signal: a transient WebRTC setup note (content.proto
+  // CallSignal). Signed but not payload-encrypted, like
+  // CONTENT_WATCH_PROGRESS. Next free value after 167.
+  CONTENT_CALL_SIGNAL = 168;
 }
 
 message EnvelopeHeader {

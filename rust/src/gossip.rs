@@ -302,6 +302,9 @@ pub fn envelope_content_type_name(content_type: u32) -> &'static str {
         163 => "MessageReaction",
         164 => "MemberLocation",
         165 => "BlobAnnouncement",
+        166 => "WatchLibraryItem",
+        167 => "WatchProgress",
+        168 => "CallSignal",
         161 => "CollaborativeProjectCreate",
         _ => "Unknown",
     }
@@ -1091,6 +1094,12 @@ impl IngestPipeline {
             let store = self.store.lock().unwrap();
             crate::watch::verify_watch_progress_envelope(&store, envelope, now_epoch())
                 .map_err(|e| Error::Validation(format!("watch progress rejected: {e}")))?;
+        }
+
+        if header.content_type == crate::calls::CONTENT_CALL_SIGNAL {
+            let store = self.store.lock().unwrap();
+            crate::calls::verify_call_signal_envelope(&store, envelope, now_epoch())
+                .map_err(|e| Error::Validation(format!("call signal rejected: {e}")))?;
         }
 
         // 3. Deduplication: SHA-256 of the serialized envelope.

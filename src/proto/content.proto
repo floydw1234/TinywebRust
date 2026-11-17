@@ -620,3 +620,35 @@ message WatchProgress {
   bytes signature = 7;             // 64 bytes Ed25519, by the actor device key
 }
 
+// Call signal record (Calls C1): ONE transient WebRTC setup
+// note relayed through the family box. Phones swap small
+// signed notes (invite / accept / decline / end / candidate);
+// media is WebRTC direct between the two ends (DTLS-SRTP),
+// with the DTLS fingerprint carried inside the signed notes
+// so the media path is bound to the family keys. The box
+// never sees media and stores no call content — signals are
+// transient relay traffic with a short retention.
+//
+// The record is the payload of a CONTENT_CALL_SIGNAL (168)
+// envelope, carried in the clear (signed but NOT encrypted —
+// the events/reactions precedent). Unlike versioned records
+// there is no version rule: every signal is a distinct note,
+// kept in arrival order. The signature covers a
+// domain-separated digest ("TWCALL") of fields 1-8 and 10
+// (see rust/src/calls.rs call_signal_digest) and is made by
+// the sender device key (field 4). The envelope header
+// sender is the same device key and the header timestamp is
+// the record's created_at.
+message CallSignal {
+  bytes call_id = 1;               // 16 bytes, stable per call
+  string kind = 2;                 // invite|accept|decline|end|candidate
+  bytes from_member_pubkey = 3;    // 32 bytes: sending member
+  bytes from_device_pubkey = 4;    // 32 bytes: sending device (signer)
+  bytes to_member_pubkey = 5;      // 32 bytes: receiving member
+  bytes to_device_pubkey = 6;      // 32 bytes: receiving device
+  string media_fingerprint = 7;    // DTLS fingerprint; may be empty on non-invite/accept
+  string payload = 8;              // SDP (invite/accept), ICE candidate JSON (candidate), else empty
+  uint64 created_at = 9;           // Seconds since epoch
+  bytes signature = 10;            // 64 bytes Ed25519, by the from device key
+}
+

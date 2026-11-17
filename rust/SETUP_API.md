@@ -993,3 +993,128 @@ any other endpoint or any other blob: presenting one to
 e.g. `GET /watch/items` still returns `401`. Expired
 tokens are refused and swept lazily on lookup; no
 background cleanup runs.
+
+## Call signaling (Calls C1)
+
+Phones swap small signed setup notes through the box
+(invite / accept / decline / end / ICE candidate). Media is
+WebRTC, direct between the two ends, DTLS-SRTP encrypted,
+with the DTLS fingerprint carried inside the signed notes
+so the media path is bound to the family keys. The box
+never sees media. Nothing is recorded or stored as
+content — signals are transient relay traffic. Ringing
+(about 30 s, then the caller gives up and sends `end`) and
+busy handling (a client already in a call declines new
+invites) are client behaviors; the server just relays
+signals.
+
+### Call signal record (content type 168)
+
+`CONTENT_CALL_SIGNAL = 168`, payload message `CallSignal`
+(`content.proto`), carried in the clear in its envelope
+(signed, not payload-encrypted — the events/reactions
+precedent). Submit with `POST /content/submit`. Fields:
+`call_id` (16-byte stable per-call id, hex in JSON),
+`kind` (`invite`|`accept`|`decline`|`end`|`candidate`),
+`from_member_pubkey` / `from_device_pubkey`,
+`to_member_pubkey` / `to_device_pubkey`,
+`media_fingerprint` (DTLS fingerprint string; may be empty
+on non-invite/accept), `payload` (SDP for invite/accept,
+one ICE candidate JSON for candidate, empty otherwise),
+`created_at`, `signature`. The envelope has a zero-filled
+24-byte payload nonce, no key wraps, no recipients and no
+group; the ephemeral key and the header sender are the
+from device key, and the header timestamp is the record's
+`created_at`. There is no version rule: every signal is a
+distinct note, delivered oldest first. Invite/accept must
+carry a non-empty SDP payload and candidate a non-empty
+candidate JSON; the node passes payload bytes through
+without inspecting them.
+
+Digest: `SHA256("TWCALL\0" || call_id raw || kind lp ||
+from_member raw || from_device raw || to_member raw ||
+to_device raw || media_fingerprint lp || payload lp ||
+created_at u64LE)`, where `lp` is a u32LE length prefix
+plus bytes. Signed by the from device key; the signature
+field itself is excluded. The implementation is
+`call_signal_digest` in `rust/src/calls.rs`; the apps must
+reproduce it byte for byte.
+
+Authorization: the sender must be a registered member
+signing with an enrolled, currently trusted device of
+that member, and on `POST /content/submit` the record's
+from member must equal the request's authenticated
+member. The addressee must likewise be a registered
+member with the addressed device enrolled and trusted.
+A bad record or envelope signature, an unknown kind, or
+an unenrolled sender/addressee device is refused (`403`
+on submit; envelope-validation failures are `400`).
+
+Retention: signals are relay traffic, not content. Call
+envelopes are stored with a short expiry (`created_at` +
+`CALL_SIGNAL_RETENTION_SECONDS` = 3600 s) and projection
+rows past the same horizon are pruned, so the box holds
+no call history. Signals never appear in any content
+listing (`GET /content/recent` never returns them, even
+when content type 168 is asked for by name).
+
+### POST /content/submit (content type 168)
+
+Submits one call signal. Authenticated (TWREQUEST
+headers, as on other signed endpoints). The body is the
+serialized `Envelope` protobuf described above.
+
+Success is HTTP 202 `{"status": "accepted"}` (or
+`{"status": "duplicate"}` for a byte-identical
+re-submission). The stored envelope is folded into the
+call-signals projection before the reply, so a following
+`GET /calls/signals` already reflects it.
+
+### GET /calls/signals
+
+Returns the signals addressed to the caller's device.
+Authenticated: any enrolled member may call it (TWREQUEST
+headers); unauthenticated requests return HTTP 401. A
+member can only ever receive their own signals: the
+result is exactly the signals whose `to_member` is the
+authenticated member and whose `to_device` is one of
+that member's enrolled devices (the node's device
+registry resolves the caller to their device(s)).
+
+Query parameter: `since` (unix seconds; default 0; a
+non-numeric value returns HTTP 400 `{"error": "Invalid
+since"}`). Only signals with `created_at > since` are
+returned, oldest first. Success, HTTP 200:
+
+```json
+{
+  "signals": [
+    {
+      "call_id": "<32 hex chars>",
+      "kind": "invite",
+      "from_member_pubkey": "<64 hex chars>",
+      "from_device_pubkey": "<64 hex chars>",
+      "media_fingerprint": "AA:BB:…",
+      "payload": "v=0 …",
+      "created_at": 1700000000
+    }
+  ],
+  "count": 1
+}
+```
+
+- `call_id`: hex, 16 bytes — the per-call id.
+- `kind`: `invite`|`accept`|`decline`|`end`|`candidate`.
+- `from_member_pubkey` / `from_device_pubkey`: hex, 32
+  bytes each — who sent the signal.
+- `media_fingerprint`: the sender's DTLS fingerprint
+  (may be empty on non-invite/accept signals).
+- `payload`: SDP for invite/accept, one ICE candidate
+  JSON for candidate, empty otherwise — passed through
+  untouched.
+- `created_at`: epoch seconds.
+- `count`: the number of entries in `signals`.
+
+A store failure returns HTTP 500 `{"error": "Store
+error"}`. Wrong-method requests return HTTP 405
+`{"error": "Method Not Allowed"}`.
