@@ -28,6 +28,16 @@ function apiKeyGate(key: string): Plugin {
           res.end('Unauthorized: a valid API key is required.')
         }
         if (!key) return deny()
+        // Stream-token exemption: media playback (AVPlayer, <video>) cannot
+        // send the key header or a cookie. A request to /api/blobs/<id> that
+        // carries a stream_token is let through to the node, which validates
+        // the token itself (scoped to that one blob, 6h expiry).
+        const gateUrl = new URL(req.url || '/', 'http://localhost')
+        if (
+          gateUrl.pathname.startsWith('/api/blobs/') &&
+          gateUrl.searchParams.get('stream_token')
+        )
+          return next()
         if (req.headers['x-api-key'] === key) return next()
         const cookieHeader = req.headers.cookie || ''
         const match = cookieHeader.match(/(?:^|;\s*)tw_dev_key=([^;]*)/)
