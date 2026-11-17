@@ -1081,6 +1081,18 @@ impl IngestPipeline {
                 .map_err(|e| Error::Validation(format!("blob announcement rejected: {e}")))?;
         }
 
+        if header.content_type == crate::watch::CONTENT_WATCH_LIBRARY_ITEM {
+            let store = self.store.lock().unwrap();
+            crate::watch::verify_watch_item_envelope(&store, envelope, now_epoch())
+                .map_err(|e| Error::Validation(format!("watch item rejected: {e}")))?;
+        }
+
+        if header.content_type == crate::watch::CONTENT_WATCH_PROGRESS {
+            let store = self.store.lock().unwrap();
+            crate::watch::verify_watch_progress_envelope(&store, envelope, now_epoch())
+                .map_err(|e| Error::Validation(format!("watch progress rejected: {e}")))?;
+        }
+
         // 3. Deduplication: SHA-256 of the serialized envelope.
         let digest = store::location_store_compute_digest_envelope(envelope);
         let expires_at = validation::gossip_validation_expiration(envelope, &self.config);

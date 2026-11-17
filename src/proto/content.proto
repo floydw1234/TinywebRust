@@ -550,5 +550,73 @@ message BlobAnnouncement {
   bytes signature = 13;            // 64 bytes Ed25519, by the actor device key
   bytes actor_member_pubkey = 14;  // 32 bytes: member issuing this version
   bytes actor_device_pubkey = 15;  // 32 bytes: that member's device (signer)
+  bool library = 16;               // Watch library media: raw file bytes, no key wraps
+}
+
+// Watch library item record: ONE message for the whole
+// lifecycle of one library item. Create, update and
+// tombstone are this same record re-issued with a later
+// updated_at; a node keeps the version with the greatest
+// updated_at per item_id, and a version with deleted = true
+// is the tombstone (the item leaves the listing).
+//
+// The record is the payload of a CONTENT_WATCH_LIBRARY_ITEM
+// (166) envelope, carried in the clear (signed but NOT
+// encrypted — the events/reactions/locations precedent of
+// signed-but-readable records, applied to media the family
+// added to its own shelf). The media bytes themselves are a
+// library blob: the raw file bytes, stored and served byte
+// for byte (no transcoding, ever). The signature covers a
+// domain-separated digest ("TWWATCH") of fields 1-15 and
+// 17-18 (see rust/src/watch.rs watch_item_digest) and is made
+// by the acting member's device key (field 18). The
+// added_by pair (fields 11-12) is who added the item and
+// never changes; the actor (fields 17-18) issues THIS
+// version and must be the adder. The envelope header sender
+// is the actor device key and the header timestamp is the
+// record's updated_at (its version clock).
+message WatchLibraryItem {
+  bytes item_id = 1;               // 16 bytes, stable id
+  string title = 2;
+  string kind = 3;                 // "movie" | "episode"
+  string show_title = 4;           // "" for movies
+  uint32 season = 5;               // 0 for movies
+  uint32 episode = 6;              // 0 for movies
+  uint64 runtime_seconds = 7;
+  bytes media_blob_id = 8;         // 32 bytes: SHA-256 of the raw file bytes
+  bytes poster_blob_id = 9;        // 32 bytes, or empty when no poster
+  string format = 10;              // Declared format, e.g. "mp4" (client-enforced)
+  bytes added_by_member_pubkey = 11; // 32 bytes: member who added the item
+  bytes added_by_device_pubkey = 12; // 32 bytes: that member's device
+  uint64 created_at = 13;          // Seconds since epoch
+  uint64 updated_at = 14;          // Seconds since epoch; the version clock
+  bool deleted = 15;               // Tombstone: this version removes the item
+  bytes signature = 16;            // 64 bytes Ed25519, by the actor device key
+  bytes actor_member_pubkey = 17;  // 32 bytes: member issuing this version
+  bytes actor_device_pubkey = 18;  // 32 bytes: that member's device (signer)
+}
+
+// Watch resume progress record: ONE message for the whole
+// lifecycle of one member's progress on one library item.
+// Updates are this same record re-issued with a later
+// updated_at; a node keeps ONLY the newest version per
+// (actor_member_pubkey, item_id).
+//
+// The record is the payload of a CONTENT_WATCH_PROGRESS
+// (167) envelope, carried in the clear, signed by the
+// member's own device (a member reports only their own
+// progress). The signature covers a domain-separated digest
+// ("TWPROG") of fields 1-6 (see rust/src/watch.rs
+// watch_progress_digest). The envelope header sender is the
+// actor device key and the header timestamp is the
+// record's updated_at (its version clock).
+message WatchProgress {
+  bytes item_id = 1;               // 16 bytes: WatchLibraryItem.item_id
+  uint64 position_seconds = 2;     // Resume position in seconds
+  bool watched = 3;                // true = finished/watched
+  uint64 updated_at = 4;           // Seconds since epoch; the version clock
+  bytes actor_member_pubkey = 5;   // 32 bytes: member whose progress this is
+  bytes actor_device_pubkey = 6;   // 32 bytes: that member's device (signer)
+  bytes signature = 7;             // 64 bytes Ed25519, by the actor device key
 }
 

@@ -30,7 +30,7 @@ use crate::proto::{
     BlobAnnouncement, CalendarEvent, ClientRequest, ClientRequestHeader, ClientRequestKeyWrap,
     ConversationList, ConversationSummary, DeviceCertificate, DeviceRevocation, Envelope,
     EnvelopeHeader, MemberLocation, Message, MessageHeader, MessageReaction,
-    MessageRecipientKeyWrap, RecipientKeyWrap, StoredEnvelope,
+    MessageRecipientKeyWrap, RecipientKeyWrap, StoredEnvelope, WatchLibraryItem, WatchProgress,
 };
 
 /// Ed25519 public key size (`PUBKEY_SIZE` in the C headers).
@@ -587,6 +587,45 @@ pub struct BlobRecord {
     pub envelope_digest: [u8; GOSSIP_SEEN_DIGEST_SIZE],
     /// The held version's serialized `BlobAnnouncement`.
     pub payload: Vec<u8>,
+    /// Watch library mode (raw file bytes, no key wraps).
+    pub library: bool,
+}
+
+/// One row of the `watch_items` projection: the newest held
+/// version of one Watch library item.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WatchItemRecord {
+    pub item_id: Vec<u8>,
+    pub title: String,
+    pub kind: String,
+    pub show_title: String,
+    pub season: u32,
+    pub episode: u32,
+    pub runtime_seconds: u64,
+    pub media_blob_id: Vec<u8>,
+    pub poster_blob_id: Vec<u8>,
+    pub format: String,
+    pub added_by_member_pubkey: Vec<u8>,
+    pub added_by_device_pubkey: Vec<u8>,
+    pub created_at: u64,
+    pub updated_at: u64,
+    pub deleted: bool,
+    pub envelope_digest: [u8; GOSSIP_SEEN_DIGEST_SIZE],
+    pub payload: Vec<u8>,
+}
+
+/// One row of the `watch_progress` projection: the newest
+/// held version of one member's progress on one item.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WatchProgressRecord {
+    pub item_id: Vec<u8>,
+    pub position_seconds: u64,
+    pub watched: bool,
+    pub updated_at: u64,
+    pub actor_member_pubkey: Vec<u8>,
+    pub actor_device_pubkey: Vec<u8>,
+    pub envelope_digest: [u8; GOSSIP_SEEN_DIGEST_SIZE],
+    pub payload: Vec<u8>,
 }
 /// (William's decision, Nov 14, 2026): how much of the child's
 /// group chats a parent who is NOT a conversation member may
@@ -914,6 +953,10 @@ const CREATE_MEMBER_LOCATIONS_META: &str = "CREATE TABLE IF NOT EXISTS member_lo
 const CREATE_BLOBS: &str = "CREATE TABLE IF NOT EXISTS blobs ( blob_id BLOB PRIMARY KEY, size INTEGER NOT NULL DEFAULT 0, kind TEXT NOT NULL DEFAULT '', filename TEXT NOT NULL DEFAULT '', sender_member_pubkey BLOB NOT NULL, sender_device_pubkey BLOB NOT NULL, group_id BLOB, session_id BLOB, created_at INTEGER NOT NULL DEFAULT 0, updated_at INTEGER NOT NULL DEFAULT 0, deleted INTEGER NOT NULL DEFAULT 0, envelope_digest BLOB NOT NULL, payload BLOB NOT NULL);";
 const CREATE_BLOBS_META: &str = "CREATE TABLE IF NOT EXISTS blobs_meta ( key TEXT PRIMARY KEY, value INTEGER NOT NULL);";
 const CREATE_HOUSEHOLD_CONFIG: &str = "CREATE TABLE IF NOT EXISTS household_config ( key TEXT PRIMARY KEY, value TEXT NOT NULL, updated_by BLOB, updated_at INTEGER NOT NULL DEFAULT 0);";
+const CREATE_WATCH_ITEMS: &str = "CREATE TABLE IF NOT EXISTS watch_items ( item_id BLOB PRIMARY KEY, title TEXT NOT NULL DEFAULT '', kind TEXT NOT NULL DEFAULT '', show_title TEXT NOT NULL DEFAULT '', season INTEGER NOT NULL DEFAULT 0, episode INTEGER NOT NULL DEFAULT 0, runtime_seconds INTEGER NOT NULL DEFAULT 0, media_blob_id BLOB NOT NULL, poster_blob_id BLOB, format TEXT NOT NULL DEFAULT '', added_by_member_pubkey BLOB NOT NULL, added_by_device_pubkey BLOB NOT NULL, created_at INTEGER NOT NULL DEFAULT 0, updated_at INTEGER NOT NULL DEFAULT 0, deleted INTEGER NOT NULL DEFAULT 0, envelope_digest BLOB NOT NULL, payload BLOB NOT NULL);";
+const CREATE_WATCH_ITEMS_META: &str = "CREATE TABLE IF NOT EXISTS watch_items_meta ( key TEXT PRIMARY KEY, value INTEGER NOT NULL);";
+const CREATE_WATCH_PROGRESS: &str = "CREATE TABLE IF NOT EXISTS watch_progress ( actor_member_pubkey BLOB NOT NULL, item_id BLOB NOT NULL, position_seconds INTEGER NOT NULL DEFAULT 0, watched INTEGER NOT NULL DEFAULT 0, updated_at INTEGER NOT NULL DEFAULT 0, actor_device_pubkey BLOB NOT NULL, envelope_digest BLOB NOT NULL, payload BLOB NOT NULL, PRIMARY KEY (actor_member_pubkey, item_id));";
+const CREATE_WATCH_PROGRESS_META: &str = "CREATE TABLE IF NOT EXISTS watch_progress_meta ( key TEXT PRIMARY KEY, value INTEGER NOT NULL);";
 
 /// The base Apps enabled by default (Phase D1
 /// `GET /household/config`): every base App on. A parent
@@ -4069,6 +4112,150 @@ impl Store {
         Ok(out)
     }
 
+    // -- watch library items + progress --------------------
+
+    pub fn watch_init(&self) -> Result<()> {
+        self.conn.execute_batch(CREATE_WATCH_ITEMS)?;
+        self.conn.execute_batch(CREATE_WATCH_ITEMS_META)?;
+        self.conn.execute_batch(CREATE_WATCH_PROGRESS)?;
+        self.conn.execute_batch(CREATE_WATCH_PROGRESS_META)?;
+        Ok(())
+    }
+
+    fn watch_project_generic(
+        &self,
+        content_type: u32,
+        meta_table: &str,
+        apply: &dyn Fn(&[u8], &[u8; GOSSIP_SEEN_DIGEST_SIZE]) -> Result<bool>,
+    ) -> Result<usize> {
+        // meta_table is a fixed internal name, never user input.
+        let watermark: i64 = {
+            let mut stmt = self.conn.prepare(&format!("SELECT value FROM {meta_table} WHERE key = 'last_envelope_id'"))?;
+            let mut rows = stmt.query(params![])?;
+            match rows.next()? { Some(row) => row.get(0)?, None => 0 }
+        };
+        let mut stmt = self.conn.prepare(
+            "SELECT id, version, content_type, schema_version, timestamp, sender, group_id, payload_nonce, ephemeral_pubkey, encrypted_payload, signature FROM gossip_envelopes WHERE content_type = ? AND id > ? ORDER BY id ASC",
+        )?;
+        let rows = stmt.query_map(params![content_type as i64, watermark], |row| {
+            Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?, row.get::<_, i64>(2)?, row.get::<_, i64>(3)?, row.get::<_, i64>(4)?, row.get::<_, Vec<u8>>(5)?, row.get::<_, Option<Vec<u8>>>(6)?, row.get::<_, Vec<u8>>(7)?, row.get::<_, Vec<u8>>(8)?, row.get::<_, Vec<u8>>(9)?, row.get::<_, Vec<u8>>(10)?))
+        })?;
+        let mut raw = Vec::new();
+        for r in rows { raw.push(r?); }
+        drop(stmt);
+        let mut max_id = watermark;
+        let mut applied = 0usize;
+        for (id, v, ct, sv, ts, sender, gid, nonce, eph, payload, sig) in &raw {
+            max_id = max_id.max(*id);
+            let envelope = self.reconstruct_envelope(*id, *v as u32, *ct as u32, *sv as u32, *ts as u64, sender, gid.as_deref(), nonce, eph, payload, sig)?;
+            let Some(envelope) = envelope else { eprintln!("watch: projection skipped envelope {id}: cannot reconstruct"); continue; };
+            let digest = location_store_compute_digest_envelope(&envelope);
+            if apply(&envelope.payload_ciphertext, &digest)? { applied += 1; }
+        }
+        if max_id > watermark {
+            self.conn.execute(&format!("INSERT INTO {meta_table} (key, value) VALUES ('last_envelope_id', ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value"), params![max_id])?;
+        }
+        Ok(applied)
+    }
+
+    pub fn watch_items_project_pending(&self) -> Result<usize> {
+        self.watch_init()?;
+        self.watch_project_generic(crate::watch::CONTENT_WATCH_LIBRARY_ITEM, "watch_items_meta", &|payload, digest| {
+            let record = match WatchLibraryItem::decode(payload) { Ok(r) => r, Err(e) => { eprintln!("watch: projection skipped: {e}"); return Ok(false); } };
+            self.watch_item_apply_version(&record, digest)
+        })
+    }
+
+    pub fn watch_progress_project_pending(&self) -> Result<usize> {
+        self.watch_init()?;
+        self.watch_project_generic(crate::watch::CONTENT_WATCH_PROGRESS, "watch_progress_meta", &|payload, digest| {
+            let record = match WatchProgress::decode(payload) { Ok(r) => r, Err(e) => { eprintln!("watch: projection skipped: {e}"); return Ok(false); } };
+            self.watch_progress_apply_version(&record, digest)
+        })
+    }
+
+    pub fn watch_item_apply_version(&self, record: &WatchLibraryItem, envelope_digest: &[u8; GOSSIP_SEEN_DIGEST_SIZE]) -> Result<bool> {
+        self.watch_init()?;
+        if record.item_id.len() != 16 { return Ok(false); }
+        if let Some(current) = self.watch_item_row(&record.item_id)? {
+            if record.updated_at < current.updated_at { return Ok(false); }
+            if record.updated_at == current.updated_at {
+                if record.encode_to_vec() == current.payload { return Ok(false); }
+                if envelope_digest[..] <= current.envelope_digest[..] { return Ok(false); }
+            }
+        }
+        self.conn.execute(
+            "INSERT INTO watch_items (item_id, title, kind, show_title, season, episode, runtime_seconds, media_blob_id, poster_blob_id, format, added_by_member_pubkey, added_by_device_pubkey, created_at, updated_at, deleted, envelope_digest, payload) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(item_id) DO UPDATE SET title=excluded.title, kind=excluded.kind, show_title=excluded.show_title, season=excluded.season, episode=excluded.episode, runtime_seconds=excluded.runtime_seconds, media_blob_id=excluded.media_blob_id, poster_blob_id=excluded.poster_blob_id, format=excluded.format, updated_at=excluded.updated_at, deleted=excluded.deleted, envelope_digest=excluded.envelope_digest, payload=excluded.payload",
+            params![&record.item_id[..], record.title, record.kind, record.show_title, record.season as i64, record.episode as i64, record.runtime_seconds as i64, &record.media_blob_id[..], &record.poster_blob_id[..], record.format, &record.added_by_member_pubkey[..], &record.added_by_device_pubkey[..], record.created_at as i64, record.updated_at as i64, record.deleted as i64, &envelope_digest[..], record.encode_to_vec()],
+        )?;
+        Ok(true)
+    }
+
+    fn watch_item_row(&self, item_id: &[u8]) -> Result<Option<WatchItemRecord>> {
+        self.watch_init()?;
+        let mut stmt = self.conn.prepare("SELECT item_id, title, kind, show_title, season, episode, runtime_seconds, media_blob_id, poster_blob_id, format, added_by_member_pubkey, added_by_device_pubkey, created_at, updated_at, deleted, envelope_digest, payload FROM watch_items WHERE item_id = ?")?;
+        let mut rows = stmt.query(params![item_id])?;
+        match rows.next()? { Some(row) => Ok(Some(watch_item_from_row(row)?)), None => Ok(None) }
+    }
+
+    pub fn watch_item_get(&self, item_id: &[u8]) -> Result<Option<WatchItemRecord>> {
+        self.watch_items_project_pending()?;
+        self.watch_item_row(item_id)
+    }
+
+    pub fn watch_items_list(&self, include_deleted: bool) -> Result<Vec<WatchItemRecord>> {
+        self.watch_items_project_pending()?;
+        let mut stmt = self.conn.prepare("SELECT item_id, title, kind, show_title, season, episode, runtime_seconds, media_blob_id, poster_blob_id, format, added_by_member_pubkey, added_by_device_pubkey, created_at, updated_at, deleted, envelope_digest, payload FROM watch_items WHERE (deleted = 0 OR ?) ORDER BY created_at ASC, item_id ASC")?;
+        let rows = stmt.query_map(params![include_deleted as i64], watch_item_from_row)?;
+        let mut out = Vec::new();
+        for r in rows { out.push(r?); }
+        Ok(out)
+    }
+
+    /// The live (non-tombstoned) item whose media or poster is `blob_id`.
+    pub fn watch_item_by_blob(&self, blob_id: &[u8]) -> Result<Option<WatchItemRecord>> {
+        Ok(self.watch_items_list(false)?.into_iter().find(|i| i.media_blob_id == blob_id || i.poster_blob_id == blob_id))
+    }
+
+    pub fn watch_progress_apply_version(&self, record: &WatchProgress, envelope_digest: &[u8; GOSSIP_SEEN_DIGEST_SIZE]) -> Result<bool> {
+        self.watch_init()?;
+        if record.item_id.len() != 16 || record.actor_member_pubkey.len() != PUBKEY_SIZE { return Ok(false); }
+        if let Some(current) = self.watch_progress_row(&record.actor_member_pubkey, &record.item_id)? {
+            if record.updated_at < current.updated_at { return Ok(false); }
+            if record.updated_at == current.updated_at {
+                if record.encode_to_vec() == current.payload { return Ok(false); }
+                if envelope_digest[..] <= current.envelope_digest[..] { return Ok(false); }
+            }
+        }
+        self.conn.execute(
+            "INSERT INTO watch_progress (actor_member_pubkey, item_id, position_seconds, watched, updated_at, actor_device_pubkey, envelope_digest, payload) VALUES (?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(actor_member_pubkey, item_id) DO UPDATE SET position_seconds=excluded.position_seconds, watched=excluded.watched, updated_at=excluded.updated_at, actor_device_pubkey=excluded.actor_device_pubkey, envelope_digest=excluded.envelope_digest, payload=excluded.payload",
+            params![&record.actor_member_pubkey[..], &record.item_id[..], record.position_seconds as i64, record.watched as i64, record.updated_at as i64, &record.actor_device_pubkey[..], &envelope_digest[..], record.encode_to_vec()],
+        )?;
+        Ok(true)
+    }
+
+    fn watch_progress_row(&self, member: &[u8], item_id: &[u8]) -> Result<Option<WatchProgressRecord>> {
+        self.watch_init()?;
+        let mut stmt = self.conn.prepare("SELECT actor_member_pubkey, item_id, position_seconds, watched, updated_at, actor_device_pubkey, envelope_digest, payload FROM watch_progress WHERE actor_member_pubkey = ? AND item_id = ?")?;
+        let mut rows = stmt.query(params![member, item_id])?;
+        match rows.next()? { Some(row) => Ok(Some(watch_progress_from_row(row)?)), None => Ok(None) }
+    }
+
+    pub fn watch_progress_get(&self, member: &[u8], item_id: &[u8]) -> Result<Option<WatchProgressRecord>> {
+        self.watch_progress_project_pending()?;
+        self.watch_progress_row(member, item_id)
+    }
+
+    /// Only `member`'s own progress rows, ordered by item id.
+    pub fn watch_progress_for_member(&self, member: &[u8]) -> Result<Vec<WatchProgressRecord>> {
+        self.watch_progress_project_pending()?;
+        let mut stmt = self.conn.prepare("SELECT actor_member_pubkey, item_id, position_seconds, watched, updated_at, actor_device_pubkey, envelope_digest, payload FROM watch_progress WHERE actor_member_pubkey = ? ORDER BY item_id ASC")?;
+        let rows = stmt.query_map(params![member], watch_progress_from_row)?;
+        let mut out = Vec::new();
+        for r in rows { out.push(r?); }
+        Ok(out)
+    }
+
     // -- household config (Phase D1) ------------------------
 
     /// Create the household-config table if needed.
@@ -4581,6 +4768,8 @@ fn blob_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<BlobRecord> {
     if digest_blob.len() == GOSSIP_SEEN_DIGEST_SIZE {
         envelope_digest.copy_from_slice(&digest_blob);
     }
+    let payload: Vec<u8> = row.get(12)?;
+    let library = BlobAnnouncement::decode(payload.as_slice()).map(|a| a.library).unwrap_or(false);
     Ok(BlobRecord {
         blob_id: row.get(0)?,
         size: row.get::<_, i64>(1)? as u64,
@@ -4594,7 +4783,36 @@ fn blob_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<BlobRecord> {
         updated_at: row.get::<_, i64>(9)? as u64,
         deleted: row.get::<_, i64>(10)? != 0,
         envelope_digest,
-        payload: row.get(12)?,
+        payload,
+        library,
+    })
+}
+
+fn watch_item_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<WatchItemRecord> {
+    let digest_blob: Vec<u8> = row.get(15)?;
+    let mut envelope_digest = [0u8; GOSSIP_SEEN_DIGEST_SIZE];
+    if digest_blob.len() == GOSSIP_SEEN_DIGEST_SIZE { envelope_digest.copy_from_slice(&digest_blob); }
+    Ok(WatchItemRecord {
+        item_id: row.get(0)?, title: row.get(1)?, kind: row.get(2)?, show_title: row.get(3)?,
+        season: row.get::<_, i64>(4)? as u32, episode: row.get::<_, i64>(5)? as u32,
+        runtime_seconds: row.get::<_, i64>(6)? as u64, media_blob_id: row.get(7)?,
+        poster_blob_id: row.get::<_, Option<Vec<u8>>>(8)?.unwrap_or_default(),
+        format: row.get(9)?, added_by_member_pubkey: row.get(10)?,
+        added_by_device_pubkey: row.get(11)?, created_at: row.get::<_, i64>(12)? as u64,
+        updated_at: row.get::<_, i64>(13)? as u64, deleted: row.get::<_, i64>(14)? != 0,
+        envelope_digest, payload: row.get(16)?,
+    })
+}
+
+fn watch_progress_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<WatchProgressRecord> {
+    let digest_blob: Vec<u8> = row.get(6)?;
+    let mut envelope_digest = [0u8; GOSSIP_SEEN_DIGEST_SIZE];
+    if digest_blob.len() == GOSSIP_SEEN_DIGEST_SIZE { envelope_digest.copy_from_slice(&digest_blob); }
+    Ok(WatchProgressRecord {
+        actor_member_pubkey: row.get(0)?, item_id: row.get(1)?,
+        position_seconds: row.get::<_, i64>(2)? as u64, watched: row.get::<_, i64>(3)? != 0,
+        updated_at: row.get::<_, i64>(4)? as u64, actor_device_pubkey: row.get(5)?,
+        envelope_digest, payload: row.get(7)?,
     })
 }
 

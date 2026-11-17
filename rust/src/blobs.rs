@@ -215,6 +215,7 @@ fn verify_digest_signature(
 ///     wrapped_key u32 LE length prefix + bytes
 /// 14. `actor_member_pubkey` — raw 32 bytes
 /// 15. `actor_device_pubkey` — raw 32 bytes
+/// 16. `library` — one byte, 0 or 1 (Watch library mode)
 ///
 /// Variable-length fields are length-prefixed so field
 /// boundaries can never blur (the `reaction_digest` rule).
@@ -246,6 +247,7 @@ pub fn blob_digest(announcement: &BlobAnnouncement) -> [u8; 32] {
     }
     hasher.update(&announcement.actor_member_pubkey);
     hasher.update(&announcement.actor_device_pubkey);
+    hasher.update([announcement.library as u8]);
     hasher.finalize().into()
 }
 
@@ -392,7 +394,20 @@ fn verify_blob_envelope_inner(
     if !record.session_id.is_empty() && record.session_id.len() != SESSION_ID_SIZE {
         return Err(malformed("session_id is neither empty nor 16 bytes"));
     }
-    if !record.deleted {
+    if record.library {
+        // Watch library mode: the blob content IS the raw
+        // file bytes, readable on the family's own box. No
+        // key wraps and no session reference are carried (or
+        // allowed); this relaxes nothing for encrypted blobs,
+        // whose live announcements still require wraps or a
+        // session below.
+        if !record.key_wraps.is_empty() {
+            return Err(malformed("library blob announcement must not carry key wraps"));
+        }
+        if !record.group_id.is_empty() || !record.session_id.is_empty() {
+            return Err(malformed("library blob announcement must not name a group/session"));
+        }
+    } else if !record.deleted {
         // Key distribution: per-recipient wraps, or a
         // group-session reference. A live announcement with
         // neither gives recipients no way to get the key.
@@ -703,6 +718,7 @@ mod tests {
             signature: Vec::new(),
             actor_member_pubkey: Vec::new(),
             actor_device_pubkey: Vec::new(),
+            library: false,
         }
     }
 
@@ -786,6 +802,32 @@ mod tests {
         assert_eq!(sweep_tombstoned_blobs(&store, &dir).unwrap(), 1);
         assert!(!blob_has_bytes(&dir, &blob_id));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn library_announcement_needs_no_wraps_but_encrypted_still_does() {
+        let store = test_store();
+        let alice = make_member(&store, "Alice");
+        // Library mode: no wraps, no session — verifies.
+        let mut record = base_announcement(&alice, b"raw mp4 bytes", 1_700_000_100);
+        record.library = true;
+        record.key_wraps = Vec::new();
+        record.kind = "library".to_string();
+        let envelope = build_blob_envelope(&alice, "phone", &record).unwrap();
+        let verified = verify_blob_envelope(&store, &envelope, 1_700_000_200).unwrap();
+        assert!(verified.library);
+        assert!(verified.key_wraps.is_empty());
+        // The same shape without the library flag is refused:
+        // encrypted blobs keep the D1 key-distribution check.
+        let mut enc = base_announcement(&alice, b"raw mp4 bytes", 1_700_000_100);
+        enc.key_wraps = Vec::new();
+        let env2 = build_blob_envelope(&alice, "phone", &enc).unwrap();
+        assert!(verify_blob_envelope(&store, &env2, 1_700_000_200).is_err());
+        // Library mode carrying wraps is refused.
+        let mut bad = base_announcement(&alice, b"raw mp4 bytes", 1_700_000_100);
+        bad.library = true;
+        let env3 = build_blob_envelope(&alice, "phone", &bad).unwrap();
+        assert!(verify_blob_envelope(&store, &env3, 1_700_000_200).is_err());
     }
 
     #[test]

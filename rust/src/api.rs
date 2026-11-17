@@ -525,6 +525,10 @@ pub enum Route {
     Blob { blob_id: String },
     /// `GET|POST /household/config` — enabled Apps (Phase D1).
     HouseholdConfig,
+    /// `GET /watch/items` — Watch library listing.
+    WatchItems,
+    /// `GET /watch/progress` — own Watch resume progress.
+    WatchProgress,
     /// No route matched: C replies 404.
     NotFound,
 }
@@ -561,6 +565,8 @@ pub fn route(path: &str) -> Route {
         "/reactions" => Route::Reactions,
         "/locations" => Route::Locations,
         "/household/config" => Route::HouseholdConfig,
+        "/watch/items" => Route::WatchItems,
+        "/watch/progress" => Route::WatchProgress,
         _ => {
             if let Some(rest) = path.strip_prefix("/blobs/") {
                 if !rest.is_empty() && !rest.contains('/') {
@@ -633,6 +639,7 @@ fn allowed_methods_for(path: &str) -> &'static str {
         "/reactions" => "GET, OPTIONS",
         "/locations" => "GET, OPTIONS",
         "/household/config" => "GET, POST, OPTIONS",
+        "/watch/items" | "/watch/progress" => "GET, OPTIONS",
         _ if path.starts_with("/blobs/") => "GET, PUT, OPTIONS",
         _ if path.starts_with("/events/") => "GET, POST, PUT, DELETE, OPTIONS",
         "/content/recent" => "GET, OPTIONS",
@@ -772,6 +779,8 @@ fn reason_phrase(status: u16) -> &'static str {
     match status {
         200 => "OK",
         202 => "Accepted",
+        206 => "Partial Content",
+        416 => "Range Not Satisfiable",
         400 => "Bad Request",
         401 => "Unauthorized",
         403 => "Forbidden",
@@ -1104,6 +1113,14 @@ pub fn handle_request(state: &ApiState, request: &Request) -> Response {
         Route::HouseholdConfig => match request.method.as_str() {
             "GET" => handle_household_config_get(state, request),
             "POST" => handle_household_config_set(state, request),
+            _ => Response::json_error(405, "Method Not Allowed"),
+        },
+        Route::WatchItems => match request.method.as_str() {
+            "GET" => handle_watch_items(state, request),
+            _ => Response::json_error(405, "Method Not Allowed"),
+        },
+        Route::WatchProgress => match request.method.as_str() {
+            "GET" => handle_watch_progress(state, request),
             _ => Response::json_error(405, "Method Not Allowed"),
         },
         Route::NotFound => Response::json_error(404, "Not Found"),
@@ -3290,6 +3307,8 @@ fn handle_content_submit(state: &ApiState, request: &Request) -> Response {
     let mut reaction_submit: Option<MessageReaction> = None;
     let mut location_submit: Option<MemberLocation> = None;
     let mut blob_submit: Option<BlobAnnouncement> = None;
+    let mut watch_item_submit: Option<crate::proto::WatchLibraryItem> = None;
+    let mut watch_progress_submit: Option<crate::proto::WatchProgress> = None;
     let share_audit: Option<(GroupKeyShare, [u8; PUBKEY_SIZE], [u8; PUBKEY_SIZE], [u8; PUBKEY_SIZE], [u8; PUBKEY_SIZE])> = {
         let store = state.store.lock().unwrap();
         match content_type {
@@ -3501,6 +3520,46 @@ fn handle_content_submit(state: &ApiState, request: &Request) -> Response {
                 blob_submit = Some(blob);
                 None
             }
+            crate::watch::CONTENT_WATCH_LIBRARY_ITEM => {
+                let item = match crate::watch::verify_watch_item_envelope(&store, &envelope, now) {
+                    Ok(i) => i,
+                    Err(e) => {
+                        content_reject("submit watch item", &format!("watch item rejected: {e}"));
+                        return Response::json_error(403, &format!("Watch item rejected: {e}"));
+                    }
+                };
+                if item.actor_member_pubkey != requester.as_slice() {
+                    content_reject("submit watch item", "item actor is not the requester");
+                    return Response::json_error(403, "Watch item actor must be the requesting member");
+                }
+                // Byte-level hold check (announcement check is in
+                // verify): creation refuses media not yet uploaded.
+                if !item.deleted {
+                    let mut mid = [0u8; 32];
+                    mid.copy_from_slice(&item.media_blob_id);
+                    if !crate::blobs::blob_has_bytes(&state.blob_dir, &mid) {
+                        content_reject("submit watch item", &format!("media blob {} bytes not held", hex_encode(&mid)));
+                        return Response::json_error(400, "Media blob is not held by this node");
+                    }
+                }
+                watch_item_submit = Some(item);
+                None
+            }
+            crate::watch::CONTENT_WATCH_PROGRESS => {
+                let progress = match crate::watch::verify_watch_progress_envelope(&store, &envelope, now) {
+                    Ok(p) => p,
+                    Err(e) => {
+                        content_reject("submit watch progress", &format!("watch progress rejected: {e}"));
+                        return Response::json_error(403, &format!("Watch progress rejected: {e}"));
+                    }
+                };
+                if progress.actor_member_pubkey != requester.as_slice() {
+                    content_reject("submit watch progress", "progress actor is not the requester");
+                    return Response::json_error(403, "Watch progress actor must be the requesting member");
+                }
+                watch_progress_submit = Some(progress);
+                None
+            }
             other => {
                 content_reject(
                     "submit",
@@ -3561,6 +3620,12 @@ fn handle_content_submit(state: &ApiState, request: &Request) -> Response {
         }
         if blob_submit.is_some() {
             let _ = store.blobs_project_pending();
+        }
+        if watch_item_submit.is_some() {
+            let _ = store.watch_items_project_pending();
+        }
+        if watch_progress_submit.is_some() {
+            let _ = store.watch_progress_project_pending();
         }
     }
     // A blob tombstone reclaims the out-of-band bytes at once
@@ -3749,13 +3814,19 @@ fn handle_blob_get(state: &ApiState, request: &Request, blob_id_hex: &str) -> Re
             return Response::json_error(404, "Blob not found");
         }
     }
+    // Library media gets its declared format's Content-Type;
+    // everything else stays application/octet-stream.
+    let content_type = {
+        let store = state.store.lock().unwrap();
+        match store.watch_item_by_blob(&blob_id) {
+            Ok(Some(item)) if item.media_blob_id == blob_id => {
+                crate::watch::format_content_type(&item.format).to_string()
+            }
+            _ => "application/octet-stream".to_string(),
+        }
+    };
     match crate::blobs::blob_read_bytes(&state.blob_dir, &blob_id) {
-        Ok(Some(bytes)) => Response {
-            status: 200,
-            content_type: Some("application/octet-stream".to_string()),
-            body: bytes,
-            extra_headers: Vec::new(),
-        },
+        Ok(Some(bytes)) => blob_bytes_response(bytes, &content_type, request.header("Range")),
         Ok(None) => {
             blobs_reject(
                 "get",
@@ -3767,6 +3838,121 @@ fn handle_blob_get(state: &ApiState, request: &Request, blob_id_hex: &str) -> Re
             blobs_reject("get", &format!("blob {blob_id_hex}: {e}"));
             Response::json_error(500, "Blob storage failed")
         }
+    }
+}
+
+/// Parsed single-range outcome against a body length.
+#[derive(Debug, PartialEq, Eq)]
+enum RangeOutcome {
+    /// No/invalid Range header: serve the full body (RFC 9110
+    /// allows ignoring an invalid range).
+    Full,
+    Partial(u64, u64),
+    Unsatisfiable,
+}
+
+fn parse_range(header: Option<&str>, len: u64) -> RangeOutcome {
+    let Some(header) = header else { return RangeOutcome::Full };
+    let Some(spec) = header.trim().strip_prefix("bytes=") else { return RangeOutcome::Full };
+    if spec.contains(',') { return RangeOutcome::Full; }
+    let Some((start_s, end_s)) = spec.split_once('-') else { return RangeOutcome::Full };
+    if start_s.is_empty() {
+        // Suffix form: last N bytes.
+        let Ok(n) = end_s.parse::<u64>() else { return RangeOutcome::Full };
+        if n == 0 || len == 0 { return RangeOutcome::Unsatisfiable; }
+        if n >= len { return RangeOutcome::Partial(0, len - 1); }
+        return RangeOutcome::Partial(len - n, len - 1);
+    }
+    let Ok(start) = start_s.parse::<u64>() else { return RangeOutcome::Full };
+    if start >= len { return RangeOutcome::Unsatisfiable; }
+    if end_s.is_empty() { return RangeOutcome::Partial(start, len - 1); }
+    let Ok(end) = end_s.parse::<u64>() else { return RangeOutcome::Full };
+    if end < start { return RangeOutcome::Full; }
+    RangeOutcome::Partial(start, end.min(len - 1))
+}
+
+fn blob_bytes_response(bytes: Vec<u8>, content_type: &str, range: Option<&str>) -> Response {
+    let len = bytes.len() as u64;
+    match parse_range(range, len) {
+        RangeOutcome::Partial(s, e) => Response {
+            status: 206,
+            content_type: Some(content_type.to_string()),
+            body: bytes[s as usize..=e as usize].to_vec(),
+            extra_headers: vec![
+                ("Accept-Ranges".to_string(), "bytes".to_string()),
+                ("Content-Range".to_string(), format!("bytes {s}-{e}/{len}")),
+            ],
+        },
+        RangeOutcome::Unsatisfiable => Response {
+            status: 416,
+            content_type: None,
+            body: Vec::new(),
+            extra_headers: vec![
+                ("Accept-Ranges".to_string(), "bytes".to_string()),
+                ("Content-Range".to_string(), format!("bytes */{len}")),
+            ],
+        },
+        RangeOutcome::Full => Response {
+            status: 200,
+            content_type: Some(content_type.to_string()),
+            body: bytes,
+            extra_headers: vec![("Accept-Ranges".to_string(), "bytes".to_string())],
+        },
+    }
+}
+
+fn watch_reject(context: &str, reason: &str) {
+    eprintln!("api watch: rejected {context}: {reason}");
+}
+
+/// `GET /watch/items` — current (non-tombstoned) library
+/// items with all metadata, for any enrolled member.
+fn handle_watch_items(state: &ApiState, request: &Request) -> Response {
+    if let Err(r) = authenticate_enrolled(state, request, "watch items") { return r; }
+    let records = { let store = state.store.lock().unwrap(); store.watch_items_list(false) };
+    match records {
+        Ok(records) => {
+            let items: Vec<serde_json::Value> = records.iter().map(|i| json!({
+                "item_id": hex_encode(&i.item_id),
+                "title": i.title,
+                "kind": i.kind,
+                "show_title": i.show_title,
+                "season": i.season,
+                "episode": i.episode,
+                "runtime_seconds": i.runtime_seconds,
+                "media_blob_id": hex_encode(&i.media_blob_id),
+                "poster_blob_id": hex_encode(&i.poster_blob_id),
+                "format": i.format,
+                "added_by_member_pubkey": hex_encode(&i.added_by_member_pubkey),
+                "added_by_device_pubkey": hex_encode(&i.added_by_device_pubkey),
+                "created_at": i.created_at,
+                "updated_at": i.updated_at,
+            })).collect();
+            let count = items.len();
+            Response::json(200, json!({ "items": items, "count": count }).to_string())
+        }
+        Err(_) => { watch_reject("items", "store error"); Response::json_error(500, "Store error") }
+    }
+}
+
+/// `GET /watch/progress` — ONLY the authenticated member's
+/// own progress rows.
+fn handle_watch_progress(state: &ApiState, request: &Request) -> Response {
+    let requester = match authenticate_enrolled(state, request, "watch progress") { Ok(k) => k, Err(r) => return r };
+    let records = { let store = state.store.lock().unwrap(); store.watch_progress_for_member(&requester) };
+    match records {
+        Ok(records) => {
+            let progress: Vec<serde_json::Value> = records.iter().map(|p| json!({
+                "item_id": hex_encode(&p.item_id),
+                "member_pubkey": hex_encode(&p.actor_member_pubkey),
+                "position_seconds": p.position_seconds,
+                "watched": p.watched,
+                "updated_at": p.updated_at,
+            })).collect();
+            let count = progress.len();
+            Response::json(200, json!({ "progress": progress, "count": count }).to_string())
+        }
+        Err(_) => { watch_reject("progress", "store error"); Response::json_error(500, "Store error") }
     }
 }
 
@@ -8268,6 +8454,7 @@ mod tests {
             signature: Vec::new(),
             actor_member_pubkey: Vec::new(),
             actor_device_pubkey: Vec::new(),
+            library: false,
         }
     }
 
@@ -8460,6 +8647,243 @@ mod tests {
         tomb2.key_wraps = Vec::new();
         assert_eq!(submit_blob(&state, &parent, &tomb2).status, 202);
         assert!(!crate::blobs::blob_has_bytes(&state.blob_dir, &record2.blob_id));
+        let _ = std::fs::remove_dir_all(&state.blob_dir);
+    }
+
+    // -- Watch library (server half) ------------------------
+
+    fn library_announcement(sender: &GroupTestMember, bytes: &[u8], at: u64) -> BlobAnnouncement {
+        let blob_id: [u8; 32] = Sha256::digest(bytes).into();
+        BlobAnnouncement {
+            blob_id: blob_id.to_vec(), size: bytes.len() as u64, kind: "library".to_string(),
+            filename: "movie.mp4".to_string(), sender_member_pubkey: sender.member_pk.to_vec(),
+            sender_device_pubkey: sender.device_pk.to_vec(), created_at: at, updated_at: at,
+            deleted: false, group_id: Vec::new(), session_id: Vec::new(), key_wraps: Vec::new(),
+            signature: Vec::new(), actor_member_pubkey: Vec::new(), actor_device_pubkey: Vec::new(),
+            library: true,
+        }
+    }
+
+    fn sample_watch_item(media: Vec<u8>, at: u64) -> crate::proto::WatchLibraryItem {
+        crate::proto::WatchLibraryItem {
+            item_id: vec![7u8; 16], title: "Test Movie".to_string(), kind: "movie".to_string(),
+            show_title: String::new(), season: 0, episode: 0, runtime_seconds: 3600,
+            media_blob_id: media, poster_blob_id: Vec::new(), format: "mp4".to_string(),
+            added_by_member_pubkey: Vec::new(), added_by_device_pubkey: Vec::new(),
+            created_at: at, updated_at: at, deleted: false, signature: Vec::new(),
+            actor_member_pubkey: Vec::new(), actor_device_pubkey: Vec::new(),
+        }
+    }
+
+    fn get_range(state: &ApiState, member: &GroupTestMember, blob_id_hex: &str, range: Option<&str>) -> Response {
+        let path = format!("/blobs/{blob_id_hex}");
+        let mut req = signed_get(member, &path, "");
+        if let Some(r) = range { req.headers.insert("range".to_string(), r.to_string()); }
+        handle_request(state, &req)
+    }
+
+    fn header_of(resp: &Response, name: &str) -> String {
+        resp.extra_headers.iter().find(|(n, _)| n == name).map(|(_, v)| v.clone()).unwrap_or_default()
+    }
+
+    /// Uploads a library file + item as `parent`; returns (file, blob_hex).
+    fn seed_watch_item(state: &ApiState, parent: &GroupTestMember, file: Vec<u8>, now: u64) -> String {
+        let rec = library_announcement(parent, &file, now);
+        let blob_hex = hex_encode(&rec.blob_id);
+        assert_eq!(submit_blob(state, parent, &rec).status, 202, "announce");
+        assert_eq!(put_blob(state, parent, &blob_hex, &file).status, 200, "put");
+        let env = crate::watch::build_watch_item_envelope(&parent.ks, "phone", &sample_watch_item(rec.blob_id.clone(), now)).unwrap();
+        let resp = submit_content(state, parent, &env);
+        assert_eq!(resp.status, 202, "item submit: {}", String::from_utf8_lossy(&resp.body));
+        blob_hex
+    }
+
+    #[test]
+    fn watch_content_types_and_routes_pin() {
+        assert_eq!(crate::watch::CONTENT_WATCH_LIBRARY_ITEM, 166);
+        assert_eq!(crate::watch::CONTENT_WATCH_PROGRESS, 167);
+        assert_eq!(route("/watch/items"), Route::WatchItems);
+        assert_eq!(route("/watch/progress"), Route::WatchProgress);
+    }
+
+    #[test]
+    fn watch_item_create_list_tombstone_and_range_forms() {
+        let (state, parent, child) = blob_state("watch-range");
+        let now = now_epoch();
+        let file: Vec<u8> = (0u8..100).collect();
+        let blob_hex = seed_watch_item(&state, &parent, file.clone(), now);
+
+        // Listing: visible to another enrolled member, all fields.
+        let resp = handle_request(&state, &signed_get(&child, "/watch/items", ""));
+        assert_eq!(resp.status, 200);
+        let v: serde_json::Value = serde_json::from_slice(&resp.body).unwrap();
+        assert_eq!(v["count"], 1, "items: {v}");
+        assert_eq!(v["items"][0]["item_id"], hex_encode(&[7u8; 16]));
+        assert_eq!(v["items"][0]["title"], "Test Movie");
+        assert_eq!(v["items"][0]["kind"], "movie");
+        assert_eq!(v["items"][0]["show_title"], "");
+        assert_eq!(v["items"][0]["season"], 0);
+        assert_eq!(v["items"][0]["episode"], 0);
+        assert_eq!(v["items"][0]["runtime_seconds"], 3600);
+        assert_eq!(v["items"][0]["media_blob_id"], blob_hex);
+        assert_eq!(v["items"][0]["poster_blob_id"], "");
+        assert_eq!(v["items"][0]["format"], "mp4");
+        assert_eq!(v["items"][0]["added_by_member_pubkey"], hex_encode(&parent.member_pk));
+        assert_eq!(v["items"][0]["added_by_device_pubkey"], hex_encode(&parent.device_pk));
+        assert_eq!(v["items"][0]["created_at"], now);
+        // Unauthenticated listing refused.
+        assert_eq!(handle_request(&state, &bare_request("GET", "/watch/items")).status, 401);
+
+        // Full GET: correct Content-Type + Accept-Ranges, byte-exact.
+        let full = get_range(&state, &child, &blob_hex, None);
+        assert_eq!(full.status, 200);
+        assert_eq!(full.body, file);
+        assert_eq!(full.content_type.as_deref(), Some("video/mp4"));
+        assert_eq!(header_of(&full, "Accept-Ranges"), "bytes");
+
+        // Prefix range bytes=0-9
+        let r = get_range(&state, &child, &blob_hex, Some("bytes=0-9"));
+        assert_eq!(r.status, 206); assert_eq!(r.body, file[0..10].to_vec());
+        assert_eq!(header_of(&r, "Content-Range"), "bytes 0-9/100");
+        assert_eq!(header_of(&r, "Accept-Ranges"), "bytes");
+        assert_eq!(r.content_type.as_deref(), Some("video/mp4"));
+        // Open-ended bytes=90-
+        let r = get_range(&state, &child, &blob_hex, Some("bytes=90-"));
+        assert_eq!(r.status, 206); assert_eq!(r.body, file[90..].to_vec());
+        assert_eq!(header_of(&r, "Content-Range"), "bytes 90-99/100");
+        // Suffix bytes=-10
+        let r = get_range(&state, &child, &blob_hex, Some("bytes=-10"));
+        assert_eq!(r.status, 206); assert_eq!(r.body, file[90..].to_vec());
+        assert_eq!(header_of(&r, "Content-Range"), "bytes 90-99/100");
+        // Suffix larger than file clamps to whole file.
+        let r = get_range(&state, &child, &blob_hex, Some("bytes=-1000"));
+        assert_eq!(r.status, 206); assert_eq!(r.body, file);
+        assert_eq!(header_of(&r, "Content-Range"), "bytes 0-99/100");
+        // End beyond EOF clamps.
+        let r = get_range(&state, &child, &blob_hex, Some("bytes=95-999"));
+        assert_eq!(r.status, 206); assert_eq!(r.body, file[95..].to_vec());
+        assert_eq!(header_of(&r, "Content-Range"), "bytes 95-99/100");
+        // Unsatisfiable: start at EOF and zero suffix -> 416.
+        let r = get_range(&state, &child, &blob_hex, Some("bytes=100-"));
+        assert_eq!(r.status, 416); assert_eq!(header_of(&r, "Content-Range"), "bytes */100");
+        let r = get_range(&state, &child, &blob_hex, Some("bytes=-0"));
+        assert_eq!(r.status, 416); assert_eq!(header_of(&r, "Content-Range"), "bytes */100");
+        // Invalid forms are ignored: full 200.
+        for bad in ["bytes=abc", "items=0-9", "bytes=50-10", "bytes=0-1,5-6", "bytes="] {
+            let r = get_range(&state, &child, &blob_hex, Some(bad));
+            assert_eq!(r.status, 200, "range {bad}");
+            assert_eq!(r.body, file, "range {bad}");
+        }
+
+        // Tombstone leaves the listing.
+        let mut tomb = sample_watch_item(hex_decode(&blob_hex).unwrap(), now + 20);
+        tomb.deleted = true;
+        tomb.added_by_member_pubkey = parent.member_pk.to_vec();
+        tomb.added_by_device_pubkey = parent.device_pk.to_vec();
+        let env = crate::watch::build_watch_item_envelope(&parent.ks, "phone", &tomb).unwrap();
+        assert_eq!(submit_content(&state, &parent, &env).status, 202);
+        let resp = handle_request(&state, &signed_get(&child, "/watch/items", ""));
+        let v: serde_json::Value = serde_json::from_slice(&resp.body).unwrap();
+        assert_eq!(v["count"], 0, "after tombstone: {v}");
+        let _ = std::fs::remove_dir_all(&state.blob_dir);
+    }
+
+    #[test]
+    fn watch_item_refused_when_media_missing() {
+        let (state, parent, _child) = blob_state("watch-missing");
+        let now = now_epoch();
+        // No announcement at all -> refused.
+        let env = crate::watch::build_watch_item_envelope(&parent.ks, "phone", &sample_watch_item(vec![9u8; 32], now)).unwrap();
+        let resp = submit_content(&state, &parent, &env);
+        assert_eq!(resp.status, 403, "no announcement: {}", String::from_utf8_lossy(&resp.body));
+        // Announced but bytes not uploaded -> refused.
+        let file = b"announced only";
+        let rec = library_announcement(&parent, file, now);
+        assert_eq!(submit_blob(&state, &parent, &rec).status, 202);
+        let env = crate::watch::build_watch_item_envelope(&parent.ks, "phone", &sample_watch_item(rec.blob_id.clone(), now)).unwrap();
+        let resp = submit_content(&state, &parent, &env);
+        assert_eq!(resp.status, 400, "not uploaded: {}", String::from_utf8_lossy(&resp.body));
+        let resp = handle_request(&state, &signed_get(&parent, "/watch/items", ""));
+        let v: serde_json::Value = serde_json::from_slice(&resp.body).unwrap();
+        assert_eq!(v["count"], 0);
+        let _ = std::fs::remove_dir_all(&state.blob_dir);
+    }
+
+    #[test]
+    fn watch_progress_supersede_and_isolation() {
+        let (state, parent, child) = blob_state("watch-progress");
+        let now = now_epoch();
+        let file: Vec<u8> = (0u8..50).collect();
+        seed_watch_item(&state, &parent, file, now);
+        let mk = |pos: u64, watched: bool, at: u64| crate::proto::WatchProgress {
+            item_id: vec![7u8; 16], position_seconds: pos, watched, updated_at: at,
+            actor_member_pubkey: Vec::new(), actor_device_pubkey: Vec::new(), signature: Vec::new(),
+        };
+        let submit_prog = |member: &GroupTestMember, p: &crate::proto::WatchProgress| {
+            let env = crate::watch::build_watch_progress_envelope(&member.ks, "phone", p).unwrap();
+            submit_content(&state, member, &env)
+        };
+        assert_eq!(submit_prog(&parent, &mk(10, false, now + 1)).status, 202);
+        assert_eq!(submit_prog(&child, &mk(20, false, now + 1)).status, 202);
+        // Supersede: parent's newer position wins.
+        assert_eq!(submit_prog(&parent, &mk(42, true, now + 5)).status, 202);
+        // Stale update refused.
+        assert_eq!(submit_prog(&parent, &mk(11, false, now + 2)).status, 403);
+
+        let resp = handle_request(&state, &signed_get(&parent, "/watch/progress", ""));
+        let v: serde_json::Value = serde_json::from_slice(&resp.body).unwrap();
+        assert_eq!(v["count"], 1, "parent progress: {v}");
+        assert_eq!(v["progress"][0]["item_id"], hex_encode(&[7u8; 16]));
+        assert_eq!(v["progress"][0]["position_seconds"], 42);
+        assert_eq!(v["progress"][0]["watched"], true);
+        assert_eq!(v["progress"][0]["member_pubkey"], hex_encode(&parent.member_pk));
+        // Child sees only their own row, never the parent's.
+        let resp = handle_request(&state, &signed_get(&child, "/watch/progress", ""));
+        let v: serde_json::Value = serde_json::from_slice(&resp.body).unwrap();
+        assert_eq!(v["count"], 1, "child progress: {v}");
+        assert_eq!(v["progress"][0]["position_seconds"], 20);
+        assert_eq!(v["progress"][0]["member_pubkey"], hex_encode(&child.member_pk));
+        let _ = std::fs::remove_dir_all(&state.blob_dir);
+    }
+
+    #[test]
+    fn watch_bad_signatures_refused() {
+        let (state, parent, _child) = blob_state("watch-badsig");
+        let now = now_epoch();
+        let file: Vec<u8> = (0u8..50).collect();
+        let blob_hex = seed_watch_item(&state, &parent, file, now);
+        let _ = blob_hex;
+        let resign = |member: &GroupTestMember, env: &mut Envelope| {
+            env.signature = Vec::new();
+            let d = validation::compute_envelope_signing_digest(env).unwrap();
+            env.signature = device_signing(member).sign(&d).to_bytes().to_vec();
+        };
+        // Item: record signature corrupted, envelope re-signed -> 403
+        // (record-signature check precedes the media-hold check).
+        let mut item2 = sample_watch_item(hex_decode(&blob_hex).unwrap(), now);
+        item2.item_id = vec![8u8; 16];
+        let mut env = crate::watch::build_watch_item_envelope(&parent.ks, "phone", &item2).unwrap();
+        let mut rec = crate::proto::WatchLibraryItem::decode(env.payload_ciphertext.as_slice()).unwrap();
+        rec.signature[0] ^= 0xFF;
+        env.payload_ciphertext = rec.encode_to_vec();
+        resign(&parent, &mut env);
+        let resp = submit_content(&state, &parent, &env);
+        assert_eq!(resp.status, 403, "forged item: {}", String::from_utf8_lossy(&resp.body));
+        // Progress: bad record signature -> 403 specifically (no other check precedes it).
+        let p = crate::proto::WatchProgress { item_id: vec![7u8; 16], position_seconds: 5, watched: false, updated_at: now + 1, actor_member_pubkey: Vec::new(), actor_device_pubkey: Vec::new(), signature: Vec::new() };
+        let mut env = crate::watch::build_watch_progress_envelope(&parent.ks, "phone", &p).unwrap();
+        let mut rec = crate::proto::WatchProgress::decode(env.payload_ciphertext.as_slice()).unwrap();
+        rec.signature[0] ^= 0xFF;
+        env.payload_ciphertext = rec.encode_to_vec();
+        resign(&parent, &mut env);
+        let resp = submit_content(&state, &parent, &env);
+        assert_eq!(resp.status, 403, "forged progress: {}", String::from_utf8_lossy(&resp.body));
+        // Progress submitted under another member's auth -> 403.
+        let p2 = crate::proto::WatchProgress { item_id: vec![7u8; 16], position_seconds: 6, watched: false, updated_at: now + 2, actor_member_pubkey: Vec::new(), actor_device_pubkey: Vec::new(), signature: Vec::new() };
+        let env = crate::watch::build_watch_progress_envelope(&parent.ks, "phone", &p2).unwrap();
+        let resp = submit_content(&state, &_child, &env);
+        // _child is a different enrolled member; actor != requester.
+        assert_eq!(resp.status, 403);
         let _ = std::fs::remove_dir_all(&state.blob_dir);
     }
 

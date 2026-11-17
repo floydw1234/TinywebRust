@@ -816,3 +816,113 @@ Authenticated; non-parents get `403`. Body:
 
 Success is `200` with the stored list, which later
 `GET /household/config` calls return verbatim.
+
+## Watch library (family video library, server half)
+
+No transcoding anywhere: what the box stores is exactly what
+it serves, byte for byte. Library media is stored as the raw
+file bytes (a library blob's content IS the file, e.g. the
+MP4), readable on the family's own box. The five-format rule
+(MP4 H.264+AAC faststart, MP3, M4A, JPEG, PNG) is a conversion
+target enforced by the adding client at add time; the server
+records the declared format and serves bytes without
+inspecting media formats. V1: every enrolled member sees the
+whole library.
+
+### Library media upload
+
+Reuse the blob machinery with a library announcement:
+`BlobAnnouncement` (content type 165) with `library = true`
+(field 16). A library announcement carries no key wraps and
+no group/session reference (and must not); encrypted
+chat/file announcements are unchanged and still require wraps
+or a session. Upload the raw file bytes with
+`PUT /blobs/:id` where `id = SHA-256(file bytes)`; the usual
+hash/size checks apply. Then create the library item (below);
+creation is refused when the node does not hold the media
+blob (no live announcement, or bytes not yet uploaded).
+
+### Library item (content type 166)
+
+`CONTENT_WATCH_LIBRARY_ITEM = 166`, payload message
+`WatchLibraryItem` (`content.proto`), carried in the clear in
+its envelope (signed, not payload-encrypted). Submit with
+`POST /content/submit`. Fields: `item_id` (16-byte stable id,
+hex in JSON), `title`, `kind` (`movie`|`episode`),
+`show_title` (empty for movies), `season`/`episode` (0 for
+movies), `runtime_seconds`, `media_blob_id` (32-byte blob id,
+hex), `poster_blob_id` (32 bytes or empty), `format`
+(declared, e.g. `mp4`), `added_by_member_pubkey` /
+`added_by_device_pubkey`, `created_at`, `updated_at` (version
+clock), `deleted` (tombstone), `signature`, and
+`actor_member_pubkey` / `actor_device_pubkey` (issuer of this
+version; must be the adder). Newest `updated_at` per item
+wins; a tombstoned item leaves the listing.
+
+Digest: `SHA256("TWWATCH\0" || item_id raw || title lp ||
+kind lp || show_title lp || season u32LE || episode u32LE ||
+runtime_seconds u64LE || media_blob_id raw || poster_blob_id
+raw || format lp || added_by_member raw || added_by_device
+raw || created_at u64LE || updated_at u64LE || deleted byte ||
+actor_member raw || actor_device raw)`, where `lp` is a
+u32LE length prefix plus bytes. Signed by the actor device.
+
+### GET /watch/items
+
+Enrolled members only. Returns current (non-tombstoned)
+items ordered by `created_at`, then `item_id`:
+
+```json
+{"items": [{"item_id": "…", "title": "…", "kind": "movie",
+"show_title": "", "season": 0, "episode": 0,
+"runtime_seconds": 3600, "media_blob_id": "…",
+"poster_blob_id": "", "format": "mp4",
+"added_by_member_pubkey": "…", "added_by_device_pubkey": "…",
+"created_at": 1700000000, "updated_at": 1700000000}],
+"count": 1}
+```
+
+All ids/pubkeys are lowercase hex; `poster_blob_id` is `""`
+when the item has no poster.
+
+### Range streaming: GET /blobs/:id
+
+`GET /blobs/:id` supports HTTP `Range` for library media (and
+in fact all blobs). A satisfiable single range returns `206`
+with `Content-Range: bytes <s>-<e>/<len>` and
+`Accept-Ranges: bytes` (prefix `bytes=0-99`, open-ended
+`bytes=100-`, and suffix `bytes=-100` forms; ends clamp to the
+file). An unsatisfiable range returns `416` with
+`Content-Range: bytes */<len>`. An invalid or multi-range
+header is ignored and the full body is returned with `200`.
+Every success includes `Accept-Ranges: bytes`. For library
+media the `Content-Type` comes from the item's declared
+format: `mp4`→`video/mp4`, `mp3`→`audio/mpeg`,
+`m4a`→`audio/mp4`, `jpeg`→`image/jpeg`, `png`→`image/png`;
+other blobs stay `application/octet-stream`.
+
+### Resume progress (content type 167)
+
+`CONTENT_WATCH_PROGRESS = 167`, payload message
+`WatchProgress` (`content.proto`), in the clear, signed by
+the member's own device. Submit with `POST /content/submit`.
+Fields: `item_id`, `position_seconds`, `watched`,
+`updated_at` (version clock), `actor_member_pubkey`,
+`actor_device_pubkey`, `signature`. Newest per
+(member, item) wins.
+
+Digest: `SHA256("TWPROG\0" || item_id raw ||
+position_seconds u64LE || watched byte || updated_at u64LE ||
+actor_member raw || actor_device raw)`, signed by the actor
+device.
+
+### GET /watch/progress
+
+Enrolled members only. Returns ONLY the authenticated
+member's own progress rows:
+
+```json
+{"progress": [{"item_id": "…", "member_pubkey": "…",
+"position_seconds": 42, "watched": true,
+"updated_at": 1700000000}], "count": 1}
+```

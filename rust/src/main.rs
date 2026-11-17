@@ -30,6 +30,7 @@ pub mod reactions;
 pub mod sessions;
 pub mod store;
 pub mod validation;
+pub mod watch;
 
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};

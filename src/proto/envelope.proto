@@ -90,6 +90,15 @@ enum ContentType {
   // CONTENT_MESSAGE_REACTION / CONTENT_MEMBER_LOCATION.
   // Next free value after 164.
   CONTENT_BLOB_ANNOUNCEMENT = 165;
+  // Watch library item: the versioned library record
+  // (content.proto WatchLibraryItem). Signed but not
+  // payload-encrypted, like CONTENT_BLOB_ANNOUNCEMENT.
+  // Next free value after 165.
+  CONTENT_WATCH_LIBRARY_ITEM = 166;
+  // Watch resume progress: the versioned per-member
+  // progress record (content.proto WatchProgress). Signed
+  // but not payload-encrypted. Next free value after 166.
+  CONTENT_WATCH_PROGRESS = 167;
 }
 
 message EnvelopeHeader {
