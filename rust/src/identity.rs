@@ -318,8 +318,7 @@ pub const ENROLL_APPROVAL_DOMAIN: &[u8] = b"TWENROLLAPPROVE\0";
 ///
 /// This is the signature that turns a pending pairing into an
 /// enrollment (DESIGN.md §3.2). The signer is the approver's
-/// *device key* (a parent approving from their phone) or the
-/// household *recovery key* (the printed backup card) — never the
+/// *device key* (a parent approving from their phone) — never the
 /// joining member's own key: for a brand-new member that key is
 /// self-asserted, so the trust anchor is the approver's signature
 /// binding exactly the member key, the device key, and the hash
@@ -397,7 +396,7 @@ pub fn verify_presence_proof(
 }
 
 /// Verify an enrollment approval signed by `signer_pubkey` (an
-/// approving parent's device key, or the household recovery key)
+/// approving parent's device key)
 /// over [`enrollment_approval_digest`]. Every rejection is logged
 /// with its reason before the error is returned.
 pub fn verify_enrollment_approval(

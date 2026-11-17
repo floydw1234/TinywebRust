@@ -1915,12 +1915,11 @@ fn handle_enroll_presence_challenge(state: &ApiState, request: &Request) -> Resp
 
 /// `POST /enroll/approve` — an approver completes a pairing.
 /// Body (JSON): `code`, `timestamp`, `signature` (hex), plus
-/// either the parent path (`approver_member_pubkey` +
-/// `approver_device_pubkey`) or the recovery path
-/// (`recovery_pubkey`). The signature is the approver's device
-/// key (or the recovery key) over the enrollment approval
-/// digest, binding the joining member key, device key, and
-/// certificate hash at `timestamp` (see
+/// the parent approver (`approver_member_pubkey` +
+/// `approver_device_pubkey`). The signature is the approver's
+/// device key over the enrollment approval digest, binding
+/// the joining member key, device key, and certificate hash
+/// at `timestamp` (see
 /// `crate::identity::enrollment_approval_digest`). Every
 /// approval must also carry a valid Bluetooth presence proof
 /// (`presence_nonce` + `presence_signature`, see
@@ -2027,9 +2026,8 @@ fn handle_enroll_approve(state: &ApiState, request: &Request) -> Response {
         json_hex_32(&body, "approver_member_pubkey"),
         json_hex_32(&body, "approver_device_pubkey"),
     );
-    let recovery = json_hex_32(&body, "recovery_pubkey");
-    let approval = match (parent, recovery) {
-        ((Some(approver_member), Some(approver_device)), None) => {
+    let approval = match parent {
+        (Some(approver_member), Some(approver_device)) => {
             // The approver must be an enrolled, active member
             // standing behind a currently trusted device.
             if !store.user_exists(&approver_member) {
@@ -2093,48 +2091,6 @@ fn handle_enroll_approve(state: &ApiState, request: &Request) -> Response {
                 approver_kind: "parent".to_string(),
                 approver_member_pubkey: Some(approver_member),
                 approver_device_pubkey: Some(approver_device),
-                recovery_pubkey: None,
-                approval_signature: signature,
-                approval_timestamp: timestamp,
-            }
-        }
-        ((None, None), Some(recovery_pubkey)) => {
-            // The printed backup card: its key is a registered
-            // approver in its own right, so a family that lost
-            // every phone still gets back in.
-            match store.recovery_approver_is_registered(&recovery_pubkey) {
-                Ok(true) => {}
-                Ok(false) => {
-                    enroll_reject(
-                        &context,
-                        &format!(
-                            "recovery key={} is not a registered recovery approver",
-                            hex_encode(&recovery_pubkey)
-                        ),
-                    );
-                    return Response::json_error(403, "Unknown recovery key");
-                }
-                Err(e) => {
-                    enroll_reject(&context, &format!("store error checking recovery key: {e}"));
-                    return Response::json_error(500, "Internal error");
-                }
-            }
-            if let Err(e) = crate::identity::verify_enrollment_approval(
-                &recovery_pubkey,
-                &record.member_pubkey,
-                &record.device_pubkey,
-                &record.cert_hash,
-                timestamp,
-                &signature,
-            ) {
-                enroll_reject(&context, &format!("recovery approval signature rejected: {e}"));
-                return Response::json_error(401, "Invalid approval signature");
-            }
-            crate::store::PairingApproval {
-                approver_kind: "recovery".to_string(),
-                approver_member_pubkey: None,
-                approver_device_pubkey: None,
-                recovery_pubkey: Some(recovery_pubkey),
                 approval_signature: signature,
                 approval_timestamp: timestamp,
             }
@@ -2142,17 +2098,14 @@ fn handle_enroll_approve(state: &ApiState, request: &Request) -> Response {
         _ => {
             enroll_reject(
                 &context,
-                "body must carry exactly one approver: approver_member_pubkey + approver_device_pubkey, or recovery_pubkey",
+                "body must carry a parent approver: approver_member_pubkey + approver_device_pubkey",
             );
-            return Response::json_error(
-                400,
-                "Provide approver keys or a recovery key",
-            );
+            return Response::json_error(400, "Provide approver keys");
         }
     };
 
     // Presence proof is required: without both presence fields
-    // there is no way to approve, on either approver path.
+    // there is no way to approve.
     if presence.is_none() {
         enroll_reject(&context, "missing presence proof");
         return Response::json_error(400, "Missing presence proof");
@@ -2408,7 +2361,7 @@ fn handle_setup_status(state: &ApiState) -> Response {
 /// On success it writes exactly the records
 /// `bootstrap_founder_in_store` writes: an active founder user row,
 /// the first device active with its certificate stored, the
-/// recovery key registered as a `backup card` approver, and a
+/// recovery key recorded as a `backup card` record, and a
 /// `founder` enrollment audit record with an empty approval
 /// signature. Replies `{"member_pubkey": hex, "device_pubkey": hex}`.
 fn handle_setup_founder(state: &ApiState, request: &Request) -> Response {
@@ -2530,7 +2483,6 @@ fn handle_setup_founder(state: &ApiState, request: &Request) -> Response {
         approver_kind: "founder".to_string(),
         approver_member_pubkey: None,
         approver_device_pubkey: None,
-        recovery_pubkey: None,
         approval_signature: Vec::new(),
         approval_timestamp: now,
         created_at: now,
@@ -4731,7 +4683,7 @@ mod tests {
 
     /// The founding household at the store level (what the
     /// `bootstrap-founder` CLI writes): founder member + device
-    /// enrolled, recovery key registered as an approver.
+    /// enrolled, recovery key recorded at setup.
     fn seed_founder(state: &ApiState, founder: &TestIdentity, recovery_pk: &[u8; 32], now: u64) {
         let store = state.store.lock().unwrap();
         store.user_register(&founder.member_pk, "Founder").unwrap();
@@ -4857,10 +4809,10 @@ mod tests {
         )
     }
 
-    /// A recovery approval: the backup-card key signs the same
-    /// digest (what the other parent being unreachable looks
-    /// like — and also how a replacement member gets in).
-    fn approve_as_recovery(
+    /// A would-be recovery approval: the backup-card key signs
+    /// the same digest. There is no recovery approver form any
+    /// more, so this body must never enroll anyone.
+    fn attempt_recovery_approval(
         state: &ApiState,
         code: &str,
         recovery: &SigningKey,
@@ -5181,37 +5133,72 @@ mod tests {
     }
 
     #[test]
-    fn enroll_recovery_key_without_presence_is_rejected() {
+    fn enroll_recovery_key_approval_is_rejected() {
         let (state, _founder, recovery) = founder_and_state();
         let now = now_epoch();
-        // A recovery approval carries no presence proof, so it is
-        // rejected like any other proof-less approval.
+        // The registered backup-card key approves nothing: only a
+        // parent approver form is accepted.
         let replacement = make_identity(51, 52, "phone", now);
         let (status, begin) = enroll_begin(&state, &replacement, "Replacement");
         assert_eq!(status, 200);
         let code = begin["code"].as_str().unwrap().to_string();
-        let resp = approve_as_recovery(&state, &code, &recovery, &replacement, now_epoch());
+        let resp = attempt_recovery_approval(&state, &code, &recovery, &replacement, now_epoch());
         assert_eq!(
             resp.status, 400,
             "approve body: {}",
             String::from_utf8_lossy(&resp.body)
         );
-        assert!(String::from_utf8_lossy(&resp.body).contains("Missing presence proof"));
-        let store = state.store.lock().unwrap();
-        assert!(!store.user_exists(&replacement.member_pk));
-        drop(store);
+        assert!(String::from_utf8_lossy(&resp.body).contains("Provide approver keys"));
+        assert_eq!(enroll_status(&state, &code), "pending");
+        {
+            let store = state.store.lock().unwrap();
+            assert!(!store.user_exists(&replacement.member_pk));
+        }
 
-        // An unregistered "recovery" key approves nothing.
+        // Carrying presence fields does not resurrect the recovery
+        // form either.
+        let with_presence = make_identity(53, 54, "phone", now_epoch());
+        let (status, begin) = enroll_begin(&state, &with_presence, "WithPresence");
+        assert_eq!(status, 200);
+        let code = begin["code"].as_str().unwrap().to_string();
+        let cert_hash: [u8; 32] = Sha256::digest(with_presence.cert.encode_to_vec()).into();
+        let timestamp = now_epoch();
+        let digest = crate::identity::enrollment_approval_digest(
+            &with_presence.member_pk,
+            &with_presence.device_pk,
+            &cert_hash,
+            timestamp,
+        );
+        let signature = recovery.sign(&digest).to_bytes();
+        let resp = approve_with_body(
+            &state,
+            json!({
+                "code": code,
+                "timestamp": timestamp,
+                "signature": hex_encode(&signature),
+                "recovery_pubkey": hex_encode(&recovery.verifying_key().to_bytes()),
+                "presence_nonce": hex_encode(&[7u8; 32]),
+                "presence_signature": hex_encode(&[8u8; 64]),
+            }),
+        );
+        assert_eq!(resp.status, 400);
+        assert!(String::from_utf8_lossy(&resp.body).contains("Provide approver keys"));
+        {
+            let store = state.store.lock().unwrap();
+            assert!(!store.user_exists(&with_presence.member_pk));
+        }
+
+        // An unregistered "recovery" key approves nothing either.
         let bogus = SigningKey::from_bytes(&[77u8; 32]);
         let another = make_identity(61, 62, "phone", now_epoch());
         let (status, begin) = enroll_begin(&state, &another, "Another");
         assert_eq!(status, 200);
         let code = begin["code"].as_str().unwrap().to_string();
-        let resp = approve_as_recovery(&state, &code, &bogus, &another, now_epoch());
-        assert_eq!(resp.status, 403);
+        let resp = attempt_recovery_approval(&state, &code, &bogus, &another, now_epoch());
+        assert_eq!(resp.status, 400);
         assert!(String::from_utf8(resp.body)
             .unwrap()
-            .contains("Unknown recovery key"));
+            .contains("Provide approver keys"));
     }
 
     #[test]
@@ -5895,7 +5882,6 @@ mod tests {
             .device_is_trusted(&founder.member_pk, &founder.device_pk, now_epoch())
             .unwrap());
 
-        assert!(store.recovery_approver_is_registered(&recovery_pk).unwrap());
         let recovery_label: String = store
             .connection()
             .query_row(
@@ -5911,7 +5897,6 @@ mod tests {
         assert_eq!(enrollments[0].approver_kind, "founder");
         assert_eq!(enrollments[0].approver_member_pubkey, None);
         assert_eq!(enrollments[0].approver_device_pubkey, None);
-        assert_eq!(enrollments[0].recovery_pubkey, None);
         assert!(enrollments[0].approval_signature.is_empty());
         assert_eq!(enrollments[0].cert_hash, cert_hash);
         assert_eq!(enrollments[0].approval_timestamp, enrollments[0].created_at);

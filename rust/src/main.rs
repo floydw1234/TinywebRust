@@ -345,7 +345,7 @@ pub struct FounderBootstrap {
 }
 
 /// Create the founding member, their first device, and the
-/// household recovery approver directly in `store`
+/// household recovery key record directly in `store`
 /// (DESIGN.md §3.2 first-boot: the setup path is the
 /// authorization. The phone-driven HTTP counterpart,
 /// `POST /setup/founder`, writes exactly these records from
@@ -392,7 +392,6 @@ pub fn bootstrap_founder_in_store(
             approver_kind: "founder".to_string(),
             approver_member_pubkey: None,
             approver_device_pubkey: None,
-            recovery_pubkey: None,
             approval_signature: Vec::new(),
             approval_timestamp: now,
             created_at: now,
@@ -972,9 +971,15 @@ mod tests {
         assert!(store
             .device_is_trusted(&boot.member_pubkey, &boot.device_pubkey, now)
             .unwrap());
-        assert!(store
-            .recovery_approver_is_registered(&boot.recovery_pubkey)
-            .unwrap());
+        let recovery_rows: i64 = store
+            .connection()
+            .query_row(
+                "SELECT COUNT(*) FROM recovery_approvers WHERE recovery_pubkey = ?1",
+                rusqlite::params![&boot.recovery_pubkey[..]],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(recovery_rows, 1);
         let enrollments = store.enrollments_for_member(&boot.member_pubkey).unwrap();
         assert_eq!(enrollments.len(), 1);
         assert_eq!(enrollments[0].approver_kind, "founder");

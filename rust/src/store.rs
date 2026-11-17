@@ -687,8 +687,7 @@ pub struct PresenceChallengeRecord {
 /// authorized it. For a parent approval, `approval_signature`
 /// is the approver's device key over the enrollment approval
 /// digest (see `crate::identity::enrollment_approval_digest`);
-/// for a recovery approval it is the household recovery key's
-/// signature over the same digest; for the founding bootstrap
+/// for the founding bootstrap
 /// (`approver_kind = "founder"`) there is no approver and the
 /// signature is empty — the setup-time CLI is the authorization.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -701,14 +700,12 @@ pub struct EnrollmentRecord {
     pub device_pubkey: [u8; PUBKEY_SIZE],
     /// SHA-256 of the enrolled device certificate.
     pub cert_hash: [u8; 32],
-    /// `founder`, `parent`, or `recovery`.
+    /// `founder` or `parent`.
     pub approver_kind: String,
     /// Approving parent's member key (parent approvals only).
     pub approver_member_pubkey: Option<[u8; PUBKEY_SIZE]>,
     /// Approving parent's device key (parent approvals only).
     pub approver_device_pubkey: Option<[u8; PUBKEY_SIZE]>,
-    /// Household recovery key (recovery approvals only).
-    pub recovery_pubkey: Option<[u8; PUBKEY_SIZE]>,
     /// The approval signature over the enrollment approval
     /// digest (empty for the founding bootstrap).
     pub approval_signature: Vec<u8>,
@@ -723,14 +720,12 @@ pub struct EnrollmentRecord {
 /// the approval signature and the approver's standing.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PairingApproval {
-    /// `parent` or `recovery`.
+    /// Always `parent`.
     pub approver_kind: String,
     /// Approving parent's member key (parent approvals only).
     pub approver_member_pubkey: Option<[u8; PUBKEY_SIZE]>,
     /// Approving parent's device key (parent approvals only).
     pub approver_device_pubkey: Option<[u8; PUBKEY_SIZE]>,
-    /// Household recovery key (recovery approvals only).
-    pub recovery_pubkey: Option<[u8; PUBKEY_SIZE]>,
     /// The verified approval signature, stored as evidence.
     pub approval_signature: Vec<u8>,
     /// Timestamp the approval signature covers.
@@ -859,7 +854,7 @@ const CREATE_NODE_TRUST: &str = "CREATE TABLE IF NOT EXISTS node_trust ( node_pu
 const CREATE_DEVICES: &str = "CREATE TABLE IF NOT EXISTS devices ( member_pubkey BLOB NOT NULL, device_pubkey BLOB NOT NULL, label TEXT NOT NULL DEFAULT '', cert BLOB NOT NULL, cert_hash BLOB NOT NULL, status TEXT NOT NULL DEFAULT 'active', issued_at INTEGER NOT NULL DEFAULT 0, expires_at INTEGER NOT NULL DEFAULT 0, revoked_at INTEGER, created_at INTEGER NOT NULL DEFAULT (strftime('%s','now')), updated_at INTEGER NOT NULL DEFAULT (strftime('%s','now')), PRIMARY KEY (member_pubkey, device_pubkey));";
 const CREATE_PAIRING_CODES: &str = "CREATE TABLE IF NOT EXISTS pairing_codes ( code_hash BLOB PRIMARY KEY, member_pubkey BLOB NOT NULL, device_pubkey BLOB NOT NULL, display_name TEXT NOT NULL DEFAULT '', cert BLOB NOT NULL, cert_hash BLOB NOT NULL, status TEXT NOT NULL DEFAULT 'pending', created_at INTEGER NOT NULL, expires_at INTEGER NOT NULL, used_at INTEGER);";
 const CREATE_PRESENCE_CHALLENGES: &str = "CREATE TABLE IF NOT EXISTS presence_challenges ( code_hash BLOB PRIMARY KEY, nonce_hash BLOB NOT NULL, status TEXT NOT NULL DEFAULT 'pending', created_at INTEGER NOT NULL, expires_at INTEGER NOT NULL, used_at INTEGER);";
-const CREATE_ENROLLMENTS: &str = "CREATE TABLE IF NOT EXISTS enrollments ( id INTEGER PRIMARY KEY AUTOINCREMENT, member_pubkey BLOB NOT NULL, device_pubkey BLOB NOT NULL, cert_hash BLOB NOT NULL, approver_kind TEXT NOT NULL, approver_member_pubkey BLOB, approver_device_pubkey BLOB, recovery_pubkey BLOB, approval_signature BLOB NOT NULL, approval_timestamp INTEGER NOT NULL DEFAULT 0, created_at INTEGER NOT NULL);";
+const CREATE_ENROLLMENTS: &str = "CREATE TABLE IF NOT EXISTS enrollments ( id INTEGER PRIMARY KEY AUTOINCREMENT, member_pubkey BLOB NOT NULL, device_pubkey BLOB NOT NULL, cert_hash BLOB NOT NULL, approver_kind TEXT NOT NULL, approver_member_pubkey BLOB, approver_device_pubkey BLOB, approval_signature BLOB NOT NULL, approval_timestamp INTEGER NOT NULL DEFAULT 0, created_at INTEGER NOT NULL);";
 const CREATE_RECOVERY_APPROVERS: &str = "CREATE TABLE IF NOT EXISTS recovery_approvers ( recovery_pubkey BLOB PRIMARY KEY, label TEXT NOT NULL DEFAULT '', created_at INTEGER NOT NULL);";
 const CREATE_MESSAGE_SESSIONS: &str = "CREATE TABLE IF NOT EXISTS message_sessions ( message_id INTEGER PRIMARY KEY, session_id BLOB NOT NULL, message_index INTEGER NOT NULL, FOREIGN KEY (message_id) REFERENCES user_messages(id) ON DELETE CASCADE);";
 const CREATE_SESSIONS: &str = "CREATE TABLE IF NOT EXISTS sessions ( session_id BLOB NOT NULL, owner_device_pubkey BLOB NOT NULL, group_id BLOB NOT NULL, sender_member_pubkey BLOB NOT NULL, sender_device_pubkey BLOB NOT NULL, direction TEXT NOT NULL DEFAULT 'received', chain_key BLOB NOT NULL, next_index INTEGER NOT NULL DEFAULT 0, created_at INTEGER NOT NULL DEFAULT (strftime('%s','now')), updated_at INTEGER NOT NULL DEFAULT (strftime('%s','now')), PRIMARY KEY (session_id, owner_device_pubkey));";
@@ -2620,7 +2615,6 @@ impl Store {
                 approver_kind: approval.approver_kind.clone(),
                 approver_member_pubkey: approval.approver_member_pubkey,
                 approver_device_pubkey: approval.approver_device_pubkey,
-                recovery_pubkey: approval.recovery_pubkey,
                 approval_signature: approval.approval_signature.clone(),
                 approval_timestamp: approval.approval_timestamp,
                 created_at: now,
@@ -2657,7 +2651,7 @@ impl Store {
     ) -> Result<Vec<EnrollmentRecord>> {
         self.enrollments_init()?;
         let mut stmt = self.conn.prepare(
-            "SELECT id, member_pubkey, device_pubkey, cert_hash, approver_kind, approver_member_pubkey, approver_device_pubkey, recovery_pubkey, approval_signature, approval_timestamp, created_at FROM enrollments WHERE member_pubkey = ? ORDER BY id ASC",
+            "SELECT id, member_pubkey, device_pubkey, cert_hash, approver_kind, approver_member_pubkey, approver_device_pubkey, approval_signature, approval_timestamp, created_at FROM enrollments WHERE member_pubkey = ? ORDER BY id ASC",
         )?;
         let rows = stmt.query_map(params![&member_pubkey[..]], enrollment_from_row)?;
         let mut out = Vec::new();
@@ -2667,10 +2661,11 @@ impl Store {
         Ok(out)
     }
 
-    /// Register a household recovery key (the printed backup
-    /// card's public half) as an enrollment approver. Called by
-    /// the founding bootstrap; the matching secret never touches
-    /// the node.
+    /// Record a household recovery key (the printed backup
+    /// card's public half) at founding setup. Called by the
+    /// founding bootstrap; the matching secret never touches
+    /// the node. Setup still records this key (see SETUP_API.md);
+    /// nothing reads it back to approve an enrollment.
     pub fn recovery_approver_add(
         &self,
         recovery_pubkey: &[u8; PUBKEY_SIZE],
@@ -2683,19 +2678,6 @@ impl Store {
             params![&recovery_pubkey[..], label, now as i64],
         )?;
         Ok(())
-    }
-
-    /// Is this key a registered household recovery approver?
-    pub fn recovery_approver_is_registered(
-        &self,
-        recovery_pubkey: &[u8; PUBKEY_SIZE],
-    ) -> Result<bool> {
-        self.recovery_approvers_init()?;
-        let mut stmt = self
-            .conn
-            .prepare("SELECT 1 FROM recovery_approvers WHERE recovery_pubkey = ?")?;
-        let mut rows = stmt.query(params![&recovery_pubkey[..]])?;
-        Ok(rows.next()?.is_some())
     }
 
     // -- sender sessions, shares, visibility (Phase B4, DESIGN.md §9) --
@@ -4095,7 +4077,7 @@ fn insert_device_row(
 /// [`Store::enrollment_insert`] (the founding bootstrap).
 fn insert_enrollment_row(conn: &Connection, record: &EnrollmentRecord) -> Result<i64> {
     conn.execute(
-        "INSERT INTO enrollments (member_pubkey, device_pubkey, cert_hash, approver_kind, approver_member_pubkey, approver_device_pubkey, recovery_pubkey, approval_signature, approval_timestamp, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        "INSERT INTO enrollments (member_pubkey, device_pubkey, cert_hash, approver_kind, approver_member_pubkey, approver_device_pubkey, approval_signature, approval_timestamp, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
         params![
             &record.member_pubkey[..],
             &record.device_pubkey[..],
@@ -4103,7 +4085,6 @@ fn insert_enrollment_row(conn: &Connection, record: &EnrollmentRecord) -> Result
             record.approver_kind,
             record.approver_member_pubkey.as_ref().map(|k| &k[..]),
             record.approver_device_pubkey.as_ref().map(|k| &k[..]),
-            record.recovery_pubkey.as_ref().map(|k| &k[..]),
             record.approval_signature,
             record.approval_timestamp as i64,
             record.created_at as i64,
@@ -4158,10 +4139,9 @@ fn enrollment_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<EnrollmentRe
         approver_kind: row.get(4)?,
         approver_member_pubkey: blob_to_opt_pubkey(row.get(5)?),
         approver_device_pubkey: blob_to_opt_pubkey(row.get(6)?),
-        recovery_pubkey: blob_to_opt_pubkey(row.get(7)?),
-        approval_signature: row.get(8)?,
-        approval_timestamp: row.get::<_, i64>(9)? as u64,
-        created_at: row.get::<_, i64>(10)? as u64,
+        approval_signature: row.get(7)?,
+        approval_timestamp: row.get::<_, i64>(8)? as u64,
+        created_at: row.get::<_, i64>(9)? as u64,
     })
 }
 
@@ -5258,7 +5238,6 @@ mod tests {
             approver_kind: "parent".to_string(),
             approver_member_pubkey: Some([0xAA; 32]),
             approver_device_pubkey: Some([0xBB; 32]),
-            recovery_pubkey: None,
             approval_signature: vec![0x0A; 64],
             approval_timestamp: 1_700_000_000,
         }
@@ -5360,7 +5339,6 @@ mod tests {
             enrollments[0].approver_device_pubkey,
             Some([0xBB; 32])
         );
-        assert_eq!(enrollments[0].recovery_pubkey, None);
         assert_eq!(enrollments[0].cert_hash, record.cert_hash);
 
         // The same code never completes twice.
@@ -5398,16 +5376,30 @@ mod tests {
     }
 
     #[test]
-    fn recovery_approver_registration() {
+    fn recovery_approver_record_is_written_at_setup() {
+        // Founder setup still records the recovery key (the
+        // follow-up setup pass owns removing that record); this
+        // only pins the write. Nothing reads it back to approve.
         let store = test_store();
         let key = [0x42; 32];
-        assert!(!store.recovery_approver_is_registered(&key).unwrap());
+        let count = |k: &[u8; 32]| -> i64 {
+            store
+                .connection()
+                .query_row(
+                    "SELECT COUNT(*) FROM recovery_approvers WHERE recovery_pubkey = ?1",
+                    params![&k[..]],
+                    |row| row.get(0),
+                )
+                .unwrap_or(0)
+        };
+        store.recovery_approvers_init().unwrap();
+        assert_eq!(count(&key), 0);
         store.recovery_approver_add(&key, "backup card", 1_700_000_000).unwrap();
-        assert!(store.recovery_approver_is_registered(&key).unwrap());
-        assert!(!store.recovery_approver_is_registered(&[0x43; 32]).unwrap());
+        assert_eq!(count(&key), 1);
+        assert_eq!(count(&[0x43; 32]), 0);
         // Re-adding is a no-op, not an error.
         store.recovery_approver_add(&key, "backup card", 1_700_000_100).unwrap();
-        assert!(store.recovery_approver_is_registered(&key).unwrap());
+        assert_eq!(count(&key), 1);
     }
 
     // -- Phase B4: sessions, visibility, membership -----------------

@@ -122,13 +122,13 @@ indistinguishable from a CLI-bootstrapped founder in the database:
   bytes, `cert_hash` = SHA-256 of those bytes, `status = 'active'`,
   and `issued_at` / `expires_at` taken from the certificate.
 - `recovery_approvers`: one row, `recovery_pubkey` = the request's
-  recovery key, `label = 'backup card'`. (The recovery key is **not**
-  copied into the enrollment row below; that column stays NULL, as in
-  the CLI path.)
+  recovery key, `label = 'backup card'`. This record is kept at
+  setup only: the recovery key confers no approval right and
+  cannot approve an enrollment (see `POST /enroll/approve`).
 - `enrollments`: one audit row with `member_pubkey`, `device_pubkey`,
   `cert_hash`, `approver_kind = 'founder'`,
   `approver_member_pubkey = NULL`, `approver_device_pubkey = NULL`,
-  `recovery_pubkey = NULL`, `approval_signature` empty (zero bytes),
+  `approval_signature` empty (zero bytes),
   and `approval_timestamp` = `created_at` = the setup time (epoch
   seconds). There is no founder/parent flag column anywhere: founder
   status **is** this `approver_kind = 'founder'` enrollment record
@@ -442,6 +442,15 @@ approver-standing checks below. On success the member + device are
 enrolled atomically (user row if new, device row active with its
 certificate stored, `enrollments` audit row, pairing marked used).
 
+This is the only way back in. A member or device that needs to
+(re)join — including a parent who lost their phone — opens a new
+pairing with `POST /enroll/begin` and is approved here by an
+existing parent, in person, with a presence proof. There is no
+recovery-key / backup-card approval, and no external or
+company-assisted path: recovery stays completely local to the
+family. If no enrolled parent remains to approve, there is no
+way back in by design.
+
 ### Request
 
 ```json
@@ -462,12 +471,12 @@ certificate stored, `enrollments` audit row, pairing marked used).
   60 seconds in the future and not more than 300 seconds in the past.
 - `signature` (string, required): hex, exactly 64 bytes — Ed25519 over
   the enrollment approval digest (below).
-- Exactly one approver form must be present:
-  - **Parent path:** both `approver_member_pubkey` and
-    `approver_device_pubkey` (hex, 32 bytes each), and no
-    `recovery_pubkey`. The signature is by `approver_device_pubkey`.
-  - **Recovery path:** `recovery_pubkey` (hex, 32 bytes), and neither
-    approver field. The signature is by the recovery key.
+- The approver form must be present:
+  - Both `approver_member_pubkey` and
+    `approver_device_pubkey` (hex, 32 bytes each). The signature
+    is by `approver_device_pubkey`. A request carrying only a
+    `recovery_pubkey`, or a partial approver form, is rejected
+    with `Provide approver keys`.
 - `presence_nonce` (string, required): hex, exactly 32 bytes — the
   hex echo of the nonce issued by
   `POST /enroll/presence-challenge` for this enrollment.
@@ -475,8 +484,7 @@ certificate stored, `enrollments` audit row, pairing marked used).
   Ed25519 by the **joiner device key** over the presence transcript
   (below). The node verifies the presence proof before approving
   (see "Presence proof"); an approval carrying neither field, or
-  only one of them, is rejected. Presence proofs are only valid
-  on the parent path.
+  only one of them, is rejected.
 
 The approval digest is:
 
@@ -517,7 +525,7 @@ rejected with `Missing presence proof`:
      plaintext pairing code is never stored, so `code_hash` is
      the only enrollment identifier the node persists.
    - `parent_device_pubkey_bytes`: the 32-byte
-     `approver_device_pubkey` (parent path only).
+     `approver_device_pubkey`.
 
    The Ed25519 signature is over that 32-byte SHA-256 digest,
    exactly as with the other domain-separated digests in this API.
@@ -527,7 +535,7 @@ be reused, and approval proceeds.
 
 ### Approver-standing checks
 
-Parent path, in order:
+In order:
 
 1. `approver_member_pubkey` must be a registered, active user, else
    HTTP 403 `{"error": "Approver is not an enrolled member"}`.
@@ -538,14 +546,6 @@ Parent path, in order:
    else HTTP 403 `{"error": "Approver device not trusted"}`.
 4. The signature must verify against `approver_device_pubkey`, else
    HTTP 401 `{"error": "Invalid approval signature"}`.
-
-Recovery path:
-
-1. `recovery_pubkey` must be a registered recovery approver (e.g. the
-   key stored by founding setup), else HTTP 403
-   `{"error": "Unknown recovery key"}`.
-2. The signature must verify against `recovery_pubkey`, else HTTP 401
-   `{"error": "Invalid approval signature"}`.
 
 ### Responses
 
@@ -560,10 +560,9 @@ Success, HTTP 200:
 }
 ```
 
-`approver` is `"parent"` for the parent path or `"recovery"` for the
-recovery path. The audit row records `approver_kind` accordingly,
-plus the approver member/device keys (parent) or the recovery key
-(recovery), the signature, and its timestamp.
+`approver` is always `"parent"`. The audit row records
+`approver_kind = 'parent'`, plus the approver member/device keys,
+the signature, and its timestamp.
 
 Errors (all `{"error": ...}`):
 
@@ -577,16 +576,14 @@ Errors (all `{"error": ...}`):
 | 400 | `Pairing code already used` | The pairing already completed. |
 | 400 | `Pairing code expired` | Pairing expired (at/after `expires_at`). |
 | 400 | `Approval timestamp outside window` | Outside now-300s .. now+60s. |
-| 400 | `Provide approver keys or a recovery key` | Neither approver form, both forms, or a partial parent form. |
-| 403 | `Approver is not an enrolled member` | Parent path: approver member not registered/active. |
-| 403 | `Approver device revoked` | Parent path: approver device revoked. |
-| 403 | `Approver device not trusted` | Parent path: approver device not currently trusted. |
-| 403 | `Unknown recovery key` | Recovery path: key not a registered approver. |
+| 400 | `Provide approver keys` | Approver form missing or partial, including a recovery-only (`recovery_pubkey`) body. |
+| 403 | `Approver is not an enrolled member` | Approver member not registered/active. |
+| 403 | `Approver device revoked` | Approver device revoked. |
+| 403 | `Approver device not trusted` | Approver device not currently trusted. |
 | 401 | `Invalid approval signature` | Signature does not verify. |
 | 400 | `Missing presence proof` | Neither `presence_nonce` nor `presence_signature` is present. |
 | 400 | `Missing or invalid presence_nonce` | A presence field is present but `presence_nonce` is missing, non-hex, or not 32 bytes. |
 | 400 | `Missing or invalid presence_signature` | A presence field is present but `presence_signature` is missing, non-hex, or not 64 bytes. |
-| 400 | `Presence proof requires a parent approver` | Presence fields present on the recovery path. |
 | 400 | `No live presence challenge` | No challenge was minted for this enrollment. |
 | 400 | `Presence challenge already used` | The challenge was already consumed. |
 | 400 | `Presence challenge expired` | Challenge at/past its 2-minute expiry. |
