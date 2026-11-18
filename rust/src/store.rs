@@ -2688,6 +2688,22 @@ impl Store {
         }
     }
 
+    /// All still-pending pairings, oldest first. Expiry is not
+    /// applied here: the caller marks a pairing expired when it
+    /// notices it past `expires_at` (as `pairing_get` callers do).
+    pub fn pairing_list_pending(&self) -> Result<Vec<PairingRecord>> {
+        self.pairings_init()?;
+        let mut stmt = self.conn.prepare(
+            "SELECT code_hash, member_pubkey, device_pubkey, display_name, cert, cert_hash, status, created_at, expires_at, used_at, invite_id FROM pairing_codes WHERE status = 'pending' ORDER BY created_at, code_hash",
+        )?;
+        let rows = stmt.query_map([], pairing_from_row)?;
+        let mut records = Vec::new();
+        for row in rows {
+            records.push(row?);
+        }
+        Ok(records)
+    }
+
     /// Mark a still-pending pairing expired. Returns whether a
     /// row changed.
     pub fn pairing_mark_expired(&self, code_hash: &[u8; 32]) -> Result<bool> {

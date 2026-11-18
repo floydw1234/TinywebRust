@@ -326,20 +326,29 @@ reads the `cert_hash` it needs.
 
 ## GET /enroll/pending
 
-An enrolled approver looks up who is asking to join, by the pairing
-code the joining phone shows them. Signed: the request carries the
-approver's TWREQUEST headers (`X-User-Pubkey`, `X-Signature`,
-`X-Timestamp`, member key over
+An enrolled approver looks up who is asking to join. Signed: the
+request carries the approver's TWREQUEST headers (`X-User-Pubkey`,
+`X-Signature`, `X-Timestamp`, member key over
 `SHA256("TWREQUEST\0" || method || path || query || timestamp || pubkey)`),
 exactly like other signed endpoints. Restricted to enrolled members
-(a registered member with at least one device on record).
+(a registered member with at least one device on record) — the same
+authority the approve path requires, on both forms below.
 
 ### Request
 
-Query parameter: `GET /enroll/pending?code=<pairing code>`. The code
-is matched case-insensitively (surrounding whitespace ignored), via
-its SHA-256. A missing `code` parameter returns HTTP 400
-`{"error": "Missing code"}`.
+Two forms, chosen by whether `code` is present:
+
+- **By pairing code:** `GET /enroll/pending?code=<pairing code>`. The
+  code is matched case-insensitively (surrounding whitespace
+  ignored), via its SHA-256.
+- **List:** `GET /enroll/pending` with no `code` returns every
+  still-pending enrollment. An optional
+  `GET /enroll/pending?invite_id=<invite id>` filters the list
+  server-side to entries carrying that `invite_id`. When present,
+  `invite_id` must be exactly 32 lowercase hex chars; anything else
+  returns HTTP 400 `{"error": "Missing or invalid invite_id"}`.
+  (In the by-code form `invite_id` is not a filter and does not
+  change the lookup.)
 
 ### Responses
 
@@ -347,6 +356,34 @@ Unauthenticated (missing/invalid/expired TWREQUEST headers, or an
 unregistered key) returns HTTP 401 with the auth reason, e.g.
 `{"error": "Missing X-User-Pubkey header"}`. A registered member with
 no device on record returns HTTP 403 `{"error": "Not enrolled"}`.
+Both refusals apply to the list form exactly as to the by-code form.
+
+List form, HTTP 200 — each entry has the by-code pending shape
+below (`invite_id` present only when the joiner supplied one);
+past-expiry pendings are marked expired and omitted, and used
+pairings never appear:
+
+```json
+{
+  "pending": [
+    {
+      "status": "pending",
+      "display_name": "Alex",
+      "device_label": "Kid iPhone",
+      "member_pubkey": "<64 hex chars>",
+      "device_pubkey": "<64 hex chars>",
+      "cert_hash": "<64 hex chars>",
+      "expires_at": 1700000600,
+      "invite_id": "<32 lowercase hex chars>"
+    }
+  ]
+}
+```
+
+With no pendings (or none matching the `invite_id` filter) the list
+is empty: `{"pending": []}`.
+
+By-code form:
 
 Unknown code, HTTP 200 — no other fields:
 

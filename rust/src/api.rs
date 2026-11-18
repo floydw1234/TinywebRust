@@ -40,8 +40,8 @@ use crate::proto::{
     Envelope, GroupKeyShare, MemberLocation, Message, MessageList, MessageReaction,
 };
 use crate::store::{
-    DeviceStatus, EnrollmentRecord, EventRecord, GroupRecord, LocationRecord, PermissionScope,
-    ReactionRecord, Store, PERMISSION_VIEW_LOCATION, PUBKEY_SIZE,
+    DeviceStatus, EnrollmentRecord, EventRecord, GroupRecord, LocationRecord, PairingRecord,
+    PermissionScope, ReactionRecord, Store, PERMISSION_VIEW_LOCATION, PUBKEY_SIZE,
 };
 use crate::validation::{
     self, GossipValidationConfig,
@@ -485,7 +485,8 @@ pub enum Route {
     EnrollApprove,
     /// `GET /enroll/status` (Phase B3, DESIGN.md §5)
     EnrollStatus,
-    /// `GET /enroll/pending` — signed approver lookup by pairing code.
+    /// `GET /enroll/pending` — signed approver lookup by pairing
+    /// code, or (no `code`) the list of pending enrollments.
     EnrollPending,
     /// `POST /enroll/presence-challenge` — signed parent-minted
     /// single-use Bluetooth presence challenge for a pending
@@ -2452,18 +2453,43 @@ fn handle_enroll_status(state: &ApiState, request: &Request) -> Response {
     )
 }
 
-/// `GET /enroll/pending?code=...` — an enrolled approver looks
-/// up who is asking to join, by the pairing code the joining
-/// phone shows them. Signed (TWREQUEST, member key) and restricted
-/// to enrolled members (registered with at least one device on
-/// record, the same gate as `GET /household/devices`): the code
-/// alone is not a capability here, and an unenrolled caller learns
-/// nothing. Only a still-pending pairing returns joiner details
-/// (`display_name`, the device label from its certificate, both
-/// public keys, and `cert_hash` — everything an approver needs to
-/// sign `POST /enroll/approve` — plus `invite_id` when the joiner
-/// carried one); unknown, expired and already-used
-/// codes return only their `status`, with no joiner details.
+/// The joiner-details object for one still-pending pairing:
+/// everything an approver needs to sign `POST /enroll/approve`,
+/// plus `invite_id` when the joiner carried one. `Err` is the
+/// stored-certificate decode failure.
+fn pending_entry(record: &PairingRecord) -> Result<serde_json::Value, String> {
+    let cert = DeviceCertificate::decode(record.cert.as_slice()).map_err(|e| e.to_string())?;
+    let mut pending = json!({
+        "status": "pending",
+        "display_name": record.display_name,
+        "device_label": cert.label,
+        "member_pubkey": hex_encode(&record.member_pubkey),
+        "device_pubkey": hex_encode(&record.device_pubkey),
+        "cert_hash": hex_encode(&record.cert_hash),
+        "expires_at": record.expires_at,
+    });
+    if let Some(invite_id) = &record.invite_id {
+        pending["invite_id"] = json!(invite_id);
+    }
+    Ok(pending)
+}
+
+/// `GET /enroll/pending` — signed (TWREQUEST, member key) and
+/// restricted to enrolled members (registered with at least one
+/// device on record, the same gate as `GET /household/devices`
+/// and the approve path): an unenrolled caller learns nothing.
+///
+/// With `?code=...`, an approver looks up who is asking to join
+/// by the pairing code the joining phone shows them. Only a
+/// still-pending pairing returns joiner details (see
+/// [`pending_entry`]); unknown, expired and already-used codes
+/// return only their `status`, with no joiner details.
+///
+/// With no `code`, it lists every still-pending enrollment as
+/// `{"pending": [...]}` (each entry in the by-code shape above),
+/// past-expiry pendings marked expired and omitted. An optional
+/// `?invite_id=...` (32 lowercase hex) filters the list to
+/// entries carrying that invite; a malformed one is a 400.
 fn handle_enroll_pending(state: &ApiState, request: &Request) -> Response {
     let store = state.store.lock().unwrap();
     let requester = match validate_request_auth(request, &store) {
@@ -2480,19 +2506,15 @@ fn handle_enroll_pending(state: &ApiState, request: &Request) -> Response {
         );
         return Response::json_error(403, "Not enrolled");
     }
+    let caller_prefix = enroll_key_prefix(&requester);
     let Some(code) = request.query_var("code") else {
-        enroll_reject(
-            &format!("pending caller={}", enroll_key_prefix(&requester)),
-            "missing code",
-        );
-        return Response::json_error(400, "Missing code");
+        return handle_enroll_pending_list(&store, request, &caller_prefix);
     };
     let invite_filter = request.query_var("invite_id");
     let invite_filter_log = invite_filter
         .as_deref()
         .map(enroll_prefix)
         .unwrap_or_else(|| "none".to_string());
-    let caller_prefix = enroll_key_prefix(&requester);
     let code_hash = pairing_code_hash(&code);
     let now = now_epoch();
     let record = match store.pairing_get(&code_hash) {
@@ -2504,7 +2526,7 @@ fn handle_enroll_pending(state: &ApiState, request: &Request) -> Response {
     };
     let Some(mut record) = record else {
         enroll_info(&format!(
-            "pending caller={caller_prefix} code={} invite_filter={invite_filter_log} returned=0 status=unknown",
+            "pending caller={caller_prefix} form=by-code code={} invite_filter={invite_filter_log} returned=0 status=unknown",
             enroll_prefix(&code)
         ));
         return Response::json(200, "{\"status\":\"unknown\"}");
@@ -2515,14 +2537,14 @@ fn handle_enroll_pending(state: &ApiState, request: &Request) -> Response {
     }
     if record.status == "used" {
         enroll_info(&format!(
-            "pending caller={caller_prefix} code={} invite_filter={invite_filter_log} returned=0 status=approved",
+            "pending caller={caller_prefix} form=by-code code={} invite_filter={invite_filter_log} returned=0 status=approved",
             enroll_prefix(&code)
         ));
         return Response::json(200, "{\"status\":\"approved\"}");
     }
     if record.status != "pending" {
         enroll_info(&format!(
-            "pending caller={caller_prefix} code={} invite_filter={invite_filter_log} returned=0 status={}",
+            "pending caller={caller_prefix} form=by-code code={} invite_filter={invite_filter_log} returned=0 status={}",
             enroll_prefix(&code),
             record.status
         ));
@@ -2531,27 +2553,15 @@ fn handle_enroll_pending(state: &ApiState, request: &Request) -> Response {
             json!({ "status": record.status }).to_string(),
         );
     }
-    let cert = match DeviceCertificate::decode(record.cert.as_slice()) {
-        Ok(c) => c,
+    let pending = match pending_entry(&record) {
+        Ok(p) => p,
         Err(e) => {
             enroll_reject("pending", &format!("stored certificate does not decode: {e}"));
             return Response::json_error(500, "Internal error");
         }
     };
-    let mut pending = json!({
-        "status": "pending",
-        "display_name": record.display_name,
-        "device_label": cert.label,
-        "member_pubkey": hex_encode(&record.member_pubkey),
-        "device_pubkey": hex_encode(&record.device_pubkey),
-        "cert_hash": hex_encode(&record.cert_hash),
-        "expires_at": record.expires_at,
-    });
-    if let Some(invite_id) = &record.invite_id {
-        pending["invite_id"] = json!(invite_id);
-    }
     enroll_info(&format!(
-        "pending caller={caller_prefix} code={} invite_filter={invite_filter_log} returned=1 status=pending member={} invite_id={} expires_at={}",
+        "pending caller={caller_prefix} form=by-code code={} invite_filter={invite_filter_log} returned=1 status=pending member={} invite_id={} expires_at={}",
         enroll_prefix(&code),
         enroll_key_prefix(&record.member_pubkey),
         record
@@ -2562,6 +2572,60 @@ fn handle_enroll_pending(state: &ApiState, request: &Request) -> Response {
         record.expires_at
     ));
     Response::json(200, pending.to_string())
+}
+
+/// List form of `GET /enroll/pending` (no `code`): every
+/// still-pending enrollment for an already-authorized caller,
+/// optionally filtered to one `invite_id`.
+fn handle_enroll_pending_list(store: &Store, request: &Request, caller_prefix: &str) -> Response {
+    let invite_filter = request.query_var("invite_id");
+    if let Some(filter) = &invite_filter {
+        if !is_valid_invite_id(filter) {
+            enroll_reject(
+                &format!("pending caller={caller_prefix} form=list+invite"),
+                &format!("invalid invite_id {}", enroll_prefix(filter)),
+            );
+            return Response::json_error(400, "Missing or invalid invite_id");
+        }
+    }
+    let records = match store.pairing_list_pending() {
+        Ok(r) => r,
+        Err(e) => {
+            enroll_reject("pending", &format!("store error listing pendings: {e}"));
+            return Response::json_error(500, "Internal error");
+        }
+    };
+    let now = now_epoch();
+    let mut entries = Vec::new();
+    for record in records {
+        if now >= record.expires_at {
+            let _ = store.pairing_mark_expired(&record.code_hash);
+            continue;
+        }
+        if let Some(filter) = &invite_filter {
+            if record.invite_id.as_deref() != Some(filter.as_str()) {
+                continue;
+            }
+        }
+        match pending_entry(&record) {
+            Ok(entry) => entries.push(entry),
+            Err(e) => {
+                enroll_reject("pending", &format!("stored certificate does not decode: {e}"));
+                return Response::json_error(500, "Internal error");
+            }
+        }
+    }
+    let returned = entries.len();
+    match &invite_filter {
+        Some(filter) => enroll_info(&format!(
+            "pending caller={caller_prefix} form=list+invite invite={} returned={returned}",
+            enroll_prefix(filter)
+        )),
+        None => enroll_info(&format!(
+            "pending caller={caller_prefix} form=list returned={returned}"
+        )),
+    }
+    Response::json(200, json!({ "pending": entries }).to_string())
 }
 
 // -- first-run setup -------------------------------------------------------
@@ -6520,6 +6584,156 @@ mod tests {
         assert_eq!(resp.status, 200);
     }
 
+    fn enroll_pending_list(
+        state: &ApiState,
+        signing: &SigningKey,
+        pubkey: &[u8; 32],
+        query: &str,
+    ) -> Response {
+        let mut req = signed_request(
+            signing,
+            pubkey,
+            "GET",
+            "/enroll/pending",
+            query,
+            now_epoch(),
+        );
+        req.path = "/enroll/pending".to_string();
+        handle_request(state, &req)
+    }
+
+    #[test]
+    fn enroll_pending_list_returns_pendings_including_invite_tags() {
+        let (state, founder, _recovery) = founder_and_state();
+        let now = now_epoch();
+        let invite = "0123456789abcdef0123456789abcdef";
+        let tagged = make_identity(21, 22, "Kid iPhone", now);
+        let (status, _begin) =
+            enroll_begin_with_invite(&state, &tagged, "Alex", json!(invite));
+        assert_eq!(status, 200);
+        let untagged = make_identity(31, 32, "Sam tablet", now);
+        let (status, _begin) = enroll_begin(&state, &untagged, "Sam");
+        assert_eq!(status, 200);
+        // An expired pending must not be listed.
+        let stale = make_identity(51, 52, "stale phone", now);
+        let (status, stale_begin) = enroll_begin(&state, &stale, "Stale");
+        assert_eq!(status, 200);
+        let _ = stale_begin;
+        {
+            let store = state.store.lock().unwrap();
+            store
+                .connection()
+                .execute(
+                    "UPDATE pairing_codes SET expires_at = 1 WHERE display_name = 'Stale'",
+                    [],
+                )
+                .unwrap();
+        }
+        let resp = enroll_pending_list(&state, &founder.member, &founder.member_pk, "");
+        assert_eq!(resp.status, 200, "body: {}", String::from_utf8_lossy(&resp.body));
+        let v: serde_json::Value = serde_json::from_slice(&resp.body).unwrap();
+        let pending = v["pending"].as_array().expect("pending is a list");
+        assert_eq!(pending.len(), 2, "body: {v}");
+        let mut by_name: Vec<(String, serde_json::Value)> = pending
+            .iter()
+            .map(|e| (e["display_name"].as_str().unwrap().to_string(), e.clone()))
+            .collect();
+        by_name.sort_by(|a, b| a.0.cmp(&b.0));
+        assert_eq!(by_name[0].0, "Alex");
+        assert_eq!(by_name[0].1["status"], "pending");
+        assert_eq!(by_name[0].1["device_label"], "Kid iPhone");
+        assert_eq!(by_name[0].1["member_pubkey"], hex_encode(&tagged.member_pk));
+        assert_eq!(by_name[0].1["device_pubkey"], hex_encode(&tagged.device_pk));
+        assert!(by_name[0].1["cert_hash"].as_str().is_some());
+        assert!(by_name[0].1["expires_at"].as_u64().unwrap() > now);
+        assert_eq!(by_name[0].1["invite_id"], invite);
+        assert_eq!(by_name[1].0, "Sam");
+        assert_eq!(by_name[1].1["member_pubkey"], hex_encode(&untagged.member_pk));
+        assert!(by_name[1].1.get("invite_id").is_none() || by_name[1].1["invite_id"].is_null());
+    }
+
+    #[test]
+    fn enroll_pending_list_invite_filter_narrows_to_matches_only() {
+        let (state, founder, _recovery) = founder_and_state();
+        let now = now_epoch();
+        let invite_a = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+        let invite_b = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+        let a = make_identity(21, 22, "phone a", now);
+        assert_eq!(enroll_begin_with_invite(&state, &a, "Alex", json!(invite_a)).0, 200);
+        let b = make_identity(31, 32, "phone b", now);
+        assert_eq!(enroll_begin_with_invite(&state, &b, "Sam", json!(invite_b)).0, 200);
+        let c = make_identity(41, 42, "phone c", now);
+        assert_eq!(enroll_begin(&state, &c, "Jo").0, 200);
+        let resp = enroll_pending_list(
+            &state,
+            &founder.member,
+            &founder.member_pk,
+            &format!("invite_id={invite_a}"),
+        );
+        assert_eq!(resp.status, 200, "body: {}", String::from_utf8_lossy(&resp.body));
+        let v: serde_json::Value = serde_json::from_slice(&resp.body).unwrap();
+        let pending = v["pending"].as_array().expect("pending is a list");
+        assert_eq!(pending.len(), 1, "body: {v}");
+        assert_eq!(pending[0]["display_name"], "Alex");
+        assert_eq!(pending[0]["invite_id"], invite_a);
+        // A valid invite nobody carries returns an empty list.
+        let resp = enroll_pending_list(
+            &state,
+            &founder.member,
+            &founder.member_pk,
+            "invite_id=cccccccccccccccccccccccccccccccc",
+        );
+        assert_eq!(resp.status, 200);
+        let v: serde_json::Value = serde_json::from_slice(&resp.body).unwrap();
+        assert_eq!(v["pending"].as_array().unwrap().len(), 0);
+        // Malformed filters are a 400.
+        for bad in ["", "abc", "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA", "0123456789abcdef0123456789abcdeg"] {
+            let resp = enroll_pending_list(
+                &state,
+                &founder.member,
+                &founder.member_pk,
+                &format!("invite_id={bad}"),
+            );
+            assert_eq!(resp.status, 400, "invite_id {bad:?} should be 400");
+            let v: serde_json::Value = serde_json::from_slice(&resp.body).unwrap();
+            assert!(v.get("error").is_some(), "body: {v}");
+        }
+    }
+
+    #[test]
+    fn enroll_pending_list_requires_enrolled_member() {
+        let (state, founder, _recovery) = founder_and_state();
+        let now = now_epoch();
+        let newcomer = make_identity(21, 22, "phone", now);
+        assert_eq!(enroll_begin(&state, &newcomer, "Alex").0, 200);
+        // Unauthenticated.
+        let bare = bare_request("GET", "/enroll/pending");
+        assert_eq!(handle_request(&state, &bare).status, 401);
+        // Correctly self-signed but not registered.
+        let stranger = make_identity(41, 42, "phone", now);
+        let resp = enroll_pending_list(&state, &stranger.member, &stranger.member_pk, "");
+        assert_eq!(resp.status, 401);
+        // Registered but with no device (not enrolled).
+        {
+            let store = state.store.lock().unwrap();
+            store.user_register(&stranger.member_pk, "Stranger").unwrap();
+        }
+        let resp = enroll_pending_list(&state, &stranger.member, &stranger.member_pk, "");
+        assert_eq!(resp.status, 403);
+        assert!(String::from_utf8(resp.body).unwrap().contains("Not enrolled"));
+        // Filtered list is refused the same way.
+        let resp = enroll_pending_list(
+            &state,
+            &stranger.member,
+            &stranger.member_pk,
+            "invite_id=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        );
+        assert_eq!(resp.status, 403);
+        // Founder still succeeds.
+        let resp = enroll_pending_list(&state, &founder.member, &founder.member_pk, "");
+        assert_eq!(resp.status, 200);
+    }
+
     #[test]
     fn enroll_pending_lookup_reports_unknown_expired_and_used_without_details() {
         let (state, founder, _recovery) = founder_and_state();
@@ -6558,9 +6772,13 @@ mod tests {
         let v: serde_json::Value = serde_json::from_slice(&resp.body).unwrap();
         assert_eq!(v["status"], "approved");
         assert!(v.get("cert_hash").is_none());
-        // Missing code is a plain 400.
+        // No code is the list form, not an error: the founder gets
+        // the (now empty, since both pairings above are spent) list.
         let req = signed_request(&founder.member, &founder.member_pk, "GET", "/enroll/pending", "", now_epoch());
-        assert_eq!(handle_request(&state, &req).status, 400);
+        let resp = handle_request(&state, &req);
+        assert_eq!(resp.status, 200);
+        let v: serde_json::Value = serde_json::from_slice(&resp.body).unwrap();
+        assert_eq!(v["pending"].as_array().unwrap().len(), 0);
     }
 
     #[test]
