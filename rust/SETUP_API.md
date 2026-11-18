@@ -373,6 +373,7 @@ pairings never appear:
       "member_pubkey": "<64 hex chars>",
       "device_pubkey": "<64 hex chars>",
       "cert_hash": "<64 hex chars>",
+      "code_hash": "<64 lowercase hex chars>",
       "expires_at": 1700000600,
       "invite_id": "<32 lowercase hex chars>"
     }
@@ -401,6 +402,7 @@ Pending pairing, HTTP 200:
   "member_pubkey": "<64 hex chars>",
   "device_pubkey": "<64 hex chars>",
   "cert_hash": "<64 hex chars>",
+  "code_hash": "<64 lowercase hex chars>",
   "expires_at": 1700000600,
   "invite_id": "<32 lowercase hex chars>"
 }
@@ -412,6 +414,15 @@ Pending pairing, HTTP 200:
 - `cert_hash`: SHA-256 of the joining device's serialized
   certificate — the value the approver signs over in
   `POST /enroll/approve`.
+- `code_hash`: hex of the stored pairing code hash — SHA-256 of
+  the normalized (trimmed, lowercased) pairing code, the
+  `pairing_codes` primary key. The raw code is never stored, so
+  this is the identifier the parent app uses to name this pending
+  in `POST /enroll/presence-challenge` and `POST /enroll/approve`
+  (see the `code_hash` form there) without ever holding the raw
+  code. Its first 8 bytes (first 16 hex chars) are also the
+  Bluetooth identity token for this pending: the first 8 bytes of
+  SHA256(normalized code).
 - `expires_at`: epoch seconds at which the pairing expires.
 - `invite_id`: present only when the joiner supplied one in
   `POST /enroll/begin` (echoed exactly as supplied); omitted when
@@ -440,12 +451,29 @@ with at least one device on record.
 
 ### Request
 
+Exactly one of `code` or `code_hash` must be present; both or
+neither is HTTP 400.
+
 ```json
 {"code": "<pairing code from /enroll/begin>"}
 ```
 
-- `code` (string, required): the pairing code naming the pending
-  enrollment. (`pairing_code` is accepted as an alias.)
+or
+
+```json
+{"code_hash": "<64 lowercase hex chars from GET /enroll/pending>"}
+```
+
+- `code` (string): the pairing code naming the pending
+  enrollment. (`pairing_code` is accepted as an alias for `code`.)
+- `code_hash` (string): exactly 64 lowercase hex chars — the hex
+  of the stored pairing code hash for the pending, as listed in
+  `GET /enroll/pending`. A malformed value (wrong length,
+  uppercase, non-hex, or non-string) is HTTP 400
+  `{"error": "Missing or invalid code_hash"}`. Sending both
+  `code` (or `pairing_code`) and `code_hash`, or neither, is
+  HTTP 400
+  `{"error": "Provide exactly one of code or code_hash"}`.
 
 ### Behaviour
 
@@ -482,7 +510,9 @@ Errors (all `{"error": ...}`):
 | HTTP | Message | Cause |
 | --- | --- | --- |
 | 400 | `Invalid JSON body` | Body is not valid JSON. |
-| 400 | `Missing pairing code` | `code` missing or not a string. |
+| 400 | `Missing pairing code` | `code` not a string (and no `code_hash` given). |
+| 400 | `Missing or invalid code_hash` | `code_hash` present but not exactly 64 lowercase hex chars. |
+| 400 | `Provide exactly one of code or code_hash` | Both `code`/`pairing_code` and `code_hash` present, or neither present. |
 | 401 | `<auth reason>` | Missing/invalid/expired TWREQUEST headers, or an unregistered key. |
 | 403 | `Only enrolled parent members may create presence challenges` | Registered member with no device on record (not an enrolled parent member). |
 | 404 | `Unknown pairing code` | No pairing for this code. |
@@ -524,7 +554,20 @@ way back in by design.
 }
 ```
 
-- `code` (string, required): the pairing code.
+(Replace `"code"` with `"code_hash": "<64 lowercase hex chars
+from GET /enroll/pending>"` to identify the pending by hash.)
+
+- Exactly one of `code` or `code_hash` must be present; both or
+  neither is HTTP 400
+  `{"error": "Provide exactly one of code or code_hash"}`.
+  Everything else in this request is unchanged whichever form
+  identifies the pending.
+- `code` (string): the pairing code.
+- `code_hash` (string): exactly 64 lowercase hex chars — the hex
+  of the stored pairing code hash for the pending, as listed in
+  `GET /enroll/pending`. A malformed value (wrong length,
+  uppercase, non-hex, or non-string) is HTTP 400
+  `{"error": "Missing or invalid code_hash"}`.
 - `timestamp` (number, required): epoch seconds the signature covers.
   Must lie within the request window at approval time: not more than
   60 seconds in the future and not more than 300 seconds in the past.
@@ -628,7 +671,9 @@ Errors (all `{"error": ...}`):
 | HTTP | Message | Cause |
 | --- | --- | --- |
 | 400 | `Invalid JSON body` | Body is not valid JSON. |
-| 400 | `Missing pairing code` | `code` missing or not a string. |
+| 400 | `Missing pairing code` | `code` not a string (and no `code_hash` given). |
+| 400 | `Missing or invalid code_hash` | `code_hash` present but not exactly 64 lowercase hex chars. |
+| 400 | `Provide exactly one of code or code_hash` | Both `code` and `code_hash` present, or neither present. |
 | 400 | `Missing or invalid timestamp` | `timestamp` missing or not a u64. |
 | 400 | `Missing or invalid signature` | Missing, non-hex, or not 64 bytes. |
 | 404 | `Unknown pairing code` | No pairing for this code (also if it vanishes before completion). |

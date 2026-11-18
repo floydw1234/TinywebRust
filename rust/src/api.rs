@@ -1814,6 +1814,69 @@ fn enroll_info(message: &str) {
     eprintln!("enroll: {message}");
 }
 
+/// Parse a `code_hash` identifier: exactly 64 lowercase hex
+/// chars (32 bytes). Uppercase, wrong length, or non-hex is
+/// malformed.
+fn parse_code_hash(value: &serde_json::Value) -> Option<[u8; PUBKEY_SIZE]> {
+    let s = value.as_str()?;
+    if s.len() != 64
+        || !s.bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+    {
+        return None;
+    }
+    hex_decode_32(s)
+}
+
+/// Resolve which pending enrollment a request body identifies:
+/// exactly one of `code` (the raw pairing code; `pairing_code`
+/// accepted as an alias when `allow_alias`) or `code_hash`
+/// (64 lowercase hex of the stored pairing code hash). Returns
+/// the lookup hash and the identifying form (`by-code` /
+/// `by-code_hash`) for logging. Both or neither, and a malformed
+/// `code_hash`, are a 400 in the endpoint's usual style.
+fn resolve_pending_code_hash(
+    body: &serde_json::Value,
+    context: &str,
+    allow_alias: bool,
+) -> Result<([u8; PUBKEY_SIZE], &'static str), Response> {
+    let code_value = body.get("code").or_else(|| {
+        if allow_alias {
+            body.get("pairing_code")
+        } else {
+            None
+        }
+    });
+    let hash_value = body.get("code_hash");
+    let has_code = matches!(code_value, Some(v) if !v.is_null());
+    let has_hash = matches!(hash_value, Some(v) if !v.is_null());
+    if has_code == has_hash {
+        enroll_reject(context, "provide exactly one of code or code_hash");
+        return Err(Response::json_error(
+            400,
+            "Provide exactly one of code or code_hash",
+        ));
+    }
+    if has_hash {
+        let Some(code_hash) = hash_value.and_then(parse_code_hash) else {
+            enroll_reject(context, "missing or invalid code_hash");
+            return Err(Response::json_error(400, "Missing or invalid code_hash"));
+        };
+        Ok((code_hash, "by-code_hash"))
+    } else {
+        let Some(code) = code_value.and_then(|v| v.as_str()) else {
+            enroll_reject(context, "missing pairing code");
+            return Err(Response::json_error(400, "Missing pairing code"));
+        };
+        Ok((pairing_code_hash(code), "by-code"))
+    }
+}
+
+/// First 8 hex chars of a code hash, for logs.
+fn enroll_hash_prefix(code_hash: &[u8; PUBKEY_SIZE]) -> String {
+    hex_encode(&code_hash[..4])
+}
+
 fn enroll_debug(message: &str) {
     static DEBUG: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     let enabled = *DEBUG.get_or_init(|| {
@@ -1985,8 +2048,10 @@ fn handle_enroll_begin(state: &ApiState, request: &Request) -> Response {
 /// Signed (TWREQUEST, member key) and restricted to parent members
 /// (the same standing as `POST /enroll/approve`'s parent path:
 /// a registered member with at least one device on record).
-/// Body (JSON): `code` (the
-/// pairing code; `pairing_code` accepted as an alias). Creates a
+/// Body (JSON): exactly one of `code` (the
+/// pairing code; `pairing_code` accepted as an alias) or
+/// `code_hash` (64 lowercase hex of the stored pairing code hash,
+/// as listed by `GET /enroll/pending`). Creates a
 /// 32-byte random nonce, stores only SHA-256 of it bound to the
 /// enrollment's canonical id (`code_hash`, the pairing primary
 /// key), single-use, 2-minute expiry; minting replaces any live
@@ -2022,15 +2087,11 @@ fn handle_enroll_presence_challenge(state: &ApiState, request: &Request) -> Resp
         enroll_reject("presence-challenge", "body is not valid JSON");
         return Response::json_error(400, "Invalid JSON body");
     };
-    let code = body
-        .get("code")
-        .or_else(|| body.get("pairing_code"))
-        .and_then(|v| v.as_str());
-    let Some(code) = code else {
-        enroll_reject("presence-challenge", "missing pairing code");
-        return Response::json_error(400, "Missing pairing code");
-    };
-    let code_hash = pairing_code_hash(code);
+    let (code_hash, id_form) =
+        match resolve_pending_code_hash(&body, "presence-challenge", true) {
+            Ok(v) => v,
+            Err(resp) => return resp,
+        };
     let record = match store.pairing_get(&code_hash) {
         Ok(Some(r)) => r,
         Ok(None) => {
@@ -2066,9 +2127,9 @@ fn handle_enroll_presence_challenge(state: &ApiState, request: &Request) -> Resp
     match store.presence_challenge_create(&code_hash, &nonce_hash, now, expires_at) {
         Ok(()) => {
             enroll_info(&format!(
-                "presence-challenge issued requester={} code={} member={} expires_at={expires_at}",
+                "presence-challenge issued requester={} form={id_form} code_hash={} member={} expires_at={expires_at}",
                 enroll_key_prefix(&requester),
-                enroll_prefix(code),
+                enroll_hash_prefix(&code_hash),
                 enroll_key_prefix(&record.member_pubkey),
             ));
             Response::json(
@@ -2091,7 +2152,8 @@ fn handle_enroll_presence_challenge(state: &ApiState, request: &Request) -> Resp
 }
 
 /// `POST /enroll/approve` — an approver completes a pairing.
-/// Body (JSON): `code`, `timestamp`, `signature` (hex), plus
+/// Body (JSON): exactly one of `code` / `code_hash` (see
+/// [`resolve_pending_code_hash`]), `timestamp`, `signature` (hex), plus
 /// the parent approver (`approver_member_pubkey` +
 /// `approver_device_pubkey`). The signature is the approver's
 /// device key over the enrollment approval digest, binding
@@ -2110,11 +2172,10 @@ fn handle_enroll_approve(state: &ApiState, request: &Request) -> Response {
         enroll_reject("approve", "body is not valid JSON");
         return Response::json_error(400, "Invalid JSON body");
     };
-    let Some(code) = body.get("code").and_then(|v| v.as_str()) else {
-        enroll_reject("approve", "missing pairing code");
-        return Response::json_error(400, "Missing pairing code");
+    let (code_hash, id_form) = match resolve_pending_code_hash(&body, "approve", false) {
+        Ok(v) => v,
+        Err(resp) => return resp,
     };
-    let code_hash = pairing_code_hash(code);
     let Some(timestamp) = body.get("timestamp").and_then(|v| v.as_u64()) else {
         enroll_reject("approve", "missing or invalid timestamp");
         return Response::json_error(400, "Missing or invalid timestamp");
@@ -2174,8 +2235,8 @@ fn handle_enroll_approve(state: &ApiState, request: &Request) -> Response {
         }
     };
     let context = format!(
-        "approve code={} member={} device={}",
-        enroll_prefix(code),
+        "approve form={id_form} code_hash={} member={} device={}",
+        enroll_hash_prefix(&code_hash),
         enroll_key_prefix(&record.member_pubkey),
         enroll_key_prefix(&record.device_pubkey)
     );
@@ -2355,7 +2416,7 @@ fn handle_enroll_approve(state: &ApiState, request: &Request) -> Response {
     match store.pairing_complete(&code_hash, &approval, now) {
         Ok(crate::store::PairingCompleteOutcome::Completed) => {
             enroll_info(&format!(
-                "approve approved approver={} joiner={} approver_device={} joiner_device={} code={}",
+                "approve approved approver={} joiner={} approver_device={} joiner_device={} form={id_form} code_hash={}",
                 approval
                     .approver_member_pubkey
                     .as_ref()
@@ -2368,7 +2429,7 @@ fn handle_enroll_approve(state: &ApiState, request: &Request) -> Response {
                     .map(enroll_key_prefix)
                     .unwrap_or_else(|| "none".to_string()),
                 enroll_key_prefix(&record.device_pubkey),
-                enroll_prefix(code),
+                enroll_hash_prefix(&code_hash),
             ));
             Response::json(
                 200,
@@ -2455,7 +2516,9 @@ fn handle_enroll_status(state: &ApiState, request: &Request) -> Response {
 
 /// The joiner-details object for one still-pending pairing:
 /// everything an approver needs to sign `POST /enroll/approve`,
-/// plus `invite_id` when the joiner carried one. `Err` is the
+/// plus `code_hash` (hex of the stored pairing code hash, so the
+/// approver can identify this pending by hash alone) and
+/// `invite_id` when the joiner carried one. `Err` is the
 /// stored-certificate decode failure.
 fn pending_entry(record: &PairingRecord) -> Result<serde_json::Value, String> {
     let cert = DeviceCertificate::decode(record.cert.as_slice()).map_err(|e| e.to_string())?;
@@ -2466,6 +2529,7 @@ fn pending_entry(record: &PairingRecord) -> Result<serde_json::Value, String> {
         "member_pubkey": hex_encode(&record.member_pubkey),
         "device_pubkey": hex_encode(&record.device_pubkey),
         "cert_hash": hex_encode(&record.cert_hash),
+        "code_hash": hex_encode(&record.code_hash),
         "expires_at": record.expires_at,
     });
     if let Some(invite_id) = &record.invite_id {
@@ -6545,6 +6609,7 @@ mod tests {
             keys,
             [
                 "cert_hash",
+                "code_hash",
                 "device_label",
                 "device_pubkey",
                 "display_name",
@@ -7058,6 +7123,291 @@ mod tests {
             .unwrap();
         assert_eq!(challenge.status, "used");
         assert!(challenge.used_at.is_some());
+    }
+
+    fn mint_presence_challenge_by_code_hash(
+        state: &ApiState,
+        id: &TestIdentity,
+        code_hash_hex: &str,
+    ) -> (u16, serde_json::Value) {
+        let mut req = signed_request(
+            &id.member,
+            &id.member_pk,
+            "POST",
+            "/enroll/presence-challenge",
+            "",
+            now_epoch(),
+        );
+        req.body = json!({ "code_hash": code_hash_hex }).to_string().into_bytes();
+        let resp = handle_request(state, &req);
+        let value: serde_json::Value =
+            serde_json::from_slice(&resp.body).unwrap_or(serde_json::Value::Null);
+        (resp.status, value)
+    }
+
+    fn mint_presence_challenge_with_body(
+        state: &ApiState,
+        id: &TestIdentity,
+        body: serde_json::Value,
+    ) -> (u16, serde_json::Value) {
+        let mut req = signed_request(
+            &id.member,
+            &id.member_pk,
+            "POST",
+            "/enroll/presence-challenge",
+            "",
+            now_epoch(),
+        );
+        req.body = body.to_string().into_bytes();
+        let resp = handle_request(state, &req);
+        let value: serde_json::Value =
+            serde_json::from_slice(&resp.body).unwrap_or(serde_json::Value::Null);
+        (resp.status, value)
+    }
+
+    fn approve_as_parent_by_code_hash_with_presence(
+        state: &ApiState,
+        code_hash_hex: &str,
+        approver: &TestIdentity,
+        target: &TestIdentity,
+        timestamp: u64,
+        nonce_hex: &str,
+        presence_sig_hex: &str,
+    ) -> Response {
+        let cert_hash: [u8; 32] = Sha256::digest(target.cert.encode_to_vec()).into();
+        let digest = crate::identity::enrollment_approval_digest(
+            &target.member_pk,
+            &target.device_pk,
+            &cert_hash,
+            timestamp,
+        );
+        let signature = approver.device.sign(&digest).to_bytes();
+        approve_with_body(
+            state,
+            json!({
+                "code_hash": code_hash_hex,
+                "timestamp": timestamp,
+                "signature": hex_encode(&signature),
+                "approver_member_pubkey": hex_encode(&approver.member_pk),
+                "approver_device_pubkey": hex_encode(&approver.device_pk),
+                "presence_nonce": nonce_hex,
+                "presence_signature": presence_sig_hex,
+            }),
+        )
+    }
+
+    #[test]
+    fn pending_entry_carries_code_hash_matching_code_and_list_form() {
+        let (state, founder, _recovery) = founder_and_state();
+        let now = now_epoch();
+        let newcomer = make_identity(21, 22, "Kid iPhone", now);
+        let (status, begin) = enroll_begin(&state, &newcomer, "Alex");
+        assert_eq!(status, 200);
+        let code = begin["code"].as_str().unwrap().to_string();
+        let expected = hex_encode(&pairing_code_hash(&code));
+        // By-code form.
+        let resp = enroll_pending(&state, &founder.member, &founder.member_pk, &code);
+        assert_eq!(resp.status, 200);
+        let v: serde_json::Value = serde_json::from_slice(&resp.body).unwrap();
+        assert_eq!(v["code_hash"], expected);
+        // List form carries the same hash.
+        let resp = enroll_pending_list(&state, &founder.member, &founder.member_pk, "");
+        assert_eq!(resp.status, 200);
+        let v: serde_json::Value = serde_json::from_slice(&resp.body).unwrap();
+        let pending = v["pending"].as_array().unwrap();
+        assert_eq!(pending.len(), 1);
+        assert_eq!(pending[0]["code_hash"], expected);
+        // Bluetooth identity token is the first 8 bytes of the hash.
+        let hash_bytes = pairing_code_hash(&code);
+        assert_eq!(&expected[..16], hex_encode(&hash_bytes[..8]));
+    }
+
+    #[test]
+    fn presence_challenge_by_code_hash_nonce_is_consumed_by_approve_by_code_hash() {
+        let (state, founder, _recovery) = founder_and_state();
+        let now = now_epoch();
+        let newcomer = make_identity(21, 22, "phone", now);
+        let (status, begin) = enroll_begin(&state, &newcomer, "New Member");
+        assert_eq!(status, 200);
+        let code = begin["code"].as_str().unwrap().to_string();
+        let code_hash_hex = hex_encode(&pairing_code_hash(&code));
+        let (status, mint) = mint_presence_challenge_by_code_hash(&state, &founder, &code_hash_hex);
+        assert_eq!(status, 200, "mint body: {mint}");
+        let nonce = mint["nonce"].as_str().unwrap().to_string();
+        // Challenge is stored under the same code_hash.
+        {
+            let store = state.store.lock().unwrap();
+            let record = store
+                .presence_challenge_get(&pairing_code_hash(&code))
+                .unwrap()
+                .expect("challenge stored by code_hash");
+            let nonce_bytes = hex_decode(&nonce).unwrap();
+            let expected_hash: [u8; 32] = Sha256::digest(&nonce_bytes).into();
+            assert_eq!(record.nonce_hash, expected_hash);
+        }
+        let sig = presence_signature(&newcomer, &nonce, &code, &founder);
+        let resp = approve_as_parent_by_code_hash_with_presence(
+            &state,
+            &code_hash_hex,
+            &founder,
+            &newcomer,
+            now_epoch(),
+            &nonce,
+            &sig,
+        );
+        assert_eq!(
+            resp.status, 200,
+            "approve body: {}",
+            String::from_utf8_lossy(&resp.body)
+        );
+        assert_eq!(enroll_status(&state, &code), "approved");
+        let store = state.store.lock().unwrap();
+        assert!(store.user_exists(&newcomer.member_pk));
+        let challenge = store
+            .presence_challenge_get(&pairing_code_hash(&code))
+            .unwrap()
+            .unwrap();
+        assert_eq!(challenge.status, "used");
+    }
+
+    #[test]
+    fn approve_by_raw_code_still_works_after_code_hash_support() {
+        // Mint by raw code, approve by raw code (pre-existing flow).
+        let (state, founder, _recovery) = founder_and_state();
+        let now = now_epoch();
+        let newcomer = make_identity(21, 22, "phone", now);
+        let (status, begin) = enroll_begin(&state, &newcomer, "New Member");
+        assert_eq!(status, 200);
+        let code = begin["code"].as_str().unwrap().to_string();
+        let (status, mint) = mint_presence_challenge(&state, &founder, &code);
+        assert_eq!(status, 200, "mint body: {mint}");
+        let nonce = mint["nonce"].as_str().unwrap().to_string();
+        let sig = presence_signature(&newcomer, &nonce, &code, &founder);
+        let resp = approve_as_parent_with_presence(
+            &state,
+            &code,
+            &founder,
+            &newcomer,
+            now_epoch(),
+            &nonce,
+            &sig,
+        );
+        assert_eq!(resp.status, 200, "body: {}", String::from_utf8_lossy(&resp.body));
+        assert_eq!(enroll_status(&state, &code), "approved");
+        let store = state.store.lock().unwrap();
+        assert!(store.user_exists(&newcomer.member_pk));
+    }
+
+    #[test]
+    fn presence_challenge_and_approve_reject_malformed_code_hash() {
+        let (state, founder, _recovery) = founder_and_state();
+        let now = now_epoch();
+        let newcomer = make_identity(21, 22, "phone", now);
+        let (status, begin) = enroll_begin(&state, &newcomer, "New Member");
+        assert_eq!(status, 200);
+        let code = begin["code"].as_str().unwrap().to_string();
+        let valid_hash = hex_encode(&pairing_code_hash(&code));
+        let malformed: Vec<serde_json::Value> = vec![
+            json!("abc"),
+            json!(""),
+            json!(valid_hash[..63].to_string()),
+            json!(format!("{valid_hash}0")),
+            json!(valid_hash.to_ascii_uppercase()),
+            json!(format!("{}g", &valid_hash[..63])),
+            json!(123),
+            json!(true),
+        ];
+        for bad in &malformed {
+            let (status, body) = mint_presence_challenge_with_body(
+                &state,
+                &founder,
+                json!({ "code_hash": bad }),
+            );
+            assert_eq!(status, 400, "code_hash {bad} should be 400, body: {body}");
+            assert!(body.get("error").is_some(), "body: {body}");
+        }
+        // Approve with a malformed code_hash is also a 400 and enrolls nothing.
+        for bad in &malformed {
+            let cert_hash: [u8; 32] = Sha256::digest(newcomer.cert.encode_to_vec()).into();
+            let timestamp = now_epoch();
+            let digest = crate::identity::enrollment_approval_digest(
+                &newcomer.member_pk,
+                &newcomer.device_pk,
+                &cert_hash,
+                timestamp,
+            );
+            let signature = founder.device.sign(&digest).to_bytes();
+            let resp = approve_with_body(
+                &state,
+                json!({
+                    "code_hash": bad,
+                    "timestamp": timestamp,
+                    "signature": hex_encode(&signature),
+                    "approver_member_pubkey": hex_encode(&founder.member_pk),
+                    "approver_device_pubkey": hex_encode(&founder.device_pk),
+                    "presence_nonce": hex_encode(&[7u8; 32]),
+                    "presence_signature": hex_encode(&[8u8; 64]),
+                }),
+            );
+            assert_eq!(resp.status, 400, "approve code_hash {bad} should be 400");
+        }
+        let store = state.store.lock().unwrap();
+        assert!(!store.user_exists(&newcomer.member_pk));
+        drop(store);
+        assert_eq!(enroll_status(&state, &code), "pending");
+        // No challenge was minted by the malformed attempts.
+        let store = state.store.lock().unwrap();
+        assert!(store
+            .presence_challenge_get(&pairing_code_hash(&code))
+            .unwrap()
+            .is_none());
+    }
+
+    #[test]
+    fn presence_challenge_and_approve_require_exactly_one_identifier() {
+        let (state, founder, _recovery) = founder_and_state();
+        let now = now_epoch();
+        let newcomer = make_identity(21, 22, "phone", now);
+        let (status, begin) = enroll_begin(&state, &newcomer, "New Member");
+        assert_eq!(status, 200);
+        let code = begin["code"].as_str().unwrap().to_string();
+        let valid_hash = hex_encode(&pairing_code_hash(&code));
+        // Neither.
+        let (status, body) = mint_presence_challenge_with_body(&state, &founder, json!({}));
+        assert_eq!(status, 400, "body: {body}");
+        // Both.
+        let (status, body) = mint_presence_challenge_with_body(
+            &state,
+            &founder,
+            json!({ "code": code, "code_hash": valid_hash }),
+        );
+        assert_eq!(status, 400, "body: {body}");
+        // Approve: neither.
+        let resp = approve_with_body(
+            &state,
+            json!({
+                "timestamp": now_epoch(),
+                "signature": hex_encode(&[1u8; 64]),
+                "approver_member_pubkey": hex_encode(&founder.member_pk),
+                "approver_device_pubkey": hex_encode(&founder.device_pk),
+            }),
+        );
+        assert_eq!(resp.status, 400);
+        // Approve: both.
+        let resp = approve_with_body(
+            &state,
+            json!({
+                "code": code,
+                "code_hash": valid_hash,
+                "timestamp": now_epoch(),
+                "signature": hex_encode(&[1u8; 64]),
+                "approver_member_pubkey": hex_encode(&founder.member_pk),
+                "approver_device_pubkey": hex_encode(&founder.device_pk),
+            }),
+        );
+        assert_eq!(resp.status, 400);
+        let store = state.store.lock().unwrap();
+        assert!(!store.user_exists(&newcomer.member_pk));
     }
 
     #[test]
