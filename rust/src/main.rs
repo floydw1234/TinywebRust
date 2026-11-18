@@ -27,6 +27,7 @@ pub mod identity;
 pub mod keystore;
 pub mod locations;
 pub mod proto;
+pub mod push;
 pub mod reactions;
 pub mod sessions;
 pub mod store;
@@ -70,6 +71,11 @@ pub struct NodeConfig {
     pub max_payload_bytes: usize,
     pub debug_mode: bool,
     pub log_level: String,
+    /// Control-plane wake endpoint (`TINYWEB_WAKE_URL`).
+    pub wake_url: String,
+    /// Shared secret for the wake endpoint
+    /// (`TINYWEB_WAKE_SECRET`); `None` disables wake-ups.
+    pub wake_secret: Option<String>,
 }
 
 impl Default for NodeConfig {
@@ -90,6 +96,8 @@ impl Default for NodeConfig {
             max_payload_bytes: 1024 * 1024,
             debug_mode: false,
             log_level: "INFO".to_string(),
+            wake_url: push::DEFAULT_WAKE_URL.to_string(),
+            wake_secret: None,
         }
     }
 }
@@ -191,6 +199,16 @@ pub fn apply_env_overrides(config: &mut NodeConfig) {
     }
     if let Ok(v) = std::env::var("TINYWEB_DEBUG") {
         config.debug_mode = v.parse::<i64>().map(|n| n != 0).unwrap_or(false);
+    }
+    if let Ok(v) = std::env::var("TINYWEB_WAKE_URL") {
+        if !v.is_empty() {
+            config.wake_url = v;
+        }
+    }
+    if let Ok(v) = std::env::var("TINYWEB_WAKE_SECRET") {
+        if !v.is_empty() {
+            config.wake_secret = Some(v);
+        }
     }
     if let Ok(v) = std::env::var("TINYWEB_LOG_LEVEL") {
         if v.eq_ignore_ascii_case("ERROR") {
@@ -838,13 +856,25 @@ fn run() -> i32 {
         })
     };
 
+    // Push wake-ups: without a wake secret they are disabled
+    // (registration endpoints still work); say so once, plainly.
+    let wake_config = push::WakeConfig {
+        url: config.wake_url.clone(),
+        secret: config.wake_secret.clone(),
+    };
+    let wake_service = wake_config.service();
+    if wake_service.is_none() {
+        println!("push: wake-ups disabled (TINYWEB_WAKE_SECRET not set); push token registration still available");
+    }
+
     // HTTP API (C `start_http_api` / `gossip_api_start`).
     let api_state = api::ApiState::with_blob_dir(
         store.clone(),
         Some(service.clone()),
         validation_config,
         blob_dir(),
-    );
+    )
+    .with_wake_service(wake_service);
     let mut api_server = match api::ApiServer::start(config.api_port, api_state) {
         Ok(s) => s,
         Err(e) => {
@@ -961,6 +991,24 @@ mod tests {
             ParseResult::Help => panic!("unexpected help"),
         };
         assert_eq!(cfg.node_id, "node_01");
+    }
+
+    #[test]
+    fn wake_config_defaults_to_hosted_endpoint_without_secret() {
+        let cfg = NodeConfig::default();
+        assert_eq!(cfg.wake_url, "https://tinyweb.win/v1/wake");
+        assert_eq!(cfg.wake_secret, None);
+        // No secret -> no service (wake-ups disabled).
+        let wake = push::WakeConfig {
+            url: cfg.wake_url.clone(),
+            secret: cfg.wake_secret.clone(),
+        };
+        assert!(wake.service().is_none());
+        let wake = push::WakeConfig {
+            url: cfg.wake_url.clone(),
+            secret: Some("test-secret".to_string()),
+        };
+        assert!(wake.service().is_some());
     }
 
     #[test]

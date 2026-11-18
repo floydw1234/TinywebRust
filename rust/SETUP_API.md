@@ -1223,6 +1223,101 @@ A store failure returns HTTP 500 `{"error": "Store
 error"}`. Wrong-method requests return HTTP 405
 `{"error": "Method Not Allowed"}`.
 
+## Push wake-ups (call ringing while the app is closed)
+
+A closed phone app can only be woken by Apple/Google push.
+The hosted control plane (`POST /v1/wake` on
+`https://tinyweb.win`) holds the APNs/FCM sender credentials
+and sends a content-free wake (`{"kind":"call-wake"}`). The
+family box holds each enrolled device's push token and, when
+a call INVITE arrives for a member, asks the control plane to
+wake that member's devices. A box can only wake its own
+family's tokens, because only enrolled devices can register
+tokens here.
+
+Tokens are stored in the `push_tokens` table
+(`member_pubkey`, `device_pubkey`, `platform`, `token`,
+`environment`, `updated_at`; primary key
+`(device_pubkey, platform)`).
+
+### POST /push/register
+
+Registers the caller's own push token. Authenticated like
+the other member endpoints (TWREQUEST headers,
+`X-User-Pubkey` / `X-Signature` / `X-Timestamp`, signed by
+the member key) and gated on enrollment: unauthenticated
+callers return HTTP 401, and a registered member with no
+enrolled device returns HTTP 403 `{"error": "Not enrolled"}`.
+
+Request body (JSON):
+
+```json
+{"platform": "apns", "token": "<device push token>", "environment": "sandbox"}
+```
+
+- `platform` (required): `apns` or `fcm`.
+- `token` (required): the device push token; must be
+  non-empty.
+- `environment` (optional): `sandbox` or `production`;
+  defaults to `sandbox`.
+- `device_pubkey` (optional, 64 hex chars): which of the
+  caller's devices this token belongs to. It must be an
+  enrolled, currently trusted device of the caller (HTTP
+  403 otherwise). When omitted, the caller's sole enrolled
+  device is used; a caller with several enrolled devices
+  must name one (HTTP 400 when omitted).
+
+Invalid platform/environment, an empty or missing token,
+and a malformed `device_pubkey` return HTTP 400.
+Registration upserts on `(device_pubkey, platform)`: a
+re-registration replaces the stored token and environment.
+Success, HTTP 200:
+
+```json
+{"status": "registered", "platform": "apns", "environment": "sandbox", "device_pubkey": "<64 hex chars>"}
+```
+
+Registrations are logged with the token's 8-char prefix
+only, never the full token.
+
+### POST /push/unregister
+
+Deletes the caller's push token row. Same authentication
+and enrollment gate as register. Request body (JSON):
+`{"platform": "apns"}` (`device_pubkey` optional, resolved
+exactly as in register). An invalid platform returns HTTP
+400. Success, HTTP 200 (deleting a row that does not exist
+is still a success):
+
+```json
+{"status": "unregistered", "platform": "apns", "deleted": true}
+```
+
+### Wake behaviour on a call INVITE
+
+When `POST /content/submit` accepts a call signal (content
+type 168) whose kind is `invite`, after the signal is
+stored the node wakes every `push_tokens` row belonging to
+the addressed member: one POST per token to the wake URL
+with header `X-Tinyweb-Wake-Secret: <secret>` and JSON body
+`{"platform": ..., "token": ..., "environment": ...}`.
+Non-invite signals (`accept`, `decline`, `end`,
+`candidate`) never wake. If the wake response says
+`{"dead": true}`, that token row is deleted. Wake-ups are
+fire-and-forget: the HTTP call runs off the request path on
+a spawned thread, outcomes are logged with a `push:`
+prefix (token prefixes only), and a wake failure never
+affects the signal submit's response.
+
+Configuration (environment variables):
+
+- `TINYWEB_WAKE_URL`: wake endpoint; default
+  `https://tinyweb.win/v1/wake`.
+- `TINYWEB_WAKE_SECRET`: shared secret sent as
+  `X-Tinyweb-Wake-Secret`; no default. When unset, wake-ups
+  are disabled and the node logs one plain line at startup
+  saying so; the registration endpoints above still work.
+
 ## Watch Together (living-room TV)
 
 The living room has ONE TV. Three signed record types model

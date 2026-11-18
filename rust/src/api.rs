@@ -534,6 +534,10 @@ pub enum Route {
     WatchStreamToken,
     /// `GET /calls/signals` — call signals addressed to the caller.
     CallSignals,
+    /// `POST /push/register` — register the caller's push token.
+    PushRegister,
+    /// `POST /push/unregister` — delete the caller's push token.
+    PushUnregister,
     /// `GET /watch/tv` — current living-room TV state.
     WatchTv,
     /// `GET /watch/couch` — currently seated members for the TV session.
@@ -580,6 +584,8 @@ pub fn route(path: &str) -> Route {
         "/watch/progress" => Route::WatchProgress,
         "/watch/stream-token" => Route::WatchStreamToken,
         "/calls/signals" => Route::CallSignals,
+        "/push/register" => Route::PushRegister,
+        "/push/unregister" => Route::PushUnregister,
         "/watch/tv" => Route::WatchTv,
         "/watch/couch" => Route::WatchCouch,
         "/watch/chat" => Route::WatchChat,
@@ -646,7 +652,7 @@ fn allowed_methods_for(path: &str) -> &'static str {
         "/messages/submit" | "/gossip/message" | "/location/update" | "/enroll/begin"
         | "/enroll/approve" | "/enroll/presence-challenge"
         | "/setup/founder" | "/devices/revoke"
-        | "/content/submit" => {
+        | "/content/submit" | "/push/register" | "/push/unregister" => {
             "POST, OPTIONS"
         }
         "/groups" => "GET, POST, OPTIONS",
@@ -695,6 +701,11 @@ pub struct ApiState {
     /// dir; the node binary points it at `state/blobs` and
     /// tests point it at a scratch dir of their own.
     pub blob_dir: std::path::PathBuf,
+    /// Push wake service (control-plane URL + secret + sender),
+    /// `None` when wake-ups are disabled (no wake secret
+    /// configured): push registration still works, call INVITEs
+    /// simply wake nobody.
+    pub wake_service: Option<Arc<crate::push::WakeService>>,
 }
 
 impl ApiState {
@@ -709,6 +720,7 @@ impl ApiState {
             validation_config,
             blob_dir: std::env::temp_dir()
                 .join(format!("tinyweb-blobs-{}", std::process::id())),
+            wake_service: None,
         }
     }
 
@@ -725,7 +737,15 @@ impl ApiState {
             gossip,
             validation_config,
             blob_dir,
+            wake_service: None,
         }
+    }
+
+    /// [`ApiState::new`] with a push wake service (the node
+    /// binary wires the configured one; tests wire a local one).
+    pub fn with_wake_service(mut self, wake_service: Option<Arc<crate::push::WakeService>>) -> Self {
+        self.wake_service = wake_service;
+        self
     }
 }
 
@@ -1148,6 +1168,14 @@ pub fn handle_request(state: &ApiState, request: &Request) -> Response {
         },
         Route::CallSignals => match request.method.as_str() {
             "GET" => handle_call_signals(state, request),
+            _ => Response::json_error(405, "Method Not Allowed"),
+        },
+        Route::PushRegister => match request.method.as_str() {
+            "POST" => handle_push_register(state, request),
+            _ => Response::json_error(405, "Method Not Allowed"),
+        },
+        Route::PushUnregister => match request.method.as_str() {
+            "POST" => handle_push_unregister(state, request),
             _ => Response::json_error(405, "Method Not Allowed"),
         },
         Route::WatchTv => match request.method.as_str() {
@@ -4029,6 +4057,26 @@ fn handle_content_submit(state: &ApiState, request: &Request) -> Response {
             let _ = store.couch_chat_project_pending();
         }
     }
+    // Push wake-up: an accepted INVITE wakes the addressee's
+    // devices via the control plane. Fire-and-forget on a
+    // spawned thread — never on this request path, and a wake
+    // failure never changes this response. Only invites wake;
+    // accept/decline/end/candidate stay silent.
+    if let Some(signal) = &call_signal_submit {
+        if signal.kind == "invite" {
+            if let Some(service) = &state.wake_service {
+                if let Ok(to_member) =
+                    <[u8; PUBKEY_SIZE]>::try_from(signal.to_member_pubkey.as_slice())
+                {
+                    crate::push::WakeService::spawn_wake_member(
+                        service.clone(),
+                        state.store.clone(),
+                        to_member,
+                    );
+                }
+            }
+        }
+    }
     // A blob tombstone reclaims the out-of-band bytes at once
     // (the sweep is idempotent and also runs lazily on blob
     // reads/writes, so a tombstone that arrived by gossip is
@@ -4647,6 +4695,201 @@ fn handle_call_signals(state: &ApiState, request: &Request) -> Response {
         .collect();
     let count = signals.len();
     Response::json(200, json!({ "signals": signals, "count": count }).to_string())
+}
+
+fn push_reject(context: &str, reason: &str) {
+    eprintln!("push: rejected {context}: {reason}");
+}
+
+/// Resolve which of the caller's devices a push register /
+/// unregister acts on. The body may name `device_pubkey` (hex);
+/// it must be an enrolled, currently trusted device of the
+/// caller. Without one, the caller's sole trusted device is
+/// used; several trusted devices with none named is a 400 (the
+/// caller must say which device the token belongs to), and no
+/// trusted device is a 403.
+fn resolve_push_device(
+    state: &ApiState,
+    requester: &[u8; PUBKEY_SIZE],
+    body: &serde_json::Value,
+    context: &str,
+) -> Result<[u8; PUBKEY_SIZE], Response> {
+    let now = now_epoch();
+    let store = state.store.lock().unwrap();
+    if let Some(value) = body.get("device_pubkey") {
+        if !value.is_null() {
+            let Some(device) = value.as_str().and_then(hex_decode_32) else {
+                push_reject(context, "invalid device_pubkey");
+                return Err(Response::json_error(400, "Invalid device_pubkey"));
+            };
+            return match store.device_is_trusted(requester, &device, now) {
+                Ok(true) => Ok(device),
+                Ok(false) => {
+                    push_reject(
+                        context,
+                        &format!(
+                            "device {} is not an enrolled device of the caller",
+                            enroll_key_prefix(&device)
+                        ),
+                    );
+                    Err(Response::json_error(403, "Device not enrolled"))
+                }
+                Err(_) => Err(Response::json_error(500, "Store error")),
+            };
+        }
+    }
+    let devices = match store.device_list(requester) {
+        Ok(d) => d,
+        Err(_) => return Err(Response::json_error(500, "Store error")),
+    };
+    let mut trusted = Vec::new();
+    for device in &devices {
+        match store.device_is_trusted(requester, &device.device_pubkey, now) {
+            Ok(true) => trusted.push(device.device_pubkey),
+            Ok(false) => {}
+            Err(_) => return Err(Response::json_error(500, "Store error")),
+        }
+    }
+    match trusted.as_slice() {
+        [only] => Ok(*only),
+        [] => {
+            push_reject(context, "caller has no enrolled device");
+            Err(Response::json_error(403, "Not enrolled"))
+        }
+        _ => {
+            push_reject(context, "device_pubkey required: caller has several devices");
+            Err(Response::json_error(
+                400,
+                "device_pubkey required: caller has several enrolled devices",
+            ))
+        }
+    }
+}
+
+/// The validated platform from a push body (`apns` | `fcm`),
+/// a 400 otherwise.
+fn push_platform(body: &serde_json::Value, context: &str) -> Result<String, Response> {
+    match body.get("platform").and_then(|v| v.as_str()) {
+        Some(p) if crate::push::is_valid_platform(p) => Ok(p.to_string()),
+        _ => {
+            push_reject(context, "missing or invalid platform");
+            Err(Response::json_error(400, "Missing or invalid platform"))
+        }
+    }
+}
+
+/// `POST /push/register` — an enrolled device registers its
+/// own push token for call wake-ups. Authenticated like the
+/// other member endpoints (TWREQUEST, member key) and gated on
+/// enrollment: unenrolled callers are refused. Body (JSON):
+/// `{"platform": "apns"|"fcm", "token": "<string>",
+/// "environment": "sandbox"|"production"}` (environment
+/// optional, default `sandbox`; `device_pubkey` optional hex,
+/// see [`resolve_push_device`]). Upserts on (device, platform).
+/// Only the token's 8-char prefix is ever logged.
+fn handle_push_register(state: &ApiState, request: &Request) -> Response {
+    let requester = match authenticate_enrolled(state, request, "push register") {
+        Ok(k) => k,
+        Err(r) => return r,
+    };
+    let Some(body) = json_body(request) else {
+        push_reject("register", "invalid JSON body");
+        return Response::json_error(400, "Invalid JSON body");
+    };
+    let platform = match push_platform(&body, "register") {
+        Ok(p) => p,
+        Err(r) => return r,
+    };
+    let token = match body.get("token").and_then(|v| v.as_str()) {
+        Some(t) if !t.trim().is_empty() => t.to_string(),
+        _ => {
+            push_reject("register", "missing or empty token");
+            return Response::json_error(400, "Missing or empty token");
+        }
+    };
+    let environment = match body.get("environment") {
+        None | Some(serde_json::Value::Null) => crate::push::DEFAULT_PUSH_ENVIRONMENT.to_string(),
+        Some(v) => match v.as_str() {
+            Some(e) if crate::push::is_valid_environment(e) => e.to_string(),
+            _ => {
+                push_reject("register", "invalid environment");
+                return Response::json_error(400, "Invalid environment");
+            }
+        },
+    };
+    let device = match resolve_push_device(state, &requester, &body, "register") {
+        Ok(d) => d,
+        Err(r) => return r,
+    };
+    {
+        let store = state.store.lock().unwrap();
+        if store
+            .push_token_upsert(&requester, &device, &platform, &token, &environment, now_epoch())
+            .is_err()
+        {
+            return Response::json_error(500, "Store error");
+        }
+    }
+    eprintln!(
+        "push: registered platform={platform} environment={environment} token={} member={} device={}",
+        crate::push::token_prefix(&token),
+        enroll_key_prefix(&requester),
+        enroll_key_prefix(&device)
+    );
+    Response::json(
+        200,
+        json!({
+            "status": "registered",
+            "platform": platform,
+            "environment": environment,
+            "device_pubkey": hex_encode(&device),
+        })
+        .to_string(),
+    )
+}
+
+/// `POST /push/unregister` — delete the caller's push token
+/// row for one platform. Body (JSON): `{"platform": ...}`
+/// (`device_pubkey` optional, as in register). Deleting a row
+/// that does not exist is still a 200.
+fn handle_push_unregister(state: &ApiState, request: &Request) -> Response {
+    let requester = match authenticate_enrolled(state, request, "push unregister") {
+        Ok(k) => k,
+        Err(r) => return r,
+    };
+    let Some(body) = json_body(request) else {
+        push_reject("unregister", "invalid JSON body");
+        return Response::json_error(400, "Invalid JSON body");
+    };
+    let platform = match push_platform(&body, "unregister") {
+        Ok(p) => p,
+        Err(r) => return r,
+    };
+    let device = match resolve_push_device(state, &requester, &body, "unregister") {
+        Ok(d) => d,
+        Err(r) => return r,
+    };
+    let deleted = {
+        let store = state.store.lock().unwrap();
+        match store.push_token_delete(&device, &platform) {
+            Ok(d) => d,
+            Err(_) => return Response::json_error(500, "Store error"),
+        }
+    };
+    eprintln!(
+        "push: unregistered platform={platform} deleted={deleted} member={} device={}",
+        enroll_key_prefix(&requester),
+        enroll_key_prefix(&device)
+    );
+    Response::json(
+        200,
+        json!({
+            "status": "unregistered",
+            "platform": platform,
+            "deleted": deleted,
+        })
+        .to_string(),
+    )
 }
 
 fn household_reject(context: &str, reason: &str) {
@@ -10304,6 +10547,370 @@ mod tests {
         // Nothing was stored.
         let (_, list) = fetch_signals(&state, &b, &format!("since={}", now - 10));
         assert_eq!(list["count"], 0);
+    }
+
+    // -- Push tokens + wake-ups --------------------------------
+
+    fn push_call(
+        state: &ApiState,
+        member: &GroupTestMember,
+        path: &str,
+        body: serde_json::Value,
+    ) -> Response {
+        handle_request(state, &signed_json(member, "POST", path, body))
+    }
+
+    struct CapturedWake {
+        secret: String,
+        body: serde_json::Value,
+    }
+
+    /// A local stand-in for the hosted wake endpoint: captures
+    /// each POST (secret header + JSON body) and replies with
+    /// `response_body`. Fake tokens/secrets only.
+    fn wake_listener(
+        response_body: &'static str,
+    ) -> (String, std::sync::mpsc::Receiver<CapturedWake>) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(mut stream) = stream else { continue };
+                let Some(req) = read_request(&mut stream) else {
+                    continue;
+                };
+                let secret = req
+                    .header("X-Tinyweb-Wake-Secret")
+                    .unwrap_or("")
+                    .to_string();
+                let body: serde_json::Value =
+                    serde_json::from_slice(&req.body).unwrap_or(serde_json::Value::Null);
+                let _ = tx.send(CapturedWake { secret, body });
+                let response = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    response_body.len(),
+                    response_body
+                );
+                let _ = stream.write_all(response.as_bytes());
+            }
+        });
+        (format!("http://{addr}/v1/wake"), rx)
+    }
+
+    fn wake_state(url: String) -> ApiState {
+        empty_state().with_wake_service(Some(Arc::new(crate::push::WakeService::new(
+            url,
+            "test-wake-secret",
+        ))))
+    }
+
+    #[test]
+    fn push_register_unregister_upsert_and_auth() {
+        assert_eq!(route("/push/register"), Route::PushRegister);
+        assert_eq!(route("/push/unregister"), Route::PushUnregister);
+        // No wake secret on this state: registration still works.
+        let state = empty_state();
+        assert!(state.wake_service.is_none());
+        let a = group_test_member(&state, "A");
+        let b = group_test_member(&state, "B");
+
+        // Unauthenticated caller refused.
+        let mut bare = bare_request("POST", "/push/register");
+        bare.body = json!({"platform":"apns","token":"faketoken-a1"})
+            .to_string()
+            .into_bytes();
+        assert_eq!(handle_request(&state, &bare).status, 401);
+
+        // Unregistered key refused (401), and a registered member
+        // with no enrolled device refused (403).
+        let stranger = SigningKey::from_bytes(&[41u8; 32]);
+        let stranger_pk = stranger.verifying_key().to_bytes();
+        let mut req = signed_request(
+            &stranger,
+            &stranger_pk,
+            "POST",
+            "/push/register",
+            "",
+            now_epoch(),
+        );
+        req.body = json!({"platform":"apns","token":"faketoken-x1"})
+            .to_string()
+            .into_bytes();
+        assert_eq!(handle_request(&state, &req).status, 401);
+        let mut no_device_ks = MemberKeystore::new();
+        no_device_ks.generate_member_key().unwrap();
+        let no_device_pk = no_device_ks.member_public_key().unwrap();
+        let no_device_signing = SigningKey::from_keypair_bytes(
+            &no_device_ks.member_keystore().get_private_key().unwrap(),
+        )
+        .unwrap();
+        {
+            let store = state.store.lock().unwrap();
+            store.user_register(&no_device_pk, "NoDevice").unwrap();
+        }
+        let mut req = signed_request(
+            &no_device_signing,
+            &no_device_pk,
+            "POST",
+            "/push/register",
+            "",
+            now_epoch(),
+        );
+        req.body = json!({"platform":"apns","token":"faketoken-x2"})
+            .to_string()
+            .into_bytes();
+        assert_eq!(handle_request(&state, &req).status, 403);
+
+        // Register (default environment sandbox), naming the
+        // device explicitly.
+        let resp = push_call(
+            &state,
+            &a,
+            "/push/register",
+            json!({"platform":"apns","token":"faketoken-a-apns-1","device_pubkey":hex_encode(&a.device_pk)}),
+        );
+        assert_eq!(resp.status, 200, "register: {}", String::from_utf8_lossy(&resp.body));
+        {
+            let store = state.store.lock().unwrap();
+            let row = store.push_token_get(&a.device_pk, "apns").unwrap().unwrap();
+            assert_eq!(row.member_pubkey, a.member_pk);
+            assert_eq!(row.device_pubkey, a.device_pk);
+            assert_eq!(row.token, "faketoken-a-apns-1");
+            assert_eq!(row.environment, "sandbox");
+            assert!(row.updated_at > 0);
+        }
+
+        // Upsert on (device, platform): new token + environment
+        // replace the row, no second row appears.
+        let resp = push_call(
+            &state,
+            &a,
+            "/push/register",
+            json!({"platform":"apns","token":"faketoken-a-apns-2","environment":"production"}),
+        );
+        assert_eq!(resp.status, 200);
+        // A second platform is a second row.
+        let resp = push_call(
+            &state,
+            &a,
+            "/push/register",
+            json!({"platform":"fcm","token":"faketoken-a-fcm-1"}),
+        );
+        assert_eq!(resp.status, 200);
+        {
+            let store = state.store.lock().unwrap();
+            let row = store.push_token_get(&a.device_pk, "apns").unwrap().unwrap();
+            assert_eq!(row.token, "faketoken-a-apns-2");
+            assert_eq!(row.environment, "production");
+            assert_eq!(store.push_tokens_for_member(&a.member_pk).unwrap().len(), 2);
+        }
+
+        // Validation: bad platform, bad environment, empty and
+        // missing token are all 400 and change nothing.
+        for body in [
+            json!({"platform":"webpush","token":"faketoken-v1"}),
+            json!({"platform":"apns","token":"faketoken-v1","environment":"staging"}),
+            json!({"platform":"apns","token":""}),
+            json!({"platform":"apns"}),
+        ] {
+            let resp = push_call(&state, &a, "/push/register", body);
+            assert_eq!(resp.status, 400, "body should be refused");
+        }
+        // Naming another member's device is refused.
+        let resp = push_call(
+            &state,
+            &a,
+            "/push/register",
+            json!({"platform":"apns","token":"faketoken-v2","device_pubkey":hex_encode(&b.device_pk)}),
+        );
+        assert_eq!(resp.status, 403);
+        {
+            let store = state.store.lock().unwrap();
+            assert_eq!(
+                store.push_token_get(&a.device_pk, "apns").unwrap().unwrap().token,
+                "faketoken-a-apns-2"
+            );
+            assert!(store.push_tokens_for_member(&b.member_pk).unwrap().is_empty());
+        }
+
+        // Unregister deletes only the caller's (device, platform)
+        // row; a repeat is still 200 with deleted=false.
+        let resp = push_call(&state, &a, "/push/unregister", json!({"platform":"apns"}));
+        assert_eq!(resp.status, 200);
+        let v: serde_json::Value = serde_json::from_slice(&resp.body).unwrap();
+        assert_eq!(v["deleted"], true);
+        let resp = push_call(&state, &a, "/push/unregister", json!({"platform":"apns"}));
+        assert_eq!(resp.status, 200);
+        let v: serde_json::Value = serde_json::from_slice(&resp.body).unwrap();
+        assert_eq!(v["deleted"], false);
+        let resp = push_call(&state, &a, "/push/unregister", json!({"platform":"nope"}));
+        assert_eq!(resp.status, 400);
+        let mut bare = bare_request("POST", "/push/unregister");
+        bare.body = json!({"platform":"fcm"}).to_string().into_bytes();
+        assert_eq!(handle_request(&state, &bare).status, 401);
+        {
+            let store = state.store.lock().unwrap();
+            assert!(store.push_token_get(&a.device_pk, "apns").unwrap().is_none());
+            assert!(store.push_token_get(&a.device_pk, "fcm").unwrap().is_some());
+        }
+    }
+
+    #[test]
+    fn push_invite_wakes_recipient_tokens_only() {
+        let (url, rx) = wake_listener("{\"dead\":false}");
+        let state = wake_state(url);
+        let a = group_test_member(&state, "A");
+        let b = group_test_member(&state, "B");
+        let c = group_test_member(&state, "C");
+        for (member, platform, token) in [
+            (&b, "apns", "faketoken-b-apns-1"),
+            (&b, "fcm", "faketoken-b-fcm-1"),
+            (&c, "apns", "faketoken-c-apns-1"),
+        ] {
+            let resp = push_call(
+                &state,
+                member,
+                "/push/register",
+                json!({"platform":platform,"token":token}),
+            );
+            assert_eq!(resp.status, 200);
+        }
+
+        let now = now_epoch();
+        let invite = build_call_for(&a, &sample_call_signal(&b, "invite", "v=0 offer-sdp", now));
+        let resp = submit_content(&state, &a, &invite);
+        assert_eq!(resp.status, 202, "invite: {}", String::from_utf8_lossy(&resp.body));
+
+        // Exactly B's two tokens are woken, with the wake secret
+        // header and platform/token/environment bodies.
+        let mut wakes = Vec::new();
+        for _ in 0..2 {
+            wakes.push(
+                rx.recv_timeout(std::time::Duration::from_secs(10))
+                    .expect("recipient wake should arrive"),
+            );
+        }
+        wakes.sort_by(|x, y| x.body["platform"].as_str().cmp(&y.body["platform"].as_str()));
+        assert_eq!(wakes[0].body["platform"], "apns");
+        assert_eq!(wakes[0].body["token"], "faketoken-b-apns-1");
+        assert_eq!(wakes[0].body["environment"], "sandbox");
+        assert_eq!(wakes[1].body["platform"], "fcm");
+        assert_eq!(wakes[1].body["token"], "faketoken-b-fcm-1");
+        for wake in &wakes {
+            assert_eq!(wake.secret, "test-wake-secret");
+        }
+        // Nobody else is woken (not C, not the sender).
+        assert!(rx
+            .recv_timeout(std::time::Duration::from_millis(500))
+            .is_err());
+        // dead:false keeps the tokens.
+        let store = state.store.lock().unwrap();
+        assert_eq!(store.push_tokens_for_member(&b.member_pk).unwrap().len(), 2);
+    }
+
+    #[test]
+    fn push_non_invite_signals_do_not_wake() {
+        let (url, rx) = wake_listener("{\"dead\":false}");
+        let state = wake_state(url);
+        let a = group_test_member(&state, "A");
+        let b = group_test_member(&state, "B");
+        let resp = push_call(
+            &state,
+            &b,
+            "/push/register",
+            json!({"platform":"apns","token":"faketoken-b-apns-1"}),
+        );
+        assert_eq!(resp.status, 200);
+
+        let now = now_epoch();
+        for (i, (kind, payload)) in [
+            ("accept", "v=0 answer-sdp"),
+            ("decline", ""),
+            ("end", ""),
+            ("candidate", "{\"candidate\":\"candidate:1 1 udp 1 192.0.2.1 9 typ host\"}"),
+        ]
+        .iter()
+        .enumerate()
+        {
+            let signal = build_call_for(
+                &a,
+                &sample_call_signal(&b, kind, payload, now + i as u64),
+            );
+            let resp = submit_content(&state, &a, &signal);
+            assert_eq!(resp.status, 202, "{kind}: {}", String::from_utf8_lossy(&resp.body));
+        }
+        assert!(
+            rx.recv_timeout(std::time::Duration::from_millis(700)).is_err(),
+            "non-invite signals must not wake"
+        );
+    }
+
+    #[test]
+    fn push_dead_token_is_pruned() {
+        let (url, rx) = wake_listener("{\"dead\":true}");
+        let state = wake_state(url);
+        let a = group_test_member(&state, "A");
+        let b = group_test_member(&state, "B");
+        let resp = push_call(
+            &state,
+            &b,
+            "/push/register",
+            json!({"platform":"apns","token":"faketoken-b-dead-1"}),
+        );
+        assert_eq!(resp.status, 200);
+
+        let now = now_epoch();
+        let invite = build_call_for(&a, &sample_call_signal(&b, "invite", "v=0 offer-sdp", now));
+        assert_eq!(submit_content(&state, &a, &invite).status, 202);
+        let wake = rx
+            .recv_timeout(std::time::Duration::from_secs(10))
+            .expect("wake should arrive");
+        assert_eq!(wake.body["token"], "faketoken-b-dead-1");
+
+        // The dead token row is pruned shortly after.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        loop {
+            {
+                let store = state.store.lock().unwrap();
+                if store.push_token_get(&b.device_pk, "apns").unwrap().is_none() {
+                    break;
+                }
+            }
+            assert!(std::time::Instant::now() < deadline, "dead token was not pruned");
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+    }
+
+    #[test]
+    fn push_wake_failure_never_breaks_signal_submit() {
+        // A wake URL where nothing listens: the POST fails, the
+        // signal submit must still succeed and stay fetchable.
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        drop(listener);
+        let state = wake_state(format!("http://{addr}/v1/wake"));
+        let a = group_test_member(&state, "A");
+        let b = group_test_member(&state, "B");
+        let resp = push_call(
+            &state,
+            &b,
+            "/push/register",
+            json!({"platform":"fcm","token":"faketoken-b-fcm-1"}),
+        );
+        assert_eq!(resp.status, 200);
+
+        let now = now_epoch();
+        let invite = build_call_for(&a, &sample_call_signal(&b, "invite", "v=0 offer-sdp", now));
+        let resp = submit_content(&state, &a, &invite);
+        assert_eq!(resp.status, 202, "invite: {}", String::from_utf8_lossy(&resp.body));
+        let (_, list) = fetch_signals(&state, &b, &format!("since={}", now - 10));
+        assert_eq!(list["count"], 1);
+        // Give the spawned wake a moment; the token survives a
+        // plain failure (only dead:true prunes).
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        let store = state.store.lock().unwrap();
+        assert!(store.push_token_get(&b.device_pk, "fcm").unwrap().is_some());
     }
 
     // -- Stream tokens (playback) ---------------------------

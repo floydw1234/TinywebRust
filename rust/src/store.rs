@@ -849,6 +849,22 @@ pub struct StreamTokenRecord {
     pub expires_at: u64,
 }
 
+/// One row of the `push_tokens` table: one device's push
+/// token for waking a closed phone app (APNs/FCM). Registered
+/// by `POST /push/register`, keyed by (device, platform) so a
+/// device holds at most one token per platform.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PushTokenRecord {
+    pub member_pubkey: [u8; PUBKEY_SIZE],
+    pub device_pubkey: [u8; PUBKEY_SIZE],
+    /// `apns` or `fcm`.
+    pub platform: String,
+    pub token: String,
+    /// `sandbox` or `production`.
+    pub environment: String,
+    pub updated_at: u64,
+}
+
 /// One row of the `enrollments` table (Phase B3): the audit
 /// record of one completed enrollment — the UserRegistration
 /// (content type 1) and device certificate (content type 3) a
@@ -1025,6 +1041,7 @@ const CREATE_PAIRING_CODES: &str = "CREATE TABLE IF NOT EXISTS pairing_codes ( c
 const ADD_PAIRING_INVITE_ID: &str = "ALTER TABLE pairing_codes ADD COLUMN invite_id TEXT;";
 const CREATE_PRESENCE_CHALLENGES: &str = "CREATE TABLE IF NOT EXISTS presence_challenges ( code_hash BLOB PRIMARY KEY, nonce_hash BLOB NOT NULL, status TEXT NOT NULL DEFAULT 'pending', created_at INTEGER NOT NULL, expires_at INTEGER NOT NULL, used_at INTEGER);";
 const CREATE_STREAM_TOKENS: &str = "CREATE TABLE IF NOT EXISTS stream_tokens ( token_hash BLOB PRIMARY KEY, member_pubkey BLOB NOT NULL, blob_id BLOB NOT NULL, created_at INTEGER NOT NULL, expires_at INTEGER NOT NULL);";
+const CREATE_PUSH_TOKENS: &str = "CREATE TABLE IF NOT EXISTS push_tokens ( member_pubkey BLOB NOT NULL, device_pubkey BLOB NOT NULL, platform TEXT NOT NULL, token TEXT NOT NULL, environment TEXT NOT NULL DEFAULT 'sandbox', updated_at INTEGER NOT NULL DEFAULT 0, PRIMARY KEY (device_pubkey, platform));";
 const CREATE_ENROLLMENTS: &str = "CREATE TABLE IF NOT EXISTS enrollments ( id INTEGER PRIMARY KEY AUTOINCREMENT, member_pubkey BLOB NOT NULL, device_pubkey BLOB NOT NULL, cert_hash BLOB NOT NULL, approver_kind TEXT NOT NULL, approver_member_pubkey BLOB, approver_device_pubkey BLOB, approval_signature BLOB NOT NULL, approval_timestamp INTEGER NOT NULL DEFAULT 0, created_at INTEGER NOT NULL);";
 const CREATE_RECOVERY_APPROVERS: &str = "CREATE TABLE IF NOT EXISTS recovery_approvers ( recovery_pubkey BLOB PRIMARY KEY, label TEXT NOT NULL DEFAULT '', created_at INTEGER NOT NULL);";
 const CREATE_MESSAGE_SESSIONS: &str = "CREATE TABLE IF NOT EXISTS message_sessions ( message_id INTEGER PRIMARY KEY, session_id BLOB NOT NULL, message_index INTEGER NOT NULL, FOREIGN KEY (message_id) REFERENCES user_messages(id) ON DELETE CASCADE);";
@@ -2821,6 +2838,87 @@ impl Store {
             Some(row) => Ok(Some(stream_token_from_row(row)?)),
             None => Ok(None),
         }
+    }
+
+    // -- push tokens (call wake-ups) --------------------------
+
+    /// Create the `push_tokens` table if needed.
+    pub fn push_tokens_init(&self) -> Result<()> {
+        self.conn.execute_batch(CREATE_PUSH_TOKENS)?;
+        Ok(())
+    }
+
+    /// Upsert one device's push token on (device, platform):
+    /// a re-registration replaces token/environment/member and
+    /// stamps `updated_at` (the store half of
+    /// `POST /push/register`).
+    pub fn push_token_upsert(
+        &self,
+        member_pubkey: &[u8; PUBKEY_SIZE],
+        device_pubkey: &[u8; PUBKEY_SIZE],
+        platform: &str,
+        token: &str,
+        environment: &str,
+        now: u64,
+    ) -> Result<()> {
+        self.push_tokens_init()?;
+        self.conn.execute(
+            "INSERT INTO push_tokens (member_pubkey, device_pubkey, platform, token, environment, updated_at) VALUES (?, ?, ?, ?, ?, ?) \
+             ON CONFLICT(device_pubkey, platform) DO UPDATE SET member_pubkey = excluded.member_pubkey, token = excluded.token, environment = excluded.environment, updated_at = excluded.updated_at",
+            params![&member_pubkey[..], &device_pubkey[..], platform, token, environment, now as i64],
+        )?;
+        Ok(())
+    }
+
+    /// The push token recorded for (device, platform),
+    /// `Ok(None)` when none.
+    pub fn push_token_get(
+        &self,
+        device_pubkey: &[u8; PUBKEY_SIZE],
+        platform: &str,
+    ) -> Result<Option<PushTokenRecord>> {
+        self.push_tokens_init()?;
+        let mut stmt = self.conn.prepare(
+            "SELECT member_pubkey, device_pubkey, platform, token, environment, updated_at FROM push_tokens WHERE device_pubkey = ? AND platform = ?",
+        )?;
+        let mut rows = stmt.query(params![&device_pubkey[..], platform])?;
+        match rows.next()? {
+            Some(row) => Ok(Some(push_token_from_row(row)?)),
+            None => Ok(None),
+        }
+    }
+
+    /// Every push token belonging to `member_pubkey`, ordered
+    /// by device then platform (the wake trigger's work list).
+    pub fn push_tokens_for_member(
+        &self,
+        member_pubkey: &[u8; PUBKEY_SIZE],
+    ) -> Result<Vec<PushTokenRecord>> {
+        self.push_tokens_init()?;
+        let mut stmt = self.conn.prepare(
+            "SELECT member_pubkey, device_pubkey, platform, token, environment, updated_at FROM push_tokens WHERE member_pubkey = ? ORDER BY device_pubkey ASC, platform ASC",
+        )?;
+        let rows = stmt.query_map(params![&member_pubkey[..]], push_token_from_row)?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r?);
+        }
+        Ok(out)
+    }
+
+    /// Delete the (device, platform) row. Returns whether a
+    /// row changed (unregister and dead-token pruning).
+    pub fn push_token_delete(
+        &self,
+        device_pubkey: &[u8; PUBKEY_SIZE],
+        platform: &str,
+    ) -> Result<bool> {
+        self.push_tokens_init()?;
+        let changed = self.conn.execute(
+            "DELETE FROM push_tokens WHERE device_pubkey = ? AND platform = ?",
+            params![&device_pubkey[..], platform],
+        )?;
+        Ok(changed > 0)
     }
 
     /// Delete one stream token (lazy sweep of an expired
@@ -5074,6 +5172,19 @@ fn pairing_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<PairingRecord> 
         expires_at: row.get::<_, i64>(8)? as u64,
         used_at: row.get::<_, Option<i64>>(9)?.map(|v| v as u64),
         invite_id: row.get(10)?,
+    })
+}
+
+fn push_token_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<PushTokenRecord> {
+    let member_blob: Vec<u8> = row.get(0)?;
+    let device_blob: Vec<u8> = row.get(1)?;
+    Ok(PushTokenRecord {
+        member_pubkey: blob_to_array(&member_blob),
+        device_pubkey: blob_to_array(&device_blob),
+        platform: row.get(2)?,
+        token: row.get(3)?,
+        environment: row.get(4)?,
+        updated_at: row.get::<_, i64>(5)? as u64,
     })
 }
 
