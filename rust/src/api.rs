@@ -1806,7 +1806,33 @@ fn json_hex_32(body: &serde_json::Value, field: &str) -> Option<[u8; PUBKEY_SIZE
 }
 
 fn enroll_reject(context: &str, reason: &str) {
-    eprintln!("api enroll: rejected {context}: {reason}");
+    eprintln!("enroll: rejected {context}: {reason}");
+}
+
+fn enroll_info(message: &str) {
+    eprintln!("enroll: {message}");
+}
+
+fn enroll_debug(message: &str) {
+    static DEBUG: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let enabled = *DEBUG.get_or_init(|| {
+        std::env::var("TINYWEB_DEBUG")
+            .map(|v| v.parse::<i64>().map(|n| n != 0).unwrap_or(false))
+            .unwrap_or(false)
+    });
+    if enabled {
+        eprintln!("enroll: debug {message}");
+    }
+}
+
+/// First 8 hex chars of a member/device pubkey, for logs.
+fn enroll_key_prefix(key: &[u8; PUBKEY_SIZE]) -> String {
+    hex_encode(&key[..4])
+}
+
+/// First 8 chars of an identifier or code, for logs.
+fn enroll_prefix(value: &str) -> String {
+    value.trim().chars().take(8).collect()
 }
 
 /// Whether `s` is a valid invite id: 32 lowercase hex chars
@@ -1846,15 +1872,15 @@ fn handle_enroll_begin(state: &ApiState, request: &Request) -> Response {
     };
     let Some(device_pubkey) = json_hex_32(&body, "device_pubkey") else {
         enroll_reject(
-            &format!("begin member={}", hex_encode(&member_pubkey)),
+            &format!("begin member={}", enroll_key_prefix(&member_pubkey)),
             "missing or invalid device_pubkey",
         );
         return Response::json_error(400, "Missing or invalid device_pubkey");
     };
     let context = format!(
         "begin member={} device={}",
-        hex_encode(&member_pubkey),
-        hex_encode(&device_pubkey)
+        enroll_key_prefix(&member_pubkey),
+        enroll_key_prefix(&device_pubkey)
     );
     let display_name = body
         .get("display_name")
@@ -1913,6 +1939,7 @@ fn handle_enroll_begin(state: &ApiState, request: &Request) -> Response {
         }
     }
     let Some((code, code_hash)) = generate_pairing_code() else {
+        enroll_reject(&context, "failed to generate pairing code");
         return Response::json_error(500, "Internal error");
     };
     let expires_at = now + PAIRING_CODE_TTL_SECONDS;
@@ -1929,6 +1956,16 @@ fn handle_enroll_begin(state: &ApiState, request: &Request) -> Response {
         enroll_reject(&context, &format!("pairing not created: {e}"));
         return Response::json_error(400, "Device certificate rejected");
     }
+    enroll_info(&format!(
+        "begin accepted display_name={display_name:?} member={} device={} code={} invite_id={} expires_at={expires_at}",
+        enroll_key_prefix(&member_pubkey),
+        enroll_key_prefix(&device_pubkey),
+        enroll_prefix(&code),
+        invite_id
+            .as_deref()
+            .map(|id| enroll_prefix(id))
+            .unwrap_or_else(|| "none".to_string()),
+    ));
     Response::json(
         200,
         json!({
@@ -1972,7 +2009,7 @@ fn handle_enroll_presence_challenge(state: &ApiState, request: &Request) -> Resp
             "presence-challenge",
             &format!(
                 "{} is not an enrolled parent member",
-                hex_encode(&requester)
+                enroll_key_prefix(&requester)
             ),
         );
         return Response::json_error(
@@ -2020,19 +2057,28 @@ fn handle_enroll_presence_challenge(state: &ApiState, request: &Request) -> Resp
     }
     let mut nonce = [0u8; PRESENCE_NONCE_BYTES];
     if getrandom::getrandom(&mut nonce).is_err() {
+        enroll_reject("presence-challenge", "failed to generate presence nonce");
         return Response::json_error(500, "Internal error");
     }
     let nonce_hash: [u8; 32] = Sha256::digest(nonce).into();
     let expires_at = now + PRESENCE_CHALLENGE_TTL_SECONDS;
     match store.presence_challenge_create(&code_hash, &nonce_hash, now, expires_at) {
-        Ok(()) => Response::json(
-            200,
-            json!({
-                "nonce": hex_encode(&nonce),
-                "expires_at": expires_at,
-            })
-            .to_string(),
-        ),
+        Ok(()) => {
+            enroll_info(&format!(
+                "presence-challenge issued requester={} code={} member={} expires_at={expires_at}",
+                enroll_key_prefix(&requester),
+                enroll_prefix(code),
+                enroll_key_prefix(&record.member_pubkey),
+            ));
+            Response::json(
+                200,
+                json!({
+                    "nonce": hex_encode(&nonce),
+                    "expires_at": expires_at,
+                })
+                .to_string(),
+            )
+        }
         Err(e) => {
             enroll_reject(
                 "presence-challenge",
@@ -2127,9 +2173,10 @@ fn handle_enroll_approve(state: &ApiState, request: &Request) -> Response {
         }
     };
     let context = format!(
-        "approve member={} device={}",
-        hex_encode(&record.member_pubkey),
-        hex_encode(&record.device_pubkey)
+        "approve code={} member={} device={}",
+        enroll_prefix(code),
+        enroll_key_prefix(&record.member_pubkey),
+        enroll_key_prefix(&record.device_pubkey)
     );
     if record.status == "used" {
         enroll_reject(&context, "pairing code already used");
@@ -2165,7 +2212,7 @@ fn handle_enroll_approve(state: &ApiState, request: &Request) -> Response {
                     &context,
                     &format!(
                         "approver member={} is not an enrolled member",
-                        hex_encode(&approver_member)
+                        enroll_key_prefix(&approver_member)
                     ),
                 );
                 return Response::json_error(403, "Approver is not an enrolled member");
@@ -2178,7 +2225,7 @@ fn handle_enroll_approve(state: &ApiState, request: &Request) -> Response {
                         &context,
                         &format!(
                             "approver device={} is revoked",
-                            hex_encode(&approver_device)
+                            enroll_key_prefix(&approver_device)
                         ),
                     );
                     return Response::json_error(403, "Approver device revoked");
@@ -2196,7 +2243,7 @@ fn handle_enroll_approve(state: &ApiState, request: &Request) -> Response {
                         &context,
                         &format!(
                             "approver device={} is not a trusted device of the approver",
-                            hex_encode(&approver_device)
+                            enroll_key_prefix(&approver_device)
                         ),
                     );
                     return Response::json_error(403, "Approver device not trusted");
@@ -2305,16 +2352,34 @@ fn handle_enroll_approve(state: &ApiState, request: &Request) -> Response {
     }
 
     match store.pairing_complete(&code_hash, &approval, now) {
-        Ok(crate::store::PairingCompleteOutcome::Completed) => Response::json(
-            200,
-            json!({
-                "status": "approved",
-                "member_pubkey": hex_encode(&record.member_pubkey),
-                "device_pubkey": hex_encode(&record.device_pubkey),
-                "approver": approval.approver_kind,
-            })
-            .to_string(),
-        ),
+        Ok(crate::store::PairingCompleteOutcome::Completed) => {
+            enroll_info(&format!(
+                "approve approved approver={} joiner={} approver_device={} joiner_device={} code={}",
+                approval
+                    .approver_member_pubkey
+                    .as_ref()
+                    .map(enroll_key_prefix)
+                    .unwrap_or_else(|| "none".to_string()),
+                enroll_key_prefix(&record.member_pubkey),
+                approval
+                    .approver_device_pubkey
+                    .as_ref()
+                    .map(enroll_key_prefix)
+                    .unwrap_or_else(|| "none".to_string()),
+                enroll_key_prefix(&record.device_pubkey),
+                enroll_prefix(code),
+            ));
+            Response::json(
+                200,
+                json!({
+                    "status": "approved",
+                    "member_pubkey": hex_encode(&record.member_pubkey),
+                    "device_pubkey": hex_encode(&record.device_pubkey),
+                    "approver": approval.approver_kind,
+                })
+                .to_string(),
+            )
+        }
         Ok(crate::store::PairingCompleteOutcome::UnknownCode) => {
             enroll_reject(&context, "pairing vanished before completion");
             Response::json_error(404, "Unknown pairing code")
@@ -2340,6 +2405,7 @@ fn handle_enroll_approve(state: &ApiState, request: &Request) -> Response {
 /// `approved`, `expired`, or `unknown`.
 fn handle_enroll_status(state: &ApiState, request: &Request) -> Response {
     let Some(code) = request.query_var("code") else {
+        enroll_debug("status rejected: missing code");
         return Response::json_error(400, "Missing code");
     };
     let code_hash = pairing_code_hash(&code);
@@ -2353,6 +2419,10 @@ fn handle_enroll_status(state: &ApiState, request: &Request) -> Response {
         }
     };
     let Some(mut record) = record else {
+        enroll_debug(&format!(
+            "status code={} status=unknown",
+            enroll_prefix(&code)
+        ));
         return Response::json(200, "{\"status\":\"unknown\"}");
     };
     if record.status == "pending" && now >= record.expires_at {
@@ -2364,6 +2434,12 @@ fn handle_enroll_status(state: &ApiState, request: &Request) -> Response {
     } else {
         record.status.as_str()
     };
+    enroll_debug(&format!(
+        "status code={} status={status} member={} expires_at={}",
+        enroll_prefix(&code),
+        enroll_key_prefix(&record.member_pubkey),
+        record.expires_at
+    ));
     Response::json(
         200,
         json!({
@@ -2400,13 +2476,23 @@ fn handle_enroll_pending(state: &ApiState, request: &Request) -> Response {
     if !is_enrolled(&store, &requester) {
         enroll_reject(
             "pending",
-            &format!("{} is registered but not enrolled", hex_encode(&requester)),
+            &format!("{} is registered but not enrolled", enroll_key_prefix(&requester)),
         );
         return Response::json_error(403, "Not enrolled");
     }
     let Some(code) = request.query_var("code") else {
+        enroll_reject(
+            &format!("pending caller={}", enroll_key_prefix(&requester)),
+            "missing code",
+        );
         return Response::json_error(400, "Missing code");
     };
+    let invite_filter = request.query_var("invite_id");
+    let invite_filter_log = invite_filter
+        .as_deref()
+        .map(enroll_prefix)
+        .unwrap_or_else(|| "none".to_string());
+    let caller_prefix = enroll_key_prefix(&requester);
     let code_hash = pairing_code_hash(&code);
     let now = now_epoch();
     let record = match store.pairing_get(&code_hash) {
@@ -2417,6 +2503,10 @@ fn handle_enroll_pending(state: &ApiState, request: &Request) -> Response {
         }
     };
     let Some(mut record) = record else {
+        enroll_info(&format!(
+            "pending caller={caller_prefix} code={} invite_filter={invite_filter_log} returned=0 status=unknown",
+            enroll_prefix(&code)
+        ));
         return Response::json(200, "{\"status\":\"unknown\"}");
     };
     if record.status == "pending" && now >= record.expires_at {
@@ -2424,9 +2514,18 @@ fn handle_enroll_pending(state: &ApiState, request: &Request) -> Response {
         record.status = "expired".to_string();
     }
     if record.status == "used" {
+        enroll_info(&format!(
+            "pending caller={caller_prefix} code={} invite_filter={invite_filter_log} returned=0 status=approved",
+            enroll_prefix(&code)
+        ));
         return Response::json(200, "{\"status\":\"approved\"}");
     }
     if record.status != "pending" {
+        enroll_info(&format!(
+            "pending caller={caller_prefix} code={} invite_filter={invite_filter_log} returned=0 status={}",
+            enroll_prefix(&code),
+            record.status
+        ));
         return Response::json(
             200,
             json!({ "status": record.status }).to_string(),
@@ -2451,6 +2550,17 @@ fn handle_enroll_pending(state: &ApiState, request: &Request) -> Response {
     if let Some(invite_id) = &record.invite_id {
         pending["invite_id"] = json!(invite_id);
     }
+    enroll_info(&format!(
+        "pending caller={caller_prefix} code={} invite_filter={invite_filter_log} returned=1 status=pending member={} invite_id={} expires_at={}",
+        enroll_prefix(&code),
+        enroll_key_prefix(&record.member_pubkey),
+        record
+            .invite_id
+            .as_deref()
+            .map(enroll_prefix)
+            .unwrap_or_else(|| "none".to_string()),
+        record.expires_at
+    ));
     Response::json(200, pending.to_string())
 }
 
@@ -3842,7 +3952,7 @@ fn authenticate_enrolled(
     if !enrolled {
         blobs_reject(
             context,
-            &format!("{} is registered but not enrolled", hex_encode(&requester)),
+            &format!("{} is registered but not enrolled", enroll_key_prefix(&requester)),
         );
         return Err(Response::json_error(403, "Not enrolled"));
     }
