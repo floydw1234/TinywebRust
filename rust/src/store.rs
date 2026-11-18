@@ -796,6 +796,10 @@ pub struct PairingRecord {
     pub expires_at: u64,
     /// When the pairing was completed, if it was.
     pub used_at: Option<u64>,
+    /// Optional invite tag the joiner carried from the parent's
+    /// invite QR (32 lowercase hex chars), or `None` when the
+    /// begin was untagged. Identification only, never a capability.
+    pub invite_id: Option<String>,
 }
 
 /// One row of the `presence_challenges` table: a single-use
@@ -1017,7 +1021,8 @@ const CREATE_IDX_PEERS_PUBKEY: &str =
     "CREATE INDEX IF NOT EXISTS idx_gossip_peers_node_pubkey ON gossip_peers(node_pubkey);";
 const CREATE_NODE_TRUST: &str = "CREATE TABLE IF NOT EXISTS node_trust ( node_pubkey BLOB PRIMARY KEY, hostname TEXT, trusted_at INTEGER NOT NULL, source TEXT NOT NULL DEFAULT '');";
 const CREATE_DEVICES: &str = "CREATE TABLE IF NOT EXISTS devices ( member_pubkey BLOB NOT NULL, device_pubkey BLOB NOT NULL, label TEXT NOT NULL DEFAULT '', cert BLOB NOT NULL, cert_hash BLOB NOT NULL, status TEXT NOT NULL DEFAULT 'active', issued_at INTEGER NOT NULL DEFAULT 0, expires_at INTEGER NOT NULL DEFAULT 0, revoked_at INTEGER, created_at INTEGER NOT NULL DEFAULT (strftime('%s','now')), updated_at INTEGER NOT NULL DEFAULT (strftime('%s','now')), PRIMARY KEY (member_pubkey, device_pubkey));";
-const CREATE_PAIRING_CODES: &str = "CREATE TABLE IF NOT EXISTS pairing_codes ( code_hash BLOB PRIMARY KEY, member_pubkey BLOB NOT NULL, device_pubkey BLOB NOT NULL, display_name TEXT NOT NULL DEFAULT '', cert BLOB NOT NULL, cert_hash BLOB NOT NULL, status TEXT NOT NULL DEFAULT 'pending', created_at INTEGER NOT NULL, expires_at INTEGER NOT NULL, used_at INTEGER);";
+const CREATE_PAIRING_CODES: &str = "CREATE TABLE IF NOT EXISTS pairing_codes ( code_hash BLOB PRIMARY KEY, member_pubkey BLOB NOT NULL, device_pubkey BLOB NOT NULL, display_name TEXT NOT NULL DEFAULT '', cert BLOB NOT NULL, cert_hash BLOB NOT NULL, status TEXT NOT NULL DEFAULT 'pending', created_at INTEGER NOT NULL, expires_at INTEGER NOT NULL, used_at INTEGER, invite_id TEXT);";
+const ADD_PAIRING_INVITE_ID: &str = "ALTER TABLE pairing_codes ADD COLUMN invite_id TEXT;";
 const CREATE_PRESENCE_CHALLENGES: &str = "CREATE TABLE IF NOT EXISTS presence_challenges ( code_hash BLOB PRIMARY KEY, nonce_hash BLOB NOT NULL, status TEXT NOT NULL DEFAULT 'pending', created_at INTEGER NOT NULL, expires_at INTEGER NOT NULL, used_at INTEGER);";
 const CREATE_STREAM_TOKENS: &str = "CREATE TABLE IF NOT EXISTS stream_tokens ( token_hash BLOB PRIMARY KEY, member_pubkey BLOB NOT NULL, blob_id BLOB NOT NULL, created_at INTEGER NOT NULL, expires_at INTEGER NOT NULL);";
 const CREATE_ENROLLMENTS: &str = "CREATE TABLE IF NOT EXISTS enrollments ( id INTEGER PRIMARY KEY AUTOINCREMENT, member_pubkey BLOB NOT NULL, device_pubkey BLOB NOT NULL, cert_hash BLOB NOT NULL, approver_kind TEXT NOT NULL, approver_member_pubkey BLOB, approver_device_pubkey BLOB, approval_signature BLOB NOT NULL, approval_timestamp INTEGER NOT NULL DEFAULT 0, created_at INTEGER NOT NULL);";
@@ -2603,6 +2608,11 @@ impl Store {
     /// [`Store::devices_init`]).
     pub fn pairings_init(&self) -> Result<()> {
         self.conn.execute_batch(CREATE_PAIRING_CODES)?;
+        match self.conn.execute_batch(ADD_PAIRING_INVITE_ID) {
+            Ok(()) => {}
+            Err(e) if e.to_string().contains("duplicate column name") => {}
+            Err(e) => return Err(e.into()),
+        }
         Ok(())
     }
 
@@ -2634,6 +2644,7 @@ impl Store {
         display_name: &str,
         now: u64,
         expires_at: u64,
+        invite_id: Option<&str>,
     ) -> Result<()> {
         self.pairings_init()?;
         crate::identity::verify_device_certificate(cert, now).map_err(|e| {
@@ -2647,7 +2658,7 @@ impl Store {
             params![&cert.member_pubkey[..], &cert.device_pubkey[..]],
         )?;
         self.conn.execute(
-            "INSERT INTO pairing_codes (code_hash, member_pubkey, device_pubkey, display_name, cert, cert_hash, status, created_at, expires_at, used_at) VALUES (?, ?, ?, ?, ?, ?, 'pending', ?, ?, NULL)",
+            "INSERT INTO pairing_codes (code_hash, member_pubkey, device_pubkey, display_name, cert, cert_hash, status, created_at, expires_at, used_at, invite_id) VALUES (?, ?, ?, ?, ?, ?, 'pending', ?, ?, NULL, ?)",
             params![
                 &code_hash[..],
                 &cert.member_pubkey[..],
@@ -2657,6 +2668,7 @@ impl Store {
                 &cert_hash[..],
                 now as i64,
                 expires_at as i64,
+                invite_id,
             ],
         )?;
         Ok(())
@@ -2667,7 +2679,7 @@ impl Store {
     pub fn pairing_get(&self, code_hash: &[u8; 32]) -> Result<Option<PairingRecord>> {
         self.pairings_init()?;
         let mut stmt = self.conn.prepare(
-            "SELECT code_hash, member_pubkey, device_pubkey, display_name, cert, cert_hash, status, created_at, expires_at, used_at FROM pairing_codes WHERE code_hash = ?",
+            "SELECT code_hash, member_pubkey, device_pubkey, display_name, cert, cert_hash, status, created_at, expires_at, used_at, invite_id FROM pairing_codes WHERE code_hash = ?",
         )?;
         let mut rows = stmt.query(params![&code_hash[..]])?;
         match rows.next()? {
@@ -5045,6 +5057,7 @@ fn pairing_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<PairingRecord> 
         created_at: row.get::<_, i64>(7)? as u64,
         expires_at: row.get::<_, i64>(8)? as u64,
         used_at: row.get::<_, Option<i64>>(9)?.map(|v| v as u64),
+        invite_id: row.get(10)?,
     })
 }
 
@@ -6308,7 +6321,14 @@ mod tests {
 
         assert!(store.pairing_get(&hash_a).unwrap().is_none());
         store
-            .pairing_create(&hash_a, &cert, "New Member", NOW, NOW + 600)
+            .pairing_create(
+                &hash_a,
+                &cert,
+                "New Member",
+                NOW,
+                NOW + 600,
+                Some("0123456789abcdef0123456789abcdef"),
+            )
             .unwrap();
         let record = store.pairing_get(&hash_a).unwrap().unwrap();
         assert_eq!(record.member_pubkey, member_pk);
@@ -6317,6 +6337,10 @@ mod tests {
         assert_eq!(record.status, "pending");
         assert_eq!(record.expires_at, NOW + 600);
         assert_eq!(record.used_at, None);
+        assert_eq!(
+            record.invite_id.as_deref(),
+            Some("0123456789abcdef0123456789abcdef")
+        );
         let cert_bytes = cert.encode_to_vec();
         assert_eq!(record.cert, cert_bytes);
         let expected_hash: [u8; 32] = Sha256::digest(&cert_bytes).into();
@@ -6325,7 +6349,7 @@ mod tests {
         // A fresh begin for the same (member, device) retires
         // the earlier pending code: only the newest can complete.
         store
-            .pairing_create(&hash_b, &cert, "New Member", NOW + 1, NOW + 601)
+            .pairing_create(&hash_b, &cert, "New Member", NOW + 1, NOW + 601, None)
             .unwrap();
         assert_eq!(
             store.pairing_get(&hash_a).unwrap().unwrap().status,
@@ -6346,9 +6370,45 @@ mod tests {
         let mut forged = cert.clone();
         forged.label = "forged".to_string();
         assert!(store
-            .pairing_create(&[0xC3; 32], &forged, "Forged", NOW, NOW + 600)
+            .pairing_create(&[0xC3; 32], &forged, "Forged", NOW, NOW + 600, None)
             .is_err());
         assert!(store.pairing_get(&[0xC3; 32]).unwrap().is_none());
+    }
+
+    #[test]
+    fn pairing_on_pre_invite_schema_migrates_and_defaults_to_none() {
+        const NOW: u64 = 1_700_000_000;
+        let store = test_store();
+        // Simulate a database created before invite_id existed.
+        store
+            .connection()
+            .execute_batch(
+                "CREATE TABLE pairing_codes ( code_hash BLOB PRIMARY KEY, member_pubkey BLOB NOT NULL, device_pubkey BLOB NOT NULL, display_name TEXT NOT NULL DEFAULT '', cert BLOB NOT NULL, cert_hash BLOB NOT NULL, status TEXT NOT NULL DEFAULT 'pending', created_at INTEGER NOT NULL, expires_at INTEGER NOT NULL, used_at INTEGER);",
+            )
+            .unwrap();
+        let (_member, cert, _member_pk, _device_pk) = member_with_cert("phone", NOW);
+        let code_hash = [0xF6; 32];
+        store
+            .pairing_create(&code_hash, &cert, "Old DB", NOW, NOW + 600, None)
+            .unwrap();
+        let record = store.pairing_get(&code_hash).unwrap().unwrap();
+        assert_eq!(record.invite_id, None);
+        // And a tagged pairing can be written on the migrated DB.
+        let hash_b = [0xF7; 32];
+        store
+            .pairing_create(
+                &hash_b,
+                &cert,
+                "Old DB",
+                NOW + 1,
+                NOW + 601,
+                Some("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"),
+            )
+            .unwrap();
+        assert_eq!(
+            store.pairing_get(&hash_b).unwrap().unwrap().invite_id.as_deref(),
+            Some("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
+        );
     }
 
     #[test]
@@ -6358,7 +6418,7 @@ mod tests {
         let (_member, cert, member_pk, device_pk) = member_with_cert("phone", NOW);
         let code_hash = [0xD4; 32];
         store
-            .pairing_create(&code_hash, &cert, "New Member", NOW, NOW + 600)
+            .pairing_create(&code_hash, &cert, "New Member", NOW, NOW + 600, None)
             .unwrap();
 
         // Unknown codes complete nothing.
@@ -6413,7 +6473,7 @@ mod tests {
         let (_member, cert, member_pk, device_pk) = member_with_cert("phone", NOW);
         let code_hash = [0xE5; 32];
         store
-            .pairing_create(&code_hash, &cert, "Late Member", NOW, NOW + 600)
+            .pairing_create(&code_hash, &cert, "Late Member", NOW, NOW + 600, None)
             .unwrap();
         assert_eq!(
             store

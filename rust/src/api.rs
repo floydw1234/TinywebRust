@@ -1809,6 +1809,14 @@ fn enroll_reject(context: &str, reason: &str) {
     eprintln!("api enroll: rejected {context}: {reason}");
 }
 
+/// Whether `s` is a valid invite id: 32 lowercase hex chars
+/// (16 bytes).
+fn is_valid_invite_id(s: &str) -> bool {
+    s.len() == 32
+        && s.bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+
 /// `POST /enroll/begin` — the joining device opens a pairing.
 /// Unauthenticated by design: the device has no credentials yet;
 /// the pairing code it gets back is the capability, and nothing
@@ -1816,7 +1824,12 @@ fn enroll_reject(context: &str, reason: &str) {
 /// [`handle_enroll_approve`]). Body (JSON): `member_pubkey`,
 /// `device_pubkey`, `display_name`, and `device_cert` (hex of
 /// the member-signed `DeviceCertificate` protobuf the device
-/// made locally — its member key never leaves the device).
+/// made locally — its member key never leaves the device), plus
+/// an optional `invite_id` (32 lowercase hex chars) the joiner
+/// scanned from the parent's invite QR. The invite id is stored
+/// on the pending enrollment for identification only; it is
+/// never a capability and approving still requires the presence
+/// proof and the parent's tap.
 /// Replies `{status:"pending", code, expires_at, ...}`; the
 /// device shows the code to the parent (typed or as a QR/link).
 /// Nothing is enrolled until a parent approves with a valid
@@ -1853,6 +1866,14 @@ fn handle_enroll_begin(state: &ApiState, request: &Request) -> Response {
         "Member".to_string()
     } else {
         display_name
+    };
+    let invite_id: Option<String> = match body.get("invite_id") {
+        None | Some(serde_json::Value::Null) => None,
+        Some(serde_json::Value::String(s)) if is_valid_invite_id(s) => Some(s.clone()),
+        Some(_) => {
+            enroll_reject(&context, "missing or invalid invite_id");
+            return Response::json_error(400, "Missing or invalid invite_id");
+        }
     };
     let Some(cert_hex) = body.get("device_cert").and_then(|v| v.as_str()) else {
         enroll_reject(&context, "missing device_cert");
@@ -1895,7 +1916,14 @@ fn handle_enroll_begin(state: &ApiState, request: &Request) -> Response {
         return Response::json_error(500, "Internal error");
     };
     let expires_at = now + PAIRING_CODE_TTL_SECONDS;
-    if let Err(e) = store.pairing_create(&code_hash, &cert, &display_name, now, expires_at) {
+    if let Err(e) = store.pairing_create(
+        &code_hash,
+        &cert,
+        &display_name,
+        now,
+        expires_at,
+        invite_id.as_deref(),
+    ) {
         // The store verified the certificate before storing;
         // its rejection reason was logged by `identity`.
         enroll_reject(&context, &format!("pairing not created: {e}"));
@@ -2357,7 +2385,8 @@ fn handle_enroll_status(state: &ApiState, request: &Request) -> Response {
 /// nothing. Only a still-pending pairing returns joiner details
 /// (`display_name`, the device label from its certificate, both
 /// public keys, and `cert_hash` — everything an approver needs to
-/// sign `POST /enroll/approve`); unknown, expired and already-used
+/// sign `POST /enroll/approve` — plus `invite_id` when the joiner
+/// carried one); unknown, expired and already-used
 /// codes return only their `status`, with no joiner details.
 fn handle_enroll_pending(state: &ApiState, request: &Request) -> Response {
     let store = state.store.lock().unwrap();
@@ -2410,19 +2439,19 @@ fn handle_enroll_pending(state: &ApiState, request: &Request) -> Response {
             return Response::json_error(500, "Internal error");
         }
     };
-    Response::json(
-        200,
-        json!({
-            "status": "pending",
-            "display_name": record.display_name,
-            "device_label": cert.label,
-            "member_pubkey": hex_encode(&record.member_pubkey),
-            "device_pubkey": hex_encode(&record.device_pubkey),
-            "cert_hash": hex_encode(&record.cert_hash),
-            "expires_at": record.expires_at,
-        })
-        .to_string(),
-    )
+    let mut pending = json!({
+        "status": "pending",
+        "display_name": record.display_name,
+        "device_label": cert.label,
+        "member_pubkey": hex_encode(&record.member_pubkey),
+        "device_pubkey": hex_encode(&record.device_pubkey),
+        "cert_hash": hex_encode(&record.cert_hash),
+        "expires_at": record.expires_at,
+    });
+    if let Some(invite_id) = &record.invite_id {
+        pending["invite_id"] = json!(invite_id);
+    }
+    Response::json(200, pending.to_string())
 }
 
 // -- first-run setup -------------------------------------------------------
@@ -6242,6 +6271,114 @@ mod tests {
         let cert_hash: [u8; 32] = Sha256::digest(newcomer.cert.encode_to_vec()).into();
         assert_eq!(v["cert_hash"], hex_encode(&cert_hash));
         assert!(v["expires_at"].as_u64().unwrap() > now);
+    }
+
+    fn enroll_begin_with_invite(
+        state: &ApiState,
+        id: &TestIdentity,
+        name: &str,
+        invite_id: serde_json::Value,
+    ) -> (u16, serde_json::Value) {
+        let mut req = bare_request("POST", "/enroll/begin");
+        req.body = json!({
+            "member_pubkey": hex_encode(&id.member_pk),
+            "device_pubkey": hex_encode(&id.device_pk),
+            "display_name": name,
+            "device_cert": hex_encode(&id.cert.encode_to_vec()),
+            "invite_id": invite_id,
+        })
+        .to_string()
+        .into_bytes();
+        let resp = handle_request(state, &req);
+        let value: serde_json::Value =
+            serde_json::from_slice(&resp.body).unwrap_or(serde_json::Value::Null);
+        (resp.status, value)
+    }
+
+    #[test]
+    fn enroll_begin_with_valid_invite_id_round_trips_into_pending() {
+        let (state, founder, _recovery) = founder_and_state();
+        let now = now_epoch();
+        let newcomer = make_identity(21, 22, "Kid iPhone", now);
+        let invite = "0123456789abcdef0123456789abcdef";
+        let (status, begin) =
+            enroll_begin_with_invite(&state, &newcomer, "Alex", json!(invite));
+        assert_eq!(status, 200, "begin body: {begin}");
+        assert_eq!(begin["status"], "pending");
+        let code = begin["code"].as_str().unwrap().to_string();
+        let resp = enroll_pending(&state, &founder.member, &founder.member_pk, &code);
+        assert_eq!(resp.status, 200, "body: {}", String::from_utf8_lossy(&resp.body));
+        let v: serde_json::Value = serde_json::from_slice(&resp.body).unwrap();
+        assert_eq!(v["status"], "pending");
+        assert_eq!(v["display_name"], "Alex");
+        assert_eq!(v["device_label"], "Kid iPhone");
+        assert_eq!(v["invite_id"], invite);
+    }
+
+    #[test]
+    fn enroll_begin_with_malformed_invite_id_is_rejected() {
+        let (state, _founder, _recovery) = founder_and_state();
+        let now = now_epoch();
+        let newcomer = make_identity(21, 22, "phone", now);
+        for bad in [
+            json!(""),
+            json!("abc"),
+            json!("0123456789abcdef0123456789abcde"),   // 31 chars
+            json!("0123456789abcdef0123456789abcdef0"), // 33 chars
+            json!("0123456789ABCDEF0123456789abcdef"), // uppercase
+            json!("0123456789abcdef0123456789abcdeg"), // non-hex
+            json!(123),
+            json!(true),
+        ] {
+            let (status, body) =
+                enroll_begin_with_invite(&state, &newcomer, "Alex", bad.clone());
+            assert_eq!(status, 400, "invite_id {bad} should be rejected, body: {body}");
+            assert!(body.get("error").is_some(), "body: {body}");
+        }
+        let store = state.store.lock().unwrap();
+        store.pairings_init().unwrap();
+        let count: i64 = store
+            .connection()
+            .query_row("SELECT COUNT(*) FROM pairing_codes", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(count, 0);
+    }
+
+    #[test]
+    fn enroll_begin_without_invite_id_pending_shape_is_unchanged() {
+        let (state, founder, _recovery) = founder_and_state();
+        let now = now_epoch();
+        let newcomer = make_identity(21, 22, "Kid iPhone", now);
+        let (status, begin) = enroll_begin(&state, &newcomer, "Alex");
+        assert_eq!(status, 200);
+        // Begin response shape is exactly as before.
+        let mut begin_keys: Vec<&str> =
+            begin.as_object().unwrap().keys().map(|k| k.as_str()).collect();
+        begin_keys.sort_unstable();
+        assert_eq!(
+            begin_keys,
+            ["code", "device_pubkey", "expires_at", "member_pubkey", "status"]
+        );
+        let code = begin["code"].as_str().unwrap().to_string();
+        let resp = enroll_pending(&state, &founder.member, &founder.member_pk, &code);
+        assert_eq!(resp.status, 200);
+        let v: serde_json::Value = serde_json::from_slice(&resp.body).unwrap();
+        assert!(v.get("invite_id").is_none() || v["invite_id"].is_null());
+        let mut keys: Vec<&str> =
+            v.as_object().unwrap().keys().map(|k| k.as_str()).collect();
+        keys.sort_unstable();
+        assert_eq!(
+            keys,
+            [
+                "cert_hash",
+                "device_label",
+                "device_pubkey",
+                "display_name",
+                "expires_at",
+                "member_pubkey",
+                "status"
+            ]
+        );
     }
 
     #[test]

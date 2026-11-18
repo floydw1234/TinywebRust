@@ -197,7 +197,8 @@ a valid presence proof (see `POST /enroll/approve`).
   "member_pubkey": "<64 hex chars>",
   "device_pubkey": "<64 hex chars>",
   "display_name": "New Member",
-  "device_cert": "<hex of serialized DeviceCertificate>"
+  "device_cert": "<hex of serialized DeviceCertificate>",
+  "invite_id": "<32 lowercase hex chars>"
 }
 ```
 
@@ -209,6 +210,20 @@ a valid presence proof (see `POST /enroll/approve`).
 - `device_cert`: hex of the serialized member-signed
   `DeviceCertificate`. Required. Its `member_pubkey`/`device_pubkey`
   must equal the request's.
+- `invite_id`: string, optional. When present it must be exactly
+  32 lowercase hex chars (16 bytes); anything else in this field
+  (wrong length, uppercase, non-hex, non-string) is rejected with
+  HTTP 400 `{"error": "Missing or invalid invite_id"}`. The joiner
+  obtains it by scanning the invite QR the parent shows ("let
+  someone in": the parent generates a one-off invite id and shows
+  it with the node URL; the joiner scans it and carries it here).
+  It is stored on the pending enrollment and echoed back in
+  `GET /enroll/pending` so the parent's app can recognize its own
+  invite. It is an identifier only, never a capability: knowing
+  or carrying an invite id approves nothing, and approval still
+  requires the Bluetooth presence proof and the parent's tap in
+  `POST /enroll/approve`. Omitting it (or sending `null`) behaves
+  exactly as before.
 
 ### Responses
 
@@ -240,6 +255,7 @@ Errors (all `{"error": ...}`):
 | 400 | `Invalid JSON body` | Body is not valid JSON. |
 | 400 | `Missing or invalid member_pubkey` | Missing, non-hex, or not 32 bytes. |
 | 400 | `Missing or invalid device_pubkey` | Missing, non-hex, or not 32 bytes. |
+| 400 | `Missing or invalid invite_id` | `invite_id` present but not exactly 32 lowercase hex chars. |
 | 400 | `Missing device_cert` | Field missing or not a string. |
 | 400 | `Invalid device_cert` | Not hex. |
 | 400 | `Invalid device certificate` | Does not decode as a `DeviceCertificate`. |
@@ -348,7 +364,8 @@ Pending pairing, HTTP 200:
   "member_pubkey": "<64 hex chars>",
   "device_pubkey": "<64 hex chars>",
   "cert_hash": "<64 hex chars>",
-  "expires_at": 1700000600
+  "expires_at": 1700000600,
+  "invite_id": "<32 lowercase hex chars>"
 }
 ```
 
@@ -359,6 +376,11 @@ Pending pairing, HTTP 200:
   certificate — the value the approver signs over in
   `POST /enroll/approve`.
 - `expires_at`: epoch seconds at which the pairing expires.
+- `invite_id`: present only when the joiner supplied one in
+  `POST /enroll/begin` (echoed exactly as supplied); omitted when
+  the begin was untagged. The parent's app matches it against the
+  invite it generated to recognize its own invite in the pending
+  list. Identification only, not an approval capability.
 
 Already-used codes return `{"status": "approved"}` and expired codes
 return `{"status": "expired"}`, with no joiner details. A store
