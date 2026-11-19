@@ -28,6 +28,7 @@ pub mod keystore;
 pub mod locations;
 pub mod missed;
 pub mod games;
+pub mod groupcalls;
 pub mod proto;
 pub mod push;
 pub mod reactions;

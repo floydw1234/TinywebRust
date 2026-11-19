@@ -801,3 +801,29 @@ message GameChat {
   string text = 6;                // The line
   bytes signature = 7;            // 64 bytes Ed25519, by the actor device key
 }
+
+// A group-call note: one entry in a group call's life
+// (started / joined / left / ended), posted by a
+// participant. The record is the payload of a
+// CONTENT_GROUP_CALL_NOTE (173) envelope, carried in the
+// clear (signed but NOT encrypted — the events/reactions
+// precedent), and read back through /content/recent. The
+// signature covers a domain-separated digest ("TWGCALL")
+// of fields 1-8 (see rust/src/groupcalls.rs
+// group_call_note_digest) and is made by the acting
+// member's device key (field 5). The envelope header names
+// the conversation group (field 1), its sender is the same
+// device key, and its timestamp is the note's created_at.
+// The peak participant count and duration ride only on the
+// "ended" note.
+message GroupCallNote {
+  bytes group_id = 1;             // 16 bytes: conversation group
+  bytes group_call_id = 2;        // 16 bytes, stable per call
+  string kind = 3;                // "started" | "joined" | "left" | "ended"
+  bytes actor_member_pubkey = 4;  // 32 bytes: acting member
+  bytes actor_device_pubkey = 5;  // 32 bytes: acting device (signer)
+  uint64 created_at = 6;          // Seconds since epoch
+  uint64 participant_count = 7;   // Peak participants; "ended" only, else 0
+  uint64 duration_seconds = 8;    // Call duration; "ended" only, else 0
+  bytes signature = 9;            // 64 bytes Ed25519, by the actor device key
+}

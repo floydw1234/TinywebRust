@@ -1126,6 +1126,12 @@ impl IngestPipeline {
                 .map_err(|e| Error::Validation(format!("missed-call note rejected: {e}")))?;
         }
 
+        if header.content_type == crate::groupcalls::CONTENT_GROUP_CALL_NOTE {
+            let store = self.store.lock().unwrap();
+            crate::groupcalls::verify_group_call_note_envelope(&store, envelope, now_epoch())
+                .map_err(|e| Error::Validation(format!("group call note rejected: {e}")))?;
+        }
+
         if header.content_type == crate::games::CONTENT_GAME_RECORD {
             let store = self.store.lock().unwrap();
             crate::games::verify_game_record_envelope(&store, envelope, now_epoch())

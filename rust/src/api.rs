@@ -3669,6 +3669,12 @@ fn content_reject(context: &str, reason: &str) {
 ///   requester must be the note's caller member. The stored
 ///   envelope is folded into the missed-notes projection
 ///   before replying. (Signed but not encrypted.)
+/// - 173 (`CONTENT_GROUP_CALL_NOTE`): one entry in a group
+///   call's life, verified in full by
+///   [`crate::groupcalls::verify_group_call_note_envelope`];
+///   the requester must be the note's acting member. Read
+///   back through `/content/recent`; no projection. (Signed
+///   but not encrypted.)
 /// - 174 (`CONTENT_GAME_RECORD`): one entry in a game's
 ///   signed chain, verified in full by
 ///   [`crate::games::verify_game_record_envelope`]; the
@@ -4059,6 +4065,20 @@ fn handle_content_submit(state: &ApiState, request: &Request) -> Response {
                     return Response::json_error(403, "Missed-call note caller must be the requesting member");
                 }
                 missed_note_submit = Some(note);
+                None
+            }
+            crate::groupcalls::CONTENT_GROUP_CALL_NOTE => {
+                let note = match crate::groupcalls::verify_group_call_note_envelope(&store, &envelope, now) {
+                    Ok(n) => n,
+                    Err(e) => {
+                        content_reject("submit group call note", &format!("group call note rejected: {e}"));
+                        return Response::json_error(403, &format!("Group call note rejected: {e}"));
+                    }
+                };
+                if note.actor_member_pubkey != requester.as_slice() {
+                    content_reject("submit group call note", "note actor is not the requester");
+                    return Response::json_error(403, "Group call note actor must be the requesting member");
+                }
                 None
             }
             crate::games::CONTENT_GAME_RECORD => {
