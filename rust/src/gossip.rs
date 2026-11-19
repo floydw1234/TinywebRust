@@ -1126,6 +1126,18 @@ impl IngestPipeline {
                 .map_err(|e| Error::Validation(format!("missed-call note rejected: {e}")))?;
         }
 
+        if header.content_type == crate::games::CONTENT_GAME_RECORD {
+            let store = self.store.lock().unwrap();
+            crate::games::verify_game_record_envelope(&store, envelope, now_epoch())
+                .map_err(|e| Error::Validation(format!("game record rejected: {e}")))?;
+        }
+
+        if header.content_type == crate::games::CONTENT_GAME_CHAT {
+            let store = self.store.lock().unwrap();
+            crate::games::verify_game_chat_envelope(&store, envelope, now_epoch())
+                .map_err(|e| Error::Validation(format!("game chat rejected: {e}")))?;
+        }
+
         // 3. Deduplication: SHA-256 of the serialized envelope.
         let digest = store::location_store_compute_digest_envelope(envelope);
         let expires_at = validation::gossip_validation_expiration(envelope, &self.config);

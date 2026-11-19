@@ -121,6 +121,20 @@ enum ContentType {
   // Signed but not payload-encrypted, like
   // CONTENT_COUCH_CHAT. Next free value after 171.
   CONTENT_MISSED_CALL_NOTE = 172;
+  // Group-call note: a signed record of a group call's life
+  // (started/joined/left/ended), posted by the apps. The
+  // number is allocated here so nothing else takes it.
+  CONTENT_GROUP_CALL_NOTE = 173;
+  // Game record: one entry in a game's signed chain (set
+  // out, move, resign, finish) — content.proto GameRecord.
+  // Signed but not payload-encrypted, like
+  // CONTENT_COUCH_CHAT. Next free value after 173.
+  CONTENT_GAME_RECORD = 174;
+  // Game chat: a chat line scoped to one game
+  // (content.proto GameChat), the couch-chat pattern at the
+  // game table. Signed but not payload-encrypted. Next
+  // free value after 174.
+  CONTENT_GAME_CHAT = 175;
 }
 
 message EnvelopeHeader {

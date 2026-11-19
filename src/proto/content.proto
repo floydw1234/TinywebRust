@@ -757,3 +757,47 @@ message MissedCallNote {
   bytes signature = 9;             // 64 bytes Ed25519, by the caller device key
 }
 
+
+// A game record: one entry in a game's signed chain. The
+// record is the payload of a CONTENT_GAME_RECORD (174)
+// envelope, carried in the clear (signed but NOT encrypted
+// — the events/reactions precedent). The signature covers
+// a domain-separated digest ("TWGAME") of fields 1-9 (see
+// rust/src/games.rs game_record_digest) and is made by the
+// acting member's device key (field 6). The envelope
+// header sender is the same device key and the header
+// timestamp is the record's created_at. A chain starts
+// with a "setout" record at seq 0 naming the game kind and
+// the players in seat order; every later record takes the
+// next seq.
+message GameRecord {
+  bytes game_id = 1;              // 16 bytes, stable per game
+  uint64 seq = 2;                 // Chain position; setout is 0
+  string kind = 3;                // "setout" | "move" | "resign" | "finish"
+  string game_kind = 4;           // "checkers" etc.; setout only, "" otherwise
+  bytes actor_member_pubkey = 5;  // 32 bytes: acting member
+  bytes actor_device_pubkey = 6;  // 32 bytes: acting device (signer)
+  repeated bytes players = 7;     // Member pubkeys in seat order; setout only
+  bytes payload = 8;              // Game-specific bytes (move encoding; finish: winner member key, empty = draw)
+  uint64 created_at = 9;          // Seconds since epoch
+  bytes signature = 10;           // 64 bytes Ed25519, by the actor device key
+}
+
+// A match-chat line scoped to one game: the couch-chat
+// pattern at the game table. The record is the payload of
+// a CONTENT_GAME_CHAT (175) envelope, carried in the clear
+// (signed but NOT encrypted). The signature covers a
+// domain-separated digest ("TWGCHAT") of fields 1-6 (see
+// rust/src/games.rs game_chat_digest) and is made by the
+// acting member's device key (field 4). The envelope
+// header sender is the same device key and the header
+// timestamp is the record's created_at.
+message GameChat {
+  bytes game_id = 1;              // 16 bytes: the game this line belongs to
+  bytes chat_id = 2;              // 16 bytes, unique per line
+  bytes actor_member_pubkey = 3;  // 32 bytes: speaking member
+  bytes actor_device_pubkey = 4;  // 32 bytes: speaking device (signer)
+  uint64 created_at = 5;          // Seconds since epoch
+  string text = 6;                // The line
+  bytes signature = 7;            // 64 bytes Ed25519, by the actor device key
+}

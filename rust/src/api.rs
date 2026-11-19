@@ -550,6 +550,10 @@ pub enum Route {
     WatchChat,
     /// `GET /missed-notes` — missed-call notes for the caller.
     MissedNotes,
+    /// `GET /games` — every game record held (the game-room tables).
+    Games,
+    /// `GET /game-chat` — match-chat lines for one game.
+    GameChat,
     /// No route matched: C replies 404.
     NotFound,
 }
@@ -598,6 +602,8 @@ pub fn route(path: &str) -> Route {
         "/watch/couch" => Route::WatchCouch,
         "/watch/chat" => Route::WatchChat,
         "/missed-notes" => Route::MissedNotes,
+        "/games" => Route::Games,
+        "/game-chat" => Route::GameChat,
         _ => {
             if let Some(rest) = path.strip_prefix("/blobs/") {
                 if !rest.is_empty() && !rest.contains('/') {
@@ -677,6 +683,7 @@ fn allowed_methods_for(path: &str) -> &'static str {
         "/calls/stats" => "POST, OPTIONS",
         "/watch/tv" | "/watch/couch" | "/watch/chat" => "GET, OPTIONS",
         "/missed-notes" => "GET, OPTIONS",
+        "/games" | "/game-chat" => "GET, OPTIONS",
         _ if path.starts_with("/blobs/") => "GET, PUT, OPTIONS",
         _ if path.starts_with("/events/") => "GET, POST, PUT, DELETE, OPTIONS",
         "/content/recent" => "GET, OPTIONS",
@@ -1225,6 +1232,14 @@ pub fn handle_request(state: &ApiState, request: &Request) -> Response {
         },
         Route::MissedNotes => match request.method.as_str() {
             "GET" => handle_missed_notes(state, request),
+            _ => Response::json_error(405, "Method Not Allowed"),
+        },
+        Route::Games => match request.method.as_str() {
+            "GET" => handle_games(state, request),
+            _ => Response::json_error(405, "Method Not Allowed"),
+        },
+        Route::GameChat => match request.method.as_str() {
+            "GET" => handle_game_chat(state, request),
             _ => Response::json_error(405, "Method Not Allowed"),
         },
         Route::NotFound => Response::json_error(404, "Not Found"),
@@ -3654,6 +3669,21 @@ fn content_reject(context: &str, reason: &str) {
 ///   requester must be the note's caller member. The stored
 ///   envelope is folded into the missed-notes projection
 ///   before replying. (Signed but not encrypted.)
+/// - 174 (`CONTENT_GAME_RECORD`): one entry in a game's
+///   signed chain, verified in full by
+///   [`crate::games::verify_game_record_envelope`]; the
+///   requester must be the record's acting member, and the
+///   chain rule is checked against the projection (one
+///   setout per game, seq is the next chain position, only
+///   players act). The stored envelope is folded into the
+///   games projection before replying. (Signed but not
+///   encrypted.)
+/// - 175 (`CONTENT_GAME_CHAT`): a match-chat line scoped to
+///   a game, verified in full by
+///   [`crate::games::verify_game_chat_envelope`]; the
+///   requester must be the line's acting member. The stored
+///   envelope is folded into the games projection before
+///   replying. (Signed but not encrypted.)
 /// Anything else is refused and logged — the typed endpoints
 /// (messages, location) remain the path for their own types.
 fn handle_content_submit(state: &ApiState, request: &Request) -> Response {
@@ -3703,6 +3733,8 @@ fn handle_content_submit(state: &ApiState, request: &Request) -> Response {
     let mut couch_seat_submit: Option<crate::proto::CouchSeat> = None;
     let mut couch_chat_submit: Option<crate::proto::CouchChat> = None;
     let mut missed_note_submit: Option<crate::proto::MissedCallNote> = None;
+    let mut game_record_submit: Option<crate::proto::GameRecord> = None;
+    let mut game_chat_submit: Option<crate::proto::GameChat> = None;
     let share_audit: Option<(GroupKeyShare, [u8; PUBKEY_SIZE], [u8; PUBKEY_SIZE], [u8; PUBKEY_SIZE], [u8; PUBKEY_SIZE])> = {
         let store = state.store.lock().unwrap();
         match content_type {
@@ -4029,6 +4061,66 @@ fn handle_content_submit(state: &ApiState, request: &Request) -> Response {
                 missed_note_submit = Some(note);
                 None
             }
+            crate::games::CONTENT_GAME_RECORD => {
+                let record = match crate::games::verify_game_record_envelope(&store, &envelope, now) {
+                    Ok(r) => r,
+                    Err(e) => {
+                        content_reject("submit game record", &format!("game record rejected: {e}"));
+                        return Response::json_error(403, &format!("Game record rejected: {e}"));
+                    }
+                };
+                if record.actor_member_pubkey != requester.as_slice() {
+                    content_reject("submit game record", "record actor is not the requester");
+                    return Response::json_error(403, "Game record actor must be the requesting member");
+                }
+                // Chain rule, against the projection: one
+                // setout per game, each later record takes
+                // the next seq, and only players act.
+                let chain_check: Result<(), (u16, String)> = (|| {
+                    if record.kind == "setout" {
+                        match store.game_setout(&record.game_id) {
+                            Ok(Some(_)) => Err((400, "Game is already set out".to_string())),
+                            Ok(None) => Ok(()),
+                            Err(e) => Err((500, format!("Store error: {e}"))),
+                        }
+                    } else {
+                        let setout = match store.game_setout(&record.game_id) {
+                            Ok(Some(s)) => s,
+                            Ok(None) => return Err((400, "Unknown game".to_string())),
+                            Err(e) => return Err((500, format!("Store error: {e}"))),
+                        };
+                        if !setout.players.iter().any(|p| p == &record.actor_member_pubkey) {
+                            return Err((403, "Only the game's players may act in it".to_string()));
+                        }
+                        match store.game_chain_len(&record.game_id) {
+                            Ok(len) if record.seq == len => Ok(()),
+                            Ok(_) => Err((400, "Record seq is not the next chain position".to_string())),
+                            Err(e) => Err((500, format!("Store error: {e}"))),
+                        }
+                    }
+                })();
+                if let Err((code, reason)) = chain_check {
+                    content_reject("submit game record", &reason);
+                    return Response::json_error(code, &reason);
+                }
+                game_record_submit = Some(record);
+                None
+            }
+            crate::games::CONTENT_GAME_CHAT => {
+                let chat = match crate::games::verify_game_chat_envelope(&store, &envelope, now) {
+                    Ok(c) => c,
+                    Err(e) => {
+                        content_reject("submit game chat", &format!("game chat rejected: {e}"));
+                        return Response::json_error(403, &format!("Game chat rejected: {e}"));
+                    }
+                };
+                if chat.actor_member_pubkey != requester.as_slice() {
+                    content_reject("submit game chat", "chat actor is not the requester");
+                    return Response::json_error(403, "Game chat actor must be the requesting member");
+                }
+                game_chat_submit = Some(chat);
+                None
+            }
             other => {
                 content_reject(
                     "submit",
@@ -4117,6 +4209,12 @@ fn handle_content_submit(state: &ApiState, request: &Request) -> Response {
         }
         if missed_note_submit.is_some() {
             let _ = store.missed_notes_project_pending();
+        }
+        if game_record_submit.is_some() {
+            let _ = store.game_records_project_pending();
+        }
+        if game_chat_submit.is_some() {
+            let _ = store.game_chats_project_pending();
         }
     }
     // Push wake-up: an accepted INVITE wakes the addressee's
@@ -4757,6 +4855,90 @@ fn handle_call_signals(state: &ApiState, request: &Request) -> Response {
         .collect();
     let count = signals.len();
     Response::json(200, json!({ "signals": signals, "count": count }).to_string())
+}
+
+fn games_reject(context: &str, reason: &str) {
+    eprintln!("api games: rejected {context}: {reason}");
+}
+
+fn game_record_json(row: &crate::store::GameRecordRow) -> serde_json::Value {
+    json!({
+        "game_id": hex_encode(&row.game_id),
+        "seq": row.seq,
+        "kind": row.kind,
+        "game_kind": row.game_kind,
+        "actor_member_pubkey": hex_encode(&row.actor_member_pubkey),
+        "actor_device_pubkey": hex_encode(&row.actor_device_pubkey),
+        "players": row.players.iter().map(|p| hex_encode(p)).collect::<Vec<_>>(),
+        "payload": if row.payload.is_empty() { String::new() } else { hex_encode(&row.payload) },
+        "created_at": row.created_at,
+    })
+}
+
+/// `GET /games` — every game record held, grouped by game
+/// and ordered by seq: the tables in the game room. Games
+/// are the family's business, visible inside the house, so
+/// any enrolled member reads the whole set and replays the
+/// chains locally. Submission is `POST /content/submit`
+/// (content type 174).
+fn handle_games(state: &ApiState, request: &Request) -> Response {
+    if let Err(r) = authenticate_enrolled(state, request, "games") {
+        return r;
+    }
+    let records = {
+        let store = state.store.lock().unwrap();
+        store.game_records_all()
+    };
+    match records {
+        Ok(records) => {
+            let out: Vec<serde_json::Value> = records.iter().map(game_record_json).collect();
+            let count = out.len();
+            Response::json(200, json!({ "records": out, "count": count }).to_string())
+        }
+        Err(_) => Response::json_error(500, "Store error"),
+    }
+}
+
+/// `GET /game-chat?game=<hex>&since=<unix seconds>` —
+/// match-chat lines for one game with `created_at > since`,
+/// oldest first. Any enrolled member may read a game's chat
+/// (spectating from the doorway is part of the house).
+/// Submission is `POST /content/submit` (content type 175).
+fn handle_game_chat(state: &ApiState, request: &Request) -> Response {
+    if let Err(r) = authenticate_enrolled(state, request, "game chat") {
+        return r;
+    }
+    let Some(game_id) = request.query_var("game").and_then(|v| hex_decode(&v)).filter(|b| b.len() == crate::games::GAME_ID_SIZE) else {
+        games_reject("chat", "missing or invalid game query variable");
+        return Response::json_error(400, "Missing or invalid game");
+    };
+    let since: u64 = match request.query_var("since") {
+        Some(v) => match v.parse::<u64>() {
+            Ok(n) => n,
+            Err(_) => {
+                games_reject("chat", "invalid since query variable");
+                return Response::json_error(400, "Invalid since");
+            }
+        },
+        None => 0,
+    };
+    let records = {
+        let store = state.store.lock().unwrap();
+        store.game_chats_for_game(&game_id, since)
+    };
+    match records {
+        Ok(records) => {
+            let lines: Vec<serde_json::Value> = records.iter().map(|l| json!({
+                "chat_id": hex_encode(&l.chat_id),
+                "member_pubkey": hex_encode(&l.actor_member_pubkey),
+                "text": l.text,
+                "created_at": l.created_at,
+            })).collect();
+            let count = lines.len();
+            Response::json(200, json!({ "lines": lines, "count": count }).to_string())
+        }
+        Err(_) => Response::json_error(500, "Store error"),
+    }
 }
 
 fn missed_reject(context: &str, reason: &str) {
@@ -10492,6 +10674,14 @@ mod tests {
         assert_eq!(crate::watch::CONTENT_WATCH_PROGRESS, 167);
         assert_eq!(route("/watch/items"), Route::WatchItems);
         assert_eq!(route("/watch/progress"), Route::WatchProgress);
+    }
+
+    #[test]
+    fn games_content_types_and_routes_pin() {
+        assert_eq!(crate::games::CONTENT_GAME_RECORD, 174);
+        assert_eq!(crate::games::CONTENT_GAME_CHAT, 175);
+        assert_eq!(route("/games"), Route::Games);
+        assert_eq!(route("/game-chat"), Route::GameChat);
     }
 
     #[test]
