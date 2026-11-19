@@ -17,9 +17,12 @@ import {
   buildLibraryBlobEnvelope,
   buildWatchItemEnvelope,
   buildWatchProgressEnvelope,
+  capturePosterFrame,
   probeRuntimeSeconds,
+  sha256Bytes,
   sha256File,
   watchIdentityReady,
+  type PosterFrame,
 } from '../utils/watch'
 
 interface Props {
@@ -203,18 +206,56 @@ export default function Watch({ identity }: Props) {
     if (!file) return setAddStatus('Choose an MP4 file first.')
     if (!title.trim()) return setAddStatus('Enter a title.')
     if (kind === 'episode' && !showTitle.trim()) return setAddStatus('Enter a show title.')
+    const isMp4 = file.type === 'video/mp4' || /\.mp4$/i.test(file.name)
+    if (!isMp4) {
+      return setAddStatus(
+        'That file is not an MP4. This page does not convert video — convert it to MP4 (H.264 + AAC) first, then add it.',
+      )
+    }
     setAdding(true)
+    let posterNote = ''
     try {
       await sodium.ready
-      setAddStatus('Hashing file…')
+      setAddStatus('Preparing… hashing file.')
       const { hash, bytes } = await sha256File(file)
       const blobIdHex = toHex(hash)
       const runtime = await probeRuntimeSeconds(file)
       const itemId = sodium.randombytes_buf(16)
-      setAddStatus('Announcing library blob…')
+
+      // Automatic poster: grab a frame on this device. Any failure
+      // here is not fatal — the item is added without a picture.
+      let poster: PosterFrame | null = null
+      setAddStatus('Preparing… grabbing poster frame.')
+      try {
+        poster = await capturePosterFrame(file)
+      } catch (e) {
+        console.error('Watch: poster grab failed:', e)
+        posterNote = ' It has no picture yet (the poster frame could not be grabbed).'
+      }
+
+      setAddStatus('Uploading video…')
       await submitContent(await buildLibraryBlobEnvelope({ blobId: hash, size: bytes.length, filename: file.name }))
-      setAddStatus('Uploading file…')
       await uploadBlob(blobIdHex, bytes, setUploadPct)
+
+      let posterBlobId: Uint8Array | undefined
+      if (poster) {
+        const posterHash = sha256Bytes(poster.bytes)
+        const posterName = `${file.name.replace(/\.mp4$/i, '')}-poster.jpg`
+        setUploadPct(null)
+        setAddStatus('Uploading poster…')
+        try {
+          await submitContent(
+            await buildLibraryBlobEnvelope({ blobId: posterHash, size: poster.bytes.length, filename: posterName }),
+          )
+          await uploadBlob(toHex(posterHash), poster.bytes, setUploadPct)
+          posterBlobId = posterHash
+        } catch (e) {
+          console.error('Watch: poster upload failed:', e)
+          posterNote = ' It has no picture yet (the poster could not be uploaded).'
+        }
+      }
+
+      setUploadPct(null)
       setAddStatus('Creating library item…')
       await submitContent(
         await buildWatchItemEnvelope({
@@ -226,9 +267,10 @@ export default function Watch({ identity }: Props) {
           episode,
           runtimeSeconds: runtime,
           mediaBlobId: hash,
+          posterBlobId,
         }),
       )
-      setAddStatus(`Added “${title.trim()}”.`)
+      setAddStatus(`Added “${title.trim()}”.${posterNote}`)
       setFile(null)
       setTitle('')
       setShowTitle('')
@@ -341,6 +383,7 @@ export default function Watch({ identity }: Props) {
         <h2>Add to library</h2>
         <p className="status-line">
           The file must already be an MP4 (H.264 video + AAC audio). Conversion tools come later — this form does not convert anything.
+          A poster picture is grabbed automatically from the video while adding; if that fails, the item is still added with no picture yet.
         </p>
         <label className="field">File (MP4 only)</label>
         <input type="file" accept=".mp4,video/mp4" onChange={(e) => setFile(e.target.files?.[0] || null)} />
