@@ -198,6 +198,7 @@ export async function buildLibraryBlobEnvelope(args: {
   blobId: Uint8Array
   size: number
   filename: string
+  kind?: string
 }): Promise<Uint8Array> {
   await sodium.ready
   const keys = await enrolledKeys()
@@ -205,7 +206,7 @@ export async function buildLibraryBlobEnvelope(args: {
   const record: BlobAnnouncementData = {
     blobId: args.blobId,
     size: args.size,
-    kind: 'video',
+    kind: args.kind || 'video',
     filename: args.filename,
     senderMemberPubkey: keys.memberPubkey,
     senderDevicePubkey: keys.devicePubkey,
@@ -242,6 +243,7 @@ export async function buildWatchItemEnvelope(args: {
   episode: number
   runtimeSeconds: number
   mediaBlobId: Uint8Array
+  posterBlobId?: Uint8Array
 }): Promise<Uint8Array> {
   await sodium.ready
   const keys = await enrolledKeys()
@@ -255,7 +257,7 @@ export async function buildWatchItemEnvelope(args: {
     episode: args.kind === 'movie' ? 0 : args.episode,
     runtimeSeconds: args.runtimeSeconds,
     mediaBlobId: args.mediaBlobId,
-    posterBlobId: new Uint8Array(0),
+    posterBlobId: args.posterBlobId && args.posterBlobId.length > 0 ? args.posterBlobId : new Uint8Array(0),
     format: 'mp4',
     addedByMemberPubkey: keys.memberPubkey,
     addedByDevicePubkey: keys.devicePubkey,
@@ -312,6 +314,116 @@ export async function buildWatchProgressEnvelope(args: {
 export async function sha256File(file: File): Promise<{ hash: Uint8Array; bytes: Uint8Array }> {
   const bytes = new Uint8Array(await file.arrayBuffer())
   return { hash: sha256(bytes), bytes }
+}
+
+/** SHA-256 of raw bytes (a blob's id is the hash of its bytes). */
+export function sha256Bytes(bytes: Uint8Array): Uint8Array {
+  return sha256(bytes)
+}
+
+/** Poster seek point: the earlier of 45 s or 10% of the duration. */
+export function posterSeekSeconds(durationSeconds: number): number {
+  return Math.min(45, durationSeconds * 0.1)
+}
+
+/** Poster canvas size: 640 px wide, aspect preserved. */
+export function posterCanvasSize(videoWidth: number, videoHeight: number): { width: number; height: number } {
+  const width = 640
+  return { width, height: Math.max(1, Math.round((width * videoHeight) / videoWidth)) }
+}
+
+export interface PosterFrame {
+  bytes: Uint8Array
+  width: number
+  height: number
+  seekSeconds: number
+  durationSeconds: number
+}
+
+/**
+ * Grab one frame from a video file as a 640 px-wide JPEG (quality
+ * 0.85), seeking to the earlier of 45 s or 10% of the duration.
+ * Throws on any failure; the caller decides whether that is fatal
+ * (in the add flow it is not — the item is added without a poster).
+ */
+export function capturePosterFrame(file: File): Promise<PosterFrame> {
+  return new Promise((resolve, reject) => {
+    const url = URL.createObjectURL(file)
+    const video = document.createElement('video')
+    video.muted = true
+    video.playsInline = true
+    video.preload = 'auto'
+    let settled = false
+    const cleanup = () => {
+      URL.revokeObjectURL(url)
+      video.removeAttribute('src')
+      video.load()
+    }
+    const fail = (msg: string) => {
+      if (settled) return
+      settled = true
+      cleanup()
+      reject(new Error(msg))
+    }
+    const timer = setTimeout(() => fail('Timed out grabbing the poster frame.'), 30000)
+    video.onerror = () => {
+      clearTimeout(timer)
+      fail('The video could not be loaded to grab a poster frame.')
+    }
+    video.onloadedmetadata = () => {
+      const duration = video.duration
+      if (!Number.isFinite(duration) || duration <= 0 || video.videoWidth <= 0 || video.videoHeight <= 0) {
+        clearTimeout(timer)
+        fail('The video has no readable duration or picture size.')
+        return
+      }
+      const seekSeconds = posterSeekSeconds(duration)
+      video.onseeked = () => {
+        try {
+          const { width, height } = posterCanvasSize(video.videoWidth, video.videoHeight)
+          const canvas = document.createElement('canvas')
+          canvas.width = width
+          canvas.height = height
+          const ctx = canvas.getContext('2d')
+          if (!ctx) throw new Error('Canvas is not available to draw the poster frame.')
+          ctx.drawImage(video, 0, 0, width, height)
+          canvas.toBlob(
+            (blob) => {
+              clearTimeout(timer)
+              if (!blob) {
+                fail('Encoding the poster frame as JPEG failed.')
+                return
+              }
+              void blob
+                .arrayBuffer()
+                .then((buf) => {
+                  if (settled) return
+                  settled = true
+                  cleanup()
+                  resolve({
+                    bytes: new Uint8Array(buf),
+                    width,
+                    height,
+                    seekSeconds,
+                    durationSeconds: duration,
+                  })
+                })
+                .catch((e) => fail(e instanceof Error ? e.message : String(e)))
+            },
+            'image/jpeg',
+            0.85,
+          )
+        } catch (e) {
+          clearTimeout(timer)
+          fail(e instanceof Error ? e.message : String(e))
+        }
+      }
+      // Some browsers report seeked only after a play tick; seeking a
+      // muted, inline video that is not playing still fires seeked.
+      video.currentTime = seekSeconds
+    }
+    video.src = url
+  })
 }
 
 /** Runtime in seconds from the file's own video metadata, or 0 if unreadable. */
