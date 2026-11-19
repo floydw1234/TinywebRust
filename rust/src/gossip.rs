@@ -1120,6 +1120,12 @@ impl IngestPipeline {
                 .map_err(|e| Error::Validation(format!("couch chat rejected: {e}")))?;
         }
 
+        if header.content_type == crate::missed::CONTENT_MISSED_CALL_NOTE {
+            let store = self.store.lock().unwrap();
+            crate::missed::verify_missed_note_envelope(&store, envelope, now_epoch())
+                .map_err(|e| Error::Validation(format!("missed-call note rejected: {e}")))?;
+        }
+
         // 3. Deduplication: SHA-256 of the serialized envelope.
         let digest = store::location_store_compute_digest_envelope(envelope);
         let expires_at = validation::gossip_validation_expiration(envelope, &self.config);

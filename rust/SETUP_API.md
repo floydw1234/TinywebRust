@@ -1223,6 +1223,131 @@ A store failure returns HTTP 500 `{"error": "Store
 error"}`. Wrong-method requests return HTTP 405
 `{"error": "Method Not Allowed"}`.
 
+## Missed-call notes (sticky note in the callee's room)
+
+When a call is missed, the caller leaves a sticky note in
+the callee's room. The caller may attach a voice note; a
+note with no voice fields is a plain missed-call note.
+
+### Missed-call note record (content type 172)
+
+`CONTENT_MISSED_CALL_NOTE = 172` (next free value after
+`CONTENT_COUCH_CHAT` = 171), payload message
+`MissedCallNote` (`content.proto`), carried in the clear in
+its envelope (signed, not payload-encrypted — the
+events/reactions precedent). Submit with
+`POST /content/submit`. Build envelopes with
+`missed::build_missed_note_envelope` (it fills in the caller
+fields and computes both signatures). Gossip ingest applies
+the same verification
+(`missed::verify_missed_note_envelope`). Every note is a
+distinct record (one per missed call); there is no version
+rule. Notes are sticky: they are kept, never pruned.
+
+| Field | Number | Type | Meaning |
+| --- | --- | --- | --- |
+| `call_id` | 1 | bytes (16) | Stable per-call id. |
+| `caller_member_pubkey` | 2 | bytes (32) | Calling member. |
+| `caller_device_pubkey` | 3 | bytes (32) | Calling device; the signer. |
+| `callee_member_pubkey` | 4 | bytes (32) | Called member (the addressee). |
+| `created_at` | 5 | uint64 | Seconds since epoch. |
+| `voice_blob_id` | 6 | bytes (32) or empty | Voice-note blob id; empty = no voice note. |
+| `voice_duration_seconds` | 7 | uint64 | Voice-note duration in seconds; 0 when no voice note. |
+| `voice_format` | 8 | string | Voice format, e.g. `"m4a"`; `""` when no voice note. |
+| `signature` | 9 | bytes (64) | Ed25519 by the caller device key, over the digest below. |
+
+The voice triple (fields 6-8) is optional as a group: either
+`voice_blob_id` names a 32-byte blob (with its duration and
+format), or all three are empty/zero for a plain missed-call
+note. A duration or format without a blob id is rejected.
+The envelope has a zero-filled 24-byte payload nonce, no key
+wraps, no recipients and no group; the ephemeral key and the
+header sender are the caller device key, and the header
+timestamp is the record's `created_at`.
+
+Digest (the `signature` field itself is excluded; `lp` is a
+u32 LE length prefix plus bytes):
+
+```
+SHA256("TWMISS\0"
+       || call_id (raw 16 bytes)
+       || caller_member_pubkey (32 bytes)
+       || caller_device_pubkey (32 bytes)
+       || callee_member_pubkey (32 bytes)
+       || created_at (u64 LE)
+       || voice_blob_id (lp)
+       || voice_duration_seconds (u64 LE)
+       || voice_format (lp: u32 LE length + UTF-8 bytes))
+```
+
+in exactly that order. The implementation is
+`missed_note_digest` in `rust/src/missed.rs`; the apps must
+reproduce it byte for byte.
+
+Authorization: the caller must be a registered member
+signing with an enrolled, currently trusted device of that
+member, and on `POST /content/submit` the record's caller
+member must equal the request's authenticated member. The
+callee must likewise be a registered member. A bad record
+or envelope signature or an unenrolled caller device is
+refused (`403` on submit; envelope-validation failures are
+`400`). Success is HTTP 202 `{"status": "accepted"}` (or
+`{"status": "duplicate"}` for a byte-identical
+re-submission), and the stored envelope is folded into the
+missed-notes projection before the reply, so a following
+`GET /missed-notes` already reflects it.
+
+### GET /missed-notes
+
+Returns the missed-call notes addressed to the caller (as
+callee), newest first. Authenticated: any enrolled member
+may call it (TWREQUEST headers); unauthenticated requests
+return HTTP 401 and registered-but-not-enrolled members
+HTTP 403. A member can only ever receive their own notes:
+the result is exactly the notes whose
+`callee_member_pubkey` is the authenticated member — the
+caller of those calls therefore sees none of them here.
+
+Query parameter: `since` (unix seconds; default 0; a
+non-numeric value returns HTTP 400 `{"error": "Invalid
+since"}`). Only notes with `created_at > since` are
+returned, newest first. Success, HTTP 200:
+
+```json
+{
+  "notes": [
+    {
+      "call_id": "<32 hex chars>",
+      "caller_member_pubkey": "<64 hex chars>",
+      "caller_device_pubkey": "<64 hex chars>",
+      "callee_member_pubkey": "<64 hex chars>",
+      "created_at": 1700000000,
+      "voice_blob_id": "<64 hex chars>",
+      "voice_duration_seconds": 12,
+      "voice_format": "m4a"
+    }
+  ],
+  "count": 1
+}
+```
+
+- `call_id`: hex, 16 bytes — the per-call id.
+- `caller_member_pubkey` / `caller_device_pubkey`: hex, 32
+  bytes each — who called (and signed).
+- `callee_member_pubkey`: hex, 32 bytes — the authenticated
+  member the notes are addressed to.
+- `created_at`: epoch seconds.
+- `voice_blob_id`: hex, 32 bytes, when a voice note is
+  attached; `""` for a plain missed-call note (with
+  `voice_duration_seconds` 0 and `voice_format` `""`).
+- `voice_duration_seconds`: voice-note duration in seconds.
+- `voice_format`: declared voice format, e.g. `"m4a"`.
+- `count`: the number of entries in `notes`.
+
+A store failure returns HTTP 500 `{"error": "Store
+error"}`. Wrong-method requests return HTTP 405
+`{"error": "Method Not Allowed"}`.
+
 ## Push wake-ups (call ringing while the app is closed)
 
 A closed phone app can only be woken by Apple/Google push.

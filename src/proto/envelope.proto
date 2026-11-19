@@ -116,6 +116,11 @@ enum ContentType {
   // a viewing (content.proto CouchChat). Signed but not
   // payload-encrypted. Next free value after 170.
   CONTENT_COUCH_CHAT = 171;
+  // Missed-call note: a sticky note left in the callee's room
+  // when a call is missed (content.proto MissedCallNote).
+  // Signed but not payload-encrypted, like
+  // CONTENT_COUCH_CHAT. Next free value after 171.
+  CONTENT_MISSED_CALL_NOTE = 172;
 }
 
 message EnvelopeHeader {

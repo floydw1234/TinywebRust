@@ -30,8 +30,8 @@ use crate::proto::{
     BlobAnnouncement, CalendarEvent, ClientRequest, ClientRequestHeader, ClientRequestKeyWrap,
     ConversationList, ConversationSummary, DeviceCertificate, DeviceRevocation, Envelope,
     EnvelopeHeader, MemberLocation, Message, MessageHeader, MessageReaction,
-    MessageRecipientKeyWrap, RecipientKeyWrap, StoredEnvelope, WatchLibraryItem, WatchProgress,
-    CallSignal, CouchChat, CouchSeat, TvState,
+    MessageRecipientKeyWrap, MissedCallNote, RecipientKeyWrap, StoredEnvelope, WatchLibraryItem,
+    WatchProgress, CallSignal, CouchChat, CouchSeat, TvState,
 };
 
 /// Ed25519 public key size (`PUBKEY_SIZE` in the C headers).
@@ -634,6 +634,23 @@ pub struct CallSignalRecord {
     pub payload_bytes: Vec<u8>,
 }
 
+/// One row of the `missed_notes` projection: one missed-call
+/// note addressed to a callee. Append-only — every missed
+/// call is its own row, read back newest first.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MissedNoteRecord {
+    pub call_id: Vec<u8>,
+    pub caller_member_pubkey: Vec<u8>,
+    pub caller_device_pubkey: Vec<u8>,
+    pub callee_member_pubkey: Vec<u8>,
+    pub created_at: u64,
+    pub voice_blob_id: Vec<u8>,
+    pub voice_duration_seconds: u64,
+    pub voice_format: String,
+    pub envelope_digest: [u8; GOSSIP_SEEN_DIGEST_SIZE],
+    pub payload_bytes: Vec<u8>,
+}
+
 /// One row of the `tv_state` projection: the single held
 /// version of the living-room TV state (Watch Together).
 /// Derived from `CONTENT_TV_STATE` envelopes; only the
@@ -1100,6 +1117,9 @@ const CREATE_COUCH_SEATS_META: &str = "CREATE TABLE IF NOT EXISTS couch_seats_me
 const CREATE_COUCH_CHAT: &str = "CREATE TABLE IF NOT EXISTS couch_chat ( id INTEGER PRIMARY KEY AUTOINCREMENT, session_id BLOB NOT NULL, message_id BLOB NOT NULL, kind TEXT NOT NULL DEFAULT '', text TEXT NOT NULL DEFAULT '', created_at INTEGER NOT NULL DEFAULT 0, actor_member_pubkey BLOB NOT NULL, actor_device_pubkey BLOB NOT NULL, envelope_digest BLOB NOT NULL, payload BLOB NOT NULL);";
 const CREATE_COUCH_CHAT_META: &str = "CREATE TABLE IF NOT EXISTS couch_chat_meta ( key TEXT PRIMARY KEY, value INTEGER NOT NULL);";
 const CREATE_IDX_COUCH_CHAT_SESSION: &str = "CREATE INDEX IF NOT EXISTS idx_couch_chat_session ON couch_chat(session_id, created_at, message_id);";
+const CREATE_MISSED_NOTES: &str = "CREATE TABLE IF NOT EXISTS missed_notes ( id INTEGER PRIMARY KEY AUTOINCREMENT, call_id BLOB NOT NULL, caller_member_pubkey BLOB NOT NULL, caller_device_pubkey BLOB NOT NULL, callee_member_pubkey BLOB NOT NULL, created_at INTEGER NOT NULL DEFAULT 0, voice_blob_id BLOB, voice_duration_seconds INTEGER NOT NULL DEFAULT 0, voice_format TEXT NOT NULL DEFAULT '', envelope_digest BLOB NOT NULL, payload_bytes BLOB NOT NULL);";
+const CREATE_MISSED_NOTES_META: &str = "CREATE TABLE IF NOT EXISTS missed_notes_meta ( key TEXT PRIMARY KEY, value INTEGER NOT NULL);";
+const CREATE_IDX_MISSED_NOTES_CALLEE: &str = "CREATE INDEX IF NOT EXISTS idx_missed_notes_callee ON missed_notes(callee_member_pubkey, created_at DESC);";
 
 /// The base Apps enabled by default (Phase D1
 /// `GET /household/config`): every base App on. A parent
@@ -4750,6 +4770,133 @@ impl Store {
         Ok(out)
     }
 
+    // -- missed-call notes --------------------------------
+
+    pub fn missed_notes_init(&self) -> Result<()> {
+        self.conn.execute_batch(CREATE_MISSED_NOTES)?;
+        self.conn.execute_batch(CREATE_MISSED_NOTES_META)?;
+        self.conn.execute_batch(CREATE_IDX_MISSED_NOTES_CALLEE)?;
+        Ok(())
+    }
+
+    /// Fold every held missed-note envelope not yet projected
+    /// into `missed_notes`, in envelope order. Append-only: a
+    /// re-projected envelope is never duplicated (guarded by
+    /// envelope digest). Notes are sticky — no pruning.
+    pub fn missed_notes_project_pending(&self) -> Result<usize> {
+        self.missed_notes_init()?;
+        let watermark: i64 = {
+            let mut stmt = self
+                .conn
+                .prepare("SELECT value FROM missed_notes_meta WHERE key = 'last_envelope_id'")?;
+            let mut rows = stmt.query(params![])?;
+            match rows.next()? {
+                Some(row) => row.get(0)?,
+                None => 0,
+            }
+        };
+        let mut stmt = self.conn.prepare(
+            "SELECT id, version, content_type, schema_version, timestamp, sender, group_id, payload_nonce, ephemeral_pubkey, encrypted_payload, signature FROM gossip_envelopes WHERE content_type = ? AND id > ? ORDER BY id ASC",
+        )?;
+        let rows = stmt.query_map(
+            params![crate::missed::CONTENT_MISSED_CALL_NOTE as i64, watermark],
+            |row| {
+                Ok((
+                    row.get::<_, i64>(0)?,
+                    row.get::<_, i64>(1)?,
+                    row.get::<_, i64>(2)?,
+                    row.get::<_, i64>(3)?,
+                    row.get::<_, i64>(4)?,
+                    row.get::<_, Vec<u8>>(5)?,
+                    row.get::<_, Option<Vec<u8>>>(6)?,
+                    row.get::<_, Vec<u8>>(7)?,
+                    row.get::<_, Vec<u8>>(8)?,
+                    row.get::<_, Vec<u8>>(9)?,
+                    row.get::<_, Vec<u8>>(10)?,
+                ))
+            },
+        )?;
+        let mut raw = Vec::new();
+        for r in rows {
+            raw.push(r?);
+        }
+        drop(stmt);
+        let mut max_id = watermark;
+        let mut applied = 0usize;
+        for (id, v, ct, sv, ts, sender, gid, nonce, eph, payload, sig) in &raw {
+            max_id = max_id.max(*id);
+            let envelope = self.reconstruct_envelope(
+                *id, *v as u32, *ct as u32, *sv as u32, *ts as u64, sender,
+                gid.as_deref(), nonce, eph, payload, sig,
+            )?;
+            let Some(envelope) = envelope else {
+                eprintln!("missed: projection skipped envelope {id}: cannot reconstruct");
+                continue;
+            };
+            let digest = location_store_compute_digest_envelope(&envelope);
+            let record = match MissedCallNote::decode(envelope.payload_ciphertext.as_slice()) {
+                Ok(r) => r,
+                Err(e) => {
+                    eprintln!("missed: projection skipped envelope {id}: {e}");
+                    continue;
+                }
+            };
+            let exists: bool = {
+                let mut stmt = self
+                    .conn
+                    .prepare("SELECT 1 FROM missed_notes WHERE envelope_digest = ? LIMIT 1")?;
+                let mut rows = stmt.query(params![&digest[..]])?;
+                rows.next()?.is_some()
+            };
+            if exists {
+                continue;
+            }
+            self.conn.execute(
+                "INSERT INTO missed_notes (call_id, caller_member_pubkey, caller_device_pubkey, callee_member_pubkey, created_at, voice_blob_id, voice_duration_seconds, voice_format, envelope_digest, payload_bytes) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                params![
+                    &record.call_id[..],
+                    &record.caller_member_pubkey[..],
+                    &record.caller_device_pubkey[..],
+                    &record.callee_member_pubkey[..],
+                    record.created_at as i64,
+                    &record.voice_blob_id[..],
+                    record.voice_duration_seconds as i64,
+                    record.voice_format,
+                    &digest[..],
+                    envelope.payload_ciphertext
+                ],
+            )?;
+            applied += 1;
+        }
+        if max_id > watermark {
+            self.conn.execute(
+                "INSERT INTO missed_notes_meta (key, value) VALUES ('last_envelope_id', ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                params![max_id],
+            )?;
+        }
+        Ok(applied)
+    }
+
+    /// Notes addressed to `callee` with `created_at > since`,
+    /// newest first. A member only ever receives their own
+    /// notes: the API layer passes the authenticated member.
+    pub fn missed_notes_for_callee(
+        &self,
+        callee: &[u8],
+        since: u64,
+    ) -> Result<Vec<MissedNoteRecord>> {
+        self.missed_notes_project_pending()?;
+        let mut stmt = self.conn.prepare(
+            "SELECT call_id, caller_member_pubkey, caller_device_pubkey, callee_member_pubkey, created_at, voice_blob_id, voice_duration_seconds, voice_format, envelope_digest, payload_bytes FROM missed_notes WHERE callee_member_pubkey = ? AND created_at > ? ORDER BY created_at DESC, id DESC",
+        )?;
+        let rows = stmt.query_map(params![callee, since as i64], missed_note_from_row)?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r?);
+        }
+        Ok(out)
+    }
+
     // -- Watch Together: TV state, couch seats, couch chat --
 
     pub fn tv_init(&self) -> Result<()> {
@@ -5533,6 +5680,21 @@ fn couch_chat_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<CouchChatRec
         session_id: row.get(0)?, message_id: row.get(1)?, kind: row.get(2)?, text: row.get(3)?,
         created_at: row.get::<_, i64>(4)? as u64, actor_member_pubkey: row.get(5)?,
         actor_device_pubkey: row.get(6)?, envelope_digest, payload: row.get(8)?,
+    })
+}
+
+fn missed_note_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<MissedNoteRecord> {
+    let digest_blob: Vec<u8> = row.get(8)?;
+    let mut envelope_digest = [0u8; GOSSIP_SEEN_DIGEST_SIZE];
+    if digest_blob.len() == GOSSIP_SEEN_DIGEST_SIZE { envelope_digest.copy_from_slice(&digest_blob); }
+    Ok(MissedNoteRecord {
+        call_id: row.get(0)?, caller_member_pubkey: row.get(1)?,
+        caller_device_pubkey: row.get(2)?, callee_member_pubkey: row.get(3)?,
+        created_at: row.get::<_, i64>(4)? as u64,
+        voice_blob_id: row.get::<_, Option<Vec<u8>>>(5)?.unwrap_or_default(),
+        voice_duration_seconds: row.get::<_, i64>(6)? as u64,
+        voice_format: row.get(7)?,
+        envelope_digest, payload_bytes: row.get(9)?,
     })
 }
 

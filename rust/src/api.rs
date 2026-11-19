@@ -548,6 +548,8 @@ pub enum Route {
     WatchCouch,
     /// `GET /watch/chat` — couch chat lines for one session.
     WatchChat,
+    /// `GET /missed-notes` — missed-call notes for the caller.
+    MissedNotes,
     /// No route matched: C replies 404.
     NotFound,
 }
@@ -595,6 +597,7 @@ pub fn route(path: &str) -> Route {
         "/watch/tv" => Route::WatchTv,
         "/watch/couch" => Route::WatchCouch,
         "/watch/chat" => Route::WatchChat,
+        "/missed-notes" => Route::MissedNotes,
         _ => {
             if let Some(rest) = path.strip_prefix("/blobs/") {
                 if !rest.is_empty() && !rest.contains('/') {
@@ -673,6 +676,7 @@ fn allowed_methods_for(path: &str) -> &'static str {
         "/calls/turn-credentials" => "GET, OPTIONS",
         "/calls/stats" => "POST, OPTIONS",
         "/watch/tv" | "/watch/couch" | "/watch/chat" => "GET, OPTIONS",
+        "/missed-notes" => "GET, OPTIONS",
         _ if path.starts_with("/blobs/") => "GET, PUT, OPTIONS",
         _ if path.starts_with("/events/") => "GET, POST, PUT, DELETE, OPTIONS",
         "/content/recent" => "GET, OPTIONS",
@@ -1217,6 +1221,10 @@ pub fn handle_request(state: &ApiState, request: &Request) -> Response {
         },
         Route::WatchChat => match request.method.as_str() {
             "GET" => handle_watch_chat(state, request),
+            _ => Response::json_error(405, "Method Not Allowed"),
+        },
+        Route::MissedNotes => match request.method.as_str() {
+            "GET" => handle_missed_notes(state, request),
             _ => Response::json_error(405, "Method Not Allowed"),
         },
         Route::NotFound => Response::json_error(404, "Not Found"),
@@ -3640,6 +3648,12 @@ fn content_reject(context: &str, reason: &str) {
 ///   the requester must be the record's acting member. The
 ///   stored envelope is folded into the tv/couch projection
 ///   before replying. (Signed but not encrypted.)
+/// - 172 (`CONTENT_MISSED_CALL_NOTE`): a missed-call note,
+///   verified in full by
+///   [`crate::missed::verify_missed_note_envelope`]; the
+///   requester must be the note's caller member. The stored
+///   envelope is folded into the missed-notes projection
+///   before replying. (Signed but not encrypted.)
 /// Anything else is refused and logged — the typed endpoints
 /// (messages, location) remain the path for their own types.
 fn handle_content_submit(state: &ApiState, request: &Request) -> Response {
@@ -3688,6 +3702,7 @@ fn handle_content_submit(state: &ApiState, request: &Request) -> Response {
     let mut tv_state_submit: Option<crate::proto::TvState> = None;
     let mut couch_seat_submit: Option<crate::proto::CouchSeat> = None;
     let mut couch_chat_submit: Option<crate::proto::CouchChat> = None;
+    let mut missed_note_submit: Option<crate::proto::MissedCallNote> = None;
     let share_audit: Option<(GroupKeyShare, [u8; PUBKEY_SIZE], [u8; PUBKEY_SIZE], [u8; PUBKEY_SIZE], [u8; PUBKEY_SIZE])> = {
         let store = state.store.lock().unwrap();
         match content_type {
@@ -3999,6 +4014,21 @@ fn handle_content_submit(state: &ApiState, request: &Request) -> Response {
                 couch_chat_submit = Some(chat);
                 None
             }
+            crate::missed::CONTENT_MISSED_CALL_NOTE => {
+                let note = match crate::missed::verify_missed_note_envelope(&store, &envelope, now) {
+                    Ok(n) => n,
+                    Err(e) => {
+                        content_reject("submit missed note", &format!("missed note rejected: {e}"));
+                        return Response::json_error(403, &format!("Missed-call note rejected: {e}"));
+                    }
+                };
+                if note.caller_member_pubkey != requester.as_slice() {
+                    content_reject("submit missed note", "note caller is not the requester");
+                    return Response::json_error(403, "Missed-call note caller must be the requesting member");
+                }
+                missed_note_submit = Some(note);
+                None
+            }
             other => {
                 content_reject(
                     "submit",
@@ -4084,6 +4114,9 @@ fn handle_content_submit(state: &ApiState, request: &Request) -> Response {
         }
         if couch_chat_submit.is_some() {
             let _ = store.couch_chat_project_pending();
+        }
+        if missed_note_submit.is_some() {
+            let _ = store.missed_notes_project_pending();
         }
     }
     // Push wake-up: an accepted INVITE wakes the addressee's
@@ -4724,6 +4757,60 @@ fn handle_call_signals(state: &ApiState, request: &Request) -> Response {
         .collect();
     let count = signals.len();
     Response::json(200, json!({ "signals": signals, "count": count }).to_string())
+}
+
+fn missed_reject(context: &str, reason: &str) {
+    eprintln!("api missed: rejected {context}: {reason}");
+}
+
+fn missed_note_json(note: &crate::store::MissedNoteRecord) -> serde_json::Value {
+    json!({
+        "call_id": hex_encode(&note.call_id),
+        "caller_member_pubkey": hex_encode(&note.caller_member_pubkey),
+        "caller_device_pubkey": hex_encode(&note.caller_device_pubkey),
+        "callee_member_pubkey": hex_encode(&note.callee_member_pubkey),
+        "created_at": note.created_at,
+        "voice_blob_id": if note.voice_blob_id.is_empty() { String::new() } else { hex_encode(&note.voice_blob_id) },
+        "voice_duration_seconds": note.voice_duration_seconds,
+        "voice_format": note.voice_format,
+    })
+}
+
+/// `GET /missed-notes?since=<unix seconds>` — missed-call
+/// notes addressed TO the caller (as callee) with
+/// `created_at > since`, newest first. Authenticated: the
+/// caller is an enrolled member (TWREQUEST); a member can
+/// only ever receive their own notes, so the result is
+/// exactly the notes whose `callee_member_pubkey` is the
+/// authenticated member. Submission reuses
+/// `POST /content/submit` (content type 172).
+fn handle_missed_notes(state: &ApiState, request: &Request) -> Response {
+    let requester = match authenticate_enrolled(state, request, "missed notes") {
+        Ok(k) => k,
+        Err(r) => return r,
+    };
+    let since: u64 = match request.query_var("since") {
+        Some(v) => match v.parse::<u64>() {
+            Ok(n) => n,
+            Err(_) => {
+                missed_reject("notes", "invalid since query variable");
+                return Response::json_error(400, "Invalid since");
+            }
+        },
+        None => 0,
+    };
+    let records = {
+        let store = state.store.lock().unwrap();
+        store.missed_notes_for_callee(&requester, since)
+    };
+    match records {
+        Ok(records) => {
+            let notes: Vec<serde_json::Value> = records.iter().map(missed_note_json).collect();
+            let count = notes.len();
+            Response::json(200, json!({ "notes": notes, "count": count }).to_string())
+        }
+        Err(_) => Response::json_error(500, "Store error"),
+    }
 }
 
 /// `GET /calls/turn-credentials` — fresh Cloudflare TURN

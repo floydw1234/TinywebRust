@@ -730,3 +730,30 @@ message CouchChat {
   bytes signature = 8;             // 64 bytes Ed25519, by the actor device key
 }
 
+// Missed-call note record: a sticky note left in the callee's
+// room when a call is missed. The caller may attach a voice
+// note (fields 6-8); a note with no voice fields (empty blob
+// id, zero duration, empty format) is a plain missed-call
+// note and is equally valid. Every note is a distinct record
+// (one per missed call); there is no version rule.
+//
+// The record is the payload of a CONTENT_MISSED_CALL_NOTE
+// (172) envelope, carried in the clear (signed but NOT
+// encrypted — the events/reactions precedent). The signature
+// covers a domain-separated digest ("TWMISS") of fields 1-8
+// (see rust/src/missed.rs missed_note_digest) and is made by
+// the caller device key (field 3). The envelope header sender
+// is the same device key and the header timestamp is the
+// record's created_at.
+message MissedCallNote {
+  bytes call_id = 1;               // 16 bytes, stable per call
+  bytes caller_member_pubkey = 2;  // 32 bytes: calling member
+  bytes caller_device_pubkey = 3;  // 32 bytes: calling device (signer)
+  bytes callee_member_pubkey = 4;  // 32 bytes: called member (addressee)
+  uint64 created_at = 5;           // Seconds since epoch
+  bytes voice_blob_id = 6;         // 32 bytes blob id, or empty when no voice note
+  uint64 voice_duration_seconds = 7; // Voice note duration; 0 when no voice note
+  string voice_format = 8;         // Voice format, e.g. "m4a"; "" when no voice note
+  bytes signature = 9;             // 64 bytes Ed25519, by the caller device key
+}
+

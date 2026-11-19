@@ -26,6 +26,7 @@ pub mod gossip;
 pub mod identity;
 pub mod keystore;
 pub mod locations;
+pub mod missed;
 pub mod proto;
 pub mod push;
 pub mod reactions;
