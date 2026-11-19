@@ -534,6 +534,10 @@ pub enum Route {
     WatchStreamToken,
     /// `GET /calls/signals` — call signals addressed to the caller.
     CallSignals,
+    /// `GET /calls/turn-credentials` — fresh TURN iceServers.
+    CallTurnCredentials,
+    /// `POST /calls/stats` — finished-call summary.
+    CallStats,
     /// `POST /push/register` — register the caller's push token.
     PushRegister,
     /// `POST /push/unregister` — delete the caller's push token.
@@ -584,6 +588,8 @@ pub fn route(path: &str) -> Route {
         "/watch/progress" => Route::WatchProgress,
         "/watch/stream-token" => Route::WatchStreamToken,
         "/calls/signals" => Route::CallSignals,
+        "/calls/turn-credentials" => Route::CallTurnCredentials,
+        "/calls/stats" => Route::CallStats,
         "/push/register" => Route::PushRegister,
         "/push/unregister" => Route::PushUnregister,
         "/watch/tv" => Route::WatchTv,
@@ -664,6 +670,8 @@ fn allowed_methods_for(path: &str) -> &'static str {
         "/watch/items" | "/watch/progress" => "GET, OPTIONS",
         "/watch/stream-token" => "POST, OPTIONS",
         "/calls/signals" => "GET, OPTIONS",
+        "/calls/turn-credentials" => "GET, OPTIONS",
+        "/calls/stats" => "POST, OPTIONS",
         "/watch/tv" | "/watch/couch" | "/watch/chat" => "GET, OPTIONS",
         _ if path.starts_with("/blobs/") => "GET, PUT, OPTIONS",
         _ if path.starts_with("/events/") => "GET, POST, PUT, DELETE, OPTIONS",
@@ -706,6 +714,10 @@ pub struct ApiState {
     /// configured): push registration still works, call INVITEs
     /// simply wake nobody.
     pub wake_service: Option<Arc<crate::push::WakeService>>,
+    /// TURN credentials service (control-plane URL + wake
+    /// secret + fetcher + 1h cache), `None` when no wake secret
+    /// is configured: turn-credentials then replies 503.
+    pub turn_service: Option<Arc<crate::turn::TurnService>>,
 }
 
 impl ApiState {
@@ -721,6 +733,7 @@ impl ApiState {
             blob_dir: std::env::temp_dir()
                 .join(format!("tinyweb-blobs-{}", std::process::id())),
             wake_service: None,
+            turn_service: None,
         }
     }
 
@@ -738,6 +751,7 @@ impl ApiState {
             validation_config,
             blob_dir,
             wake_service: None,
+            turn_service: None,
         }
     }
 
@@ -745,6 +759,12 @@ impl ApiState {
     /// binary wires the configured one; tests wire a local one).
     pub fn with_wake_service(mut self, wake_service: Option<Arc<crate::push::WakeService>>) -> Self {
         self.wake_service = wake_service;
+        self
+    }
+
+    /// [`ApiState::new`] with a TURN credentials service.
+    pub fn with_turn_service(mut self, turn_service: Option<Arc<crate::turn::TurnService>>) -> Self {
+        self.turn_service = turn_service;
         self
     }
 }
@@ -829,6 +849,7 @@ fn reason_phrase(status: u16) -> &'static str {
         409 => "Conflict",
         422 => "Unprocessable Entity",
         500 => "Internal Server Error",
+        503 => "Service Unavailable",
         _ => "OK",
     }
 }
@@ -1168,6 +1189,14 @@ pub fn handle_request(state: &ApiState, request: &Request) -> Response {
         },
         Route::CallSignals => match request.method.as_str() {
             "GET" => handle_call_signals(state, request),
+            _ => Response::json_error(405, "Method Not Allowed"),
+        },
+        Route::CallTurnCredentials => match request.method.as_str() {
+            "GET" => handle_turn_credentials(state, request),
+            _ => Response::json_error(405, "Method Not Allowed"),
+        },
+        Route::CallStats => match request.method.as_str() {
+            "POST" => handle_call_stats(state, request),
             _ => Response::json_error(405, "Method Not Allowed"),
         },
         Route::PushRegister => match request.method.as_str() {
@@ -4695,6 +4724,192 @@ fn handle_call_signals(state: &ApiState, request: &Request) -> Response {
         .collect();
     let count = signals.len();
     Response::json(200, json!({ "signals": signals, "count": count }).to_string())
+}
+
+/// `GET /calls/turn-credentials` — fresh Cloudflare TURN
+/// iceServers for the app, in `{"ice_servers": [...],
+/// "fetched_at": <unix>}`. Enrolled members only (signed
+/// member auth; unauthenticated is 401). Fetched from the
+/// control plane with the wake secret and cached for up to
+/// an hour by the turn service. When TURN is not configured
+/// or the control plane is unreachable / replies 503, this
+/// is a plain 503. Only outcomes are logged (`turn:`).
+fn handle_turn_credentials(state: &ApiState, request: &Request) -> Response {
+    if let Err(r) = authenticate_enrolled(state, request, "turn credentials") {
+        return r;
+    }
+    let Some(service) = &state.turn_service else {
+        eprintln!("turn: unavailable outcome=not_configured");
+        return Response::plain(503, "TURN credentials unavailable");
+    };
+    match service.credentials(now_epoch()) {
+        Ok((ice_servers, fetched_at, cached)) => {
+            eprintln!("turn: served outcome=ok cached={cached} count={}", ice_servers.len());
+            Response::json(
+                200,
+                json!({ "ice_servers": ice_servers, "fetched_at": fetched_at }).to_string(),
+            )
+        }
+        Err(e) => {
+            eprintln!("turn: failed outcome=upstream_error detail={e}");
+            Response::plain(503, "TURN credentials unavailable")
+        }
+    }
+}
+
+fn callstats_reject(reason: &str) {
+    eprintln!("callstats: rejected {reason}");
+}
+
+fn stats_str(body: &serde_json::Value, field: &str) -> Option<String> {
+    body.get(field)?.as_str().map(|s| s.to_string())
+}
+
+fn stats_num(body: &serde_json::Value, field: &str) -> Option<f64> {
+    let v = body.get(field)?.as_f64()?;
+    if v.is_finite() { Some(v) } else { None }
+}
+
+/// `POST /calls/stats` — one finished-call summary from a
+/// phone. Signed member auth (enrolled members). Body:
+/// `{"call_id": string, "role": "caller"|"callee",
+/// "duration_seconds": number, "path":
+/// "direct"|"relayed"|"unknown", "packets_lost_pct": number,
+/// "jitter_ms": number, "rtt_ms": number, "ended_reason":
+/// string}`. Junk is a 400; accepted rows land in
+/// `call_stats` with the caller's member/device pubkeys and
+/// `received_at`, and log one `callstats:` line.
+fn handle_call_stats(state: &ApiState, request: &Request) -> Response {
+    let requester = match authenticate_enrolled(state, request, "call stats") {
+        Ok(k) => k,
+        Err(r) => return r,
+    };
+    let Some(body) = json_body(request) else {
+        callstats_reject("invalid JSON body");
+        return Response::json_error(400, "Invalid JSON body");
+    };
+    if !body.is_object() {
+        callstats_reject("body is not an object");
+        return Response::json_error(400, "Invalid call stats");
+    }
+    let call_id = match stats_str(&body, "call_id") {
+        Some(s) if !s.trim().is_empty() && s.len() <= 128 => s,
+        _ => {
+            callstats_reject("missing or invalid call_id");
+            return Response::json_error(400, "Missing or invalid call_id");
+        }
+    };
+    let role = match stats_str(&body, "role") {
+        Some(s) if s == "caller" || s == "callee" => s,
+        _ => {
+            callstats_reject("missing or invalid role");
+            return Response::json_error(400, "Missing or invalid role");
+        }
+    };
+    let path = match stats_str(&body, "path") {
+        Some(s) if s == "direct" || s == "relayed" || s == "unknown" => s,
+        _ => {
+            callstats_reject("missing or invalid path");
+            return Response::json_error(400, "Missing or invalid path");
+        }
+    };
+    let ended_reason = match stats_str(&body, "ended_reason") {
+        Some(s) if s.len() <= 256 => s,
+        _ => {
+            callstats_reject("missing or invalid ended_reason");
+            return Response::json_error(400, "Missing or invalid ended_reason");
+        }
+    };
+    let duration_seconds = match stats_num(&body, "duration_seconds") {
+        Some(n) if n >= 0.0 => n,
+        _ => {
+            callstats_reject("missing or invalid duration_seconds");
+            return Response::json_error(400, "Missing or invalid duration_seconds");
+        }
+    };
+    let packets_lost_pct = match stats_num(&body, "packets_lost_pct") {
+        Some(n) if (0.0..=100.0).contains(&n) => n,
+        _ => {
+            callstats_reject("missing or invalid packets_lost_pct");
+            return Response::json_error(400, "Missing or invalid packets_lost_pct");
+        }
+    };
+    let jitter_ms = match stats_num(&body, "jitter_ms") {
+        Some(n) if n >= 0.0 => n,
+        _ => {
+            callstats_reject("missing or invalid jitter_ms");
+            return Response::json_error(400, "Missing or invalid jitter_ms");
+        }
+    };
+    let rtt_ms = match stats_num(&body, "rtt_ms") {
+        Some(n) if n >= 0.0 => n,
+        _ => {
+            callstats_reject("missing or invalid rtt_ms");
+            return Response::json_error(400, "Missing or invalid rtt_ms");
+        }
+    };
+    // Device: an optional named device must be trusted; else
+    // the caller's sole trusted device, else the oldest one.
+    let now = now_epoch();
+    let device = {
+        let store = state.store.lock().unwrap();
+        let named = body.get("device_pubkey").and_then(|v| v.as_str());
+        let resolved: Result<[u8; PUBKEY_SIZE], Response> = (|| {
+            if let Some(hex) = named {
+                let Some(d) = hex_decode_32(hex) else {
+                    return Err(Response::json_error(400, "Invalid device_pubkey"));
+                };
+                return match store.device_is_trusted(&requester, &d, now) {
+                    Ok(true) => Ok(d),
+                    Ok(false) => Err(Response::json_error(403, "Device not enrolled")),
+                    Err(_) => Err(Response::json_error(500, "Store error")),
+                };
+            }
+            let devices = match store.device_list(&requester) {
+                Ok(d) => d,
+                Err(_) => return Err(Response::json_error(500, "Store error")),
+            };
+            let mut trusted = Vec::new();
+            for d in &devices {
+                match store.device_is_trusted(&requester, &d.device_pubkey, now) {
+                    Ok(true) => trusted.push(d.device_pubkey),
+                    Ok(false) => {}
+                    Err(_) => return Err(Response::json_error(500, "Store error")),
+                }
+            }
+            match trusted.first() {
+                Some(d) => Ok(*d),
+                None => Err(Response::json_error(403, "Not enrolled")),
+            }
+        })();
+        match resolved {
+            Ok(d) => d,
+            Err(r) => return r,
+        }
+    };
+    let record = crate::store::CallStatsRecord {
+        id: 0,
+        call_id: call_id.clone(),
+        role,
+        duration_seconds,
+        path: path.clone(),
+        packets_lost_pct,
+        jitter_ms,
+        rtt_ms,
+        ended_reason,
+        member_pubkey: requester,
+        device_pubkey: device,
+        received_at: now,
+    };
+    {
+        let store = state.store.lock().unwrap();
+        if store.call_stats_insert(&record).is_err() {
+            return Response::json_error(500, "Store error");
+        }
+    }
+    let prefix: String = call_id.chars().take(8).collect();
+    eprintln!("callstats: call={prefix} path={path} loss={packets_lost_pct}");
+    Response::json(200, "{\"status\":\"recorded\"}")
 }
 
 fn push_reject(context: &str, reason: &str) {
@@ -10547,6 +10762,158 @@ mod tests {
         // Nothing was stored.
         let (_, list) = fetch_signals(&state, &b, &format!("since={}", now - 10));
         assert_eq!(list["count"], 0);
+    }
+
+    #[test]
+    fn call_restart_signal_round_trip() {
+        let state = empty_state();
+        let a = group_test_member(&state, "A");
+        let b = group_test_member(&state, "B");
+        let now = now_epoch();
+        let restart = build_call_for(&a, &sample_call_signal(&b, "restart", "v=0 restart-offer", now));
+        assert_eq!(submit_content(&state, &a, &restart).status, 202);
+        let (status, list) = fetch_signals(&state, &b, &format!("since={}", now - 10));
+        assert_eq!(status, 200);
+        assert_eq!(list["count"], 1, "list: {list}");
+        assert_eq!(list["signals"][0]["kind"], "restart");
+        assert_eq!(list["signals"][0]["payload"], "v=0 restart-offer");
+        // Empty restart payload is rejected like an empty invite.
+        let empty = build_call_for(&a, &sample_call_signal(&b, "restart", "", now + 1));
+        assert_eq!(submit_content(&state, &a, &empty).status, 403);
+    }
+
+    // -- TURN credentials --------------------------------------
+
+    struct CountingTurnFetcher {
+        calls: std::sync::atomic::AtomicUsize,
+        fail: bool,
+    }
+
+    impl crate::turn::TurnFetcher for CountingTurnFetcher {
+        fn fetch_ice_servers(
+            &self,
+            _url: &str,
+            _secret: &str,
+        ) -> Result<Vec<serde_json::Value>, String> {
+            self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            if self.fail {
+                return Err("turn upstream returned status 503".to_string());
+            }
+            Ok(vec![json!({"urls": "turn:example.invalid:3478", "username": "u", "credential": "p"})])
+        }
+    }
+
+    fn turn_state(fail: bool) -> (ApiState, Arc<CountingTurnFetcher>) {
+        let fetcher = Arc::new(CountingTurnFetcher {
+            calls: std::sync::atomic::AtomicUsize::new(0),
+            fail,
+        });
+        let service = Arc::new(crate::turn::TurnService::with_fetcher(
+            crate::turn::DEFAULT_TURN_URL,
+            "test-wake-secret",
+            fetcher.clone(),
+        ));
+        (empty_state().with_turn_service(Some(service)), fetcher)
+    }
+
+    #[test]
+    fn turn_credentials_auth_envelope_and_cache() {
+        assert_eq!(route("/calls/turn-credentials"), Route::CallTurnCredentials);
+        let (state, fetcher) = turn_state(false);
+        let a = group_test_member(&state, "A");
+        // Unauthenticated -> 401.
+        assert_eq!(handle_request(&state, &bare_request("GET", "/calls/turn-credentials")).status, 401);
+        let resp = handle_request(&state, &signed_get(&a, "/calls/turn-credentials", ""));
+        assert_eq!(resp.status, 200, "turn: {}", String::from_utf8_lossy(&resp.body));
+        let v: serde_json::Value = serde_json::from_slice(&resp.body).unwrap();
+        assert_eq!(v["ice_servers"][0]["urls"], "turn:example.invalid:3478");
+        assert!(v["fetched_at"].as_u64().unwrap() > 0);
+        let first_fetched_at = v["fetched_at"].clone();
+        // Second call serves the cache: no second fetch, same fetched_at.
+        let resp = handle_request(&state, &signed_get(&a, "/calls/turn-credentials", ""));
+        assert_eq!(resp.status, 200);
+        let v: serde_json::Value = serde_json::from_slice(&resp.body).unwrap();
+        assert_eq!(v["fetched_at"], first_fetched_at);
+        assert_eq!(fetcher.calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn turn_credentials_not_configured_and_upstream_failure_are_503() {
+        // No turn service configured.
+        let state = empty_state();
+        let a = group_test_member(&state, "A");
+        let resp = handle_request(&state, &signed_get(&a, "/calls/turn-credentials", ""));
+        assert_eq!(resp.status, 503);
+        assert_eq!(String::from_utf8_lossy(&resp.body), "TURN credentials unavailable");
+        // Upstream failure (incl. control-plane 503) -> 503 plain.
+        let (state, _) = turn_state(true);
+        let a = group_test_member(&state, "A");
+        let resp = handle_request(&state, &signed_get(&a, "/calls/turn-credentials", ""));
+        assert_eq!(resp.status, 503);
+        assert_eq!(String::from_utf8_lossy(&resp.body), "TURN credentials unavailable");
+    }
+
+    // -- Call stats --------------------------------------------
+
+    fn valid_call_stats() -> serde_json::Value {
+        json!({
+            "call_id": "call-1234567890",
+            "role": "caller",
+            "duration_seconds": 42.5,
+            "path": "relayed",
+            "packets_lost_pct": 1.25,
+            "jitter_ms": 3.5,
+            "rtt_ms": 88.0,
+            "ended_reason": "hangup"
+        })
+    }
+
+    #[test]
+    fn call_stats_accepted_summary_is_stored() {
+        assert_eq!(route("/calls/stats"), Route::CallStats);
+        let state = empty_state();
+        let a = group_test_member(&state, "A");
+        assert_eq!(handle_request(&state, &bare_request("POST", "/calls/stats")).status, 401);
+        let resp = handle_request(&state, &signed_json(&a, "POST", "/calls/stats", valid_call_stats()));
+        assert_eq!(resp.status, 200, "stats: {}", String::from_utf8_lossy(&resp.body));
+        let store = state.store.lock().unwrap();
+        let rows = store.call_stats_for_member(&a.member_pk).unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].call_id, "call-1234567890");
+        assert_eq!(rows[0].role, "caller");
+        assert_eq!(rows[0].duration_seconds, 42.5);
+        assert_eq!(rows[0].path, "relayed");
+        assert_eq!(rows[0].packets_lost_pct, 1.25);
+        assert_eq!(rows[0].jitter_ms, 3.5);
+        assert_eq!(rows[0].rtt_ms, 88.0);
+        assert_eq!(rows[0].ended_reason, "hangup");
+        assert_eq!(rows[0].member_pubkey, a.member_pk);
+        assert_eq!(rows[0].device_pubkey, a.device_pk);
+        assert!(rows[0].received_at > 0);
+    }
+
+    #[test]
+    fn call_stats_malformed_body_is_rejected() {
+        let state = empty_state();
+        let a = group_test_member(&state, "A");
+        for body in [
+            json!({"call_id": 42, "role": "caller", "duration_seconds": 1, "path": "direct", "packets_lost_pct": 0, "jitter_ms": 0, "rtt_ms": 0, "ended_reason": "x"}),
+            json!({"call_id": "c1", "role": "boss", "duration_seconds": 1, "path": "direct", "packets_lost_pct": 0, "jitter_ms": 0, "rtt_ms": 0, "ended_reason": "x"}),
+            json!({"call_id": "c1", "role": "caller", "duration_seconds": "long", "path": "direct", "packets_lost_pct": 0, "jitter_ms": 0, "rtt_ms": 0, "ended_reason": "x"}),
+            json!({"call_id": "c1", "role": "caller", "duration_seconds": 1, "path": "smoke-signal", "packets_lost_pct": 0, "jitter_ms": 0, "rtt_ms": 0, "ended_reason": "x"}),
+            json!({"call_id": "c1", "role": "caller", "duration_seconds": 1, "path": "direct", "packets_lost_pct": 101, "jitter_ms": 0, "rtt_ms": 0, "ended_reason": "x"}),
+            json!({"call_id": "c1", "role": "callee", "duration_seconds": -1, "path": "direct", "packets_lost_pct": 0, "jitter_ms": 0, "rtt_ms": 0, "ended_reason": "x"}),
+            json!({"role": "caller"}),
+        ] {
+            let resp = handle_request(&state, &signed_json(&a, "POST", "/calls/stats", body));
+            assert_eq!(resp.status, 400, "body should be rejected");
+        }
+        // Raw non-JSON body is also a 400.
+        let mut req = signed_request(&a.signing, &a.member_pk, "POST", "/calls/stats", "", now_epoch());
+        req.body = b"not json".to_vec();
+        assert_eq!(handle_request(&state, &req).status, 400);
+        let store = state.store.lock().unwrap();
+        assert!(store.call_stats_for_member(&a.member_pk).unwrap().is_empty());
     }
 
     // -- Push tokens + wake-ups --------------------------------

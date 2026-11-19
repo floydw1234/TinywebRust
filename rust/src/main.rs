@@ -31,6 +31,7 @@ pub mod push;
 pub mod reactions;
 pub mod sessions;
 pub mod store;
+pub mod turn;
 pub mod tv;
 pub mod validation;
 pub mod watch;
@@ -866,6 +867,15 @@ fn run() -> i32 {
     if wake_service.is_none() {
         println!("push: wake-ups disabled (TINYWEB_WAKE_SECRET not set); push token registration still available");
     }
+    // TURN credentials share the wake secret; without it the
+    // endpoint replies 503 (not configured).
+    let turn_service = config
+        .wake_secret
+        .as_ref()
+        .map(|secret| Arc::new(turn::TurnService::new(turn::DEFAULT_TURN_URL, secret.clone())));
+    if turn_service.is_none() {
+        println!("turn: credentials disabled (TINYWEB_WAKE_SECRET not set)");
+    }
 
     // HTTP API (C `start_http_api` / `gossip_api_start`).
     let api_state = api::ApiState::with_blob_dir(
@@ -874,7 +884,8 @@ fn run() -> i32 {
         validation_config,
         blob_dir(),
     )
-    .with_wake_service(wake_service);
+    .with_wake_service(wake_service)
+    .with_turn_service(turn_service);
     let mut api_server = match api::ApiServer::start(config.api_port, api_state) {
         Ok(s) => s,
         Err(e) => {

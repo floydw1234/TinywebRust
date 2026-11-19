@@ -1,7 +1,7 @@
 //! Call signaling (Calls C1): transient WebRTC setup notes.
 //!
 //! Phones swap small signed setup notes through the box
-//! (invite / accept / decline / end / ICE candidate). Media is
+//! (invite / accept / decline / end / ICE candidate / restart). Media is
 //! WebRTC, direct between the two ends, DTLS-SRTP encrypted,
 //! with the DTLS fingerprint carried inside the signed notes
 //! so the media path is bound to the family keys. The box
@@ -51,8 +51,10 @@ pub const CALL_ID_SIZE: usize = 16;
 /// this horizon are pruned.
 pub const CALL_SIGNAL_RETENTION_SECONDS: u64 = 3600;
 
-/// The signal kinds a client may send.
-pub const CALL_KINDS: [&str; 5] = ["invite", "accept", "decline", "end", "candidate"];
+/// The signal kinds a client may send. `restart` is an ICE
+/// restart: a fresh SDP offer for the same call id, validated
+/// exactly like `invite`; its answer rides the `accept` kind.
+pub const CALL_KINDS: [&str; 6] = ["invite", "accept", "decline", "end", "candidate", "restart"];
 
 /// Error type for call-signal operations.
 #[derive(Debug)]
@@ -303,10 +305,10 @@ fn verify_call_signal_envelope_inner(
         return Err(malformed(&format!("kind {:?} is not a call signal kind", signal.kind)));
     }
     // Payload passthrough: the node never inspects SDP or ICE
-    // bytes, but invite/accept must carry an SDP and a
+    // bytes, but invite/accept/restart must carry an SDP and a
     // candidate must carry its candidate JSON.
     match signal.kind.as_str() {
-        "invite" | "accept" | "candidate" if signal.payload.is_empty() => {
+        "invite" | "accept" | "candidate" | "restart" if signal.payload.is_empty() => {
             return Err(malformed(&format!("{} signal has an empty payload", signal.kind)));
         }
         _ => {}
@@ -437,6 +439,7 @@ mod tests {
             ("decline", ""),
             ("end", ""),
             ("candidate", "{\"candidate\":\"candidate:1 1 udp 1 192.0.2.1 9 typ host\"}"),
+            ("restart", "v=0 o=- 3 3 IN IP4 0.0.0.0"),
         ] {
             let signal = base_signal(&bob, kind, payload, 1_700_000_100);
             let envelope = build_call_signal_envelope(&alice, "phone", &signal).unwrap();
@@ -499,5 +502,14 @@ mod tests {
         )
         .unwrap();
         assert!(verify_call_signal_envelope(&store, &empty_invite, 1_700_000_200).is_err());
+        // Restart follows invite exactly: empty SDP is rejected.
+        let empty_restart = build_call_signal_envelope(
+            &alice,
+            "phone",
+            &base_signal(&bob, "restart", "", 1_700_000_100),
+        )
+        .unwrap();
+        assert!(verify_call_signal_envelope(&store, &empty_restart, 1_700_000_200).is_err());
+        assert!(CALL_KINDS.contains(&"restart"));
     }
 }

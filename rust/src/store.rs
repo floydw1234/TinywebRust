@@ -865,6 +865,26 @@ pub struct PushTokenRecord {
     pub updated_at: u64,
 }
 
+/// One row of the `call_stats` table: one finished-call
+/// summary reported by a phone via `POST /calls/stats`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct CallStatsRecord {
+    pub id: i64,
+    pub call_id: String,
+    /// `caller` or `callee`.
+    pub role: String,
+    pub duration_seconds: f64,
+    /// `direct`, `relayed`, or `unknown`.
+    pub path: String,
+    pub packets_lost_pct: f64,
+    pub jitter_ms: f64,
+    pub rtt_ms: f64,
+    pub ended_reason: String,
+    pub member_pubkey: [u8; PUBKEY_SIZE],
+    pub device_pubkey: [u8; PUBKEY_SIZE],
+    pub received_at: u64,
+}
+
 /// One row of the `enrollments` table (Phase B3): the audit
 /// record of one completed enrollment — the UserRegistration
 /// (content type 1) and device certificate (content type 3) a
@@ -1042,6 +1062,7 @@ const ADD_PAIRING_INVITE_ID: &str = "ALTER TABLE pairing_codes ADD COLUMN invite
 const CREATE_PRESENCE_CHALLENGES: &str = "CREATE TABLE IF NOT EXISTS presence_challenges ( code_hash BLOB PRIMARY KEY, nonce_hash BLOB NOT NULL, status TEXT NOT NULL DEFAULT 'pending', created_at INTEGER NOT NULL, expires_at INTEGER NOT NULL, used_at INTEGER);";
 const CREATE_STREAM_TOKENS: &str = "CREATE TABLE IF NOT EXISTS stream_tokens ( token_hash BLOB PRIMARY KEY, member_pubkey BLOB NOT NULL, blob_id BLOB NOT NULL, created_at INTEGER NOT NULL, expires_at INTEGER NOT NULL);";
 const CREATE_PUSH_TOKENS: &str = "CREATE TABLE IF NOT EXISTS push_tokens ( member_pubkey BLOB NOT NULL, device_pubkey BLOB NOT NULL, platform TEXT NOT NULL, token TEXT NOT NULL, environment TEXT NOT NULL DEFAULT 'sandbox', updated_at INTEGER NOT NULL DEFAULT 0, PRIMARY KEY (device_pubkey, platform));";
+const CREATE_CALL_STATS: &str = "CREATE TABLE IF NOT EXISTS call_stats ( id INTEGER PRIMARY KEY AUTOINCREMENT, call_id TEXT NOT NULL, role TEXT NOT NULL, duration_seconds REAL NOT NULL, path TEXT NOT NULL, packets_lost_pct REAL NOT NULL, jitter_ms REAL NOT NULL, rtt_ms REAL NOT NULL, ended_reason TEXT NOT NULL DEFAULT '', member_pubkey BLOB NOT NULL, device_pubkey BLOB NOT NULL, received_at INTEGER NOT NULL DEFAULT 0);";
 const CREATE_ENROLLMENTS: &str = "CREATE TABLE IF NOT EXISTS enrollments ( id INTEGER PRIMARY KEY AUTOINCREMENT, member_pubkey BLOB NOT NULL, device_pubkey BLOB NOT NULL, cert_hash BLOB NOT NULL, approver_kind TEXT NOT NULL, approver_member_pubkey BLOB, approver_device_pubkey BLOB, approval_signature BLOB NOT NULL, approval_timestamp INTEGER NOT NULL DEFAULT 0, created_at INTEGER NOT NULL);";
 const CREATE_RECOVERY_APPROVERS: &str = "CREATE TABLE IF NOT EXISTS recovery_approvers ( recovery_pubkey BLOB PRIMARY KEY, label TEXT NOT NULL DEFAULT '', created_at INTEGER NOT NULL);";
 const CREATE_MESSAGE_SESSIONS: &str = "CREATE TABLE IF NOT EXISTS message_sessions ( message_id INTEGER PRIMARY KEY, session_id BLOB NOT NULL, message_index INTEGER NOT NULL, FOREIGN KEY (message_id) REFERENCES user_messages(id) ON DELETE CASCADE);";
@@ -2919,6 +2940,53 @@ impl Store {
             params![&device_pubkey[..], platform],
         )?;
         Ok(changed > 0)
+    }
+
+    // -- call stats (finished-call summaries) ---------------
+
+    /// Create the `call_stats` table if needed.
+    pub fn call_stats_init(&self) -> Result<()> {
+        self.conn.execute_batch(CREATE_CALL_STATS)?;
+        Ok(())
+    }
+
+    /// Insert one finished-call summary (`POST /calls/stats`).
+    pub fn call_stats_insert(&self, record: &CallStatsRecord) -> Result<i64> {
+        self.call_stats_init()?;
+        self.conn.execute(
+            "INSERT INTO call_stats (call_id, role, duration_seconds, path, packets_lost_pct, jitter_ms, rtt_ms, ended_reason, member_pubkey, device_pubkey, received_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            params![
+                record.call_id,
+                record.role,
+                record.duration_seconds,
+                record.path,
+                record.packets_lost_pct,
+                record.jitter_ms,
+                record.rtt_ms,
+                record.ended_reason,
+                &record.member_pubkey[..],
+                &record.device_pubkey[..],
+                record.received_at as i64
+            ],
+        )?;
+        Ok(self.conn.last_insert_rowid())
+    }
+
+    /// Every call-stats row reported by `member`, oldest first.
+    pub fn call_stats_for_member(
+        &self,
+        member_pubkey: &[u8; PUBKEY_SIZE],
+    ) -> Result<Vec<CallStatsRecord>> {
+        self.call_stats_init()?;
+        let mut stmt = self.conn.prepare(
+            "SELECT id, call_id, role, duration_seconds, path, packets_lost_pct, jitter_ms, rtt_ms, ended_reason, member_pubkey, device_pubkey, received_at FROM call_stats WHERE member_pubkey = ? ORDER BY received_at ASC, id ASC",
+        )?;
+        let rows = stmt.query_map(params![&member_pubkey[..]], call_stats_from_row)?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r?);
+        }
+        Ok(out)
     }
 
     /// Delete one stream token (lazy sweep of an expired
@@ -5185,6 +5253,25 @@ fn push_token_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<PushTokenRec
         token: row.get(3)?,
         environment: row.get(4)?,
         updated_at: row.get::<_, i64>(5)? as u64,
+    })
+}
+
+fn call_stats_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<CallStatsRecord> {
+    let member_blob: Vec<u8> = row.get(9)?;
+    let device_blob: Vec<u8> = row.get(10)?;
+    Ok(CallStatsRecord {
+        id: row.get(0)?,
+        call_id: row.get(1)?,
+        role: row.get(2)?,
+        duration_seconds: row.get(3)?,
+        path: row.get(4)?,
+        packets_lost_pct: row.get(5)?,
+        jitter_ms: row.get(6)?,
+        rtt_ms: row.get(7)?,
+        ended_reason: row.get(8)?,
+        member_pubkey: blob_to_array(&member_blob),
+        device_pubkey: blob_to_array(&device_blob),
+        received_at: row.get::<_, i64>(11)? as u64,
     })
 }
 
