@@ -157,6 +157,35 @@ pub fn all_in_sync(comparison: &[TypeComparison]) -> bool {
     comparison.iter().all(|c| c.state == TypeSyncState::InSync)
 }
 
+/// The most records one pull request may ask for. Catch-up
+/// is incremental and resumable by design (sync-plan.md):
+/// a box that is far behind pulls batch after batch, and a
+/// pull interrupted mid-way loses nothing — the next
+/// check-in simply re-computes what is still missing.
+pub const PULL_BATCH: usize = 100;
+
+/// What `local` lacks that `remote` holds: the (content
+/// type, digest) pairs present in `remote`'s digest list
+/// but absent from `local`'s. This is the pull list — the
+/// exact records a behind or diverged box asks its peer
+/// for, and the mirror of what a peer will ask of it.
+/// Sorted, so batching a long list is stable.
+pub fn missing(
+    local: &[(u32, [u8; 32])],
+    remote: &[(u32, [u8; 32])],
+) -> Vec<(u32, [u8; 32])> {
+    let held: std::collections::BTreeSet<&[u8; 32]> =
+        local.iter().map(|(_, d)| d).collect();
+    let mut out: Vec<(u32, [u8; 32])> = remote
+        .iter()
+        .filter(|(_, d)| !held.contains(d))
+        .copied()
+        .collect();
+    out.sort_unstable();
+    out.dedup();
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -258,6 +287,54 @@ mod tests {
         assert_eq!(cmp.len(), 1);
         assert_eq!(cmp[0].state, TypeSyncState::Diverged);
         assert!(!all_in_sync(&cmp));
+    }
+
+    #[test]
+    fn missing_is_the_set_difference_of_digests() {
+        let d = |b: u8| -> [u8; 32] { [b; 32] };
+        let local = vec![(162, d(1)), (162, d(2)), (174, d(3))];
+        let remote = vec![(162, d(2)), (162, d(4)), (175, d(5))];
+        // Remote holds 4 and 5, which local lacks.
+        assert_eq!(missing(&local, &remote), vec![(162, d(4)), (175, d(5))]);
+        assert_eq!(missing(&remote, &local), vec![(162, d(1)), (174, d(3))]);
+        assert!(missing(&local, &local).is_empty());
+        assert!(missing(&[], &[]).is_empty());
+    }
+
+    #[test]
+    fn fetch_by_digests_returns_exactly_the_asked_records() {
+        let store = test_store();
+        save(&store, &envelope(162, 1_700_000_000, b"event one"));
+        save(&store, &envelope(162, 1_700_000_100, b"event two"));
+        save(&store, &envelope(174, 1_700_000_200, b"game record"));
+        let all = store.gossip_store_envelope_digests().unwrap();
+        assert_eq!(all.len(), 3);
+        let a_game_digest = all
+            .iter()
+            .find(|(ct, _)| *ct == 174)
+            .map(|(_, d)| *d)
+            .unwrap();
+        let got = store
+            .gossip_store_fetch_envelopes_by_digests(&[a_game_digest])
+            .unwrap();
+        assert_eq!(got.len(), 1);
+        assert_eq!(got[0].0, 174);
+        assert_eq!(got[0].1, a_game_digest);
+        assert_eq!(
+            got[0].2.header.as_ref().unwrap().content_type,
+            174
+        );
+        // An unknown digest fetches nothing.
+        let none = store
+            .gossip_store_fetch_envelopes_by_digests(&[[0xEE; 32]])
+            .unwrap();
+        assert!(none.is_empty());
+        // Asking for everything returns everything.
+        let want: Vec<[u8; 32]> = all.iter().map(|(_, d)| *d).collect();
+        let everything = store
+            .gossip_store_fetch_envelopes_by_digests(&want)
+            .unwrap();
+        assert_eq!(everything.len(), 3);
     }
 
     #[test]

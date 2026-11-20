@@ -1593,16 +1593,18 @@ impl Store {
     }
 
 
-    /// Every stored envelope's signing digest, paired with its
-    /// content type — the raw material for the household sync
-    /// fingerprint (see `crate::sync`). Digests are computed
-    /// from the reconstructed envelopes, exactly as a peer box
-    /// holding the same records would compute them, so two
-    /// boxes can compare what they hold without exchanging the
-    /// records themselves. Rows that fail reconstruction (bad
-    /// lengths) are skipped: they could never verify at ingest
-    /// on a peer either.
-    pub fn gossip_store_envelope_digests(&self) -> Result<Vec<(u32, [u8; 32])>> {
+    /// Every stored envelope with its signing digest and
+    /// content type — the raw material for box-to-box sync
+    /// (see `crate::sync`). Digests are computed from the
+    /// reconstructed envelopes, exactly as a peer box holding
+    /// the same records would compute them, so two boxes can
+    /// compare what they hold without exchanging the records
+    /// themselves. Rows that fail reconstruction (bad lengths)
+    /// are skipped: they could never verify at ingest on a
+    /// peer either.
+    pub fn gossip_store_envelopes_with_digests(
+        &self,
+    ) -> Result<Vec<(u32, [u8; 32], Envelope)>> {
         let mut stmt = self.conn.prepare(
             "SELECT id, version, content_type, schema_version, timestamp, sender, group_id, payload_nonce, ephemeral_pubkey, encrypted_payload, signature FROM gossip_envelopes ORDER BY id ASC;",
         )?;
@@ -1644,10 +1646,38 @@ impl Store {
             if let Some(digest) =
                 crate::validation::compute_envelope_signing_digest(&env)
             {
-                out.push((*ct as u32, digest));
+                out.push((*ct as u32, digest, env));
             }
         }
         Ok(out)
+    }
+
+    /// Every stored envelope's signing digest, paired with
+    /// its content type — the household sync fingerprint's
+    /// raw material (see `crate::sync`).
+    pub fn gossip_store_envelope_digests(&self) -> Result<Vec<(u32, [u8; 32])>> {
+        Ok(self
+            .gossip_store_envelopes_with_digests()?
+            .into_iter()
+            .map(|(ct, digest, _)| (ct, digest))
+            .collect())
+    }
+
+    /// The stored envelopes whose signing digests are in
+    /// `wanted` — how a box serves a peer's pull list
+    /// (crate::sync::missing). Digests the box does not hold
+    /// are simply absent from the result; the caller reports
+    /// them as unfulfilled.
+    pub fn gossip_store_fetch_envelopes_by_digests(
+        &self,
+        wanted: &[[u8; 32]],
+    ) -> Result<Vec<(u32, [u8; 32], Envelope)>> {
+        let want: std::collections::BTreeSet<&[u8; 32]> = wanted.iter().collect();
+        Ok(self
+            .gossip_store_envelopes_with_digests()?
+            .into_iter()
+            .filter(|(_, digest, _)| want.contains(digest))
+            .collect())
     }
 
     /// `gossip_store_fetch_recent_envelopes_for_user`: envelopes the

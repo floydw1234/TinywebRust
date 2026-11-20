@@ -558,6 +558,10 @@ pub enum Route {
     SyncFingerprint,
     /// `POST /sync/checkin` — compare a peer's fingerprint against ours.
     SyncCheckin,
+    /// `GET /sync/digests` — every record digest this box holds.
+    SyncDigests,
+    /// `POST /sync/pull` — serve the records a peer lacks, by digest.
+    SyncPull,
     /// No route matched: C replies 404.
     NotFound,
 }
@@ -610,6 +614,8 @@ pub fn route(path: &str) -> Route {
         "/game-chat" => Route::GameChat,
         "/sync/fingerprint" => Route::SyncFingerprint,
         "/sync/checkin" => Route::SyncCheckin,
+        "/sync/digests" => Route::SyncDigests,
+        "/sync/pull" => Route::SyncPull,
         _ => {
             if let Some(rest) = path.strip_prefix("/blobs/") {
                 if !rest.is_empty() && !rest.contains('/') {
@@ -692,6 +698,8 @@ fn allowed_methods_for(path: &str) -> &'static str {
         "/games" | "/game-chat" => "GET, OPTIONS",
         "/sync/fingerprint" => "GET, OPTIONS",
         "/sync/checkin" => "POST, OPTIONS",
+        "/sync/digests" => "GET, OPTIONS",
+        "/sync/pull" => "POST, OPTIONS",
         _ if path.starts_with("/blobs/") => "GET, PUT, OPTIONS",
         _ if path.starts_with("/events/") => "GET, POST, PUT, DELETE, OPTIONS",
         "/content/recent" => "GET, OPTIONS",
@@ -1256,6 +1264,14 @@ pub fn handle_request(state: &ApiState, request: &Request) -> Response {
         },
         Route::SyncCheckin => match request.method.as_str() {
             "POST" => handle_sync_checkin(state, request),
+            _ => Response::json_error(405, "Method Not Allowed"),
+        },
+        Route::SyncDigests => match request.method.as_str() {
+            "GET" => handle_sync_digests(state, request),
+            _ => Response::json_error(405, "Method Not Allowed"),
+        },
+        Route::SyncPull => match request.method.as_str() {
+            "POST" => handle_sync_pull(state, request),
             _ => Response::json_error(405, "Method Not Allowed"),
         },
         Route::NotFound => Response::json_error(404, "Not Found"),
@@ -5012,6 +5028,103 @@ fn handle_sync_checkin(state: &ApiState, request: &Request) -> Response {
         }
         Err(_) => Response::json_error(500, "Store error"),
     }
+}
+
+
+/// `GET /sync/digests` — every envelope signing digest this
+/// box holds, with content types: the digest-level exchange
+/// a peer uses to compute exactly which records it lacks
+/// (crate::sync::missing). Small by design — a digest per
+/// record, no content.
+fn handle_sync_digests(state: &ApiState, request: &Request) -> Response {
+    if let Err(r) = authenticate_enrolled(state, request, "sync digests") {
+        return r;
+    }
+    let digests = {
+        let store = state.store.lock().unwrap();
+        store.gossip_store_envelope_digests()
+    };
+    match digests {
+        Ok(digests) => {
+            let out: Vec<serde_json::Value> = digests
+                .iter()
+                .map(|(ct, d)| json!({ "content_type": ct, "digest": hex_encode(d) }))
+                .collect();
+            let count = out.len();
+            Response::json(200, json!({ "digests": out, "count": count }).to_string())
+        }
+        Err(_) => Response::json_error(500, "Store error"),
+    }
+}
+
+/// `POST /sync/pull` — the body names the records a peer
+/// computed it lacks (`{"digests":["<64 hex>", ...]}`); the
+/// reply carries the full envelopes held (hex prost bytes,
+/// the /content/recent shape) plus the digests this box does
+/// NOT hold, so the peer knows its pull came back short.
+/// Batches are capped (crate::sync::PULL_BATCH): a box far
+/// behind pulls batch after batch, and an interrupted pull
+/// loses nothing — the next check-in re-computes the rest.
+fn handle_sync_pull(state: &ApiState, request: &Request) -> Response {
+    if let Err(r) = authenticate_enrolled(state, request, "sync pull") {
+        return r;
+    }
+    if request.body.len() > MAX_BODY_BYTES {
+        sync_reject("pull", "body too large");
+        return Response::json_error(413, "Body too large");
+    }
+    let Some(wanted) = parse_sync_pull_body(&request.body) else {
+        sync_reject("pull", "body is not a valid digest list");
+        return Response::json_error(400, "Invalid digest list");
+    };
+    if wanted.len() > crate::sync::PULL_BATCH {
+        sync_reject("pull", "batch too large");
+        return Response::json_error(400, "Batch too large");
+    }
+    let found = {
+        let store = state.store.lock().unwrap();
+        store.gossip_store_fetch_envelopes_by_digests(&wanted)
+    };
+    match found {
+        Ok(found) => {
+            let served: std::collections::BTreeSet<[u8; 32]> =
+                found.iter().map(|(_, d, _)| *d).collect();
+            let unfulfilled: Vec<serde_json::Value> = wanted
+                .iter()
+                .filter(|d| !served.contains(*d))
+                .map(|d| json!(hex_encode(d)))
+                .collect();
+            let envelopes: Vec<serde_json::Value> = found
+                .iter()
+                .map(|(ct, d, env)| {
+                    json!({
+                        "content_type": ct,
+                        "timestamp": env.header.as_ref().map(|h| h.timestamp).unwrap_or(0),
+                        "digest": hex_encode(d),
+                        "envelope": hex_encode(&env.encode_to_vec()),
+                    })
+                })
+                .collect();
+            let count = envelopes.len();
+            Response::json(
+                200,
+                json!({ "envelopes": envelopes, "count": count, "unfulfilled": unfulfilled })
+                    .to_string(),
+            )
+        }
+        Err(_) => Response::json_error(500, "Store error"),
+    }
+}
+
+/// Parse a pull body of the shape `{"digests":["<64 hex>", ...]}`.
+fn parse_sync_pull_body(body: &[u8]) -> Option<Vec<[u8; 32]>> {
+    let value: serde_json::Value = serde_json::from_slice(body).ok()?;
+    let entries = value.get("digests")?.as_array()?;
+    let mut out = Vec::new();
+    for entry in entries {
+        out.push(entry.as_str().and_then(hex_decode_32)?);
+    }
+    Some(out)
 }
 
 /// Parse a fingerprint body of the shape
@@ -10817,6 +10930,8 @@ mod tests {
         assert_eq!(route("/games"), Route::Games);
         assert_eq!(route("/sync/fingerprint"), Route::SyncFingerprint);
         assert_eq!(route("/sync/checkin"), Route::SyncCheckin);
+        assert_eq!(route("/sync/digests"), Route::SyncDigests);
+        assert_eq!(route("/sync/pull"), Route::SyncPull);
         assert_eq!(route("/game-chat"), Route::GameChat);
     }
 
