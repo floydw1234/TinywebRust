@@ -2509,7 +2509,7 @@ impl Store {
         let now = now_epoch() as i64;
         let tags: Option<&str> = tags.filter(|t| !t.is_empty());
         self.conn.execute(
-            "INSERT INTO gossip_peers (hostname, gossip_port, api_port, first_seen, last_seen, tags) VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT(hostname) DO UPDATE SET gossip_port=excluded.gossip_port, api_port=excluded.api_port, last_seen=excluded.last_seen, tags=excluded.tags",
+            "INSERT INTO gossip_peers (hostname, gossip_port, api_port, first_seen, last_seen, tags) VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT(hostname) DO UPDATE SET gossip_port=excluded.gossip_port, api_port=CASE WHEN excluded.api_port != 0 THEN excluded.api_port ELSE gossip_peers.api_port END, last_seen=excluded.last_seen, tags=excluded.tags",
             params![
                 hostname,
                 gossip_port as i64,
@@ -6527,6 +6527,30 @@ mod tests {
         assert!(store.node_trust_remove(&key1).unwrap());
         assert!(!store.node_trust_is_trusted(&key1).unwrap());
         assert!(!store.node_trust_remove(&key1).unwrap());
+    }
+
+    /// Sync needs a peer's API port to survive the address-
+    /// book writes that don't know it (discovery touches,
+    /// peer-sink persistence): an update carrying api_port 0
+    /// means "unknown", never "none".
+    #[test]
+    fn gossip_peers_api_port_survives_zero_updates() {
+        let store = test_store();
+        store
+            .gossip_peers_add_or_update("host-a", 9000, 8003, None)
+            .unwrap();
+        store
+            .gossip_peers_add_or_update("host-a", 9000, 0, None)
+            .unwrap();
+        let peers = store.gossip_peers_fetch_all().unwrap();
+        assert_eq!(peers.len(), 1);
+        assert_eq!(peers[0].api_port, 8003);
+        // A real port still replaces the old one.
+        store
+            .gossip_peers_add_or_update("host-a", 9000, 8004, None)
+            .unwrap();
+        let peers = store.gossip_peers_fetch_all().unwrap();
+        assert_eq!(peers[0].api_port, 8004);
     }
 
     /// Regression test for DESIGN.md §10: discovery/bootstrap

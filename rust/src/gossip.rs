@@ -1283,9 +1283,11 @@ impl IngestPipeline {
 
     /// C `handle_node_announcement`: decrypt the payload, parse
     /// `NodeRegistration`, and register the announcer as a peer
-    /// at the fixed gossip port 9000 (C always uses 9000 here,
-    /// whatever the announcement carries) plus its
-    /// `gossip_peers` record. Without a decryptor the payload
+    /// plus its `gossip_peers` record. (C registered it at the
+    /// fixed gossip port 9000 and no API port, whatever the
+    /// announcement carried; this port uses the carried ports,
+    /// because box sync needs the real API port to reach a
+    /// peer.) Without a decryptor the payload
     /// cannot be read, which C treats as non-fatal ("may not be
     /// a recipient"), so this returns silently.
     pub fn handle_node_announcement(
@@ -1306,9 +1308,17 @@ impl IngestPipeline {
             return;
         }
         let hostname = node_reg.node_address.as_str();
-        if shared_add_peer(&self.shared, hostname, GOSSIP_PORT).is_ok() {
+        // The announcement carries the announcer's real ports;
+        // register those. Note the payload is encrypted to the
+        // announcer's own key, so a foreign box's announcement
+        // usually cannot be read here at all — in practice a
+        // peer's ports are recorded by pairing (sync step 4),
+        // and this path covers the announcements we can read.
+        let gossip_port = u16::try_from(node_reg.node_port).unwrap_or(GOSSIP_PORT);
+        let api_port = u16::try_from(node_reg.api_port).unwrap_or(0);
+        if shared_add_peer(&self.shared, hostname, gossip_port).is_ok() {
             let store = self.store.lock().unwrap();
-            let _ = store.gossip_peers_add_or_update(hostname, GOSSIP_PORT, 0, None);
+            let _ = store.gossip_peers_add_or_update(hostname, gossip_port, api_port, None);
         }
     }
 }
