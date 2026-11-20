@@ -1592,6 +1592,64 @@ impl Store {
         }))
     }
 
+
+    /// Every stored envelope's signing digest, paired with its
+    /// content type — the raw material for the household sync
+    /// fingerprint (see `crate::sync`). Digests are computed
+    /// from the reconstructed envelopes, exactly as a peer box
+    /// holding the same records would compute them, so two
+    /// boxes can compare what they hold without exchanging the
+    /// records themselves. Rows that fail reconstruction (bad
+    /// lengths) are skipped: they could never verify at ingest
+    /// on a peer either.
+    pub fn gossip_store_envelope_digests(&self) -> Result<Vec<(u32, [u8; 32])>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT id, version, content_type, schema_version, timestamp, sender, group_id, payload_nonce, ephemeral_pubkey, encrypted_payload, signature FROM gossip_envelopes ORDER BY id ASC;",
+        )?;
+        let rows = stmt.query_map(params![], |row| {
+            Ok((
+                row.get::<_, i64>(0)?,
+                row.get::<_, i64>(1)?,
+                row.get::<_, i64>(2)?,
+                row.get::<_, i64>(3)?,
+                row.get::<_, i64>(4)?,
+                row.get::<_, Vec<u8>>(5)?,
+                row.get::<_, Option<Vec<u8>>>(6)?,
+                row.get::<_, Vec<u8>>(7)?,
+                row.get::<_, Vec<u8>>(8)?,
+                row.get::<_, Vec<u8>>(9)?,
+                row.get::<_, Vec<u8>>(10)?,
+            ))
+        })?;
+        let mut raw = Vec::new();
+        for r in rows {
+            raw.push(r?);
+        }
+        let mut out = Vec::new();
+        for (id, v, ct, sv, ts, sender, gid, nonce, eph, payload, sig) in &raw {
+            let env = self.reconstruct_envelope(
+                *id,
+                *v as u32,
+                *ct as u32,
+                *sv as u32,
+                *ts as u64,
+                sender,
+                gid.as_deref(),
+                nonce,
+                eph,
+                payload,
+                sig,
+            )?;
+            let Some(env) = env else { continue };
+            if let Some(digest) =
+                crate::validation::compute_envelope_signing_digest(&env)
+            {
+                out.push((*ct as u32, digest));
+            }
+        }
+        Ok(out)
+    }
+
     /// `gossip_store_fetch_recent_envelopes_for_user`: envelopes the
     /// user sent or is a recipient of, newest first. Here `envelope`
     /// is the prost-serialized reconstructed envelope, as in C.

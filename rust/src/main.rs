@@ -34,6 +34,7 @@ pub mod push;
 pub mod reactions;
 pub mod sessions;
 pub mod store;
+pub mod sync;
 pub mod turn;
 pub mod tv;
 pub mod validation;

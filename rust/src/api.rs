@@ -554,6 +554,10 @@ pub enum Route {
     Games,
     /// `GET /game-chat` — match-chat lines for one game.
     GameChat,
+    /// `GET /sync/fingerprint` — this box's household sync fingerprint.
+    SyncFingerprint,
+    /// `POST /sync/checkin` — compare a peer's fingerprint against ours.
+    SyncCheckin,
     /// No route matched: C replies 404.
     NotFound,
 }
@@ -604,6 +608,8 @@ pub fn route(path: &str) -> Route {
         "/missed-notes" => Route::MissedNotes,
         "/games" => Route::Games,
         "/game-chat" => Route::GameChat,
+        "/sync/fingerprint" => Route::SyncFingerprint,
+        "/sync/checkin" => Route::SyncCheckin,
         _ => {
             if let Some(rest) = path.strip_prefix("/blobs/") {
                 if !rest.is_empty() && !rest.contains('/') {
@@ -684,6 +690,8 @@ fn allowed_methods_for(path: &str) -> &'static str {
         "/watch/tv" | "/watch/couch" | "/watch/chat" => "GET, OPTIONS",
         "/missed-notes" => "GET, OPTIONS",
         "/games" | "/game-chat" => "GET, OPTIONS",
+        "/sync/fingerprint" => "GET, OPTIONS",
+        "/sync/checkin" => "POST, OPTIONS",
         _ if path.starts_with("/blobs/") => "GET, PUT, OPTIONS",
         _ if path.starts_with("/events/") => "GET, POST, PUT, DELETE, OPTIONS",
         "/content/recent" => "GET, OPTIONS",
@@ -1240,6 +1248,14 @@ pub fn handle_request(state: &ApiState, request: &Request) -> Response {
         },
         Route::GameChat => match request.method.as_str() {
             "GET" => handle_game_chat(state, request),
+            _ => Response::json_error(405, "Method Not Allowed"),
+        },
+        Route::SyncFingerprint => match request.method.as_str() {
+            "GET" => handle_sync_fingerprint(state, request),
+            _ => Response::json_error(405, "Method Not Allowed"),
+        },
+        Route::SyncCheckin => match request.method.as_str() {
+            "POST" => handle_sync_checkin(state, request),
             _ => Response::json_error(405, "Method Not Allowed"),
         },
         Route::NotFound => Response::json_error(404, "Not Found"),
@@ -4917,6 +4933,104 @@ fn handle_games(state: &ApiState, request: &Request) -> Response {
         }
         Err(_) => Response::json_error(500, "Store error"),
     }
+}
+
+
+fn sync_reject(context: &str, reason: &str) {
+    eprintln!("api sync: rejected {context}: {reason}");
+}
+
+fn sync_type_json(t: &crate::sync::TypeFingerprint) -> serde_json::Value {
+    json!({
+        "content_type": t.content_type,
+        "count": t.count,
+        "hash": hex_encode(&t.hash),
+    })
+}
+
+/// `GET /sync/fingerprint` — this box's household fingerprint:
+/// per content type, how many signed records the box holds
+/// and a hash of their signing digests. A peer box compares
+/// it against its own to learn whether the two boxes hold
+/// the same household (see crate::sync). Enrolled auth for
+/// now; box-to-box pairing takes over when the second-box
+/// rig lands (sync-plan.md).
+fn handle_sync_fingerprint(state: &ApiState, request: &Request) -> Response {
+    if let Err(r) = authenticate_enrolled(state, request, "sync fingerprint") {
+        return r;
+    }
+    let fingerprint = {
+        let store = state.store.lock().unwrap();
+        crate::sync::household_fingerprint(&store)
+    };
+    match fingerprint {
+        Ok(types) => {
+            let total: u64 = types.iter().map(|t| t.count).sum();
+            let types: Vec<serde_json::Value> = types.iter().map(sync_type_json).collect();
+            Response::json(200, json!({ "types": types, "total": total }).to_string())
+        }
+        Err(_) => Response::json_error(500, "Store error"),
+    }
+}
+
+/// `POST /sync/checkin` — the body is a peer box's
+/// fingerprint (the shape `GET /sync/fingerprint` returns);
+/// the reply says, per content type, whether the two boxes
+/// agree and which side is ahead when they don't. No records
+/// move; this is the cheap drift check before any catch-up.
+fn handle_sync_checkin(state: &ApiState, request: &Request) -> Response {
+    if let Err(r) = authenticate_enrolled(state, request, "sync checkin") {
+        return r;
+    }
+    let Some(remote) = parse_sync_fingerprint(&request.body) else {
+        sync_reject("checkin", "body is not a valid fingerprint");
+        return Response::json_error(400, "Invalid fingerprint");
+    };
+    let local = {
+        let store = state.store.lock().unwrap();
+        crate::sync::household_fingerprint(&store)
+    };
+    match local {
+        Ok(local) => {
+            let comparison = crate::sync::compare(&local, &remote);
+            let types: Vec<serde_json::Value> = comparison
+                .iter()
+                .map(|c| {
+                    json!({
+                        "content_type": c.content_type,
+                        "local_count": c.local_count,
+                        "remote_count": c.remote_count,
+                        "state": c.state.as_str(),
+                    })
+                })
+                .collect();
+            Response::json(
+                200,
+                json!({ "in_sync": crate::sync::all_in_sync(&comparison), "types": types })
+                    .to_string(),
+            )
+        }
+        Err(_) => Response::json_error(500, "Store error"),
+    }
+}
+
+/// Parse a fingerprint body of the shape
+/// `{"types":[{"content_type":162,"count":3,"hash":"<64 hex>"}]}`.
+fn parse_sync_fingerprint(body: &[u8]) -> Option<Vec<crate::sync::TypeFingerprint>> {
+    let value: serde_json::Value = serde_json::from_slice(body).ok()?;
+    let entries = value.get("types")?.as_array()?;
+    let mut out = Vec::new();
+    for entry in entries {
+        let content_type = entry.get("content_type")?.as_u64()?;
+        let count = entry.get("count")?.as_u64()?;
+        let hash = entry.get("hash")?.as_str().and_then(hex_decode_32)?;
+        out.push(crate::sync::TypeFingerprint {
+            content_type: u32::try_from(content_type).ok()?,
+            count,
+            hash,
+        });
+    }
+    Some(out)
 }
 
 /// `GET /game-chat?game=<hex>&since=<unix seconds>` —
@@ -10701,6 +10815,8 @@ mod tests {
         assert_eq!(crate::games::CONTENT_GAME_RECORD, 174);
         assert_eq!(crate::games::CONTENT_GAME_CHAT, 175);
         assert_eq!(route("/games"), Route::Games);
+        assert_eq!(route("/sync/fingerprint"), Route::SyncFingerprint);
+        assert_eq!(route("/sync/checkin"), Route::SyncCheckin);
         assert_eq!(route("/game-chat"), Route::GameChat);
     }
 
