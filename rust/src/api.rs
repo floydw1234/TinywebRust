@@ -4955,14 +4955,59 @@ fn handle_games(state: &ApiState, request: &Request) -> Response {
 fn sync_reject(context: &str, reason: &str) {
     eprintln!("api sync: rejected {context}: {reason}");
 }
-
-fn sync_type_json(t: &crate::sync::TypeFingerprint) -> serde_json::Value {
-    json!({
-        "content_type": t.content_type,
-        "count": t.count,
-        "hash": hex_encode(&t.hash),
-    })
+/// Auth for the box-to-box sync endpoints: either an
+/// enrolled device (the phones and the test page, as before)
+/// or a peer BOX presenting its node key — the key must be
+/// in node_trust (pairing put it there) and the request must
+/// carry a fresh signature from it (crate::sync node auth).
+/// A request carrying node headers is judged on them alone:
+/// a bad node signature is a rejection, never a fall-through
+/// to device auth.
+fn authenticate_sync(state: &ApiState, request: &Request) -> Result<(), Response> {
+    if let Some(pubkey_hex) = request.header("X-Node-Pubkey") {
+        let reject = |reason: &str| {
+            sync_reject("node auth", reason);
+            Response::json_error(401, "Invalid node signature")
+        };
+        let Some(node_pubkey) = hex_decode_32(pubkey_hex) else {
+            return Err(reject("malformed node pubkey header"));
+        };
+        let Some(signature) = request
+            .header("X-Node-Signature")
+            .and_then(|h| hex_decode(h))
+            .and_then(|b| <[u8; 64]>::try_from(b.as_slice()).ok())
+        else {
+            return Err(reject("missing or malformed node signature header"));
+        };
+        let Some(timestamp) = request
+            .header("X-Node-Timestamp")
+            .and_then(|h| h.parse::<u64>().ok())
+        else {
+            return Err(reject("missing or malformed node timestamp header"));
+        };
+        let trusted = {
+            let store = state.store.lock().unwrap();
+            store.node_trust_is_trusted(&node_pubkey).unwrap_or(false)
+        };
+        if !trusted {
+            return Err(reject("node key is not trusted"));
+        }
+        if !crate::sync::node_auth_verify(
+            &node_pubkey,
+            &signature,
+            &request.method,
+            &request.path,
+            timestamp,
+            &request.body,
+            crate::sync::now_unix(),
+        ) {
+            return Err(reject("signature does not verify"));
+        }
+        return Ok(());
+    }
+    authenticate_enrolled(state, request, "sync").map(|_| ())
 }
+
 
 /// `GET /sync/fingerprint` — this box's household fingerprint:
 /// per content type, how many signed records the box holds
@@ -4972,7 +5017,7 @@ fn sync_type_json(t: &crate::sync::TypeFingerprint) -> serde_json::Value {
 /// now; box-to-box pairing takes over when the second-box
 /// rig lands (sync-plan.md).
 fn handle_sync_fingerprint(state: &ApiState, request: &Request) -> Response {
-    if let Err(r) = authenticate_enrolled(state, request, "sync fingerprint") {
+    if let Err(r) = authenticate_sync(state, request) {
         return r;
     }
     let fingerprint = {
@@ -4980,11 +5025,10 @@ fn handle_sync_fingerprint(state: &ApiState, request: &Request) -> Response {
         crate::sync::household_fingerprint(&store)
     };
     match fingerprint {
-        Ok(types) => {
-            let total: u64 = types.iter().map(|t| t.count).sum();
-            let types: Vec<serde_json::Value> = types.iter().map(sync_type_json).collect();
-            Response::json(200, json!({ "types": types, "total": total }).to_string())
-        }
+        Ok(types) => Response::json(
+            200,
+            crate::sync::fingerprint_response_json(&types).to_string(),
+        ),
         Err(_) => Response::json_error(500, "Store error"),
     }
 }
@@ -4995,7 +5039,7 @@ fn handle_sync_fingerprint(state: &ApiState, request: &Request) -> Response {
 /// agree and which side is ahead when they don't. No records
 /// move; this is the cheap drift check before any catch-up.
 fn handle_sync_checkin(state: &ApiState, request: &Request) -> Response {
-    if let Err(r) = authenticate_enrolled(state, request, "sync checkin") {
+    if let Err(r) = authenticate_sync(state, request) {
         return r;
     }
     let Some(remote) = parse_sync_fingerprint(&request.body) else {
@@ -5037,7 +5081,7 @@ fn handle_sync_checkin(state: &ApiState, request: &Request) -> Response {
 /// (crate::sync::missing). Small by design — a digest per
 /// record, no content.
 fn handle_sync_digests(state: &ApiState, request: &Request) -> Response {
-    if let Err(r) = authenticate_enrolled(state, request, "sync digests") {
+    if let Err(r) = authenticate_sync(state, request) {
         return r;
     }
     let digests = {
@@ -5045,14 +5089,10 @@ fn handle_sync_digests(state: &ApiState, request: &Request) -> Response {
         store.gossip_store_envelope_digests()
     };
     match digests {
-        Ok(digests) => {
-            let out: Vec<serde_json::Value> = digests
-                .iter()
-                .map(|(ct, d)| json!({ "content_type": ct, "digest": hex_encode(d) }))
-                .collect();
-            let count = out.len();
-            Response::json(200, json!({ "digests": out, "count": count }).to_string())
-        }
+        Ok(digests) => Response::json(
+            200,
+            crate::sync::digests_response_json(&digests).to_string(),
+        ),
         Err(_) => Response::json_error(500, "Store error"),
     }
 }
@@ -5066,7 +5106,7 @@ fn handle_sync_digests(state: &ApiState, request: &Request) -> Response {
 /// behind pulls batch after batch, and an interrupted pull
 /// loses nothing — the next check-in re-computes the rest.
 fn handle_sync_pull(state: &ApiState, request: &Request) -> Response {
-    if let Err(r) = authenticate_enrolled(state, request, "sync pull") {
+    if let Err(r) = authenticate_sync(state, request) {
         return r;
     }
     if request.body.len() > MAX_BODY_BYTES {
@@ -5083,35 +5123,10 @@ fn handle_sync_pull(state: &ApiState, request: &Request) -> Response {
     }
     let found = {
         let store = state.store.lock().unwrap();
-        store.gossip_store_fetch_envelopes_by_digests(&wanted)
+        crate::sync::pull_response_json(&store, &wanted)
     };
     match found {
-        Ok(found) => {
-            let served: std::collections::BTreeSet<[u8; 32]> =
-                found.iter().map(|(_, d, _)| *d).collect();
-            let unfulfilled: Vec<serde_json::Value> = wanted
-                .iter()
-                .filter(|d| !served.contains(*d))
-                .map(|d| json!(hex_encode(d)))
-                .collect();
-            let envelopes: Vec<serde_json::Value> = found
-                .iter()
-                .map(|(ct, d, env)| {
-                    json!({
-                        "content_type": ct,
-                        "timestamp": env.header.as_ref().map(|h| h.timestamp).unwrap_or(0),
-                        "digest": hex_encode(d),
-                        "envelope": hex_encode(&env.encode_to_vec()),
-                    })
-                })
-                .collect();
-            let count = envelopes.len();
-            Response::json(
-                200,
-                json!({ "envelopes": envelopes, "count": count, "unfulfilled": unfulfilled })
-                    .to_string(),
-            )
-        }
+        Ok(value) => Response::json(200, value.to_string()),
         Err(_) => Response::json_error(500, "Store error"),
     }
 }
@@ -5131,19 +5146,7 @@ fn parse_sync_pull_body(body: &[u8]) -> Option<Vec<[u8; 32]>> {
 /// `{"types":[{"content_type":162,"count":3,"hash":"<64 hex>"}]}`.
 fn parse_sync_fingerprint(body: &[u8]) -> Option<Vec<crate::sync::TypeFingerprint>> {
     let value: serde_json::Value = serde_json::from_slice(body).ok()?;
-    let entries = value.get("types")?.as_array()?;
-    let mut out = Vec::new();
-    for entry in entries {
-        let content_type = entry.get("content_type")?.as_u64()?;
-        let count = entry.get("count")?.as_u64()?;
-        let hash = entry.get("hash")?.as_str().and_then(hex_decode_32)?;
-        out.push(crate::sync::TypeFingerprint {
-            content_type: u32::try_from(content_type).ok()?,
-            count,
-            hash,
-        });
-    }
-    Some(out)
+    crate::sync::parse_fingerprint_response(&value)
 }
 
 /// `GET /game-chat?game=<hex>&since=<unix seconds>` —

@@ -861,6 +861,39 @@ fn run() -> i32 {
         })
     };
 
+    // Box-to-box sync loop: when this box has a node key, it
+    // checks in with the peer boxes it trusts on an interval
+    // and pulls what it lacks through the verified ingest
+    // pipeline (crate::sync). Untrusted boxes are never
+    // contacted; with no trusted peers the loop is quiet.
+    if key_loaded {
+        let sync_store = store.clone();
+        let sync_pipeline = _pipeline.clone();
+        let sync_running = cleanup_running.clone();
+        let sync_hostname = config.hostname.clone();
+        std::thread::spawn(move || {
+            let interval = std::env::var("TINYWEB_SYNC_INTERVAL_SECONDS")
+                .ok()
+                .and_then(|v| v.parse::<u64>().ok())
+                .filter(|n| *n >= 30)
+                .unwrap_or(300);
+            let mut waited = 0u64;
+            while sync_running.load(Ordering::SeqCst) {
+                std::thread::sleep(std::time::Duration::from_secs(1));
+                waited += 1;
+                if waited >= interval {
+                    waited = 0;
+                    crate::sync::run_sync_rounds(
+                        &sync_store,
+                        &sync_pipeline,
+                        &sync_hostname,
+                    );
+                }
+            }
+        });
+        println!("sync: box-to-box sync loop started");
+    }
+
     // Push wake-ups: without a wake secret they are disabled
     // (registration endpoints still work); say so once, plainly.
     let wake_config = push::WakeConfig {
