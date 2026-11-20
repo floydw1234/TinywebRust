@@ -738,6 +738,86 @@ impl SyncTransport for HttpSyncTransport {
     }
 }
 
+/// The remembered outcome of the last round with one peer
+/// — what the app's sync-state display reads. In memory
+/// only: after a restart every peer is honestly "not
+/// checked yet" until the first round runs.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PeerSyncStatus {
+    pub last_round_unix: u64,
+    pub pulled: usize,
+    pub failed: usize,
+    pub blobs_pulled: usize,
+    pub blobs_failed: usize,
+    pub in_sync_after: bool,
+    /// The round's failure, when it never completed.
+    pub error: Option<String>,
+}
+
+static PEER_STATUSES: std::sync::OnceLock<
+    std::sync::RwLock<std::collections::HashMap<String, PeerSyncStatus>>,
+> = std::sync::OnceLock::new();
+
+fn peer_status_map(
+) -> &'static std::sync::RwLock<std::collections::HashMap<String, PeerSyncStatus>> {
+    PEER_STATUSES.get_or_init(|| std::sync::RwLock::new(std::collections::HashMap::new()))
+}
+
+fn record_peer_status(hostname: &str, status: PeerSyncStatus) {
+    if let Ok(mut map) = peer_status_map().write() {
+        map.insert(hostname.to_string(), status);
+    }
+}
+
+/// Every remembered peer status, by hostname.
+pub fn peer_sync_statuses() -> Vec<(String, PeerSyncStatus)> {
+    match peer_status_map().read() {
+        Ok(map) => map.iter().map(|(h, s)| (h.clone(), s.clone())).collect(),
+        Err(_) => Vec::new(),
+    }
+}
+
+/// The `GET /sync/status` reply body: what this box holds
+/// and, per known peer box, whether it is paired (trusted)
+/// and what the last round with it did. Peers never
+/// attempted report `last_round_unix: null`.
+pub fn sync_status_response_json(
+    peers: &[(String, u16, bool)],
+    statuses: &[(String, PeerSyncStatus)],
+    own_records: u64,
+    own_blobs: u64,
+) -> serde_json::Value {
+    let by_host: std::collections::HashMap<&str, &PeerSyncStatus> = statuses
+        .iter()
+        .map(|(h, s)| (h.as_str(), s))
+        .collect();
+    let peers: Vec<serde_json::Value> = peers
+        .iter()
+        .map(|(hostname, api_port, trusted)| {
+            let status = by_host.get(hostname.as_str());
+            serde_json::json!({
+                "hostname": hostname,
+                "api_port": api_port,
+                "trusted": trusted,
+                "last_round_unix": status.map(|s| s.last_round_unix),
+                "in_sync": status.and_then(|s| {
+                    if s.error.is_some() { None } else { Some(s.in_sync_after) }
+                }),
+                "pulled": status.map(|s| s.pulled),
+                "refused": status.map(|s| s.failed),
+                "blobs": status.map(|s| s.blobs_pulled),
+                "blobs_refused": status.map(|s| s.blobs_failed),
+                "error": status.and_then(|s| s.error.clone()),
+            })
+        })
+        .collect();
+    serde_json::json!({
+        "own_records": own_records,
+        "own_blobs": own_blobs,
+        "peers": peers,
+    })
+}
+
 /// One round against every trusted peer box this node
 /// knows: the sync loop's whole job, run on a timer from
 /// main. Untrusted or unreachable peers are skipped (an
@@ -801,6 +881,18 @@ pub fn run_sync_rounds(
         };
         match sync_with_peer(store, &transport, &mut ingest, &blob_store) {
             Ok(report) => {
+                record_peer_status(
+                    &peer.hostname,
+                    PeerSyncStatus {
+                        last_round_unix: now_unix(),
+                        pulled: report.pulled,
+                        failed: report.failed,
+                        blobs_pulled: report.blobs_pulled,
+                        blobs_failed: report.blobs_failed,
+                        in_sync_after: report.in_sync_after,
+                        error: None,
+                    },
+                );
                 if report.pulled > 0
                     || report.failed > 0
                     || report.blobs_pulled > 0
@@ -819,6 +911,18 @@ pub fn run_sync_rounds(
                 }
             }
             Err(e) => {
+                record_peer_status(
+                    &peer.hostname,
+                    PeerSyncStatus {
+                        last_round_unix: now_unix(),
+                        pulled: 0,
+                        failed: 0,
+                        blobs_pulled: 0,
+                        blobs_failed: 0,
+                        in_sync_after: false,
+                        error: Some(e.clone()),
+                    },
+                );
                 eprintln!("sync: {} — round failed: {e}", peer.hostname);
             }
         }
@@ -1180,6 +1284,48 @@ mod tests {
         assert_eq!(cmp[0].remote_count, 0);
         let back = compare(&fb, &fa);
         assert_eq!(back[0].state, TypeSyncState::RemoteOnly);
+    }
+
+    #[test]
+    fn peer_statuses_are_recorded_and_shaped_for_the_app() {
+        record_peer_status(
+            "status-test-peer",
+            PeerSyncStatus {
+                last_round_unix: 1_700_000_000,
+                pulled: 2,
+                failed: 1,
+                blobs_pulled: 3,
+                blobs_failed: 0,
+                in_sync_after: true,
+                error: None,
+            },
+        );
+        let statuses = peer_sync_statuses();
+        let (_, found) = statuses
+            .iter()
+            .find(|(h, _)| h == "status-test-peer")
+            .expect("recorded status is readable");
+        assert_eq!(found.pulled, 2);
+        assert!(found.in_sync_after);
+        let body = sync_status_response_json(
+            &[
+                ("status-test-peer".to_string(), 8003, true),
+                ("never-tried".to_string(), 8004, false),
+            ],
+            &statuses,
+            42,
+            7,
+        );
+        assert_eq!(body["own_records"], 42);
+        assert_eq!(body["own_blobs"], 7);
+        let peers = body["peers"].as_array().unwrap();
+        assert_eq!(peers[0]["in_sync"], true);
+        assert_eq!(peers[0]["blobs"], 3);
+        assert_eq!(peers[0]["last_round_unix"], 1_700_000_000u64);
+        // A peer with no round yet says so, plainly.
+        assert!(peers[1]["last_round_unix"].is_null());
+        assert!(peers[1]["in_sync"].is_null());
+        assert_eq!(peers[1]["trusted"], false);
     }
 
     #[test]

@@ -568,6 +568,8 @@ pub enum Route {
     SyncBlobIds,
     /// `GET /sync/blob?id=` — one blob's ciphertext, raw.
     SyncBlob,
+    /// `GET /sync/status` — per-peer sync state for the app.
+    SyncStatus,
     /// No route matched: C replies 404.
     NotFound,
 }
@@ -625,6 +627,7 @@ pub fn route(path: &str) -> Route {
         "/sync/blob-fingerprint" => Route::SyncBlobFingerprint,
         "/sync/blob-ids" => Route::SyncBlobIds,
         "/sync/blob" => Route::SyncBlob,
+        "/sync/status" => Route::SyncStatus,
         _ => {
             if let Some(rest) = path.strip_prefix("/blobs/") {
                 if !rest.is_empty() && !rest.contains('/') {
@@ -710,6 +713,7 @@ fn allowed_methods_for(path: &str) -> &'static str {
         "/sync/digests" => "GET, OPTIONS",
         "/sync/pull" => "POST, OPTIONS",
         "/sync/blob-fingerprint" | "/sync/blob-ids" | "/sync/blob" => "GET, OPTIONS",
+        "/sync/status" => "GET, OPTIONS",
         _ if path.starts_with("/blobs/") => "GET, PUT, OPTIONS",
         _ if path.starts_with("/events/") => "GET, POST, PUT, DELETE, OPTIONS",
         "/content/recent" => "GET, OPTIONS",
@@ -1294,6 +1298,10 @@ pub fn handle_request(state: &ApiState, request: &Request) -> Response {
         },
         Route::SyncBlob => match request.method.as_str() {
             "GET" => handle_sync_blob(state, request),
+            _ => Response::json_error(405, "Method Not Allowed"),
+        },
+        Route::SyncStatus => match request.method.as_str() {
+            "GET" => handle_sync_status(state, request),
             _ => Response::json_error(405, "Method Not Allowed"),
         },
         Route::NotFound => Response::json_error(404, "Not Found"),
@@ -5157,6 +5165,55 @@ fn handle_sync_blob(state: &ApiState, request: &Request) -> Response {
         Ok(None) => Response::json_error(404, "Blob not found"),
         Err(_) => Response::json_error(500, "Blob storage failed"),
     }
+}
+
+/// `GET /sync/status` — what this box holds and, per known
+/// peer box, whether it is paired and what the last sync
+/// round with it did. For the app's Settings display
+/// (utility room); enrolled devices only.
+fn handle_sync_status(state: &ApiState, request: &Request) -> Response {
+    if let Err(r) = authenticate_enrolled(state, request, "sync status") {
+        return r;
+    }
+    let (peers, own_records) = {
+        let store = state.store.lock().unwrap();
+        let own_records = match store.gossip_store_envelope_digests() {
+            Ok(d) => d.len() as u64,
+            Err(_) => return Response::json_error(500, "Store error"),
+        };
+        let peers = match store.gossip_peers_fetch_all() {
+            Ok(peers) => peers
+                .iter()
+                .map(|p| {
+                    let trusted = if p.node_pubkey.iter().all(|b| *b == 0) {
+                        false
+                    } else {
+                        store.node_trust_is_trusted(&p.node_pubkey).unwrap_or(false)
+                    };
+                    (p.hostname.clone(), p.api_port, trusted)
+                })
+                .collect::<Vec<_>>(),
+            Err(_) => return Response::json_error(500, "Store error"),
+        };
+        (peers, own_records)
+    };
+    let blobs = crate::sync::DirBlobStore {
+        dir: state.blob_dir.clone(),
+    };
+    let own_blobs = match blobs.ids() {
+        Ok(ids) => ids.len() as u64,
+        Err(_) => return Response::json_error(500, "Store error"),
+    };
+    Response::json(
+        200,
+        crate::sync::sync_status_response_json(
+            &peers,
+            &crate::sync::peer_sync_statuses(),
+            own_records,
+            own_blobs,
+        )
+        .to_string(),
+    )
 }
 
 fn handle_sync_digests(state: &ApiState, request: &Request) -> Response {
