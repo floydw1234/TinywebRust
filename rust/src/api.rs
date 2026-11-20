@@ -562,6 +562,12 @@ pub enum Route {
     SyncDigests,
     /// `POST /sync/pull` — serve the records a peer lacks, by digest.
     SyncPull,
+    /// `GET /sync/blob-fingerprint` — this box's blob-set fingerprint.
+    SyncBlobFingerprint,
+    /// `GET /sync/blob-ids` — every blob id this box holds.
+    SyncBlobIds,
+    /// `GET /sync/blob?id=` — one blob's ciphertext, raw.
+    SyncBlob,
     /// No route matched: C replies 404.
     NotFound,
 }
@@ -616,6 +622,9 @@ pub fn route(path: &str) -> Route {
         "/sync/checkin" => Route::SyncCheckin,
         "/sync/digests" => Route::SyncDigests,
         "/sync/pull" => Route::SyncPull,
+        "/sync/blob-fingerprint" => Route::SyncBlobFingerprint,
+        "/sync/blob-ids" => Route::SyncBlobIds,
+        "/sync/blob" => Route::SyncBlob,
         _ => {
             if let Some(rest) = path.strip_prefix("/blobs/") {
                 if !rest.is_empty() && !rest.contains('/') {
@@ -700,6 +709,7 @@ fn allowed_methods_for(path: &str) -> &'static str {
         "/sync/checkin" => "POST, OPTIONS",
         "/sync/digests" => "GET, OPTIONS",
         "/sync/pull" => "POST, OPTIONS",
+        "/sync/blob-fingerprint" | "/sync/blob-ids" | "/sync/blob" => "GET, OPTIONS",
         _ if path.starts_with("/blobs/") => "GET, PUT, OPTIONS",
         _ if path.starts_with("/events/") => "GET, POST, PUT, DELETE, OPTIONS",
         "/content/recent" => "GET, OPTIONS",
@@ -1272,6 +1282,18 @@ pub fn handle_request(state: &ApiState, request: &Request) -> Response {
         },
         Route::SyncPull => match request.method.as_str() {
             "POST" => handle_sync_pull(state, request),
+            _ => Response::json_error(405, "Method Not Allowed"),
+        },
+        Route::SyncBlobFingerprint => match request.method.as_str() {
+            "GET" => handle_sync_blob_fingerprint(state, request),
+            _ => Response::json_error(405, "Method Not Allowed"),
+        },
+        Route::SyncBlobIds => match request.method.as_str() {
+            "GET" => handle_sync_blob_ids(state, request),
+            _ => Response::json_error(405, "Method Not Allowed"),
+        },
+        Route::SyncBlob => match request.method.as_str() {
+            "GET" => handle_sync_blob(state, request),
             _ => Response::json_error(405, "Method Not Allowed"),
         },
         Route::NotFound => Response::json_error(404, "Not Found"),
@@ -5080,6 +5102,63 @@ fn handle_sync_checkin(state: &ApiState, request: &Request) -> Response {
 /// a peer uses to compute exactly which records it lacks
 /// (crate::sync::missing). Small by design — a digest per
 /// record, no content.
+/// `GET /sync/blob-fingerprint` — this box's blob-set
+/// fingerprint (count + hash of the content-hash ids its
+/// blob directory holds).
+fn handle_sync_blob_fingerprint(state: &ApiState, request: &Request) -> Response {
+    if let Err(r) = authenticate_sync(state, request) {
+        return r;
+    }
+    let blobs = crate::sync::DirBlobStore {
+        dir: state.blob_dir.clone(),
+    };
+    match blobs.ids() {
+        Ok(ids) => Response::json(
+            200,
+            crate::sync::blob_fingerprint_response_json(&crate::sync::blob_fingerprint(&ids))
+                .to_string(),
+        ),
+        Err(_) => Response::json_error(500, "Store error"),
+    }
+}
+
+/// `GET /sync/blob-ids` — every blob id this box holds.
+fn handle_sync_blob_ids(state: &ApiState, request: &Request) -> Response {
+    if let Err(r) = authenticate_sync(state, request) {
+        return r;
+    }
+    let blobs = crate::sync::DirBlobStore {
+        dir: state.blob_dir.clone(),
+    };
+    match blobs.ids() {
+        Ok(ids) => Response::json(
+            200,
+            crate::sync::blob_ids_response_json(&ids).to_string(),
+        ),
+        Err(_) => Response::json_error(500, "Store error"),
+    }
+}
+
+/// `GET /sync/blob?id=<hex>` — one blob's ciphertext, raw.
+/// The id is the SHA-256 of the bytes, so the receiving box
+/// verifies the transfer by hashing what arrived. Any blob
+/// whose bytes this box holds is served: household state
+/// (announcements, tombstones) travels as records, and the
+/// receiving box's own sweep applies it there.
+fn handle_sync_blob(state: &ApiState, request: &Request) -> Response {
+    if let Err(r) = authenticate_sync(state, request) {
+        return r;
+    }
+    let Some(blob_id) = request.query_var("id").and_then(|v| hex_decode_32(&v)) else {
+        return Response::json_error(400, "Missing or invalid id");
+    };
+    match crate::blobs::blob_read_bytes(&state.blob_dir, &blob_id) {
+        Ok(Some(bytes)) => blob_bytes_response(bytes, "application/octet-stream", None),
+        Ok(None) => Response::json_error(404, "Blob not found"),
+        Err(_) => Response::json_error(500, "Blob storage failed"),
+    }
+}
+
 fn handle_sync_digests(state: &ApiState, request: &Request) -> Response {
     if let Err(r) = authenticate_sync(state, request) {
         return r;

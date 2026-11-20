@@ -19,8 +19,9 @@
 //! - same count, different hash: the sets have DIVERGED;
 //!   only a digest-level exchange (step 2) can reconcile.
 //!
-//! Nothing in this module moves content. Catch-up builds on
-//! the comparison.
+//! Steps 2-4 add the catch-up itself on top of the
+//! comparison: digest exchange, pull, the automatic round,
+//! node-signed box auth, and blob transfer.
 
 use std::collections::BTreeMap;
 use std::sync::Mutex;
@@ -72,6 +73,32 @@ pub fn household_fingerprint(store: &Store) -> Result<Vec<TypeFingerprint>> {
     Ok(fingerprint_from_digests(
         &store.gossip_store_envelope_digests()?,
     ))
+}
+
+/// The blob set's fingerprint: how many blobs a box holds,
+/// plus a hash of the sorted blob ids. Blob ids are content
+/// hashes, not signing digests, so the hash input is
+/// domain-separated — the two kinds of set must never be
+/// able to compare equal by accident.
+pub fn blob_fingerprint(ids: &[[u8; 32]]) -> TypeFingerprint {
+    let mut set = ids.to_vec();
+    set.sort_unstable();
+    set.dedup();
+    let mut hasher = Sha256::new();
+    hasher.update(b"tinyweb-blob-set-v1");
+    for id in &set {
+        hasher.update(id);
+    }
+    TypeFingerprint {
+        content_type: 0,
+        count: set.len() as u64,
+        hash: hasher.finalize().into(),
+    }
+}
+
+/// Whether two blob fingerprints describe the same set.
+pub fn blobs_in_sync(local: &TypeFingerprint, remote: &TypeFingerprint) -> bool {
+    local.count == remote.count && local.hash == remote.hash
 }
 
 /// How one content type compares between this box (local)
@@ -274,6 +301,42 @@ pub fn parse_digests_response(
     Some(out)
 }
 
+/// The `GET /sync/blob-fingerprint` reply body.
+pub fn blob_fingerprint_response_json(fp: &TypeFingerprint) -> serde_json::Value {
+    serde_json::json!({ "count": fp.count, "hash": hex_encode(&fp.hash) })
+}
+
+/// Parse a blob fingerprint reply.
+pub fn parse_blob_fingerprint_response(
+    value: &serde_json::Value,
+) -> Option<TypeFingerprint> {
+    Some(TypeFingerprint {
+        content_type: 0,
+        count: value.get("count")?.as_u64()?,
+        hash: value.get("hash")?.as_str().and_then(hex_decode_32)?,
+    })
+}
+
+/// The `GET /sync/blob-ids` reply body.
+pub fn blob_ids_response_json(ids: &[[u8; 32]]) -> serde_json::Value {
+    let out: Vec<serde_json::Value> = ids
+        .iter()
+        .map(|id| serde_json::json!(hex_encode(id)))
+        .collect();
+    let count = out.len();
+    serde_json::json!({ "blob_ids": out, "count": count })
+}
+
+/// Parse a blob-ids reply.
+pub fn parse_blob_ids_response(value: &serde_json::Value) -> Option<Vec<[u8; 32]>> {
+    let entries = value.get("blob_ids")?.as_array()?;
+    let mut out = Vec::new();
+    for entry in entries {
+        out.push(entry.as_str().and_then(hex_decode_32)?);
+    }
+    Some(out)
+}
+
 /// The `POST /sync/pull` reply body: the envelopes this box
 /// holds for `wanted`, plus the digests it does NOT hold, so
 /// a short pull is visible to the peer, never silent.
@@ -398,6 +461,65 @@ pub fn now_unix() -> u64 {
 // The sync round
 // ---------------------------------------------------------------------------
 
+/// The blob half of a box's household copy: the ciphertext
+/// files a box holds, named by content-hash id. Abstracted
+/// so the round is testable without a filesystem.
+pub trait SyncBlobStore {
+    /// Every blob id this box holds bytes for.
+    fn ids(&self) -> std::result::Result<Vec<[u8; 32]>, String>;
+    /// Store bytes under their id. The id IS the SHA-256 of
+    /// the ciphertext, so a corrupt or forged transfer fails
+    /// here and stores nothing.
+    fn put(&self, id: &[u8; 32], bytes: &[u8]) -> std::result::Result<(), String>;
+}
+
+/// The node's blob directory, as a [`SyncBlobStore`].
+pub struct DirBlobStore {
+    pub dir: std::path::PathBuf,
+}
+
+impl DirBlobStore {
+    pub fn ids(&self) -> std::result::Result<Vec<[u8; 32]>, String> {
+        let mut out = Vec::new();
+        let entries = match std::fs::read_dir(&self.dir) {
+            Ok(entries) => entries,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(out),
+            Err(e) => return Err(format!("blob dir: {e}")),
+        };
+        for entry in entries {
+            let entry = entry.map_err(|e| format!("blob dir: {e}"))?;
+            if let Some(name) = entry.file_name().to_str() {
+                if let Some(id) = hex_decode_32(name) {
+                    out.push(id);
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    pub fn put(&self, id: &[u8; 32], bytes: &[u8]) -> std::result::Result<(), String> {
+        let digest: [u8; 32] = Sha256::digest(bytes).into();
+        if &digest != id {
+            return Err(format!(
+                "blob bytes hash to {}, not the requested id {}",
+                hex_encode(&digest),
+                hex_encode(id)
+            ));
+        }
+        crate::blobs::blob_store_bytes(&self.dir, id, bytes).map_err(|e| format!("{e}"))
+    }
+}
+
+impl SyncBlobStore for DirBlobStore {
+    fn ids(&self) -> std::result::Result<Vec<[u8; 32]>, String> {
+        DirBlobStore::ids(self)
+    }
+
+    fn put(&self, id: &[u8; 32], bytes: &[u8]) -> std::result::Result<(), String> {
+        DirBlobStore::put(self, id, bytes)
+    }
+}
+
 /// The HTTP half of a sync round, abstracted so the round
 /// logic is testable without a network. Production is
 /// [`HttpSyncTransport`]; tests drive a peer store directly
@@ -409,6 +531,10 @@ pub trait SyncTransport {
         path: &str,
         body: &serde_json::Value,
     ) -> std::result::Result<serde_json::Value, String>;
+    /// Raw-bytes GET (blob transfer). The path may carry a
+    /// query string; node auth signs the bare path, which
+    /// matches how the server parses requests.
+    fn get_bytes(&self, path: &str) -> std::result::Result<Vec<u8>, String>;
 }
 
 /// What one sync round with one peer did.
@@ -419,7 +545,13 @@ pub struct PeerSyncReport {
     /// Envelopes the ingest side refused (it logs its own
     /// reasons; a refusal never stops the round).
     pub failed: usize,
-    /// Whether the two boxes held the same set afterwards.
+    /// Blobs the blob store accepted.
+    pub blobs_pulled: usize,
+    /// Blobs refused (bad transfer, hash mismatch, store
+    /// error) — counted, never silent, never fatal.
+    pub blobs_failed: usize,
+    /// Whether the two boxes held the same records and the
+    /// same blobs afterwards.
     pub in_sync_after: bool,
 }
 
@@ -427,13 +559,16 @@ pub struct PeerSyncReport {
 /// if they differ, exchange digests, compute the pull list,
 /// pull it in batches, and hand every envelope to `ingest`
 /// (in production the verified ingest pipeline — the round
-/// itself never stores anything directly). The store lock
-/// is held only for the local reads, never across the
-/// network.
+/// itself never stores anything directly). Then the blob
+/// phase: media follows records, the same shape over
+/// content-hash ids, each transfer verified against its id
+/// before it is stored. The store lock is held only for
+/// the local reads, never across the network.
 pub fn sync_with_peer<T: SyncTransport, I: FnMut(&Envelope) -> std::result::Result<(), String>>(
     store: &Mutex<Store>,
     transport: &T,
     ingest: &mut I,
+    blobs: &dyn SyncBlobStore,
 ) -> std::result::Result<PeerSyncReport, String> {
     let remote_fp = parse_fingerprint_response(&transport.get_json("/sync/fingerprint")?)
         .ok_or_else(|| "peer fingerprint reply is malformed".to_string())?;
@@ -441,38 +576,66 @@ pub fn sync_with_peer<T: SyncTransport, I: FnMut(&Envelope) -> std::result::Resu
         let store = store.lock().unwrap();
         household_fingerprint(&store).map_err(|e| format!("store error: {e:?}"))?
     };
-    if all_in_sync(&compare(&local_fp, &remote_fp)) {
-        return Ok(PeerSyncReport {
-            pulled: 0,
-            failed: 0,
-            in_sync_after: true,
-        });
-    }
-    let remote_digests = parse_digests_response(&transport.get_json("/sync/digests")?)
-        .ok_or_else(|| "peer digests reply is malformed".to_string())?;
-    let local_digests = {
-        let store = store.lock().unwrap();
-        store
-            .gossip_store_envelope_digests()
-            .map_err(|e| format!("store error: {e:?}"))?
-    };
-    let want = missing(&local_digests, &remote_digests);
     let mut pulled = 0usize;
     let mut failed = 0usize;
-    for batch in want.chunks(PULL_BATCH) {
-        let body = serde_json::json!({
-            "digests": batch
-                .iter()
-                .map(|(_, d)| hex_encode(d))
-                .collect::<Vec<_>>(),
-        });
-        let reply = transport.post_json("/sync/pull", &body)?;
-        let envelopes = parse_pull_response(&reply)
-            .ok_or_else(|| "peer pull reply is malformed".to_string())?;
-        for env in &envelopes {
-            match ingest(env) {
-                Ok(()) => pulled += 1,
-                Err(_) => failed += 1,
+    if !all_in_sync(&compare(&local_fp, &remote_fp)) {
+        let remote_digests = parse_digests_response(&transport.get_json("/sync/digests")?)
+            .ok_or_else(|| "peer digests reply is malformed".to_string())?;
+        let local_digests = {
+            let store = store.lock().unwrap();
+            store
+                .gossip_store_envelope_digests()
+                .map_err(|e| format!("store error: {e:?}"))?
+        };
+        let want = missing(&local_digests, &remote_digests);
+        for batch in want.chunks(PULL_BATCH) {
+            let body = serde_json::json!({
+                "digests": batch
+                    .iter()
+                    .map(|(_, d)| hex_encode(d))
+                    .collect::<Vec<_>>(),
+            });
+            let reply = transport.post_json("/sync/pull", &body)?;
+            let envelopes = parse_pull_response(&reply)
+                .ok_or_else(|| "peer pull reply is malformed".to_string())?;
+            for env in &envelopes {
+                match ingest(env) {
+                    Ok(()) => pulled += 1,
+                    Err(_) => failed += 1,
+                }
+            }
+        }
+    }
+    // Blob phase: media follows records (sync-plan.md). The
+    // same compare / difference / pull shape, over
+    // content-hash ids instead of signing digests.
+    let remote_blob_fp =
+        parse_blob_fingerprint_response(&transport.get_json("/sync/blob-fingerprint")?)
+            .ok_or_else(|| "peer blob fingerprint reply is malformed".to_string())?;
+    let local_blob_ids = blobs.ids()?;
+    let local_blob_fp = blob_fingerprint(&local_blob_ids);
+    let mut blobs_pulled = 0usize;
+    let mut blobs_failed = 0usize;
+    if !blobs_in_sync(&local_blob_fp, &remote_blob_fp) {
+        let remote_blob_ids =
+            parse_blob_ids_response(&transport.get_json("/sync/blob-ids")?)
+                .ok_or_else(|| "peer blob ids reply is malformed".to_string())?;
+        let held: std::collections::BTreeSet<&[u8; 32]> = local_blob_ids.iter().collect();
+        let mut want_blobs: Vec<[u8; 32]> = remote_blob_ids
+            .iter()
+            .filter(|id| !held.contains(id))
+            .copied()
+            .collect();
+        want_blobs.sort_unstable();
+        want_blobs.dedup();
+        for id in &want_blobs {
+            let path = format!("/sync/blob?id={}", hex_encode(id));
+            match transport.get_bytes(&path) {
+                Ok(bytes) => match blobs.put(id, &bytes) {
+                    Ok(()) => blobs_pulled += 1,
+                    Err(_) => blobs_failed += 1,
+                },
+                Err(_) => blobs_failed += 1,
             }
         }
     }
@@ -480,10 +643,14 @@ pub fn sync_with_peer<T: SyncTransport, I: FnMut(&Envelope) -> std::result::Resu
         let store = store.lock().unwrap();
         household_fingerprint(&store).map_err(|e| format!("store error: {e:?}"))?
     };
+    let blobs_after = blob_fingerprint(&blobs.ids()?);
     Ok(PeerSyncReport {
         pulled,
         failed,
-        in_sync_after: all_in_sync(&compare(&local_after, &remote_fp)),
+        blobs_pulled,
+        blobs_failed,
+        in_sync_after: all_in_sync(&compare(&local_after, &remote_fp))
+            && blobs_in_sync(&blobs_after, &remote_blob_fp),
     })
 }
 
@@ -551,6 +718,24 @@ impl SyncTransport for HttpSyncTransport {
             .into_json()
             .map_err(|e| format!("sync POST {path}: bad JSON: {e}"))
     }
+
+    fn get_bytes(&self, path: &str) -> std::result::Result<Vec<u8>, String> {
+        let bare = path.split('?').next().unwrap_or(path);
+        let (pk, sig, ts) = self.auth_headers("GET", bare, &[]);
+        let mut reader = self
+            .agent
+            .get(&format!("{}{}", self.base_url, path))
+            .set("X-Node-Pubkey", &pk)
+            .set("X-Node-Signature", &sig)
+            .set("X-Node-Timestamp", &ts)
+            .call()
+            .map_err(|e| format!("sync GET {path}: {e}"))?
+            .into_reader();
+        let mut buf = Vec::new();
+        std::io::Read::read_to_end(&mut reader, &mut buf)
+            .map_err(|e| format!("sync GET {path}: read: {e}"))?;
+        Ok(buf)
+    }
 }
 
 /// One round against every trusted peer box this node
@@ -564,6 +749,7 @@ pub fn run_sync_rounds(
     store: &std::sync::Arc<Mutex<Store>>,
     pipeline: &std::sync::Arc<crate::gossip::IngestPipeline>,
     own_hostname: &str,
+    blob_dir: std::path::PathBuf,
 ) {
     let peers = {
         let store = store.lock().unwrap();
@@ -587,6 +773,7 @@ pub fn run_sync_rounds(
         };
         (pubkey, key)
     };
+    let blob_store = DirBlobStore { dir: blob_dir };
     for peer in &peers {
         if peer.hostname.is_empty() || peer.api_port == 0 || peer.hostname == own_hostname {
             continue;
@@ -612,12 +799,22 @@ pub fn run_sync_rounds(
                 .ingest_envelope(env, None)
                 .map_err(|e| format!("{e}"))
         };
-        match sync_with_peer(store, &transport, &mut ingest) {
+        match sync_with_peer(store, &transport, &mut ingest, &blob_store) {
             Ok(report) => {
-                if report.pulled > 0 || report.failed > 0 || !report.in_sync_after {
+                if report.pulled > 0
+                    || report.failed > 0
+                    || report.blobs_pulled > 0
+                    || report.blobs_failed > 0
+                    || !report.in_sync_after
+                {
                     println!(
-                        "sync: {} — pulled {}, refused {}, in sync afterwards: {}",
-                        peer.hostname, report.pulled, report.failed, report.in_sync_after
+                        "sync: {} — pulled {}, refused {}, blobs {}, blobs refused {}, in sync afterwards: {}",
+                        peer.hostname,
+                        report.pulled,
+                        report.failed,
+                        report.blobs_pulled,
+                        report.blobs_failed,
+                        report.in_sync_after
                     );
                 }
             }
@@ -826,6 +1023,7 @@ mod tests {
     /// same JSON shapes the real API serves.
     struct FakeTransport {
         peer: Mutex<Store>,
+        peer_blobs: std::collections::HashMap<[u8; 32], Vec<u8>>,
     }
 
     impl SyncTransport for FakeTransport {
@@ -839,6 +1037,14 @@ mod tests {
                     &store
                         .gossip_store_envelope_digests()
                         .map_err(|e| format!("{e:?}"))?,
+                )),
+                "/sync/blob-fingerprint" => Ok(blob_fingerprint_response_json(
+                    &blob_fingerprint(
+                        &self.peer_blobs.keys().copied().collect::<Vec<_>>(),
+                    ),
+                )),
+                "/sync/blob-ids" => Ok(blob_ids_response_json(
+                    &self.peer_blobs.keys().copied().collect::<Vec<_>>(),
                 )),
                 _ => Err(format!("unknown path {path}")),
             }
@@ -859,6 +1065,37 @@ mod tests {
             let store = self.peer.lock().unwrap();
             pull_response_json(&store, &wanted).map_err(|e| format!("{e:?}"))
         }
+
+        fn get_bytes(&self, path: &str) -> std::result::Result<Vec<u8>, String> {
+            let id = path
+                .strip_prefix("/sync/blob?id=")
+                .and_then(hex_decode_32)
+                .ok_or_else(|| format!("bad blob path {path}"))?;
+            self.peer_blobs
+                .get(&id)
+                .cloned()
+                .ok_or_else(|| "no such blob".to_string())
+        }
+    }
+
+    #[derive(Default)]
+    struct MemBlobStore {
+        blobs: Mutex<std::collections::HashMap<[u8; 32], Vec<u8>>>,
+    }
+
+    impl SyncBlobStore for MemBlobStore {
+        fn ids(&self) -> std::result::Result<Vec<[u8; 32]>, String> {
+            Ok(self.blobs.lock().unwrap().keys().copied().collect())
+        }
+
+        fn put(&self, id: &[u8; 32], bytes: &[u8]) -> std::result::Result<(), String> {
+            let digest: [u8; 32] = Sha256::digest(bytes).into();
+            if &digest != id {
+                return Err("hash mismatch".to_string());
+            }
+            self.blobs.lock().unwrap().insert(*id, bytes.to_vec());
+            Ok(())
+        }
     }
 
     #[test]
@@ -871,6 +1108,7 @@ mod tests {
         save(&b, &envelope(174, 1_700_000_200, b"game record"));
         let transport = FakeTransport {
             peer: Mutex::new(b),
+            peer_blobs: std::collections::HashMap::new(),
         };
         // The test's ingest is a plain store save: signature
         // verification is the ingest pipeline's job (tested
@@ -884,12 +1122,12 @@ mod tests {
                 .gossip_store_save_envelope(env, u64::MAX / 2)
                 .map_err(|e| format!("{e:?}"))
         };
-        let report = sync_with_peer(&a, &transport, &mut ingest).unwrap();
+        let report = sync_with_peer(&a, &transport, &mut ingest, &MemBlobStore::default()).unwrap();
         assert_eq!(report.pulled, 3);
         assert_eq!(report.failed, 0);
         assert!(report.in_sync_after);
         // A second round is a no-op.
-        let again = sync_with_peer(&a, &transport, &mut ingest).unwrap();
+        let again = sync_with_peer(&a, &transport, &mut ingest, &MemBlobStore::default()).unwrap();
         assert_eq!(again.pulled, 0);
         assert!(again.in_sync_after);
     }
@@ -905,6 +1143,7 @@ mod tests {
         save(&b, &envelope(162, 1_700_000_050, b"b's event"));
         let transport = FakeTransport {
             peer: Mutex::new(b),
+            peer_blobs: std::collections::HashMap::new(),
         };
         let a_for_ingest = a.clone();
         let mut ingest = |env: &Envelope| {
@@ -914,7 +1153,7 @@ mod tests {
                 .gossip_store_save_envelope(env, u64::MAX / 2)
                 .map_err(|e| format!("{e:?}"))
         };
-        let report = sync_with_peer(&a, &transport, &mut ingest).unwrap();
+        let report = sync_with_peer(&a, &transport, &mut ingest, &MemBlobStore::default()).unwrap();
         assert_eq!(report.pulled, 1);
         // A now holds both events — a superset of B, so the
         // pair is not "in sync" until B pulls from A on its
@@ -941,5 +1180,76 @@ mod tests {
         assert_eq!(cmp[0].remote_count, 0);
         let back = compare(&fb, &fa);
         assert_eq!(back[0].state, TypeSyncState::RemoteOnly);
+    }
+
+    #[test]
+    fn node_announcements_are_not_household_records() {
+        // A box's own announcement sits in its envelope
+        // store, but the sync fingerprint must not count
+        // it: a peer may not store it, so counting it would
+        // keep the pair out of sync forever.
+        let store = test_store();
+        save(
+            &store,
+            &envelope(
+                crate::gossip::CONTENT_NODE_REGISTRATION,
+                1_700_000_000,
+                b"node announcement",
+            ),
+        );
+        save(&store, &envelope(162, 1_700_000_100, b"real event"));
+        let fp = household_fingerprint(&store).unwrap();
+        assert_eq!(fp.len(), 1);
+        assert_eq!(fp[0].content_type, 162);
+        assert_eq!(fp[0].count, 1);
+        assert_eq!(store.gossip_store_envelope_digests().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn sync_round_pulls_blobs_and_verifies_them_by_hash() {
+        let a = std::sync::Arc::new(Mutex::new(test_store()));
+        let b = test_store();
+        let photo: &[u8] = b"pretend these are photo ciphertext bytes";
+        let photo_id: [u8; 32] = Sha256::digest(photo).into();
+        let mut peer_blobs = std::collections::HashMap::new();
+        peer_blobs.insert(photo_id, photo.to_vec());
+        let transport = FakeTransport {
+            peer: Mutex::new(b),
+            peer_blobs,
+        };
+        let local_blobs = MemBlobStore::default();
+        let mut ingest = |_: &Envelope| Ok(());
+        let report = sync_with_peer(&a, &transport, &mut ingest, &local_blobs).unwrap();
+        assert_eq!(report.blobs_pulled, 1);
+        assert_eq!(report.blobs_failed, 0);
+        assert!(report.in_sync_after);
+        assert_eq!(local_blobs.ids().unwrap(), vec![photo_id]);
+        // A second round moves nothing.
+        let again = sync_with_peer(&a, &transport, &mut ingest, &local_blobs).unwrap();
+        assert_eq!(again.blobs_pulled, 0);
+        assert!(again.in_sync_after);
+    }
+
+    #[test]
+    fn sync_round_refuses_a_blob_that_does_not_match_its_id() {
+        let a = std::sync::Arc::new(Mutex::new(test_store()));
+        let b = test_store();
+        // The peer serves bytes that do NOT hash to the id
+        // it lists them under: the transfer must be refused
+        // and nothing stored.
+        let claimed_id: [u8; 32] = Sha256::digest(b"the real bytes").into();
+        let mut peer_blobs = std::collections::HashMap::new();
+        peer_blobs.insert(claimed_id, b"forged bytes".to_vec());
+        let transport = FakeTransport {
+            peer: Mutex::new(b),
+            peer_blobs,
+        };
+        let local_blobs = MemBlobStore::default();
+        let mut ingest = |_: &Envelope| Ok(());
+        let report = sync_with_peer(&a, &transport, &mut ingest, &local_blobs).unwrap();
+        assert_eq!(report.blobs_pulled, 0);
+        assert_eq!(report.blobs_failed, 1);
+        assert!(!report.in_sync_after);
+        assert!(local_blobs.ids().unwrap().is_empty());
     }
 }

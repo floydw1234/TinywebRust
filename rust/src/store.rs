@@ -1629,6 +1629,15 @@ impl Store {
         }
         let mut out = Vec::new();
         for (id, v, ct, sv, ts, sender, gid, nonce, eph, payload, sig) in &raw {
+            // Node announcements are node-layer presence,
+            // not household records: sync never counts,
+            // offers, or pulls them (the ingest pipeline
+            // refuses them as household content, so counting
+            // them would keep two boxes permanently out of
+            // sync over a record neither may store).
+            if *ct as u32 == crate::gossip::CONTENT_NODE_REGISTRATION {
+                continue;
+            }
             let env = self.reconstruct_envelope(
                 *id,
                 *v as u32,

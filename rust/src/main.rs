@@ -887,6 +887,7 @@ fn run() -> i32 {
                         &sync_store,
                         &sync_pipeline,
                         &sync_hostname,
+                        blob_dir(),
                     );
                 }
             }
