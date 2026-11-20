@@ -1754,6 +1754,75 @@ impl Store {
         Ok(out)
     }
 
+    /// Recent envelopes of one content type, household-wide,
+    /// newest first. Broadcast record types (signed household
+    /// records with no per-recipient keywraps) are read this
+    /// way: the for-user fetch only matches a record when the
+    /// fetcher sent it or holds a keywrap, which for these
+    /// types means a member never sees another member's
+    /// records.
+    pub fn gossip_store_fetch_recent_envelopes_by_type(
+        &self,
+        content_type: u32,
+        limit: u32,
+    ) -> Result<Vec<StoredEnvelope>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT e.id, e.version, e.content_type, e.schema_version, e.timestamp, e.sender, e.group_id, e.payload_nonce, e.ephemeral_pubkey, e.encrypted_payload, e.signature, e.expires_at FROM gossip_envelopes e WHERE e.content_type = ? ORDER BY e.timestamp DESC LIMIT ?;",
+        )?;
+        let rows = stmt.query_map(
+            params![content_type as i64, limit as i64],
+            |row| {
+                Ok((
+                    row.get::<_, i64>(0)?,
+                    row.get::<_, i64>(1)?,
+                    row.get::<_, i64>(2)?,
+                    row.get::<_, i64>(3)?,
+                    row.get::<_, i64>(4)?,
+                    row.get::<_, Vec<u8>>(5)?,
+                    row.get::<_, Option<Vec<u8>>>(6)?,
+                    row.get::<_, Vec<u8>>(7)?,
+                    row.get::<_, Vec<u8>>(8)?,
+                    row.get::<_, Vec<u8>>(9)?,
+                    row.get::<_, Vec<u8>>(10)?,
+                    row.get::<_, i64>(11)?,
+                ))
+            },
+        )?;
+        let mut raw = Vec::new();
+        for r in rows {
+            raw.push(r?);
+        }
+        let mut out = Vec::new();
+        for (id, v, ct, sv, ts, sender, gid, nonce, eph, payload, sig, exp) in &raw {
+            let env = self.reconstruct_envelope(
+                *id,
+                *v as u32,
+                *ct as u32,
+                *sv as u32,
+                *ts as u64,
+                sender,
+                gid.as_deref(),
+                nonce,
+                eph,
+                payload,
+                sig,
+            )?;
+            if let Some(env) = env {
+                out.push(StoredEnvelope {
+                    id: *id as u64,
+                    version: *v as u32,
+                    content_type: *ct as u32,
+                    schema_version: *sv as u32,
+                    timestamp: *ts as u64,
+                    sender: sender.clone(),
+                    envelope: env.encode_to_vec(),
+                    expires_at: *exp as u64,
+                });
+            }
+        }
+        Ok(out)
+    }
+
     // -- schema.c: versioning and nodes ------------------------------
 
     /// `schema_check_version`: 0 when no `schema_version` table/row.
@@ -6308,6 +6377,43 @@ mod tests {
         // The gossip/location views share the same table, as in C.
         assert!(store.gossip_store_has_seen(&digest).unwrap());
         assert!(store.location_store_has_seen(&digest).unwrap());
+    }
+
+    #[test]
+    fn recent_by_type_sees_other_senders_broadcast_records() {
+        let store = test_store();
+        let alice = [0xAAu8; 32];
+        let bob = [0xBBu8; 32];
+        // A group call note: a broadcast record - no
+        // recipients, no keywraps.
+        let mut note = make_envelope(&alice, &bob, 700);
+        note.header.as_mut().unwrap().content_type =
+            crate::groupcalls::CONTENT_GROUP_CALL_NOTE;
+        note.header.as_mut().unwrap().recipients_pubkey = Vec::new();
+        note.keywraps = Vec::new();
+        store.gossip_store_save_envelope(&note, 9_999_999_999).unwrap();
+
+        // The for-user fetch is sender/recipient based: Bob
+        // did not send the note and holds no keywrap, so it
+        // is invisible to him there - the gap the by-type
+        // fetch closes.
+        let for_bob = store
+            .gossip_store_fetch_recent_envelopes_for_user(&bob, 10)
+            .unwrap();
+        assert!(for_bob
+            .iter()
+            .all(|e| e.content_type != crate::groupcalls::CONTENT_GROUP_CALL_NOTE));
+
+        // The by-type fetch is household-wide: the note is
+        // there, from Alice.
+        let by_type = store
+            .gossip_store_fetch_recent_envelopes_by_type(
+                crate::groupcalls::CONTENT_GROUP_CALL_NOTE,
+                10,
+            )
+            .unwrap();
+        assert_eq!(by_type.len(), 1);
+        assert_eq!(by_type[0].sender, alice.to_vec());
     }
 
     #[test]

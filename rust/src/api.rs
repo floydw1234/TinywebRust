@@ -6310,6 +6310,28 @@ fn handle_list_locations(state: &ApiState, request: &Request) -> Response {
 /// how a device picks up the group key shares addressed to it
 /// (content type 25, the default). Returns the serialized
 /// envelopes as hex in a JSON body, newest first.
+/// Whether a content type is a signed household record
+/// with no per-recipient keywraps, readable by every
+/// enrolled member (see handle_content_recent).
+fn is_broadcast_content_type(content_type: u32) -> bool {
+    matches!(
+        content_type,
+        crate::events::CONTENT_CALENDAR_EVENT
+            | crate::reactions::CONTENT_MESSAGE_REACTION
+            | crate::locations::CONTENT_MEMBER_LOCATION
+            | crate::blobs::CONTENT_BLOB_ANNOUNCEMENT
+            | crate::watch::CONTENT_WATCH_LIBRARY_ITEM
+            | crate::watch::CONTENT_WATCH_PROGRESS
+            | crate::tv::CONTENT_TV_STATE
+            | crate::tv::CONTENT_COUCH_SEAT
+            | crate::tv::CONTENT_COUCH_CHAT
+            | crate::missed::CONTENT_MISSED_CALL_NOTE
+            | crate::groupcalls::CONTENT_GROUP_CALL_NOTE
+            | crate::games::CONTENT_GAME_RECORD
+            | crate::games::CONTENT_GAME_CHAT
+    )
+}
+
 fn handle_content_recent(state: &ApiState, request: &Request) -> Response {
     let requester = match authenticate(state, request) {
         Ok(k) => k,
@@ -6351,7 +6373,18 @@ fn handle_content_recent(state: &ApiState, request: &Request) -> Response {
     }
     let stored = {
         let store = state.store.lock().unwrap();
-        match store.gossip_store_fetch_recent_envelopes_for_user(&for_key, 1000) {
+        // Signed household records (events, reactions,
+        // locations, watch/TV/game/call-note records) carry
+        // no per-recipient keywraps: every enrolled member
+        // may read them, so their listing is household-wide.
+        // Addressed content (key shares and the like) keeps
+        // the sender/recipient filter.
+        let fetched = if is_broadcast_content_type(content_type) {
+            store.gossip_store_fetch_recent_envelopes_by_type(content_type, 1000)
+        } else {
+            store.gossip_store_fetch_recent_envelopes_for_user(&for_key, 1000)
+        };
+        match fetched {
             Ok(s) => s,
             Err(_) => return Response::json_error(500, "Store error"),
         }
