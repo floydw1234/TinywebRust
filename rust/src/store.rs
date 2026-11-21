@@ -5339,6 +5339,44 @@ impl Store {
         Ok(self.watch_items_list(false)?.into_iter().find(|i| i.media_blob_id == blob_id || i.poster_blob_id == blob_id))
     }
 
+    /// Resolve a live watch item by `item_id` bytes or, when
+    /// `id` is 32 bytes, by media/poster blob id.
+    pub fn watch_item_resolve(&self, id: &[u8]) -> Result<Option<WatchItemRecord>> {
+        self.watch_items_project_pending()?;
+        if let Some(row) = self.watch_item_row(id)? {
+            if !row.deleted {
+                return Ok(Some(row));
+            }
+            return Ok(None);
+        }
+        if id.len() == 32 {
+            if let Some(row) = self.watch_item_by_blob(id)? {
+                return Ok(Some(row));
+            }
+        }
+        Ok(None)
+    }
+
+    /// Drop a live watch item and all held progress rows for it.
+    pub fn watch_item_delete_local(&self, item_id: &[u8]) -> Result<bool> {
+        self.watch_init()?;
+        let Some(row) = self.watch_item_row(item_id)? else {
+            return Ok(false);
+        };
+        if row.deleted {
+            return Ok(false);
+        }
+        self.conn.execute(
+            "DELETE FROM watch_items WHERE item_id = ?",
+            params![item_id],
+        )?;
+        self.conn.execute(
+            "DELETE FROM watch_progress WHERE item_id = ?",
+            params![item_id],
+        )?;
+        Ok(true)
+    }
+
     pub fn watch_progress_apply_version(&self, record: &WatchProgress, envelope_digest: &[u8; GOSSIP_SEEN_DIGEST_SIZE]) -> Result<bool> {
         self.watch_init()?;
         if record.item_id.len() != 16 || record.actor_member_pubkey.len() != PUBKEY_SIZE { return Ok(false); }

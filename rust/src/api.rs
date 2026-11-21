@@ -528,6 +528,8 @@ pub enum Route {
     HouseholdConfig,
     /// `GET /watch/items` — Watch library listing.
     WatchItems,
+    /// `DELETE /watch/items/:id` — remove one library item.
+    WatchItem { item_id: String },
     /// `GET /watch/progress` — own Watch resume progress.
     WatchProgress,
     /// `POST /watch/stream-token` — issue a playback token.
@@ -658,6 +660,13 @@ pub fn route(path: &str) -> Route {
                     };
                 }
             }
+            if let Some(rest) = path.strip_prefix("/watch/items/") {
+                if !rest.is_empty() && !rest.contains('/') {
+                    return Route::WatchItem {
+                        item_id: rest.to_string(),
+                    };
+                }
+            }
             if let Some(rest) = path.strip_prefix("/groups/") {
                 let parts: Vec<&str> = rest.split('/').collect();
                 match parts.as_slice() {
@@ -716,6 +725,7 @@ fn allowed_methods_for(path: &str) -> &'static str {
         "/locations" => "GET, OPTIONS",
         "/household/config" => "GET, POST, OPTIONS",
         "/watch/items" | "/watch/progress" => "GET, OPTIONS",
+        _ if path.starts_with("/watch/items/") => "DELETE, OPTIONS",
         "/watch/stream-token" => "POST, OPTIONS",
         "/calls/signals" => "GET, OPTIONS",
         "/calls/turn-credentials" => "GET, OPTIONS",
@@ -1237,6 +1247,10 @@ pub fn handle_request(state: &ApiState, request: &Request) -> Response {
         },
         Route::WatchItems => match request.method.as_str() {
             "GET" => handle_watch_items(state, request),
+            _ => Response::json_error(405, "Method Not Allowed"),
+        },
+        Route::WatchItem { item_id } => match request.method.as_str() {
+            "DELETE" => handle_watch_item_delete(state, request, &item_id),
             _ => Response::json_error(405, "Method Not Allowed"),
         },
         Route::WatchProgress => match request.method.as_str() {
@@ -4920,6 +4934,86 @@ fn handle_watch_items(state: &ApiState, request: &Request) -> Response {
         }
         Err(_) => { watch_reject("items", "store error"); Response::json_error(500, "Store error") }
     }
+}
+
+/// `DELETE /watch/items/:id` — remove a library item by item id
+/// or media/poster blob id (hex). Parent-only; drops read-table
+/// rows and deletes on-disk blob bytes when present.
+fn handle_watch_item_delete(state: &ApiState, request: &Request, id_hex: &str) -> Response {
+    let requester = match authenticate_enrolled(state, request, "watch delete") {
+        Ok(k) => k,
+        Err(r) => return r,
+    };
+    let is_parent = {
+        let store = state.store.lock().unwrap();
+        store.is_household_parent(&requester).unwrap_or(false)
+    };
+    if !is_parent {
+        watch_reject(
+            "delete",
+            &format!("{} is not a household parent", hex_encode(&requester)),
+        );
+        return Response::json_error(403, "Only a parent may delete a watch item");
+    }
+    let Some(id_bytes) = hex_decode(id_hex).filter(|b| b.len() == 16 || b.len() == 32) else {
+        watch_reject("delete", "id is not 16 or 32 bytes of hex");
+        return Response::json_error(400, "Invalid watch item id");
+    };
+    let item = {
+        let store = state.store.lock().unwrap();
+        match store.watch_item_resolve(&id_bytes) {
+            Ok(v) => v,
+            Err(_) => {
+                watch_reject("delete", "store error");
+                return Response::json_error(500, "Store error");
+            }
+        }
+    };
+    let Some(item) = item else {
+        watch_reject(
+            "delete",
+            &format!("no live watch item for id {}", id_hex),
+        );
+        return Response::json_error(404, "Watch item not found");
+    };
+    let item_id = item.item_id.clone();
+    let media = item.media_blob_id.clone();
+    let poster = item.poster_blob_id.clone();
+    let deleted = {
+        let store = state.store.lock().unwrap();
+        match store.watch_item_delete_local(&item_id) {
+            Ok(v) => v,
+            Err(_) => {
+                watch_reject("delete", "store error");
+                return Response::json_error(500, "Store error");
+            }
+        }
+    };
+    if !deleted {
+        watch_reject(
+            "delete",
+            &format!("no live watch item for id {}", id_hex),
+        );
+        return Response::json_error(404, "Watch item not found");
+    }
+    if media.len() == 32 {
+        let mut media_id = [0u8; 32];
+        media_id.copy_from_slice(&media);
+        let _ = crate::blobs::blob_delete_bytes(&state.blob_dir, &media_id);
+    }
+    if poster.len() == 32 {
+        let mut poster_id = [0u8; 32];
+        poster_id.copy_from_slice(&poster);
+        let _ = crate::blobs::blob_delete_bytes(&state.blob_dir, &poster_id);
+    }
+    Response::json(
+        200,
+        json!({
+            "deleted": true,
+            "item_id": hex_encode(&item_id),
+        })
+        .to_string(),
+    )
 }
 
 /// `GET /watch/progress` — ONLY the authenticated member's
@@ -11525,6 +11619,59 @@ mod tests {
         assert_eq!(recent.status, 200);
         let recent_body: serde_json::Value = serde_json::from_slice(&recent.body).unwrap();
         assert_eq!(recent_body["count"], 1);
+        let _ = std::fs::remove_dir_all(&state.blob_dir);
+    }
+
+    #[test]
+    fn watch_item_delete_parent_only_and_removes_blobs() {
+        let (state, parent, child) = blob_state("watch-delete");
+        let now = now_epoch();
+        let file = b"family movie bytes";
+        let blob_hex = seed_watch_item(&state, &parent, file.to_vec(), now);
+        let item_hex = hex_encode(&[7u8; 16]);
+        assert_eq!(
+            route(&format!("/watch/items/{item_hex}")),
+            Route::WatchItem {
+                item_id: item_hex.clone()
+            }
+        );
+        let items_before = handle_request(&state, &signed_get(&parent, "/watch/items", ""));
+        assert_eq!(items_before.status, 200);
+        let listed: serde_json::Value = serde_json::from_slice(&items_before.body).unwrap();
+        assert_eq!(listed["count"], 1);
+        assert!(crate::blobs::blob_has_bytes(&state.blob_dir, &hex_decode(&blob_hex).unwrap()));
+        let del_child = signed_request(
+            &child.signing,
+            &child.member_pk,
+            "DELETE",
+            &format!("/watch/items/{item_hex}"),
+            "",
+            now_epoch(),
+        );
+        assert_eq!(handle_request(&state, &del_child).status, 403);
+        let del_parent = signed_request(
+            &parent.signing,
+            &parent.member_pk,
+            "DELETE",
+            &format!("/watch/items/{item_hex}"),
+            "",
+            now_epoch(),
+        );
+        assert_eq!(handle_request(&state, &del_parent).status, 200);
+        let items_after = handle_request(&state, &signed_get(&parent, "/watch/items", ""));
+        let after: serde_json::Value = serde_json::from_slice(&items_after.body).unwrap();
+        assert_eq!(after["count"], 0);
+        assert!(!crate::blobs::blob_has_bytes(&state.blob_dir, &hex_decode(&blob_hex).unwrap()));
+        let missing_id = hex_encode(&[0xdeu8; 16]);
+        let del_missing = signed_request(
+            &parent.signing,
+            &parent.member_pk,
+            "DELETE",
+            &format!("/watch/items/{missing_id}"),
+            "",
+            now_epoch(),
+        );
+        assert_eq!(handle_request(&state, &del_missing).status, 404);
         let _ = std::fs::remove_dir_all(&state.blob_dir);
     }
 
