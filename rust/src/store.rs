@@ -1661,15 +1661,165 @@ impl Store {
         Ok(out)
     }
 
+    /// Whether a gossip content type's sync fingerprint slice
+    /// is the set of currently held versions (projection) rather
+    /// than every envelope row in `gossip_envelopes`.
+    pub fn gossip_store_uses_projection_for_sync(content_type: u32) -> bool {
+        matches!(
+            content_type,
+            crate::events::CONTENT_CALENDAR_EVENT
+                | crate::reactions::CONTENT_MESSAGE_REACTION
+                | crate::locations::CONTENT_MEMBER_LOCATION
+                | crate::blobs::CONTENT_BLOB_ANNOUNCEMENT
+                | crate::watch::CONTENT_WATCH_LIBRARY_ITEM
+                | crate::watch::CONTENT_WATCH_PROGRESS
+                | crate::calls::CONTENT_CALL_SIGNAL
+                | crate::missed::CONTENT_MISSED_CALL_NOTE
+                | crate::games::CONTENT_GAME_RECORD
+                | crate::games::CONTENT_GAME_CHAT
+                | crate::tv::CONTENT_TV_STATE
+                | crate::tv::CONTENT_COUCH_SEAT
+                | crate::tv::CONTENT_COUCH_CHAT
+        )
+    }
+
+    /// Seen digests (serialized-envelope SHA-256) for every
+    /// envelope that counts as a currently held record — the
+    /// same view the read path uses after projections catch up.
+    fn gossip_store_sync_projection_seen_digests(
+        &self,
+    ) -> Result<std::collections::BTreeSet<[u8; 32]>> {
+        let _ = self.events_project_pending();
+        let _ = self.reactions_project_pending();
+        let _ = self.locations_project_pending();
+        let _ = self.blobs_project_pending();
+        let _ = self.watch_items_project_pending();
+        let _ = self.watch_progress_project_pending();
+        let _ = self.call_signals_project_pending();
+        let _ = self.missed_notes_project_pending();
+        let _ = self.game_records_project_pending();
+        let _ = self.game_chats_project_pending();
+        let _ = self.tv_state_project_pending();
+        let _ = self.couch_seats_project_pending();
+        let _ = self.couch_chat_project_pending();
+        let tables = [
+            "events",
+            "reactions",
+            "member_locations",
+            "blobs",
+            "watch_items",
+            "watch_progress",
+            "call_signals",
+            "missed_notes",
+            "game_records",
+            "game_chats",
+            "tv_state",
+            "couch_seats",
+            "couch_chat",
+        ];
+        let mut out = std::collections::BTreeSet::new();
+        for table in tables {
+            for digest in self.envelope_digests_from_table(table)? {
+                out.insert(digest);
+            }
+        }
+        Ok(out)
+    }
+
+    fn envelope_digests_from_table(&self, table: &str) -> Result<Vec<[u8; 32]>> {
+        let sql = format!("SELECT envelope_digest FROM {table}");
+        let mut stmt = self.conn.prepare(&sql)?;
+        let rows = stmt.query_map(params![], |row| {
+            let blob: Vec<u8> = row.get(0)?;
+            if blob.len() != GOSSIP_SEEN_DIGEST_SIZE {
+                return Err(rusqlite::Error::InvalidColumnType(
+                    0,
+                    "envelope_digest".into(),
+                    rusqlite::types::Type::Blob,
+                ));
+            }
+            let mut digest = [0u8; GOSSIP_SEEN_DIGEST_SIZE];
+            digest.copy_from_slice(&blob);
+            Ok(digest)
+        })?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r?);
+        }
+        Ok(out)
+    }
+
+    /// Fold a freshly stored envelope into the read tables, the
+    /// same pass [`crate::api::handle_content_submit`] runs after
+    /// storage (gossip ingest and box sync ingest included).
+    pub fn gossip_ingest_fold_projections(&self, content_type: u32) -> Result<()> {
+        match content_type {
+            crate::events::CONTENT_CALENDAR_EVENT => {
+                self.events_project_pending()?;
+            }
+            crate::reactions::CONTENT_MESSAGE_REACTION => {
+                self.reactions_project_pending()?;
+            }
+            crate::locations::CONTENT_MEMBER_LOCATION => {
+                self.locations_project_pending()?;
+            }
+            crate::blobs::CONTENT_BLOB_ANNOUNCEMENT => {
+                self.blobs_project_pending()?;
+            }
+            crate::watch::CONTENT_WATCH_LIBRARY_ITEM => {
+                self.watch_items_project_pending()?;
+            }
+            crate::watch::CONTENT_WATCH_PROGRESS => {
+                self.watch_progress_project_pending()?;
+            }
+            crate::calls::CONTENT_CALL_SIGNAL => {
+                self.call_signals_project_pending()?;
+            }
+            crate::tv::CONTENT_TV_STATE => {
+                self.tv_state_project_pending()?;
+            }
+            crate::tv::CONTENT_COUCH_SEAT => {
+                self.couch_seats_project_pending()?;
+            }
+            crate::tv::CONTENT_COUCH_CHAT => {
+                self.couch_chat_project_pending()?;
+            }
+            crate::missed::CONTENT_MISSED_CALL_NOTE => {
+                self.missed_notes_project_pending()?;
+            }
+            crate::games::CONTENT_GAME_RECORD => {
+                self.game_records_project_pending()?;
+            }
+            crate::games::CONTENT_GAME_CHAT => {
+                self.game_chats_project_pending()?;
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+
     /// Every stored envelope's signing digest, paired with
     /// its content type — the household sync fingerprint's
-    /// raw material (see `crate::sync`).
+    /// raw material (see `crate::sync`). For versioned record
+    /// types this is only the digest of each currently held
+    /// version (matching the read projections), not every
+    /// superseded row still present in `gossip_envelopes`.
     pub fn gossip_store_envelope_digests(&self) -> Result<Vec<(u32, [u8; 32])>> {
-        Ok(self
-            .gossip_store_envelopes_with_digests()?
-            .into_iter()
-            .map(|(ct, digest, _)| (ct, digest))
-            .collect())
+        let current_seen = self.gossip_store_sync_projection_seen_digests()?;
+        let mut out = Vec::new();
+        for (ct, signing_digest, env) in self.gossip_store_envelopes_with_digests()? {
+            if ct == crate::gossip::CONTENT_NODE_REGISTRATION {
+                continue;
+            }
+            if Self::gossip_store_uses_projection_for_sync(ct) {
+                let seen = location_store_compute_digest_envelope(&env);
+                if !current_seen.contains(&seen) {
+                    continue;
+                }
+            }
+            out.push((ct, signing_digest));
+        }
+        Ok(out)
     }
 
     /// The stored envelopes whose signing digests are in

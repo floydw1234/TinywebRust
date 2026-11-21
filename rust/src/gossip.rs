@@ -63,7 +63,9 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use prost::Message as _;
 
 use crate::discovery::{DiscoveryError, Peer, PeerSink};
-use crate::proto::{EmergencyAlert, Envelope, Message, NodeRegistration};
+use crate::proto::{
+    CalendarEvent, EmergencyAlert, Envelope, GameChat, GameRecord, Message, NodeRegistration,
+};
 use crate::store::{self, Store, GOSSIP_SEEN_DIGEST_SIZE};
 use crate::validation::{
     self, GossipValidationConfig, GossipValidationError, MessageValidationError,
@@ -187,6 +189,32 @@ fn source_label(source: Option<SocketAddr>) -> String {
     source
         .map(|s| s.to_string())
         .unwrap_or_else(|| "local".to_string())
+}
+
+/// Best-effort record id for ingest dispatch log lines.
+fn gossip_ingest_record_id_hint(envelope: &Envelope) -> String {
+    use prost::Message as _;
+    let Some(header) = envelope.header.as_ref() else {
+        return "none".into();
+    };
+    match header.content_type {
+        crate::events::CONTENT_CALENDAR_EVENT => {
+            CalendarEvent::decode(envelope.payload_ciphertext.as_slice())
+                .map(|e| hex(&e.event_id))
+                .unwrap_or_else(|_| "?".into())
+        }
+        crate::games::CONTENT_GAME_RECORD => {
+            GameRecord::decode(envelope.payload_ciphertext.as_slice())
+                .map(|r| format!("game={} seq={}", hex(&r.game_id), r.seq))
+                .unwrap_or_else(|_| "?".into())
+        }
+        crate::games::CONTENT_GAME_CHAT => {
+            GameChat::decode(envelope.payload_ciphertext.as_slice())
+                .map(|c| format!("game={} chat={}", hex(&c.game_id), hex(&c.chat_id)))
+                .unwrap_or_else(|_| "?".into())
+        }
+        _ => hex(&validation::compute_envelope_signing_digest(envelope).unwrap_or([0u8; 32])),
+    }
 }
 
 /// One peer-list entry (C `GossipPeer`). Times are epoch seconds
@@ -1172,9 +1200,28 @@ impl IngestPipeline {
             self.handle_node_announcement(envelope, source);
         }
 
-        // 7. Dispatch to content-specific handlers; C logs a
-        // dispatch failure and continues anyway.
-        let _ = self.dispatcher.dispatch(envelope);
+        // 7. Fold into read-table projections (the API submit
+        // path does the same after storage) and run the C
+        // content dispatcher; failures are logged, never silent.
+        {
+            let store = self.store.lock().unwrap();
+            if let Err(e) = store.gossip_ingest_fold_projections(header.content_type) {
+                eprintln!(
+                    "gossip ingest: projection dispatch failed content_type={} ({}) record_id={}: {e}",
+                    header.content_type,
+                    envelope_content_type_name(header.content_type),
+                    gossip_ingest_record_id_hint(envelope),
+                );
+            }
+        }
+        if let Err(e) = self.dispatcher.dispatch(envelope) {
+            eprintln!(
+                "gossip ingest: handler dispatch failed content_type={} ({}) record_id={}: {e}",
+                header.content_type,
+                envelope_content_type_name(header.content_type),
+                gossip_ingest_record_id_hint(envelope),
+            );
+        }
 
         // 8. Rebroadcast to other peers; failure is non-fatal.
         let _ = shared_send_envelope(&self.shared, envelope, source);
@@ -1699,5 +1746,116 @@ mod tests {
             "expected Validation, got {err}"
         );
         assert_eq!(stored_envelope_count(&store), 1);
+    }
+
+    /// Sync ingest (source `None`) must fold signed household
+    /// records into the same read tables the API submit path
+    /// updates — not only store them in `gossip_envelopes`.
+    #[test]
+    fn sync_ingest_folds_event_game_and_chat_into_read_tables() {
+        use crate::events::{build_event_envelope, EVENT_ID_SIZE};
+        use crate::games::{build_game_chat_envelope, build_game_record_envelope};
+        use crate::keystore::MemberKeystore;
+        use crate::proto::{CalendarEvent, GameChat, GameRecord};
+
+        fn make_member(store: &Store, name: &str) -> MemberKeystore {
+            let mut ks = MemberKeystore::new();
+            ks.generate_member_key().unwrap();
+            let device_pk = ks.add_device_key("phone").unwrap();
+            let member_pk = ks.member_public_key().unwrap();
+            let now = 1_700_000_000;
+            let cert = crate::identity::issue_device_certificate(&ks, "phone", now, 0).unwrap();
+            store.user_register(&member_pk, name).unwrap();
+            store.device_add(&cert, now).unwrap();
+            let _ = device_pk;
+            ks
+        }
+
+        let store = test_store();
+        let (alice, alice_device) = {
+            let guard = store.lock().unwrap();
+            let mut ks = MemberKeystore::new();
+            ks.generate_member_key().unwrap();
+            let device_pk = ks.add_device_key("phone").unwrap();
+            let member_pk = ks.member_public_key().unwrap();
+            let now = now_epoch();
+            let cert = crate::identity::issue_device_certificate(&ks, "phone", now, 0).unwrap();
+            guard.user_register(&member_pk, "Alice").unwrap();
+            guard.device_add(&cert, now).unwrap();
+            (ks, device_pk)
+        };
+        let bob = {
+            let guard = store.lock().unwrap();
+            make_member(&guard, "Bob")
+        };
+        trust_sender(&store, &alice_device);
+
+        let now = now_epoch();
+        let event = CalendarEvent {
+            event_id: vec![0xE5; EVENT_ID_SIZE],
+            title: "Synced picnic".to_string(),
+            notes: String::new(),
+            location: String::new(),
+            start_unix: now.saturating_add(3_600) as i64,
+            end_unix: now.saturating_add(7_200) as i64,
+            timezone: "America/Denver".to_string(),
+            all_day: false,
+            rrule: String::new(),
+            created_by: Vec::new(),
+            actor_member_pubkey: Vec::new(),
+            actor_device_pubkey: Vec::new(),
+            created_at: now,
+            updated_at: now,
+            deleted: false,
+            signature: Vec::new(),
+        };
+        let event_env = build_event_envelope(&alice, "phone", &event).unwrap();
+
+        let setout = GameRecord {
+            game_id: vec![7u8; 16],
+            seq: 0,
+            kind: "setout".to_string(),
+            game_kind: "checkers".to_string(),
+            actor_member_pubkey: Vec::new(),
+            actor_device_pubkey: Vec::new(),
+            players: vec![
+                alice.member_public_key().unwrap().to_vec(),
+                bob.member_public_key().unwrap().to_vec(),
+            ],
+            payload: Vec::new(),
+            created_at: now.saturating_add(1),
+            signature: Vec::new(),
+        };
+        let game_env = build_game_record_envelope(&alice, "phone", &setout).unwrap();
+
+        let chat = GameChat {
+            game_id: vec![7u8; 16],
+            chat_id: vec![3u8; 16],
+            actor_member_pubkey: Vec::new(),
+            actor_device_pubkey: Vec::new(),
+            created_at: now.saturating_add(2),
+            text: "synced line".to_string(),
+            signature: Vec::new(),
+        };
+        let chat_env = build_game_chat_envelope(&alice, "phone", &chat).unwrap();
+
+        let mut service = GossipService::new(0, None, None);
+        let pipeline = service.attach_ingest(store.clone(), test_config(), None);
+
+        pipeline.ingest_envelope(&event_env, None).unwrap();
+        pipeline.ingest_envelope(&game_env, None).unwrap();
+        pipeline.ingest_envelope(&chat_env, None).unwrap();
+
+        let guard = store.lock().unwrap();
+        let from = now as i64;
+        let to = now.saturating_add(86_400) as i64;
+        let events = guard.events_list_range(from, to, false).unwrap();
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].title, "Synced picnic");
+        assert_eq!(guard.game_records_all().unwrap().len(), 1);
+        assert_eq!(guard.game_setout(&[7u8; 16]).unwrap().unwrap().game_kind, "checkers");
+        let chats = guard.game_chats_for_game(&[7u8; 16], 0).unwrap();
+        assert_eq!(chats.len(), 1);
+        assert_eq!(chats[0].text, "synced line");
     }
 }
