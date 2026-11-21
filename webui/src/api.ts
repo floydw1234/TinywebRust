@@ -676,6 +676,12 @@ export async function getWatchItems(): Promise<WatchItem[]> {
   return (r.json?.items || []) as WatchItem[]
 }
 
+/** DELETE /watch/items/:id — remove a library item (parents only; id is item or media blob hex). */
+export async function deleteWatchItem(idHex: string): Promise<void> {
+  const r = await rawFetch('DELETE', `/watch/items/${encodeURIComponent(idHex)}`, { signed: true })
+  throwIfError(r, 'Failed to remove library item')
+}
+
 /** GET /watch/progress — only the authenticated member's own rows. */
 export async function getWatchProgress(): Promise<WatchProgressRow[]> {
   const r = await rawFetch('GET', '/watch/progress', { signed: true })
