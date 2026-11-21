@@ -1,0 +1,282 @@
+//! House intercom: parent-only household announcements.
+//!
+//! A [`HouseAnnouncementRecord`] is signed JSON in the clear as
+//! the payload of a `CONTENT_HOUSE_ANNOUNCEMENT` envelope (179).
+//! The envelope header names the authoring device and carries
+//! `created_at`; the JSON body is `{"text": "..."}`. Append-only
+//! — every box converges on the same announcement stream via
+//! the `house_announcements` projection.
+
+use std::fmt;
+
+use ed25519_dalek::{Signer, SigningKey};
+use serde_json::{json, Value};
+
+use crate::keystore::{self, MemberKeystore};
+use crate::proto::{Envelope, EnvelopeHeader};
+use crate::store::{Store, PUBKEY_SIZE};
+use crate::validation;
+
+/// `CONTENT_HOUSE_ANNOUNCEMENT`. Next free after `CONTENT_LOBBY_SIGNAL` (178).
+pub const CONTENT_HOUSE_ANNOUNCEMENT: u32 = 179;
+
+pub const MAX_TEXT_BYTES: usize = 4_096;
+pub const ANNOUNCEMENTS_LIST_CAP: usize = 20;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HouseAnnouncementRecord {
+    pub text: String,
+    pub created_at: u64,
+    pub actor_member_pubkey: [u8; PUBKEY_SIZE],
+    pub actor_device_pubkey: [u8; PUBKEY_SIZE],
+}
+
+#[derive(Debug)]
+pub enum Error {
+    Keystore(keystore::Error),
+    Store(crate::store::Error),
+    Malformed(String),
+    BadSignature,
+    ActorNotEnrolled(String),
+    NotAuthorized(String),
+}
+
+impl fmt::Display for Error {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Error::Keystore(e) => write!(f, "keystore error: {e}"),
+            Error::Store(e) => write!(f, "store error: {e}"),
+            Error::Malformed(m) => write!(f, "malformed: {m}"),
+            Error::BadSignature => write!(f, "signature does not verify"),
+            Error::ActorNotEnrolled(m) => write!(f, "acting device not enrolled/trusted: {m}"),
+            Error::NotAuthorized(m) => write!(f, "not authorized: {m}"),
+        }
+    }
+}
+
+impl std::error::Error for Error {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Error::Keystore(e) => Some(e),
+            Error::Store(e) => Some(e),
+            _ => None,
+        }
+    }
+}
+
+impl From<keystore::Error> for Error {
+    fn from(e: keystore::Error) -> Self {
+        Error::Keystore(e)
+    }
+}
+impl From<crate::store::Error> for Error {
+    fn from(e: crate::store::Error) -> Self {
+        Error::Store(e)
+    }
+}
+
+pub type Result<T> = std::result::Result<T, Error>;
+
+fn malformed(msg: &str) -> Error {
+    Error::Malformed(msg.to_string())
+}
+
+fn hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+fn device_signing(actor: &MemberKeystore, label: &str) -> Result<SigningKey> {
+    let ks = actor
+        .device_keystore(label)
+        .ok_or_else(|| malformed(&format!("no device key labelled {label:?}")))?;
+    let secret = ks.get_private_key()?;
+    SigningKey::from_keypair_bytes(&secret)
+        .map_err(|e| malformed(&format!("device secret invalid: {e}")))
+}
+
+fn sign_digest_with(signing: &SigningKey, digest: &[u8; 32]) -> [u8; 64] {
+    signing.sign(digest).to_bytes()
+}
+
+pub fn house_announcement_payload_json(text: &str) -> Vec<u8> {
+    json!({ "text": text }).to_string().into_bytes()
+}
+
+pub fn parse_house_announcement_payload(payload: &[u8]) -> Result<String> {
+    let v: Value = serde_json::from_slice(payload)
+        .map_err(|e| malformed(&format!("announcement payload is not JSON: {e}")))?;
+    let text = v
+        .get("text")
+        .and_then(|x| x.as_str())
+        .ok_or_else(|| malformed("announcement missing text field"))?;
+    if text.is_empty() || text.len() > MAX_TEXT_BYTES {
+        return Err(malformed("announcement text is empty or too long"));
+    }
+    if v.as_object().map(|o| o.len()).unwrap_or(0) != 1 {
+        return Err(malformed("announcement payload must contain only text"));
+    }
+    Ok(text.to_string())
+}
+
+/// Build one signed house-announcement envelope.
+pub fn build_house_announcement_envelope(
+    actor: &MemberKeystore,
+    device_label: &str,
+    text: &str,
+    created_at: u64,
+) -> Result<Envelope> {
+    let actor_member_pubkey = actor.member_public_key()?;
+    let device_signing = device_signing(actor, device_label)?;
+    build_house_announcement_envelope_with_keys(
+        &actor_member_pubkey,
+        &device_signing,
+        text,
+        created_at,
+    )
+}
+
+pub fn build_house_announcement_envelope_with_keys(
+    _actor_member_pubkey: &[u8; PUBKEY_SIZE],
+    device_signing: &SigningKey,
+    text: &str,
+    created_at: u64,
+) -> Result<Envelope> {
+    if text.is_empty() || text.len() > MAX_TEXT_BYTES {
+        return Err(malformed("announcement text is empty or too long"));
+    }
+    let actor_device_pubkey = device_signing.verifying_key().to_bytes();
+    let payload = house_announcement_payload_json(text);
+    let mut envelope = Envelope {
+        header: Some(EnvelopeHeader {
+            version: 1,
+            content_type: CONTENT_HOUSE_ANNOUNCEMENT,
+            schema_version: 1,
+            timestamp: created_at,
+            sender_pubkey: actor_device_pubkey.to_vec(),
+            recipients_pubkey: Vec::new(),
+            group_id: Vec::new(),
+        }),
+        payload_nonce: vec![0u8; 24],
+        ephemeral_pubkey: actor_device_pubkey.to_vec(),
+        payload_ciphertext: payload,
+        keywraps: Vec::new(),
+        signature: Vec::new(),
+    };
+    let envelope_digest = validation::compute_envelope_signing_digest(&envelope)
+        .ok_or_else(|| malformed("envelope signing digest cannot be computed"))?;
+    envelope.signature = sign_digest_with(device_signing, &envelope_digest).to_vec();
+    Ok(envelope)
+}
+
+pub fn verify_house_announcement_envelope(
+    store: &Store,
+    envelope: &Envelope,
+    now: u64,
+) -> Result<HouseAnnouncementRecord> {
+    match verify_house_announcement_envelope_inner(store, envelope, now) {
+        Ok(record) => Ok(record),
+        Err(e) => {
+            let sender = envelope
+                .header
+                .as_ref()
+                .map(|h| hex(&h.sender_pubkey))
+                .unwrap_or_else(|| "none".to_string());
+            eprintln!("intercom: rejected announcement sender={sender}: {e}");
+            Err(e)
+        }
+    }
+}
+
+fn verify_house_announcement_envelope_inner(
+    store: &Store,
+    envelope: &Envelope,
+    now: u64,
+) -> Result<HouseAnnouncementRecord> {
+    let header = envelope
+        .header
+        .as_ref()
+        .ok_or_else(|| malformed("announcement envelope has no header"))?;
+    if header.content_type != CONTENT_HOUSE_ANNOUNCEMENT {
+        return Err(malformed("content type is not a house announcement"));
+    }
+    let text = parse_house_announcement_payload(&envelope.payload_ciphertext)?;
+    let actor_device = <[u8; PUBKEY_SIZE]>::try_from(header.sender_pubkey.as_slice())
+        .map_err(|_| malformed("header sender is not 32 bytes"))?;
+    if !header.recipients_pubkey.is_empty() || !header.group_id.is_empty() {
+        return Err(malformed(
+            "announcement envelope must not name recipients or a group",
+        ));
+    }
+    if !envelope.keywraps.is_empty() {
+        return Err(malformed("announcement envelope must not carry key wraps"));
+    }
+    if !validation::verify_envelope_signature(envelope) {
+        return Err(Error::BadSignature);
+    }
+    let Some(actor_member) = store.member_for_device_pubkey(&actor_device)? else {
+        return Err(Error::ActorNotEnrolled(format!(
+            "device={} is not enrolled",
+            hex(&actor_device)
+        )));
+    };
+    if !store.device_is_trusted(&actor_member, &actor_device, now)? {
+        return Err(Error::ActorNotEnrolled(format!(
+            "member={} device={}",
+            hex(&actor_member),
+            hex(&actor_device)
+        )));
+    }
+    if !store.is_household_parent(&actor_member)? {
+        return Err(Error::NotAuthorized(format!(
+            "member={} is not a household parent",
+            hex(&actor_member)
+        )));
+    }
+    Ok(HouseAnnouncementRecord {
+        text,
+        created_at: header.timestamp,
+        actor_member_pubkey: actor_member,
+        actor_device_pubkey: actor_device,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::keystore::MemberKeystore;
+
+    fn make_parent(store: &Store, name: &str) -> MemberKeystore {
+        let mut ks = MemberKeystore::new();
+        ks.generate_member_key().unwrap();
+        ks.add_device_key("phone").unwrap();
+        let member_pk = ks.member_public_key().unwrap();
+        let now = 1_700_000_000;
+        let cert = crate::identity::issue_device_certificate(&ks, "phone", now, 0).unwrap();
+        store.user_register(&member_pk, name).unwrap();
+        store.device_add(&cert, now).unwrap();
+        ks
+    }
+
+    fn test_store() -> Store {
+        let store = Store::open_in_memory().unwrap();
+        store.init_schema().unwrap();
+        store
+    }
+
+    #[test]
+    fn parent_announcement_verifies_and_folds() {
+        let store = test_store();
+        let parent = make_parent(&store, "Parent");
+        let env = build_house_announcement_envelope(&parent, "phone", "Quiet hour", 1_700_000_100).unwrap();
+        let record = verify_house_announcement_envelope(&store, &env, 1_700_000_200).unwrap();
+        assert_eq!(record.text, "Quiet hour");
+        store.gossip_store_save_envelope(&env, 1_700_000_300).unwrap();
+        let applied = store.house_announcements_project_pending().unwrap();
+        assert_eq!(applied, 1);
+        let rows = store
+            .house_announcements_list(ANNOUNCEMENTS_LIST_CAP)
+            .unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].text, "Quiet hour");
+    }
+}
