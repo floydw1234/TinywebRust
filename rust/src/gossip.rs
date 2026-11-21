@@ -327,6 +327,7 @@ pub fn envelope_content_type_name(content_type: u32) -> &'static str {
         159 => "SharedAlbumCreate",
         160 => "MediaAddToAlbumRequest",
         162 => "CalendarEvent",
+        180 => "EventRsvp",
         163 => "MessageReaction",
         164 => "MemberLocation",
         165 => "BlobAnnouncement",
@@ -1194,6 +1195,12 @@ impl IngestPipeline {
             let store = self.store.lock().unwrap();
             crate::intercom::verify_house_announcement_envelope(&store, envelope, now_epoch())
                 .map_err(|e| Error::Validation(format!("house announcement rejected: {e}")))?;
+        }
+
+        if header.content_type == crate::rsvp::CONTENT_EVENT_RSVP {
+            let store = self.store.lock().unwrap();
+            crate::rsvp::verify_event_rsvp_envelope(&store, envelope, now_epoch())
+                .map_err(|e| Error::Validation(format!("event rsvp rejected: {e}")))?;
         }
 
         // 3. Deduplication: SHA-256 of the serialized envelope.

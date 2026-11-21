@@ -558,6 +558,8 @@ pub enum Route {
     GameChat,
     /// `GET /photo-comments` — comments on one photo blob.
     PhotoComments,
+    /// `GET /events/rsvps` — RSVPs for one calendar event.
+    EventRsvps,
     /// `GET /lobby/presence` — who is in a voice lobby room.
     LobbyPresence,
     /// `GET /lobby/signals` — pending lobby mesh signals.
@@ -633,6 +635,7 @@ pub fn route(path: &str) -> Route {
         "/games" => Route::Games,
         "/game-chat" => Route::GameChat,
         "/photo-comments" => Route::PhotoComments,
+        "/events/rsvps" => Route::EventRsvps,
         "/lobby/presence" => Route::LobbyPresence,
         "/lobby/signals" => Route::LobbySignals,
         "/announcements" => Route::Announcements,
@@ -732,8 +735,8 @@ fn allowed_methods_for(path: &str) -> &'static str {
         "/calls/stats" => "POST, OPTIONS",
         "/watch/tv" | "/watch/couch" | "/watch/chat" => "GET, OPTIONS",
         "/missed-notes" => "GET, OPTIONS",
-        "/games" | "/game-chat" | "/photo-comments" | "/lobby/presence" | "/lobby/signals"
-        | "/announcements" => {
+        "/games" | "/game-chat" | "/photo-comments" | "/events/rsvps" | "/lobby/presence"
+        | "/lobby/signals" | "/announcements" => {
             "GET, OPTIONS"
         }
         "/sync/fingerprint" => "GET, OPTIONS",
@@ -1307,6 +1310,10 @@ pub fn handle_request(state: &ApiState, request: &Request) -> Response {
         },
         Route::PhotoComments => match request.method.as_str() {
             "GET" => handle_photo_comments(state, request),
+            _ => Response::json_error(405, "Method Not Allowed"),
+        },
+        Route::EventRsvps => match request.method.as_str() {
+            "GET" => handle_event_rsvps(state, request),
             _ => Response::json_error(405, "Method Not Allowed"),
         },
         Route::LobbyPresence => match request.method.as_str() {
@@ -3860,6 +3867,7 @@ fn handle_content_submit(state: &ApiState, request: &Request) -> Response {
     let mut lobby_presence_submit: Option<crate::lobby::LobbyPresenceRecord> = None;
     let mut lobby_signal_submit: Option<crate::lobby::LobbySignalRecord> = None;
     let mut house_announcement_submit: Option<crate::intercom::HouseAnnouncementRecord> = None;
+    let mut event_rsvp_submit: Option<crate::rsvp::EventRsvpRecord> = None;
     let share_audit: Option<(GroupKeyShare, [u8; PUBKEY_SIZE], [u8; PUBKEY_SIZE], [u8; PUBKEY_SIZE], [u8; PUBKEY_SIZE])> = {
         let store = state.store.lock().unwrap();
         match content_type {
@@ -4375,6 +4383,28 @@ fn handle_content_submit(state: &ApiState, request: &Request) -> Response {
                 house_announcement_submit = Some(announcement);
                 None
             }
+            crate::rsvp::CONTENT_EVENT_RSVP => {
+                let rsvp =
+                    match crate::rsvp::verify_event_rsvp_envelope(&store, &envelope, now) {
+                        Ok(r) => r,
+                        Err(e) => {
+                            content_reject("submit event rsvp", &format!("event rsvp rejected: {e}"));
+                            return Response::json_error(
+                                403,
+                                &format!("Event RSVP rejected: {e}"),
+                            );
+                        }
+                    };
+                if rsvp.actor_member_pubkey != requester.as_slice() {
+                    content_reject("submit event rsvp", "rsvp actor is not the requester");
+                    return Response::json_error(
+                        403,
+                        "Event RSVP actor must be the requesting member",
+                    );
+                }
+                event_rsvp_submit = Some(rsvp);
+                None
+            }
             other => {
                 content_reject(
                     "submit",
@@ -4486,6 +4516,9 @@ fn handle_content_submit(state: &ApiState, request: &Request) -> Response {
         }
         if house_announcement_submit.is_some() {
             let _ = store.house_announcements_project_pending();
+        }
+        if event_rsvp_submit.is_some() {
+            let _ = store.event_rsvps_project_pending();
         }
     }
     // Push wake-up: an accepted INVITE wakes the addressee's
@@ -5589,6 +5622,10 @@ fn photowall_reject(context: &str, reason: &str) {
     eprintln!("api photo-comments: rejected {context}: {reason}");
 }
 
+fn rsvp_reject(context: &str, reason: &str) {
+    eprintln!("api events/rsvps: rejected {context}: {reason}");
+}
+
 fn lobby_reject(context: &str, reason: &str) {
     eprintln!("api lobby: rejected {context}: {reason}");
 }
@@ -5629,6 +5666,54 @@ fn handle_announcements(state: &ApiState, request: &Request) -> Response {
         }
         Err(_) => {
             intercom_reject("list", "store error");
+            Response::json_error(500, "Store error")
+        }
+    }
+}
+
+/// `GET /events/rsvps?event=<hex>` — latest RSVP per member for
+/// one calendar event. Any enrolled member may read; members
+/// with no RSVP are omitted.
+fn handle_event_rsvps(state: &ApiState, request: &Request) -> Response {
+    if let Err(r) = authenticate_enrolled(state, request, "event rsvps") {
+        return r;
+    }
+    let Some(event_hex) = request.query_var("event") else {
+        rsvp_reject("list", "missing event query variable");
+        return Response::json_error(400, "Missing event");
+    };
+    if event_hex.len() != crate::events::EVENT_ID_SIZE * 2
+        || !event_hex.chars().all(|c| c.is_ascii_hexdigit())
+    {
+        rsvp_reject("list", "invalid event query variable");
+        return Response::json_error(400, "Invalid event");
+    }
+    let mut event_id = [0u8; crate::events::EVENT_ID_SIZE];
+    for i in 0..crate::events::EVENT_ID_SIZE {
+        event_id[i] = u8::from_str_radix(&event_hex[i * 2..i * 2 + 2], 16).unwrap_or(0);
+    }
+    match state.store.lock().unwrap().event_rsvps_for_event(&event_id) {
+        Ok(rows) => {
+            let rsvps: Vec<serde_json::Value> = rows
+                .iter()
+                .map(|r| {
+                    json!({
+                        "event": hex_encode(&r.event_id),
+                        "status": r.status,
+                        "member_pubkey": hex_encode(&r.actor_member_pubkey),
+                        "device_pubkey": hex_encode(&r.actor_device_pubkey),
+                        "updated_at": r.updated_at,
+                    })
+                })
+                .collect();
+            let count = rsvps.len();
+            Response::json(
+                200,
+                json!({ "rsvps": rsvps, "count": count }).to_string(),
+            )
+        }
+        Err(_) => {
+            rsvp_reject("list", "store error");
             Response::json_error(500, "Store error")
         }
     }
@@ -6820,6 +6905,7 @@ fn is_broadcast_content_type(content_type: u32) -> bool {
             | crate::games::CONTENT_GAME_CHAT
             | crate::photocomments::CONTENT_PHOTO_COMMENT
             | crate::intercom::CONTENT_HOUSE_ANNOUNCEMENT
+            | crate::rsvp::CONTENT_EVENT_RSVP
     )
 }
 
@@ -11584,6 +11670,47 @@ mod tests {
         assert_eq!(crate::watch::CONTENT_WATCH_PROGRESS, 167);
         assert_eq!(route("/watch/items"), Route::WatchItems);
         assert_eq!(route("/watch/progress"), Route::WatchProgress);
+    }
+
+    #[test]
+    fn event_rsvps_submit_list_broadcast_and_flip() {
+        assert_eq!(crate::rsvp::CONTENT_EVENT_RSVP, 180);
+        assert_eq!(route("/events/rsvps"), Route::EventRsvps);
+        let (state, _parent, child) = blob_state("event-rsvps");
+        let event = [0xABu8; crate::events::EVENT_ID_SIZE];
+        let event_hex = hex_encode(&event);
+        let base = now_epoch();
+        let yes = crate::rsvp::build_event_rsvp_envelope(
+            &child.ks,
+            "phone",
+            event,
+            "yes",
+            base,
+        )
+        .unwrap();
+        assert_eq!(submit_content(&state, &child, &yes).status, 202);
+        let no = crate::rsvp::build_event_rsvp_envelope(
+            &child.ks,
+            "phone",
+            event,
+            "no",
+            base + 1,
+        )
+        .unwrap();
+        assert_eq!(submit_content(&state, &child, &no).status, 202);
+        let query = format!("event={event_hex}");
+        let resp = handle_request(&state, &signed_get(&child, "/events/rsvps", &query));
+        assert_eq!(resp.status, 200);
+        let body: serde_json::Value = serde_json::from_slice(&resp.body).unwrap();
+        assert_eq!(body["count"], 1);
+        assert_eq!(body["rsvps"][0]["status"], "no");
+        let (status, recent) = fetch_content(&state, &child, &child.member_pk, 180);
+        assert_eq!(status, 200);
+        assert_eq!(recent["count"], 2);
+        let mut bad = yes.clone();
+        bad.payload_ciphertext = br#"{"event":"zz","status":"yes"}"#.to_vec();
+        assert_eq!(submit_content(&state, &child, &bad).status, 400);
+        let _ = std::fs::remove_dir_all(&state.blob_dir);
     }
 
     #[test]

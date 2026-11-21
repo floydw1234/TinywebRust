@@ -35,6 +35,7 @@ pub mod photocomments;
 pub mod proto;
 pub mod push;
 pub mod reactions;
+pub mod rsvp;
 pub mod sessions;
 pub mod store;
 pub mod sync;
