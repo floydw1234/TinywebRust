@@ -731,6 +731,20 @@ pub struct GameChatRow {
     pub payload: Vec<u8>,
 }
 
+/// One row of the `photo_comments` projection.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PhotoCommentRow {
+    pub photo_blob_id: Vec<u8>,
+    pub comment_id: Vec<u8>,
+    pub text: String,
+    pub created_at: u64,
+    pub actor_member_pubkey: Vec<u8>,
+    pub actor_device_pubkey: Vec<u8>,
+    pub envelope_id: i64,
+    pub envelope_digest: [u8; GOSSIP_SEEN_DIGEST_SIZE],
+    pub payload: Vec<u8>,
+}
+
 /// One row of the `watch_progress` projection: the newest
 /// held version of one member's progress on one item.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1158,7 +1172,9 @@ const CREATE_IDX_GAME_RECORDS_GAME: &str = "CREATE INDEX IF NOT EXISTS idx_game_
 const CREATE_GAME_CHATS: &str = "CREATE TABLE IF NOT EXISTS game_chats ( id INTEGER PRIMARY KEY AUTOINCREMENT, game_id BLOB NOT NULL, chat_id BLOB NOT NULL, text TEXT NOT NULL DEFAULT '', created_at INTEGER NOT NULL DEFAULT 0, actor_member_pubkey BLOB NOT NULL, actor_device_pubkey BLOB NOT NULL, envelope_digest BLOB NOT NULL, payload BLOB NOT NULL);";
 const CREATE_GAME_CHATS_META: &str = "CREATE TABLE IF NOT EXISTS game_chats_meta ( key TEXT PRIMARY KEY, value INTEGER NOT NULL);";
 const CREATE_IDX_GAME_CHATS_GAME: &str = "CREATE INDEX IF NOT EXISTS idx_game_chats_game ON game_chats(game_id, created_at, chat_id);";
-
+const CREATE_PHOTO_COMMENTS: &str = "CREATE TABLE IF NOT EXISTS photo_comments ( id INTEGER PRIMARY KEY AUTOINCREMENT, photo_blob_id BLOB NOT NULL, comment_id BLOB NOT NULL, text TEXT NOT NULL DEFAULT '', created_at INTEGER NOT NULL DEFAULT 0, actor_member_pubkey BLOB NOT NULL, actor_device_pubkey BLOB NOT NULL, envelope_id INTEGER NOT NULL DEFAULT 0, envelope_digest BLOB NOT NULL, payload BLOB NOT NULL);";
+const CREATE_PHOTO_COMMENTS_META: &str = "CREATE TABLE IF NOT EXISTS photo_comments_meta ( key TEXT PRIMARY KEY, value INTEGER NOT NULL);";
+const CREATE_IDX_PHOTO_COMMENTS: &str = "CREATE INDEX IF NOT EXISTS idx_photo_comments_photo ON photo_comments(photo_blob_id, envelope_id);";
 /// The base Apps enabled by default (Phase D1
 /// `GET /household/config`): every base App on. A parent
 /// replaces the list with `Store::household_set_enabled_apps`.
@@ -1677,6 +1693,7 @@ impl Store {
                 | crate::missed::CONTENT_MISSED_CALL_NOTE
                 | crate::games::CONTENT_GAME_RECORD
                 | crate::games::CONTENT_GAME_CHAT
+                | crate::photocomments::CONTENT_PHOTO_COMMENT
                 | crate::tv::CONTENT_TV_STATE
                 | crate::tv::CONTENT_COUCH_SEAT
                 | crate::tv::CONTENT_COUCH_CHAT
@@ -1699,6 +1716,7 @@ impl Store {
         let _ = self.missed_notes_project_pending();
         let _ = self.game_records_project_pending();
         let _ = self.game_chats_project_pending();
+        let _ = self.photo_comments_project_pending();
         let _ = self.tv_state_project_pending();
         let _ = self.couch_seats_project_pending();
         let _ = self.couch_chat_project_pending();
@@ -1713,6 +1731,7 @@ impl Store {
             "missed_notes",
             "game_records",
             "game_chats",
+            "photo_comments",
             "tv_state",
             "couch_seats",
             "couch_chat",
@@ -1792,6 +1811,9 @@ impl Store {
             }
             crate::games::CONTENT_GAME_CHAT => {
                 self.game_chats_project_pending()?;
+            }
+            crate::photocomments::CONTENT_PHOTO_COMMENT => {
+                self.photo_comments_project_pending()?;
             }
             _ => {}
         }
@@ -5363,6 +5385,150 @@ impl Store {
             "SELECT game_id, chat_id, text, created_at, actor_member_pubkey, actor_device_pubkey, envelope_digest, payload FROM game_chats WHERE game_id = ? AND created_at > ? ORDER BY created_at ASC, chat_id ASC",
         )?;
         let rows = stmt.query_map(params![game_id, since as i64], game_chat_from_row)?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r?);
+        }
+        Ok(out)
+    }
+
+    // -- photo comments -----------------------------------------
+
+    pub fn photo_comments_init(&self) -> Result<()> {
+        self.conn.execute_batch(CREATE_PHOTO_COMMENTS)?;
+        self.conn.execute_batch(CREATE_PHOTO_COMMENTS_META)?;
+        self.conn.execute_batch(CREATE_IDX_PHOTO_COMMENTS)?;
+        Ok(())
+    }
+
+    pub fn photo_comments_project_pending(&self) -> Result<usize> {
+        self.photo_comments_init()?;
+        let watermark: i64 = {
+            let mut stmt = self
+                .conn
+                .prepare("SELECT value FROM photo_comments_meta WHERE key = 'last_envelope_id'")?;
+            let mut rows = stmt.query(params![])?;
+            match rows.next()? {
+                Some(row) => row.get(0)?,
+                None => 0,
+            }
+        };
+        let mut stmt = self.conn.prepare(
+            "SELECT id, version, content_type, schema_version, timestamp, sender, group_id, payload_nonce, ephemeral_pubkey, encrypted_payload, signature FROM gossip_envelopes WHERE content_type = ? AND id > ? ORDER BY id ASC",
+        )?;
+        let rows = stmt.query_map(
+            params![crate::photocomments::CONTENT_PHOTO_COMMENT as i64, watermark],
+            |row| {
+                Ok((
+                    row.get::<_, i64>(0)?,
+                    row.get::<_, i64>(1)?,
+                    row.get::<_, i64>(2)?,
+                    row.get::<_, i64>(3)?,
+                    row.get::<_, i64>(4)?,
+                    row.get::<_, Vec<u8>>(5)?,
+                    row.get::<_, Option<Vec<u8>>>(6)?,
+                    row.get::<_, Vec<u8>>(7)?,
+                    row.get::<_, Vec<u8>>(8)?,
+                    row.get::<_, Vec<u8>>(9)?,
+                    row.get::<_, Vec<u8>>(10)?,
+                ))
+            },
+        )?;
+        let mut raw = Vec::new();
+        for r in rows {
+            raw.push(r?);
+        }
+        drop(stmt);
+        let mut max_id = watermark;
+        let mut applied = 0usize;
+        for (id, v, ct, sv, ts, sender, gid, nonce, eph, payload, sig) in &raw {
+            max_id = max_id.max(*id);
+            let envelope = self.reconstruct_envelope(
+                *id, *v as u32, *ct as u32, *sv as u32, *ts as u64, sender, gid.as_deref(), nonce,
+                eph, payload, sig,
+            )?;
+            let Some(envelope) = envelope else {
+                eprintln!("photo_comments: projection skipped envelope {id}: cannot reconstruct");
+                continue;
+            };
+            let record = match crate::photocomments::parse_photo_comment_payload(
+                &envelope.payload_ciphertext,
+            ) {
+                Ok(r) => r,
+                Err(e) => {
+                    eprintln!("photo_comments: projection skipped envelope {id}: {e}");
+                    continue;
+                }
+            };
+            let digest = location_store_compute_digest_envelope(&envelope);
+            if self.photo_comment_apply(&record, *id, &digest)? {
+                applied += 1;
+            }
+        }
+        if max_id > watermark {
+            self.conn.execute(
+                "INSERT INTO photo_comments_meta (key, value) VALUES ('last_envelope_id', ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                params![max_id],
+            )?;
+        }
+        Ok(applied)
+    }
+
+    fn photo_comment_apply(
+        &self,
+        record: &crate::photocomments::PhotoCommentRecord,
+        envelope_id: i64,
+        envelope_digest: &[u8; GOSSIP_SEEN_DIGEST_SIZE],
+    ) -> Result<bool> {
+        self.photo_comments_init()?;
+        let exists: bool = {
+            let mut stmt = self
+                .conn
+                .prepare("SELECT 1 FROM photo_comments WHERE envelope_digest = ? LIMIT 1")?;
+            let mut rows = stmt.query(params![&envelope_digest[..]])?;
+            rows.next()?.is_some()
+        };
+        if exists {
+            return Ok(false);
+        }
+        self.conn.execute(
+            "INSERT INTO photo_comments (photo_blob_id, comment_id, text, created_at, actor_member_pubkey, actor_device_pubkey, envelope_id, envelope_digest, payload) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            params![
+                &record.photo_blob_id[..],
+                &record.comment_id[..],
+                record.text,
+                record.created_at as i64,
+                &record.actor_member_pubkey[..],
+                &record.actor_device_pubkey[..],
+                envelope_id,
+                &envelope_digest[..],
+                crate::photocomments::photo_comment_payload_json(record),
+            ],
+        )?;
+        Ok(true)
+    }
+
+    pub fn photo_comments_for_blob(&self, photo_id: &[u8; 32], since: u64) -> Result<Vec<PhotoCommentRow>> {
+        self.photo_comments_project_pending()?;
+        let mut stmt = self.conn.prepare(
+            "SELECT photo_blob_id, comment_id, text, created_at, actor_member_pubkey, actor_device_pubkey, envelope_id, envelope_digest, payload FROM photo_comments WHERE photo_blob_id = ? AND created_at >= ? ORDER BY envelope_id ASC",
+        )?;
+        let rows = stmt.query_map(params![&photo_id[..], since as i64], |row| {
+            let mut digest = [0u8; GOSSIP_SEEN_DIGEST_SIZE];
+            let blob: Vec<u8> = row.get(7)?;
+            digest.copy_from_slice(&blob);
+            Ok(PhotoCommentRow {
+                photo_blob_id: row.get(0)?,
+                comment_id: row.get(1)?,
+                text: row.get(2)?,
+                created_at: row.get::<_, i64>(3)? as u64,
+                actor_member_pubkey: row.get(4)?,
+                actor_device_pubkey: row.get(5)?,
+                envelope_id: row.get(6)?,
+                envelope_digest: digest,
+                payload: row.get(8)?,
+            })
+        })?;
         let mut out = Vec::new();
         for r in rows {
             out.push(r?);

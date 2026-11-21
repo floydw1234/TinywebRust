@@ -1172,6 +1172,12 @@ impl IngestPipeline {
                 .map_err(|e| Error::Validation(format!("game chat rejected: {e}")))?;
         }
 
+        if header.content_type == crate::photocomments::CONTENT_PHOTO_COMMENT {
+            let store = self.store.lock().unwrap();
+            crate::photocomments::verify_photo_comment_envelope(&store, envelope, now_epoch())
+                .map_err(|e| Error::Validation(format!("photo comment rejected: {e}")))?;
+        }
+
         // 3. Deduplication: SHA-256 of the serialized envelope.
         let digest = store::location_store_compute_digest_envelope(envelope);
         let expires_at = validation::gossip_validation_expiration(envelope, &self.config);

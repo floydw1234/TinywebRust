@@ -135,6 +135,9 @@ enum ContentType {
   // game table. Signed but not payload-encrypted. Next
   // free value after 174.
   CONTENT_GAME_CHAT = 175;
+
+  // Photo-wall comment on one blob (signed JSON payload).
+  CONTENT_PHOTO_COMMENT = 176;
 }
 
 message EnvelopeHeader {
