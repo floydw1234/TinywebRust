@@ -566,6 +566,8 @@ pub enum Route {
     LobbySignals,
     /// `GET /announcements` — parent house intercom feed.
     Announcements,
+    /// `GET /chores` — household chore chart with folded state.
+    Chores,
     /// `GET /sync/fingerprint` — this box's household sync fingerprint.
     SyncFingerprint,
     /// `POST /sync/checkin` — compare a peer's fingerprint against ours.
@@ -639,6 +641,7 @@ pub fn route(path: &str) -> Route {
         "/lobby/presence" => Route::LobbyPresence,
         "/lobby/signals" => Route::LobbySignals,
         "/announcements" => Route::Announcements,
+        "/chores" => Route::Chores,
         "/sync/fingerprint" => Route::SyncFingerprint,
         "/sync/checkin" => Route::SyncCheckin,
         "/sync/digests" => Route::SyncDigests,
@@ -736,7 +739,7 @@ fn allowed_methods_for(path: &str) -> &'static str {
         "/watch/tv" | "/watch/couch" | "/watch/chat" => "GET, OPTIONS",
         "/missed-notes" => "GET, OPTIONS",
         "/games" | "/game-chat" | "/photo-comments" | "/events/rsvps" | "/lobby/presence"
-        | "/lobby/signals" | "/announcements" => {
+        | "/lobby/signals" | "/announcements" | "/chores" => {
             "GET, OPTIONS"
         }
         "/sync/fingerprint" => "GET, OPTIONS",
@@ -1326,6 +1329,10 @@ pub fn handle_request(state: &ApiState, request: &Request) -> Response {
         },
         Route::Announcements => match request.method.as_str() {
             "GET" => handle_announcements(state, request),
+            _ => Response::json_error(405, "Method Not Allowed"),
+        },
+        Route::Chores => match request.method.as_str() {
+            "GET" => handle_chores(state, request),
             _ => Response::json_error(405, "Method Not Allowed"),
         },
         Route::SyncFingerprint => match request.method.as_str() {
@@ -3868,6 +3875,8 @@ fn handle_content_submit(state: &ApiState, request: &Request) -> Response {
     let mut lobby_signal_submit: Option<crate::lobby::LobbySignalRecord> = None;
     let mut house_announcement_submit: Option<crate::intercom::HouseAnnouncementRecord> = None;
     let mut event_rsvp_submit: Option<crate::rsvp::EventRsvpRecord> = None;
+    let mut chore_definition_submit: Option<crate::chores::ChoreDefinitionRecord> = None;
+    let mut chore_update_submit: Option<crate::chores::ChoreUpdateRecord> = None;
     let share_audit: Option<(GroupKeyShare, [u8; PUBKEY_SIZE], [u8; PUBKEY_SIZE], [u8; PUBKEY_SIZE], [u8; PUBKEY_SIZE])> = {
         let store = state.store.lock().unwrap();
         match content_type {
@@ -4405,6 +4414,61 @@ fn handle_content_submit(state: &ApiState, request: &Request) -> Response {
                 event_rsvp_submit = Some(rsvp);
                 None
             }
+            crate::chores::CONTENT_CHORE_DEFINITION => {
+                let definition = match crate::chores::verify_chore_definition_envelope(
+                    &store, &envelope, now,
+                ) {
+                    Ok(d) => d,
+                    Err(e) => {
+                        content_reject(
+                            "submit chore definition",
+                            &format!("chore definition rejected: {e}"),
+                        );
+                        return Response::json_error(
+                            403,
+                            &format!("Chore definition rejected: {e}"),
+                        );
+                    }
+                };
+                if definition.actor_member_pubkey != requester.as_slice() {
+                    content_reject(
+                        "submit chore definition",
+                        "definition actor is not the requester",
+                    );
+                    return Response::json_error(
+                        403,
+                        "Chore definition actor must be the requesting member",
+                    );
+                }
+                chore_definition_submit = Some(definition);
+                None
+            }
+            crate::chores::CONTENT_CHORE_UPDATE => {
+                let update = match crate::chores::verify_chore_update_envelope(
+                    &store, &envelope, now,
+                ) {
+                    Ok(u) => u,
+                    Err(e) => {
+                        content_reject(
+                            "submit chore update",
+                            &format!("chore update rejected: {e}"),
+                        );
+                        return Response::json_error(403, &format!("Chore update rejected: {e}"));
+                    }
+                };
+                if update.actor_member_pubkey != requester.as_slice() {
+                    content_reject(
+                        "submit chore update",
+                        "update actor is not the requester",
+                    );
+                    return Response::json_error(
+                        403,
+                        "Chore update actor must be the requesting member",
+                    );
+                }
+                chore_update_submit = Some(update);
+                None
+            }
             other => {
                 content_reject(
                     "submit",
@@ -4519,6 +4583,12 @@ fn handle_content_submit(state: &ApiState, request: &Request) -> Response {
         }
         if event_rsvp_submit.is_some() {
             let _ = store.event_rsvps_project_pending();
+        }
+        if chore_definition_submit.is_some() {
+            let _ = store.chores_definitions_project_pending();
+        }
+        if chore_update_submit.is_some() {
+            let _ = store.chores_updates_project_pending();
         }
     }
     // Push wake-up: an accepted INVITE wakes the addressee's
@@ -5632,6 +5702,42 @@ fn lobby_reject(context: &str, reason: &str) {
 
 fn intercom_reject(context: &str, reason: &str) {
     eprintln!("api announcements: rejected {context}: {reason}");
+}
+
+fn chores_reject(context: &str, reason: &str) {
+    eprintln!("api chores: rejected {context}: {reason}");
+}
+
+/// `GET /chores` — chore definitions with folded state. Any
+/// enrolled member may read (device-auth).
+fn handle_chores(state: &ApiState, request: &Request) -> Response {
+    if let Err(r) = authenticate_enrolled(state, request, "chores") {
+        return r;
+    }
+    match state.store.lock().unwrap().chores_list() {
+        Ok(rows) => {
+            let chores: Vec<serde_json::Value> = rows
+                .iter()
+                .map(|c| {
+                    json!({
+                        "chore_id": c.chore_id.to_string(),
+                        "title": c.title,
+                        "kid_pubkey": hex_encode(&c.kid_member_pubkey),
+                        "repeat": c.repeat,
+                        "state": c.state,
+                        "created_at": c.created_at,
+                        "creator_pubkey": hex_encode(&c.creator_member_pubkey),
+                    })
+                })
+                .collect();
+            let count = chores.len();
+            Response::json(200, json!({ "chores": chores, "count": count }).to_string())
+        }
+        Err(_) => {
+            chores_reject("list", "store error");
+            Response::json_error(500, "Store error")
+        }
+    }
 }
 
 /// `GET /announcements` — house intercom lines, newest first
@@ -6906,6 +7012,8 @@ fn is_broadcast_content_type(content_type: u32) -> bool {
             | crate::photocomments::CONTENT_PHOTO_COMMENT
             | crate::intercom::CONTENT_HOUSE_ANNOUNCEMENT
             | crate::rsvp::CONTENT_EVENT_RSVP
+            | crate::chores::CONTENT_CHORE_DEFINITION
+            | crate::chores::CONTENT_CHORE_UPDATE
     )
 }
 
@@ -11746,6 +11854,109 @@ mod tests {
         assert_eq!(recent.status, 200);
         let recent_body: serde_json::Value = serde_json::from_slice(&recent.body).unwrap();
         assert_eq!(recent_body["count"], 1);
+        let _ = std::fs::remove_dir_all(&state.blob_dir);
+    }
+
+    #[test]
+    fn chore_chart_parent_kid_flow_and_refusals() {
+        assert_eq!(crate::chores::CONTENT_CHORE_DEFINITION, 181);
+        assert_eq!(crate::chores::CONTENT_CHORE_UPDATE, 182);
+        assert_eq!(route("/chores"), Route::Chores);
+        let (state, parent, child) = blob_state("chores-flow");
+        let other = group_test_member(&state, "OtherKid");
+        let at = now_epoch();
+        let def_env = crate::chores::build_chore_definition_envelope(
+            &parent.ks,
+            "phone",
+            "Take out trash",
+            &child.member_pk,
+            crate::chores::ChoreRepeat::Weekly,
+            at,
+        )
+        .unwrap();
+        assert_eq!(submit_content(&state, &parent, &def_env).status, 202);
+        let bad_def = crate::chores::build_chore_definition_envelope(
+            &child.ks,
+            "phone",
+            "Kid cannot create",
+            &child.member_pk,
+            crate::chores::ChoreRepeat::None,
+            at + 1,
+        )
+        .unwrap();
+        assert_eq!(submit_content(&state, &child, &bad_def).status, 403);
+        let list = handle_request(&state, &signed_get(&child, "/chores", ""));
+        assert_eq!(list.status, 200);
+        let body: serde_json::Value = serde_json::from_slice(&list.body).unwrap();
+        assert_eq!(body["count"], 1);
+        assert_eq!(body["chores"][0]["state"], "open");
+        assert_eq!(body["chores"][0]["title"], "Take out trash");
+        let chore_id: i64 = body["chores"][0]["chore_id"]
+            .as_str()
+            .unwrap()
+            .parse()
+            .unwrap();
+        let mark = crate::chores::build_chore_update_envelope(
+            &child.ks,
+            "phone",
+            chore_id,
+            crate::chores::ChoreAction::MarkDone,
+            at + 2,
+        )
+        .unwrap();
+        assert_eq!(submit_content(&state, &child, &mark).status, 202);
+        let wrong_kid = crate::chores::build_chore_update_envelope(
+            &other.ks,
+            "phone",
+            chore_id,
+            crate::chores::ChoreAction::MarkDone,
+            at + 3,
+        )
+        .unwrap();
+        assert_eq!(submit_content(&state, &other, &wrong_kid).status, 403);
+        let after_mark = handle_request(&state, &signed_get(&parent, "/chores", ""));
+        let mark_body: serde_json::Value = serde_json::from_slice(&after_mark.body).unwrap();
+        assert_eq!(mark_body["chores"][0]["state"], "awaiting_confirmation");
+        let confirm = crate::chores::build_chore_update_envelope(
+            &parent.ks,
+            "phone",
+            chore_id,
+            crate::chores::ChoreAction::Confirm,
+            at + 4,
+        )
+        .unwrap();
+        assert_eq!(submit_content(&state, &parent, &confirm).status, 202);
+        let done = handle_request(&state, &signed_get(&child, "/chores", ""));
+        let done_body: serde_json::Value = serde_json::from_slice(&done.body).unwrap();
+        assert_eq!(done_body["chores"][0]["state"], "done");
+        let reopen = crate::chores::build_chore_update_envelope(
+            &parent.ks,
+            "phone",
+            chore_id,
+            crate::chores::ChoreAction::Reopen,
+            at + 5,
+        )
+        .unwrap();
+        assert_eq!(submit_content(&state, &parent, &reopen).status, 202);
+        let reopened = handle_request(&state, &signed_get(&child, "/chores", ""));
+        let reopen_body: serde_json::Value = serde_json::from_slice(&reopened.body).unwrap();
+        assert_eq!(reopen_body["chores"][0]["state"], "open");
+        let del = crate::chores::build_chore_update_envelope(
+            &parent.ks,
+            "phone",
+            chore_id,
+            crate::chores::ChoreAction::Delete,
+            at + 6,
+        )
+        .unwrap();
+        assert_eq!(submit_content(&state, &parent, &del).status, 202);
+        let gone = handle_request(&state, &signed_get(&parent, "/chores", ""));
+        let gone_body: serde_json::Value = serde_json::from_slice(&gone.body).unwrap();
+        assert_eq!(gone_body["count"], 0);
+        let (_, recent) = fetch_content(&state, &child, &child.member_pk, 181);
+        assert_eq!(recent["count"], 1);
+        let (_, recent_u) = fetch_content(&state, &child, &child.member_pk, 182);
+        assert!(recent_u["count"].as_u64().unwrap() >= 4);
         let _ = std::fs::remove_dir_all(&state.blob_dir);
     }
 
