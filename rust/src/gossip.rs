@@ -334,6 +334,8 @@ pub fn envelope_content_type_name(content_type: u32) -> &'static str {
         167 => "WatchProgress",
         168 => "CallSignal",
         161 => "CollaborativeProjectCreate",
+        181 => "ChoreDefinition",
+        182 => "ChoreUpdate",
         _ => "Unknown",
     }
 }
@@ -1194,6 +1196,18 @@ impl IngestPipeline {
             let store = self.store.lock().unwrap();
             crate::intercom::verify_house_announcement_envelope(&store, envelope, now_epoch())
                 .map_err(|e| Error::Validation(format!("house announcement rejected: {e}")))?;
+        }
+
+        if header.content_type == crate::chores::CONTENT_CHORE_DEFINITION {
+            let store = self.store.lock().unwrap();
+            crate::chores::verify_chore_definition_envelope(&store, envelope, now_epoch())
+                .map_err(|e| Error::Validation(format!("chore definition rejected: {e}")))?;
+        }
+
+        if header.content_type == crate::chores::CONTENT_CHORE_UPDATE {
+            let store = self.store.lock().unwrap();
+            crate::chores::verify_chore_update_envelope(&store, envelope, now_epoch())
+                .map_err(|e| Error::Validation(format!("chore update rejected: {e}")))?;
         }
 
         // 3. Deduplication: SHA-256 of the serialized envelope.

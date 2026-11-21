@@ -31,6 +31,7 @@ pub mod games;
 pub mod groupcalls;
 pub mod lobby;
 pub mod intercom;
+pub mod chores;
 pub mod photocomments;
 pub mod proto;
 pub mod push;
