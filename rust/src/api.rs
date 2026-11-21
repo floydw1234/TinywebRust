@@ -576,6 +576,8 @@ pub enum Route {
     SyncBlob,
     /// `GET /sync/status` — per-peer sync state for the app.
     SyncStatus,
+    /// `GET /sync/roster` — node-signed household roster snapshot.
+    SyncRoster,
     /// No route matched: C replies 404.
     NotFound,
 }
@@ -637,6 +639,7 @@ pub fn route(path: &str) -> Route {
         "/sync/blob-ids" => Route::SyncBlobIds,
         "/sync/blob" => Route::SyncBlob,
         "/sync/status" => Route::SyncStatus,
+        "/sync/roster" => Route::SyncRoster,
         _ => {
             if let Some(rest) = path.strip_prefix("/blobs/") {
                 if !rest.is_empty() && !rest.contains('/') {
@@ -725,6 +728,7 @@ fn allowed_methods_for(path: &str) -> &'static str {
         "/sync/pull" => "POST, OPTIONS",
         "/sync/blob-fingerprint" | "/sync/blob-ids" | "/sync/blob" => "GET, OPTIONS",
         "/sync/status" => "GET, OPTIONS",
+        "/sync/roster" => "GET, OPTIONS",
         _ if path.starts_with("/blobs/") => "GET, PUT, OPTIONS",
         _ if path.starts_with("/events/") => "GET, POST, PUT, DELETE, OPTIONS",
         "/content/recent" => "GET, OPTIONS",
@@ -1325,6 +1329,10 @@ pub fn handle_request(state: &ApiState, request: &Request) -> Response {
         },
         Route::SyncStatus => match request.method.as_str() {
             "GET" => handle_sync_status(state, request),
+            _ => Response::json_error(405, "Method Not Allowed"),
+        },
+        Route::SyncRoster => match request.method.as_str() {
+            "GET" => handle_sync_roster(state, request),
             _ => Response::json_error(405, "Method Not Allowed"),
         },
         Route::NotFound => Response::json_error(404, "Not Found"),
@@ -5159,6 +5167,32 @@ fn authenticate_sync(state: &ApiState, request: &Request) -> Result<(), Response
 /// the same household (see crate::sync). Enrolled auth for
 /// now; box-to-box pairing takes over when the second-box
 /// rig lands (sync-plan.md).
+/// `GET /sync/roster` — this box's signed household roster
+/// (users, devices, sender-trust keys) for peer failover sync.
+fn handle_sync_roster(state: &ApiState, request: &Request) -> Response {
+    if let Err(r) = authenticate_sync(state, request) {
+        return r;
+    }
+    let Ok(pubkey) = crate::keystore::keystore_get_public_key() else {
+        return Response::json_error(500, "Node key unavailable");
+    };
+    let Ok(secret) = crate::keystore::keystore_get_private_key() else {
+        return Response::json_error(500, "Node key unavailable");
+    };
+    let Ok(signing_key) = ed25519_dalek::SigningKey::from_keypair_bytes(&secret) else {
+        return Response::json_error(500, "Node key invalid");
+    };
+    let issued_at = crate::sync::now_unix();
+    let snapshot = {
+        let store = state.store.lock().unwrap();
+        crate::sync::roster_snapshot_response_json(&store, &pubkey, &signing_key, issued_at)
+    };
+    match snapshot {
+        Ok(body) => Response::json(200, body.to_string()),
+        Err(_) => Response::json_error(500, "Store error"),
+    }
+}
+
 fn handle_sync_fingerprint(state: &ApiState, request: &Request) -> Response {
     if let Err(r) = authenticate_sync(state, request) {
         return r;

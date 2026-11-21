@@ -120,6 +120,17 @@ fn now_epoch() -> u64 {
 
 /// Lowercase hex encoding of a 32-byte pubkey (`hex_encode_pubkey`
 /// in `permissions.c`; users are keyed by hex text in the DB).
+fn hex_text_to_pubkey(hex: &str) -> Option<[u8; PUBKEY_SIZE]> {
+    if hex.len() != PUBKEY_SIZE * 2 {
+        return None;
+    }
+    let mut out = [0u8; PUBKEY_SIZE];
+    for (i, byte) in out.iter_mut().enumerate() {
+        *byte = u8::from_str_radix(&hex[i * 2..i * 2 + 2], 16).ok()?;
+    }
+    Some(out)
+}
+
 fn hex_encode_pubkey(pubkey: &[u8; PUBKEY_SIZE]) -> String {
     let mut out = String::with_capacity(64);
     for b in pubkey {
@@ -374,6 +385,34 @@ pub struct NodeTrustEntry {
     /// How trust was granted (`enrollment`, `seed`, `migrated`,
     /// ...), free-form.
     pub source: String,
+}
+
+/// One member row for roster replication (every registered
+/// user, active or not — merges never delete locals).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RosterUserRow {
+    pub pubkey: [u8; PUBKEY_SIZE],
+    pub username: String,
+    pub is_active: bool,
+    pub created_at: u64,
+    pub updated_at: u64,
+}
+
+/// Outcome counters from [`Store::roster_merge`].
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct RosterMergeReport {
+    pub users_inserted: usize,
+    pub users_updated: usize,
+    pub devices_inserted: usize,
+    pub devices_updated: usize,
+    pub trust_inserted: usize,
+    pub trust_updated: usize,
+}
+
+enum RosterUserMerge {
+    Inserted,
+    Updated,
+    Unchanged,
 }
 
 /// Lifecycle status of a row in the `devices` table
@@ -2924,6 +2963,259 @@ impl Store {
             out.push(r?);
         }
         Ok(out)
+    }
+
+    /// Merge one trust row from a peer roster snapshot. Inserts
+    /// when absent; when present, updates only if the remote
+    /// `trusted_at` is strictly newer (merge-only, never revokes).
+    pub fn node_trust_merge(&self, entry: &NodeTrustEntry) -> Result<bool> {
+        self.node_trust_init()?;
+        if let Some(local) = self.node_trust_get(&entry.node_pubkey)? {
+            if entry.trusted_at <= local.trusted_at {
+                return Ok(false);
+            }
+            let hostname = if entry.hostname.is_empty() {
+                local.hostname
+            } else {
+                entry.hostname.clone()
+            };
+            self.conn.execute(
+                "UPDATE node_trust SET trusted_at = ?, source = ?, hostname = ? WHERE node_pubkey = ?",
+                params![
+                    entry.trusted_at as i64,
+                    entry.source,
+                    hostname,
+                    &entry.node_pubkey[..],
+                ],
+            )?;
+            return Ok(true);
+        }
+        let host = if entry.hostname.is_empty() {
+            None
+        } else {
+            Some(entry.hostname.as_str())
+        };
+        self.node_trust_add(&entry.node_pubkey, host, &entry.source)?;
+        Ok(true)
+    }
+
+    /// Every user row for a roster snapshot export.
+    pub fn roster_users_list(&self) -> Result<Vec<RosterUserRow>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT pubkey, username, is_active, created_at, updated_at FROM users ORDER BY pubkey ASC",
+        )?;
+        let rows = stmt.query_map([], |row| {
+            let hex: String = row.get(0)?;
+            let pubkey = hex_text_to_pubkey(&hex)
+                .ok_or_else(|| rusqlite::Error::InvalidQuery)?;
+            Ok(RosterUserRow {
+                pubkey,
+                username: row.get(1)?,
+                is_active: row.get::<_, i64>(2)? != 0,
+                created_at: row.get::<_, i64>(3)? as u64,
+                updated_at: row.get::<_, i64>(4)? as u64,
+            })
+        })?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r?);
+        }
+        Ok(out)
+    }
+
+    /// Every device row for a roster snapshot export.
+    pub fn roster_devices_list(&self) -> Result<Vec<DeviceEntry>> {
+        self.devices_init()?;
+        let mut stmt = self.conn.prepare(
+            "SELECT member_pubkey, device_pubkey, label, cert, cert_hash, status, issued_at, expires_at, revoked_at, created_at, updated_at FROM devices ORDER BY member_pubkey ASC, device_pubkey ASC",
+        )?;
+        let rows = stmt.query_map([], device_from_row)?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r?);
+        }
+        Ok(out)
+    }
+
+    /// Sender-trust rows for a roster snapshot: household device
+    /// keys (and any other non-peer-box trust rows). Paired peer
+    /// box node keys are omitted — trust in those comes from
+    /// pairing, not roster merge.
+    pub fn roster_sender_trust_list(&self) -> Result<Vec<NodeTrustEntry>> {
+        self.gossip_peers_init()?;
+        let peer_node_keys: std::collections::BTreeSet<[u8; PUBKEY_SIZE]> = self
+            .gossip_peers_fetch_all()?
+            .into_iter()
+            .filter(|p| p.node_pubkey.iter().any(|b| *b != 0))
+            .map(|p| p.node_pubkey)
+            .collect();
+        let devices = self.roster_devices_list()?;
+        let device_keys: std::collections::BTreeSet<[u8; PUBKEY_SIZE]> =
+            devices.iter().map(|d| d.device_pubkey).collect();
+        let mut out: std::collections::BTreeMap<[u8; PUBKEY_SIZE], NodeTrustEntry> =
+            std::collections::BTreeMap::new();
+        for entry in self.node_trust_list()? {
+            if peer_node_keys.contains(&entry.node_pubkey) {
+                continue;
+            }
+            if device_keys.contains(&entry.node_pubkey)
+                || devices
+                    .iter()
+                    .any(|d| d.member_pubkey == entry.node_pubkey)
+            {
+                out.insert(entry.node_pubkey, entry);
+            }
+        }
+        for device in &devices {
+            if device.status != DeviceStatus::Active {
+                continue;
+            }
+            out.entry(device.device_pubkey).or_insert(NodeTrustEntry {
+                node_pubkey: device.device_pubkey,
+                hostname: String::new(),
+                trusted_at: device.updated_at,
+                source: "enrollment".to_string(),
+            });
+        }
+        Ok(out.into_values().collect())
+    }
+
+    fn roster_local_user_updated_at(&self, pubkey: &[u8; PUBKEY_SIZE]) -> Result<Option<u64>> {
+        let hex = hex_encode_pubkey(pubkey);
+        let mut stmt = self
+            .conn
+            .prepare("SELECT updated_at FROM users WHERE pubkey = ?")?;
+        let mut rows = stmt.query(params![hex])?;
+        match rows.next()? {
+            Some(row) => Ok(Some(row.get::<_, i64>(0)? as u64)),
+            None => Ok(None),
+        }
+    }
+
+    /// Merge users from a peer roster snapshot (insert or update
+    /// when the remote row is newer; never deletes locals).
+    pub fn roster_merge_user(&self, row: &RosterUserRow) -> Result<bool> {
+        let hex = hex_encode_pubkey(&row.pubkey);
+        if let Some(local_updated) = self.roster_local_user_updated_at(&row.pubkey)? {
+            if row.updated_at <= local_updated {
+                return Ok(false);
+            }
+            self.conn.execute(
+                "UPDATE users SET username = ?, is_active = ?, updated_at = ? WHERE pubkey = ?",
+                params![
+                    row.username,
+                    if row.is_active { 1i64 } else { 0i64 },
+                    row.updated_at as i64,
+                    hex,
+                ],
+            )?;
+            return Ok(true);
+        }
+        self.conn.execute(
+            "INSERT INTO users (pubkey, username, is_active, created_at, updated_at) VALUES (?, ?, ?, ?, ?)",
+            params![
+                hex,
+                row.username,
+                if row.is_active { 1i64 } else { 0i64 },
+                row.created_at as i64,
+                row.updated_at as i64,
+            ],
+        )?;
+        Ok(true)
+    }
+
+    /// Merge one device row from a peer roster snapshot.
+    pub fn roster_merge_device(&self, entry: &DeviceEntry, now: u64) -> Result<bool> {
+        self.devices_init()?;
+        let cert = crate::proto::DeviceCertificate::decode(entry.cert.as_slice())
+            .map_err(|e| invalid(&format!("roster device cert decode: {e}")))?;
+        crate::identity::verify_device_certificate(&cert, now).map_err(|e| {
+            invalid(&format!("roster device cert rejected: {e}"))
+        })?;
+        if cert.member_pubkey != entry.member_pubkey[..]
+            || cert.device_pubkey != entry.device_pubkey[..]
+        {
+            return Err(invalid("roster device cert names different keys than the row"));
+        }
+        if let Some(local) = self.device_get(&entry.member_pubkey, &entry.device_pubkey)? {
+            if entry.updated_at <= local.updated_at {
+                return Ok(false);
+            }
+        }
+        let status = entry.status.as_str();
+        let revoked_at = entry.revoked_at.map(|t| t as i64);
+        self.conn.execute(
+            "INSERT INTO devices (member_pubkey, device_pubkey, label, cert, cert_hash, status, issued_at, expires_at, revoked_at, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(member_pubkey, device_pubkey) DO UPDATE SET label=excluded.label, cert=excluded.cert, cert_hash=excluded.cert_hash, status=excluded.status, issued_at=excluded.issued_at, expires_at=excluded.expires_at, revoked_at=excluded.revoked_at, updated_at=excluded.updated_at",
+            params![
+                &entry.member_pubkey[..],
+                &entry.device_pubkey[..],
+                entry.label,
+                &entry.cert[..],
+                &entry.cert_hash[..],
+                status,
+                entry.issued_at as i64,
+                entry.expires_at as i64,
+                revoked_at,
+                entry.created_at as i64,
+                entry.updated_at as i64,
+            ],
+        )?;
+        Ok(true)
+    }
+
+    /// Apply a parsed peer roster snapshot (merge-only).
+    pub fn roster_merge(
+        &self,
+        users: &[RosterUserRow],
+        devices: &[DeviceEntry],
+        trust: &[NodeTrustEntry],
+        now: u64,
+    ) -> Result<RosterMergeReport> {
+        let mut report = RosterMergeReport::default();
+        for user in users {
+            match self.roster_user_exists_before_merge(user)? {
+                RosterUserMerge::Inserted => {
+                    self.roster_merge_user(user)?;
+                    report.users_inserted += 1;
+                }
+                RosterUserMerge::Updated => {
+                    self.roster_merge_user(user)?;
+                    report.users_updated += 1;
+                }
+                RosterUserMerge::Unchanged => {}
+            }
+        }
+        for device in devices {
+            let existed = self
+                .device_get(&device.member_pubkey, &device.device_pubkey)?
+                .is_some();
+            if self.roster_merge_device(device, now)? {
+                if existed {
+                    report.devices_updated += 1;
+                } else {
+                    report.devices_inserted += 1;
+                }
+            }
+        }
+        for entry in trust {
+            let existed = self.node_trust_is_trusted(&entry.node_pubkey)?;
+            if self.node_trust_merge(entry)? {
+                if existed {
+                    report.trust_updated += 1;
+                } else {
+                    report.trust_inserted += 1;
+                }
+            }
+        }
+        Ok(report)
+    }
+
+    fn roster_user_exists_before_merge(&self, row: &RosterUserRow) -> Result<RosterUserMerge> {
+        match self.roster_local_user_updated_at(&row.pubkey)? {
+            None => Ok(RosterUserMerge::Inserted),
+            Some(local) if row.updated_at > local => Ok(RosterUserMerge::Updated),
+            Some(_) => Ok(RosterUserMerge::Unchanged),
+        }
     }
 
     // -- devices (DESIGN.md §3.1) ------------------------------------

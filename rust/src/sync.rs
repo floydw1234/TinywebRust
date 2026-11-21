@@ -458,6 +458,286 @@ pub fn now_unix() -> u64 {
 }
 
 // ---------------------------------------------------------------------------
+// Roster replication (failover stage 2)
+//
+// Each box offers a node-signed snapshot of its member roster
+// (users + devices) and household sender-trust keys during a
+// sync round. The initiator merges the peer snapshot before
+// record catch-up so ingest can authorize device senders.
+// ---------------------------------------------------------------------------
+
+/// Wire format version for `GET /sync/roster` snapshots.
+pub const ROSTER_SNAPSHOT_VERSION: u32 = 1;
+
+/// The exact bytes a node signs over a roster snapshot body
+/// (everything in the JSON object except `signature`).
+pub fn roster_sign_message(
+    node_pubkey: &[u8; 32],
+    issued_at: u64,
+    body: &[u8],
+) -> Vec<u8> {
+    let body_hash: [u8; 32] = Sha256::digest(body).into();
+    format!(
+        "TWROSTER1\n{}\n{issued_at}\n{}",
+        hex_encode(node_pubkey),
+        hex_encode(&body_hash)
+    )
+    .into_bytes()
+}
+
+/// Sign a roster snapshot body with this box's node key.
+pub fn roster_sign(
+    signing_key: &SigningKey,
+    node_pubkey: &[u8; 32],
+    issued_at: u64,
+    body: &[u8],
+) -> [u8; 64] {
+    signing_key
+        .sign(&roster_sign_message(node_pubkey, issued_at, body))
+        .to_bytes()
+}
+
+/// Verify a peer box's roster snapshot signature.
+pub fn roster_verify(
+    pubkey: &[u8; 32],
+    signature: &[u8; 64],
+    issued_at: u64,
+    body: &[u8],
+) -> bool {
+    let Ok(key) = VerifyingKey::from_bytes(pubkey) else {
+        return false;
+    };
+    key.verify(
+        &roster_sign_message(pubkey, issued_at, body),
+        &Signature::from_bytes(signature),
+    )
+    .is_ok()
+}
+
+fn roster_user_json(u: &crate::store::RosterUserRow) -> serde_json::Value {
+    serde_json::json!({
+        "pubkey": hex_encode(&u.pubkey),
+        "username": u.username,
+        "is_active": u.is_active,
+        "created_at": u.created_at,
+        "updated_at": u.updated_at,
+    })
+}
+
+fn roster_device_json(d: &crate::store::DeviceEntry) -> serde_json::Value {
+  use crate::store::DeviceStatus;
+    serde_json::json!({
+        "member_pubkey": hex_encode(&d.member_pubkey),
+        "device_pubkey": hex_encode(&d.device_pubkey),
+        "label": d.label,
+        "cert": hex_encode(&d.cert),
+        "cert_hash": hex_encode(&d.cert_hash),
+        "status": match d.status {
+            DeviceStatus::Active => "active",
+            DeviceStatus::Revoked => "revoked",
+        },
+        "issued_at": d.issued_at,
+        "expires_at": d.expires_at,
+        "revoked_at": d.revoked_at,
+        "created_at": d.created_at,
+        "updated_at": d.updated_at,
+    })
+}
+
+fn roster_trust_json(t: &crate::store::NodeTrustEntry) -> serde_json::Value {
+    serde_json::json!({
+        "pubkey": hex_encode(&t.node_pubkey),
+        "trusted_at": t.trusted_at,
+        "source": t.source,
+        "hostname": t.hostname,
+    })
+}
+
+/// Build the unsigned roster body (version, issued_at, node_pubkey,
+/// users, devices, sender_trust) for signing or merge.
+pub fn roster_body_json(
+    store: &Store,
+    node_pubkey: &[u8; 32],
+    issued_at: u64,
+) -> Result<serde_json::Value> {
+    let users = store.roster_users_list()?;
+    let devices = store.roster_devices_list()?;
+    let trust = store.roster_sender_trust_list()?;
+    let users: Vec<serde_json::Value> = users.iter().map(roster_user_json).collect();
+    let devices: Vec<serde_json::Value> = devices.iter().map(roster_device_json).collect();
+    let sender_trust: Vec<serde_json::Value> = trust.iter().map(roster_trust_json).collect();
+    Ok(serde_json::json!({
+        "version": ROSTER_SNAPSHOT_VERSION,
+        "issued_at": issued_at,
+        "node_pubkey": hex_encode(node_pubkey),
+        "users": users,
+        "devices": devices,
+        "sender_trust": sender_trust,
+    }))
+}
+
+/// The signed `GET /sync/roster` reply.
+pub fn roster_snapshot_response_json(
+    store: &Store,
+    node_pubkey: &[u8; 32],
+    signing_key: &SigningKey,
+    issued_at: u64,
+) -> Result<serde_json::Value> {
+    let body = roster_body_json(store, node_pubkey, issued_at)?;
+    let body_bytes = serde_json::to_vec(&body).map_err(|e| {
+        crate::store::Error::InvalidArgument(format!("roster json encode: {e}"))
+    })?;
+    let signature = roster_sign(signing_key, node_pubkey, issued_at, &body_bytes);
+    let mut signed = body;
+    signed
+        .as_object_mut()
+        .expect("roster body is an object")
+        .insert("signature".to_string(), serde_json::json!(hex_encode(&signature)));
+    Ok(signed)
+}
+
+fn parse_roster_users(value: &serde_json::Value) -> Option<Vec<crate::store::RosterUserRow>> {
+    let entries = value.as_array()?;
+    let mut out = Vec::new();
+    for entry in entries {
+        out.push(crate::store::RosterUserRow {
+            pubkey: entry.get("pubkey")?.as_str().and_then(hex_decode_32)?,
+            username: entry.get("username")?.as_str()?.to_string(),
+            is_active: entry.get("is_active")?.as_bool()?,
+            created_at: entry.get("created_at")?.as_u64()?,
+            updated_at: entry.get("updated_at")?.as_u64()?,
+        });
+    }
+    Some(out)
+}
+
+fn parse_roster_devices(value: &serde_json::Value) -> Option<Vec<crate::store::DeviceEntry>> {
+    use crate::store::DeviceStatus;
+    let entries = value.as_array()?;
+    let mut out = Vec::new();
+    for entry in entries {
+        let status = match entry.get("status")?.as_str()? {
+            "active" => DeviceStatus::Active,
+            _ => DeviceStatus::Revoked,
+        };
+        out.push(crate::store::DeviceEntry {
+            member_pubkey: entry
+                .get("member_pubkey")?
+                .as_str()
+                .and_then(hex_decode_32)?,
+            device_pubkey: entry
+                .get("device_pubkey")?
+                .as_str()
+                .and_then(hex_decode_32)?,
+            label: entry.get("label")?.as_str()?.to_string(),
+            cert: entry.get("cert")?.as_str().and_then(hex_decode)?,
+            cert_hash: entry
+                .get("cert_hash")?
+                .as_str()
+                .and_then(hex_decode_32)?,
+            status,
+            issued_at: entry.get("issued_at")?.as_u64()?,
+            expires_at: entry.get("expires_at")?.as_u64()?,
+            revoked_at: entry.get("revoked_at").and_then(|v| v.as_u64()),
+            created_at: entry.get("created_at")?.as_u64()?,
+            updated_at: entry.get("updated_at")?.as_u64()?,
+        });
+    }
+    Some(out)
+}
+
+fn parse_roster_trust(value: &serde_json::Value) -> Option<Vec<crate::store::NodeTrustEntry>> {
+    let entries = value.as_array()?;
+    let mut out = Vec::new();
+    for entry in entries {
+        out.push(crate::store::NodeTrustEntry {
+            node_pubkey: entry.get("pubkey")?.as_str().and_then(hex_decode_32)?,
+            hostname: entry
+                .get("hostname")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string(),
+            trusted_at: entry.get("trusted_at")?.as_u64()?,
+            source: entry.get("source")?.as_str()?.to_string(),
+        });
+    }
+    Some(out)
+}
+
+fn is_paired_peer_node(store: &Store, node_pubkey: &[u8; 32]) -> bool {
+    if !store
+        .node_trust_is_trusted(node_pubkey)
+        .unwrap_or(false)
+    {
+        return false;
+    }
+    let Ok(peers) = store.gossip_peers_fetch_all() else {
+        return false;
+    };
+    peers.iter().any(|p| p.node_pubkey == *node_pubkey)
+}
+
+/// Parse, verify, and merge a peer roster snapshot. Refuses
+/// snapshots whose signing node is not a trusted paired peer,
+/// or whose signature does not verify.
+pub fn apply_peer_roster_snapshot(
+    store: &Store,
+    snapshot: &serde_json::Value,
+) -> std::result::Result<crate::store::RosterMergeReport, String> {
+    let version = snapshot
+        .get("version")
+        .and_then(|v| v.as_u64())
+        .ok_or_else(|| "roster snapshot version missing".to_string())?;
+    if version != ROSTER_SNAPSHOT_VERSION as u64 {
+        return Err("roster snapshot version unsupported".to_string());
+    }
+    let issued_at = snapshot
+        .get("issued_at")
+        .and_then(|v| v.as_u64())
+        .ok_or_else(|| "roster snapshot issued_at missing".to_string())?;
+    let node_pubkey = snapshot
+        .get("node_pubkey")
+        .and_then(|v| v.as_str())
+        .and_then(hex_decode_32)
+        .ok_or_else(|| "roster snapshot node_pubkey malformed".to_string())?;
+    let signature = snapshot
+        .get("signature")
+        .and_then(|v| v.as_str())
+        .and_then(hex_decode)
+        .and_then(|b| <[u8; 64]>::try_from(b.as_slice()).ok())
+        .ok_or_else(|| "roster snapshot signature malformed".to_string())?;
+    let mut body = snapshot.clone();
+    body.as_object_mut()
+        .ok_or_else(|| "roster snapshot is not an object".to_string())?
+        .remove("signature");
+    let body_bytes = serde_json::to_vec(&body).map_err(|e| format!("roster body encode: {e}"))?;
+    if !roster_verify(&node_pubkey, &signature, issued_at, &body_bytes) {
+        eprintln!(
+            "sync roster: refused snapshot from {}: signature does not verify",
+            hex_encode(&node_pubkey)
+        );
+        return Err("roster snapshot signature invalid".to_string());
+    }
+    if !is_paired_peer_node(store, &node_pubkey) {
+        eprintln!(
+            "sync roster: refused snapshot from {}: node is not a trusted paired peer",
+            hex_encode(&node_pubkey)
+        );
+        return Err("roster snapshot from untrusted peer".to_string());
+    }
+    let users = parse_roster_users(snapshot.get("users").unwrap_or(&serde_json::Value::Null))
+        .ok_or_else(|| "roster users malformed".to_string())?;
+    let devices = parse_roster_devices(snapshot.get("devices").unwrap_or(&serde_json::Value::Null))
+        .ok_or_else(|| "roster devices malformed".to_string())?;
+    let trust =
+        parse_roster_trust(snapshot.get("sender_trust").unwrap_or(&serde_json::Value::Null))
+            .ok_or_else(|| "roster sender_trust malformed".to_string())?;
+    store
+        .roster_merge(&users, &devices, &trust, now_unix())
+        .map_err(|e| format!("roster merge store error: {e:?}"))
+}
+
+// ---------------------------------------------------------------------------
 // The sync round
 // ---------------------------------------------------------------------------
 
@@ -550,6 +830,10 @@ pub struct PeerSyncReport {
     /// Blobs refused (bad transfer, hash mismatch, store
     /// error) — counted, never silent, never fatal.
     pub blobs_failed: usize,
+    /// Roster snapshot successfully merged from the peer, if any.
+    pub roster_merged: bool,
+    /// When roster merge was refused (untrusted peer, bad sig).
+    pub roster_refused: bool,
     /// Whether the two boxes held the same records and the
     /// same blobs afterwards.
     pub in_sync_after: bool,
@@ -570,6 +854,23 @@ pub fn sync_with_peer<T: SyncTransport, I: FnMut(&Envelope) -> std::result::Resu
     ingest: &mut I,
     blobs: &dyn SyncBlobStore,
 ) -> std::result::Result<PeerSyncReport, String> {
+    let (mut roster_merged, mut roster_refused) = (false, false);
+    match transport.get_json("/sync/roster") {
+        Ok(snapshot) => {
+            let store = store.lock().unwrap();
+            match apply_peer_roster_snapshot(&store, &snapshot) {
+                Ok(_) => roster_merged = true,
+                Err(_) => roster_refused = true,
+            }
+        }
+        Err(e) => {
+            // Peers on an older build without roster export are
+            // skipped; anything else is logged and the round continues.
+            if !e.contains("unknown path") {
+                eprintln!("sync: roster fetch failed: {e}");
+            }
+        }
+    }
     let remote_fp = parse_fingerprint_response(&transport.get_json("/sync/fingerprint")?)
         .ok_or_else(|| "peer fingerprint reply is malformed".to_string())?;
     let local_fp = {
@@ -649,6 +950,8 @@ pub fn sync_with_peer<T: SyncTransport, I: FnMut(&Envelope) -> std::result::Resu
         failed,
         blobs_pulled,
         blobs_failed,
+        roster_merged,
+        roster_refused,
         in_sync_after: all_in_sync(&compare(&local_after, &remote_fp))
             && blobs_in_sync(&blobs_after, &remote_blob_fp),
     })
@@ -1136,12 +1439,18 @@ mod tests {
     struct FakeTransport {
         peer: Mutex<Store>,
         peer_blobs: std::collections::HashMap<[u8; 32], Vec<u8>>,
+        peer_node_key: SigningKey,
     }
 
     impl SyncTransport for FakeTransport {
         fn get_json(&self, path: &str) -> std::result::Result<serde_json::Value, String> {
             let store = self.peer.lock().unwrap();
             match path {
+                "/sync/roster" => {
+                    let pubkey = self.peer_node_key.verifying_key().to_bytes();
+                    roster_snapshot_response_json(&store, &pubkey, &self.peer_node_key, now_unix())
+                        .map_err(|e| format!("{e:?}"))
+                }
                 "/sync/fingerprint" => Ok(fingerprint_response_json(
                     &household_fingerprint(&store).map_err(|e| format!("{e:?}"))?,
                 )),
@@ -1221,6 +1530,7 @@ mod tests {
         let transport = FakeTransport {
             peer: Mutex::new(b),
             peer_blobs: std::collections::HashMap::new(),
+            peer_node_key: SigningKey::from_bytes(&[0xAB; 32]),
         };
         // The test's ingest is a plain store save: signature
         // verification is the ingest pipeline's job (tested
@@ -1256,6 +1566,7 @@ mod tests {
         let transport = FakeTransport {
             peer: Mutex::new(b),
             peer_blobs: std::collections::HashMap::new(),
+            peer_node_key: SigningKey::from_bytes(&[0xAB; 32]),
         };
         let a_for_ingest = a.clone();
         let mut ingest = |env: &Envelope| {
@@ -1447,6 +1758,7 @@ mod tests {
         let transport = FakeTransport {
             peer: Mutex::new(b),
             peer_blobs,
+            peer_node_key: SigningKey::from_bytes(&[0xAB; 32]),
         };
         let local_blobs = MemBlobStore::default();
         let mut ingest = |_: &Envelope| Ok(());
@@ -1474,6 +1786,7 @@ mod tests {
         let transport = FakeTransport {
             peer: Mutex::new(b),
             peer_blobs,
+            peer_node_key: SigningKey::from_bytes(&[0xAB; 32]),
         };
         let local_blobs = MemBlobStore::default();
         let mut ingest = |_: &Envelope| Ok(());
@@ -1482,5 +1795,143 @@ mod tests {
         assert_eq!(report.blobs_failed, 1);
         assert!(!report.in_sync_after);
         assert!(local_blobs.ids().unwrap().is_empty());
+    }
+
+    fn wire_paired_peer(store: &Store, hostname: &str, peer_node: &[u8; 32]) {
+        store
+            .gossip_peers_add_or_update(hostname, 9000, 8003, None)
+            .unwrap();
+        store
+            .node_trust_add(peer_node, Some(hostname), "seed")
+            .unwrap();
+    }
+
+    fn enroll_member(store: &Store, name: &str) -> (crate::keystore::MemberKeystore, u64) {
+        use crate::keystore::MemberKeystore;
+        let mut ks = MemberKeystore::new();
+        ks.generate_member_key().unwrap();
+        ks.add_device_key("phone").unwrap();
+        let member_pk = ks.member_public_key().unwrap();
+        let now = now_unix();
+        let cert = crate::identity::issue_device_certificate(&ks, "phone", now, 0).unwrap();
+        store.user_register(&member_pk, name).unwrap();
+        store.device_add(&cert, now).unwrap();
+        (ks, now)
+    }
+
+    #[test]
+    fn roster_sign_verify_and_refuse_untrusted_peer() {
+        let store = test_store();
+        let rogue = SigningKey::from_bytes(&[0x55; 32]);
+        let rogue_pk = rogue.verifying_key().to_bytes();
+        let snapshot = roster_snapshot_response_json(&store, &rogue_pk, &rogue, 1_700_000_000)
+            .unwrap();
+        assert!(apply_peer_roster_snapshot(&store, &snapshot).is_err());
+    }
+
+    #[test]
+    fn roster_sync_replicates_member_and_enables_device_ingest() {
+        use crate::groupcalls::{build_group_call_note_envelope, ID_SIZE};
+        use crate::proto::GroupCallNote;
+        use crate::gossip::GossipService;
+
+        let node_a = SigningKey::from_bytes(&[0xA1; 32]);
+        let node_b = SigningKey::from_bytes(&[0xB2; 32]);
+        let node_a_pk = node_a.verifying_key().to_bytes();
+        let node_b_pk = node_b.verifying_key().to_bytes();
+
+        let a_store = test_store();
+        let (alice, now) = enroll_member(&a_store, "Alice");
+        let alice_pk = alice.member_public_key().unwrap();
+        wire_paired_peer(&a_store, "box-b", &node_b_pk);
+
+        let note = GroupCallNote {
+            group_id: vec![0x11; ID_SIZE],
+            group_call_id: vec![0x22; ID_SIZE],
+            kind: "started".to_string(),
+            actor_member_pubkey: alice_pk.to_vec(),
+            actor_device_pubkey: Vec::new(),
+            created_at: now,
+            participant_count: 0,
+            duration_seconds: 0,
+            signature: Vec::new(),
+        };
+        let env = build_group_call_note_envelope(&alice, "phone", &note).unwrap();
+        save(&a_store, &env);
+
+        let b = std::sync::Arc::new(Mutex::new(test_store()));
+        wire_paired_peer(&b.lock().unwrap(), "box-a", &node_a_pk);
+        let validation = crate::validation::GossipValidationConfig {
+            max_clock_skew_seconds: 300,
+            message_ttl_seconds: 7 * 24 * 60 * 60,
+            max_payload_bytes: 1024 * 1024,
+        };
+        let pipeline = {
+            let mut service = GossipService::new(0, None, None);
+            service.attach_ingest(b.clone(), validation, None)
+        };
+        assert!(pipeline.ingest_envelope(&env, None).is_err());
+
+        let transport = FakeTransport {
+            peer: Mutex::new(a_store),
+            peer_blobs: std::collections::HashMap::new(),
+            peer_node_key: node_a,
+        };
+        let pipeline_for_ingest = pipeline.clone();
+        let mut ingest = move |env: &Envelope| {
+            pipeline_for_ingest
+                .ingest_envelope(env, None)
+                .map_err(|e| format!("{e}"))
+        };
+        let report =
+            sync_with_peer(&b, &transport, &mut ingest, &MemBlobStore::default()).unwrap();
+        assert!(report.roster_merged);
+        assert_eq!(report.pulled, 1);
+        assert_eq!(report.failed, 0);
+        let store = b.lock().unwrap();
+        assert!(store.user_exists(&alice_pk));
+        assert!(store
+            .device_list(&alice_pk)
+            .unwrap()
+            .iter()
+            .any(|d| d.status == crate::store::DeviceStatus::Active));
+        let device_pk = alice.device_public_key("phone").unwrap();
+        assert!(store.node_trust_is_trusted(&device_pk).unwrap());
+    }
+
+    #[test]
+    fn roster_merge_keeps_member_present_only_locally() {
+        let node_a = SigningKey::from_bytes(&[0xC3; 32]);
+        let node_a_pk = node_a.verifying_key().to_bytes();
+
+        let a_store = test_store();
+        enroll_member(&a_store, "Alice");
+        wire_paired_peer(&a_store, "box-b", &[0xD4; 32]);
+
+        let b = std::sync::Arc::new(Mutex::new(test_store()));
+        let local_only = [0xEE; 32];
+        b.lock()
+            .unwrap()
+            .user_register(&local_only, "LocalOnly")
+            .unwrap();
+        wire_paired_peer(&b.lock().unwrap(), "box-a", &node_a_pk);
+
+        let transport = FakeTransport {
+            peer: Mutex::new(a_store),
+            peer_blobs: std::collections::HashMap::new(),
+            peer_node_key: node_a,
+        };
+        let b_ingest = b.clone();
+        let mut ingest = move |env: &Envelope| {
+            b_ingest
+                .lock()
+                .unwrap()
+                .gossip_store_save_envelope(env, u64::MAX / 2)
+                .map_err(|e| format!("{e:?}"))
+        };
+        sync_with_peer(&b, &transport, &mut ingest, &MemBlobStore::default()).unwrap();
+        let store = b.lock().unwrap();
+        assert!(store.user_exists(&local_only));
+        assert_eq!(store.user_count().unwrap(), 2);
     }
 }
