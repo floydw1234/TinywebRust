@@ -965,6 +965,11 @@ mod tests {
         store.gossip_store_save_envelope(env, u64::MAX / 2).unwrap();
     }
 
+    /// Household sync tests that only need distinct signing
+    /// digests, not valid projection payloads.
+    const TEST_NOTE: u32 = crate::groupcalls::CONTENT_GROUP_CALL_NOTE;
+    const TEST_SHARE: u32 = crate::sessions::CONTENT_GROUP_KEY_SHARE;
+
     #[test]
     fn empty_households_have_empty_fingerprints_and_are_in_sync() {
         let a = test_store();
@@ -980,9 +985,9 @@ mod tests {
     fn same_records_same_fingerprint_regardless_of_arrival_order() {
         let a = test_store();
         let b = test_store();
-        let e1 = envelope(162, 1_700_000_000, b"event one");
-        let e2 = envelope(162, 1_700_000_100, b"event two");
-        let e3 = envelope(174, 1_700_000_200, b"game record");
+        let e1 = envelope(TEST_NOTE, 1_700_000_000, b"note one");
+        let e2 = envelope(TEST_NOTE, 1_700_000_100, b"note two");
+        let e3 = envelope(TEST_SHARE, 1_700_000_200, b"share one");
         save(&a, &e1);
         save(&a, &e2);
         save(&a, &e3);
@@ -1001,8 +1006,8 @@ mod tests {
     fn extra_record_shows_as_behind_one_way_and_ahead_the_other() {
         let a = test_store();
         let b = test_store();
-        let e1 = envelope(162, 1_700_000_000, b"event one");
-        let e2 = envelope(162, 1_700_000_100, b"event two");
+        let e1 = envelope(TEST_NOTE, 1_700_000_000, b"note one");
+        let e2 = envelope(TEST_NOTE, 1_700_000_100, b"note two");
         save(&a, &e1);
         save(&b, &e1);
         save(&b, &e2);
@@ -1021,8 +1026,11 @@ mod tests {
     fn same_count_different_records_is_diverged_not_in_sync() {
         let a = test_store();
         let b = test_store();
-        save(&a, &envelope(162, 1_700_000_000, b"event one"));
-        save(&b, &envelope(162, 1_700_000_000, b"a different event"));
+        save(&a, &envelope(TEST_NOTE, 1_700_000_000, b"note one"));
+        save(
+            &b,
+            &envelope(TEST_NOTE, 1_700_000_000, b"a different note"),
+        );
         let cmp = compare(
             &household_fingerprint(&a).unwrap(),
             &household_fingerprint(&b).unwrap(),
@@ -1047,25 +1055,25 @@ mod tests {
     #[test]
     fn fetch_by_digests_returns_exactly_the_asked_records() {
         let store = test_store();
-        save(&store, &envelope(162, 1_700_000_000, b"event one"));
-        save(&store, &envelope(162, 1_700_000_100, b"event two"));
-        save(&store, &envelope(174, 1_700_000_200, b"game record"));
+        save(&store, &envelope(TEST_NOTE, 1_700_000_000, b"note one"));
+        save(&store, &envelope(TEST_NOTE, 1_700_000_100, b"note two"));
+        save(&store, &envelope(TEST_SHARE, 1_700_000_200, b"share one"));
         let all = store.gossip_store_envelope_digests().unwrap();
         assert_eq!(all.len(), 3);
-        let a_game_digest = all
+        let a_share_digest = all
             .iter()
-            .find(|(ct, _)| *ct == 174)
+            .find(|(ct, _)| *ct == TEST_SHARE)
             .map(|(_, d)| *d)
             .unwrap();
         let got = store
-            .gossip_store_fetch_envelopes_by_digests(&[a_game_digest])
+            .gossip_store_fetch_envelopes_by_digests(&[a_share_digest])
             .unwrap();
         assert_eq!(got.len(), 1);
-        assert_eq!(got[0].0, 174);
-        assert_eq!(got[0].1, a_game_digest);
+        assert_eq!(got[0].0, TEST_SHARE);
+        assert_eq!(got[0].1, a_share_digest);
         assert_eq!(
             got[0].2.header.as_ref().unwrap().content_type,
-            174
+            TEST_SHARE
         );
         // An unknown digest fetches nothing.
         let none = store
@@ -1207,9 +1215,9 @@ mod tests {
         // Box A starts empty; box B holds three records.
         let a = std::sync::Arc::new(Mutex::new(test_store()));
         let b = test_store();
-        save(&b, &envelope(162, 1_700_000_000, b"event one"));
-        save(&b, &envelope(162, 1_700_000_100, b"event two"));
-        save(&b, &envelope(174, 1_700_000_200, b"game record"));
+        save(&b, &envelope(TEST_NOTE, 1_700_000_000, b"note one"));
+        save(&b, &envelope(TEST_NOTE, 1_700_000_100, b"note two"));
+        save(&b, &envelope(TEST_SHARE, 1_700_000_200, b"share one"));
         let transport = FakeTransport {
             peer: Mutex::new(b),
             peer_blobs: std::collections::HashMap::new(),
@@ -1241,10 +1249,10 @@ mod tests {
         let a = std::sync::Arc::new(Mutex::new(test_store()));
         {
             let store = a.lock().unwrap();
-            save(&store, &envelope(162, 1_700_000_000, b"a's own event"));
+            save(&store, &envelope(TEST_NOTE, 1_700_000_000, b"a's own note"));
         }
         let b = test_store();
-        save(&b, &envelope(162, 1_700_000_050, b"b's event"));
+        save(&b, &envelope(TEST_NOTE, 1_700_000_050, b"b's note"));
         let transport = FakeTransport {
             peer: Mutex::new(b),
             peer_blobs: std::collections::HashMap::new(),
@@ -1275,7 +1283,7 @@ mod tests {
     fn type_held_by_one_box_only_is_reported_as_such() {
         let a = test_store();
         let b = test_store();
-        save(&a, &envelope(174, 1_700_000_200, b"game record"));
+        save(&a, &envelope(TEST_SHARE, 1_700_000_200, b"share record"));
         let fa = household_fingerprint(&a).unwrap();
         let fb = household_fingerprint(&b).unwrap();
         let cmp = compare(&fa, &fb);
@@ -1329,6 +1337,83 @@ mod tests {
     }
 
     #[test]
+    fn fingerprint_ignores_superseded_calendar_event_versions() {
+        use crate::events::{build_event_envelope, EVENT_ID_SIZE};
+        use crate::keystore::MemberKeystore;
+        use crate::proto::CalendarEvent;
+
+        fn calendar_event(id_byte: u8, title: &str, updated_at: u64) -> CalendarEvent {
+            CalendarEvent {
+                event_id: vec![id_byte; EVENT_ID_SIZE],
+                title: title.to_string(),
+                notes: String::new(),
+                location: String::new(),
+                start_unix: 1_800_000_000,
+                end_unix: 1_800_003_600,
+                timezone: "America/Denver".to_string(),
+                all_day: false,
+                rrule: String::new(),
+                created_by: Vec::new(),
+                actor_member_pubkey: Vec::new(),
+                actor_device_pubkey: Vec::new(),
+                created_at: updated_at,
+                updated_at,
+                deleted: false,
+                signature: Vec::new(),
+            }
+        }
+
+        fn member(store: &Store, name: &str) -> MemberKeystore {
+            let mut ks = MemberKeystore::new();
+            ks.generate_member_key().unwrap();
+            ks.add_device_key("phone").unwrap();
+            let member_pk = ks.member_public_key().unwrap();
+            let now = 1_700_000_000;
+            let cert = crate::identity::issue_device_certificate(&ks, "phone", now, 0).unwrap();
+            store.user_register(&member_pk, name).unwrap();
+            store.device_add(&cert, now).unwrap();
+            ks
+        }
+
+        let a = test_store();
+        let b = test_store();
+        let alice = member(&a, "Alice");
+        member(&b, "Alice");
+        let alice_pk = alice.member_public_key().unwrap();
+        let mut older = calendar_event(0xE9, "Soccer", 100);
+        older.created_by = alice_pk.to_vec();
+        older.actor_member_pubkey = alice_pk.to_vec();
+        let env_old = build_event_envelope(&alice, "phone", &older).unwrap();
+        let mut newer = calendar_event(0xE9, "Soccer (moved)", 200);
+        newer.created_by = alice_pk.to_vec();
+        newer.created_at = 100;
+        newer.actor_member_pubkey = alice_pk.to_vec();
+        let env_new = build_event_envelope(&alice, "phone", &newer).unwrap();
+
+        // Box A heard both versions; box B correctly refused the
+        // stale one and holds only the newest.
+        save(&a, &env_old);
+        save(&a, &env_new);
+        save(&b, &env_new);
+
+        let fa = household_fingerprint(&a).unwrap();
+        let fb = household_fingerprint(&b).unwrap();
+        assert_eq!(fa, fb);
+        assert!(all_in_sync(&compare(&fa, &fb)));
+        assert_eq!(
+            a.gossip_store_envelopes_with_digests().unwrap().len(),
+            2,
+            "superseded rows may remain in the envelope store"
+        );
+        assert_eq!(b.gossip_store_envelopes_with_digests().unwrap().len(), 1);
+        assert_eq!(
+            a.gossip_store_envelope_digests().unwrap().len(),
+            1,
+            "fingerprint counts only the current version"
+        );
+    }
+
+    #[test]
     fn node_announcements_are_not_household_records() {
         // A box's own announcement sits in its envelope
         // store, but the sync fingerprint must not count
@@ -1343,10 +1428,10 @@ mod tests {
                 b"node announcement",
             ),
         );
-        save(&store, &envelope(162, 1_700_000_100, b"real event"));
+        save(&store, &envelope(TEST_NOTE, 1_700_000_100, b"real note"));
         let fp = household_fingerprint(&store).unwrap();
         assert_eq!(fp.len(), 1);
-        assert_eq!(fp[0].content_type, 162);
+        assert_eq!(fp[0].content_type, TEST_NOTE);
         assert_eq!(fp[0].count, 1);
         assert_eq!(store.gossip_store_envelope_digests().unwrap().len(), 1);
     }
