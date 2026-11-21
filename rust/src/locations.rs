@@ -71,6 +71,8 @@ pub enum Error {
     /// A newer (or conflicting same-clock) version is already
     /// held; this one changes nothing.
     StaleVersion(String),
+    /// Policy refusal (e.g. fledgling members).
+    NotAuthorized(String),
 }
 
 impl fmt::Display for Error {
@@ -84,6 +86,7 @@ impl fmt::Display for Error {
                 write!(f, "acting device not enrolled/trusted: {m}")
             }
             Error::StaleVersion(m) => write!(f, "stale location version: {m}"),
+            Error::NotAuthorized(m) => write!(f, "actor not authorized: {m}"),
         }
     }
 }
@@ -352,6 +355,11 @@ fn verify_location_envelope_inner(
             hex(actor_device)
         )));
     }
+    if store.member_is_fledgling(actor_member)? {
+        return Err(Error::NotAuthorized(
+            "fledgling members may not publish location".into(),
+        ));
+    }
 
     // Version rule, against the projection of what this node
     // already holds: per member the greatest updated_at wins.
@@ -442,6 +450,23 @@ mod tests {
         // Pinned: next free value after CONTENT_MESSAGE_REACTION
         // (163). The phone apps depend on this number.
         assert_eq!(CONTENT_MEMBER_LOCATION, 164);
+    }
+
+    #[test]
+    fn fledgling_location_is_refused() {
+        let store = test_store();
+        let sponsor = make_member(&store, "Sponsor");
+        let guest = make_member(&store, "Guest");
+        store
+            .member_set_fledgling(
+                &guest.member_public_key().unwrap(),
+                &sponsor.member_public_key().unwrap(),
+            )
+            .unwrap();
+        let location = base_location(39.7392, -104.9903, 12.5, false, 1_700_000_100);
+        let envelope = build_location_envelope(&guest, "phone", &location).unwrap();
+        let err = verify_location_envelope(&store, &envelope, 1_700_000_200).unwrap_err();
+        assert!(matches!(err, Error::NotAuthorized(_)), "got {err}");
     }
 
     #[test]

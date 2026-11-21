@@ -396,6 +396,10 @@ pub struct RosterUserRow {
     pub is_active: bool,
     pub created_at: u64,
     pub updated_at: u64,
+    /// Limited household member (guest of a sponsor kid); syncs via roster.
+    pub is_fledgling: bool,
+    /// Sponsor member when [`is_fledgling`] (the kid who vouched for them).
+    pub fledgling_sponsor_member_pubkey: Option<[u8; PUBKEY_SIZE]>,
 }
 
 /// Outcome counters from [`Store::roster_merge`].
@@ -941,6 +945,11 @@ pub struct PairingRecord {
     /// invite QR (32 lowercase hex chars), or `None` when the
     /// begin was untagged. Identification only, never a capability.
     pub invite_id: Option<String>,
+    /// When true, the joiner is enrolling as a fledgling member
+    /// (set on begin and/or confirmed on approve).
+    pub is_fledgling: bool,
+    /// The sponsor kid's member key when [`is_fledgling`].
+    pub fledgling_sponsor_member_pubkey: Option<[u8; PUBKEY_SIZE]>,
 }
 
 /// One row of the `presence_challenges` table: a single-use
@@ -1147,7 +1156,9 @@ const CREATE_IDX_ENV_SENDER: &str =
     "CREATE INDEX IF NOT EXISTS idx_gossip_env_sender ON gossip_envelopes(sender);";
 const CREATE_ENVELOPE_RECIPIENTS: &str = "CREATE TABLE IF NOT EXISTS gossip_envelope_recipients (envelope_id INTEGER NOT NULL,recipient_pubkey BLOB NOT NULL,key_nonce BLOB NOT NULL,wrapped_key BLOB NOT NULL,PRIMARY KEY (envelope_id, recipient_pubkey),FOREIGN KEY (envelope_id) REFERENCES gossip_envelopes(id) ON DELETE CASCADE);";
 const CREATE_IDX_ENV_RECIPIENT: &str = "CREATE INDEX IF NOT EXISTS idx_gossip_env_recipient ON gossip_envelope_recipients(recipient_pubkey);";
-const CREATE_USERS: &str = "CREATE TABLE IF NOT EXISTS users (    id INTEGER PRIMARY KEY AUTOINCREMENT,    pubkey TEXT NOT NULL UNIQUE,    username TEXT NOT NULL,    age INTEGER,    registration_transaction_id INTEGER,    created_at INTEGER NOT NULL DEFAULT (strftime('%s','now')),    updated_at INTEGER NOT NULL DEFAULT (strftime('%s','now')),    is_active INTEGER DEFAULT 1);";
+const CREATE_USERS: &str = "CREATE TABLE IF NOT EXISTS users (    id INTEGER PRIMARY KEY AUTOINCREMENT,    pubkey TEXT NOT NULL UNIQUE,    username TEXT NOT NULL,    age INTEGER,    registration_transaction_id INTEGER,    created_at INTEGER NOT NULL DEFAULT (strftime('%s','now')),    updated_at INTEGER NOT NULL DEFAULT (strftime('%s','now')),    is_active INTEGER DEFAULT 1,    is_fledgling INTEGER NOT NULL DEFAULT 0,    fledgling_sponsor_pubkey TEXT);";
+const ADD_USERS_IS_FLEDGLING: &str = "ALTER TABLE users ADD COLUMN is_fledgling INTEGER NOT NULL DEFAULT 0;";
+const ADD_USERS_FLEDGLING_SPONSOR: &str = "ALTER TABLE users ADD COLUMN fledgling_sponsor_pubkey TEXT;";
 const CREATE_ROLES: &str = "CREATE TABLE IF NOT EXISTS roles (    id INTEGER PRIMARY KEY AUTOINCREMENT,    name TEXT NOT NULL UNIQUE,    description TEXT,    created_at INTEGER NOT NULL DEFAULT (strftime('%s','now')),    updated_at INTEGER NOT NULL DEFAULT (strftime('%s','now')));";
 const CREATE_PERMISSIONS: &str = "CREATE TABLE IF NOT EXISTS permissions (    id INTEGER PRIMARY KEY AUTOINCREMENT,    name TEXT NOT NULL UNIQUE,    permission_flags INTEGER NOT NULL,    scope_flags INTEGER NOT NULL,    condition_flags INTEGER NOT NULL,    category INTEGER NOT NULL,    description TEXT,    created_at INTEGER NOT NULL DEFAULT (strftime('%s','now')),    updated_at INTEGER NOT NULL DEFAULT (strftime('%s','now')));";
 const CREATE_USER_ROLES: &str = "CREATE TABLE IF NOT EXISTS user_roles (    id INTEGER PRIMARY KEY AUTOINCREMENT,    user_id INTEGER NOT NULL,    role_id INTEGER NOT NULL,    assigned_at INTEGER NOT NULL DEFAULT (strftime('%s','now')),    assigned_by_user_id INTEGER,    assignment_transaction_id INTEGER,    is_active INTEGER DEFAULT 1,    UNIQUE(user_id, role_id));";
@@ -1198,8 +1209,11 @@ const CREATE_IDX_PEERS_PUBKEY: &str =
     "CREATE INDEX IF NOT EXISTS idx_gossip_peers_node_pubkey ON gossip_peers(node_pubkey);";
 const CREATE_NODE_TRUST: &str = "CREATE TABLE IF NOT EXISTS node_trust ( node_pubkey BLOB PRIMARY KEY, hostname TEXT, trusted_at INTEGER NOT NULL, source TEXT NOT NULL DEFAULT '');";
 const CREATE_DEVICES: &str = "CREATE TABLE IF NOT EXISTS devices ( member_pubkey BLOB NOT NULL, device_pubkey BLOB NOT NULL, label TEXT NOT NULL DEFAULT '', cert BLOB NOT NULL, cert_hash BLOB NOT NULL, status TEXT NOT NULL DEFAULT 'active', issued_at INTEGER NOT NULL DEFAULT 0, expires_at INTEGER NOT NULL DEFAULT 0, revoked_at INTEGER, created_at INTEGER NOT NULL DEFAULT (strftime('%s','now')), updated_at INTEGER NOT NULL DEFAULT (strftime('%s','now')), PRIMARY KEY (member_pubkey, device_pubkey));";
-const CREATE_PAIRING_CODES: &str = "CREATE TABLE IF NOT EXISTS pairing_codes ( code_hash BLOB PRIMARY KEY, member_pubkey BLOB NOT NULL, device_pubkey BLOB NOT NULL, display_name TEXT NOT NULL DEFAULT '', cert BLOB NOT NULL, cert_hash BLOB NOT NULL, status TEXT NOT NULL DEFAULT 'pending', created_at INTEGER NOT NULL, expires_at INTEGER NOT NULL, used_at INTEGER, invite_id TEXT);";
+const CREATE_PAIRING_CODES: &str = "CREATE TABLE IF NOT EXISTS pairing_codes ( code_hash BLOB PRIMARY KEY, member_pubkey BLOB NOT NULL, device_pubkey BLOB NOT NULL, display_name TEXT NOT NULL DEFAULT '', cert BLOB NOT NULL, cert_hash BLOB NOT NULL, status TEXT NOT NULL DEFAULT 'pending', created_at INTEGER NOT NULL, expires_at INTEGER NOT NULL, used_at INTEGER, invite_id TEXT, is_fledgling INTEGER NOT NULL DEFAULT 0, fledgling_sponsor_member_pubkey BLOB);";
 const ADD_PAIRING_INVITE_ID: &str = "ALTER TABLE pairing_codes ADD COLUMN invite_id TEXT;";
+const ADD_PAIRING_IS_FLEDGLING: &str = "ALTER TABLE pairing_codes ADD COLUMN is_fledgling INTEGER NOT NULL DEFAULT 0;";
+const ADD_PAIRING_FLEDGLING_SPONSOR: &str =
+    "ALTER TABLE pairing_codes ADD COLUMN fledgling_sponsor_member_pubkey BLOB;";
 const CREATE_PRESENCE_CHALLENGES: &str = "CREATE TABLE IF NOT EXISTS presence_challenges ( code_hash BLOB PRIMARY KEY, nonce_hash BLOB NOT NULL, status TEXT NOT NULL DEFAULT 'pending', created_at INTEGER NOT NULL, expires_at INTEGER NOT NULL, used_at INTEGER);";
 const CREATE_STREAM_TOKENS: &str = "CREATE TABLE IF NOT EXISTS stream_tokens ( token_hash BLOB PRIMARY KEY, member_pubkey BLOB NOT NULL, blob_id BLOB NOT NULL, created_at INTEGER NOT NULL, expires_at INTEGER NOT NULL);";
 const CREATE_PUSH_TOKENS: &str = "CREATE TABLE IF NOT EXISTS push_tokens ( member_pubkey BLOB NOT NULL, device_pubkey BLOB NOT NULL, platform TEXT NOT NULL, token TEXT NOT NULL, environment TEXT NOT NULL DEFAULT 'sandbox', updated_at INTEGER NOT NULL DEFAULT 0, PRIMARY KEY (device_pubkey, platform));";
@@ -3022,19 +3036,27 @@ impl Store {
 
     /// Every user row for a roster snapshot export.
     pub fn roster_users_list(&self) -> Result<Vec<RosterUserRow>> {
+        self.users_fledgling_columns_init()?;
         let mut stmt = self.conn.prepare(
-            "SELECT pubkey, username, is_active, created_at, updated_at FROM users ORDER BY pubkey ASC",
+            "SELECT pubkey, username, is_active, created_at, updated_at, is_fledgling, fledgling_sponsor_pubkey FROM users ORDER BY pubkey ASC",
         )?;
         let rows = stmt.query_map([], |row| {
             let hex: String = row.get(0)?;
             let pubkey = hex_text_to_pubkey(&hex)
                 .ok_or_else(|| rusqlite::Error::InvalidQuery)?;
+            let is_fledgling = row.get::<_, i64>(5)? != 0;
+            let sponsor_hex: Option<String> = row.get(6)?;
+            let fledgling_sponsor_member_pubkey = sponsor_hex
+                .as_deref()
+                .and_then(hex_text_to_pubkey);
             Ok(RosterUserRow {
                 pubkey,
                 username: row.get(1)?,
                 is_active: row.get::<_, i64>(2)? != 0,
                 created_at: row.get::<_, i64>(3)? as u64,
                 updated_at: row.get::<_, i64>(4)? as u64,
+                is_fledgling,
+                fledgling_sponsor_member_pubkey,
             })
         })?;
         let mut out = Vec::new();
@@ -3122,24 +3144,32 @@ impl Store {
                 return Ok(false);
             }
             self.conn.execute(
-                "UPDATE users SET username = ?, is_active = ?, updated_at = ? WHERE pubkey = ?",
+                "UPDATE users SET username = ?, is_active = ?, updated_at = ?, is_fledgling = ?, fledgling_sponsor_pubkey = ? WHERE pubkey = ?",
                 params![
                     row.username,
                     if row.is_active { 1i64 } else { 0i64 },
                     row.updated_at as i64,
+                    if row.is_fledgling { 1i64 } else { 0i64 },
+                    row.fledgling_sponsor_member_pubkey
+                        .as_ref()
+                        .map(hex_encode_pubkey),
                     hex,
                 ],
             )?;
             return Ok(true);
         }
         self.conn.execute(
-            "INSERT INTO users (pubkey, username, is_active, created_at, updated_at) VALUES (?, ?, ?, ?, ?)",
+            "INSERT INTO users (pubkey, username, is_active, created_at, updated_at, is_fledgling, fledgling_sponsor_pubkey) VALUES (?, ?, ?, ?, ?, ?, ?)",
             params![
                 hex,
                 row.username,
                 if row.is_active { 1i64 } else { 0i64 },
                 row.created_at as i64,
                 row.updated_at as i64,
+                if row.is_fledgling { 1i64 } else { 0i64 },
+                row.fledgling_sponsor_member_pubkey
+                    .as_ref()
+                    .map(hex_encode_pubkey),
             ],
         )?;
         Ok(true)
@@ -3419,10 +3449,63 @@ impl Store {
     /// [`Store::devices_init`]).
     pub fn pairings_init(&self) -> Result<()> {
         self.conn.execute_batch(CREATE_PAIRING_CODES)?;
-        match self.conn.execute_batch(ADD_PAIRING_INVITE_ID) {
-            Ok(()) => {}
-            Err(e) if e.to_string().contains("duplicate column name") => {}
-            Err(e) => return Err(e.into()),
+        for ddl in [
+            ADD_PAIRING_INVITE_ID,
+            ADD_PAIRING_IS_FLEDGLING,
+            ADD_PAIRING_FLEDGLING_SPONSOR,
+        ] {
+            match self.conn.execute_batch(ddl) {
+                Ok(()) => {}
+                Err(e) if e.to_string().contains("duplicate column name") => {}
+                Err(e) => return Err(e.into()),
+            }
+        }
+        Ok(())
+    }
+
+    /// Ensure `users` has fledgling columns (lazy migration).
+    pub fn users_fledgling_columns_init(&self) -> Result<()> {
+        self.conn.execute_batch(CREATE_USERS)?;
+        for ddl in [ADD_USERS_IS_FLEDGLING, ADD_USERS_FLEDGLING_SPONSOR] {
+            match self.conn.execute_batch(ddl) {
+                Ok(()) => {}
+                Err(e) if e.to_string().contains("duplicate column name") => {}
+                Err(e) => return Err(e.into()),
+            }
+        }
+        Ok(())
+    }
+
+    /// Whether `member_pubkey` is a fledgling (limited) member.
+    pub fn member_is_fledgling(&self, member_pubkey: &[u8; PUBKEY_SIZE]) -> Result<bool> {
+        self.users_fledgling_columns_init()?;
+        let hex = hex_encode_pubkey(member_pubkey);
+        let mut stmt = self
+            .conn
+            .prepare("SELECT is_fledgling FROM users WHERE pubkey = ?")?;
+        let mut rows = stmt.query(params![hex])?;
+        match rows.next()? {
+            Some(row) => Ok(row.get::<_, i64>(0)? != 0),
+            None => Ok(false),
+        }
+    }
+
+    /// Mark a registered member as a fledgling sponsored by `sponsor`
+    /// (tests and enrollment completion).
+    pub fn member_set_fledgling(
+        &self,
+        member_pubkey: &[u8; PUBKEY_SIZE],
+        sponsor_member_pubkey: &[u8; PUBKEY_SIZE],
+    ) -> Result<()> {
+        self.users_fledgling_columns_init()?;
+        let hex = hex_encode_pubkey(member_pubkey);
+        let sponsor_hex = hex_encode_pubkey(sponsor_member_pubkey);
+        let changed = self.conn.execute(
+            "UPDATE users SET is_fledgling = 1, fledgling_sponsor_pubkey = ? WHERE pubkey = ?",
+            params![sponsor_hex, hex],
+        )?;
+        if changed == 0 {
+            return Err(invalid("member is not registered"));
         }
         Ok(())
     }
@@ -3456,6 +3539,8 @@ impl Store {
         now: u64,
         expires_at: u64,
         invite_id: Option<&str>,
+        is_fledgling: bool,
+        fledgling_sponsor_member_pubkey: Option<&[u8; PUBKEY_SIZE]>,
     ) -> Result<()> {
         self.pairings_init()?;
         crate::identity::verify_device_certificate(cert, now).map_err(|e| {
@@ -3469,7 +3554,7 @@ impl Store {
             params![&cert.member_pubkey[..], &cert.device_pubkey[..]],
         )?;
         self.conn.execute(
-            "INSERT INTO pairing_codes (code_hash, member_pubkey, device_pubkey, display_name, cert, cert_hash, status, created_at, expires_at, used_at, invite_id) VALUES (?, ?, ?, ?, ?, ?, 'pending', ?, ?, NULL, ?)",
+            "INSERT INTO pairing_codes (code_hash, member_pubkey, device_pubkey, display_name, cert, cert_hash, status, created_at, expires_at, used_at, invite_id, is_fledgling, fledgling_sponsor_member_pubkey) VALUES (?, ?, ?, ?, ?, ?, 'pending', ?, ?, NULL, ?, ?, ?)",
             params![
                 &code_hash[..],
                 &cert.member_pubkey[..],
@@ -3480,6 +3565,8 @@ impl Store {
                 now as i64,
                 expires_at as i64,
                 invite_id,
+                if is_fledgling { 1i64 } else { 0i64 },
+                fledgling_sponsor_member_pubkey.map(|k| &k[..]),
             ],
         )?;
         Ok(())
@@ -3490,7 +3577,7 @@ impl Store {
     pub fn pairing_get(&self, code_hash: &[u8; 32]) -> Result<Option<PairingRecord>> {
         self.pairings_init()?;
         let mut stmt = self.conn.prepare(
-            "SELECT code_hash, member_pubkey, device_pubkey, display_name, cert, cert_hash, status, created_at, expires_at, used_at, invite_id FROM pairing_codes WHERE code_hash = ?",
+            "SELECT code_hash, member_pubkey, device_pubkey, display_name, cert, cert_hash, status, created_at, expires_at, used_at, invite_id, is_fledgling, fledgling_sponsor_member_pubkey FROM pairing_codes WHERE code_hash = ?",
         )?;
         let mut rows = stmt.query(params![&code_hash[..]])?;
         match rows.next()? {
@@ -3505,7 +3592,7 @@ impl Store {
     pub fn pairing_list_pending(&self) -> Result<Vec<PairingRecord>> {
         self.pairings_init()?;
         let mut stmt = self.conn.prepare(
-            "SELECT code_hash, member_pubkey, device_pubkey, display_name, cert, cert_hash, status, created_at, expires_at, used_at, invite_id FROM pairing_codes WHERE status = 'pending' ORDER BY created_at, code_hash",
+            "SELECT code_hash, member_pubkey, device_pubkey, display_name, cert, cert_hash, status, created_at, expires_at, used_at, invite_id, is_fledgling, fledgling_sponsor_member_pubkey FROM pairing_codes WHERE status = 'pending' ORDER BY created_at, code_hash",
         )?;
         let rows = stmt.query_map([], pairing_from_row)?;
         let mut records = Vec::new();
@@ -3782,6 +3869,26 @@ impl Store {
     /// audit record, and mark the pairing used. The certificate
     /// is re-verified at completion time, so a certificate that
     /// lapsed between begin and approve completes nothing.
+    /// Set fledgling enrollment markers on a pending pairing
+    /// (parent approver path, after validation).
+    pub fn pairing_set_fledgling_flags(
+        &self,
+        code_hash: &[u8; 32],
+        is_fledgling: bool,
+        fledgling_sponsor_member_pubkey: Option<&[u8; PUBKEY_SIZE]>,
+    ) -> Result<()> {
+        self.pairings_init()?;
+        self.conn.execute(
+            "UPDATE pairing_codes SET is_fledgling = ?, fledgling_sponsor_member_pubkey = ? WHERE code_hash = ?",
+            params![
+                if is_fledgling { 1i64 } else { 0i64 },
+                fledgling_sponsor_member_pubkey.map(|k| &k[..]),
+                &code_hash[..],
+            ],
+        )?;
+        Ok(())
+    }
+
     pub fn pairing_complete(
         &self,
         code_hash: &[u8; 32],
@@ -3791,6 +3898,7 @@ impl Store {
         self.pairings_init()?;
         self.enrollments_init()?;
         self.devices_init()?;
+        self.users_fledgling_columns_init()?;
         let Some(record) = self.pairing_get(code_hash)? else {
             return Ok(PairingCompleteOutcome::UnknownCode);
         };
@@ -3817,9 +3925,29 @@ impl Store {
         }
         let tx = self.conn.unchecked_transaction()?;
         tx.execute(
-            "INSERT INTO users (pubkey, username, is_active) VALUES (?, ?, 1) ON CONFLICT(pubkey) DO NOTHING",
-            params![hex_encode_pubkey(&record.member_pubkey), record.display_name],
+            "INSERT INTO users (pubkey, username, is_active, is_fledgling, fledgling_sponsor_pubkey) VALUES (?, ?, 1, ?, ?) ON CONFLICT(pubkey) DO NOTHING",
+            params![
+                hex_encode_pubkey(&record.member_pubkey),
+                record.display_name,
+                if record.is_fledgling { 1i64 } else { 0i64 },
+                record
+                    .fledgling_sponsor_member_pubkey
+                    .as_ref()
+                    .map(hex_encode_pubkey),
+            ],
         )?;
+        if record.is_fledgling {
+            tx.execute(
+                "UPDATE users SET is_fledgling = 1, fledgling_sponsor_pubkey = ? WHERE pubkey = ?",
+                params![
+                    record
+                        .fledgling_sponsor_member_pubkey
+                        .as_ref()
+                        .map(hex_encode_pubkey),
+                    hex_encode_pubkey(&record.member_pubkey),
+                ],
+            )?;
+        }
         insert_device_row(&tx, &cert, &record.cert, &record.cert_hash, now)?;
         insert_enrollment_row(
             &tx,
@@ -6872,6 +7000,10 @@ fn pairing_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<PairingRecord> 
         expires_at: row.get::<_, i64>(8)? as u64,
         used_at: row.get::<_, Option<i64>>(9)?.map(|v| v as u64),
         invite_id: row.get(10)?,
+        is_fledgling: row.get::<_, i64>(11)? != 0,
+        fledgling_sponsor_member_pubkey: row
+            .get::<_, Option<Vec<u8>>>(12)?
+            .and_then(|blob| <[u8; PUBKEY_SIZE]>::try_from(blob.as_slice()).ok()),
     })
 }
 
@@ -8274,6 +8406,8 @@ mod tests {
                 NOW,
                 NOW + 600,
                 Some("0123456789abcdef0123456789abcdef"),
+                false,
+                None,
             )
             .unwrap();
         let record = store.pairing_get(&hash_a).unwrap().unwrap();
@@ -8295,7 +8429,7 @@ mod tests {
         // A fresh begin for the same (member, device) retires
         // the earlier pending code: only the newest can complete.
         store
-            .pairing_create(&hash_b, &cert, "New Member", NOW + 1, NOW + 601, None)
+            .pairing_create(&hash_b, &cert, "New Member", NOW + 1, NOW + 601, None, false, None)
             .unwrap();
         assert_eq!(
             store.pairing_get(&hash_a).unwrap().unwrap().status,
@@ -8316,7 +8450,7 @@ mod tests {
         let mut forged = cert.clone();
         forged.label = "forged".to_string();
         assert!(store
-            .pairing_create(&[0xC3; 32], &forged, "Forged", NOW, NOW + 600, None)
+            .pairing_create(&[0xC3; 32], &forged, "Forged", NOW, NOW + 600, None, false, None)
             .is_err());
         assert!(store.pairing_get(&[0xC3; 32]).unwrap().is_none());
     }
@@ -8335,7 +8469,7 @@ mod tests {
         let (_member, cert, _member_pk, _device_pk) = member_with_cert("phone", NOW);
         let code_hash = [0xF6; 32];
         store
-            .pairing_create(&code_hash, &cert, "Old DB", NOW, NOW + 600, None)
+            .pairing_create(&code_hash, &cert, "Old DB", NOW, NOW + 600, None, false, None)
             .unwrap();
         let record = store.pairing_get(&code_hash).unwrap().unwrap();
         assert_eq!(record.invite_id, None);
@@ -8349,6 +8483,8 @@ mod tests {
                 NOW + 1,
                 NOW + 601,
                 Some("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"),
+                false,
+                None,
             )
             .unwrap();
         assert_eq!(
@@ -8364,7 +8500,7 @@ mod tests {
         let (_member, cert, member_pk, device_pk) = member_with_cert("phone", NOW);
         let code_hash = [0xD4; 32];
         store
-            .pairing_create(&code_hash, &cert, "New Member", NOW, NOW + 600, None)
+            .pairing_create(&code_hash, &cert, "New Member", NOW, NOW + 600, None, false, None)
             .unwrap();
 
         // Unknown codes complete nothing.
@@ -8419,7 +8555,7 @@ mod tests {
         let (_member, cert, member_pk, device_pk) = member_with_cert("phone", NOW);
         let code_hash = [0xE5; 32];
         store
-            .pairing_create(&code_hash, &cert, "Late Member", NOW, NOW + 600, None)
+            .pairing_create(&code_hash, &cert, "Late Member", NOW, NOW + 600, None, false, None)
             .unwrap();
         assert_eq!(
             store

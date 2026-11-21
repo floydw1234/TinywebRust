@@ -30,7 +30,7 @@ use sha2::{Digest, Sha256};
 
 use crate::keystore::{self, MemberKeystore};
 use crate::proto::{CouchChat, CouchSeat, Envelope, EnvelopeHeader, TvState};
-use crate::store::{Store, PUBKEY_SIZE};
+use crate::store::{Store, TvStateRecord, PUBKEY_SIZE};
 use crate::validation;
 
 /// `CONTENT_TV_STATE` (`envelope.proto`). Next free after
@@ -288,6 +288,7 @@ fn verify_tv_state_inner(store: &Store, envelope: &Envelope, now: u64) -> Result
     // (single-row) state.
     store.tv_state_project_pending()?;
     let current = store.tv_state_get()?;
+    check_fledgling_tv_state(store, actor_member, &state, &current)?;
     if let Some(current) = &current {
         if state.updated_at < current.updated_at { return Err(Error::StaleVersion(format!("tv state at {} older than held {}", state.updated_at, current.updated_at))); }
         if state.updated_at == current.updated_at && state.encode_to_vec() != current.payload { return Err(Error::StaleVersion(format!("tv state already has a different version at {}", state.updated_at))); }
@@ -328,6 +329,51 @@ fn verify_tv_state_inner(store: &Store, envelope: &Envelope, now: u64) -> Result
         if !store.device_is_trusted(remote_member, remote_device, now)? { return Err(Error::NotAuthorized(format!("remote member={} device={} is not enrolled/trusted", hex(remote_member), hex(remote_device)))); }
     }
     Ok(state)
+}
+
+fn tv_state_would_change_playback(state: &TvState, current: &Option<TvStateRecord>) -> bool {
+    let Some(current) = current else {
+        return state.status != "off";
+    };
+    if state.status != current.status {
+        return true;
+    }
+    if state.position_seconds != current.position_seconds {
+        return true;
+    }
+    if state.item_id != current.item_id {
+        return true;
+    }
+    if state.session_id != current.session_id {
+        return true;
+    }
+  if state.remote_member_pubkey != current.remote_member_pubkey {
+        return true;
+    }
+    state.remote_device_pubkey != current.remote_device_pubkey
+}
+
+fn check_fledgling_tv_state(
+    store: &Store,
+    actor_member: &[u8; PUBKEY_SIZE],
+    state: &TvState,
+    current: &Option<TvStateRecord>,
+) -> Result<()> {
+    if !store.member_is_fledgling(actor_member)? {
+        return Ok(());
+    }
+    let remote_member = <[u8; PUBKEY_SIZE]>::try_from(state.remote_member_pubkey.as_slice()).ok();
+    if remote_member == Some(*actor_member) {
+        return Err(Error::NotAuthorized(
+            "fledgling members may not hold the TV remote".into(),
+        ));
+    }
+    if tv_state_would_change_playback(state, current) {
+        return Err(Error::NotAuthorized(
+            "fledgling members may not change TV playback".into(),
+        ));
+    }
+    Ok(())
 }
 
 // --- Couch seat -----------------------------------------------
@@ -570,6 +616,46 @@ mod tests {
         // Unknown kind rejected.
         let bad = build_couch_chat_envelope(&bob, "phone", &chat(1, 11, "shout", "hi", 1_700_000_400)).unwrap();
         assert!(verify_couch_chat_envelope(&store, &bad, now).is_err());
+    }
+
+    #[test]
+    fn fledgling_cannot_hold_or_change_tv_but_may_use_couch() {
+        let store = test_store();
+        let sponsor = make_member(&store, "Sponsor");
+        let guest = make_member(&store, "Guest");
+        let sponsor_pk = pk(&sponsor);
+        store
+            .member_set_fledgling(&pk(&guest), &sponsor_pk)
+            .unwrap();
+        assert!(store.member_is_fledgling(&pk(&guest)).unwrap());
+        let now = 1_700_001_000;
+
+        let turn_on = build_tv_state_envelope(
+            &guest,
+            "phone",
+            &tv(7, "playing", 0, 1, None, 1_700_000_100),
+        )
+        .unwrap();
+        let err = verify_tv_state_envelope(&store, &turn_on, now).unwrap_err();
+        assert!(matches!(err, Error::NotAuthorized(_)), "got {err}");
+
+        let seat_at = 1_700_000_150u64;
+        let seat_env = build_couch_seat_envelope(&guest, "phone", &seat(1, true, seat_at)).unwrap();
+        verify_couch_seat_envelope(&store, &seat_env, seat_at + 10).unwrap();
+        save(&store, &seat_env);
+        assert_eq!(
+            store.couch_seats_current(&[1u8; 16], seat_at + 10).unwrap().len(),
+            1
+        );
+
+        // Normal (non-fledgling) member unchanged.
+        let e1 = build_tv_state_envelope(
+            &sponsor,
+            "phone",
+            &tv(7, "playing", 0, 1, None, 1_700_000_200),
+        )
+        .unwrap();
+        verify_tv_state_envelope(&store, &e1, now).unwrap();
     }
 
     #[test]
