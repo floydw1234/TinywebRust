@@ -586,6 +586,16 @@ pub enum Route {
     SyncStatus,
     /// `GET /sync/roster` — node-signed household roster snapshot.
     SyncRoster,
+    /// `POST /sync/pair/request` — a new box introduces itself.
+    SyncPairRequest,
+    /// `GET /sync/pair/pending` — pending box-pair requests.
+    SyncPairPending,
+    /// `POST /sync/pair/approve` — parent approves a box pair.
+    SyncPairApprove,
+    /// `POST /sync/pair/deny` — parent denies a box pair.
+    SyncPairDeny,
+    /// `GET /sync/pair/status` — requesting box polls approval.
+    SyncPairStatus,
     /// No route matched: C replies 404.
     NotFound,
 }
@@ -651,6 +661,11 @@ pub fn route(path: &str) -> Route {
         "/sync/blob" => Route::SyncBlob,
         "/sync/status" => Route::SyncStatus,
         "/sync/roster" => Route::SyncRoster,
+        "/sync/pair/request" => Route::SyncPairRequest,
+        "/sync/pair/pending" => Route::SyncPairPending,
+        "/sync/pair/approve" => Route::SyncPairApprove,
+        "/sync/pair/deny" => Route::SyncPairDeny,
+        "/sync/pair/status" => Route::SyncPairStatus,
         _ => {
             if let Some(rest) = path.strip_prefix("/blobs/") {
                 if !rest.is_empty() && !rest.contains('/') {
@@ -749,6 +764,8 @@ fn allowed_methods_for(path: &str) -> &'static str {
         "/sync/blob-fingerprint" | "/sync/blob-ids" | "/sync/blob" => "GET, OPTIONS",
         "/sync/status" => "GET, OPTIONS",
         "/sync/roster" => "GET, OPTIONS",
+        "/sync/pair/request" | "/sync/pair/approve" | "/sync/pair/deny" => "POST, OPTIONS",
+        "/sync/pair/pending" | "/sync/pair/status" => "GET, OPTIONS",
         _ if path.starts_with("/blobs/") => "GET, PUT, OPTIONS",
         _ if path.starts_with("/events/") => "GET, POST, PUT, DELETE, OPTIONS",
         "/content/recent" => "GET, OPTIONS",
@@ -794,6 +811,13 @@ pub struct ApiState {
     /// secret + fetcher + 1h cache), `None` when no wake secret
     /// is configured: turn-credentials then replies 503.
     pub turn_service: Option<Arc<crate::turn::TurnService>>,
+    /// This box's reachable address for approved pair status
+    /// (`GET /sync/pair/status`); empty uses `"unknown"`.
+    pub node_address: String,
+    /// This box's HTTP API port (same).
+    pub node_api_port: u16,
+    /// This box's node Ed25519 public key (pair-status peer info).
+    pub node_pubkey: Option<[u8; PUBKEY_SIZE]>,
 }
 
 impl ApiState {
@@ -810,6 +834,9 @@ impl ApiState {
                 .join(format!("tinyweb-blobs-{}", std::process::id())),
             wake_service: None,
             turn_service: None,
+            node_address: String::new(),
+            node_api_port: 0,
+            node_pubkey: None,
         }
     }
 
@@ -828,6 +855,9 @@ impl ApiState {
             blob_dir,
             wake_service: None,
             turn_service: None,
+            node_address: String::new(),
+            node_api_port: 0,
+            node_pubkey: None,
         }
     }
 
@@ -841,6 +871,20 @@ impl ApiState {
     /// [`ApiState::new`] with a TURN credentials service.
     pub fn with_turn_service(mut self, turn_service: Option<Arc<crate::turn::TurnService>>) -> Self {
         self.turn_service = turn_service;
+        self
+    }
+
+    /// Advertised hostname, API port, and node key for pair-status
+    /// replies.
+    pub fn with_node_identity(
+        mut self,
+        address: String,
+        api_port: u16,
+        node_pubkey: Option<[u8; PUBKEY_SIZE]>,
+    ) -> Self {
+        self.node_address = address;
+        self.node_api_port = api_port;
+        self.node_pubkey = node_pubkey;
         self
     }
 }
@@ -1369,6 +1413,26 @@ pub fn handle_request(state: &ApiState, request: &Request) -> Response {
         },
         Route::SyncRoster => match request.method.as_str() {
             "GET" => handle_sync_roster(state, request),
+            _ => Response::json_error(405, "Method Not Allowed"),
+        },
+        Route::SyncPairRequest => match request.method.as_str() {
+            "POST" => handle_sync_pair_request(state, request),
+            _ => Response::json_error(405, "Method Not Allowed"),
+        },
+        Route::SyncPairPending => match request.method.as_str() {
+            "GET" => handle_sync_pair_pending(state, request),
+            _ => Response::json_error(405, "Method Not Allowed"),
+        },
+        Route::SyncPairApprove => match request.method.as_str() {
+            "POST" => handle_sync_pair_approve(state, request),
+            _ => Response::json_error(405, "Method Not Allowed"),
+        },
+        Route::SyncPairDeny => match request.method.as_str() {
+            "POST" => handle_sync_pair_deny(state, request),
+            _ => Response::json_error(405, "Method Not Allowed"),
+        },
+        Route::SyncPairStatus => match request.method.as_str() {
+            "GET" => handle_sync_pair_status(state, request),
             _ => Response::json_error(405, "Method Not Allowed"),
         },
         Route::NotFound => Response::json_error(404, "Not Found"),
@@ -5485,6 +5549,281 @@ fn authenticate_sync(state: &ApiState, request: &Request) -> Result<(), Response
         return Ok(());
     }
     authenticate_enrolled(state, request, "sync").map(|_| ())
+}
+
+fn sync_pair_reject(context: &str, reason: &str) {
+    eprintln!("api sync pair: rejected {context}: {reason}");
+}
+
+fn sync_pair_info(message: &str) {
+    eprintln!("api sync pair: {message}");
+}
+
+/// Node-auth for pairing endpoints: verify signature against the
+/// claimed pubkey only (the key is not trusted yet).
+fn authenticate_untrusted_node(request: &Request, context: &str) -> Result<[u8; PUBKEY_SIZE], Response> {
+    let reject = |reason: &str| {
+        sync_pair_reject(context, reason);
+        Response::json_error(401, "Invalid node signature")
+    };
+    let Some(pubkey_hex) = request.header("X-Node-Pubkey") else {
+        return Err(reject("missing node pubkey header"));
+    };
+    let Some(node_pubkey) = hex_decode_32(pubkey_hex) else {
+        return Err(reject("malformed node pubkey header"));
+    };
+    let Some(signature) = request
+        .header("X-Node-Signature")
+        .and_then(|h| hex_decode(h))
+        .and_then(|b| <[u8; 64]>::try_from(b.as_slice()).ok())
+    else {
+        return Err(reject("missing or malformed node signature header"));
+    };
+    let Some(timestamp) = request
+        .header("X-Node-Timestamp")
+        .and_then(|h| h.parse::<u64>().ok())
+    else {
+        return Err(reject("missing or malformed node timestamp header"));
+    };
+    if !crate::sync::node_auth_verify(
+        &node_pubkey,
+        &signature,
+        &request.method,
+        &request.path,
+        timestamp,
+        &request.body,
+        crate::sync::now_unix(),
+    ) {
+        return Err(reject("signature does not verify"));
+    }
+    Ok(node_pubkey)
+}
+
+fn box_pair_request_json(row: &crate::store::BoxPairRequest) -> serde_json::Value {
+    json!({
+        "id": row.id,
+        "node_pubkey": hex_encode(&row.node_pubkey),
+        "address": row.address,
+        "gossip_port": row.gossip_port,
+        "api_port": row.api_port,
+        "requested_at": row.requested_at,
+    })
+}
+
+fn valid_box_port(port: u64) -> bool {
+    (1024..=65535).contains(&port)
+}
+
+/// `POST /sync/pair/request` — a new box introduces itself with
+/// node-signed auth (key not trusted yet). Body: node_pubkey,
+/// address, api_port, gossip_port.
+fn handle_sync_pair_request(state: &ApiState, request: &Request) -> Response {
+    let header_pubkey = match authenticate_untrusted_node(request, "request") {
+        Ok(k) => k,
+        Err(r) => return r,
+    };
+    let Some(body) = json_body(request) else {
+        sync_pair_reject("request", "body is not valid JSON");
+        return Response::json_error(400, "Invalid JSON body");
+    };
+    let Some(body_pubkey) = json_hex_32(&body, "node_pubkey") else {
+        sync_pair_reject("request", "missing or invalid node_pubkey");
+        return Response::json_error(400, "Missing or invalid node_pubkey");
+    };
+    if body_pubkey != header_pubkey {
+        sync_pair_reject("request", "body node_pubkey does not match header");
+        return Response::json_error(400, "node_pubkey mismatch");
+    }
+    let Some(address) = body.get("address").and_then(|v| v.as_str()).filter(|s| !s.is_empty())
+    else {
+        sync_pair_reject("request", "missing or empty address");
+        return Response::json_error(400, "Missing or invalid address");
+    };
+    let Some(api_port) = body.get("api_port").and_then(|v| v.as_u64()) else {
+        sync_pair_reject("request", "missing or invalid api_port");
+        return Response::json_error(400, "Missing or invalid api_port");
+    };
+    let Some(gossip_port) = body.get("gossip_port").and_then(|v| v.as_u64()) else {
+        sync_pair_reject("request", "missing or invalid gossip_port");
+        return Response::json_error(400, "Missing or invalid gossip_port");
+    };
+    if !valid_box_port(api_port) || !valid_box_port(gossip_port) {
+        sync_pair_reject("request", "port out of range");
+        return Response::json_error(400, "Invalid port");
+    }
+    let now = crate::sync::now_unix();
+    let result = {
+        let store = state.store.lock().unwrap();
+        store.box_pair_upsert_request(
+            &body_pubkey,
+            address,
+            gossip_port as u16,
+            api_port as u16,
+            now,
+        )
+    };
+    match result {
+        Ok(id) => {
+            sync_pair_info(&format!(
+                "request id={id} node={} address={address}",
+                enroll_key_prefix(&body_pubkey)
+            ));
+            Response::json(
+                200,
+                json!({ "request_id": id, "status": "pending" }).to_string(),
+            )
+        }
+        Err(_) => Response::json_error(500, "Store error"),
+    }
+}
+
+/// `GET /sync/pair/pending` — enrolled members list pending box
+/// pair requests for the parent app.
+fn handle_sync_pair_pending(state: &ApiState, request: &Request) -> Response {
+    if let Err(r) = authenticate_enrolled(state, request, "pair pending") {
+        return r;
+    }
+    let pending = {
+        let store = state.store.lock().unwrap();
+        store.box_pair_list_pending()
+    };
+    match pending {
+        Ok(rows) => {
+            let requests: Vec<serde_json::Value> = rows.iter().map(box_pair_request_json).collect();
+            let count = requests.len();
+            Response::json(200, json!({ "requests": requests, "count": count }).to_string())
+        }
+        Err(_) => Response::json_error(500, "Store error"),
+    }
+}
+
+/// `POST /sync/pair/approve` — parent approves a pending request.
+fn handle_sync_pair_approve(state: &ApiState, request: &Request) -> Response {
+    let requester = match authenticate_enrolled(state, request, "pair approve") {
+        Ok(k) => k,
+        Err(r) => return r,
+    };
+    let is_parent = {
+        let store = state.store.lock().unwrap();
+        store.is_household_parent(&requester).unwrap_or(false)
+    };
+    if !is_parent {
+        sync_pair_reject(
+            "approve",
+            &format!("{} is not a household parent", hex_encode(&requester)),
+        );
+        return Response::json_error(403, "Only a parent may approve box pairing");
+    }
+    let Some(body) = json_body(request) else {
+        sync_pair_reject("approve", "body is not valid JSON");
+        return Response::json_error(400, "Invalid JSON body");
+    };
+    let Some(request_id) = body.get("request_id").and_then(|v| v.as_i64()) else {
+        sync_pair_reject("approve", "missing or invalid request_id");
+        return Response::json_error(400, "Missing or invalid request_id");
+    };
+    let now = crate::sync::now_unix();
+    let approved = {
+        let store = state.store.lock().unwrap();
+        store.box_pair_approve(request_id, now)
+    };
+    match approved {
+        Ok(true) => {
+            sync_pair_info(&format!(
+                "approved id={request_id} by parent={}",
+                enroll_key_prefix(&requester)
+            ));
+            Response::json(200, json!({ "status": "approved" }).to_string())
+        }
+        Ok(false) => {
+            sync_pair_reject("approve", &format!("unknown or non-pending id={request_id}"));
+            Response::json_error(404, "Unknown or non-pending request")
+        }
+        Err(_) => Response::json_error(500, "Store error"),
+    }
+}
+
+/// `POST /sync/pair/deny` — parent denies a pending request.
+fn handle_sync_pair_deny(state: &ApiState, request: &Request) -> Response {
+    let requester = match authenticate_enrolled(state, request, "pair deny") {
+        Ok(k) => k,
+        Err(r) => return r,
+    };
+    let is_parent = {
+        let store = state.store.lock().unwrap();
+        store.is_household_parent(&requester).unwrap_or(false)
+    };
+    if !is_parent {
+        sync_pair_reject(
+            "deny",
+            &format!("{} is not a household parent", hex_encode(&requester)),
+        );
+        return Response::json_error(403, "Only a parent may deny box pairing");
+    }
+    let Some(body) = json_body(request) else {
+        sync_pair_reject("deny", "body is not valid JSON");
+        return Response::json_error(400, "Invalid JSON body");
+    };
+    let Some(request_id) = body.get("request_id").and_then(|v| v.as_i64()) else {
+        sync_pair_reject("deny", "missing or invalid request_id");
+        return Response::json_error(400, "Missing or invalid request_id");
+    };
+    let now = crate::sync::now_unix();
+    let denied = {
+        let store = state.store.lock().unwrap();
+        store.box_pair_deny(request_id, now)
+    };
+    match denied {
+        Ok(true) => {
+            sync_pair_info(&format!(
+                "denied id={request_id} by parent={}",
+                enroll_key_prefix(&requester)
+            ));
+            Response::json(200, json!({ "status": "denied" }).to_string())
+        }
+        Ok(false) => {
+            sync_pair_reject("deny", &format!("unknown or non-pending id={request_id}"));
+            Response::json_error(404, "Unknown or non-pending request")
+        }
+        Err(_) => Response::json_error(500, "Store error"),
+    }
+}
+
+/// `GET /sync/pair/status` — the requesting box polls with node auth.
+fn handle_sync_pair_status(state: &ApiState, request: &Request) -> Response {
+    let node_pubkey = match authenticate_untrusted_node(request, "status") {
+        Ok(k) => k,
+        Err(r) => return r,
+    };
+    let record = {
+        let store = state.store.lock().unwrap();
+        store.box_pair_get_by_pubkey(&node_pubkey)
+    };
+    match record {
+        Ok(Some(row)) => {
+            let status = row.status.as_str();
+            let mut out = json!({ "status": status });
+            if status == "approved" {
+                let Some(home_pubkey) = state.node_pubkey else {
+                    sync_pair_reject("status", "node identity not configured");
+                    return Response::json_error(500, "Node key unavailable");
+                };
+                let address = if state.node_address.is_empty() {
+                    "unknown".to_string()
+                } else {
+                    state.node_address.clone()
+                };
+                out["peer"] = json!({
+                    "node_pubkey": hex_encode(&home_pubkey),
+                    "address": address,
+                    "api_port": state.node_api_port,
+                });
+            }
+            Response::json(200, out.to_string())
+        }
+        Ok(None) => Response::json(200, json!({ "status": "unknown" }).to_string()),
+        Err(_) => Response::json_error(500, "Store error"),
+    }
 }
 
 
@@ -12099,7 +12438,187 @@ mod tests {
         assert_eq!(route("/sync/checkin"), Route::SyncCheckin);
         assert_eq!(route("/sync/digests"), Route::SyncDigests);
         assert_eq!(route("/sync/pull"), Route::SyncPull);
+        assert_eq!(route("/sync/pair/request"), Route::SyncPairRequest);
+        assert_eq!(route("/sync/pair/pending"), Route::SyncPairPending);
+        assert_eq!(route("/sync/pair/approve"), Route::SyncPairApprove);
+        assert_eq!(route("/sync/pair/deny"), Route::SyncPairDeny);
+        assert_eq!(route("/sync/pair/status"), Route::SyncPairStatus);
         assert_eq!(route("/game-chat"), Route::GameChat);
+    }
+
+    fn signed_node_request(
+        signing: &SigningKey,
+        method: &str,
+        path: &str,
+        body: Vec<u8>,
+    ) -> Request {
+        let pubkey = signing.verifying_key().to_bytes();
+        let timestamp = crate::sync::now_unix();
+        let signature = crate::sync::node_auth_sign(signing, method, path, timestamp, &body);
+        let mut headers = HashMap::new();
+        headers.insert("x-node-pubkey".to_string(), hex_encode(&pubkey));
+        headers.insert("x-node-signature".to_string(), hex_encode(&signature));
+        headers.insert("x-node-timestamp".to_string(), timestamp.to_string());
+        Request {
+            method: method.to_string(),
+            path: path.to_string(),
+            query: String::new(),
+            headers,
+            body,
+        }
+    }
+
+    #[test]
+    fn box_pair_grant_flow_request_pending_approve_trust_and_status() {
+        let home_node = SigningKey::from_bytes(&[0xAA; 32]);
+        let home_pk = home_node.verifying_key().to_bytes();
+        let new_box = SigningKey::from_bytes(&[0xBB; 32]);
+        let new_pk = new_box.verifying_key().to_bytes();
+
+        let state = empty_state().with_node_identity(
+            "home-box".to_string(),
+            8000,
+            Some(home_pk),
+        );
+        let parent = group_test_member(&state, "Parent");
+        let child = group_test_member(&state, "Child");
+
+        let body = json!({
+            "node_pubkey": hex_encode(&new_pk),
+            "address": "new-box",
+            "api_port": 8001,
+            "gossip_port": 9001,
+        })
+        .to_string()
+        .into_bytes();
+        let resp = handle_request(
+            &state,
+            &signed_node_request(&new_box, "POST", "/sync/pair/request", body),
+        );
+        assert_eq!(resp.status, 200, "{}", String::from_utf8_lossy(&resp.body));
+        let begin: serde_json::Value = serde_json::from_slice(&resp.body).unwrap();
+        let request_id = begin["request_id"].as_i64().unwrap();
+
+        let pending = handle_request(&state, &signed_get(&parent, "/sync/pair/pending", ""));
+        assert_eq!(pending.status, 200);
+        let plist: serde_json::Value = serde_json::from_slice(&pending.body).unwrap();
+        assert_eq!(plist["count"], 1);
+        assert_eq!(plist["requests"][0]["id"], request_id);
+
+        // Untrusted node cannot pull roster yet.
+        assert_eq!(
+            handle_request(
+                &state,
+                &signed_node_request(&new_box, "GET", "/sync/roster", Vec::new()),
+            )
+            .status,
+            401
+        );
+
+        let deny_child = handle_request(
+            &state,
+            &signed_json(
+                &child,
+                "POST",
+                "/sync/pair/approve",
+                json!({ "request_id": request_id }),
+            ),
+        );
+        assert_eq!(deny_child.status, 403);
+
+        let approve = handle_request(
+            &state,
+            &signed_json(
+                &parent,
+                "POST",
+                "/sync/pair/approve",
+                json!({ "request_id": request_id }),
+            ),
+        );
+        assert_eq!(approve.status, 200);
+
+        {
+            let store = state.store.lock().unwrap();
+            assert!(store.node_trust_is_trusted(&new_pk).unwrap());
+            let peers = store.gossip_peers_fetch_all().unwrap();
+            assert!(
+                peers
+                    .iter()
+                    .any(|p| p.hostname == "new-box" && p.api_port == 8001)
+            );
+        }
+
+        let status = handle_request(
+            &state,
+            &signed_node_request(&new_box, "GET", "/sync/pair/status", Vec::new()),
+        );
+        assert_eq!(status.status, 200);
+        let st: serde_json::Value = serde_json::from_slice(&status.body).unwrap();
+        assert_eq!(st["status"], "approved");
+        assert_eq!(st["peer"]["address"], "home-box");
+        assert_eq!(st["peer"]["api_port"], 8000);
+        assert_eq!(st["peer"]["node_pubkey"], hex_encode(&home_pk));
+
+        // Bad node signature on a fresh request is refused.
+        let rogue = SigningKey::from_bytes(&[0xCC; 32]);
+        let body2 = json!({
+            "node_pubkey": hex_encode(&rogue.verifying_key().to_bytes()),
+            "address": "rogue-box",
+            "api_port": 8010,
+            "gossip_port": 9010,
+        })
+        .to_string()
+        .into_bytes();
+        let mut bad = signed_node_request(&rogue, "POST", "/sync/pair/request", body2);
+        bad.headers
+            .insert("x-node-signature".to_string(), "00".repeat(128));
+        assert_eq!(handle_request(&state, &bad).status, 401);
+    }
+
+    #[test]
+    fn box_pair_deny_path() {
+        let newcomer = SigningKey::from_bytes(&[0xEE; 32]);
+        let new_pk = newcomer.verifying_key().to_bytes();
+        let state = empty_state();
+        let parent = group_test_member(&state, "Parent");
+
+        let body = json!({
+            "node_pubkey": hex_encode(&new_pk),
+            "address": "denied-box",
+            "api_port": 8011,
+            "gossip_port": 9011,
+        })
+        .to_string()
+        .into_bytes();
+        let resp = handle_request(
+            &state,
+            &signed_node_request(&newcomer, "POST", "/sync/pair/request", body),
+        );
+        let request_id = serde_json::from_slice::<serde_json::Value>(&resp.body).unwrap()["request_id"]
+            .as_i64()
+            .unwrap();
+
+        let deny = handle_request(
+            &state,
+            &signed_json(
+                &parent,
+                "POST",
+                "/sync/pair/deny",
+                json!({ "request_id": request_id }),
+            ),
+        );
+        assert_eq!(deny.status, 200);
+
+        let status = handle_request(
+            &state,
+            &signed_node_request(&newcomer, "GET", "/sync/pair/status", Vec::new()),
+        );
+        let st: serde_json::Value = serde_json::from_slice(&status.body).unwrap();
+        assert_eq!(st["status"], "denied");
+        assert!(st.get("peer").is_none());
+
+        let store = state.store.lock().unwrap();
+        assert!(!store.node_trust_is_trusted(&new_pk).unwrap());
     }
 
     #[test]
