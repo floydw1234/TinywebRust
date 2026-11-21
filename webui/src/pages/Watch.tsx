@@ -2,6 +2,7 @@ import { useCallback, useEffect, useRef, useState } from 'react'
 import sodium from 'libsodium-wrappers'
 import {
   blobStreamUrl,
+  deleteWatchItem,
   fetchBlobBytes,
   getWatchItems,
   getWatchProgress,
@@ -68,6 +69,8 @@ export default function Watch({ identity }: Props) {
   const [addStatus, setAddStatus] = useState('')
   const [uploadPct, setUploadPct] = useState<number | null>(null)
   const [adding, setAdding] = useState(false)
+  const [deletingId, setDeletingId] = useState('')
+  const [deleteErr, setDeleteErr] = useState('')
 
   const load = useCallback(async () => {
     setListErr('')
@@ -200,6 +203,24 @@ export default function Watch({ identity }: Props) {
     setStreamUrl('')
   }
 
+  const removeMovie = async (item: WatchItem) => {
+    if (item.kind !== 'movie') return
+    const question = `Remove “${item.title}” from the library? This cannot be undone.`
+    if (!window.confirm(question)) return
+    setDeleteErr('')
+    setDeletingId(item.item_id)
+    try {
+      await deleteWatchItem(item.item_id)
+      setItems((rows) => rows.filter((i) => i.item_id !== item.item_id))
+      setProgress((rows) => rows.filter((p) => p.item_id !== item.item_id))
+      if (playing?.item_id === item.item_id) closePlayer()
+    } catch (e) {
+      setDeleteErr(fail('Could not remove movie', e))
+    } finally {
+      setDeletingId('')
+    }
+  }
+
   const addItem = async () => {
     setAddStatus('')
     setUploadPct(null)
@@ -310,7 +331,18 @@ export default function Watch({ identity }: Props) {
         {formatRuntime(item.runtime_seconds)}
         {progressByItem.get(item.item_id)?.watched ? ' · Watched' : ''}
       </div>
-      <button onClick={() => void play(item)}>Play</button>
+      <div className="row">
+        <button onClick={() => void play(item)}>Play</button>
+        {item.kind === 'movie' && (
+          <button
+            className="secondary"
+            disabled={deletingId === item.item_id}
+            onClick={() => void removeMovie(item)}
+          >
+            {deletingId === item.item_id ? 'Removing…' : 'Delete'}
+          </button>
+        )}
+      </div>
     </div>
   )
 
@@ -355,6 +387,7 @@ export default function Watch({ identity }: Props) {
         <h2>Library</h2>
         {!loaded && <p className="status-line">Loading…</p>}
         {listErr && <p className="status-line status-bad">{listErr}</p>}
+        {deleteErr && <p className="status-line status-bad">{deleteErr}</p>}
         {loaded && !listErr && items.length === 0 && <p className="status-line">No items yet. Add one below.</p>}
         {continueWatching.length > 0 && (
           <>
