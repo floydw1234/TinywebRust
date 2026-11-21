@@ -926,7 +926,18 @@ fn run() -> i32 {
         blob_dir(),
     )
     .with_wake_service(wake_service)
-    .with_turn_service(turn_service);
+    .with_turn_service(turn_service)
+    .with_node_identity(
+        if !config.hostname.is_empty() {
+            config.hostname.clone()
+        } else if !config.node_id.is_empty() {
+            config.node_id.clone()
+        } else {
+            String::new()
+        },
+        config.api_port,
+        keystore::keystore_get_public_key().ok(),
+    );
     let mut api_server = match api::ApiServer::start(config.api_port, api_state) {
         Ok(s) => s,
         Err(e) => {

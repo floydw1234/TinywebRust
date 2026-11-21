@@ -943,6 +943,22 @@ pub struct PairingRecord {
     pub invite_id: Option<String>,
 }
 
+/// One row of the `box_pair_requests` table: a box waiting for
+/// parent approval to join the household mesh (`POST
+/// /sync/pair/request` through approval or denial).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BoxPairRequest {
+    pub id: i64,
+    pub node_pubkey: [u8; PUBKEY_SIZE],
+    pub address: String,
+    pub gossip_port: u16,
+    pub api_port: u16,
+    /// `pending`, `approved`, or `denied`.
+    pub status: String,
+    pub requested_at: u64,
+    pub resolved_at: Option<u64>,
+}
+
 /// One row of the `presence_challenges` table: a single-use
 /// Bluetooth presence challenge bound to one pending enrollment.
 /// The enrollment is identified by its canonical id — the pairing
@@ -1200,6 +1216,7 @@ const CREATE_NODE_TRUST: &str = "CREATE TABLE IF NOT EXISTS node_trust ( node_pu
 const CREATE_DEVICES: &str = "CREATE TABLE IF NOT EXISTS devices ( member_pubkey BLOB NOT NULL, device_pubkey BLOB NOT NULL, label TEXT NOT NULL DEFAULT '', cert BLOB NOT NULL, cert_hash BLOB NOT NULL, status TEXT NOT NULL DEFAULT 'active', issued_at INTEGER NOT NULL DEFAULT 0, expires_at INTEGER NOT NULL DEFAULT 0, revoked_at INTEGER, created_at INTEGER NOT NULL DEFAULT (strftime('%s','now')), updated_at INTEGER NOT NULL DEFAULT (strftime('%s','now')), PRIMARY KEY (member_pubkey, device_pubkey));";
 const CREATE_PAIRING_CODES: &str = "CREATE TABLE IF NOT EXISTS pairing_codes ( code_hash BLOB PRIMARY KEY, member_pubkey BLOB NOT NULL, device_pubkey BLOB NOT NULL, display_name TEXT NOT NULL DEFAULT '', cert BLOB NOT NULL, cert_hash BLOB NOT NULL, status TEXT NOT NULL DEFAULT 'pending', created_at INTEGER NOT NULL, expires_at INTEGER NOT NULL, used_at INTEGER, invite_id TEXT);";
 const ADD_PAIRING_INVITE_ID: &str = "ALTER TABLE pairing_codes ADD COLUMN invite_id TEXT;";
+const CREATE_BOX_PAIR_REQUESTS: &str = "CREATE TABLE IF NOT EXISTS box_pair_requests ( id INTEGER PRIMARY KEY AUTOINCREMENT, node_pubkey BLOB NOT NULL UNIQUE, address TEXT NOT NULL, gossip_port INTEGER NOT NULL, api_port INTEGER NOT NULL, status TEXT NOT NULL DEFAULT 'pending', requested_at INTEGER NOT NULL, resolved_at INTEGER);";
 const CREATE_PRESENCE_CHALLENGES: &str = "CREATE TABLE IF NOT EXISTS presence_challenges ( code_hash BLOB PRIMARY KEY, nonce_hash BLOB NOT NULL, status TEXT NOT NULL DEFAULT 'pending', created_at INTEGER NOT NULL, expires_at INTEGER NOT NULL, used_at INTEGER);";
 const CREATE_STREAM_TOKENS: &str = "CREATE TABLE IF NOT EXISTS stream_tokens ( token_hash BLOB PRIMARY KEY, member_pubkey BLOB NOT NULL, blob_id BLOB NOT NULL, created_at INTEGER NOT NULL, expires_at INTEGER NOT NULL);";
 const CREATE_PUSH_TOKENS: &str = "CREATE TABLE IF NOT EXISTS push_tokens ( member_pubkey BLOB NOT NULL, device_pubkey BLOB NOT NULL, platform TEXT NOT NULL, token TEXT NOT NULL, environment TEXT NOT NULL DEFAULT 'sandbox', updated_at INTEGER NOT NULL DEFAULT 0, PRIMARY KEY (device_pubkey, platform));";
@@ -3018,6 +3035,138 @@ impl Store {
         };
         self.node_trust_add(&entry.node_pubkey, host, &entry.source)?;
         Ok(true)
+    }
+
+    // -- box pairing (sync /sync/pair/*) ----------------------------
+
+    /// Create the `box_pair_requests` table if needed.
+    pub fn box_pair_init(&self) -> Result<()> {
+        self.conn.execute_batch(CREATE_BOX_PAIR_REQUESTS)?;
+        Ok(())
+    }
+
+    /// Open or refresh a pending box-pair request for `node_pubkey`.
+    /// A duplicate from the same key while `pending` updates
+    /// address/ports and `requested_at`. After `denied`, a new
+    /// request reopens as `pending`. An already `approved` row is
+    /// left unchanged (the same `id` is returned).
+    pub fn box_pair_upsert_request(
+        &self,
+        node_pubkey: &[u8; PUBKEY_SIZE],
+        address: &str,
+        gossip_port: u16,
+        api_port: u16,
+        now: u64,
+    ) -> Result<i64> {
+        self.box_pair_init()?;
+        if address.is_empty() {
+            return Err(invalid("box pair address is empty"));
+        }
+        if let Some(existing) = self.box_pair_get_by_pubkey(node_pubkey)? {
+            if existing.status == "approved" {
+                return Ok(existing.id);
+            }
+            let status = "pending";
+            let resolved_at: Option<i64> = None;
+            self.conn.execute(
+                "UPDATE box_pair_requests SET address = ?, gossip_port = ?, api_port = ?, status = ?, requested_at = ?, resolved_at = ? WHERE node_pubkey = ?",
+                params![
+                    address,
+                    gossip_port as i64,
+                    api_port as i64,
+                    status,
+                    now as i64,
+                    resolved_at,
+                    &node_pubkey[..],
+                ],
+            )?;
+            return Ok(existing.id);
+        }
+        self.conn.execute(
+            "INSERT INTO box_pair_requests (node_pubkey, address, gossip_port, api_port, status, requested_at, resolved_at) VALUES (?, ?, ?, ?, 'pending', ?, NULL)",
+            params![
+                &node_pubkey[..],
+                address,
+                gossip_port as i64,
+                api_port as i64,
+                now as i64,
+            ],
+        )?;
+        Ok(self.conn.last_insert_rowid())
+    }
+
+    pub fn box_pair_get_by_id(&self, id: i64) -> Result<Option<BoxPairRequest>> {
+        self.box_pair_init()?;
+        let mut stmt = self.conn.prepare(
+            "SELECT id, node_pubkey, address, gossip_port, api_port, status, requested_at, resolved_at FROM box_pair_requests WHERE id = ?",
+        )?;
+        let mut rows = stmt.query(params![id])?;
+        match rows.next()? {
+            Some(row) => Ok(Some(box_pair_from_row(row)?)),
+            None => Ok(None),
+        }
+    }
+
+    pub fn box_pair_get_by_pubkey(
+        &self,
+        node_pubkey: &[u8; PUBKEY_SIZE],
+    ) -> Result<Option<BoxPairRequest>> {
+        self.box_pair_init()?;
+        let mut stmt = self.conn.prepare(
+            "SELECT id, node_pubkey, address, gossip_port, api_port, status, requested_at, resolved_at FROM box_pair_requests WHERE node_pubkey = ?",
+        )?;
+        let mut rows = stmt.query(params![&node_pubkey[..]])?;
+        match rows.next()? {
+            Some(row) => Ok(Some(box_pair_from_row(row)?)),
+            None => Ok(None),
+        }
+    }
+
+    pub fn box_pair_list_pending(&self) -> Result<Vec<BoxPairRequest>> {
+        self.box_pair_init()?;
+        let mut stmt = self.conn.prepare(
+            "SELECT id, node_pubkey, address, gossip_port, api_port, status, requested_at, resolved_at FROM box_pair_requests WHERE status = 'pending' ORDER BY requested_at ASC, id ASC",
+        )?;
+        let rows = stmt.query_map([], box_pair_from_row)?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row?);
+        }
+        Ok(out)
+    }
+
+    /// Mark a pending request approved and enroll the peer in
+    /// `node_trust` and `gossip_peers`. Returns `false` when no
+    /// matching pending row exists.
+    pub fn box_pair_approve(&self, id: i64, now: u64) -> Result<bool> {
+        self.box_pair_init()?;
+        let Some(req) = self.box_pair_get_by_id(id)? else {
+            return Ok(false);
+        };
+        if req.status != "pending" {
+            return Ok(false);
+        }
+        let changed = self.conn.execute(
+            "UPDATE box_pair_requests SET status = 'approved', resolved_at = ? WHERE id = ? AND status = 'pending'",
+            params![now as i64, id],
+        )?;
+        if changed == 0 {
+            return Ok(false);
+        }
+        self.node_trust_add(&req.node_pubkey, Some(&req.address), "pairing")?;
+        self.gossip_peers_add_or_update(&req.address, req.gossip_port, req.api_port, None)?;
+        Ok(true)
+    }
+
+    /// Mark a pending request denied. Returns `false` when no
+    /// matching pending row exists.
+    pub fn box_pair_deny(&self, id: i64, now: u64) -> Result<bool> {
+        self.box_pair_init()?;
+        let changed = self.conn.execute(
+            "UPDATE box_pair_requests SET status = 'denied', resolved_at = ? WHERE id = ? AND status = 'pending'",
+            params![now as i64, id],
+        )?;
+        Ok(changed > 0)
     }
 
     /// Every user row for a roster snapshot export.
@@ -6875,6 +7024,21 @@ fn pairing_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<PairingRecord> 
     })
 }
 
+fn box_pair_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<BoxPairRequest> {
+    let node_blob: Vec<u8> = row.get(1)?;
+    let resolved: Option<i64> = row.get(7)?;
+    Ok(BoxPairRequest {
+        id: row.get(0)?,
+        node_pubkey: blob_to_array(&node_blob),
+        address: row.get(2)?,
+        gossip_port: row.get::<_, i64>(3)? as u16,
+        api_port: row.get::<_, i64>(4)? as u16,
+        status: row.get(5)?,
+        requested_at: row.get::<_, i64>(6)? as u64,
+        resolved_at: resolved.map(|v| v as u64),
+    })
+}
+
 fn push_token_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<PushTokenRecord> {
     let member_blob: Vec<u8> = row.get(0)?;
     let device_blob: Vec<u8> = row.get(1)?;
@@ -7756,6 +7920,53 @@ mod tests {
 
         // Empty hostname is rejected, as in C.
         assert!(store.gossip_peers_add_or_update("", 1, 1, None).is_err());
+    }
+
+    #[test]
+    fn box_pair_request_upsert_approve_and_deny() {
+        let store = test_store();
+        let key = [0x77u8; 32];
+        let id = store
+            .box_pair_upsert_request(&key, "box-new", 9001, 8001, 100)
+            .unwrap();
+        assert!(id > 0);
+        let req = store.box_pair_get_by_id(id).unwrap().unwrap();
+        assert_eq!(req.status, "pending");
+        assert_eq!(req.address, "box-new");
+
+        let id2 = store
+            .box_pair_upsert_request(&key, "box-new-2", 9002, 8002, 101)
+            .unwrap();
+        assert_eq!(id2, id);
+        assert_eq!(
+            store.box_pair_get_by_id(id).unwrap().unwrap().address,
+            "box-new-2"
+        );
+
+        assert!(!store.box_pair_approve(999, 200).unwrap());
+        assert!(store.box_pair_approve(id, 200).unwrap());
+        assert!(store.node_trust_is_trusted(&key).unwrap());
+        let peers = store.gossip_peers_fetch_all().unwrap();
+        assert!(peers.iter().any(|p| p.hostname == "box-new-2" && p.api_port == 8002));
+        assert!(!store.box_pair_approve(id, 201).unwrap());
+
+        let other = [0x88u8; 32];
+        let id3 = store
+            .box_pair_upsert_request(&other, "box-c", 9003, 8003, 102)
+            .unwrap();
+        assert!(store.box_pair_deny(id3, 103).unwrap());
+        assert_eq!(
+            store.box_pair_get_by_id(id3).unwrap().unwrap().status,
+            "denied"
+        );
+        let id4 = store
+            .box_pair_upsert_request(&other, "box-c", 9003, 8003, 104)
+            .unwrap();
+        assert_eq!(id4, id3);
+        assert_eq!(
+            store.box_pair_get_by_id(id3).unwrap().unwrap().status,
+            "pending"
+        );
     }
 
     #[test]
