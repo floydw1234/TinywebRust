@@ -560,6 +560,8 @@ pub enum Route {
     LobbyPresence,
     /// `GET /lobby/signals` — pending lobby mesh signals.
     LobbySignals,
+    /// `GET /announcements` — parent house intercom feed.
+    Announcements,
     /// `GET /sync/fingerprint` — this box's household sync fingerprint.
     SyncFingerprint,
     /// `POST /sync/checkin` — compare a peer's fingerprint against ours.
@@ -631,6 +633,7 @@ pub fn route(path: &str) -> Route {
         "/photo-comments" => Route::PhotoComments,
         "/lobby/presence" => Route::LobbyPresence,
         "/lobby/signals" => Route::LobbySignals,
+        "/announcements" => Route::Announcements,
         "/sync/fingerprint" => Route::SyncFingerprint,
         "/sync/checkin" => Route::SyncCheckin,
         "/sync/digests" => Route::SyncDigests,
@@ -719,7 +722,8 @@ fn allowed_methods_for(path: &str) -> &'static str {
         "/calls/stats" => "POST, OPTIONS",
         "/watch/tv" | "/watch/couch" | "/watch/chat" => "GET, OPTIONS",
         "/missed-notes" => "GET, OPTIONS",
-        "/games" | "/game-chat" | "/photo-comments" | "/lobby/presence" | "/lobby/signals" => {
+        "/games" | "/game-chat" | "/photo-comments" | "/lobby/presence" | "/lobby/signals"
+        | "/announcements" => {
             "GET, OPTIONS"
         }
         "/sync/fingerprint" => "GET, OPTIONS",
@@ -1297,6 +1301,10 @@ pub fn handle_request(state: &ApiState, request: &Request) -> Response {
         },
         Route::LobbySignals => match request.method.as_str() {
             "GET" => handle_lobby_signals(state, request),
+            _ => Response::json_error(405, "Method Not Allowed"),
+        },
+        Route::Announcements => match request.method.as_str() {
+            "GET" => handle_announcements(state, request),
             _ => Response::json_error(405, "Method Not Allowed"),
         },
         Route::SyncFingerprint => match request.method.as_str() {
@@ -3837,6 +3845,7 @@ fn handle_content_submit(state: &ApiState, request: &Request) -> Response {
     let mut photo_comment_submit: Option<crate::photocomments::PhotoCommentRecord> = None;
     let mut lobby_presence_submit: Option<crate::lobby::LobbyPresenceRecord> = None;
     let mut lobby_signal_submit: Option<crate::lobby::LobbySignalRecord> = None;
+    let mut house_announcement_submit: Option<crate::intercom::HouseAnnouncementRecord> = None;
     let share_audit: Option<(GroupKeyShare, [u8; PUBKEY_SIZE], [u8; PUBKEY_SIZE], [u8; PUBKEY_SIZE], [u8; PUBKEY_SIZE])> = {
         let store = state.store.lock().unwrap();
         match content_type {
@@ -4310,6 +4319,48 @@ fn handle_content_submit(state: &ApiState, request: &Request) -> Response {
                 lobby_signal_submit = Some(signal);
                 None
             }
+            crate::intercom::CONTENT_HOUSE_ANNOUNCEMENT => {
+                if !store.is_household_parent(&requester).unwrap_or(false) {
+                    content_reject(
+                        "submit house announcement",
+                        &format!(
+                            "{} is not a household parent",
+                            hex_encode(&requester)
+                        ),
+                    );
+                    return Response::json_error(
+                        403,
+                        "Only a parent may post a house announcement",
+                    );
+                }
+                let announcement = match crate::intercom::verify_house_announcement_envelope(
+                    &store, &envelope, now,
+                ) {
+                    Ok(a) => a,
+                    Err(e) => {
+                        content_reject(
+                            "submit house announcement",
+                            &format!("house announcement rejected: {e}"),
+                        );
+                        return Response::json_error(
+                            403,
+                            &format!("House announcement rejected: {e}"),
+                        );
+                    }
+                };
+                if announcement.actor_member_pubkey != requester.as_slice() {
+                    content_reject(
+                        "submit house announcement",
+                        "announcement actor is not the requester",
+                    );
+                    return Response::json_error(
+                        403,
+                        "House announcement actor must be the requesting member",
+                    );
+                }
+                house_announcement_submit = Some(announcement);
+                None
+            }
             other => {
                 content_reject(
                     "submit",
@@ -4418,6 +4469,9 @@ fn handle_content_submit(state: &ApiState, request: &Request) -> Response {
         }
         if lobby_signal_submit.is_some() {
             let _ = store.lobby_signals_project_pending();
+        }
+        if house_announcement_submit.is_some() {
+            let _ = store.house_announcements_project_pending();
         }
     }
     // Push wake-up: an accepted INVITE wakes the addressee's
@@ -5443,6 +5497,47 @@ fn photowall_reject(context: &str, reason: &str) {
 
 fn lobby_reject(context: &str, reason: &str) {
     eprintln!("api lobby: rejected {context}: {reason}");
+}
+
+fn intercom_reject(context: &str, reason: &str) {
+    eprintln!("api announcements: rejected {context}: {reason}");
+}
+
+/// `GET /announcements` — house intercom lines, newest first
+/// (cap 20). Any enrolled member may read.
+fn handle_announcements(state: &ApiState, request: &Request) -> Response {
+    if let Err(r) = authenticate_enrolled(state, request, "announcements") {
+        return r;
+    }
+    match state
+        .store
+        .lock()
+        .unwrap()
+        .house_announcements_list(crate::intercom::ANNOUNCEMENTS_LIST_CAP)
+    {
+        Ok(rows) => {
+            let announcements: Vec<serde_json::Value> = rows
+                .iter()
+                .map(|a| {
+                    json!({
+                        "text": a.text,
+                        "created_at": a.created_at,
+                        "member_pubkey": hex_encode(&a.actor_member_pubkey),
+                        "device_pubkey": hex_encode(&a.actor_device_pubkey),
+                    })
+                })
+                .collect();
+            let count = announcements.len();
+            Response::json(
+                200,
+                json!({ "announcements": announcements, "count": count }).to_string(),
+            )
+        }
+        Err(_) => {
+            intercom_reject("list", "store error");
+            Response::json_error(500, "Store error")
+        }
+    }
 }
 
 /// `GET /photo-comments?photo=<hex>&since=<unix seconds>` —
@@ -6630,6 +6725,7 @@ fn is_broadcast_content_type(content_type: u32) -> bool {
             | crate::games::CONTENT_GAME_RECORD
             | crate::games::CONTENT_GAME_CHAT
             | crate::photocomments::CONTENT_PHOTO_COMMENT
+            | crate::intercom::CONTENT_HOUSE_ANNOUNCEMENT
     )
 }
 
@@ -11394,6 +11490,42 @@ mod tests {
         assert_eq!(crate::watch::CONTENT_WATCH_PROGRESS, 167);
         assert_eq!(route("/watch/items"), Route::WatchItems);
         assert_eq!(route("/watch/progress"), Route::WatchProgress);
+    }
+
+    #[test]
+    fn house_intercom_parent_posts_child_refused_and_lists() {
+        assert_eq!(crate::intercom::CONTENT_HOUSE_ANNOUNCEMENT, 179);
+        assert_eq!(route("/announcements"), Route::Announcements);
+        let (state, parent, child) = blob_state("house-intercom");
+        let at = now_epoch();
+        let text = "Dinner at six";
+        let env =
+            crate::intercom::build_house_announcement_envelope(&parent.ks, "phone", text, at)
+                .unwrap();
+        assert_eq!(submit_content(&state, &parent, &env).status, 202);
+        let bad = crate::intercom::build_house_announcement_envelope(
+            &child.ks,
+            "phone",
+            "Kids cannot post",
+            at + 1,
+        )
+        .unwrap();
+        assert_eq!(submit_content(&state, &child, &bad).status, 403);
+        let resp = handle_request(&state, &signed_get(&child, "/announcements", ""));
+        assert_eq!(resp.status, 200);
+        let body: serde_json::Value = serde_json::from_slice(&resp.body).unwrap();
+        assert_eq!(body["count"], 1);
+        assert_eq!(body["announcements"][0]["text"], text);
+        assert_eq!(body["announcements"][0]["member_pubkey"], hex_encode(&parent.member_pk));
+        let query = format!(
+            "for={}&content_type=179&limit=10",
+            hex_encode(&child.member_pk)
+        );
+        let recent = handle_request(&state, &signed_get(&child, "/content/recent", &query));
+        assert_eq!(recent.status, 200);
+        let recent_body: serde_json::Value = serde_json::from_slice(&recent.body).unwrap();
+        assert_eq!(recent_body["count"], 1);
+        let _ = std::fs::remove_dir_all(&state.blob_dir);
     }
 
     #[test]

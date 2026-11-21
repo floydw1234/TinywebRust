@@ -797,6 +797,18 @@ pub struct LobbySignalRow {
     pub payload: Vec<u8>,
 }
 
+/// One row of the `house_announcements` projection.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HouseAnnouncementRow {
+    pub text: String,
+    pub created_at: u64,
+    pub actor_member_pubkey: Vec<u8>,
+    pub actor_device_pubkey: Vec<u8>,
+    pub envelope_id: i64,
+    pub envelope_digest: [u8; GOSSIP_SEEN_DIGEST_SIZE],
+    pub payload: Vec<u8>,
+}
+
 /// One row of the `photo_comments` projection.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PhotoCommentRow {
@@ -1246,6 +1258,9 @@ const CREATE_LOBBY_PRESENCE_META: &str = "CREATE TABLE IF NOT EXISTS lobby_prese
 const CREATE_LOBBY_SIGNALS: &str = "CREATE TABLE IF NOT EXISTS lobby_signals ( id INTEGER PRIMARY KEY AUTOINCREMENT, room TEXT NOT NULL, kind TEXT NOT NULL DEFAULT '', to_device_pubkey BLOB NOT NULL, to_member_pubkey BLOB NOT NULL, from_member_pubkey BLOB NOT NULL, from_device_pubkey BLOB NOT NULL, data TEXT NOT NULL DEFAULT '', ts INTEGER NOT NULL DEFAULT 0, envelope_digest BLOB NOT NULL, payload BLOB NOT NULL);";
 const CREATE_LOBBY_SIGNALS_META: &str = "CREATE TABLE IF NOT EXISTS lobby_signals_meta ( key TEXT PRIMARY KEY, value INTEGER NOT NULL);";
 const CREATE_IDX_LOBBY_SIGNALS_TO: &str = "CREATE INDEX IF NOT EXISTS idx_lobby_signals_to ON lobby_signals(to_member_pubkey, to_device_pubkey, ts);";
+const CREATE_HOUSE_ANNOUNCEMENTS: &str = "CREATE TABLE IF NOT EXISTS house_announcements ( id INTEGER PRIMARY KEY AUTOINCREMENT, text TEXT NOT NULL DEFAULT '', created_at INTEGER NOT NULL DEFAULT 0, actor_member_pubkey BLOB NOT NULL, actor_device_pubkey BLOB NOT NULL, envelope_id INTEGER NOT NULL DEFAULT 0, envelope_digest BLOB NOT NULL, payload BLOB NOT NULL);";
+const CREATE_HOUSE_ANNOUNCEMENTS_META: &str = "CREATE TABLE IF NOT EXISTS house_announcements_meta ( key TEXT PRIMARY KEY, value INTEGER NOT NULL);";
+const CREATE_IDX_HOUSE_ANNOUNCEMENTS: &str = "CREATE INDEX IF NOT EXISTS idx_house_announcements_created ON house_announcements(envelope_id);";
 /// The base Apps enabled by default (Phase D1
 /// `GET /household/config`): every base App on. A parent
 /// replaces the list with `Store::household_set_enabled_apps`.
@@ -1767,6 +1782,7 @@ impl Store {
                 | crate::photocomments::CONTENT_PHOTO_COMMENT
                 | crate::lobby::CONTENT_LOBBY_PRESENCE
                 | crate::lobby::CONTENT_LOBBY_SIGNAL
+                | crate::intercom::CONTENT_HOUSE_ANNOUNCEMENT
                 | crate::tv::CONTENT_TV_STATE
                 | crate::tv::CONTENT_COUCH_SEAT
                 | crate::tv::CONTENT_COUCH_CHAT
@@ -1792,6 +1808,7 @@ impl Store {
         let _ = self.photo_comments_project_pending();
         let _ = self.lobby_presence_project_pending();
         let _ = self.lobby_signals_project_pending();
+        let _ = self.house_announcements_project_pending();
         let _ = self.tv_state_project_pending();
         let _ = self.couch_seats_project_pending();
         let _ = self.couch_chat_project_pending();
@@ -1809,6 +1826,7 @@ impl Store {
             "photo_comments",
             "lobby_presence",
             "lobby_signals",
+            "house_announcements",
             "tv_state",
             "couch_seats",
             "couch_chat",
@@ -1897,6 +1915,9 @@ impl Store {
             }
             crate::lobby::CONTENT_LOBBY_SIGNAL => {
                 self.lobby_signals_project_pending()?;
+            }
+            crate::intercom::CONTENT_HOUSE_ANNOUNCEMENT => {
+                self.house_announcements_project_pending()?;
             }
             _ => {}
         }
@@ -3262,6 +3283,26 @@ impl Store {
         let mut rows = stmt.query(params![&member_pubkey[..], &device_pubkey[..]])?;
         match rows.next()? {
             Some(row) => Ok(Some(device_from_row(row)?)),
+            None => Ok(None),
+        }
+    }
+
+    /// The enrolled member that owns `device_pubkey`, when an
+    /// active device row exists.
+    pub fn member_for_device_pubkey(
+        &self,
+        device_pubkey: &[u8; PUBKEY_SIZE],
+    ) -> Result<Option<[u8; PUBKEY_SIZE]>> {
+        self.devices_init()?;
+        let mut stmt = self.conn.prepare(
+            "SELECT member_pubkey FROM devices WHERE device_pubkey = ? AND status = 'active' LIMIT 1",
+        )?;
+        let mut rows = stmt.query(params![&device_pubkey[..]])?;
+        match rows.next()? {
+            Some(row) => {
+                let bytes: Vec<u8> = row.get(0)?;
+                Ok(<[u8; PUBKEY_SIZE]>::try_from(bytes.as_slice()).ok())
+            }
             None => Ok(None),
         }
     }
@@ -5293,7 +5334,7 @@ impl Store {
         Ok(out)
     }
 
-    /// The live (non-tombstoned) item whose media or poster is `blob_id`.
+      /// The live (non-tombstoned) item whose media or poster is `blob_id`.
     pub fn watch_item_by_blob(&self, blob_id: &[u8]) -> Result<Option<WatchItemRecord>> {
         Ok(self.watch_items_list(false)?.into_iter().find(|i| i.media_blob_id == blob_id || i.poster_blob_id == blob_id))
     }
@@ -5863,6 +5904,151 @@ impl Store {
                 envelope_id: row.get(6)?,
                 envelope_digest: digest,
                 payload: row.get(8)?,
+            })
+        })?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r?);
+        }
+        Ok(out)
+    }
+
+    // -- house announcements ------------------------------------
+
+    pub fn house_announcements_init(&self) -> Result<()> {
+        self.conn.execute_batch(CREATE_HOUSE_ANNOUNCEMENTS)?;
+        self.conn.execute_batch(CREATE_HOUSE_ANNOUNCEMENTS_META)?;
+        self.conn.execute_batch(CREATE_IDX_HOUSE_ANNOUNCEMENTS)?;
+        Ok(())
+    }
+
+    pub fn house_announcements_project_pending(&self) -> Result<usize> {
+        self.house_announcements_init()?;
+        let watermark: i64 = {
+            let mut stmt = self
+                .conn
+                .prepare("SELECT value FROM house_announcements_meta WHERE key = 'last_envelope_id'")?;
+            let mut rows = stmt.query(params![])?;
+            match rows.next()? {
+                Some(row) => row.get(0)?,
+                None => 0,
+            }
+        };
+        let mut stmt = self.conn.prepare(
+            "SELECT id, version, content_type, schema_version, timestamp, sender, group_id, payload_nonce, ephemeral_pubkey, encrypted_payload, signature FROM gossip_envelopes WHERE content_type = ? AND id > ? ORDER BY id ASC",
+        )?;
+        let rows = stmt.query_map(
+            params![crate::intercom::CONTENT_HOUSE_ANNOUNCEMENT as i64, watermark],
+            |row| {
+                Ok((
+                    row.get::<_, i64>(0)?,
+                    row.get::<_, i64>(1)?,
+                    row.get::<_, i64>(2)?,
+                    row.get::<_, i64>(3)?,
+                    row.get::<_, i64>(4)?,
+                    row.get::<_, Vec<u8>>(5)?,
+                    row.get::<_, Option<Vec<u8>>>(6)?,
+                    row.get::<_, Vec<u8>>(7)?,
+                    row.get::<_, Vec<u8>>(8)?,
+                    row.get::<_, Vec<u8>>(9)?,
+                    row.get::<_, Vec<u8>>(10)?,
+                ))
+            },
+        )?;
+        let mut raw = Vec::new();
+        for r in rows {
+            raw.push(r?);
+        }
+        drop(stmt);
+        let mut max_id = watermark;
+        let mut applied = 0usize;
+        for (id, v, ct, sv, ts, sender, gid, nonce, eph, payload, sig) in &raw {
+            max_id = max_id.max(*id);
+            let envelope = self.reconstruct_envelope(
+                *id, *v as u32, *ct as u32, *sv as u32, *ts as u64, sender, gid.as_deref(), nonce,
+                eph, payload, sig,
+            )?;
+            let Some(envelope) = envelope else {
+                eprintln!(
+                    "house_announcements: projection skipped envelope {id}: cannot reconstruct"
+                );
+                continue;
+            };
+            let record = match crate::intercom::verify_house_announcement_envelope(
+                self,
+                &envelope,
+                u64::MAX,
+            ) {
+                Ok(r) => r,
+                Err(e) => {
+                    eprintln!("house_announcements: projection skipped envelope {id}: {e}");
+                    continue;
+                }
+            };
+            let digest = location_store_compute_digest_envelope(&envelope);
+            if self.house_announcement_apply(&record, *id, &digest, &envelope.payload_ciphertext)? {
+                applied += 1;
+            }
+        }
+        if max_id > watermark {
+            self.conn.execute(
+                "INSERT INTO house_announcements_meta (key, value) VALUES ('last_envelope_id', ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                params![max_id],
+            )?;
+        }
+        Ok(applied)
+    }
+
+    fn house_announcement_apply(
+        &self,
+        record: &crate::intercom::HouseAnnouncementRecord,
+        envelope_id: i64,
+        envelope_digest: &[u8; GOSSIP_SEEN_DIGEST_SIZE],
+        payload: &[u8],
+    ) -> Result<bool> {
+        self.house_announcements_init()?;
+        {
+            let mut stmt = self
+                .conn
+                .prepare("SELECT 1 FROM house_announcements WHERE envelope_digest = ? LIMIT 1")?;
+            let mut rows = stmt.query(params![&envelope_digest[..]])?;
+            if rows.next()?.is_some() {
+                return Ok(false);
+            }
+        }
+        self.conn.execute(
+            "INSERT INTO house_announcements (text, created_at, actor_member_pubkey, actor_device_pubkey, envelope_id, envelope_digest, payload) VALUES (?, ?, ?, ?, ?, ?, ?)",
+            params![
+                record.text,
+                record.created_at as i64,
+                &record.actor_member_pubkey[..],
+                &record.actor_device_pubkey[..],
+                envelope_id,
+                &envelope_digest[..],
+                payload,
+            ],
+        )?;
+        Ok(true)
+    }
+
+    pub fn house_announcements_list(&self, limit: usize) -> Result<Vec<HouseAnnouncementRow>> {
+        self.house_announcements_project_pending()?;
+        let cap = limit.min(crate::intercom::ANNOUNCEMENTS_LIST_CAP);
+        let mut stmt = self.conn.prepare(
+            "SELECT text, created_at, actor_member_pubkey, actor_device_pubkey, envelope_id, envelope_digest, payload FROM house_announcements ORDER BY envelope_id DESC LIMIT ?",
+        )?;
+        let rows = stmt.query_map(params![cap as i64], |row| {
+            let mut digest = [0u8; GOSSIP_SEEN_DIGEST_SIZE];
+            let blob: Vec<u8> = row.get(5)?;
+            digest.copy_from_slice(&blob);
+            Ok(HouseAnnouncementRow {
+                text: row.get(0)?,
+                created_at: row.get::<_, i64>(1)? as u64,
+                actor_member_pubkey: row.get(2)?,
+                actor_device_pubkey: row.get(3)?,
+                envelope_id: row.get(4)?,
+                envelope_digest: digest,
+                payload: row.get(6)?,
             })
         })?;
         let mut out = Vec::new();

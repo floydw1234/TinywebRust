@@ -142,6 +142,9 @@ enum ContentType {
   // Game-room voice lobby: standing presence and mesh signals.
   CONTENT_LOBBY_PRESENCE = 177;
   CONTENT_LOBBY_SIGNAL = 178;
+
+  // House intercom: parent-only household announcement (signed JSON).
+  CONTENT_HOUSE_ANNOUNCEMENT = 179;
 }
 
 message EnvelopeHeader {

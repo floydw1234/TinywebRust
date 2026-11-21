@@ -1190,6 +1190,12 @@ impl IngestPipeline {
                 .map_err(|e| Error::Validation(format!("lobby signal rejected: {e}")))?;
         }
 
+        if header.content_type == crate::intercom::CONTENT_HOUSE_ANNOUNCEMENT {
+            let store = self.store.lock().unwrap();
+            crate::intercom::verify_house_announcement_envelope(&store, envelope, now_epoch())
+                .map_err(|e| Error::Validation(format!("house announcement rejected: {e}")))?;
+        }
+
         // 3. Deduplication: SHA-256 of the serialized envelope.
         let digest = store::location_store_compute_digest_envelope(envelope);
         let expires_at = validation::gossip_validation_expiration(envelope, &self.config);
