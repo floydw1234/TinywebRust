@@ -515,13 +515,18 @@ pub fn roster_verify(
 }
 
 fn roster_user_json(u: &crate::store::RosterUserRow) -> serde_json::Value {
-    serde_json::json!({
+    let mut obj = serde_json::json!({
         "pubkey": hex_encode(&u.pubkey),
         "username": u.username,
         "is_active": u.is_active,
         "created_at": u.created_at,
         "updated_at": u.updated_at,
-    })
+        "is_fledgling": u.is_fledgling,
+    });
+    if let Some(sponsor) = u.fledgling_sponsor_member_pubkey {
+        obj["fledgling_sponsor_member_pubkey"] = serde_json::json!(hex_encode(&sponsor));
+    }
+    obj
 }
 
 fn roster_device_json(d: &crate::store::DeviceEntry) -> serde_json::Value {
@@ -600,12 +605,26 @@ fn parse_roster_users(value: &serde_json::Value) -> Option<Vec<crate::store::Ros
     let entries = value.as_array()?;
     let mut out = Vec::new();
     for entry in entries {
+        let is_fledgling = entry
+            .get("is_fledgling")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+        let fledgling_sponsor = if is_fledgling {
+            entry
+                .get("fledgling_sponsor_member_pubkey")?
+                .as_str()
+                .and_then(hex_decode_32)
+        } else {
+            None
+        };
         out.push(crate::store::RosterUserRow {
             pubkey: entry.get("pubkey")?.as_str().and_then(hex_decode_32)?,
             username: entry.get("username")?.as_str()?.to_string(),
             is_active: entry.get("is_active")?.as_bool()?,
             created_at: entry.get("created_at")?.as_u64()?,
             updated_at: entry.get("updated_at")?.as_u64()?,
+            is_fledgling,
+            fledgling_sponsor_member_pubkey: fledgling_sponsor,
         });
     }
     Some(out)
@@ -1897,6 +1916,39 @@ mod tests {
             .any(|d| d.status == crate::store::DeviceStatus::Active));
         let device_pk = alice.device_public_key("phone").unwrap();
         assert!(store.node_trust_is_trusted(&device_pk).unwrap());
+    }
+
+    #[test]
+    fn roster_export_apply_carries_fledgling_and_sponsor() {
+        use ed25519_dalek::SigningKey;
+
+        let node = SigningKey::from_bytes(&[0xAB; 32]);
+        let node_pk = node.verifying_key().to_bytes();
+        let store = test_store();
+        let sponsor = [0x51; 32];
+        let guest = [0x52; 32];
+        store.user_register(&sponsor, "Sponsor").unwrap();
+        store.user_register(&guest, "Guest").unwrap();
+        store.member_set_fledgling(&guest, &sponsor).unwrap();
+        let snapshot =
+            roster_snapshot_response_json(&store, &node_pk, &node, 1_700_000_000).unwrap();
+        let users = snapshot.get("users").unwrap().as_array().unwrap();
+        let guest_json = users
+            .iter()
+            .find(|u| u.get("pubkey").and_then(|v| v.as_str()) == Some(&hex_encode(&guest)))
+            .expect("guest in roster export");
+        assert_eq!(guest_json.get("is_fledgling"), Some(&serde_json::json!(true)));
+        assert_eq!(
+            guest_json.get("fledgling_sponsor_member_pubkey"),
+            Some(&serde_json::json!(hex_encode(&sponsor)))
+        );
+
+        let peer = test_store();
+        peer.user_register(&[0xCC; 32], "Founder").unwrap();
+        wire_paired_peer(&peer, "box-a", &node_pk);
+        apply_peer_roster_snapshot(&peer, &snapshot).unwrap();
+        assert!(peer.member_is_fledgling(&guest).unwrap());
+        assert!(!peer.member_is_fledgling(&sponsor).unwrap());
     }
 
     #[test]

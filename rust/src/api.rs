@@ -2110,6 +2110,24 @@ fn enroll_prefix(value: &str) -> String {
 
 /// Whether `s` is a valid invite id: 32 lowercase hex chars
 /// (16 bytes).
+/// Optional fledgling enrollment markers on begin/approve JSON.
+/// When `is_fledgling` is true, `fledgling_sponsor_member_pubkey` is required.
+fn parse_fledgling_marker(
+    body: &serde_json::Value,
+) -> std::result::Result<Option<(bool, Option<[u8; 32]>)>, &'static str> {
+    match body.get("is_fledgling") {
+        None | Some(serde_json::Value::Null) => Ok(None),
+        Some(serde_json::Value::Bool(false)) => Ok(Some((false, None))),
+        Some(serde_json::Value::Bool(true)) => {
+            let sponsor = json_hex_32(body, "fledgling_sponsor_member_pubkey").ok_or(
+                "missing or invalid fledgling_sponsor_member_pubkey",
+            )?;
+            Ok(Some((true, Some(sponsor))))
+        }
+        _ => Err("invalid is_fledgling"),
+    }
+}
+
 fn is_valid_invite_id(s: &str) -> bool {
     s.len() == 32
         && s.bytes()
@@ -2174,6 +2192,14 @@ fn handle_enroll_begin(state: &ApiState, request: &Request) -> Response {
             return Response::json_error(400, "Missing or invalid invite_id");
         }
     };
+    let fledgling_marker = match parse_fledgling_marker(&body) {
+        Ok(v) => v,
+        Err(reason) => {
+            enroll_reject(&context, reason);
+            return Response::json_error(400, reason);
+        }
+    };
+    let (is_fledgling, fledgling_sponsor) = fledgling_marker.unwrap_or((false, None));
     let Some(cert_hex) = body.get("device_cert").and_then(|v| v.as_str()) else {
         enroll_reject(&context, "missing device_cert");
         return Response::json_error(400, "Missing device_cert");
@@ -2223,6 +2249,8 @@ fn handle_enroll_begin(state: &ApiState, request: &Request) -> Response {
         now,
         expires_at,
         invite_id.as_deref(),
+        is_fledgling,
+        fledgling_sponsor.as_ref(),
     ) {
         // The store verified the certificate before storing;
         // its rejection reason was logged by `identity`.
@@ -2622,6 +2650,49 @@ fn handle_enroll_approve(state: &ApiState, request: &Request) -> Response {
         }
     }
 
+    let fledgling_marker = match parse_fledgling_marker(&body) {
+        Ok(v) => v,
+        Err(reason) => {
+            enroll_reject(&context, reason);
+            return Response::json_error(400, reason);
+        }
+    };
+    let (is_fledgling, fledgling_sponsor) = match fledgling_marker {
+        Some(markers) => markers,
+        None => (
+            record.is_fledgling,
+            record.fledgling_sponsor_member_pubkey,
+        ),
+    };
+    if is_fledgling {
+        let Some(sponsor) = fledgling_sponsor else {
+            enroll_reject(&context, "fledgling enrollment requires fledgling_sponsor_member_pubkey");
+            return Response::json_error(
+                400,
+                "fledgling enrollment requires fledgling_sponsor_member_pubkey",
+            );
+        };
+        if !store.user_exists(&sponsor) {
+            enroll_reject(
+                &context,
+                &format!(
+                    "fledgling sponsor member={} is not enrolled",
+                    enroll_key_prefix(&sponsor)
+                ),
+            );
+            return Response::json_error(400, "Fledgling sponsor is not an enrolled member");
+        }
+        if let Err(e) = store.pairing_set_fledgling_flags(&code_hash, true, Some(&sponsor)) {
+            enroll_reject(&context, &format!("store error setting fledgling flags: {e}"));
+            return Response::json_error(500, "Internal error");
+        }
+    } else if record.is_fledgling || record.fledgling_sponsor_member_pubkey.is_some() {
+        if let Err(e) = store.pairing_set_fledgling_flags(&code_hash, false, None) {
+            enroll_reject(&context, &format!("store error clearing fledgling flags: {e}"));
+            return Response::json_error(500, "Internal error");
+        }
+    }
+
     match store.pairing_complete(&code_hash, &approval, now) {
         Ok(crate::store::PairingCompleteOutcome::Completed) => {
             enroll_info(&format!(
@@ -2743,6 +2814,12 @@ fn pending_entry(record: &PairingRecord) -> Result<serde_json::Value, String> {
     });
     if let Some(invite_id) = &record.invite_id {
         pending["invite_id"] = json!(invite_id);
+    }
+    if record.is_fledgling {
+        pending["is_fledgling"] = json!(true);
+        if let Some(sponsor) = record.fledgling_sponsor_member_pubkey {
+            pending["fledgling_sponsor_member_pubkey"] = json!(hex_encode(&sponsor));
+        }
     }
     Ok(pending)
 }
