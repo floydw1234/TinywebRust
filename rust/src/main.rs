@@ -29,6 +29,7 @@ pub mod locations;
 pub mod missed;
 pub mod games;
 pub mod groupcalls;
+pub mod lobby;
 pub mod photocomments;
 pub mod proto;
 pub mod push;

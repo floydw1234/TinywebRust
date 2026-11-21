@@ -556,6 +556,10 @@ pub enum Route {
     GameChat,
     /// `GET /photo-comments` — comments on one photo blob.
     PhotoComments,
+    /// `GET /lobby/presence` — who is in a voice lobby room.
+    LobbyPresence,
+    /// `GET /lobby/signals` — pending lobby mesh signals.
+    LobbySignals,
     /// `GET /sync/fingerprint` — this box's household sync fingerprint.
     SyncFingerprint,
     /// `POST /sync/checkin` — compare a peer's fingerprint against ours.
@@ -623,6 +627,8 @@ pub fn route(path: &str) -> Route {
         "/games" => Route::Games,
         "/game-chat" => Route::GameChat,
         "/photo-comments" => Route::PhotoComments,
+        "/lobby/presence" => Route::LobbyPresence,
+        "/lobby/signals" => Route::LobbySignals,
         "/sync/fingerprint" => Route::SyncFingerprint,
         "/sync/checkin" => Route::SyncCheckin,
         "/sync/digests" => Route::SyncDigests,
@@ -710,7 +716,9 @@ fn allowed_methods_for(path: &str) -> &'static str {
         "/calls/stats" => "POST, OPTIONS",
         "/watch/tv" | "/watch/couch" | "/watch/chat" => "GET, OPTIONS",
         "/missed-notes" => "GET, OPTIONS",
-        "/games" | "/game-chat" | "/photo-comments" => "GET, OPTIONS",
+        "/games" | "/game-chat" | "/photo-comments" | "/lobby/presence" | "/lobby/signals" => {
+            "GET, OPTIONS"
+        }
         "/sync/fingerprint" => "GET, OPTIONS",
         "/sync/checkin" => "POST, OPTIONS",
         "/sync/digests" => "GET, OPTIONS",
@@ -1277,6 +1285,14 @@ pub fn handle_request(state: &ApiState, request: &Request) -> Response {
         },
         Route::PhotoComments => match request.method.as_str() {
             "GET" => handle_photo_comments(state, request),
+            _ => Response::json_error(405, "Method Not Allowed"),
+        },
+        Route::LobbyPresence => match request.method.as_str() {
+            "GET" => handle_lobby_presence(state, request),
+            _ => Response::json_error(405, "Method Not Allowed"),
+        },
+        Route::LobbySignals => match request.method.as_str() {
+            "GET" => handle_lobby_signals(state, request),
             _ => Response::json_error(405, "Method Not Allowed"),
         },
         Route::SyncFingerprint => match request.method.as_str() {
@@ -3811,6 +3827,8 @@ fn handle_content_submit(state: &ApiState, request: &Request) -> Response {
     let mut game_record_submit: Option<crate::proto::GameRecord> = None;
     let mut game_chat_submit: Option<crate::proto::GameChat> = None;
     let mut photo_comment_submit: Option<crate::photocomments::PhotoCommentRecord> = None;
+    let mut lobby_presence_submit: Option<crate::lobby::LobbyPresenceRecord> = None;
+    let mut lobby_signal_submit: Option<crate::lobby::LobbySignalRecord> = None;
     let share_audit: Option<(GroupKeyShare, [u8; PUBKEY_SIZE], [u8; PUBKEY_SIZE], [u8; PUBKEY_SIZE], [u8; PUBKEY_SIZE])> = {
         let store = state.store.lock().unwrap();
         match content_type {
@@ -4237,6 +4255,53 @@ fn handle_content_submit(state: &ApiState, request: &Request) -> Response {
                 photo_comment_submit = Some(comment);
                 None
             }
+            crate::lobby::CONTENT_LOBBY_PRESENCE => {
+                let presence =
+                    match crate::lobby::verify_lobby_presence_envelope(&store, &envelope, now) {
+                        Ok(p) => p,
+                        Err(e) => {
+                            content_reject(
+                                "submit lobby presence",
+                                &format!("lobby presence rejected: {e}"),
+                            );
+                            return Response::json_error(
+                                403,
+                                &format!("Lobby presence rejected: {e}"),
+                            );
+                        }
+                    };
+                if presence.actor_member_pubkey != requester.as_slice() {
+                    content_reject("submit lobby presence", "presence actor is not the requester");
+                    return Response::json_error(
+                        403,
+                        "Lobby presence actor must be the requesting member",
+                    );
+                }
+                lobby_presence_submit = Some(presence);
+                None
+            }
+            crate::lobby::CONTENT_LOBBY_SIGNAL => {
+                let signal =
+                    match crate::lobby::verify_lobby_signal_envelope(&store, &envelope, now) {
+                        Ok(s) => s,
+                        Err(e) => {
+                            content_reject(
+                                "submit lobby signal",
+                                &format!("lobby signal rejected: {e}"),
+                            );
+                            return Response::json_error(403, &format!("Lobby signal rejected: {e}"));
+                        }
+                    };
+                if signal.from_member_pubkey != requester.as_slice() {
+                    content_reject("submit lobby signal", "signal sender is not the requester");
+                    return Response::json_error(
+                        403,
+                        "Lobby signal sender must be the requesting member",
+                    );
+                }
+                lobby_signal_submit = Some(signal);
+                None
+            }
             other => {
                 content_reject(
                     "submit",
@@ -4258,7 +4323,11 @@ fn handle_content_submit(state: &ApiState, request: &Request) -> Response {
         Some(signal) => signal
             .created_at
             .saturating_add(crate::calls::CALL_SIGNAL_RETENTION_SECONDS),
-        None => match &event_submit {
+        None => match &lobby_signal_submit {
+            Some(signal) => signal
+                .ts
+                .saturating_add(crate::lobby::LOBBY_SIGNAL_RETENTION_SECONDS),
+            None => match &event_submit {
         // Events are retained until their end + a grace
         // period (DESIGN.md §4.3), not on the chat TTL.
         Some(event) => crate::events::event_expires_at(
@@ -4266,6 +4335,7 @@ fn handle_content_submit(state: &ApiState, request: &Request) -> Response {
             validation::gossip_validation_expiration(&envelope, &state.validation_config),
         ),
         None => validation::gossip_validation_expiration(&envelope, &state.validation_config),
+            },
         },
     };
     {
@@ -4334,6 +4404,12 @@ fn handle_content_submit(state: &ApiState, request: &Request) -> Response {
         }
         if photo_comment_submit.is_some() {
             let _ = store.photo_comments_project_pending();
+        }
+        if lobby_presence_submit.is_some() {
+            let _ = store.lobby_presence_project_pending();
+        }
+        if lobby_signal_submit.is_some() {
+            let _ = store.lobby_signals_project_pending();
         }
     }
     // Push wake-up: an accepted INVITE wakes the addressee's
@@ -5331,6 +5407,10 @@ fn photowall_reject(context: &str, reason: &str) {
     eprintln!("api photo-comments: rejected {context}: {reason}");
 }
 
+fn lobby_reject(context: &str, reason: &str) {
+    eprintln!("api lobby: rejected {context}: {reason}");
+}
+
 /// `GET /photo-comments?photo=<hex>&since=<unix seconds>` —
 /// comments on one photo blob, posting order (envelope ingest
 /// order). Any enrolled member may read.
@@ -5381,6 +5461,99 @@ fn handle_photo_comments(state: &ApiState, request: &Request) -> Response {
         }
         Err(_) => Response::json_error(500, "Store error"),
     }
+}
+
+/// `GET /lobby/presence?room=<name>` — members currently
+/// present in the standing voice lobby for `room`.
+fn handle_lobby_presence(state: &ApiState, request: &Request) -> Response {
+    if let Err(r) = authenticate_enrolled(state, request, "lobby presence") {
+        return r;
+    }
+    let Some(room) = request.query_var("room").filter(|r| !r.is_empty()) else {
+        lobby_reject("presence", "missing room query variable");
+        return Response::json_error(400, "Missing room");
+    };
+    let now = now_epoch();
+    match state.store.lock().unwrap().lobby_presence_for_room(&room, now) {
+        Ok(rows) => {
+            let members: Vec<serde_json::Value> = rows
+                .iter()
+                .map(|p| {
+                    json!({
+                        "member_pubkey": hex_encode(&p.actor_member_pubkey),
+                        "device_pubkey": hex_encode(&p.actor_device_pubkey),
+                        "action": p.action,
+                        "ts": p.ts,
+                    })
+                })
+                .collect();
+            let count = members.len();
+            Response::json(
+                200,
+                json!({ "room": room, "members": members, "count": count }).to_string(),
+            )
+        }
+        Err(_) => Response::json_error(500, "Store error"),
+    }
+}
+
+/// `GET /lobby/signals?since=<unix seconds>` — pending lobby
+/// mesh signals for the caller's devices (not call signals).
+fn handle_lobby_signals(state: &ApiState, request: &Request) -> Response {
+    let requester = match authenticate_enrolled(state, request, "lobby signals") {
+        Ok(k) => k,
+        Err(r) => return r,
+    };
+    let since: u64 = match request.query_var("since") {
+        Some(v) => match v.parse::<u64>() {
+            Ok(n) => n,
+            Err(_) => {
+                lobby_reject("signals", "invalid since query variable");
+                return Response::json_error(400, "Invalid since");
+            }
+        },
+        None => 0,
+    };
+    let now = now_epoch();
+    let devices = {
+        let store = state.store.lock().unwrap();
+        match store.device_list(&requester) {
+            Ok(d) => d,
+            Err(_) => return Response::json_error(500, "Store error"),
+        }
+    };
+    let mut records = Vec::new();
+    {
+        let store = state.store.lock().unwrap();
+        for device in &devices {
+            match store.lobby_signals_for_device(
+                &requester,
+                &device.device_pubkey,
+                since,
+                now,
+            ) {
+                Ok(mut rows) => records.append(&mut rows),
+                Err(_) => return Response::json_error(500, "Store error"),
+            }
+        }
+    }
+    records.sort_by(|a, b| a.ts.cmp(&b.ts).then_with(|| a.envelope_digest.cmp(&b.envelope_digest)));
+    let signals: Vec<serde_json::Value> = records
+        .iter()
+        .map(|s| {
+            json!({
+                "room": s.room,
+                "kind": s.kind,
+                "to": hex_encode(&s.to_device_pubkey),
+                "from_member_pubkey": hex_encode(&s.from_member_pubkey),
+                "from_device_pubkey": hex_encode(&s.from_device_pubkey),
+                "data": s.data,
+                "ts": s.ts,
+            })
+        })
+        .collect();
+    let count = signals.len();
+    Response::json(200, json!({ "signals": signals, "count": count }).to_string())
 }
 
 fn handle_game_chat(state: &ApiState, request: &Request) -> Response {

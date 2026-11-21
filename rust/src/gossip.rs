@@ -1178,6 +1178,18 @@ impl IngestPipeline {
                 .map_err(|e| Error::Validation(format!("photo comment rejected: {e}")))?;
         }
 
+        if header.content_type == crate::lobby::CONTENT_LOBBY_PRESENCE {
+            let store = self.store.lock().unwrap();
+            crate::lobby::verify_lobby_presence_envelope(&store, envelope, now_epoch())
+                .map_err(|e| Error::Validation(format!("lobby presence rejected: {e}")))?;
+        }
+
+        if header.content_type == crate::lobby::CONTENT_LOBBY_SIGNAL {
+            let store = self.store.lock().unwrap();
+            crate::lobby::verify_lobby_signal_envelope(&store, envelope, now_epoch())
+                .map_err(|e| Error::Validation(format!("lobby signal rejected: {e}")))?;
+        }
+
         // 3. Deduplication: SHA-256 of the serialized envelope.
         let digest = store::location_store_compute_digest_envelope(envelope);
         let expires_at = validation::gossip_validation_expiration(envelope, &self.config);

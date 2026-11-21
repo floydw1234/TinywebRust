@@ -138,6 +138,10 @@ enum ContentType {
 
   // Photo-wall comment on one blob (signed JSON payload).
   CONTENT_PHOTO_COMMENT = 176;
+
+  // Game-room voice lobby: standing presence and mesh signals.
+  CONTENT_LOBBY_PRESENCE = 177;
+  CONTENT_LOBBY_SIGNAL = 178;
 }
 
 message EnvelopeHeader {
