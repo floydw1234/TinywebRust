@@ -103,6 +103,15 @@ function describeBody(bytes: Uint8Array, contentType: string | null): { text: st
   }
 }
 
+/** Bytes that fetch will send as the request body (for TWREQUEST body binding). */
+function requestBodyBytes(body?: BodyInit): Uint8Array {
+  if (body == null) return new Uint8Array(0)
+  if (typeof body === 'string') return new TextEncoder().encode(body)
+  if (body instanceof Uint8Array) return body
+  if (body instanceof ArrayBuffer) return new Uint8Array(body)
+  throw new Error('Unsupported request body type for signed request')
+}
+
 async function rawFetch(
   method: string,
   nodePath: string,
@@ -116,7 +125,8 @@ async function rawFetch(
 
   const headers: Record<string, string> = { ...(opts.headers || {}) }
   if (opts.signed) {
-    const auth = await signRequest(method, pathOnly, query)
+    const bodyBytes = requestBodyBytes(opts.body)
+    const auth = await signRequest(method, pathOnly, query, bodyBytes)
     Object.assign(headers, auth)
   }
 
@@ -796,7 +806,7 @@ export async function uploadBlob(
 ): Promise<unknown> {
   const base = getBaseUrl()
   const url = `${base}/blobs/${blobIdHex}`
-  const auth = await signRequest('PUT', `/blobs/${blobIdHex}`, '')
+  const auth = await signRequest('PUT', `/blobs/${blobIdHex}`, '', bytes)
   return new Promise((resolve, reject) => {
     const xhr = new XMLHttpRequest()
     xhr.open('PUT', url)
