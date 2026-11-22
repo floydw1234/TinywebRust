@@ -336,11 +336,36 @@ pub fn blob_dir() -> PathBuf {
 }
 
 /// Create `state/`, `state/storage/` and `state/keys/`
-/// (C `state_paths_ensure_directories`).
+/// (C `state_paths_ensure_directories`). The keys directory is
+/// owner-only (`0700`), matching C `ensure_directory_exists`.
 pub fn ensure_state_directories() -> std::io::Result<()> {
     std::fs::create_dir_all("state/storage")?;
-    std::fs::create_dir_all("state/keys")?;
+    ensure_keys_dir()?;
     std::fs::create_dir_all(blob_dir())?;
+    Ok(())
+}
+
+/// Ensure `state/keys/` exists at mode `0700`; tighten if looser.
+pub fn ensure_keys_dir() -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+        const MODE: u32 = 0o700;
+        let path = std::path::Path::new("state/keys");
+        if path.is_dir() {
+            let current = std::fs::metadata(path)?.permissions().mode() & 0o777;
+            if current & !MODE != 0 {
+                std::fs::set_permissions(path, std::fs::Permissions::from_mode(MODE))?;
+            }
+            return Ok(());
+        }
+        std::fs::create_dir_all("state")?;
+        std::fs::DirBuilder::new().mode(MODE).create(path)?;
+    }
+    #[cfg(not(unix))]
+    {
+        std::fs::create_dir_all("state/keys")?;
+    }
     Ok(())
 }
 
@@ -1082,6 +1107,43 @@ mod tests {
         assert!(cfg.validate().is_ok());
         cfg.max_clock_skew_seconds = 0;
         assert!(cfg.validate().is_err());
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn ensure_keys_dir_creates_and_tightens_permissions() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let base = std::env::temp_dir().join(format!(
+            "tinyweb-keys-{}-{}",
+            std::process::id(),
+            now_epoch()
+        ));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+        let prev = std::env::current_dir().unwrap();
+        std::env::set_current_dir(&base).unwrap();
+
+        ensure_keys_dir().unwrap();
+        let mode = std::fs::metadata("state/keys")
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(mode, 0o700);
+
+        let loose = std::fs::Permissions::from_mode(0o755);
+        std::fs::set_permissions("state/keys", loose).unwrap();
+        ensure_keys_dir().unwrap();
+        let mode = std::fs::metadata("state/keys")
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(mode, 0o700);
+
+        std::env::set_current_dir(prev).unwrap();
+        let _ = std::fs::remove_dir_all(&base);
     }
 
     #[test]
