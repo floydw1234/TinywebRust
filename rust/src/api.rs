@@ -667,6 +667,8 @@ pub enum Route {
     Blob { blob_id: String },
     /// `GET|POST /household/config` — enabled Apps (Phase D1).
     HouseholdConfig,
+    /// `GET|POST|DELETE /family/parent-links` — parent–child links.
+    FamilyParentLinks,
     /// `GET /watch/items` — Watch library listing.
     WatchItems,
     /// `DELETE /watch/items/:id` — remove one library item.
@@ -776,6 +778,7 @@ pub fn route(path: &str) -> Route {
         "/reactions" => Route::Reactions,
         "/locations" => Route::Locations,
         "/household/config" => Route::HouseholdConfig,
+        "/family/parent-links" => Route::FamilyParentLinks,
         "/watch/items" => Route::WatchItems,
         "/watch/progress" => Route::WatchProgress,
         "/watch/stream-token" => Route::WatchStreamToken,
@@ -890,6 +893,7 @@ fn allowed_methods_for(path: &str) -> &'static str {
         "/reactions" => "GET, OPTIONS",
         "/locations" => "GET, OPTIONS",
         "/household/config" => "GET, POST, OPTIONS",
+        "/family/parent-links" => "GET, POST, DELETE, OPTIONS",
         "/watch/items" | "/watch/progress" => "GET, OPTIONS",
         _ if path.starts_with("/watch/items/") => "DELETE, OPTIONS",
         "/watch/stream-token" => "POST, OPTIONS",
@@ -1558,6 +1562,12 @@ pub fn handle_request(state: &ApiState, request: &Request) -> Response {
         Route::HouseholdConfig => match request.method.as_str() {
             "GET" => handle_household_config_get(state, request),
             "POST" => handle_household_config_set(state, request),
+            _ => Response::json_error(405, "Method Not Allowed"),
+        },
+        Route::FamilyParentLinks => match request.method.as_str() {
+            "GET" => handle_family_parent_links_get(state, request),
+            "POST" => handle_family_parent_links_add(state, request),
+            "DELETE" => handle_family_parent_links_remove(state, request),
             _ => Response::json_error(405, "Method Not Allowed"),
         },
         Route::WatchItems => match request.method.as_str() {
@@ -7209,6 +7219,156 @@ fn household_reject(context: &str, reason: &str) {
     eprintln!("api household: rejected {context}: {reason}");
 }
 
+fn parent_links_reject(context: &str, reason: &str) {
+    eprintln!("api parent-links: rejected {context}: {reason}");
+}
+
+fn parse_parent_link_pubkeys(body: &serde_json::Value) -> Option<([u8; PUBKEY_SIZE], [u8; PUBKEY_SIZE])> {
+    let parent = json_hex_32(body, "parent_member_pubkey")?;
+    let child = json_hex_32(body, "child_member_pubkey")?;
+    Some((parent, child))
+}
+
+/// `GET /family/parent-links` — every `{parent, child}` hex pair.
+/// Any enrolled member may read (household structure is visible
+/// inside the house, like the roster).
+fn handle_family_parent_links_get(state: &ApiState, request: &Request) -> Response {
+    if let Err(r) = authenticate_enrolled(state, request, "parent-links get") {
+        return r;
+    }
+    let links = {
+        let store = state.store.lock().unwrap();
+        store.parent_links_list()
+    };
+    match links {
+        Ok(rows) => {
+            let items: Vec<serde_json::Value> = rows
+                .iter()
+                .map(|row| {
+                    json!({
+                        "parent": hex_encode(&row.parent_member_pubkey),
+                        "child": hex_encode(&row.child_member_pubkey),
+                    })
+                })
+                .collect();
+            Response::json(200, json!({ "parent_links": items }).to_string())
+        }
+        Err(_) => Response::json_error(500, "Store error"),
+    }
+}
+
+/// `POST /family/parent-links` — link an enrolled parent to an
+/// enrolled child. Parent-only writes; idempotent when the link
+/// already exists. Body: `parent_member_pubkey`, `child_member_pubkey`
+/// (hex).
+fn handle_family_parent_links_add(state: &ApiState, request: &Request) -> Response {
+    let requester = match authenticate_enrolled(state, request, "parent-links add") {
+        Ok(k) => k,
+        Err(r) => return r,
+    };
+    let is_parent = {
+        let store = state.store.lock().unwrap();
+        store.is_household_parent(&requester).unwrap_or(false)
+    };
+    if !is_parent {
+        parent_links_reject(
+            "add",
+            &format!("{} is not a household parent", hex_encode(&requester)),
+        );
+        return Response::json_error(403, "Only a parent may manage parent links");
+    }
+    let Some(body) = json_body(request) else {
+        parent_links_reject("add", "body is not valid JSON");
+        return Response::json_error(400, "Invalid JSON body");
+    };
+    let Some((parent, child)) = parse_parent_link_pubkeys(&body) else {
+        parent_links_reject("add", "missing or invalid parent/child pubkeys");
+        return Response::json_error(400, "Missing or invalid parent_member_pubkey or child_member_pubkey");
+    };
+    let store = state.store.lock().unwrap();
+    if !store.user_exists(&parent) {
+        parent_links_reject(
+            "add",
+            &format!("parent {} is not enrolled", hex_encode(&parent)),
+        );
+        return Response::json_error(403, &format!("Member not enrolled: {}", hex_encode(&parent)));
+    }
+    if !store.user_exists(&child) {
+        parent_links_reject(
+            "add",
+            &format!("child {} is not enrolled", hex_encode(&child)),
+        );
+        return Response::json_error(403, &format!("Member not enrolled: {}", hex_encode(&child)));
+    }
+    if store.parent_link_add(&parent, &child).is_err() {
+        return Response::json_error(500, "Store error");
+    }
+    Response::json(
+        200,
+        json!({
+            "status": "linked",
+            "parent": hex_encode(&parent),
+            "child": hex_encode(&child),
+        })
+        .to_string(),
+    )
+}
+
+/// `DELETE /family/parent-links` — remove one link. Parent-only;
+/// deleting a missing link is still success. Same JSON body as POST.
+fn handle_family_parent_links_remove(state: &ApiState, request: &Request) -> Response {
+    let requester = match authenticate_enrolled(state, request, "parent-links remove") {
+        Ok(k) => k,
+        Err(r) => return r,
+    };
+    let is_parent = {
+        let store = state.store.lock().unwrap();
+        store.is_household_parent(&requester).unwrap_or(false)
+    };
+    if !is_parent {
+        parent_links_reject(
+            "remove",
+            &format!("{} is not a household parent", hex_encode(&requester)),
+        );
+        return Response::json_error(403, "Only a parent may manage parent links");
+    }
+    let Some(body) = json_body(request) else {
+        parent_links_reject("remove", "body is not valid JSON");
+        return Response::json_error(400, "Invalid JSON body");
+    };
+    let Some((parent, child)) = parse_parent_link_pubkeys(&body) else {
+        parent_links_reject("remove", "missing or invalid parent/child pubkeys");
+        return Response::json_error(400, "Missing or invalid parent_member_pubkey or child_member_pubkey");
+    };
+    let store = state.store.lock().unwrap();
+    if !store.user_exists(&parent) {
+        parent_links_reject(
+            "remove",
+            &format!("parent {} is not enrolled", hex_encode(&parent)),
+        );
+        return Response::json_error(403, &format!("Member not enrolled: {}", hex_encode(&parent)));
+    }
+    if !store.user_exists(&child) {
+        parent_links_reject(
+            "remove",
+            &format!("child {} is not enrolled", hex_encode(&child)),
+        );
+        return Response::json_error(403, &format!("Member not enrolled: {}", hex_encode(&child)));
+    }
+    if store.parent_link_remove(&parent, &child).is_err() {
+        return Response::json_error(500, "Store error");
+    }
+    Response::json(
+        200,
+        json!({
+            "status": "unlinked",
+            "parent": hex_encode(&parent),
+            "child": hex_encode(&child),
+        })
+        .to_string(),
+    )
+}
+
 /// `GET /household/config` — `{"enabled_apps": [...]}`:
 /// the family's enabled Apps. Any enrolled member may read
 /// it. The phone apps treat a failure/404 as "show all Apps
@@ -12574,6 +12734,7 @@ mod tests {
             Route::Blob { blob_id: id }
         );
         assert_eq!(route("/household/config"), Route::HouseholdConfig);
+        assert_eq!(route("/family/parent-links"), Route::FamilyParentLinks);
     }
 
     #[test]
@@ -14533,6 +14694,147 @@ mod tests {
         // _child is a different enrolled member; actor != requester.
         assert_eq!(resp.status, 403);
         let _ = std::fs::remove_dir_all(&state.blob_dir);
+    }
+
+    #[test]
+    fn family_parent_links_crud_parent_gate_roster() {
+        use ed25519_dalek::SigningKey;
+
+        let state = empty_state();
+        let founder = group_test_member(&state, "Founder");
+        let kid = group_test_member(&state, "Kid");
+        let adult = group_test_member(&state, "Adult");
+
+        assert!(
+            state
+                .store
+                .lock()
+                .unwrap()
+                .is_household_parent(&founder.member_pk)
+                .unwrap()
+        );
+        assert!(
+            !state
+                .store
+                .lock()
+                .unwrap()
+                .is_household_parent(&adult.member_pk)
+                .unwrap()
+        );
+
+        let path = "/family/parent-links";
+        let link_body = |parent: &[u8; 32], child: &[u8; 32]| {
+            json!({
+                "parent_member_pubkey": hex_encode(parent),
+                "child_member_pubkey": hex_encode(child),
+            })
+        };
+
+        // Founder links kid.
+        let resp = handle_request(
+            &state,
+            &signed_json(&founder, "POST", path, link_body(&adult.member_pk, &kid.member_pk)),
+        );
+        assert_eq!(resp.status, 200, "founder link: {}", String::from_utf8_lossy(&resp.body));
+        assert!(
+            state
+                .store
+                .lock()
+                .unwrap()
+                .is_household_parent(&adult.member_pk)
+                .unwrap()
+        );
+
+        // Idempotent re-add.
+        let resp = handle_request(
+            &state,
+            &signed_json(&founder, "POST", path, link_body(&adult.member_pk, &kid.member_pk)),
+        );
+        assert_eq!(resp.status, 200);
+
+        // Non-parent write refused.
+        let resp = handle_request(
+            &state,
+            &signed_json(&kid, "POST", path, link_body(&kid.member_pk, &adult.member_pk)),
+        );
+        assert_eq!(resp.status, 403, "kid write: {}", String::from_utf8_lossy(&resp.body));
+
+        // Unknown member refused.
+        let unknown = [0x97u8; 32];
+        let resp = handle_request(
+            &state,
+            &signed_json(&founder, "POST", path, link_body(&unknown, &kid.member_pk)),
+        );
+        assert_eq!(resp.status, 403, "unknown: {}", String::from_utf8_lossy(&resp.body));
+
+        // Any enrolled member may read.
+        let resp = handle_request(&state, &signed_get(&kid, path, ""));
+        assert_eq!(resp.status, 200);
+        let v: serde_json::Value = serde_json::from_slice(&resp.body).unwrap();
+        assert_eq!(v["parent_links"].as_array().unwrap().len(), 1);
+        assert_eq!(
+            v["parent_links"][0]["parent"],
+            json!(hex_encode(&adult.member_pk))
+        );
+        assert_eq!(
+            v["parent_links"][0]["child"],
+            json!(hex_encode(&kid.member_pk))
+        );
+
+        // Remove + no-op remove succeed for parents.
+        let resp = handle_request(
+            &state,
+            &signed_json(&adult, "DELETE", path, link_body(&adult.member_pk, &kid.member_pk)),
+        );
+        assert_eq!(resp.status, 200);
+        let resp = handle_request(
+            &state,
+            &signed_json(&founder, "DELETE", path, link_body(&adult.member_pk, &kid.member_pk)),
+        );
+        assert_eq!(resp.status, 200);
+        assert!(
+            state
+                .store
+                .lock()
+                .unwrap()
+                .parent_links_list()
+                .unwrap()
+                .is_empty()
+        );
+
+        // Links replicate via roster merge (export on founder box, import peer).
+        {
+            let store = state.store.lock().unwrap();
+            store
+                .parent_link_add(&adult.member_pk, &kid.member_pk)
+                .unwrap();
+        }
+        let node = SigningKey::from_bytes(&[0xF1; 32]);
+        let node_pk = node.verifying_key().to_bytes();
+        let snapshot = {
+            let store = state.store.lock().unwrap();
+            crate::sync::roster_snapshot_response_json(&store, &node_pk, &node, 1_800_000_000)
+                .unwrap()
+        };
+        assert!(snapshot.get("parent_links").unwrap().as_array().unwrap().len() >= 1);
+
+        let peer = Store::open_in_memory().unwrap();
+        peer.init_schema().unwrap();
+        let local_founder = [0xD0u8; 32];
+        peer.user_register(&local_founder, "PeerFounder").unwrap();
+        peer.gossip_peers_add_or_update("peer-a", 9000, 9443, None)
+            .unwrap();
+        peer.node_trust_add(&node_pk, Some("peer-a"), "seed")
+            .unwrap();
+        crate::sync::apply_peer_roster_snapshot(&peer, &snapshot).unwrap();
+        assert!(peer.is_household_parent(&adult.member_pk).unwrap());
+        assert!(
+            peer.parent_links_list()
+                .unwrap()
+                .iter()
+                .any(|l| l.parent_member_pubkey == adult.member_pk
+                    && l.child_member_pubkey == kid.member_pk)
+        );
     }
 
     #[test]

@@ -558,8 +558,15 @@ fn roster_trust_json(t: &crate::store::NodeTrustEntry) -> serde_json::Value {
     })
 }
 
+fn roster_parent_link_json(link: &crate::store::ParentLinkRow) -> serde_json::Value {
+    serde_json::json!({
+        "parent_member_pubkey": hex_encode(&link.parent_member_pubkey),
+        "child_member_pubkey": hex_encode(&link.child_member_pubkey),
+    })
+}
+
 /// Build the unsigned roster body (version, issued_at, node_pubkey,
-/// users, devices, sender_trust) for signing or merge.
+/// users, devices, sender_trust, parent_links) for signing or merge.
 pub fn roster_body_json(
     store: &Store,
     node_pubkey: &[u8; 32],
@@ -568,9 +575,12 @@ pub fn roster_body_json(
     let users = store.roster_users_list()?;
     let devices = store.roster_devices_list()?;
     let trust = store.roster_sender_trust_list()?;
+    let parent_links = store.parent_links_list()?;
     let users: Vec<serde_json::Value> = users.iter().map(roster_user_json).collect();
     let devices: Vec<serde_json::Value> = devices.iter().map(roster_device_json).collect();
     let sender_trust: Vec<serde_json::Value> = trust.iter().map(roster_trust_json).collect();
+    let parent_links: Vec<serde_json::Value> =
+        parent_links.iter().map(roster_parent_link_json).collect();
     Ok(serde_json::json!({
         "version": ROSTER_SNAPSHOT_VERSION,
         "issued_at": issued_at,
@@ -578,6 +588,7 @@ pub fn roster_body_json(
         "users": users,
         "devices": devices,
         "sender_trust": sender_trust,
+        "parent_links": parent_links,
     }))
 }
 
@@ -660,6 +671,26 @@ fn parse_roster_devices(value: &serde_json::Value) -> Option<Vec<crate::store::D
             revoked_at: entry.get("revoked_at").and_then(|v| v.as_u64()),
             created_at: entry.get("created_at")?.as_u64()?,
             updated_at: entry.get("updated_at")?.as_u64()?,
+        });
+    }
+    Some(out)
+}
+
+fn parse_roster_parent_links(
+    value: &serde_json::Value,
+) -> Option<Vec<crate::store::ParentLinkRow>> {
+    let entries = value.as_array()?;
+    let mut out = Vec::new();
+    for entry in entries {
+        out.push(crate::store::ParentLinkRow {
+            parent_member_pubkey: entry
+                .get("parent_member_pubkey")?
+                .as_str()
+                .and_then(hex_decode_32)?,
+            child_member_pubkey: entry
+                .get("child_member_pubkey")?
+                .as_str()
+                .and_then(hex_decode_32)?,
         });
     }
     Some(out)
@@ -751,8 +782,14 @@ pub fn apply_peer_roster_snapshot(
     let trust =
         parse_roster_trust(snapshot.get("sender_trust").unwrap_or(&serde_json::Value::Null))
             .ok_or_else(|| "roster sender_trust malformed".to_string())?;
+    let parent_links = parse_roster_parent_links(
+        snapshot
+            .get("parent_links")
+            .unwrap_or(&serde_json::Value::Null),
+    )
+    .unwrap_or_default();
     store
-        .roster_merge(&users, &devices, &trust, now_unix())
+        .roster_merge(&users, &devices, &trust, &parent_links, now_unix())
         .map_err(|e| format!("roster merge store error: {e:?}"))
 }
 
@@ -2035,6 +2072,88 @@ mod tests {
             .any(|d| d.status == crate::store::DeviceStatus::Active));
         let device_pk = alice.device_public_key("phone").unwrap();
         assert!(store.node_trust_is_trusted(&device_pk).unwrap());
+    }
+
+    #[test]
+    fn roster_export_apply_carries_parent_links() {
+        use ed25519_dalek::SigningKey;
+
+        let node = SigningKey::from_bytes(&[0xAC; 32]);
+        let node_pk = node.verifying_key().to_bytes();
+        let store = test_store();
+        let parent = [0x61; 32];
+        let child = [0x62; 32];
+        store.user_register(&parent, "Parent").unwrap();
+        store.user_register(&child, "Child").unwrap();
+        store.parent_link_add(&parent, &child).unwrap();
+        let snapshot =
+            roster_snapshot_response_json(&store, &node_pk, &node, 1_700_000_100).unwrap();
+        let links = snapshot.get("parent_links").unwrap().as_array().unwrap();
+        assert_eq!(links.len(), 1);
+
+        let peer = test_store();
+        peer.user_register(&[0x63; 32], "Founder").unwrap();
+        wire_paired_peer(&peer, "box-a", &node_pk);
+        let report = apply_peer_roster_snapshot(&peer, &snapshot).unwrap();
+        assert_eq!(report.parent_links_inserted, 1);
+        assert!(peer.is_household_parent(&parent).unwrap());
+        assert_eq!(peer.parent_links_list().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn roster_merge_keeps_parent_link_only_locally() {
+        let node_a = SigningKey::from_bytes(&[0xC4; 32]);
+        let node_a_pk = node_a.verifying_key().to_bytes();
+
+        let a_store = test_store();
+        let parent = [0x71; 32];
+        let child = [0x72; 32];
+        a_store.user_register(&parent, "Parent").unwrap();
+        a_store.user_register(&child, "Child").unwrap();
+        a_store.parent_link_add(&parent, &child).unwrap();
+        wire_paired_peer(&a_store, "box-b", &[0xD5; 32]);
+
+        let b = std::sync::Arc::new(Mutex::new(test_store()));
+        let local_parent = [0x73; 32];
+        let local_child = [0x74; 32];
+        {
+            let store = b.lock().unwrap();
+            store.user_register(&local_parent, "LocalParent").unwrap();
+            store.user_register(&local_child, "LocalChild").unwrap();
+            store
+                .parent_link_add(&local_parent, &local_child)
+                .unwrap();
+        }
+        wire_paired_peer(&b.lock().unwrap(), "box-a", &node_a_pk);
+
+        let transport = FakeTransport {
+            peer: Mutex::new(a_store),
+            peer_blobs: std::collections::HashMap::new(),
+            peer_node_key: node_a,
+        };
+        let b_ingest = b.clone();
+        let mut ingest = move |env: &Envelope| {
+            b_ingest
+                .lock()
+                .unwrap()
+                .gossip_store_save_envelope(env, u64::MAX / 2)
+                .map_err(|e| format!("{e:?}"))
+        };
+        sync_with_peer(&b, &transport, &mut ingest, &MemBlobStore::default()).unwrap();
+        let store = b.lock().unwrap();
+        let links = store.parent_links_list().unwrap();
+        assert_eq!(links.len(), 2);
+        assert!(
+            links
+                .iter()
+                .any(|l| l.parent_member_pubkey == parent && l.child_member_pubkey == child)
+        );
+        assert!(
+            links
+                .iter()
+                .any(|l| l.parent_member_pubkey == local_parent
+                    && l.child_member_pubkey == local_child)
+        );
     }
 
     #[test]

@@ -405,6 +405,13 @@ pub struct RosterUserRow {
     pub fledgling_sponsor_member_pubkey: Option<[u8; PUBKEY_SIZE]>,
 }
 
+/// One parent–child link row from `parent_links`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ParentLinkRow {
+    pub parent_member_pubkey: [u8; PUBKEY_SIZE],
+    pub child_member_pubkey: [u8; PUBKEY_SIZE],
+}
+
 /// Outcome counters from [`Store::roster_merge`].
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct RosterMergeReport {
@@ -414,6 +421,7 @@ pub struct RosterMergeReport {
     pub devices_updated: usize,
     pub trust_inserted: usize,
     pub trust_updated: usize,
+    pub parent_links_inserted: usize,
 }
 
 enum RosterUserMerge {
@@ -3552,6 +3560,7 @@ impl Store {
         users: &[RosterUserRow],
         devices: &[DeviceEntry],
         trust: &[NodeTrustEntry],
+        parent_links: &[ParentLinkRow],
         now: u64,
     ) -> Result<RosterMergeReport> {
         let mut report = RosterMergeReport::default();
@@ -3590,7 +3599,40 @@ impl Store {
                 }
             }
         }
+        for link in parent_links {
+            if self.parent_link_merge(&link.parent_member_pubkey, &link.child_member_pubkey)? {
+                report.parent_links_inserted += 1;
+            }
+        }
         Ok(report)
+    }
+
+    /// Every parent–child link held locally (roster export / API list).
+    pub fn parent_links_list(&self) -> Result<Vec<ParentLinkRow>> {
+        self.sessions_init()?;
+        let mut stmt = self.conn.prepare(
+            "SELECT parent_member_pubkey, child_member_pubkey FROM parent_links ORDER BY parent_member_pubkey ASC, child_member_pubkey ASC",
+        )?;
+        let rows = stmt.query_map(params![], |row| {
+            let parent: Vec<u8> = row.get(0)?;
+            let child: Vec<u8> = row.get(1)?;
+            Ok((parent, child))
+        })?;
+        let mut out = Vec::new();
+        for r in rows {
+            let (parent, child) = r?;
+            if parent.len() == PUBKEY_SIZE && child.len() == PUBKEY_SIZE {
+                let mut p = [0u8; PUBKEY_SIZE];
+                let mut c = [0u8; PUBKEY_SIZE];
+                p.copy_from_slice(&parent);
+                c.copy_from_slice(&child);
+                out.push(ParentLinkRow {
+                    parent_member_pubkey: p,
+                    child_member_pubkey: c,
+                });
+            }
+        }
+        Ok(out)
     }
 
     fn roster_user_exists_before_merge(&self, row: &RosterUserRow) -> Result<RosterUserMerge> {
@@ -4599,6 +4641,34 @@ impl Store {
         self.sessions_init()?;
         self.conn.execute(
             "INSERT INTO parent_links (parent_member_pubkey, child_member_pubkey) VALUES (?, ?) ON CONFLICT(parent_member_pubkey, child_member_pubkey) DO NOTHING",
+            params![&parent_member_pubkey[..], &child_member_pubkey[..]],
+        )?;
+        Ok(())
+    }
+
+    /// Merge-only insert: returns true when a new link row was added.
+    pub fn parent_link_merge(
+        &self,
+        parent_member_pubkey: &[u8; PUBKEY_SIZE],
+        child_member_pubkey: &[u8; PUBKEY_SIZE],
+    ) -> Result<bool> {
+        self.sessions_init()?;
+        let n = self.conn.execute(
+            "INSERT INTO parent_links (parent_member_pubkey, child_member_pubkey) VALUES (?, ?) ON CONFLICT(parent_member_pubkey, child_member_pubkey) DO NOTHING",
+            params![&parent_member_pubkey[..], &child_member_pubkey[..]],
+        )?;
+        Ok(n > 0)
+    }
+
+    /// Remove one parent–child link. Missing rows are not an error.
+    pub fn parent_link_remove(
+        &self,
+        parent_member_pubkey: &[u8; PUBKEY_SIZE],
+        child_member_pubkey: &[u8; PUBKEY_SIZE],
+    ) -> Result<()> {
+        self.sessions_init()?;
+        self.conn.execute(
+            "DELETE FROM parent_links WHERE parent_member_pubkey = ? AND child_member_pubkey = ?",
             params![&parent_member_pubkey[..], &child_member_pubkey[..]],
         )?;
         Ok(())
