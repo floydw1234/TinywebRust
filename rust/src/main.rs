@@ -39,6 +39,7 @@ pub mod reactions;
 pub mod rsvp;
 pub mod sessions;
 pub mod store;
+pub mod stun;
 pub mod sync;
 pub mod turn;
 pub mod tv;
@@ -57,6 +58,7 @@ use discovery::{discover_peers, DiscoveryConfig};
 use gossip::GossipService;
 use proto::{Envelope, EnvelopeHeader, NodeRegistration};
 use sha2::{Digest, Sha256};
+use stun::StunServer;
 use store::Store;
 use validation::GossipValidationConfig;
 
@@ -951,6 +953,21 @@ fn run() -> i32 {
         }
     };
 
+    let mut stun_server = match StunServer::start(stun::DEFAULT_STUN_PORT) {
+        Ok(s) => s,
+        Err(e) => {
+            eprintln!(
+                "error: failed to start STUN server on port {}: {e}",
+                stun::DEFAULT_STUN_PORT
+            );
+            api_server.stop();
+            cleanup_running.store(false, Ordering::SeqCst);
+            let _ = cleanup_thread.join();
+            service.lock().unwrap().stop();
+            return 1;
+        }
+    };
+
     println!("=================================================================");
     println!("TinyWeb Gossip Node Online");
     println!("=================================================================");
@@ -958,6 +975,7 @@ fn run() -> i32 {
     println!("  Node Name:         {}", config.node_name);
     println!("  Gossip UDP Port:   {}", config.gossip_port);
     println!("  HTTP API Port:     {}", config.api_port);
+    println!("  STUN UDP Port:     {}", stun_server.port());
     println!("  Storage Path:      {}", db_path.display());
     println!("-----------------------------------------------------------------");
     println!("Waiting for gossip traffic... Press Ctrl+C to exit.");
@@ -967,6 +985,7 @@ fn run() -> i32 {
     }
 
     println!("\nReceived shutdown signal. Stopping services...");
+    stun_server.stop();
     api_server.stop();
     cleanup_running.store(false, Ordering::SeqCst);
     let _ = cleanup_thread.join();
