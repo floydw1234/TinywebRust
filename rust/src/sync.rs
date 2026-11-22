@@ -565,6 +565,15 @@ fn roster_parent_link_json(link: &crate::store::ParentLinkRow) -> serde_json::Va
     })
 }
 
+fn roster_visibility_setting_json(row: &crate::store::VisibilitySettingRow) -> serde_json::Value {
+    serde_json::json!({
+        "child_member_pubkey": hex_encode(&row.child_member_pubkey),
+        "level": row.level.as_str(),
+        "set_by": hex_encode(&row.set_by),
+        "updated_at": row.updated_at,
+    })
+}
+
 /// Build the unsigned roster body (version, issued_at, node_pubkey,
 /// users, devices, sender_trust, parent_links) for signing or merge.
 pub fn roster_body_json(
@@ -576,11 +585,16 @@ pub fn roster_body_json(
     let devices = store.roster_devices_list()?;
     let trust = store.roster_sender_trust_list()?;
     let parent_links = store.parent_links_list()?;
+    let visibility_settings = store.visibility_settings_list()?;
     let users: Vec<serde_json::Value> = users.iter().map(roster_user_json).collect();
     let devices: Vec<serde_json::Value> = devices.iter().map(roster_device_json).collect();
     let sender_trust: Vec<serde_json::Value> = trust.iter().map(roster_trust_json).collect();
     let parent_links: Vec<serde_json::Value> =
         parent_links.iter().map(roster_parent_link_json).collect();
+    let visibility_settings: Vec<serde_json::Value> = visibility_settings
+        .iter()
+        .map(roster_visibility_setting_json)
+        .collect();
     Ok(serde_json::json!({
         "version": ROSTER_SNAPSHOT_VERSION,
         "issued_at": issued_at,
@@ -589,6 +603,7 @@ pub fn roster_body_json(
         "devices": devices,
         "sender_trust": sender_trust,
         "parent_links": parent_links,
+        "visibility_settings": visibility_settings,
     }))
 }
 
@@ -671,6 +686,34 @@ fn parse_roster_devices(value: &serde_json::Value) -> Option<Vec<crate::store::D
             revoked_at: entry.get("revoked_at").and_then(|v| v.as_u64()),
             created_at: entry.get("created_at")?.as_u64()?,
             updated_at: entry.get("updated_at")?.as_u64()?,
+        });
+    }
+    Some(out)
+}
+
+fn parse_roster_visibility_settings(
+    value: &serde_json::Value,
+) -> Option<Vec<crate::store::VisibilitySettingRow>> {
+    let entries = value.as_array()?;
+    let mut out = Vec::new();
+    for entry in entries {
+        let child = entry
+            .get("child_member_pubkey")?
+            .as_str()
+            .and_then(hex_decode_32)?;
+        let level_str = entry.get("level")?.as_str()?;
+        let level = crate::store::VisibilityLevel::parse_api(level_str)
+            .unwrap_or(crate::store::VisibilityLevel::None);
+        let set_by = entry
+            .get("set_by")?
+            .as_str()
+            .and_then(hex_decode_32)?;
+        let updated_at = entry.get("updated_at")?.as_u64()?;
+        out.push(crate::store::VisibilitySettingRow {
+            child_member_pubkey: child,
+            level,
+            set_by,
+            updated_at,
         });
     }
     Some(out)
@@ -788,8 +831,21 @@ pub fn apply_peer_roster_snapshot(
             .unwrap_or(&serde_json::Value::Null),
     )
     .unwrap_or_default();
+    let visibility_settings = parse_roster_visibility_settings(
+        snapshot
+            .get("visibility_settings")
+            .unwrap_or(&serde_json::Value::Null),
+    )
+    .unwrap_or_default();
     store
-        .roster_merge(&users, &devices, &trust, &parent_links, now_unix())
+        .roster_merge(
+            &users,
+            &devices,
+            &trust,
+            &parent_links,
+            &visibility_settings,
+            now_unix(),
+        )
         .map_err(|e| format!("roster merge store error: {e:?}"))
 }
 
@@ -2072,6 +2128,47 @@ mod tests {
             .any(|d| d.status == crate::store::DeviceStatus::Active));
         let device_pk = alice.device_public_key("phone").unwrap();
         assert!(store.node_trust_is_trusted(&device_pk).unwrap());
+    }
+
+    #[test]
+    fn roster_export_apply_carries_visibility_settings() {
+        use crate::store::VisibilityLevel;
+        use ed25519_dalek::SigningKey;
+
+        let node = SigningKey::from_bytes(&[0xAD; 32]);
+        let node_pk = node.verifying_key().to_bytes();
+        let store = test_store();
+        let parent = [0x65; 32];
+        let child = [0x66; 32];
+        store.user_register(&parent, "Parent").unwrap();
+        store.user_register(&child, "Child").unwrap();
+        store
+            .visibility_set(
+                &child,
+                VisibilityLevel::RecipientsAndTimes,
+                &parent,
+                1_700_000_200,
+            )
+            .unwrap();
+        let snapshot =
+            roster_snapshot_response_json(&store, &node_pk, &node, 1_700_000_300).unwrap();
+        let vis = snapshot
+            .get("visibility_settings")
+            .unwrap()
+            .as_array()
+            .unwrap();
+        assert_eq!(vis.len(), 1);
+        assert_eq!(vis[0].get("level").and_then(|v| v.as_str()), Some("recipients_and_times"));
+
+        let peer = test_store();
+        peer.user_register(&[0x67; 32], "Founder").unwrap();
+        wire_paired_peer(&peer, "box-a", &node_pk);
+        let report = apply_peer_roster_snapshot(&peer, &snapshot).unwrap();
+        assert_eq!(report.visibility_settings_merged, 1);
+        assert_eq!(
+            peer.visibility_get(&child).unwrap(),
+            VisibilityLevel::RecipientsAndTimes
+        );
     }
 
     #[test]

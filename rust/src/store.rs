@@ -422,6 +422,16 @@ pub struct RosterMergeReport {
     pub trust_inserted: usize,
     pub trust_updated: usize,
     pub parent_links_inserted: usize,
+    pub visibility_settings_merged: usize,
+}
+
+/// One child's parental-visibility row from `visibility_settings`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VisibilitySettingRow {
+    pub child_member_pubkey: [u8; PUBKEY_SIZE],
+    pub level: VisibilityLevel,
+    pub set_by: [u8; PUBKEY_SIZE],
+    pub updated_at: u64,
 }
 
 enum RosterUserMerge {
@@ -926,6 +936,34 @@ impl VisibilityLevel {
             "recipients_and_times" => VisibilityLevel::RecipientsAndTimes,
             "full" => VisibilityLevel::Full,
             _ => VisibilityLevel::None,
+        }
+    }
+
+    /// Parse an API/client level string; invalid values are refused.
+    pub fn parse_api(text: &str) -> Option<VisibilityLevel> {
+        match text {
+            "none" => Some(VisibilityLevel::None),
+            "recipients_and_times" => Some(VisibilityLevel::RecipientsAndTimes),
+            "full" => Some(VisibilityLevel::Full),
+            _ => None,
+        }
+    }
+
+    /// Stricter levels sort lower (`none` is strictest).
+    fn strictness(self) -> u8 {
+        match self {
+            VisibilityLevel::None => 0,
+            VisibilityLevel::RecipientsAndTimes => 1,
+            VisibilityLevel::Full => 2,
+        }
+    }
+
+    /// On equal `updated_at`, keep the stricter (lower) level.
+    pub fn tie_pick_stricter(a: Self, b: Self) -> Self {
+        if a.strictness() <= b.strictness() {
+            a
+        } else {
+            b
         }
     }
 }
@@ -3561,6 +3599,7 @@ impl Store {
         devices: &[DeviceEntry],
         trust: &[NodeTrustEntry],
         parent_links: &[ParentLinkRow],
+        visibility_settings: &[VisibilitySettingRow],
         now: u64,
     ) -> Result<RosterMergeReport> {
         let mut report = RosterMergeReport::default();
@@ -3602,6 +3641,11 @@ impl Store {
         for link in parent_links {
             if self.parent_link_merge(&link.parent_member_pubkey, &link.child_member_pubkey)? {
                 report.parent_links_inserted += 1;
+            }
+        }
+        for setting in visibility_settings {
+            if self.visibility_setting_merge(setting)? {
+                report.visibility_settings_merged += 1;
             }
         }
         Ok(report)
@@ -4728,15 +4772,162 @@ impl Store {
         &self,
         child_member_pubkey: &[u8; PUBKEY_SIZE],
     ) -> Result<VisibilityLevel> {
+        Ok(self
+            .visibility_setting_get(child_member_pubkey)?
+            .map(|r| r.level)
+            .unwrap_or(VisibilityLevel::None))
+    }
+
+    /// Full visibility row when recorded; absent children have no row.
+    pub fn visibility_setting_get(
+        &self,
+        child_member_pubkey: &[u8; PUBKEY_SIZE],
+    ) -> Result<Option<VisibilitySettingRow>> {
         self.sessions_init()?;
-        let mut stmt = self
-            .conn
-            .prepare("SELECT level FROM visibility_settings WHERE child_member_pubkey = ?")?;
+        let mut stmt = self.conn.prepare(
+            "SELECT child_member_pubkey, level, set_by, updated_at FROM visibility_settings WHERE child_member_pubkey = ?",
+        )?;
         let mut rows = stmt.query(params![&child_member_pubkey[..]])?;
         match rows.next()? {
-            Some(row) => Ok(VisibilityLevel::from_db(&row.get::<_, String>(0)?)),
-            None => Ok(VisibilityLevel::None),
+            Some(row) => {
+                let child: Vec<u8> = row.get(0)?;
+                let level = VisibilityLevel::from_db(&row.get::<_, String>(1)?);
+                let set_by: Vec<u8> = row.get(2)?;
+                let updated_at: i64 = row.get(3)?;
+                if child.len() != PUBKEY_SIZE || set_by.len() != PUBKEY_SIZE {
+                    return Ok(None);
+                }
+                let mut child_key = [0u8; PUBKEY_SIZE];
+                child_key.copy_from_slice(&child);
+                let mut set_by_key = [0u8; PUBKEY_SIZE];
+                set_by_key.copy_from_slice(&set_by);
+                Ok(Some(VisibilitySettingRow {
+                    child_member_pubkey: child_key,
+                    level,
+                    set_by: set_by_key,
+                    updated_at: updated_at as u64,
+                }))
+            }
+            None => Ok(None),
         }
+    }
+
+    /// Every recorded visibility row (roster export / parent list).
+    pub fn visibility_settings_list(&self) -> Result<Vec<VisibilitySettingRow>> {
+        self.sessions_init()?;
+        let mut stmt = self.conn.prepare(
+            "SELECT child_member_pubkey, level, set_by, updated_at FROM visibility_settings ORDER BY child_member_pubkey ASC",
+        )?;
+        let rows = stmt.query_map(params![], |row| {
+            let child: Vec<u8> = row.get(0)?;
+            let level: String = row.get(1)?;
+            let set_by: Vec<u8> = row.get(2)?;
+            let updated_at: i64 = row.get(3)?;
+            Ok((child, level, set_by, updated_at))
+        })?;
+        let mut out = Vec::new();
+        for r in rows {
+            let (child, level, set_by, updated_at) = r?;
+            if child.len() != PUBKEY_SIZE || set_by.len() != PUBKEY_SIZE {
+                continue;
+            }
+            let mut child_key = [0u8; PUBKEY_SIZE];
+            child_key.copy_from_slice(&child);
+            let mut set_by_key = [0u8; PUBKEY_SIZE];
+            set_by_key.copy_from_slice(&set_by);
+            out.push(VisibilitySettingRow {
+                child_member_pubkey: child_key,
+                level: VisibilityLevel::from_db(&level),
+                set_by: set_by_key,
+                updated_at: updated_at as u64,
+            });
+        }
+        Ok(out)
+    }
+
+    /// Merge one visibility row from a peer roster snapshot.
+    /// Latest `updated_at` wins; equal timestamps keep the stricter
+    /// level so a tie never loosens visibility.
+    pub fn visibility_setting_merge(&self, remote: &VisibilitySettingRow) -> Result<bool> {
+        self.sessions_init()?;
+        let local = self.visibility_setting_get(&remote.child_member_pubkey)?;
+        let merged = match &local {
+            None => remote.clone(),
+            Some(local) if remote.updated_at > local.updated_at => remote.clone(),
+            Some(local) if remote.updated_at < local.updated_at => local.clone(),
+            Some(local) => {
+                let level = VisibilityLevel::tie_pick_stricter(local.level, remote.level);
+                let set_by = if level == local.level {
+                    local.set_by
+                } else {
+                    remote.set_by
+                };
+                VisibilitySettingRow {
+                    child_member_pubkey: local.child_member_pubkey,
+                    level,
+                    set_by,
+                    updated_at: local.updated_at,
+                }
+            }
+        };
+        if local.as_ref().is_some_and(|l| {
+            l.level == merged.level && l.set_by == merged.set_by && l.updated_at == merged.updated_at
+        }) {
+            return Ok(false);
+        }
+        self.visibility_set(
+            &merged.child_member_pubkey,
+            merged.level,
+            &merged.set_by,
+            merged.updated_at,
+        )?;
+        Ok(true)
+    }
+
+    /// Child pubkeys linked to `parent` via `parent_links`.
+    pub fn parent_link_children(
+        &self,
+        parent_member_pubkey: &[u8; PUBKEY_SIZE],
+    ) -> Result<Vec<[u8; PUBKEY_SIZE]>> {
+        self.sessions_init()?;
+        let mut stmt = self.conn.prepare(
+            "SELECT child_member_pubkey FROM parent_links WHERE parent_member_pubkey = ? ORDER BY child_member_pubkey ASC",
+        )?;
+        let rows = stmt.query_map(params![&parent_member_pubkey[..]], |row| {
+            row.get::<_, Vec<u8>>(0)
+        })?;
+        let mut out = Vec::new();
+        for r in rows {
+            let v = r?;
+            if v.len() == PUBKEY_SIZE {
+                let mut key = [0u8; PUBKEY_SIZE];
+                key.copy_from_slice(&v);
+                out.push(key);
+            }
+        }
+        Ok(out)
+    }
+
+    /// Whether `member` is enrolled member #1 (founding member).
+    pub fn is_founding_member(&self, member: &[u8; PUBKEY_SIZE]) -> Result<bool> {
+        let first: Option<Vec<u8>> = {
+            let mut stmt = self
+                .conn
+                .prepare("SELECT pubkey FROM users WHERE is_active = 1 ORDER BY id ASC LIMIT 1")?;
+            let mut rows = stmt.query(params![])?;
+            match rows.next()? {
+                Some(row) => {
+                    let hex: String = row.get(0)?;
+                    let bytes: Option<Vec<u8>> = (0..hex.len())
+                        .step_by(2)
+                        .map(|i| u8::from_str_radix(&hex[i..i + 2], 16).ok())
+                        .collect();
+                    bytes
+                }
+                None => None,
+            }
+        };
+        Ok(first.as_deref() == Some(&member[..]))
     }
 
     /// Add a member to a conversation's member list (the
@@ -7684,25 +7875,7 @@ impl Store {
         if count > 0 {
             return Ok(true);
         }
-        let first: Option<Vec<u8>> = {
-            let mut stmt = self
-                .conn
-                .prepare("SELECT pubkey FROM users WHERE is_active = 1 ORDER BY id ASC LIMIT 1")?;
-            let mut rows = stmt.query(params![])?;
-            match rows.next()? {
-                Some(row) => {
-                    let hex: String = row.get(0)?;
-                    // users.pubkey is hex text (user_register).
-                    let bytes: Option<Vec<u8>> = (0..hex.len())
-                        .step_by(2)
-                        .map(|i| u8::from_str_radix(&hex[i..i + 2], 16).ok())
-                        .collect();
-                    bytes
-                }
-                None => None,
-            }
-        };
-        Ok(first.as_deref() == Some(&member[..]))
+        self.is_founding_member(member)
     }
 
     /// Register a user directly (founding bootstrap and tests):

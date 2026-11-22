@@ -669,6 +669,8 @@ pub enum Route {
     HouseholdConfig,
     /// `GET|POST|DELETE /family/parent-links` — parent–child links.
     FamilyParentLinks,
+    /// `PUT|GET /family/visibility` — parental visibility levels.
+    FamilyVisibility,
     /// `GET /watch/items` — Watch library listing.
     WatchItems,
     /// `DELETE /watch/items/:id` — remove one library item.
@@ -779,6 +781,7 @@ pub fn route(path: &str) -> Route {
         "/locations" => Route::Locations,
         "/household/config" => Route::HouseholdConfig,
         "/family/parent-links" => Route::FamilyParentLinks,
+        "/family/visibility" => Route::FamilyVisibility,
         "/watch/items" => Route::WatchItems,
         "/watch/progress" => Route::WatchProgress,
         "/watch/stream-token" => Route::WatchStreamToken,
@@ -894,6 +897,7 @@ fn allowed_methods_for(path: &str) -> &'static str {
         "/locations" => "GET, OPTIONS",
         "/household/config" => "GET, POST, OPTIONS",
         "/family/parent-links" => "GET, POST, DELETE, OPTIONS",
+        "/family/visibility" => "GET, PUT, OPTIONS",
         "/watch/items" | "/watch/progress" => "GET, OPTIONS",
         _ if path.starts_with("/watch/items/") => "DELETE, OPTIONS",
         "/watch/stream-token" => "POST, OPTIONS",
@@ -1568,6 +1572,11 @@ pub fn handle_request(state: &ApiState, request: &Request) -> Response {
             "GET" => handle_family_parent_links_get(state, request),
             "POST" => handle_family_parent_links_add(state, request),
             "DELETE" => handle_family_parent_links_remove(state, request),
+            _ => Response::json_error(405, "Method Not Allowed"),
+        },
+        Route::FamilyVisibility => match request.method.as_str() {
+            "GET" => handle_family_visibility_get(state, request),
+            "PUT" => handle_family_visibility_put(state, request),
             _ => Response::json_error(405, "Method Not Allowed"),
         },
         Route::WatchItems => match request.method.as_str() {
@@ -7223,6 +7232,28 @@ fn parent_links_reject(context: &str, reason: &str) {
     eprintln!("api parent-links: rejected {context}: {reason}");
 }
 
+fn visibility_reject(context: &str, reason: &str) {
+    eprintln!("api visibility: rejected {context}: {reason}");
+}
+
+fn visibility_setting_json(row: &crate::store::VisibilitySettingRow) -> serde_json::Value {
+    json!({
+        "child": hex_encode(&row.child_member_pubkey),
+        "level": row.level.as_str(),
+        "set_by": hex_encode(&row.set_by),
+        "updated_at": row.updated_at,
+    })
+}
+
+fn visibility_unset_json(child: &[u8; PUBKEY_SIZE]) -> serde_json::Value {
+    json!({
+        "child": hex_encode(child),
+        "level": "none",
+        "set_by": serde_json::Value::Null,
+        "updated_at": 0,
+    })
+}
+
 fn parse_parent_link_pubkeys(body: &serde_json::Value) -> Option<([u8; PUBKEY_SIZE], [u8; PUBKEY_SIZE])> {
     let parent = json_hex_32(body, "parent_member_pubkey")?;
     let child = json_hex_32(body, "child_member_pubkey")?;
@@ -7367,6 +7398,144 @@ fn handle_family_parent_links_remove(state: &ApiState, request: &Request) -> Res
         })
         .to_string(),
     )
+}
+
+/// `PUT /family/visibility` — set one child's visibility level.
+/// Parent-only: the requester must be a household parent and a
+/// recorded parent of that child, except the founding member who
+/// may set any enrolled child. Body: `child_member_pubkey`, `level`.
+fn handle_family_visibility_put(state: &ApiState, request: &Request) -> Response {
+    use crate::store::VisibilityLevel;
+
+    let requester = match authenticate_enrolled(state, request, "visibility put") {
+        Ok(k) => k,
+        Err(r) => return r,
+    };
+    let Some(body) = json_body(request) else {
+        visibility_reject("put", "body is not valid JSON");
+        return Response::json_error(400, "Invalid JSON body");
+    };
+    let Some(child) = json_hex_32(&body, "child_member_pubkey") else {
+        visibility_reject("put", "missing or invalid child_member_pubkey");
+        return Response::json_error(400, "Missing or invalid child_member_pubkey");
+    };
+    let Some(level_str) = body.get("level").and_then(|v| v.as_str()) else {
+        visibility_reject("put", "missing level");
+        return Response::json_error(400, "Missing level");
+    };
+    let Some(level) = VisibilityLevel::parse_api(level_str) else {
+        visibility_reject("put", &format!("invalid level {level_str}"));
+        return Response::json_error(400, "Invalid level");
+    };
+    let store = state.store.lock().unwrap();
+    if !store.user_exists(&child) {
+        visibility_reject(
+            "put",
+            &format!("child {} is not enrolled", hex_encode(&child)),
+        );
+        return Response::json_error(403, &format!("Member not enrolled: {}", hex_encode(&child)));
+    }
+    let may_set = store.is_household_parent(&requester).unwrap_or(false)
+        && (store.is_founding_member(&requester).unwrap_or(false)
+            || store
+                .parents_of(&child)
+                .map(|parents| parents.contains(&requester))
+                .unwrap_or(false));
+    if !may_set {
+        visibility_reject(
+            "put",
+            &format!(
+                "{} may not set visibility for {}",
+                hex_encode(&requester),
+                hex_encode(&child)
+            ),
+        );
+        return Response::json_error(403, "Only a parent of this child may set visibility");
+    }
+    let now = now_epoch();
+    if store
+        .visibility_set(&child, level, &requester, now)
+        .is_err()
+    {
+        return Response::json_error(500, "Store error");
+    }
+    Response::json(
+        200,
+        json!({
+            "child": hex_encode(&child),
+            "level": level.as_str(),
+            "set_by": hex_encode(&requester),
+            "updated_at": now,
+        })
+        .to_string(),
+    )
+}
+
+/// `GET /family/visibility` — read one child's level (`?child=`) or
+/// list levels visible to the requester (parents only for the list).
+fn handle_family_visibility_get(state: &ApiState, request: &Request) -> Response {
+    let requester = match authenticate_enrolled(state, request, "visibility get") {
+        Ok(k) => k,
+        Err(r) => return r,
+    };
+    let store = state.store.lock().unwrap();
+    if let Some(child) = query_pubkey(request, "child") {
+        if !store.user_exists(&child) {
+            visibility_reject(
+                "get",
+                &format!("child {} is not enrolled", hex_encode(&child)),
+            );
+            return Response::json_error(403, &format!("Member not enrolled: {}", hex_encode(&child)));
+        }
+        let may_read = requester == child
+            || store.is_founding_member(&requester).unwrap_or(false)
+            || store
+                .parents_of(&child)
+                .map(|parents| parents.contains(&requester))
+                .unwrap_or(false);
+        if !may_read {
+            visibility_reject(
+                "get",
+                &format!(
+                    "{} may not read visibility for {}",
+                    hex_encode(&requester),
+                    hex_encode(&child)
+                ),
+            );
+            return Response::json_error(403, "Not permitted to read this child's visibility");
+        }
+        let body = match store.visibility_setting_get(&child) {
+            Ok(Some(row)) => visibility_setting_json(&row),
+            Ok(None) => visibility_unset_json(&child),
+            Err(_) => return Response::json_error(500, "Store error"),
+        };
+        return Response::json(200, body.to_string());
+    }
+    if !store.is_household_parent(&requester).unwrap_or(false) {
+        visibility_reject(
+            "list",
+            &format!("{} is not a household parent", hex_encode(&requester)),
+        );
+        return Response::json_error(403, "Only a parent may list visibility levels");
+    }
+    let rows = match store.visibility_settings_list() {
+        Ok(r) => r,
+        Err(_) => return Response::json_error(500, "Store error"),
+    };
+    let items: Vec<serde_json::Value> = if store.is_founding_member(&requester).unwrap_or(false) {
+        rows.iter().map(visibility_setting_json).collect()
+    } else {
+        let children: std::collections::HashSet<[u8; PUBKEY_SIZE]> = store
+            .parent_link_children(&requester)
+            .unwrap_or_default()
+            .into_iter()
+            .collect();
+        rows.iter()
+            .filter(|r| children.contains(&r.child_member_pubkey))
+            .map(visibility_setting_json)
+            .collect()
+    };
+    Response::json(200, json!({ "visibility": items }).to_string())
 }
 
 /// `GET /household/config` — `{"enabled_apps": [...]}`:
@@ -12735,6 +12904,7 @@ mod tests {
         );
         assert_eq!(route("/household/config"), Route::HouseholdConfig);
         assert_eq!(route("/family/parent-links"), Route::FamilyParentLinks);
+        assert_eq!(route("/family/visibility"), Route::FamilyVisibility);
     }
 
     #[test]
@@ -14834,6 +15004,226 @@ mod tests {
                 .iter()
                 .any(|l| l.parent_member_pubkey == adult.member_pk
                     && l.child_member_pubkey == kid.member_pk)
+        );
+    }
+
+    #[test]
+    fn family_visibility_parent_gates_and_roster_merge() {
+        use crate::store::{Store, VisibilityLevel};
+        use ed25519_dalek::SigningKey;
+
+        let state = empty_state();
+        let founder = group_test_member(&state, "Founder");
+        let kid_a = group_test_member(&state, "KidA");
+        let kid_b = group_test_member(&state, "KidB");
+        let parent_a = group_test_member(&state, "ParentA");
+        let parent_b = group_test_member(&state, "ParentB");
+        let outsider = group_test_member(&state, "Outsider");
+
+        let path = "/family/visibility";
+        let link = |parent: &[u8; 32], child: &[u8; 32]| {
+            signed_json(
+                &founder,
+                "POST",
+                "/family/parent-links",
+                json!({
+                    "parent_member_pubkey": hex_encode(parent),
+                    "child_member_pubkey": hex_encode(child),
+                }),
+            )
+        };
+        assert_eq!(handle_request(&state, &link(&parent_a.member_pk, &kid_a.member_pk)).status, 200);
+        assert_eq!(handle_request(&state, &link(&parent_b.member_pk, &kid_b.member_pk)).status, 200);
+
+        let set_body = |child: &[u8; 32], level: &str| {
+            json!({
+                "child_member_pubkey": hex_encode(child),
+                "level": level,
+            })
+        };
+
+        // Parent of child sets and reads.
+        let resp = handle_request(
+            &state,
+            &signed_json(&parent_a, "PUT", path, set_body(&kid_a.member_pk, "full")),
+        );
+        assert_eq!(resp.status, 200, "parent set: {}", String::from_utf8_lossy(&resp.body));
+        let v: serde_json::Value = serde_json::from_slice(&resp.body).unwrap();
+        assert_eq!(v["level"], "full");
+
+        let query = format!("child={}", hex_encode(&kid_a.member_pk));
+        let resp = handle_request(
+            &state,
+            &signed_get(&parent_a, path, &query),
+        );
+        assert_eq!(resp.status, 200);
+        let v: serde_json::Value = serde_json::from_slice(&resp.body).unwrap();
+        assert_eq!(v["level"], "full");
+
+        // Child reads own (transparency).
+        let resp = handle_request(&state, &signed_get(&kid_a, path, &query));
+        assert_eq!(resp.status, 200);
+
+        // Parent of another child refused on write.
+        let resp = handle_request(
+            &state,
+            &signed_json(&parent_a, "PUT", path, set_body(&kid_b.member_pk, "full")),
+        );
+        assert_eq!(resp.status, 403, "wrong child: {}", String::from_utf8_lossy(&resp.body));
+
+        // Founder sets any child.
+        let resp = handle_request(
+            &state,
+            &signed_json(&founder, "PUT", path, set_body(&kid_b.member_pk, "recipients_and_times")),
+        );
+        assert_eq!(resp.status, 200, "founder: {}", String::from_utf8_lossy(&resp.body));
+
+        // Non-parent refused list and write.
+        let resp = handle_request(
+            &state,
+            &signed_json(&outsider, "PUT", path, set_body(&kid_a.member_pk, "none")),
+        );
+        assert_eq!(resp.status, 403);
+        let resp = handle_request(&state, &signed_get(&outsider, path, ""));
+        assert_eq!(resp.status, 403);
+
+        // Non-parent cannot read another child's level.
+        let q_b = format!("child={}", hex_encode(&kid_b.member_pk));
+        let resp = handle_request(&state, &signed_get(&outsider, path, &q_b));
+        assert_eq!(resp.status, 403);
+
+        // Parent list sees only linked children.
+        let resp = handle_request(&state, &signed_get(&parent_a, path, ""));
+        assert_eq!(resp.status, 200);
+        let v: serde_json::Value = serde_json::from_slice(&resp.body).unwrap();
+        let listed = v["visibility"].as_array().unwrap();
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0]["child"], json!(hex_encode(&kid_a.member_pk)));
+
+        // Founder list sees all.
+        let resp = handle_request(&state, &signed_get(&founder, path, ""));
+        let v: serde_json::Value = serde_json::from_slice(&resp.body).unwrap();
+        assert_eq!(v["visibility"].as_array().unwrap().len(), 2);
+
+        // Roster merge: latest wins; equal timestamp keeps stricter level.
+        let node = SigningKey::from_bytes(&[0xE2; 32]);
+        let node_pk = node.verifying_key().to_bytes();
+        let snapshot = {
+            let store = state.store.lock().unwrap();
+            crate::sync::roster_snapshot_response_json(&store, &node_pk, &node, 1_900_000_000)
+                .unwrap()
+        };
+        assert!(
+            snapshot
+                .get("visibility_settings")
+                .and_then(|v| v.as_array())
+                .is_some_and(|a| !a.is_empty())
+        );
+
+        let peer = Store::open_in_memory().unwrap();
+        peer.init_schema().unwrap();
+        let local_founder = [0xC1u8; 32];
+        peer.user_register(&local_founder, "PeerFounder").unwrap();
+        peer.gossip_peers_add_or_update("peer", 9000, 9443, None)
+            .unwrap();
+        peer.node_trust_add(&node_pk, Some("peer"), "seed").unwrap();
+
+        let stale_time = 1_800_000_000u64;
+        peer.visibility_set(
+            &kid_a.member_pk,
+            VisibilityLevel::Full,
+            &parent_a.member_pk,
+            stale_time,
+        )
+        .unwrap();
+        assert_eq!(peer.visibility_get(&kid_a.member_pk).unwrap(), VisibilityLevel::Full);
+
+        crate::sync::apply_peer_roster_snapshot(&peer, &snapshot).unwrap();
+        assert_eq!(
+            peer.visibility_get(&kid_a.member_pk).unwrap(),
+            VisibilityLevel::Full,
+            "newer local full must not be loosened by stale peer none"
+        );
+        assert_eq!(
+            peer.visibility_get(&kid_b.member_pk).unwrap(),
+            VisibilityLevel::RecipientsAndTimes,
+            "peer imports newer settings from snapshot"
+        );
+
+        // Tie at same timestamp: stricter level wins.
+        let tie_child = [0x88u8; 32];
+        let tie_parent = [0x89u8; 32];
+        peer.user_register(&tie_child, "TieKid").unwrap();
+        peer.user_register(&tie_parent, "TieParent").unwrap();
+        let tie_at = 1_950_000_000u64;
+        peer.visibility_set(
+            &tie_child,
+            VisibilityLevel::None,
+            &tie_parent,
+            tie_at,
+        )
+        .unwrap();
+        let mut tie_snapshot = snapshot.clone();
+        let mut vis = tie_snapshot
+            .get_mut("visibility_settings")
+            .unwrap()
+            .as_array_mut()
+            .unwrap()
+            .clone();
+        vis.push(json!({
+            "child_member_pubkey": hex_encode(&tie_child),
+            "level": "full",
+            "set_by": hex_encode(&tie_parent),
+            "updated_at": tie_at,
+        }));
+        tie_snapshot
+            .as_object_mut()
+            .unwrap()
+            .insert("visibility_settings".to_string(), json!(vis));
+        // Re-sign is skipped: merge path bypasses verify in direct store merge test below.
+
+        assert!(
+            !peer
+                .visibility_setting_merge(&crate::store::VisibilitySettingRow {
+                    child_member_pubkey: tie_child,
+                    level: VisibilityLevel::Full,
+                    set_by: tie_parent,
+                    updated_at: tie_at,
+                })
+                .unwrap(),
+            "tie stricter local needs no write"
+        );
+        assert_eq!(
+            peer.visibility_get(&tie_child).unwrap(),
+            VisibilityLevel::None,
+            "tie keeps stricter none"
+        );
+
+        // Stale looser remote must not overwrite newer stricter local.
+        let stale_child = [0x86u8; 32];
+        peer.user_register(&stale_child, "StaleKid").unwrap();
+        let fresh_at = 2_000_000_000u64;
+        let stale_at = fresh_at - 100;
+        peer.visibility_set(
+            &stale_child,
+            VisibilityLevel::None,
+            &tie_parent,
+            fresh_at,
+        )
+        .unwrap();
+        assert!(
+            !peer
+                .visibility_setting_merge(&crate::store::VisibilitySettingRow {
+                    child_member_pubkey: stale_child,
+                    level: VisibilityLevel::Full,
+                    set_by: tie_parent,
+                    updated_at: stale_at,
+                })
+                .unwrap()
+        );
+        assert_eq!(
+            peer.visibility_get(&stale_child).unwrap(),
+            VisibilityLevel::None
         );
     }
 
