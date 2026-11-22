@@ -600,6 +600,8 @@ pub enum Route {
     GossipPeers,
     /// `GET /health` (gossipApi.c)
     Health,
+    /// `GET /node/info` — node identity incl. TLS cert pin.
+    NodeInfo,
     /// `POST /messages/submit` (messagesApi.c)
     SubmitMessage,
     /// `GET /messages/recent` (userMessagesApi.c)
@@ -749,6 +751,7 @@ pub fn route(path: &str) -> Route {
         "/gossip/message" => Route::GossipMessage,
         "/gossip/peers" => Route::GossipPeers,
         "/health" => Route::Health,
+        "/node/info" => Route::NodeInfo,
         "/messages/submit" => Route::SubmitMessage,
         "/messages/recent" => Route::RecentMessages,
         "/messages/conversation" => Route::Conversation,
@@ -913,6 +916,7 @@ fn allowed_methods_for(path: &str) -> &'static str {
         "/content/recent" => "GET, OPTIONS",
         "/gossip/peers"
         | "/health"
+        | "/node/info"
         | "/messages/recent"
         | "/messages/conversation"
         | "/messages/conversations"
@@ -962,6 +966,9 @@ pub struct ApiState {
     pub node_pubkey: Option<[u8; PUBKEY_SIZE]>,
     /// Short-lived replay cache for TWREQUEST-authenticated HTTP.
     pub request_replay_cache: Arc<RequestReplayCache>,
+    /// SHA-256 fingerprint (hex) of this box's TLS certificate for
+    /// client pinning; unset in unit tests that bypass the listener.
+    pub tls_cert_sha256: Option<String>,
 }
 
 impl ApiState {
@@ -982,6 +989,7 @@ impl ApiState {
             node_api_port: 0,
             node_pubkey: None,
             request_replay_cache: Arc::new(RequestReplayCache::new()),
+            tls_cert_sha256: None,
         }
     }
 
@@ -1004,6 +1012,7 @@ impl ApiState {
             node_api_port: 0,
             node_pubkey: None,
             request_replay_cache: Arc::new(RequestReplayCache::new()),
+            tls_cert_sha256: None,
         }
     }
 
@@ -1033,6 +1042,38 @@ impl ApiState {
         self.node_pubkey = node_pubkey;
         self
     }
+
+    /// TLS certificate SHA-256 fingerprint (hex) for API discovery
+    /// payloads (`tls_cert_sha256`).
+    pub fn with_tls_cert_sha256(mut self, fingerprint: Option<String>) -> Self {
+        self.tls_cert_sha256 = fingerprint;
+        self
+    }
+}
+
+fn tls_pin_field(state: &ApiState) -> serde_json::Value {
+    match &state.tls_cert_sha256 {
+        Some(fp) => json!(fp),
+        None => serde_json::Value::Null,
+    }
+}
+
+fn node_info_body(state: &ApiState) -> serde_json::Value {
+    let mut out = json!({
+        "status": "healthy",
+        "service": "tinyweb",
+        "tls_cert_sha256": tls_pin_field(state),
+    });
+    if let Some(pk) = state.node_pubkey {
+        out["node_pubkey"] = json!(hex_encode(&pk));
+    }
+    if state.node_api_port != 0 {
+        out["api_port"] = json!(state.node_api_port);
+    }
+    if !state.node_address.is_empty() {
+        out["address"] = json!(state.node_address);
+    }
+    out
 }
 
 /// The HTTP API server (C `GossipApiServer` / `gossip_api_start`).
@@ -1043,9 +1084,13 @@ pub struct ApiServer {
 }
 
 impl ApiServer {
-    /// Bind `0.0.0.0:port` and serve on a background thread
-    /// (C `gossip_api_start`).
-    pub fn start(port: u16, state: ApiState) -> std::io::Result<Self> {
+    /// Bind `0.0.0.0:port` and serve HTTPS on a background thread
+    /// (C `gossip_api_start`; TLS wraps the same TCP listener).
+    pub fn start(
+        port: u16,
+        state: ApiState,
+        tls_config: std::sync::Arc<rustls::ServerConfig>,
+    ) -> std::io::Result<Self> {
         let listener = TcpListener::bind(("0.0.0.0", port))?;
         listener.set_nonblocking(true)?;
         let running = Arc::new(AtomicBool::new(true));
@@ -1057,8 +1102,13 @@ impl ApiServer {
             match listener.accept() {
                 Ok((stream, _addr)) => {
                     let conn_state = state.clone();
+                    let cfg = std::sync::Arc::clone(&tls_config);
                     std::thread::spawn(move || {
-                        let _ = handle_connection(stream, &conn_state);
+                        let _ = stream.set_nonblocking(false);
+                        let Ok(mut tls) = crate::tls::accept_tls_connection(&cfg, stream) else {
+                            return;
+                        };
+                        let _ = handle_io_connection(&mut tls, &conn_state);
                     });
                 }
                 Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
@@ -1067,7 +1117,7 @@ impl ApiServer {
                 Err(_) => break,
             }
         });
-        println!("Gossip HTTP API listening on http://0.0.0.0:{port}");
+        println!("Gossip HTTPS API listening on https://0.0.0.0:{port}");
         Ok(ApiServer {
             port,
             running,
@@ -1120,7 +1170,7 @@ fn reason_phrase(status: u16) -> &'static str {
     }
 }
 
-fn write_response(stream: &mut TcpStream, response: &Response) -> std::io::Result<()> {
+fn write_response(stream: &mut impl Write, response: &Response) -> std::io::Result<()> {
     let mut head = format!(
         "HTTP/1.1 {} {}\r\nAccess-Control-Allow-Origin: *\r\nContent-Length: {}\r\nConnection: close\r\n",
         response.status,
@@ -1151,7 +1201,7 @@ enum ReadRequestResult {
 /// chunked body), enforcing the per-route body size limit while
 /// reading. Oversize bodies stop reading and yield
 /// [`ReadRequestResult::PayloadTooLarge`].
-fn read_request(stream: &mut TcpStream) -> ReadRequestResult {
+fn read_request(stream: &mut impl Read) -> ReadRequestResult {
     let mut buf: Vec<u8> = Vec::new();
     let mut chunk = [0u8; 8192];
     let header_end = loop {
@@ -1300,14 +1350,18 @@ fn decode_chunked(data: &[u8], limit: usize) -> ChunkedDecode {
     }
 }
 
-fn handle_connection(mut stream: TcpStream, state: &ApiState) -> std::io::Result<()> {
-    let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(30)));
-    let response = match read_request(&mut stream) {
+fn handle_io_connection(stream: &mut (impl Read + Write), state: &ApiState) -> std::io::Result<()> {
+    let response = match read_request(stream) {
         ReadRequestResult::Ok(request) => handle_request(state, &request),
         ReadRequestResult::PayloadTooLarge(response) => response,
         ReadRequestResult::Malformed => return Ok(()),
     };
-    write_response(&mut stream, &response)
+    write_response(stream, &response)
+}
+
+fn handle_connection(mut stream: TcpStream, state: &ApiState) -> std::io::Result<()> {
+    let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(30)));
+    handle_io_connection(&mut stream, state)
 }
 
 // ---------------------------------------------------------------------------
@@ -1352,7 +1406,14 @@ pub fn handle_request(state: &ApiState, request: &Request) -> Response {
         }
         Route::Health => {
             if request.method == "GET" {
-                Response::json(200, "{\"status\":\"healthy\",\"service\":\"tinyweb\"}")
+                Response::json(200, node_info_body(state).to_string())
+            } else {
+                Response::json_error(405, "Method Not Allowed")
+            }
+        }
+        Route::NodeInfo => {
+            if request.method == "GET" {
+                Response::json(200, node_info_body(state).to_string())
             } else {
                 Response::json_error(405, "Method Not Allowed")
             }
@@ -2560,6 +2621,7 @@ fn handle_enroll_begin(state: &ApiState, request: &Request) -> Response {
             "expires_at": expires_at,
             "member_pubkey": hex_encode(&member_pubkey),
             "device_pubkey": hex_encode(&device_pubkey),
+            "tls_cert_sha256": tls_pin_field(state),
         })
         .to_string(),
     )
@@ -3291,6 +3353,7 @@ fn handle_setup_status(state: &ApiState) -> Response {
             json!({
                 "fresh": count == 0,
                 "member_count": count,
+                "tls_cert_sha256": tls_pin_field(state),
             })
             .to_string(),
         ),
@@ -5837,7 +5900,7 @@ fn authenticate_untrusted_node(request: &Request, context: &str) -> Result<[u8; 
     Ok(node_pubkey)
 }
 
-fn box_pair_request_json(row: &crate::store::BoxPairRequest) -> serde_json::Value {
+fn box_pair_request_json(state: &ApiState, row: &crate::store::BoxPairRequest) -> serde_json::Value {
     json!({
         "id": row.id,
         "node_pubkey": hex_encode(&row.node_pubkey),
@@ -5845,6 +5908,7 @@ fn box_pair_request_json(row: &crate::store::BoxPairRequest) -> serde_json::Valu
         "gossip_port": row.gossip_port,
         "api_port": row.api_port,
         "requested_at": row.requested_at,
+        "tls_cert_sha256": tls_pin_field(state),
     })
 }
 
@@ -5908,7 +5972,12 @@ fn handle_sync_pair_request(state: &ApiState, request: &Request) -> Response {
             ));
             Response::json(
                 200,
-                json!({ "request_id": id, "status": "pending" }).to_string(),
+                json!({
+                    "request_id": id,
+                    "status": "pending",
+                    "tls_cert_sha256": tls_pin_field(state),
+                })
+                .to_string(),
             )
         }
         Err(_) => Response::json_error(500, "Store error"),
@@ -5927,7 +5996,10 @@ fn handle_sync_pair_pending(state: &ApiState, request: &Request) -> Response {
     };
     match pending {
         Ok(rows) => {
-            let requests: Vec<serde_json::Value> = rows.iter().map(box_pair_request_json).collect();
+            let requests: Vec<serde_json::Value> = rows
+                .iter()
+                .map(|row| box_pair_request_json(state, row))
+                .collect();
             let count = requests.len();
             Response::json(200, json!({ "requests": requests, "count": count }).to_string())
         }
@@ -6055,6 +6127,7 @@ fn handle_sync_pair_status(state: &ApiState, request: &Request) -> Response {
                     "node_pubkey": hex_encode(&home_pubkey),
                     "address": address,
                     "api_port": state.node_api_port,
+                    "tls_cert_sha256": tls_pin_field(state),
                 });
             }
             Response::json(200, out.to_string())
@@ -8240,6 +8313,7 @@ mod tests {
         assert_eq!(route("/location/update"), Route::LocationUpdate);
         assert_eq!(route("/gossip/peers"), Route::GossipPeers);
         assert_eq!(route("/health"), Route::Health);
+        assert_eq!(route("/node/info"), Route::NodeInfo);
         assert_eq!(route("/gossip/message"), Route::GossipMessage);
         assert_eq!(route("/auth/login"), Route::Login);
         assert_eq!(route("/users"), Route::Users);
@@ -8290,10 +8364,11 @@ mod tests {
         let (state, _pubkey, _signing) = test_state();
         let health = handle_request(&state, &bare_request("GET", "/health"));
         assert_eq!(health.status, 200);
-        assert_eq!(
-            String::from_utf8(health.body).unwrap(),
-            "{\"status\":\"healthy\",\"service\":\"tinyweb\"}"
-        );
+        let health_json: serde_json::Value =
+            serde_json::from_slice(&health.body).expect("health json");
+        assert_eq!(health_json["status"], "healthy");
+        assert_eq!(health_json["service"], "tinyweb");
+        assert!(health_json.get("tls_cert_sha256").is_some());
         let peers = handle_request(&state, &bare_request("GET", "/gossip/peers"));
         assert_eq!(peers.status, 200);
         let v: serde_json::Value =
@@ -9280,7 +9355,14 @@ mod tests {
         begin_keys.sort_unstable();
         assert_eq!(
             begin_keys,
-            ["code", "device_pubkey", "expires_at", "member_pubkey", "status"]
+            [
+                "code",
+                "device_pubkey",
+                "expires_at",
+                "member_pubkey",
+                "status",
+                "tls_cert_sha256",
+            ]
         );
         let code = begin["code"].as_str().unwrap().to_string();
         let resp = enroll_pending(&state, &founder.member, &founder.member_pk, &code);
@@ -11418,8 +11500,11 @@ mod tests {
 
     // -- Phase C1 live proof (ignored: needs the running node) --
 
-    /// Minimal HTTP client for the live proof: one request per
-    /// connection, `Connection: close`, status + body back.
+    /// Minimal HTTPS client for the live proof: one request per
+    /// connection, `Connection: close`, status + body back. The node
+    /// API listener is TLS-only; set `C1_PROOF_TLS_PIN` (64-char hex)
+    /// to pin the box cert, or leave unset to accept any self-signed
+    /// cert (dev convenience only).
     fn http_request(
         addr: &str,
         method: &str,
@@ -11429,14 +11514,21 @@ mod tests {
         body: &[u8],
     ) -> (u16, Vec<u8>) {
         use std::io::{Read, Write};
-        let mut stream = std::net::TcpStream::connect(addr).expect("connect to node");
+        let sock_addr: std::net::SocketAddr = addr.parse().expect("C1_PROOF_ADDR host:port");
+        let host = match sock_addr {
+            std::net::SocketAddr::V4(v4) => v4.ip().to_string(),
+            std::net::SocketAddr::V6(v6) => format!("[{}]", v6.ip()),
+        };
+        let pin = std::env::var("C1_PROOF_TLS_PIN").ok();
+        let mut stream =
+            crate::tls::tests::tls_client_stream(sock_addr, pin.as_deref());
         let target = if query.is_empty() {
             path.to_string()
         } else {
             format!("{path}?{query}")
         };
         let mut req = format!(
-            "{method} {target} HTTP/1.1\r\nHost: {addr}\r\nContent-Length: {}\r\nConnection: close\r\n",
+            "{method} {target} HTTP/1.1\r\nHost: {host}\r\nContent-Length: {}\r\nConnection: close\r\n",
             body.len()
         );
         for (name, value) in headers {
@@ -11446,7 +11538,20 @@ mod tests {
         stream.write_all(req.as_bytes()).unwrap();
         stream.write_all(body).unwrap();
         let mut raw = Vec::new();
-        stream.read_to_end(&mut raw).unwrap();
+        let mut chunk = [0u8; 8192];
+        loop {
+            match stream.read(&mut chunk) {
+                Ok(0) => break,
+                Ok(n) => raw.extend_from_slice(&chunk[..n]),
+                Err(e)
+                    if e.kind() == std::io::ErrorKind::UnexpectedEof
+                        || e.kind() == std::io::ErrorKind::ConnectionAborted =>
+                {
+                    break;
+                }
+                Err(e) => panic!("tls read: {e}"),
+            }
+        }
         let head = String::from_utf8_lossy(&raw).into_owned();
         let status: u16 = head
             .split_whitespace()
@@ -11488,6 +11593,7 @@ mod tests {
     /// Ignored by default. Run with:
     /// `cargo test group_live_proof_over_http -- --ignored --nocapture`
     /// Env: `C1_PROOF_ADDR` (default 127.0.0.1:8000),
+    /// `C1_PROOF_TLS_PIN` (optional 64-char hex; pins the box cert),
     /// `C1_PROOF_CARD` (default the node1 founder card),
     /// `C1_PROOF_CLIENT_DB` (default /tmp/c1_proof_client.db),
     /// `C1_PROOF_MANIFEST` (default /tmp/c1_proof_cleanup.txt —
@@ -15059,5 +15165,32 @@ mod tests {
         );
         std::fs::write(&manifest_path, manifest).unwrap();
         println!("PROOF PASS — cleanup manifest written to {manifest_path}");
+    }
+
+    #[test]
+    fn api_https_server_serves_node_info_and_health_with_fingerprint() {
+        use std::net::TcpListener;
+        let dir = std::env::temp_dir().join(format!(
+            "tinyweb-api-tls-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let tls = crate::tls::ensure_node_tls_identity(&dir).unwrap();
+        let pin = tls.cert_sha256.clone();
+        let state = empty_state().with_tls_cert_sha256(Some(pin.clone()));
+        let probe = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = probe.local_addr().unwrap().port();
+        drop(probe);
+        let mut server =
+            ApiServer::start(port, state, tls.server_config()).expect("tls api server");
+        let addr = std::net::SocketAddr::from(([127, 0, 0, 1], port));
+        for path in ["/health", "/node/info"] {
+            let (status, body) = crate::tls::tests::https_get_path(addr, path, &pin);
+            assert_eq!(status, 200, "{path}: {body}");
+            let json: serde_json::Value = serde_json::from_str(&body).unwrap();
+            assert_eq!(json["tls_cert_sha256"].as_str(), Some(pin.as_str()));
+        }
+        server.stop();
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
