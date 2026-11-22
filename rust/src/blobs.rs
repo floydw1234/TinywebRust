@@ -621,6 +621,22 @@ pub fn blob_read_bytes(dir: &Path, blob_id: &[u8]) -> Result<Option<Vec<u8>>> {
     }
 }
 
+/// Read one blob's ciphertext bytes, returning at most `max_bytes`.
+/// Extra bytes on disk (corruption or partial write) are dropped.
+pub fn blob_read_bytes_capped(
+    dir: &Path,
+    blob_id: &[u8],
+    max_bytes: u64,
+) -> Result<Option<Vec<u8>>> {
+    match blob_read_bytes(dir, blob_id)? {
+        Some(bytes) => {
+            let cap = max_bytes.min(bytes.len() as u64) as usize;
+            Ok(Some(bytes[..cap].to_vec()))
+        }
+        None => Ok(None),
+    }
+}
+
 /// Whether ciphertext bytes are held for `blob_id`.
 pub fn blob_has_bytes(dir: &Path, blob_id: &[u8]) -> bool {
     blob_path(dir, blob_id).exists()

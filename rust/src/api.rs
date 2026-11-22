@@ -55,6 +55,27 @@ pub const REQUEST_FUTURE_SKEW: u64 = 60;
 /// Body size limit enforced before protobuf decoding (C: 1 MiB).
 pub const MAX_BODY_BYTES: usize = 1024 * 1024;
 
+/// Maximum bytes to accept while reading an inbound HTTP body for
+/// this method and path (streaming cap; matches handler limits).
+pub fn inbound_body_byte_limit(method: &str, path: &str) -> usize {
+    if method.eq_ignore_ascii_case("PUT") && matches!(route(path), Route::Blob { .. }) {
+        crate::blobs::MAX_BLOB_BYTES as usize
+    } else {
+        MAX_BODY_BYTES
+    }
+}
+
+fn payload_too_large_response(method: &str, path: &str) -> Response {
+    let msg = if method.eq_ignore_ascii_case("PUT") && matches!(route(path), Route::Blob { .. }) {
+        "Blob too large"
+    } else if method.eq_ignore_ascii_case("POST") && path == "/sync/pull" {
+        "Body too large"
+    } else {
+        "Payload too large"
+    };
+    Response::json_error(413, msg)
+}
+
 fn now_epoch() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -993,9 +1014,19 @@ fn write_response(stream: &mut TcpStream, response: &Response) -> std::io::Resul
     stream.flush()
 }
 
+/// Outcome of reading one HTTP request from the wire.
+#[derive(Debug)]
+enum ReadRequestResult {
+    Ok(Request),
+    PayloadTooLarge(Response),
+    Malformed,
+}
+
 /// Read and parse one HTTP request (headers + Content-Length or
-/// chunked body). Returns `None` on a malformed/empty request.
-fn read_request(stream: &mut TcpStream) -> Option<Request> {
+/// chunked body), enforcing the per-route body size limit while
+/// reading. Oversize bodies stop reading and yield
+/// [`ReadRequestResult::PayloadTooLarge`].
+fn read_request(stream: &mut TcpStream) -> ReadRequestResult {
     let mut buf: Vec<u8> = Vec::new();
     let mut chunk = [0u8; 8192];
     let header_end = loop {
@@ -1003,24 +1034,34 @@ fn read_request(stream: &mut TcpStream) -> Option<Request> {
             break pos + 4;
         }
         if buf.len() > 64 * 1024 {
-            return None;
+            return ReadRequestResult::Malformed;
         }
         match stream.read(&mut chunk) {
-            Ok(0) => return None,
+            Ok(0) => return ReadRequestResult::Malformed,
             Ok(n) => buf.extend_from_slice(&chunk[..n]),
-            Err(_) => return None,
+            Err(_) => return ReadRequestResult::Malformed,
         }
     };
     let head = String::from_utf8_lossy(&buf[..header_end]).into_owned();
     let mut lines = head.lines();
-    let request_line = lines.next()?;
+    let request_line = match lines.next() {
+        Some(l) => l,
+        None => return ReadRequestResult::Malformed,
+    };
     let mut parts = request_line.split_whitespace();
-    let method = parts.next()?.to_string();
-    let target = parts.next()?.to_string();
+    let method = match parts.next() {
+        Some(m) => m.to_string(),
+        None => return ReadRequestResult::Malformed,
+    };
+    let target = match parts.next() {
+        Some(t) => t.to_string(),
+        None => return ReadRequestResult::Malformed,
+    };
     let (path, query) = match target.split_once('?') {
         Some((p, q)) => (p.to_string(), q.to_string()),
         None => (target, String::new()),
     };
+    let limit = inbound_body_byte_limit(&method, &path);
     let mut headers = HashMap::new();
     let mut content_length: usize = 0;
     let mut chunked = false;
@@ -1037,32 +1078,51 @@ fn read_request(stream: &mut TcpStream) -> Option<Request> {
             headers.insert(name, value);
         }
     }
+    if !chunked && content_length > limit {
+        return ReadRequestResult::PayloadTooLarge(payload_too_large_response(&method, &path));
+    }
     let mut body = buf.split_off(header_end);
     if chunked {
         loop {
-            match decode_chunked(&body) {
-                Some((decoded, _consumed)) => {
+            match decode_chunked(&body, limit) {
+                ChunkedDecode::Complete { body: decoded } => {
                     body = decoded;
                     break;
                 }
-                None => match stream.read(&mut chunk) {
-                    Ok(0) => return None,
+                ChunkedDecode::NeedMore => match stream.read(&mut chunk) {
+                    Ok(0) => return ReadRequestResult::Malformed,
                     Ok(n) => body.extend_from_slice(&chunk[..n]),
-                    Err(_) => return None,
+                    Err(_) => return ReadRequestResult::Malformed,
                 },
+                ChunkedDecode::TooLarge => {
+                    return ReadRequestResult::PayloadTooLarge(payload_too_large_response(
+                        &method, &path,
+                    ));
+                }
             }
         }
     } else {
         while body.len() < content_length {
             match stream.read(&mut chunk) {
                 Ok(0) => break,
-                Ok(n) => body.extend_from_slice(&chunk[..n]),
+                Ok(n) => {
+                    let take = n.min(content_length - body.len());
+                    body.extend_from_slice(&chunk[..take]);
+                    if body.len() > limit {
+                        return ReadRequestResult::PayloadTooLarge(payload_too_large_response(
+                            &method, &path,
+                        ));
+                    }
+                }
                 Err(_) => break,
             }
         }
+        if body.len() > limit {
+            return ReadRequestResult::PayloadTooLarge(payload_too_large_response(&method, &path));
+        }
         body.truncate(content_length);
     }
-    Some(Request {
+    ReadRequestResult::Ok(Request {
         method,
         path,
         query,
@@ -1077,20 +1137,38 @@ fn find_subslice(haystack: &[u8], needle: &[u8]) -> Option<usize> {
         .position(|w| w == needle)
 }
 
-/// Decode a complete chunked body; `None` when more bytes are needed.
-fn decode_chunked(data: &[u8]) -> Option<(Vec<u8>, usize)> {
+enum ChunkedDecode {
+    Complete { body: Vec<u8> },
+    NeedMore,
+    TooLarge,
+}
+
+/// Decode a complete chunked body up to `limit` bytes of payload.
+fn decode_chunked(data: &[u8], limit: usize) -> ChunkedDecode {
     let mut out = Vec::new();
     let mut pos = 0;
     loop {
-        let line_end = find_subslice(&data[pos..], b"\r\n")? + pos;
-        let size_str = std::str::from_utf8(&data[pos..line_end]).ok()?.trim();
-        let size = usize::from_str_radix(size_str.split(';').next()?, 16).ok()?;
+        let Some(rel) = find_subslice(&data[pos..], b"\r\n") else {
+            return ChunkedDecode::NeedMore;
+        };
+        let line_end = rel + pos;
+        let size_str = match std::str::from_utf8(&data[pos..line_end]) {
+            Ok(s) => s.trim(),
+            Err(_) => return ChunkedDecode::NeedMore,
+        };
+        let size = match usize::from_str_radix(size_str.split(';').next().unwrap_or(""), 16) {
+            Ok(s) => s,
+            Err(_) => return ChunkedDecode::NeedMore,
+        };
         pos = line_end + 2;
         if size == 0 {
-            return Some((out, pos));
+            return ChunkedDecode::Complete { body: out };
+        }
+        if out.len().saturating_add(size) > limit {
+            return ChunkedDecode::TooLarge;
         }
         if data.len() < pos + size + 2 {
-            return None;
+            return ChunkedDecode::NeedMore;
         }
         out.extend_from_slice(&data[pos..pos + size]);
         pos += size + 2; // chunk + trailing CRLF
@@ -1099,10 +1177,11 @@ fn decode_chunked(data: &[u8]) -> Option<(Vec<u8>, usize)> {
 
 fn handle_connection(mut stream: TcpStream, state: &ApiState) -> std::io::Result<()> {
     let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(30)));
-    let Some(request) = read_request(&mut stream) else {
-        return Ok(());
+    let response = match read_request(&mut stream) {
+        ReadRequestResult::Ok(request) => handle_request(state, &request),
+        ReadRequestResult::PayloadTooLarge(response) => response,
+        ReadRequestResult::Malformed => return Ok(()),
     };
-    let response = handle_request(state, &request);
     write_response(&mut stream, &response)
 }
 
@@ -5048,8 +5127,8 @@ fn handle_blob_get(state: &ApiState, request: &Request, blob_id_hex: &str) -> Re
             Err(_) => return Response::json_error(500, "Store error"),
         }
     };
-    match announced {
-        Some(row) if !row.deleted => {}
+    let announced_size = match announced {
+        Some(row) if !row.deleted => row.size,
         Some(_) => {
             blobs_reject("get", &format!("blob {blob_id_hex} is tombstoned"));
             return Response::json_error(404, "Blob not found");
@@ -5058,7 +5137,7 @@ fn handle_blob_get(state: &ApiState, request: &Request, blob_id_hex: &str) -> Re
             blobs_reject("get", &format!("unknown blob {blob_id_hex}"));
             return Response::json_error(404, "Blob not found");
         }
-    }
+    };
     // Library media gets its declared format's Content-Type;
     // everything else stays application/octet-stream.
     let content_type = {
@@ -5070,7 +5149,7 @@ fn handle_blob_get(state: &ApiState, request: &Request, blob_id_hex: &str) -> Re
             _ => "application/octet-stream".to_string(),
         }
     };
-    match crate::blobs::blob_read_bytes(&state.blob_dir, &blob_id) {
+    match crate::blobs::blob_read_bytes_capped(&state.blob_dir, &blob_id, announced_size) {
         Ok(Some(bytes)) => blob_bytes_response(bytes, &content_type, request.header("Range")),
         Ok(None) => {
             blobs_reject(
@@ -5974,7 +6053,15 @@ fn handle_sync_blob(state: &ApiState, request: &Request) -> Response {
     let Some(blob_id) = request.query_var("id").and_then(|v| hex_decode_32(&v)) else {
         return Response::json_error(400, "Missing or invalid id");
     };
-    match crate::blobs::blob_read_bytes(&state.blob_dir, &blob_id) {
+    let announced_size = {
+        let store = state.store.lock().unwrap();
+        match store.blob_get(&blob_id) {
+            Ok(Some(row)) if !row.deleted => row.size,
+            Ok(Some(_)) | Ok(None) => return Response::json_error(404, "Blob not found"),
+            Err(_) => return Response::json_error(500, "Store error"),
+        }
+    };
+    match crate::blobs::blob_read_bytes_capped(&state.blob_dir, &blob_id, announced_size) {
         Ok(Some(bytes)) => blob_bytes_response(bytes, "application/octet-stream", None),
         Ok(None) => Response::json_error(404, "Blob not found"),
         Err(_) => Response::json_error(500, "Blob storage failed"),
@@ -12069,6 +12156,205 @@ mod tests {
     }
 
     #[test]
+    fn inbound_body_byte_limit_pins() {
+        let blob_path = format!("/blobs/{}", "ab".repeat(32));
+        assert_eq!(
+            inbound_body_byte_limit("PUT", &blob_path),
+            crate::blobs::MAX_BLOB_BYTES as usize
+        );
+        assert_eq!(inbound_body_byte_limit("POST", "/content/submit"), MAX_BODY_BYTES);
+        assert_eq!(inbound_body_byte_limit("POST", "/sync/pull"), MAX_BODY_BYTES);
+        assert_eq!(inbound_body_byte_limit("GET", "/health"), MAX_BODY_BYTES);
+    }
+
+    fn read_http_status(mut client: TcpStream) -> (u16, Vec<u8>) {
+        use std::io::Read;
+        let mut raw = Vec::new();
+        let mut chunk = [0u8; 4096];
+        loop {
+            match client.read(&mut chunk) {
+                Ok(0) => break,
+                Ok(n) => raw.extend_from_slice(&chunk[..n]),
+                Err(_) => break,
+            }
+        }
+        let head = String::from_utf8_lossy(&raw);
+        let status: u16 = head
+            .split_whitespace()
+            .nth(1)
+            .expect("status line")
+            .parse()
+            .expect("status code");
+        (status, raw)
+    }
+
+    /// Declared `Content-Length` above the route cap: 413 after
+    /// headers, before the body is buffered.
+    fn assert_declared_length_oversize_refused(
+        state: &ApiState,
+        method: &str,
+        path: &str,
+        headers: &[(String, String)],
+        declared_len: usize,
+    ) {
+        use std::io::Write;
+        let limit = inbound_body_byte_limit(method, path);
+        assert!(declared_len > limit);
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let conn_state = state.clone();
+        let server = std::thread::spawn(move || {
+            let (stream, _) = listener.accept().expect("accept");
+            let _ = handle_connection(stream, &conn_state);
+        });
+        let target = path.to_string();
+        let mut req = format!(
+            "{method} {target} HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: {declared_len}\r\nConnection: close\r\n"
+        );
+        for (name, value) in headers {
+            req.push_str(&format!("{name}: {value}\r\n"));
+        }
+        req.push_str("\r\n");
+        let mut client = TcpStream::connect(addr).expect("connect");
+        client.write_all(req.as_bytes()).unwrap();
+        let (status, raw) = read_http_status(client);
+        assert_eq!(status, 413, "response: {}", String::from_utf8_lossy(&raw));
+        server.join().unwrap();
+    }
+
+    /// Chunked body streamed past the route cap: 413 mid-read, not
+    /// after buffering the full stream.
+    fn assert_chunked_oversize_refused(
+        state: &ApiState,
+        method: &str,
+        path: &str,
+        headers: &[(String, String)],
+    ) {
+        use std::io::Write;
+        let limit = inbound_body_byte_limit(method, path);
+        let chunk_payload = 64 * 1024;
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let conn_state = state.clone();
+        let server = std::thread::spawn(move || {
+            let (stream, _) = listener.accept().expect("accept");
+            let _ = handle_connection(stream, &conn_state);
+        });
+        let target = path.to_string();
+        let mut req = format!(
+            "{method} {target} HTTP/1.1\r\nHost: 127.0.0.1\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n"
+        );
+        for (name, value) in headers {
+            req.push_str(&format!("{name}: {value}\r\n"));
+        }
+        req.push_str("\r\n");
+        let mut client = TcpStream::connect(addr).expect("connect");
+        client.write_all(req.as_bytes()).unwrap();
+        let mut sent = 0usize;
+        let block = vec![b'x'; chunk_payload];
+        while sent <= limit {
+            let hdr = format!("{chunk_payload:x}\r\n");
+            if client.write_all(hdr.as_bytes()).is_err() {
+                break;
+            }
+            if client.write_all(&block).is_err() {
+                break;
+            }
+            if client.write_all(b"\r\n").is_err() {
+                break;
+            }
+            sent += chunk_payload;
+        }
+        let _ = client.write_all(b"0\r\n\r\n");
+        let (status, raw) = read_http_status(client);
+        assert_eq!(status, 413, "response: {}", String::from_utf8_lossy(&raw));
+        assert!(
+            sent > limit,
+            "test should stream past the cap (sent {sent}, limit {limit})"
+        );
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn oversized_content_submit_rejected_during_read_without_handler() {
+        let state = empty_state();
+        let member = group_test_member(&state, "A");
+        let envelopes_before = {
+            let store = state.store.lock().unwrap();
+            store.gossip_store_envelope_digests().unwrap().len()
+        };
+        let headers = tw_headers(
+            &member.signing,
+            &member.member_pk,
+            "POST",
+            "/content/submit",
+            "",
+        );
+        assert_declared_length_oversize_refused(
+            &state,
+            "POST",
+            "/content/submit",
+            &headers,
+            MAX_BODY_BYTES + 1,
+        );
+        assert_chunked_oversize_refused(&state, "POST", "/content/submit", &headers);
+        let envelopes_after = {
+            let store = state.store.lock().unwrap();
+            store.gossip_store_envelope_digests().unwrap().len()
+        };
+        assert_eq!(
+            envelopes_before, envelopes_after,
+            "handler must not have stored an envelope"
+        );
+    }
+
+    #[test]
+    fn oversized_blob_put_rejected_during_read_without_handler() {
+        let (state, parent, _) = blob_state("stream-cap");
+        let ciphertext = b"small blob body";
+        let record = blob_announcement(&parent, ciphertext, now_epoch(), false);
+        let blob_id_hex = hex_encode(&record.blob_id);
+        assert_eq!(submit_blob(&state, &parent, &record).status, 202);
+        assert_eq!(get_blob(&state, &parent, &blob_id_hex).status, 404);
+        let headers = tw_headers(
+            &parent.signing,
+            &parent.member_pk,
+            "PUT",
+            &format!("/blobs/{blob_id_hex}"),
+            "",
+        );
+        assert_declared_length_oversize_refused(
+            &state,
+            "PUT",
+            &format!("/blobs/{blob_id_hex}"),
+            &headers,
+            crate::blobs::MAX_BLOB_BYTES as usize + 1,
+        );
+        assert_eq!(get_blob(&state, &parent, &blob_id_hex).status, 404);
+        let _ = std::fs::remove_dir_all(&state.blob_dir);
+    }
+
+    #[test]
+    fn blob_get_served_bytes_capped_at_announced_size() {
+        let (state, parent, _) = blob_state("get-cap");
+        let ciphertext = b"0123456789";
+        let record = blob_announcement(&parent, ciphertext, now_epoch(), false);
+        let blob_id_hex = hex_encode(&record.blob_id);
+        assert_eq!(submit_blob(&state, &parent, &record).status, 202);
+        let put = put_blob(&state, &parent, &blob_id_hex, ciphertext);
+        assert_eq!(put.status, 200);
+        // Poison the on-disk file with trailing junk beyond the announced size.
+        let path = crate::blobs::blob_path(&state.blob_dir, &record.blob_id);
+        let mut poisoned = ciphertext.to_vec();
+        poisoned.extend_from_slice(b"EXTRA-JUNK-BYTES");
+        std::fs::write(&path, &poisoned).unwrap();
+        let got = get_blob(&state, &parent, &blob_id_hex);
+        assert_eq!(got.status, 200);
+        assert_eq!(got.body, ciphertext);
+        let _ = std::fs::remove_dir_all(&state.blob_dir);
+    }
+
+    #[test]
     fn blob_unknown_404_and_bad_signature_refused() {
         let (state, parent, _child) = blob_state("unknown");
         let unknown = hex_encode(&[9u8; 32]);
@@ -13158,8 +13444,9 @@ mod tests {
         std::thread::spawn(move || {
             for stream in listener.incoming() {
                 let Ok(mut stream) = stream else { continue };
-                let Some(req) = read_request(&mut stream) else {
-                    continue;
+                let req = match read_request(&mut stream) {
+                    ReadRequestResult::Ok(r) => r,
+                    _ => continue,
                 };
                 let secret = req
                     .header("X-Tinyweb-Wake-Secret")
