@@ -40,6 +40,7 @@ pub mod rsvp;
 pub mod sessions;
 pub mod store;
 pub mod sync;
+pub mod tls;
 pub mod turn;
 pub mod tv;
 pub mod validation;
@@ -687,6 +688,13 @@ fn run() -> i32 {
         eprintln!("error: failed to create state directories: {e}");
         return 1;
     }
+    let tls_identity = match tls::ensure_node_tls_identity(std::path::Path::new("state/keys")) {
+        Ok(id) => id,
+        Err(e) => {
+            eprintln!("error: failed to load or create TLS identity: {e}");
+            return 1;
+        }
+    };
     let db_path = database_path();
     let store = match Store::open(&db_path) {
         Ok(s) => match s.init_schema() {
@@ -939,11 +947,13 @@ fn run() -> i32 {
         },
         config.api_port,
         keystore::keystore_get_public_key().ok(),
-    );
-    let mut api_server = match api::ApiServer::start(config.api_port, api_state) {
+    )
+    .with_tls_cert_sha256(Some(tls_identity.cert_sha256.clone()));
+    let mut api_server =
+        match api::ApiServer::start(config.api_port, api_state, tls_identity.server_config()) {
         Ok(s) => s,
         Err(e) => {
-            eprintln!("error: failed to start HTTP API on port {}: {e}", config.api_port);
+            eprintln!("error: failed to start HTTPS API on port {}: {e}", config.api_port);
             cleanup_running.store(false, Ordering::SeqCst);
             let _ = cleanup_thread.join();
             service.lock().unwrap().stop();
@@ -957,7 +967,8 @@ fn run() -> i32 {
     println!("  Node ID:           {}", config.node_id);
     println!("  Node Name:         {}", config.node_name);
     println!("  Gossip UDP Port:   {}", config.gossip_port);
-    println!("  HTTP API Port:     {}", config.api_port);
+    println!("  HTTPS API Port:    {}", config.api_port);
+    println!("  TLS cert SHA-256:  {}", tls_identity.cert_sha256);
     println!("  Storage Path:      {}", db_path.display());
     println!("-----------------------------------------------------------------");
     println!("Waiting for gossip traffic... Press Ctrl+C to exit.");
