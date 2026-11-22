@@ -1414,6 +1414,7 @@ dependencies = [
  "prost-build",
  "rcgen",
  "rusqlite",
+ "rustls 0.21.12",
  "rustls 0.23.46",
  "rustls-pemfile",
  "serde_json",

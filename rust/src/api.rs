@@ -5900,16 +5900,19 @@ fn authenticate_untrusted_node(request: &Request, context: &str) -> Result<[u8; 
     Ok(node_pubkey)
 }
 
-fn box_pair_request_json(state: &ApiState, row: &crate::store::BoxPairRequest) -> serde_json::Value {
-    json!({
+fn box_pair_request_json(row: &crate::store::BoxPairRequest) -> serde_json::Value {
+    let mut out = json!({
         "id": row.id,
         "node_pubkey": hex_encode(&row.node_pubkey),
         "address": row.address,
         "gossip_port": row.gossip_port,
         "api_port": row.api_port,
         "requested_at": row.requested_at,
-        "tls_cert_sha256": tls_pin_field(state),
-    })
+    });
+    if let Some(pin) = &row.tls_cert_sha256 {
+        out["tls_cert_sha256"] = json!(pin);
+    }
+    out
 }
 
 fn valid_box_port(port: u64) -> bool {
@@ -5953,6 +5956,20 @@ fn handle_sync_pair_request(state: &ApiState, request: &Request) -> Response {
         sync_pair_reject("request", "port out of range");
         return Response::json_error(400, "Invalid port");
     }
+    let tls_pin = match body.get("tls_cert_sha256") {
+        None | Some(serde_json::Value::Null) => None,
+        Some(v) => {
+            let Some(pin) = v.as_str() else {
+                sync_pair_reject("request", "invalid tls_cert_sha256");
+                return Response::json_error(400, "Invalid tls_cert_sha256");
+            };
+            if !crate::tls::is_tls_pin_hex(pin) {
+                sync_pair_reject("request", "invalid tls_cert_sha256");
+                return Response::json_error(400, "Invalid tls_cert_sha256");
+            }
+            Some(pin)
+        }
+    };
     let now = crate::sync::now_unix();
     let result = {
         let store = state.store.lock().unwrap();
@@ -5961,6 +5978,7 @@ fn handle_sync_pair_request(state: &ApiState, request: &Request) -> Response {
             address,
             gossip_port as u16,
             api_port as u16,
+            tls_pin,
             now,
         )
     };
@@ -5998,7 +6016,7 @@ fn handle_sync_pair_pending(state: &ApiState, request: &Request) -> Response {
         Ok(rows) => {
             let requests: Vec<serde_json::Value> = rows
                 .iter()
-                .map(|row| box_pair_request_json(state, row))
+                .map(box_pair_request_json)
                 .collect();
             let count = requests.len();
             Response::json(200, json!({ "requests": requests, "count": count }).to_string())

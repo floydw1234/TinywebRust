@@ -42,6 +42,7 @@ pub mod store;
 pub mod stun;
 pub mod sync;
 pub mod tls;
+pub mod tls_ureq;
 pub mod turn;
 pub mod tv;
 pub mod validation;

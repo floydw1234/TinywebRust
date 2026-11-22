@@ -976,8 +976,78 @@ pub fn sync_with_peer<T: SyncTransport, I: FnMut(&Envelope) -> std::result::Resu
     })
 }
 
-/// Production transport: plain HTTP to the peer box's API,
-/// every request signed with this box's node key.
+fn normalize_tls_pin(s: &str) -> String {
+    s.to_ascii_lowercase()
+}
+
+/// `GET /node/info` over HTTPS for peers paired before pins were stored.
+pub fn bootstrap_peer_tls_pin(hostname: &str, api_port: u16) -> std::result::Result<String, String> {
+    use std::sync::{Arc, Mutex};
+    let observed = Arc::new(Mutex::new(None));
+    let agent = ureq::AgentBuilder::new()
+        .timeout(std::time::Duration::from_secs(30))
+        .tls_config(crate::tls_ureq::observed_client_config(Arc::clone(&observed)))
+        .build();
+    let url = format!("https://{hostname}:{api_port}/node/info");
+    eprintln!(
+        "sync: TLS BOOTSTRAP PIN — no stored certificate fingerprint for peer {hostname}; \
+         fetching GET /node/info over HTTPS to learn and persist the pin"
+    );
+    let json: serde_json::Value = agent
+        .get(&url)
+        .call()
+        .map_err(|e| format!("bootstrap GET /node/info on {hostname}: {e}"))?
+        .into_json()
+        .map_err(|e| format!("bootstrap /node/info bad JSON on {hostname}: {e}"))?;
+    let Some(claimed) = json.get("tls_cert_sha256").and_then(|v| v.as_str()) else {
+        return Err(format!(
+            "bootstrap /node/info missing tls_cert_sha256 for {hostname}"
+        ));
+    };
+    if !crate::tls::is_tls_pin_hex(claimed) {
+        return Err(format!(
+            "bootstrap /node/info invalid tls_cert_sha256 for {hostname}"
+        ));
+    }
+    let claimed = normalize_tls_pin(claimed);
+    let seen = observed
+        .lock()
+        .map_err(|_| "bootstrap: internal lock poisoned".to_string())?
+        .clone()
+        .ok_or_else(|| format!("bootstrap: no TLS certificate observed for {hostname}"))?;
+    if seen != claimed {
+        return Err(format!(
+            "sync: TLS BOOTSTRAP PIN refused for {hostname}: certificate fingerprint {seen} \
+             does not match /node/info tls_cert_sha256 {claimed}"
+        ));
+    }
+    eprintln!("sync: TLS BOOTSTRAP PIN persisted for peer {hostname}: {seen}");
+    Ok(seen)
+}
+
+/// Return the stored pin or bootstrap and persist it.
+pub fn resolve_peer_tls_pin(
+    store: &mut crate::store::Store,
+    hostname: &str,
+    api_port: u16,
+) -> std::result::Result<String, String> {
+    match store
+        .gossip_peers_tls_pin_get(hostname)
+        .map_err(|e| format!("read TLS pin for {hostname}: {e:?}"))?
+    {
+        Some(pin) => Ok(pin),
+        None => {
+            let pin = bootstrap_peer_tls_pin(hostname, api_port)?;
+            store
+                .gossip_peers_tls_pin_set(hostname, &pin)
+                .map_err(|e| format!("persist TLS pin for {hostname}: {e:?}"))?;
+            Ok(pin)
+        }
+    }
+}
+
+/// Production transport: HTTPS to the peer box's API with a pinned
+/// peer certificate; every request signed with this box's node key.
 pub struct HttpSyncTransport {
     base_url: String,
     node_pubkey: [u8; 32],
@@ -986,9 +1056,15 @@ pub struct HttpSyncTransport {
 }
 
 impl HttpSyncTransport {
-    pub fn new(base_url: String, node_pubkey: [u8; 32], signing_key: SigningKey) -> Self {
+    pub fn new_https(
+        base_url: String,
+        tls_cert_sha256: &str,
+        node_pubkey: [u8; 32],
+        signing_key: SigningKey,
+    ) -> Self {
         let agent = ureq::AgentBuilder::new()
             .timeout(std::time::Duration::from_secs(30))
+            .tls_config(crate::tls_ureq::pinned_client_config(tls_cert_sha256))
             .build();
         Self {
             base_url,
@@ -996,6 +1072,21 @@ impl HttpSyncTransport {
             signing_key,
             agent,
         }
+    }
+
+    pub fn for_peer(
+        store: &mut crate::store::Store,
+        peer: &crate::store::GossipPeerInfo,
+        node_pubkey: [u8; 32],
+        signing_key: SigningKey,
+    ) -> std::result::Result<Self, String> {
+        let pin = resolve_peer_tls_pin(store, &peer.hostname, peer.api_port)?;
+        Ok(Self::new_https(
+            format!("https://{}:{}", peer.hostname, peer.api_port),
+            &pin,
+            node_pubkey,
+            signing_key,
+        ))
     }
 
     fn auth_headers(&self, method: &str, path: &str, body: &[u8]) -> (String, String, String) {
@@ -1190,11 +1281,33 @@ pub fn run_sync_rounds(
         if !trusted {
             continue;
         }
-        let transport = HttpSyncTransport::new(
-            format!("http://{}:{}", peer.hostname, peer.api_port),
-            node_pubkey,
-            signing_key.clone(),
-        );
+        let transport = {
+            let mut store_guard = store.lock().unwrap();
+            match HttpSyncTransport::for_peer(
+                &mut store_guard,
+                peer,
+                node_pubkey,
+                signing_key.clone(),
+            ) {
+                Ok(t) => t,
+                Err(e) => {
+                    record_peer_status(
+                        &peer.hostname,
+                        PeerSyncStatus {
+                            last_round_unix: now_unix(),
+                            pulled: 0,
+                            failed: 0,
+                            blobs_pulled: 0,
+                            blobs_failed: 0,
+                            in_sync_after: false,
+                            error: Some(format!("{e}")),
+                        },
+                    );
+                    eprintln!("sync: {} — round failed: {e}", peer.hostname);
+                    continue;
+                }
+            }
+        };
         let pipeline = pipeline.clone();
         let mut ingest = |env: &Envelope| {
             pipeline
@@ -1245,6 +1358,12 @@ pub fn run_sync_rounds(
                         error: Some(e.clone()),
                     },
                 );
+                if e.contains("certificate pin mismatch") || e.contains("pin mismatch") {
+                    eprintln!(
+                        "sync: {} — refused: TLS certificate pin mismatch (stored pin no longer matches peer certificate)",
+                        peer.hostname
+                    );
+                }
                 eprintln!("sync: {} — round failed: {e}", peer.hostname);
             }
         }
@@ -1985,5 +2104,214 @@ mod tests {
         let store = b.lock().unwrap();
         assert!(store.user_exists(&local_only));
         assert_eq!(store.user_count().unwrap(), 2);
+    }
+
+    fn wire_paired_peer_with_pin(
+        store: &Store,
+        hostname: &str,
+        peer_node: &[u8; 32],
+        api_port: u16,
+        tls_pin: &str,
+    ) {
+        store
+            .gossip_peers_add_or_update(hostname, 9000, api_port, None)
+            .unwrap();
+        store
+            .node_trust_add(peer_node, Some(hostname), "seed")
+            .unwrap();
+        store.gossip_peers_tls_pin_set(hostname, tls_pin).unwrap();
+    }
+
+    static HTTPS_FIXTURE_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+    fn https_peer_fixture(
+        node_key: SigningKey,
+        records: &[Envelope],
+    ) -> (
+        crate::api::ApiServer,
+        String,
+        u16,
+        std::sync::Arc<Mutex<Store>>,
+        ed25519_dalek::SigningKey,
+    ) {
+        use std::net::TcpListener;
+        let tls_dir = std::env::temp_dir().join(format!(
+            "tinyweb-sync-tls-peer-{}-{}",
+            std::process::id(),
+            HTTPS_FIXTURE_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
+        ));
+        let _ = std::fs::remove_dir_all(&tls_dir);
+        let tls = crate::tls::ensure_node_tls_identity(&tls_dir).unwrap();
+        let pin = tls.cert_sha256.clone();
+        let store = test_store();
+        for env in records {
+            save(&store, env);
+        }
+        let store = std::sync::Arc::new(Mutex::new(store));
+        let node_pk = node_key.verifying_key().to_bytes();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        drop(listener);
+        let state = crate::api::ApiState::new(
+            store.clone(),
+            None,
+            crate::validation::GossipValidationConfig {
+                max_clock_skew_seconds: 300,
+                message_ttl_seconds: 7 * 24 * 60 * 60,
+                max_payload_bytes: 1024 * 1024,
+            },
+        )
+        .with_tls_cert_sha256(Some(pin.clone()))
+        .with_node_identity("127.0.0.1".to_string(), port, Some(node_pk));
+        let server =
+            crate::api::ApiServer::start(port, state, tls.server_config()).expect("https server");
+        (server, pin, port, store, node_key)
+    }
+
+    #[test]
+    fn https_sync_two_nodes_replicate_with_correct_pins() {
+        let node_b = SigningKey::from_bytes(&[0xB1; 32]);
+        let node_b_pk = node_b.verifying_key().to_bytes();
+        let node_a = SigningKey::from_bytes(&[0xA1; 32]);
+        let node_a_pk = node_a.verifying_key().to_bytes();
+        let remote_only = envelope(TEST_NOTE, 1_700_000_111, b"https peer note");
+        let (_server, peer_pin, port, peer_store, _) =
+            https_peer_fixture(node_b, std::slice::from_ref(&remote_only));
+        peer_store
+            .lock()
+            .unwrap()
+            .node_trust_add(&node_a_pk, Some("client"), "seed")
+            .unwrap();
+
+        let local = std::sync::Arc::new(Mutex::new(test_store()));
+        wire_paired_peer_with_pin(
+            &local.lock().unwrap(),
+            "127.0.0.1",
+            &node_b_pk,
+            port,
+            &peer_pin,
+        );
+        let local_ingest = local.clone();
+        let mut ingest = move |env: &Envelope| {
+            local_ingest
+                .lock()
+                .unwrap()
+                .gossip_store_save_envelope(env, u64::MAX / 2)
+                .map_err(|e| format!("{e:?}"))
+        };
+        let transport = HttpSyncTransport::new_https(
+            format!("https://127.0.0.1:{port}"),
+            &peer_pin,
+            node_a_pk,
+            node_a,
+        );
+        let report = sync_with_peer(&local, &transport, &mut ingest, &MemBlobStore::default())
+            .expect("sync over https");
+        assert_eq!(report.pulled, 1);
+        assert!(report.in_sync_after);
+        assert_eq!(
+            local
+                .lock()
+                .unwrap()
+                .gossip_store_envelope_digests()
+                .unwrap()
+                .len(),
+            1
+        );
+    }
+
+    #[test]
+    fn https_sync_refuses_wrong_pin_and_logs() {
+        let node_b = SigningKey::from_bytes(&[0xB2; 32]);
+        let node_b_pk = node_b.verifying_key().to_bytes();
+        let node_a = SigningKey::from_bytes(&[0xA2; 32]);
+        let node_a_pk = node_a.verifying_key().to_bytes();
+        let (_server, peer_pin, port, peer_store, _) =
+            https_peer_fixture(node_b, &[]);
+        peer_store
+            .lock()
+            .unwrap()
+            .node_trust_add(&node_a_pk, Some("client"), "seed")
+            .unwrap();
+
+        let local = std::sync::Arc::new(Mutex::new(test_store()));
+        let wrong_pin = "0".repeat(64);
+        assert_ne!(wrong_pin, peer_pin);
+        wire_paired_peer_with_pin(
+            &local.lock().unwrap(),
+            "127.0.0.1",
+            &node_b_pk,
+            port,
+            &wrong_pin,
+        );
+        let mut ingest = |_: &Envelope| Ok(());
+        let transport = HttpSyncTransport::new_https(
+            format!("https://127.0.0.1:{port}"),
+            &wrong_pin,
+            node_a_pk,
+            node_a,
+        );
+        let err =
+            sync_with_peer(&local, &transport, &mut ingest, &MemBlobStore::default()).unwrap_err();
+        assert!(
+            err.contains("pin mismatch") || err.contains("certificate"),
+            "unexpected error: {err}"
+        );
+    }
+
+    #[test]
+    fn https_sync_bootstrap_path_persists_pin() {
+        let node_b = SigningKey::from_bytes(&[0xB3; 32]);
+        let node_b_pk = node_b.verifying_key().to_bytes();
+        let node_a = SigningKey::from_bytes(&[0xA3; 32]);
+        let node_a_pk = node_a.verifying_key().to_bytes();
+        let remote_only = envelope(TEST_NOTE, 1_700_000_222, b"bootstrap sync");
+        let (_server, peer_pin, port, peer_store, _) =
+            https_peer_fixture(node_b, std::slice::from_ref(&remote_only));
+        peer_store
+            .lock()
+            .unwrap()
+            .node_trust_add(&node_a_pk, Some("client"), "seed")
+            .unwrap();
+
+        let local = std::sync::Arc::new(Mutex::new(test_store()));
+        {
+            let store = local.lock().unwrap();
+            store
+                .gossip_peers_add_or_update("127.0.0.1", 9000, port, None)
+                .unwrap();
+            store
+                .node_trust_add(&node_b_pk, Some("127.0.0.1"), "seed")
+                .unwrap();
+            assert!(store.gossip_peers_tls_pin_get("127.0.0.1").unwrap().is_none());
+        }
+        let mut store = local.lock().unwrap();
+        let peer = store.gossip_peers_fetch_all().unwrap().pop().unwrap();
+        let transport =
+            HttpSyncTransport::for_peer(&mut store, &peer, node_a_pk, node_a).expect("bootstrap");
+        drop(store);
+
+        assert_eq!(
+            local
+                .lock()
+                .unwrap()
+                .gossip_peers_tls_pin_get("127.0.0.1")
+                .unwrap()
+                .as_deref(),
+            Some(peer_pin.as_str())
+        );
+
+        let local_ingest = local.clone();
+        let mut ingest = move |env: &Envelope| {
+            local_ingest
+                .lock()
+                .unwrap()
+                .gossip_store_save_envelope(env, u64::MAX / 2)
+                .map_err(|e| format!("{e:?}"))
+        };
+        let report = sync_with_peer(&local, &transport, &mut ingest, &MemBlobStore::default())
+            .expect("sync after bootstrap");
+        assert_eq!(report.pulled, 1);
+        assert!(report.in_sync_after);
     }
 }
