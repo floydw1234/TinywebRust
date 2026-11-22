@@ -6586,7 +6586,7 @@ fn handle_missed_notes(state: &ApiState, request: &Request) -> Response {
 
 /// `GET /calls/turn-credentials` — fresh Cloudflare TURN
 /// iceServers for the app, in `{"ice_servers": [...],
-/// "fetched_at": <unix>}`. Enrolled members only (signed
+/// "fetched_at": <unix>, "stun_url": "stun:…"}`. Enrolled members only (signed
 /// member auth; unauthenticated is 401). Fetched from the
 /// control plane with the wake secret and cached for up to
 /// an hour by the turn service. When TURN is not configured
@@ -6602,10 +6602,20 @@ fn handle_turn_credentials(state: &ApiState, request: &Request) -> Response {
     };
     match service.credentials(now_epoch()) {
         Ok((ice_servers, fetched_at, cached)) => {
+            let host = crate::stun::stun_advertised_host(
+                request.header("host"),
+                &state.node_address,
+            );
+            let stun_url = crate::stun::format_stun_url(&host, crate::stun::DEFAULT_STUN_PORT);
             eprintln!("turn: served outcome=ok cached={cached} count={}", ice_servers.len());
             Response::json(
                 200,
-                json!({ "ice_servers": ice_servers, "fetched_at": fetched_at }).to_string(),
+                json!({
+                    "ice_servers": ice_servers,
+                    "fetched_at": fetched_at,
+                    "stun_url": stun_url,
+                })
+                .to_string(),
             )
         }
         Err(e) => {
@@ -13354,7 +13364,12 @@ mod tests {
             "test-wake-secret",
             fetcher.clone(),
         ));
-        (empty_state().with_turn_service(Some(service)), fetcher)
+        (
+            empty_state()
+                .with_turn_service(Some(service))
+                .with_node_identity("home.box".to_string(), 8000, None),
+            fetcher,
+        )
     }
 
     #[test]
@@ -13368,6 +13383,10 @@ mod tests {
         assert_eq!(resp.status, 200, "turn: {}", String::from_utf8_lossy(&resp.body));
         let v: serde_json::Value = serde_json::from_slice(&resp.body).unwrap();
         assert_eq!(v["ice_servers"][0]["urls"], "turn:example.invalid:3478");
+        assert_eq!(
+            v["stun_url"],
+            format!("stun:home.box:{}", crate::stun::DEFAULT_STUN_PORT)
+        );
         assert!(v["fetched_at"].as_u64().unwrap() > 0);
         let first_fetched_at = v["fetched_at"].clone();
         // Second call serves the cache: no second fetch, same fetched_at.
@@ -13376,6 +13395,22 @@ mod tests {
         let v: serde_json::Value = serde_json::from_slice(&resp.body).unwrap();
         assert_eq!(v["fetched_at"], first_fetched_at);
         assert_eq!(fetcher.calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn turn_credentials_stun_url_uses_request_host() {
+        let (state, _) = turn_state(false);
+        let a = group_test_member(&state, "A");
+        let mut req = signed_get(&a, "/calls/turn-credentials", "");
+        req.headers
+            .insert("host".to_string(), "reachable.example:8000".to_string());
+        let resp = handle_request(&state, &req);
+        assert_eq!(resp.status, 200);
+        let v: serde_json::Value = serde_json::from_slice(&resp.body).unwrap();
+        assert_eq!(
+            v["stun_url"],
+            format!("stun:reachable.example:{}", crate::stun::DEFAULT_STUN_PORT)
+        );
     }
 
     #[test]
