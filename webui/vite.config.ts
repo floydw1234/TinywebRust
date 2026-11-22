@@ -69,13 +69,18 @@ export default defineConfig(({ mode }) => {
   }
   return {
     plugins: [react(), apiKeyGate(devKey)],
+    test: {
+      environment: 'node',
+      include: ['src/**/*.test.ts'],
+    },
     server: {
       host: '0.0.0.0',
       port: 5173,
       allowedHosts: ['dev.tinyweb.win'],
       proxy: {
         '/api': {
-          target: 'http://localhost:8000',
+          target: 'https://localhost:8000',
+          secure: false,
           changeOrigin: true,
           rewrite: (path) => path.replace(/^\/api/, ''),
         },
