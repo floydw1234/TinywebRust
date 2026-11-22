@@ -584,6 +584,8 @@ pub enum Route {
     SyncBlob,
     /// `GET /sync/status` — per-peer sync state for the app.
     SyncStatus,
+    /// `GET /sync/peers` — gossip address book (enrolled devices).
+    SyncPeers,
     /// `GET /sync/roster` — node-signed household roster snapshot.
     SyncRoster,
     /// `POST /sync/pair/request` — a new box introduces itself.
@@ -660,6 +662,7 @@ pub fn route(path: &str) -> Route {
         "/sync/blob-ids" => Route::SyncBlobIds,
         "/sync/blob" => Route::SyncBlob,
         "/sync/status" => Route::SyncStatus,
+        "/sync/peers" => Route::SyncPeers,
         "/sync/roster" => Route::SyncRoster,
         "/sync/pair/request" => Route::SyncPairRequest,
         "/sync/pair/pending" => Route::SyncPairPending,
@@ -762,7 +765,7 @@ fn allowed_methods_for(path: &str) -> &'static str {
         "/sync/digests" => "GET, OPTIONS",
         "/sync/pull" => "POST, OPTIONS",
         "/sync/blob-fingerprint" | "/sync/blob-ids" | "/sync/blob" => "GET, OPTIONS",
-        "/sync/status" => "GET, OPTIONS",
+        "/sync/status" | "/sync/peers" => "GET, OPTIONS",
         "/sync/roster" => "GET, OPTIONS",
         "/sync/pair/request" | "/sync/pair/approve" | "/sync/pair/deny" => "POST, OPTIONS",
         "/sync/pair/pending" | "/sync/pair/status" => "GET, OPTIONS",
@@ -1411,6 +1414,10 @@ pub fn handle_request(state: &ApiState, request: &Request) -> Response {
             "GET" => handle_sync_status(state, request),
             _ => Response::json_error(405, "Method Not Allowed"),
         },
+        Route::SyncPeers => match request.method.as_str() {
+            "GET" => handle_sync_peers(state, request),
+            _ => Response::json_error(405, "Method Not Allowed"),
+        },
         Route::SyncRoster => match request.method.as_str() {
             "GET" => handle_sync_roster(state, request),
             _ => Response::json_error(405, "Method Not Allowed"),
@@ -1467,7 +1474,7 @@ fn query_limit(request: &Request, default: u32) -> u32 {
 
 // -- gossipApi.c -------------------------------------------------------------
 
-fn handle_get_peers(state: &ApiState) -> Response {
+fn gossip_peers_json_response(state: &ApiState) -> Response {
     let peers = {
         let store = state.store.lock().unwrap();
         store.gossip_peers_fetch_all()
@@ -1496,6 +1503,19 @@ fn handle_get_peers(state: &ApiState) -> Response {
     }
     let body = json!({ "peers": peer_objs, "count": peers.len() });
     Response::json(200, body.to_string())
+}
+
+fn handle_get_peers(state: &ApiState) -> Response {
+    gossip_peers_json_response(state)
+}
+
+/// `GET /sync/peers` — gossip peer address book for the app;
+/// enrolled devices only (same gate as `GET /sync/status`).
+fn handle_sync_peers(state: &ApiState, request: &Request) -> Response {
+    if let Err(r) = authenticate_enrolled(state, request, "sync peers") {
+        return r;
+    }
+    gossip_peers_json_response(state)
 }
 
 /// `POST /gossip/message` (gossipApi.c `handle_gossip_message`):
@@ -7864,6 +7884,27 @@ mod tests {
         assert_eq!(route("/nope"), Route::NotFound);
         assert_eq!(route("/location/"), Route::NotFound);
         assert_eq!(route("/messages/submit/"), Route::NotFound);
+    }
+
+    #[test]
+    fn sync_peers_requires_enrolled_device_auth() {
+        assert_eq!(route("/sync/peers"), Route::SyncPeers);
+        let (state, parent, _child) = blob_state("sync-peers-auth");
+        let bare = handle_request(&state, &bare_request("GET", "/sync/peers"));
+        assert_eq!(bare.status, 401);
+
+        {
+            let store = state.store.lock().unwrap();
+            store
+                .gossip_peers_add_or_update("peer-a", 9000, 8000, None)
+                .unwrap();
+        }
+        let resp = handle_request(&state, &signed_get(&parent, "/sync/peers", ""));
+        assert_eq!(resp.status, 200);
+        let body: serde_json::Value = serde_json::from_slice(&resp.body).unwrap();
+        assert_eq!(body["count"], 1);
+        assert_eq!(body["peers"][0]["hostname"], "peer-a");
+        let _ = std::fs::remove_dir_all(&state.blob_dir);
     }
 
     #[test]
