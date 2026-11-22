@@ -126,7 +126,9 @@ impl fmt::Display for Error {
             Error::NotRunning => write!(f, "gossip service is not running"),
             Error::PeerTableFull => write!(f, "peer table full ({GOSSIP_MAX_PEERS} peers)"),
             Error::Validation(m) => write!(f, "validation failed: {m}"),
-            Error::Unauthorized => write!(f, "sender not in node_trust whitelist"),
+            Error::Unauthorized => {
+                write!(f, "sender is not a known household member or trusted paired node")
+            }
             Error::Store(e) => write!(f, "store error: {e}"),
             Error::NoHandler(ct) => write!(f, "no handler for content type {ct}"),
             Error::Handler(m) => write!(f, "content handler failed: {m}"),
@@ -991,17 +993,18 @@ impl IngestPipeline {
         Arc::new(move |message, source| pipeline.ingest_message(message, Some(source)))
     }
 
-    /// Sender trust check shared by both C handlers: the
-    /// sender key must be 32 bytes and present in the
-    /// `node_trust` table. Trust is separate from the
-    /// `gossip_peers` address book (DESIGN.md §10), so
-    /// discovery/bootstrap writes can never grant or revoke it.
+    /// Sender authorization shared by both ingest handlers: the
+    /// sender must be a known household member, an active enrolled
+    /// device, a roster sender-trust key, or a paired peer box —
+    /// the same roster / trust machinery box sync consults before
+    /// ingesting device-keyed records (not a bare `node_trust` row
+    /// left over from gossip peer migration).
     fn check_whitelisted(&self, sender_pubkey: &[u8]) -> Result<()> {
         let Ok(key) = <[u8; 32]>::try_from(sender_pubkey) else {
             return Err(Error::Unauthorized);
         };
         let store = self.store.lock().unwrap();
-        match store.node_trust_is_trusted(&key)? {
+        match store.gossip_ingest_sender_is_authorized(&key)? {
             true => Ok(()),
             false => Err(Error::Unauthorized),
         }
@@ -1466,12 +1469,65 @@ mod tests {
         (envelope, pubkey)
     }
 
+    /// Stand-in for a paired peer box whose node key signs gossip.
     fn trust_sender(store: &Arc<Mutex<Store>>, pubkey: &[u8; 32]) {
-        store
-            .lock()
-            .unwrap()
-            .node_trust_add(pubkey, Some("sender-node"), "test")
+        let guard = store.lock().unwrap();
+        guard
+            .gossip_peers_add_or_update("sender-node", 9000, 8003, None)
             .unwrap();
+        guard
+            .node_trust_add(pubkey, Some("sender-node"), "seed")
+            .unwrap();
+    }
+
+    fn enrolled_member_envelope(
+        store: &Arc<Mutex<Store>>,
+        name: &str,
+        content_type: u32,
+    ) -> Envelope {
+        use crate::keystore::MemberKeystore;
+        let mut ks = MemberKeystore::new();
+        ks.generate_member_key().unwrap();
+        ks.add_device_key("phone").unwrap();
+        let device_pk = ks.device_public_key("phone").unwrap();
+        let member_pk = ks.member_public_key().unwrap();
+        let now = now_epoch();
+        let cert = crate::identity::issue_device_certificate(&ks, "phone", now, 0).unwrap();
+        {
+            let guard = store.lock().unwrap();
+            guard.user_register(&member_pk, name).unwrap();
+            guard.device_add(&cert, now).unwrap();
+        }
+        let secret = ks
+            .device_keystore("phone")
+            .unwrap()
+            .get_private_key()
+            .unwrap();
+        let signing = SigningKey::from_keypair_bytes(&secret).unwrap();
+        assert_eq!(signing.verifying_key().to_bytes(), device_pk);
+        let mut envelope = Envelope {
+            header: Some(EnvelopeHeader {
+                version: 1,
+                content_type,
+                schema_version: 1,
+                timestamp: now,
+                sender_pubkey: device_pk.to_vec(),
+                recipients_pubkey: vec![device_pk.to_vec()],
+                group_id: Vec::new(),
+            }),
+            payload_nonce: vec![7u8; 24],
+            ephemeral_pubkey: device_pk.to_vec(),
+            payload_ciphertext: b"ciphertext".to_vec(),
+            keywraps: vec![RecipientKeyWrap {
+                recipient_pubkey: device_pk.to_vec(),
+                key_nonce: vec![3u8; 24],
+                wrapped_key: vec![9u8; 48],
+            }],
+            signature: Vec::new(),
+        };
+        let digest = validation::compute_envelope_signing_digest(&envelope).unwrap();
+        envelope.signature = signing.sign(&digest).to_bytes().to_vec();
+        envelope
     }
 
     fn stored_envelope_count(store: &Arc<Mutex<Store>>) -> usize {
@@ -1658,6 +1714,58 @@ mod tests {
             "expected Unauthorized, got {err}"
         );
         assert_eq!(stored_envelope_count(&store), 0);
+    }
+
+    /// A legacy migrated `gossip_peers` pubkey lands in
+    /// `node_trust` but must not authorize gossip ingest without
+    /// pairing or household enrollment.
+    #[test]
+    fn ingest_refuses_migrated_discovery_peer_pubkey() {
+        let store = test_store();
+        let (envelope, pubkey) = signed_envelope(0x71, 999);
+        {
+            let guard = store.lock().unwrap();
+            guard
+                .connection()
+                .execute(
+                    "INSERT INTO gossip_peers (hostname, gossip_port, api_port, node_pubkey, first_seen, last_seen, tags) VALUES ('discovered', 9000, 0, ?1, 100, 100, NULL)",
+                    rusqlite::params![&pubkey[..]],
+                )
+                .unwrap();
+            assert!(guard.node_trust_is_trusted(&pubkey).unwrap());
+            assert!(!guard.gossip_ingest_sender_is_authorized(&pubkey).unwrap());
+        }
+        let mut service = GossipService::new(0, None, None);
+        let pipeline = service.attach_ingest(store.clone(), test_config(), None);
+        let source: SocketAddr = "127.0.0.1:59990".parse().unwrap();
+        let err = pipeline
+            .ingest_envelope(&envelope, Some(source))
+            .unwrap_err();
+        assert!(matches!(err, Error::Unauthorized));
+        assert_eq!(stored_envelope_count(&store), 0);
+    }
+
+    #[test]
+    fn ingest_accepts_enrolled_household_device_without_explicit_trust_row() {
+        let store = test_store();
+        let envelope = enrolled_member_envelope(&store, "Alice", 999);
+        let mut service = GossipService::new(0, None, None);
+        let pipeline = service.attach_ingest(store.clone(), test_config(), None);
+        let source: SocketAddr = "127.0.0.1:59989".parse().unwrap();
+        pipeline.ingest_envelope(&envelope, Some(source)).unwrap();
+        assert_eq!(stored_envelope_count(&store), 1);
+    }
+
+    #[test]
+    fn ingest_accepts_trusted_paired_peer_node_key() {
+        let store = test_store();
+        let (envelope, node_pk) = signed_envelope(0x72, 999);
+        trust_sender(&store, &node_pk);
+        let mut service = GossipService::new(0, None, None);
+        let pipeline = service.attach_ingest(store.clone(), test_config(), None);
+        let source: SocketAddr = "127.0.0.1:59988".parse().unwrap();
+        pipeline.ingest_envelope(&envelope, Some(source)).unwrap();
+        assert_eq!(stored_envelope_count(&store), 1);
     }
 
     /// A trusted sender whose envelope fails validation is

@@ -3041,6 +3041,43 @@ impl Store {
         Ok(rows.next()?.is_some())
     }
 
+    /// Whether gossip ingest may store or forward a record signed
+    /// by `sender_pubkey`. Mirrors the roster / sender-trust view
+    /// sync uses before device-keyed records are accepted: a
+    /// registered household member, an active enrolled device, a
+    /// roster-merged sender-trust key, or a paired peer *box* node
+    /// with explicit (non-migrated) trust. Rows that exist only
+    /// because legacy `gossip_peers.node_pubkey` was migrated into
+    /// `node_trust` do not authorize ingest.
+    pub fn gossip_ingest_sender_is_authorized(
+        &self,
+        sender_pubkey: &[u8; PUBKEY_SIZE],
+    ) -> Result<bool> {
+        self.gossip_peers_init()?;
+        if self.user_exists(sender_pubkey) {
+            return Ok(true);
+        }
+        if self.member_for_device_pubkey(sender_pubkey)?.is_some() {
+            return Ok(true);
+        }
+        let peers = self.gossip_peers_fetch_all()?;
+        let is_peer_box = peers.iter().any(|p| {
+            p.node_pubkey == *sender_pubkey && p.node_pubkey.iter().any(|b| *b != 0)
+        });
+        if is_peer_box {
+            if let Some(entry) = self.node_trust_get(sender_pubkey)? {
+                return Ok(entry.source != "migrated");
+            }
+            return Ok(false);
+        }
+        for entry in self.roster_sender_trust_list()? {
+            if entry.node_pubkey == *sender_pubkey {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
     /// The trust entry for `node_pubkey`, `Ok(None)` when the
     /// key is not trusted.
     pub fn node_trust_get(
@@ -8857,6 +8894,10 @@ mod tests {
         assert_eq!(entry.source, "migrated");
         assert_eq!(entry.hostname, "legacy");
         assert_eq!(entry.trusted_at, 100);
+        assert!(
+            !store.gossip_ingest_sender_is_authorized(&key).unwrap(),
+            "migrated discovery peer must not authorize gossip ingest"
+        );
     }
 
     /// The Wave 2 smoke scenario at store level (DESIGN.md
