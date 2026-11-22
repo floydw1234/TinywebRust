@@ -467,7 +467,7 @@ pub fn now_unix() -> u64 {
 // ---------------------------------------------------------------------------
 
 /// Wire format version for `GET /sync/roster` snapshots.
-pub const ROSTER_SNAPSHOT_VERSION: u32 = 1;
+pub const ROSTER_SNAPSHOT_VERSION: u32 = 2;
 
 /// The exact bytes a node signs over a roster snapshot body
 /// (everything in the JSON object except `signature`).
@@ -526,7 +526,17 @@ fn roster_user_json(u: &crate::store::RosterUserRow) -> serde_json::Value {
     if let Some(sponsor) = u.fledgling_sponsor_member_pubkey {
         obj["fledgling_sponsor_member_pubkey"] = serde_json::json!(hex_encode(&sponsor));
     }
+    obj["role"] = serde_json::json!(u.role.as_str());
     obj
+}
+
+fn roster_visibility_json(v: &crate::store::VisibilitySettingRow) -> serde_json::Value {
+    serde_json::json!({
+        "child_member_pubkey": hex_encode(&v.child_member_pubkey),
+        "level": v.level.as_str(),
+        "set_by": hex_encode(&v.set_by),
+        "updated_at": v.updated_at,
+    })
 }
 
 fn roster_device_json(d: &crate::store::DeviceEntry) -> serde_json::Value {
@@ -576,11 +586,13 @@ pub fn roster_body_json(
     let devices = store.roster_devices_list()?;
     let trust = store.roster_sender_trust_list()?;
     let parent_links = store.parent_links_list()?;
+    let visibility = store.visibility_settings_list()?;
     let users: Vec<serde_json::Value> = users.iter().map(roster_user_json).collect();
     let devices: Vec<serde_json::Value> = devices.iter().map(roster_device_json).collect();
     let sender_trust: Vec<serde_json::Value> = trust.iter().map(roster_trust_json).collect();
     let parent_links: Vec<serde_json::Value> =
         parent_links.iter().map(roster_parent_link_json).collect();
+    let visibility: Vec<serde_json::Value> = visibility.iter().map(roster_visibility_json).collect();
     Ok(serde_json::json!({
         "version": ROSTER_SNAPSHOT_VERSION,
         "issued_at": issued_at,
@@ -589,6 +601,7 @@ pub fn roster_body_json(
         "devices": devices,
         "sender_trust": sender_trust,
         "parent_links": parent_links,
+        "visibility_settings": visibility,
     }))
 }
 
@@ -628,6 +641,15 @@ fn parse_roster_users(value: &serde_json::Value) -> Option<Vec<crate::store::Ros
         } else {
             None
         };
+        let role = entry
+            .get("role")
+            .and_then(|v| v.as_str())
+            .and_then(crate::store::HouseholdMemberRole::from_db)
+            .unwrap_or(if is_fledgling {
+                crate::store::HouseholdMemberRole::Fledgling
+            } else {
+                crate::store::HouseholdMemberRole::User
+            });
         out.push(crate::store::RosterUserRow {
             pubkey: entry.get("pubkey")?.as_str().and_then(hex_decode_32)?,
             username: entry.get("username")?.as_str()?.to_string(),
@@ -636,6 +658,28 @@ fn parse_roster_users(value: &serde_json::Value) -> Option<Vec<crate::store::Ros
             updated_at: entry.get("updated_at")?.as_u64()?,
             is_fledgling,
             fledgling_sponsor_member_pubkey: fledgling_sponsor,
+            role,
+        });
+    }
+    Some(out)
+}
+
+fn parse_roster_visibility(
+    value: &serde_json::Value,
+) -> Option<Vec<crate::store::VisibilitySettingRow>> {
+    let entries = value.as_array()?;
+    let mut out = Vec::new();
+    for entry in entries {
+        out.push(crate::store::VisibilitySettingRow {
+            child_member_pubkey: entry
+                .get("child_member_pubkey")?
+                .as_str()
+                .and_then(hex_decode_32)?,
+            level: crate::store::VisibilityLevel::from_db(
+                entry.get("level")?.as_str()?,
+            ),
+            set_by: entry.get("set_by")?.as_str().and_then(hex_decode_32)?,
+            updated_at: entry.get("updated_at")?.as_u64()?,
         });
     }
     Some(out)
@@ -738,7 +782,7 @@ pub fn apply_peer_roster_snapshot(
         .get("version")
         .and_then(|v| v.as_u64())
         .ok_or_else(|| "roster snapshot version missing".to_string())?;
-    if version != ROSTER_SNAPSHOT_VERSION as u64 {
+    if version != ROSTER_SNAPSHOT_VERSION as u64 && version != 1 {
         return Err("roster snapshot version unsupported".to_string());
     }
     let issued_at = snapshot
@@ -788,8 +832,21 @@ pub fn apply_peer_roster_snapshot(
             .unwrap_or(&serde_json::Value::Null),
     )
     .unwrap_or_default();
+    let visibility = parse_roster_visibility(
+        snapshot
+            .get("visibility_settings")
+            .unwrap_or(&serde_json::Value::Null),
+    )
+    .unwrap_or_default();
     store
-        .roster_merge(&users, &devices, &trust, &parent_links, now_unix())
+        .roster_merge(
+            &users,
+            &devices,
+            &trust,
+            &parent_links,
+            &visibility,
+            now_unix(),
+        )
         .map_err(|e| format!("roster merge store error: {e:?}"))
 }
 
@@ -2096,7 +2153,10 @@ mod tests {
         wire_paired_peer(&peer, "box-a", &node_pk);
         let report = apply_peer_roster_snapshot(&peer, &snapshot).unwrap();
         assert_eq!(report.parent_links_inserted, 1);
-        assert!(peer.is_household_parent(&parent).unwrap());
+        assert!(
+            !peer.is_household_parent(&parent).unwrap(),
+            "parent links must not grant admin"
+        );
         assert_eq!(peer.parent_links_list().unwrap().len(), 1);
     }
 

@@ -529,6 +529,14 @@ mod tests {
         let parent = make_member(store, "Parent");
         let parent_pk = parent.member_public_key().unwrap();
         store.parent_link_add(&parent_pk, child).unwrap();
+        store
+            .member_role_set(
+                &parent_pk,
+                crate::store::HouseholdMemberRole::SuperUser,
+                None,
+                1_700_000_000,
+            )
+            .unwrap();
         parent
     }
 

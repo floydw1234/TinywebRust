@@ -669,6 +669,10 @@ pub enum Route {
     HouseholdConfig,
     /// `GET|POST|DELETE /family/parent-links` — parent–child links.
     FamilyParentLinks,
+    /// `GET|POST /family/roles` — flat household member roles.
+    FamilyRoles,
+    /// `GET|PUT /family/visibility` — parental visibility per child.
+    FamilyVisibility,
     /// `GET /watch/items` — Watch library listing.
     WatchItems,
     /// `DELETE /watch/items/:id` — remove one library item.
@@ -779,6 +783,8 @@ pub fn route(path: &str) -> Route {
         "/locations" => Route::Locations,
         "/household/config" => Route::HouseholdConfig,
         "/family/parent-links" => Route::FamilyParentLinks,
+        "/family/roles" => Route::FamilyRoles,
+        "/family/visibility" => Route::FamilyVisibility,
         "/watch/items" => Route::WatchItems,
         "/watch/progress" => Route::WatchProgress,
         "/watch/stream-token" => Route::WatchStreamToken,
@@ -894,6 +900,8 @@ fn allowed_methods_for(path: &str) -> &'static str {
         "/locations" => "GET, OPTIONS",
         "/household/config" => "GET, POST, OPTIONS",
         "/family/parent-links" => "GET, POST, DELETE, OPTIONS",
+        "/family/roles" => "GET, POST, OPTIONS",
+        "/family/visibility" => "GET, PUT, OPTIONS",
         "/watch/items" | "/watch/progress" => "GET, OPTIONS",
         _ if path.starts_with("/watch/items/") => "DELETE, OPTIONS",
         "/watch/stream-token" => "POST, OPTIONS",
@@ -1568,6 +1576,16 @@ pub fn handle_request(state: &ApiState, request: &Request) -> Response {
             "GET" => handle_family_parent_links_get(state, request),
             "POST" => handle_family_parent_links_add(state, request),
             "DELETE" => handle_family_parent_links_remove(state, request),
+            _ => Response::json_error(405, "Method Not Allowed"),
+        },
+        Route::FamilyRoles => match request.method.as_str() {
+            "GET" => handle_family_roles_get(state, request),
+            "POST" => handle_family_roles_set(state, request),
+            _ => Response::json_error(405, "Method Not Allowed"),
+        },
+        Route::FamilyVisibility => match request.method.as_str() {
+            "GET" => handle_family_visibility_get(state, request),
+            "PUT" => handle_family_visibility_put(state, request),
             _ => Response::json_error(405, "Method Not Allowed"),
         },
         Route::WatchItems => match request.method.as_str() {
@@ -2484,6 +2502,54 @@ fn parse_fledgling_marker(
     }
 }
 
+/// Optional role on enroll begin/approve: `super_user`, `user`, or
+/// `fledgling` (default `user`). Legacy `is_fledgling` is still accepted.
+fn parse_enroll_member_role(
+    body: &serde_json::Value,
+) -> std::result::Result<crate::store::EnrollMemberRole, &'static str> {
+    use crate::store::{EnrollMemberRole, HouseholdMemberRole};
+    if let Some(text) = body.get("role").and_then(|v| v.as_str()) {
+        return match text {
+            "super_user" => Ok(EnrollMemberRole {
+                role: HouseholdMemberRole::SuperUser,
+                fledgling_sponsor_member_pubkey: None,
+            }),
+            "user" => Ok(EnrollMemberRole {
+                role: HouseholdMemberRole::User,
+                fledgling_sponsor_member_pubkey: None,
+            }),
+            "fledgling" => {
+                let sponsor = json_hex_32(body, "fledgling_sponsor_member_pubkey").ok_or(
+                    "missing or invalid fledgling_sponsor_member_pubkey",
+                )?;
+                Ok(EnrollMemberRole {
+                    role: HouseholdMemberRole::Fledgling,
+                    fledgling_sponsor_member_pubkey: Some(sponsor),
+                })
+            }
+            _ => Err("invalid role"),
+        };
+    }
+  let fledgling_marker = parse_fledgling_marker(body)?;
+    match fledgling_marker {
+        None => Ok(EnrollMemberRole {
+            role: HouseholdMemberRole::User,
+            fledgling_sponsor_member_pubkey: None,
+        }),
+        Some((false, _)) => Ok(EnrollMemberRole {
+            role: HouseholdMemberRole::User,
+            fledgling_sponsor_member_pubkey: None,
+        }),
+        Some((true, sponsor)) => {
+            let sponsor = sponsor.ok_or("missing or invalid fledgling_sponsor_member_pubkey")?;
+            Ok(EnrollMemberRole {
+                role: HouseholdMemberRole::Fledgling,
+                fledgling_sponsor_member_pubkey: Some(sponsor),
+            })
+        }
+    }
+}
+
 fn is_valid_invite_id(s: &str) -> bool {
     s.len() == 32
         && s.bytes()
@@ -2897,6 +2963,16 @@ fn handle_enroll_approve(state: &ApiState, request: &Request) -> Response {
                     return Response::json_error(500, "Internal error");
                 }
             }
+            if !store.member_is_admin(&approver_member).unwrap_or(false) {
+                enroll_reject(
+                    &context,
+                    &format!(
+                        "approver member={} is not a household admin",
+                        enroll_key_prefix(&approver_member)
+                    ),
+                );
+                return Response::json_error(403, "Only an admin may approve enrollment");
+            }
             match store.device_is_trusted(&approver_member, &approver_device, now) {
                 Ok(true) => {}
                 Ok(false) => {
@@ -3012,22 +3088,15 @@ fn handle_enroll_approve(state: &ApiState, request: &Request) -> Response {
         }
     }
 
-    let fledgling_marker = match parse_fledgling_marker(&body) {
+    let enroll_role = match parse_enroll_member_role(&body) {
         Ok(v) => v,
         Err(reason) => {
             enroll_reject(&context, reason);
             return Response::json_error(400, reason);
         }
     };
-    let (is_fledgling, fledgling_sponsor) = match fledgling_marker {
-        Some(markers) => markers,
-        None => (
-            record.is_fledgling,
-            record.fledgling_sponsor_member_pubkey,
-        ),
-    };
-    if is_fledgling {
-        let Some(sponsor) = fledgling_sponsor else {
+    if enroll_role.role == crate::store::HouseholdMemberRole::Fledgling {
+        let Some(sponsor) = enroll_role.fledgling_sponsor_member_pubkey else {
             enroll_reject(&context, "fledgling enrollment requires fledgling_sponsor_member_pubkey");
             return Response::json_error(
                 400,
@@ -3055,7 +3124,7 @@ fn handle_enroll_approve(state: &ApiState, request: &Request) -> Response {
         }
     }
 
-    match store.pairing_complete(&code_hash, &approval, now) {
+    match store.pairing_complete(&code_hash, &approval, enroll_role, now) {
         Ok(crate::store::PairingCompleteOutcome::Completed) => {
             enroll_info(&format!(
                 "approve approved approver={} joiner={} approver_device={} joiner_device={} form={id_form} code_hash={}",
@@ -3484,7 +3553,11 @@ fn handle_setup_founder(state: &ApiState, request: &Request) -> Response {
     }
     // All validation is done before any write, and the writes
     // below are exactly the founding bootstrap's, in its order.
-    if let Err(e) = store.user_register(&member_pubkey, &display_name) {
+    if let Err(e) = store.user_register_with_role(
+        &member_pubkey,
+        &display_name,
+        crate::store::HouseholdMemberRole::Founder,
+    ) {
         setup_reject(&format!("{context}: store error registering founder: {e}"));
         return Response::json_error(500, "Internal error");
     }
@@ -7369,6 +7442,266 @@ fn handle_family_parent_links_remove(state: &ApiState, request: &Request) -> Res
     )
 }
 
+fn family_roles_reject(context: &str, reason: &str) {
+    eprintln!("api family-roles: rejected {context}: {reason}");
+}
+
+/// `GET /family/roles` — every member's assigned role. Any enrolled
+/// member may read.
+fn handle_family_roles_get(state: &ApiState, request: &Request) -> Response {
+    if let Err(r) = authenticate_enrolled(state, request, "roles get") {
+        return r;
+    }
+    let roles = {
+        let store = state.store.lock().unwrap();
+        store.member_roles_list()
+    };
+    match roles {
+        Ok(rows) => {
+            let members: Vec<serde_json::Value> = rows
+                .iter()
+                .map(|(pk, role)| {
+                    json!({
+                        "member_pubkey": hex_encode(pk),
+                        "role": role.as_str(),
+                    })
+                })
+                .collect();
+            Response::json(200, json!({ "members": members }).to_string())
+        }
+        Err(_) => Response::json_error(500, "Store error"),
+    }
+}
+
+/// `POST /family/roles` — change a member's role (device-signed).
+/// Body: `member_pubkey`, `role` (`super_user`|`user`|`fledgling`),
+/// plus `fledgling_sponsor_member_pubkey` when role is `fledgling`.
+fn handle_family_roles_set(state: &ApiState, request: &Request) -> Response {
+    use crate::store::HouseholdMemberRole;
+    let requester = match authenticate_enrolled(state, request, "roles set") {
+        Ok(k) => k,
+        Err(r) => return r,
+    };
+    let Some(body) = json_body(request) else {
+        family_roles_reject("set", "body is not valid JSON");
+        return Response::json_error(400, "Invalid JSON body");
+    };
+    let Some(target) = json_hex_32(&body, "member_pubkey") else {
+        family_roles_reject("set", "missing or invalid member_pubkey");
+        return Response::json_error(400, "Missing or invalid member_pubkey");
+    };
+    let Some(role_text) = body.get("role").and_then(|v| v.as_str()) else {
+        family_roles_reject("set", "missing or invalid role");
+        return Response::json_error(400, "Missing or invalid role");
+    };
+    let Some(new_role) = HouseholdMemberRole::from_db(role_text) else {
+        family_roles_reject("set", "invalid role value");
+        return Response::json_error(400, "Invalid role");
+    };
+    if new_role == HouseholdMemberRole::Founder {
+        family_roles_reject("set", "cannot assign founder role");
+        return Response::json_error(403, "Cannot assign founder role");
+    }
+    if target == requester {
+        family_roles_reject("set", "cannot change own role");
+        return Response::json_error(403, "Cannot change your own role");
+    }
+    let sponsor = json_hex_32(&body, "fledgling_sponsor_member_pubkey");
+    if new_role == HouseholdMemberRole::Fledgling && sponsor.is_none() {
+        family_roles_reject("set", "fledgling requires fledgling_sponsor_member_pubkey");
+        return Response::json_error(400, "Missing fledgling_sponsor_member_pubkey");
+    }
+    if new_role != HouseholdMemberRole::Fledgling && sponsor.is_some() {
+        family_roles_reject("set", "sponsor only valid for fledgling role");
+        return Response::json_error(400, "Sponsor only allowed for fledgling");
+    }
+    let store = state.store.lock().unwrap();
+    if !store.user_exists(&target) {
+        family_roles_reject("set", "target is not enrolled");
+        return Response::json_error(403, "Member not enrolled");
+    }
+  let actor_role = match store.member_role_get(&requester) {
+        Ok(r) => r,
+        Err(_) => return Response::json_error(500, "Store error"),
+    };
+    let target_role = match store.member_role_get(&target) {
+        Ok(r) => r,
+        Err(_) => return Response::json_error(500, "Store error"),
+    };
+    if target_role == HouseholdMemberRole::Founder {
+        family_roles_reject("set", "founder role is immutable");
+        return Response::json_error(403, "Cannot change the founder's role");
+    }
+    let allowed = match actor_role {
+        HouseholdMemberRole::Founder => true,
+        HouseholdMemberRole::SuperUser => {
+            !target_role.is_admin()
+                && matches!(
+                    new_role,
+                    HouseholdMemberRole::User | HouseholdMemberRole::Fledgling
+                )
+        }
+        _ => false,
+    };
+    if !allowed {
+        family_roles_reject(
+            "set",
+            &format!(
+                "actor={} may not set role on target={}",
+                hex_encode(&requester),
+                hex_encode(&target)
+            ),
+        );
+        return Response::json_error(403, "Not permitted to set this role");
+    }
+    if new_role == HouseholdMemberRole::Fledgling {
+        let Some(sponsor) = sponsor else {
+            return Response::json_error(400, "Missing fledgling_sponsor_member_pubkey");
+        };
+        if !store.user_exists(&sponsor) {
+            family_roles_reject("set", "sponsor is not enrolled");
+            return Response::json_error(400, "Sponsor is not enrolled");
+        }
+    }
+    let now = now_epoch();
+    if let Err(e) = store.member_role_set(&target, new_role, sponsor, now) {
+        family_roles_reject("set", &format!("store error: {e}"));
+        return Response::json_error(400, "Could not set role");
+    }
+    Response::json(
+        200,
+        json!({
+            "member_pubkey": hex_encode(&target),
+            "role": new_role.as_str(),
+        })
+        .to_string(),
+    )
+}
+
+fn family_visibility_reject(context: &str, reason: &str) {
+    eprintln!("api family-visibility: rejected {context}: {reason}");
+}
+
+fn parse_visibility_level(body: &serde_json::Value) -> Option<crate::store::VisibilityLevel> {
+    let text = body.get("level")?.as_str()?;
+    Some(match text {
+        "none" => crate::store::VisibilityLevel::None,
+        "recipients_and_times" => crate::store::VisibilityLevel::RecipientsAndTimes,
+        "full" => crate::store::VisibilityLevel::Full,
+        _ => return None,
+    })
+}
+
+/// `PUT /family/visibility` — set a child's visibility level.
+/// Admins only; target must be `user` or `fledgling`.
+fn handle_family_visibility_put(state: &ApiState, request: &Request) -> Response {
+    use crate::store::HouseholdMemberRole;
+    let requester = match authenticate_enrolled(state, request, "visibility put") {
+        Ok(k) => k,
+        Err(r) => return r,
+    };
+    if !state
+        .store
+        .lock()
+        .unwrap()
+        .member_is_admin(&requester)
+        .unwrap_or(false)
+    {
+        family_visibility_reject("put", "requester is not an admin");
+        return Response::json_error(403, "Only an admin may set visibility");
+    }
+    let Some(body) = json_body(request) else {
+        family_visibility_reject("put", "body is not valid JSON");
+        return Response::json_error(400, "Invalid JSON body");
+    };
+    let Some(target) = json_hex_32(&body, "member_pubkey") else {
+        family_visibility_reject("put", "missing or invalid member_pubkey");
+        return Response::json_error(400, "Missing or invalid member_pubkey");
+    };
+    let Some(level) = parse_visibility_level(&body) else {
+        family_visibility_reject("put", "missing or invalid level");
+        return Response::json_error(400, "Missing or invalid level");
+    };
+    let store = state.store.lock().unwrap();
+    let target_role = store.member_role_get(&target).unwrap_or(HouseholdMemberRole::User);
+    if !matches!(
+        target_role,
+        HouseholdMemberRole::User | HouseholdMemberRole::Fledgling
+    ) {
+        family_visibility_reject("put", "visibility target must be user or fledgling");
+        return Response::json_error(403, "Visibility applies only to user or fledgling members");
+    }
+    if !store.user_exists(&target) {
+        family_visibility_reject("put", "target is not enrolled");
+        return Response::json_error(403, "Member not enrolled");
+    }
+    let now = now_epoch();
+    if store.visibility_set(&target, level, &requester, now).is_err() {
+        return Response::json_error(500, "Store error");
+    }
+    Response::json(
+        200,
+        json!({
+            "member_pubkey": hex_encode(&target),
+            "level": level.as_str(),
+        })
+        .to_string(),
+    )
+}
+
+/// `GET /family/visibility` — admins read all; a member may read
+/// their own row via `?member=<hex>`.
+fn handle_family_visibility_get(state: &ApiState, request: &Request) -> Response {
+    let requester = match authenticate_enrolled(state, request, "visibility get") {
+        Ok(k) => k,
+        Err(r) => return r,
+    };
+    let store = state.store.lock().unwrap();
+    let is_admin = store.member_is_admin(&requester).unwrap_or(false);
+    if let Some(hex) = request.query_var("member") {
+        let Some(target) = hex_decode(&hex)
+            .filter(|b| b.len() == PUBKEY_SIZE)
+            .and_then(|b| <[u8; PUBKEY_SIZE]>::try_from(b.as_slice()).ok())
+        else {
+            family_visibility_reject("get", "invalid member query");
+            return Response::json_error(400, "Invalid member");
+        };
+        if !is_admin && target != requester {
+            family_visibility_reject("get", "non-admin cannot read another member's visibility");
+            return Response::json_error(403, "Forbidden");
+        }
+        let level = store.visibility_get(&target).unwrap_or(crate::store::VisibilityLevel::None);
+        return Response::json(
+            200,
+            json!({
+                "member_pubkey": hex_encode(&target),
+                "level": level.as_str(),
+            })
+            .to_string(),
+        );
+    }
+    if !is_admin {
+        family_visibility_reject("get", "non-admin cannot list all visibility settings");
+        return Response::json_error(403, "Only an admin may list all visibility settings");
+    }
+    let rows = match store.visibility_settings_list() {
+        Ok(v) => v,
+        Err(_) => return Response::json_error(500, "Store error"),
+    };
+    let settings: Vec<serde_json::Value> = rows
+        .iter()
+        .map(|row| {
+            json!({
+                "member_pubkey": hex_encode(&row.child_member_pubkey),
+                "level": row.level.as_str(),
+                "set_by": hex_encode(&row.set_by),
+                "updated_at": row.updated_at,
+            })
+        })
+        .collect();
+    Response::json(200, json!({ "visibility": settings }).to_string())
+}
+
 /// `GET /household/config` — `{"enabled_apps": [...]}`:
 /// the family's enabled Apps. Any enrolled member may read
 /// it. The phone apps treat a failure/404 as "show all Apps
@@ -8858,7 +9191,13 @@ mod tests {
     /// enrolled, recovery key recorded at setup.
     fn seed_founder(state: &ApiState, founder: &TestIdentity, recovery_pk: &[u8; 32], now: u64) {
         let store = state.store.lock().unwrap();
-        store.user_register(&founder.member_pk, "Founder").unwrap();
+        store
+            .user_register_with_role(
+                &founder.member_pk,
+                "Founder",
+                crate::store::HouseholdMemberRole::Founder,
+            )
+            .unwrap();
         store.device_add(&founder.cert, now).unwrap();
         store
             .recovery_approver_add(recovery_pk, "backup card", now)
@@ -14697,6 +15036,284 @@ mod tests {
     }
 
     #[test]
+    fn flat_roles_enroll_super_user_passes_admin_gate() {
+        let (state, founder, _recovery) = founder_and_state();
+        let newcomer = make_identity(21, 22, "phone", now_epoch());
+        let (status, begin) = enroll_begin(&state, &newcomer, "Super");
+        assert_eq!(status, 200);
+        let code = begin["code"].as_str().unwrap();
+        let (mint_status, mint) = mint_presence_challenge(&state, &founder, code);
+        assert_eq!(mint_status, 200);
+        let nonce = mint["nonce"].as_str().unwrap();
+        let presence_sig = presence_signature(&newcomer, nonce, code, &founder);
+        let timestamp = now_epoch();
+        let cert_hash: [u8; 32] = Sha256::digest(newcomer.cert.encode_to_vec()).into();
+        let digest = crate::identity::enrollment_approval_digest(
+            &newcomer.member_pk,
+            &newcomer.device_pk,
+            &cert_hash,
+            timestamp,
+        );
+        let signature = founder.device.sign(&digest).to_bytes();
+        let resp = approve_with_body(
+            &state,
+            json!({
+                "code": code,
+                "timestamp": timestamp,
+                "signature": hex_encode(&signature),
+                "approver_member_pubkey": hex_encode(&founder.member_pk),
+                "approver_device_pubkey": hex_encode(&founder.device_pk),
+                "presence_nonce": nonce,
+                "presence_signature": presence_sig,
+                "role": "super_user",
+            }),
+        );
+        assert_eq!(resp.status, 200, "{}", String::from_utf8_lossy(&resp.body));
+        assert!(
+            state
+                .store
+                .lock()
+                .unwrap()
+                .member_is_admin(&newcomer.member_pk)
+                .unwrap()
+        );
+    }
+
+    #[test]
+    fn flat_roles_change_rules_founder_super_self() {
+        let state = empty_state();
+        let founder = group_test_member(&state, "Founder");
+        let victim = group_test_member(&state, "Victim");
+        let super_u = group_test_member(&state, "Super");
+        {
+            let store = state.store.lock().unwrap();
+            store
+                .member_role_set(
+                    &super_u.member_pk,
+                    crate::store::HouseholdMemberRole::SuperUser,
+                    None,
+                    now_epoch(),
+                )
+                .unwrap();
+        }
+        let role_path = "/family/roles";
+        let set_role = |actor: &GroupTestMember, target: &[u8; 32], role: &str| {
+            handle_request(
+                &state,
+                &signed_json(
+                    actor,
+                    "POST",
+                    role_path,
+                    json!({
+                        "member_pubkey": hex_encode(target),
+                        "role": role,
+                    }),
+                ),
+            )
+        };
+        // Super cannot change an admin (founder).
+        let resp = set_role(&super_u, &founder.member_pk, "user");
+        assert_eq!(resp.status, 403);
+        // Founder is immutable even for founder.
+        let resp = set_role(&founder, &founder.member_pk, "user");
+        assert_eq!(resp.status, 403);
+        // No self-change.
+        let resp = set_role(&founder, &founder.member_pk, "super_user");
+        assert_eq!(resp.status, 403);
+        let resp = set_role(&super_u, &super_u.member_pk, "user");
+        assert_eq!(resp.status, 403);
+        // Founder may demote/promote others (not founder).
+        assert_eq!(set_role(&founder, &victim.member_pk, "fledgling").status, 400);
+        let sponsor = super_u.member_pk;
+        let resp = handle_request(
+            &state,
+            &signed_json(
+                &founder,
+                "POST",
+                role_path,
+                json!({
+                    "member_pubkey": hex_encode(&victim.member_pk),
+                    "role": "fledgling",
+                    "fledgling_sponsor_member_pubkey": hex_encode(&sponsor),
+                }),
+            ),
+        );
+        assert_eq!(resp.status, 200);
+        assert_eq!(
+            state
+                .store
+                .lock()
+                .unwrap()
+                .member_role_get(&victim.member_pk)
+                .unwrap(),
+            crate::store::HouseholdMemberRole::Fledgling
+        );
+    }
+
+    #[test]
+    fn flat_roles_visibility_gates_and_self_read() {
+        let state = empty_state();
+        let founder = group_test_member(&state, "Founder");
+        let kid = group_test_member(&state, "Kid");
+        let stranger = group_test_member(&state, "Stranger");
+        let put = |actor: &GroupTestMember, target: &[u8; 32], level: &str| {
+            handle_request(
+                &state,
+                &signed_json(
+                    actor,
+                    "PUT",
+                    "/family/visibility",
+                    json!({
+                        "member_pubkey": hex_encode(target),
+                        "level": level,
+                    }),
+                ),
+            )
+        };
+        assert_eq!(put(&stranger, &kid.member_pk, "full").status, 403);
+        assert_eq!(put(&founder, &founder.member_pk, "full").status, 403);
+        assert_eq!(put(&founder, &kid.member_pk, "full").status, 200);
+        let resp = handle_request(
+            &state,
+            &signed_get(&kid, "/family/visibility", &format!("member={}", hex_encode(&kid.member_pk))),
+        );
+        assert_eq!(resp.status, 200);
+        let v: serde_json::Value = serde_json::from_slice(&resp.body).unwrap();
+        assert_eq!(v["level"], "full");
+        assert_eq!(
+            handle_request(
+                &state,
+                &signed_get(
+                    &stranger,
+                    "/family/visibility",
+                    &format!("member={}", hex_encode(&kid.member_pk))
+                )
+            )
+            .status,
+            403
+        );
+    }
+
+    #[test]
+    fn flat_roles_roster_merge_carries_roles_and_visibility() {
+        use ed25519_dalek::SigningKey;
+
+        let node = SigningKey::from_bytes(&[0xE2; 32]);
+        let node_pk = node.verifying_key().to_bytes();
+        let state = empty_state();
+        let founder = group_test_member(&state, "Founder");
+        let kid = group_test_member(&state, "Kid");
+        {
+            let store = state.store.lock().unwrap();
+            store
+                .visibility_set(
+                    &kid.member_pk,
+                    crate::store::VisibilityLevel::RecipientsAndTimes,
+                    &founder.member_pk,
+                    1_800_000_000,
+                )
+                .unwrap();
+            store
+                .member_role_set(
+                    &kid.member_pk,
+                    crate::store::HouseholdMemberRole::Fledgling,
+                    Some(founder.member_pk),
+                    1_800_000_010,
+                )
+                .unwrap();
+        }
+        let snapshot = {
+            let store = state.store.lock().unwrap();
+            crate::sync::roster_snapshot_response_json(&store, &node_pk, &node, 1_800_000_020)
+                .unwrap()
+        };
+        assert_eq!(snapshot["version"], 2);
+        let users = snapshot["users"].as_array().unwrap();
+        let kid_json = users
+            .iter()
+            .find(|u| u["pubkey"].as_str() == Some(&hex_encode(&kid.member_pk)))
+            .unwrap();
+        assert_eq!(kid_json["role"], "fledgling");
+        assert!(snapshot["visibility_settings"].as_array().unwrap().len() >= 1);
+
+        let peer = Store::open_in_memory().unwrap();
+        peer.init_schema().unwrap();
+        let local_founder = [0xF0u8; 32];
+        peer.user_register_with_role(
+            &local_founder,
+            "PeerFounder",
+            crate::store::HouseholdMemberRole::Founder,
+        )
+        .unwrap();
+        peer.gossip_peers_add_or_update("peer-a", 9000, 9443, None)
+            .unwrap();
+        peer.node_trust_add(&node_pk, Some("peer-a"), "seed")
+            .unwrap();
+        let report = crate::sync::apply_peer_roster_snapshot(&peer, &snapshot).unwrap();
+        assert!(report.users_inserted + report.users_updated >= 1);
+        assert!(report.visibility_inserted + report.visibility_updated >= 1);
+        assert_eq!(
+            peer.member_role_get(&kid.member_pk).unwrap(),
+            crate::store::HouseholdMemberRole::Fledgling
+        );
+        assert_eq!(
+            peer.visibility_get(&kid.member_pk).unwrap(),
+            crate::store::VisibilityLevel::RecipientsAndTimes
+        );
+    }
+
+    #[test]
+    fn flat_roles_parent_link_alone_grants_no_admin_gate() {
+        let state = empty_state();
+        let founder = group_test_member(&state, "Founder");
+        let adult = group_test_member(&state, "Adult");
+        let kid = group_test_member(&state, "Kid");
+        {
+            let store = state.store.lock().unwrap();
+            store
+                .parent_link_add(&adult.member_pk, &kid.member_pk)
+                .unwrap();
+        }
+        assert!(
+            !state
+                .store
+                .lock()
+                .unwrap()
+                .member_is_admin(&adult.member_pk)
+                .unwrap()
+        );
+        let resp = handle_request(
+            &state,
+            &signed_json(
+                &adult,
+                "POST",
+                "/family/parent-links",
+                json!({
+                    "parent_member_pubkey": hex_encode(&adult.member_pk),
+                    "child_member_pubkey": hex_encode(&kid.member_pk),
+                }),
+            ),
+        );
+        assert_eq!(resp.status, 403);
+        assert_eq!(
+            handle_request(
+                &state,
+                &signed_json(
+                    &founder,
+                    "POST",
+                    "/family/parent-links",
+                    json!({
+                        "parent_member_pubkey": hex_encode(&adult.member_pk),
+                        "child_member_pubkey": hex_encode(&kid.member_pk),
+                    }),
+                )
+            )
+            .status,
+            200
+        );
+    }
+
+    #[test]
     fn family_parent_links_crud_parent_gate_roster() {
         use ed25519_dalek::SigningKey;
 
@@ -14737,12 +15354,13 @@ mod tests {
         );
         assert_eq!(resp.status, 200, "founder link: {}", String::from_utf8_lossy(&resp.body));
         assert!(
-            state
+            !state
                 .store
                 .lock()
                 .unwrap()
                 .is_household_parent(&adult.member_pk)
-                .unwrap()
+                .unwrap(),
+            "parent link alone must not grant admin"
         );
 
         // Idempotent re-add.
@@ -14781,12 +15399,12 @@ mod tests {
             json!(hex_encode(&kid.member_pk))
         );
 
-        // Remove + no-op remove succeed for parents.
+        // Non-admin cannot remove links.
         let resp = handle_request(
             &state,
             &signed_json(&adult, "DELETE", path, link_body(&adult.member_pk, &kid.member_pk)),
         );
-        assert_eq!(resp.status, 200);
+        assert_eq!(resp.status, 403, "adult delete: {}", String::from_utf8_lossy(&resp.body));
         let resp = handle_request(
             &state,
             &signed_json(&founder, "DELETE", path, link_body(&adult.member_pk, &kid.member_pk)),
@@ -14827,7 +15445,10 @@ mod tests {
         peer.node_trust_add(&node_pk, Some("peer-a"), "seed")
             .unwrap();
         crate::sync::apply_peer_roster_snapshot(&peer, &snapshot).unwrap();
-        assert!(peer.is_household_parent(&adult.member_pk).unwrap());
+        assert!(
+            !peer.is_household_parent(&adult.member_pk).unwrap(),
+            "replicated parent link must not grant admin on peer"
+        );
         assert!(
             peer.parent_links_list()
                 .unwrap()
