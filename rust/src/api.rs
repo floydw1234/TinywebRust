@@ -121,6 +121,9 @@ pub enum RequestAuthResult {
     FutureTimestamp,
     /// C `REQUEST_AUTH_ERROR`.
     Error,
+    /// The same authenticated request was presented again within
+    /// the timestamp window (replay cache).
+    ReplayDetected,
 }
 
 impl RequestAuthResult {
@@ -136,15 +139,14 @@ impl RequestAuthResult {
             RequestAuthResult::ExpiredTimestamp => "Request timestamp expired",
             RequestAuthResult::FutureTimestamp => "Request timestamp too far in future",
             RequestAuthResult::Error => "Authentication error",
+            RequestAuthResult::ReplayDetected => "Replayed request",
         }
     }
 }
 
-/// The request signing digest (C `compute_request_digest`):
-/// `SHA256("TWREQUEST\0" || method || uri || query || timestamp || pubkey32)`.
-/// `query` is the raw query string without `?` (empty when absent),
-/// `timestamp` is the literal `X-Timestamp` header value.
-pub fn compute_request_digest(
+/// Legacy TWREQUEST digest (no body binding). Accepted only from
+/// enrolled members during the transition to body-bound signing.
+pub fn compute_request_digest_legacy(
     method: &str,
     uri: &str,
     query: &str,
@@ -155,10 +157,88 @@ pub fn compute_request_digest(
     hasher.update(b"TWREQUEST\0");
     hasher.update(method.as_bytes());
     hasher.update(uri.as_bytes());
-    hasher.update(query.as_bytes());
+    if !query.is_empty() {
+        hasher.update(query.as_bytes());
+    }
     hasher.update(timestamp.as_bytes());
     hasher.update(pubkey);
     hasher.finalize().into()
+}
+
+/// The request signing digest (current clients):
+/// `SHA256("TWREQUEST\0" || method || uri || query? || timestamp || pubkey32 || SHA256(body))`.
+/// `query` is included only when non-empty (C `hm->query.len > 0`).
+/// `timestamp` is the literal `X-Timestamp` header value.
+pub fn compute_request_digest(
+    method: &str,
+    uri: &str,
+    query: &str,
+    timestamp: &str,
+    pubkey: &[u8; 32],
+    body: &[u8],
+) -> [u8; 32] {
+    let mut hasher = Sha256::new();
+    hasher.update(b"TWREQUEST\0");
+    hasher.update(method.as_bytes());
+    hasher.update(uri.as_bytes());
+    if !query.is_empty() {
+        hasher.update(query.as_bytes());
+    }
+    hasher.update(timestamp.as_bytes());
+    hasher.update(pubkey);
+    let body_hash: [u8; 32] = Sha256::digest(body).into();
+    hasher.update(body_hash);
+    hasher.finalize().into()
+}
+
+/// In-memory replay cache for signed HTTP requests. The same
+/// `(device_pubkey, timestamp, signature)` seen twice while the
+/// timestamp is still inside [`REQUEST_TIMESTAMP_WINDOW`] is
+/// refused.
+#[derive(Debug)]
+pub struct RequestReplayCache {
+    inner: Mutex<HashMap<RequestReplayKey, ()>>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+struct RequestReplayKey {
+    device: [u8; 32],
+    timestamp: u64,
+    signature: [u8; 64],
+}
+
+impl RequestReplayCache {
+    pub fn new() -> Self {
+        RequestReplayCache {
+            inner: Mutex::new(HashMap::new()),
+        }
+    }
+
+    /// Record a successful auth and return `true` when this triple
+    /// was already seen inside the replay window.
+    pub fn note_success(
+        &self,
+        device: &[u8; 32],
+        timestamp: u64,
+        signature: &[u8; 64],
+        now: u64,
+    ) -> bool {
+        let key = RequestReplayKey {
+            device: *device,
+            timestamp,
+            signature: *signature,
+        };
+        let mut guard = self.inner.lock().unwrap();
+        guard.retain(|k, _| {
+            k.timestamp >= now.saturating_sub(REQUEST_TIMESTAMP_WINDOW)
+                && k.timestamp <= now.saturating_add(REQUEST_FUTURE_SKEW)
+        });
+        if guard.contains_key(&key) {
+            return true;
+        }
+        guard.insert(key, ());
+        false
+    }
 }
 
 /// C `strtoull` for the timestamp header: leading digits, 0 when
@@ -179,8 +259,9 @@ fn parse_timestamp(value: &str) -> u64 {
 pub fn validate_request_auth(
     request: &Request,
     store: &Store,
+    replay: &RequestReplayCache,
 ) -> Result<[u8; PUBKEY_SIZE], RequestAuthResult> {
-    validate_request_auth_at(request, store, now_epoch())
+    validate_request_auth_at(request, store, replay, now_epoch())
 }
 
 /// [`validate_request_auth`] as of `now` (deterministic core for
@@ -193,6 +274,7 @@ pub fn validate_request_auth(
 pub fn validate_request_auth_at(
     request: &Request,
     store: &Store,
+    replay: &RequestReplayCache,
     now: u64,
 ) -> Result<[u8; PUBKEY_SIZE], RequestAuthResult> {
     // 1. Public key header.
@@ -227,17 +309,53 @@ pub fn validate_request_auth_at(
         Some(s) if s.len() == 64 => s,
         _ => return Err(RequestAuthResult::InvalidSignature),
     };
+    let signature: [u8; 64] = signature.try_into().unwrap();
 
-    // 4+5. Digest and Ed25519 verification.
+    // 4+5. Digest and Ed25519 verification (body-bound, with legacy
+    // fallback for enrolled members during the transition).
     let digest = compute_request_digest(
         &request.method,
         &request.path,
         &request.query,
         &timestamp_str,
         &pubkey,
+        &request.body,
     );
-    if !validation::verify_signature(&signature, &digest, &pubkey) {
+    let mut signature_ok =
+        validation::verify_signature(&signature, &digest, &pubkey);
+    if !signature_ok {
+        let enrolled = store.user_exists(&pubkey)
+            && store
+                .device_list(&pubkey)
+                .map(|devices| !devices.is_empty())
+                .unwrap_or(false);
+        if enrolled {
+            let legacy = compute_request_digest_legacy(
+                &request.method,
+                &request.path,
+                &request.query,
+                &timestamp_str,
+                &pubkey,
+            );
+            signature_ok = validation::verify_signature(&signature, &legacy, &pubkey);
+            if signature_ok {
+                eprintln!(
+                    "request_auth: accepted legacy TWREQUEST signature (no body bind) from enrolled member {}",
+                    hex_encode(&pubkey)
+                );
+            }
+        }
+    }
+    if !signature_ok {
         return Err(RequestAuthResult::InvalidSignature);
+    }
+
+    if replay.note_success(&pubkey, timestamp, &signature, now) {
+        eprintln!(
+            "request_auth: rejected replayed TWREQUEST from {}",
+            hex_encode(&pubkey)
+        );
+        return Err(RequestAuthResult::ReplayDetected);
     }
 
     // 6. The user must be registered.
@@ -818,6 +936,8 @@ pub struct ApiState {
     pub node_api_port: u16,
     /// This box's node Ed25519 public key (pair-status peer info).
     pub node_pubkey: Option<[u8; PUBKEY_SIZE]>,
+    /// Short-lived replay cache for TWREQUEST-authenticated HTTP.
+    pub request_replay_cache: Arc<RequestReplayCache>,
 }
 
 impl ApiState {
@@ -837,6 +957,7 @@ impl ApiState {
             node_address: String::new(),
             node_api_port: 0,
             node_pubkey: None,
+            request_replay_cache: Arc::new(RequestReplayCache::new()),
         }
     }
 
@@ -858,6 +979,7 @@ impl ApiState {
             node_address: String::new(),
             node_api_port: 0,
             node_pubkey: None,
+            request_replay_cache: Arc::new(RequestReplayCache::new()),
         }
     }
 
@@ -1446,7 +1568,7 @@ fn authenticate(
     request: &Request,
 ) -> Result<[u8; PUBKEY_SIZE], Response> {
     let store = state.store.lock().unwrap();
-    validate_request_auth(request, &store)
+    validate_request_auth_at(request, &store, &state.request_replay_cache, now_epoch())
         .map_err(|e| Response::json_error(401, e.error_string()))
 }
 
@@ -2361,7 +2483,12 @@ fn handle_enroll_begin(state: &ApiState, request: &Request) -> Response {
 fn handle_enroll_presence_challenge(state: &ApiState, request: &Request) -> Response {
     let now = now_epoch();
     let store = state.store.lock().unwrap();
-    let requester = match validate_request_auth(request, &store) {
+    let requester = match validate_request_auth_at(
+        request,
+        &store,
+        &state.request_replay_cache,
+        now,
+    ) {
         Ok(k) => k,
         Err(e) => {
             enroll_reject(
@@ -2905,8 +3032,14 @@ fn pending_entry(record: &PairingRecord) -> Result<serde_json::Value, String> {
 /// `?invite_id=...` (32 lowercase hex) filters the list to
 /// entries carrying that invite; a malformed one is a 400.
 fn handle_enroll_pending(state: &ApiState, request: &Request) -> Response {
+    let now = now_epoch();
     let store = state.store.lock().unwrap();
-    let requester = match validate_request_auth(request, &store) {
+    let requester = match validate_request_auth_at(
+        request,
+        &store,
+        &state.request_replay_cache,
+        now,
+    ) {
         Ok(k) => k,
         Err(e) => {
             enroll_reject("pending", &format!("unauthenticated lookup: {}", e.error_string()));
@@ -3639,8 +3772,14 @@ fn handle_list_devices(state: &ApiState, request: &Request) -> Response {
 /// guessing. Unauthenticated and not-enrolled requesters are
 /// refused and logged.
 fn handle_household_devices(state: &ApiState, request: &Request) -> Response {
+    let now = now_epoch();
     let store = state.store.lock().unwrap();
-    let requester = match validate_request_auth(request, &store) {
+    let requester = match validate_request_auth_at(
+        request,
+        &store,
+        &state.request_replay_cache,
+        now,
+    ) {
         Ok(k) => k,
         Err(e) => {
             devices_reject(
@@ -7655,6 +7794,7 @@ mod tests {
     use ed25519_dalek::{Signer, SigningKey};
 
     fn test_state() -> (ApiState, [u8; 32], SigningKey) {
+        reset_test_sign_timestamp_counter();
         let store = Store::open_in_memory().unwrap();
         store.init_schema().unwrap();
         let signing = SigningKey::from_bytes(&[7u8; 32]);
@@ -7679,6 +7819,28 @@ mod tests {
         (state, pubkey, signing)
     }
 
+    thread_local! {
+        static TEST_AUTH_TS_BUMP: std::cell::Cell<u64> = std::cell::Cell::new(0);
+    }
+
+    fn reset_test_sign_timestamp_counter() {
+        TEST_AUTH_TS_BUMP.with(|n| n.set(0));
+    }
+
+    fn test_sign_timestamp(timestamp: u64) -> u64 {
+        let wall = now_epoch();
+        if timestamp < wall.saturating_sub(REQUEST_TIMESTAMP_WINDOW)
+            || timestamp > wall.saturating_add(REQUEST_FUTURE_SKEW)
+        {
+            return timestamp;
+        }
+        TEST_AUTH_TS_BUMP.with(|n| {
+            let bump = n.get();
+            n.set(bump + 1);
+            timestamp.saturating_add(bump)
+        })
+    }
+
     fn signed_request(
         signing: &SigningKey,
         pubkey: &[u8; 32],
@@ -7687,12 +7849,26 @@ mod tests {
         query: &str,
         timestamp: u64,
     ) -> Request {
+        signed_request_with_body(signing, pubkey, method, path, query, timestamp, &[])
+    }
+
+    fn signed_request_with_body(
+        signing: &SigningKey,
+        pubkey: &[u8; 32],
+        method: &str,
+        path: &str,
+        query: &str,
+        timestamp: u64,
+        body: &[u8],
+    ) -> Request {
+        let timestamp = test_sign_timestamp(timestamp);
         let digest = compute_request_digest(
             method,
             path,
             query,
             &timestamp.to_string(),
             pubkey,
+            body,
         );
         let signature = signing.sign(&digest).to_bytes();
         let mut headers = HashMap::new();
@@ -7704,8 +7880,25 @@ mod tests {
             path: path.to_string(),
             query: query.to_string(),
             headers,
-            body: Vec::new(),
+            body: body.to_vec(),
         }
+    }
+
+    fn insert_test_device(
+        store: &Store,
+        member: &[u8; 32],
+        device: &[u8; 32],
+        member_signing: &SigningKey,
+    ) {
+        let now = now_epoch();
+        let mut ks = crate::keystore::Keystore::new();
+        let mut secret = [0u8; 64];
+        secret[..32].copy_from_slice(&member_signing.to_bytes());
+        secret[32..].copy_from_slice(member);
+        ks.load_raw_ed25519_keypair(&secret).unwrap();
+        let cert = crate::identity::create_device_certificate(&ks, device, "phone", now, 0)
+            .unwrap();
+        store.device_add(&cert, now).unwrap();
     }
 
     fn bare_request(method: &str, path: &str) -> Request {
@@ -7720,8 +7913,9 @@ mod tests {
 
     #[test]
     fn request_digest_matches_manual_sha256() {
-        // Independent recomputation of the C digest layout.
         let pubkey = [3u8; 32];
+        let body = b"payload";
+        let body_hash: [u8; 32] = Sha256::digest(body).into();
         let mut hasher = Sha256::new();
         hasher.update(b"TWREQUEST\0");
         hasher.update(b"GET");
@@ -7729,6 +7923,7 @@ mod tests {
         hasher.update(b"user=ab");
         hasher.update(b"1700000000");
         hasher.update(pubkey);
+        hasher.update(body_hash);
         let expected: [u8; 32] = hasher.finalize().into();
         assert_eq!(
             compute_request_digest(
@@ -7736,7 +7931,8 @@ mod tests {
                 "/messages/recent",
                 "user=ab",
                 "1700000000",
-                &pubkey
+                &pubkey,
+                body,
             ),
             expected
         );
@@ -7755,7 +7951,10 @@ mod tests {
             now,
         );
         let store = state.store.lock().unwrap();
-        assert_eq!(validate_request_auth_at(&req, &store, now), Ok(pubkey));
+        assert_eq!(
+            validate_request_auth_at(&req, &store, &state.request_replay_cache, now),
+            Ok(pubkey)
+        );
     }
 
     #[test]
@@ -7765,15 +7964,18 @@ mod tests {
         let store = state.store.lock().unwrap();
         let stale = signed_request(&signing, &pubkey, "GET", "/health", "", now - 301);
         assert_eq!(
-            validate_request_auth_at(&stale, &store, now),
+            validate_request_auth_at(&stale, &store, &state.request_replay_cache, now),
             Err(RequestAuthResult::ExpiredTimestamp)
         );
         // Boundary: exactly 300s old is still inside the window.
         let edge = signed_request(&signing, &pubkey, "GET", "/health", "", now - 300);
-        assert_eq!(validate_request_auth_at(&edge, &store, now), Ok(pubkey));
+        assert_eq!(
+            validate_request_auth_at(&edge, &store, &state.request_replay_cache, now),
+            Ok(pubkey)
+        );
         let future = signed_request(&signing, &pubkey, "GET", "/health", "", now + 61);
         assert_eq!(
-            validate_request_auth_at(&future, &store, now),
+            validate_request_auth_at(&future, &store, &state.request_replay_cache, now),
             Err(RequestAuthResult::FutureTimestamp)
         );
     }
@@ -7787,15 +7989,94 @@ mod tests {
         let mut req = signed_request(&signing, &pubkey, "GET", "/messages/recent", "", now);
         req.path = "/messages/conversations".to_string();
         assert_eq!(
-            validate_request_auth_at(&req, &store, now),
+            validate_request_auth_at(&req, &store, &state.request_replay_cache, now),
             Err(RequestAuthResult::InvalidSignature)
         );
         // Query is part of the digest too.
         let mut req = signed_request(&signing, &pubkey, "GET", "/messages/recent", "user=aa", now);
         req.query = "user=bb".to_string();
         assert_eq!(
-            validate_request_auth_at(&req, &store, now),
+            validate_request_auth_at(&req, &store, &state.request_replay_cache, now),
             Err(RequestAuthResult::InvalidSignature)
+        );
+    }
+
+    #[test]
+    fn tampered_request_body_rejected() {
+        let (state, pubkey, signing) = test_state();
+        let now = 1_700_000_000;
+        let store = state.store.lock().unwrap();
+        let body = b"original";
+        let req = signed_request_with_body(
+            &signing,
+            &pubkey,
+            "POST",
+            "/messages/submit",
+            "",
+            now,
+            body,
+        );
+        let mut tampered = req.clone();
+        tampered.body = b"tampered".to_vec();
+        assert_eq!(
+            validate_request_auth_at(
+                &tampered,
+                &store,
+                &state.request_replay_cache,
+                now,
+            ),
+            Err(RequestAuthResult::InvalidSignature)
+        );
+        assert_eq!(
+            validate_request_auth_at(&req, &store, &state.request_replay_cache, now),
+            Ok(pubkey)
+        );
+    }
+
+    #[test]
+    fn replayed_signed_request_rejected() {
+        let (state, pubkey, signing) = test_state();
+        let now = 1_700_000_000;
+        let store = state.store.lock().unwrap();
+        let req = signed_request(&signing, &pubkey, "GET", "/health", "", now);
+        assert_eq!(
+            validate_request_auth_at(&req, &store, &state.request_replay_cache, now),
+            Ok(pubkey)
+        );
+        assert_eq!(
+            validate_request_auth_at(&req, &store, &state.request_replay_cache, now),
+            Err(RequestAuthResult::ReplayDetected)
+        );
+    }
+
+    #[test]
+    fn legacy_twrequest_signature_for_enrolled_member() {
+        let (state, pubkey, signing) = test_state();
+        let now = 1_700_000_000;
+        let device = SigningKey::from_bytes(&[5u8; 32])
+            .verifying_key()
+            .to_bytes();
+        {
+            let store = state.store.lock().unwrap();
+            insert_test_device(&store, &pubkey, &device, &signing);
+        }
+        let digest = compute_request_digest_legacy("GET", "/health", "", &now.to_string(), &pubkey);
+        let signature = signing.sign(&digest).to_bytes();
+        let mut headers = HashMap::new();
+        headers.insert("x-user-pubkey".to_string(), hex_encode(&pubkey));
+        headers.insert("x-signature".to_string(), hex_encode(&signature));
+        headers.insert("x-timestamp".to_string(), now.to_string());
+        let req = Request {
+            method: "GET".into(),
+            path: "/health".into(),
+            query: String::new(),
+            headers,
+            body: b"not-covered-by-legacy".to_vec(),
+        };
+        let store = state.store.lock().unwrap();
+        assert_eq!(
+            validate_request_auth_at(&req, &store, &state.request_replay_cache, now),
+            Ok(pubkey)
         );
     }
 
@@ -7806,13 +8087,13 @@ mod tests {
         let store = state.store.lock().unwrap();
         let bare = bare_request("GET", "/messages/recent");
         assert_eq!(
-            validate_request_auth_at(&bare, &store, now),
+            validate_request_auth_at(&bare, &store, &state.request_replay_cache, now),
             Err(RequestAuthResult::MissingPubkey)
         );
         let mut no_sig = signed_request(&signing, &pubkey, "GET", "/x", "", now);
         no_sig.headers.remove("x-signature");
         assert_eq!(
-            validate_request_auth_at(&no_sig, &store, now),
+            validate_request_auth_at(&no_sig, &store, &state.request_replay_cache, now),
             Err(RequestAuthResult::MissingSignature)
         );
         let mut bad_pk = signed_request(&signing, &pubkey, "GET", "/x", "", now);
@@ -7820,7 +8101,7 @@ mod tests {
             .headers
             .insert("x-user-pubkey".to_string(), "zzzz".to_string());
         assert_eq!(
-            validate_request_auth_at(&bad_pk, &store, now),
+            validate_request_auth_at(&bad_pk, &store, &state.request_replay_cache, now),
             Err(RequestAuthResult::InvalidPubkey)
         );
         // A correctly self-signed request from an unknown key.
@@ -7828,7 +8109,7 @@ mod tests {
         let stranger_pk = stranger.verifying_key().to_bytes();
         let req = signed_request(&stranger, &stranger_pk, "GET", "/x", "", now);
         assert_eq!(
-            validate_request_auth_at(&req, &store, now),
+            validate_request_auth_at(&req, &store, &state.request_replay_cache, now),
             Err(RequestAuthResult::UserNotRegistered)
         );
     }
@@ -8056,8 +8337,16 @@ mod tests {
         let (state, pubkey, signing) = test_state();
         let now = now_epoch();
         let env = build_location_envelope(&signing, &pubkey, now, false);
-        let mut req = signed_request(&signing, &pubkey, "POST", "/location/update", "", now);
-        req.body = env.encode_to_vec();
+        let body = env.encode_to_vec();
+        let req = signed_request_with_body(
+            &signing,
+            &pubkey,
+            "POST",
+            "/location/update",
+            "",
+            now,
+            &body,
+        );
         let resp = handle_request(&state, &req);
         assert_eq!(
             resp.status, 202,
@@ -8103,8 +8392,16 @@ mod tests {
         let (state, pubkey, signing) = test_state();
         let now = now_epoch();
         let env = build_location_envelope(&signing, &pubkey, now, true);
-        let mut req = signed_request(&signing, &pubkey, "POST", "/location/update", "", now);
-        req.body = env.encode_to_vec();
+        let body = env.encode_to_vec();
+        let req = signed_request_with_body(
+            &signing,
+            &pubkey,
+            "POST",
+            "/location/update",
+            "",
+            now,
+            &body,
+        );
         let resp = handle_request(&state, &req);
         assert_eq!(resp.status, 400);
         assert!(
@@ -8151,6 +8448,7 @@ mod tests {
     }
 
     fn empty_state() -> ApiState {
+        reset_test_sign_timestamp_counter();
         let store = Store::open_in_memory().unwrap();
         store.init_schema().unwrap();
         ApiState::new(
@@ -8425,15 +8723,16 @@ mod tests {
         };
         let digest = validation::compute_message_signing_digest(&msg).unwrap();
         msg.signature = newcomer.member.sign(&digest).to_bytes().to_vec();
-        let mut req = signed_request(
+        let body = msg.encode_to_vec();
+        let req = signed_request_with_body(
             &newcomer.member,
             &newcomer.member_pk,
             "POST",
             "/messages/submit",
             "",
             now_epoch(),
+            &body,
         );
-        req.body = msg.encode_to_vec();
         let resp = handle_request(&state, &req);
         assert_eq!(
             resp.status, 202,
@@ -8448,15 +8747,16 @@ mod tests {
             now_epoch(),
             false,
         );
-        let mut req = signed_request(
+        let body = env.encode_to_vec();
+        let req = signed_request_with_body(
             &newcomer.member,
             &newcomer.member_pk,
             "POST",
             "/location/update",
             "",
             now_epoch(),
+            &body,
         );
-        req.body = env.encode_to_vec();
         let resp = handle_request(&state, &req);
         assert_eq!(
             resp.status, 202,
@@ -9191,15 +9491,16 @@ mod tests {
         id: &TestIdentity,
         code: &str,
     ) -> (u16, serde_json::Value) {
-        let mut req = signed_request(
+        let body = json!({ "code": code }).to_string().into_bytes();
+        let req = signed_request_with_body(
             &id.member,
             &id.member_pk,
             "POST",
             "/enroll/presence-challenge",
             "",
             now_epoch(),
+            &body,
         );
-        req.body = json!({ "code": code }).to_string().into_bytes();
         let resp = handle_request(state, &req);
         let value: serde_json::Value =
             serde_json::from_slice(&resp.body).unwrap_or(serde_json::Value::Null);
@@ -9377,15 +9678,16 @@ mod tests {
         id: &TestIdentity,
         code_hash_hex: &str,
     ) -> (u16, serde_json::Value) {
-        let mut req = signed_request(
+        let body = json!({ "code_hash": code_hash_hex }).to_string().into_bytes();
+        let req = signed_request_with_body(
             &id.member,
             &id.member_pk,
             "POST",
             "/enroll/presence-challenge",
             "",
             now_epoch(),
+            &body,
         );
-        req.body = json!({ "code_hash": code_hash_hex }).to_string().into_bytes();
         let resp = handle_request(state, &req);
         let value: serde_json::Value =
             serde_json::from_slice(&resp.body).unwrap_or(serde_json::Value::Null);
@@ -9397,15 +9699,16 @@ mod tests {
         id: &TestIdentity,
         body: serde_json::Value,
     ) -> (u16, serde_json::Value) {
-        let mut req = signed_request(
+        let bytes = body.to_string().into_bytes();
+        let req = signed_request_with_body(
             &id.member,
             &id.member_pk,
             "POST",
             "/enroll/presence-challenge",
             "",
             now_epoch(),
+            &bytes,
         );
-        req.body = body.to_string().into_bytes();
         let resp = handle_request(state, &req);
         let value: serde_json::Value =
             serde_json::from_slice(&resp.body).unwrap_or(serde_json::Value::Null);
@@ -10130,16 +10433,16 @@ mod tests {
         path: &str,
         body: serde_json::Value,
     ) -> Request {
-        let mut req = signed_request(
+        let bytes = body.to_string().into_bytes();
+        signed_request_with_body(
             &member.signing,
             &member.member_pk,
             method,
             path,
             "",
             now_epoch(),
-        );
-        req.body = body.to_string().into_bytes();
-        req
+            &bytes,
+        )
     }
 
     fn signed_get(member: &GroupTestMember, path: &str, query: &str) -> Request {
@@ -10182,15 +10485,16 @@ mod tests {
     }
 
     fn submit(state: &ApiState, member: &GroupTestMember, msg: &Message) -> Response {
-        let mut req = signed_request(
+        let body = msg.encode_to_vec();
+        let req = signed_request_with_body(
             &member.signing,
             &member.member_pk,
             "POST",
             "/messages/submit",
             "",
             now_epoch(),
+            &body,
         );
-        req.body = msg.encode_to_vec();
         handle_request(state, &req)
     }
 
@@ -11024,7 +11328,7 @@ mod tests {
         query: &str,
     ) -> Vec<(String, String)> {
         let ts = now_epoch();
-        let digest = compute_request_digest(method, path, query, &ts.to_string(), pubkey);
+        let digest = compute_request_digest(method, path, query, &ts.to_string(), pubkey, &[]);
         let signature = signing.sign(&digest).to_bytes();
         vec![
             ("X-User-Pubkey".to_string(), hex_encode(pubkey)),
@@ -11378,15 +11682,16 @@ mod tests {
         member: &GroupTestMember,
         envelope: &Envelope,
     ) -> Response {
-        let mut req = signed_request(
+        let body = envelope.encode_to_vec();
+        let req = signed_request_with_body(
             &member.signing,
             &member.member_pk,
             "POST",
             "/content/submit",
             "",
             now_epoch(),
+            &body,
         );
-        req.body = envelope.encode_to_vec();
         handle_request(state, &req)
     }
 
@@ -11608,15 +11913,16 @@ mod tests {
         path: &str,
         envelope: &Envelope,
     ) -> Response {
-        let mut req = signed_request(
+        let body = envelope.encode_to_vec();
+        let req = signed_request_with_body(
             &member.signing,
             &member.member_pk,
             method,
             path,
             "",
             now_epoch(),
+            &body,
         );
-        req.body = envelope.encode_to_vec();
         handle_request(state, &req)
     }
 
@@ -11666,15 +11972,16 @@ mod tests {
         member: &GroupTestMember,
         envelope: &Envelope,
     ) -> Response {
-        let mut req = signed_request(
+        let body = envelope.encode_to_vec();
+        let req = signed_request_with_body(
             &member.signing,
             &member.member_pk,
             "POST",
             "/content/submit",
             "",
             now_epoch(),
+            &body,
         );
-        req.body = envelope.encode_to_vec();
         handle_request(state, &req)
     }
 
@@ -11853,15 +12160,16 @@ mod tests {
         member: &GroupTestMember,
         envelope: &Envelope,
     ) -> Response {
-        let mut req = signed_request(
+        let body = envelope.encode_to_vec();
+        let req = signed_request_with_body(
             &member.signing,
             &member.member_pk,
             "POST",
             "/content/submit",
             "",
             now_epoch(),
+            &body,
         );
-        req.body = envelope.encode_to_vec();
         handle_request(state, &req)
     }
 
@@ -11954,15 +12262,16 @@ mod tests {
         record: &BlobAnnouncement,
     ) -> Response {
         let envelope = crate::blobs::build_blob_envelope(&actor.ks, "phone", record).unwrap();
-        let mut req = signed_request(
+        let body = envelope.encode_to_vec();
+        let req = signed_request_with_body(
             &actor.signing,
             &actor.member_pk,
             "POST",
             "/content/submit",
             "",
             now_epoch(),
+            &body,
         );
-        req.body = envelope.encode_to_vec();
         handle_request(state, &req)
     }
 
@@ -11973,15 +12282,15 @@ mod tests {
         bytes: &[u8],
     ) -> Response {
         let path = format!("/blobs/{blob_id_hex}");
-        let mut req = signed_request(
+        let req = signed_request_with_body(
             &member.signing,
             &member.member_pk,
             "PUT",
             &path,
             "",
             now_epoch(),
+            bytes,
         );
-        req.body = bytes.to_vec();
         handle_request(state, &req)
     }
 
@@ -12049,19 +12358,19 @@ mod tests {
         assert_eq!(resp.status, 400);
         // Declared oversize (2 GiB cap) with a small body: 413.
         let path = format!("/blobs/{blob_id_hex}");
-        let mut req = signed_request(
+        let mut req = signed_request_with_body(
             &parent.signing,
             &parent.member_pk,
             "PUT",
             &path,
             "",
             now_epoch(),
+            ciphertext,
         );
         req.headers.insert(
             "content-length".to_string(),
             (crate::blobs::MAX_BLOB_BYTES + 1).to_string(),
         );
-        req.body = ciphertext.to_vec();
         assert_eq!(handle_request(&state, &req).status, 413);
         // Nothing was stored by any refusal.
         assert_eq!(get_blob(&state, &parent, &blob_id_hex).status, 404);
@@ -12093,15 +12402,16 @@ mod tests {
         let dsign = device_signing(&parent);
         let digest = validation::compute_envelope_signing_digest(&envelope).unwrap();
         envelope.signature = dsign.sign(&digest).to_bytes().to_vec();
-        let mut req = signed_request(
+        let body = envelope.encode_to_vec();
+        let req = signed_request_with_body(
             &parent.signing,
             &parent.member_pk,
             "POST",
             "/content/submit",
             "",
             now_epoch(),
+            &body,
         );
-        req.body = envelope.encode_to_vec();
         assert_eq!(handle_request(&state, &req).status, 403);
         let _ = std::fs::remove_dir_all(&state.blob_dir);
     }
@@ -13123,8 +13433,15 @@ mod tests {
             assert_eq!(resp.status, 400, "body should be rejected");
         }
         // Raw non-JSON body is also a 400.
-        let mut req = signed_request(&a.signing, &a.member_pk, "POST", "/calls/stats", "", now_epoch());
-        req.body = b"not json".to_vec();
+        let req = signed_request_with_body(
+            &a.signing,
+            &a.member_pk,
+            "POST",
+            "/calls/stats",
+            "",
+            now_epoch(),
+            b"not json",
+        );
         assert_eq!(handle_request(&state, &req).status, 400);
         let store = state.store.lock().unwrap();
         assert!(store.call_stats_for_member(&a.member_pk).unwrap().is_empty());
@@ -13207,17 +13524,18 @@ mod tests {
         // with no enrolled device refused (403).
         let stranger = SigningKey::from_bytes(&[41u8; 32]);
         let stranger_pk = stranger.verifying_key().to_bytes();
-        let mut req = signed_request(
+        let body = json!({"platform":"apns","token":"faketoken-x1"})
+            .to_string()
+            .into_bytes();
+        let req = signed_request_with_body(
             &stranger,
             &stranger_pk,
             "POST",
             "/push/register",
             "",
             now_epoch(),
+            &body,
         );
-        req.body = json!({"platform":"apns","token":"faketoken-x1"})
-            .to_string()
-            .into_bytes();
         assert_eq!(handle_request(&state, &req).status, 401);
         let mut no_device_ks = MemberKeystore::new();
         no_device_ks.generate_member_key().unwrap();
@@ -13230,17 +13548,18 @@ mod tests {
             let store = state.store.lock().unwrap();
             store.user_register(&no_device_pk, "NoDevice").unwrap();
         }
-        let mut req = signed_request(
+        let body = json!({"platform":"apns","token":"faketoken-x2"})
+            .to_string()
+            .into_bytes();
+        let req = signed_request_with_body(
             &no_device_signing,
             &no_device_pk,
             "POST",
             "/push/register",
             "",
             now_epoch(),
+            &body,
         );
-        req.body = json!({"platform":"apns","token":"faketoken-x2"})
-            .to_string()
-            .into_bytes();
         assert_eq!(handle_request(&state, &req).status, 403);
 
         // Register (default environment sandbox), naming the
