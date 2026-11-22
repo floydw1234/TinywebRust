@@ -165,8 +165,8 @@ impl RequestAuthResult {
     }
 }
 
-/// Legacy TWREQUEST digest (no body binding). Accepted only from
-/// enrolled members during the transition to body-bound signing.
+/// Pre-body-binding TWREQUEST digest (no `SHA256(body)` term).
+/// Used in tests to assert such signatures are rejected.
 pub fn compute_request_digest_legacy(
     method: &str,
     uri: &str,
@@ -332,8 +332,7 @@ pub fn validate_request_auth_at(
     };
     let signature: [u8; 64] = signature.try_into().unwrap();
 
-    // 4+5. Digest and Ed25519 verification (body-bound, with legacy
-    // fallback for enrolled members during the transition).
+    // 4+5. Digest and Ed25519 verification (body-bound).
     let digest = compute_request_digest(
         &request.method,
         &request.path,
@@ -342,32 +341,7 @@ pub fn validate_request_auth_at(
         &pubkey,
         &request.body,
     );
-    let mut signature_ok =
-        validation::verify_signature(&signature, &digest, &pubkey);
-    if !signature_ok {
-        let enrolled = store.user_exists(&pubkey)
-            && store
-                .device_list(&pubkey)
-                .map(|devices| !devices.is_empty())
-                .unwrap_or(false);
-        if enrolled {
-            let legacy = compute_request_digest_legacy(
-                &request.method,
-                &request.path,
-                &request.query,
-                &timestamp_str,
-                &pubkey,
-            );
-            signature_ok = validation::verify_signature(&signature, &legacy, &pubkey);
-            if signature_ok {
-                eprintln!(
-                    "request_auth: accepted legacy TWREQUEST signature (no body bind) from enrolled member {}",
-                    hex_encode(&pubkey)
-                );
-            }
-        }
-    }
-    if !signature_ok {
+    if !validation::verify_signature(&signature, &digest, &pubkey) {
         return Err(RequestAuthResult::InvalidSignature);
     }
 
@@ -8418,7 +8392,7 @@ mod tests {
     }
 
     #[test]
-    fn legacy_twrequest_signature_for_enrolled_member() {
+    fn legacy_twrequest_signature_rejected() {
         let (state, pubkey, signing) = test_state();
         let now = 1_700_000_000;
         let device = SigningKey::from_bytes(&[5u8; 32])
@@ -8444,7 +8418,7 @@ mod tests {
         let store = state.store.lock().unwrap();
         assert_eq!(
             validate_request_auth_at(&req, &store, &state.request_replay_cache, now),
-            Ok(pubkey)
+            Err(RequestAuthResult::InvalidSignature)
         );
     }
 
