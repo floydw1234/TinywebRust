@@ -444,7 +444,11 @@ pub fn bootstrap_founder_in_store(
     let recovery_pubkey = recovery.get_public_key().map_err(|e| e.to_string())?;
 
     store
-        .user_register(&member_pubkey, display_name)
+        .user_register_with_role(
+            &member_pubkey,
+            display_name,
+            crate::store::HouseholdMemberRole::Founder,
+        )
         .map_err(|e| e.to_string())?;
     store.device_add(&cert, now).map_err(|e| e.to_string())?;
     store

@@ -403,6 +403,8 @@ pub struct RosterUserRow {
     pub is_fledgling: bool,
     /// Sponsor member when [`is_fledgling`] (the kid who vouched for them).
     pub fledgling_sponsor_member_pubkey: Option<[u8; PUBKEY_SIZE]>,
+    /// Assigned flat role (`founder` | `super_user` | `user` | `fledgling`).
+    pub role: HouseholdMemberRole,
 }
 
 /// One parent–child link row from `parent_links`.
@@ -422,6 +424,8 @@ pub struct RosterMergeReport {
     pub trust_inserted: usize,
     pub trust_updated: usize,
     pub parent_links_inserted: usize,
+    pub visibility_inserted: usize,
+    pub visibility_updated: usize,
 }
 
 enum RosterUserMerge {
@@ -921,13 +925,75 @@ impl VisibilityLevel {
     /// Parse a stored level. Anything unrecognized reads as
     /// [`VisibilityLevel::None`] — visibility fails closed,
     /// never open.
-    fn from_db(text: &str) -> VisibilityLevel {
+    pub fn from_db(text: &str) -> VisibilityLevel {
         match text {
             "recipients_and_times" => VisibilityLevel::RecipientsAndTimes,
             "full" => VisibilityLevel::Full,
             _ => VisibilityLevel::None,
         }
     }
+
+    /// Lower is stricter (`none` wins on roster merge ties).
+    pub fn strictness_rank(self) -> u8 {
+        match self {
+            VisibilityLevel::None => 0,
+            VisibilityLevel::RecipientsAndTimes => 1,
+            VisibilityLevel::Full => 2,
+        }
+    }
+}
+
+/// Flat household member role (assigned, not derived from links).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HouseholdMemberRole {
+    Founder,
+    SuperUser,
+    User,
+    Fledgling,
+}
+
+impl HouseholdMemberRole {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            HouseholdMemberRole::Founder => "founder",
+            HouseholdMemberRole::SuperUser => "super_user",
+            HouseholdMemberRole::User => "user",
+            HouseholdMemberRole::Fledgling => "fledgling",
+        }
+    }
+
+    pub fn from_db(text: &str) -> Option<HouseholdMemberRole> {
+        match text {
+            "founder" => Some(HouseholdMemberRole::Founder),
+            "super_user" => Some(HouseholdMemberRole::SuperUser),
+            "user" => Some(HouseholdMemberRole::User),
+            "fledgling" => Some(HouseholdMemberRole::Fledgling),
+            _ => None,
+        }
+    }
+
+    pub fn is_admin(self) -> bool {
+        matches!(
+            self,
+            HouseholdMemberRole::Founder | HouseholdMemberRole::SuperUser
+        )
+    }
+}
+
+/// Role + fledgling sponsor chosen at enrollment approval.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct EnrollMemberRole {
+    pub role: HouseholdMemberRole,
+    pub fledgling_sponsor_member_pubkey: Option<[u8; PUBKEY_SIZE]>,
+}
+
+/// One row of `visibility_settings` for roster export/merge.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VisibilitySettingRow {
+    pub child_member_pubkey: [u8; PUBKEY_SIZE],
+    pub level: VisibilityLevel,
+    pub set_by: [u8; PUBKEY_SIZE],
+    pub updated_at: u64,
 }
 
 /// One row of the `sessions` table (Phase B4, DESIGN.md §9):
@@ -1226,9 +1292,10 @@ const CREATE_IDX_ENV_SENDER: &str =
     "CREATE INDEX IF NOT EXISTS idx_gossip_env_sender ON gossip_envelopes(sender);";
 const CREATE_ENVELOPE_RECIPIENTS: &str = "CREATE TABLE IF NOT EXISTS gossip_envelope_recipients (envelope_id INTEGER NOT NULL,recipient_pubkey BLOB NOT NULL,key_nonce BLOB NOT NULL,wrapped_key BLOB NOT NULL,PRIMARY KEY (envelope_id, recipient_pubkey),FOREIGN KEY (envelope_id) REFERENCES gossip_envelopes(id) ON DELETE CASCADE);";
 const CREATE_IDX_ENV_RECIPIENT: &str = "CREATE INDEX IF NOT EXISTS idx_gossip_env_recipient ON gossip_envelope_recipients(recipient_pubkey);";
-const CREATE_USERS: &str = "CREATE TABLE IF NOT EXISTS users (    id INTEGER PRIMARY KEY AUTOINCREMENT,    pubkey TEXT NOT NULL UNIQUE,    username TEXT NOT NULL,    age INTEGER,    registration_transaction_id INTEGER,    created_at INTEGER NOT NULL DEFAULT (strftime('%s','now')),    updated_at INTEGER NOT NULL DEFAULT (strftime('%s','now')),    is_active INTEGER DEFAULT 1,    is_fledgling INTEGER NOT NULL DEFAULT 0,    fledgling_sponsor_pubkey TEXT);";
+const CREATE_USERS: &str = "CREATE TABLE IF NOT EXISTS users (    id INTEGER PRIMARY KEY AUTOINCREMENT,    pubkey TEXT NOT NULL UNIQUE,    username TEXT NOT NULL,    age INTEGER,    registration_transaction_id INTEGER,    created_at INTEGER NOT NULL DEFAULT (strftime('%s','now')),    updated_at INTEGER NOT NULL DEFAULT (strftime('%s','now')),    is_active INTEGER DEFAULT 1,    is_fledgling INTEGER NOT NULL DEFAULT 0,    fledgling_sponsor_pubkey TEXT,    role TEXT NOT NULL DEFAULT 'user');";
 const ADD_USERS_IS_FLEDGLING: &str = "ALTER TABLE users ADD COLUMN is_fledgling INTEGER NOT NULL DEFAULT 0;";
 const ADD_USERS_FLEDGLING_SPONSOR: &str = "ALTER TABLE users ADD COLUMN fledgling_sponsor_pubkey TEXT;";
+const ADD_USERS_ROLE: &str = "ALTER TABLE users ADD COLUMN role TEXT NOT NULL DEFAULT 'user';";
 const CREATE_ROLES: &str = "CREATE TABLE IF NOT EXISTS roles (    id INTEGER PRIMARY KEY AUTOINCREMENT,    name TEXT NOT NULL UNIQUE,    description TEXT,    created_at INTEGER NOT NULL DEFAULT (strftime('%s','now')),    updated_at INTEGER NOT NULL DEFAULT (strftime('%s','now')));";
 const CREATE_PERMISSIONS: &str = "CREATE TABLE IF NOT EXISTS permissions (    id INTEGER PRIMARY KEY AUTOINCREMENT,    name TEXT NOT NULL UNIQUE,    permission_flags INTEGER NOT NULL,    scope_flags INTEGER NOT NULL,    condition_flags INTEGER NOT NULL,    category INTEGER NOT NULL,    description TEXT,    created_at INTEGER NOT NULL DEFAULT (strftime('%s','now')),    updated_at INTEGER NOT NULL DEFAULT (strftime('%s','now')));";
 const CREATE_USER_ROLES: &str = "CREATE TABLE IF NOT EXISTS user_roles (    id INTEGER PRIMARY KEY AUTOINCREMENT,    user_id INTEGER NOT NULL,    role_id INTEGER NOT NULL,    assigned_at INTEGER NOT NULL DEFAULT (strftime('%s','now')),    assigned_by_user_id INTEGER,    assignment_transaction_id INTEGER,    is_active INTEGER DEFAULT 1,    UNIQUE(user_id, role_id));";
@@ -3378,7 +3445,7 @@ impl Store {
     pub fn roster_users_list(&self) -> Result<Vec<RosterUserRow>> {
         self.users_fledgling_columns_init()?;
         let mut stmt = self.conn.prepare(
-            "SELECT pubkey, username, is_active, created_at, updated_at, is_fledgling, fledgling_sponsor_pubkey FROM users ORDER BY pubkey ASC",
+            "SELECT pubkey, username, is_active, created_at, updated_at, is_fledgling, fledgling_sponsor_pubkey, role FROM users ORDER BY pubkey ASC",
         )?;
         let rows = stmt.query_map([], |row| {
             let hex: String = row.get(0)?;
@@ -3389,6 +3456,12 @@ impl Store {
             let fledgling_sponsor_member_pubkey = sponsor_hex
                 .as_deref()
                 .and_then(hex_text_to_pubkey);
+            let role_text: String = row.get(7)?;
+            let mut role =
+                HouseholdMemberRole::from_db(&role_text).unwrap_or(HouseholdMemberRole::User);
+            if is_fledgling {
+                role = HouseholdMemberRole::Fledgling;
+            }
             Ok(RosterUserRow {
                 pubkey,
                 username: row.get(1)?,
@@ -3397,6 +3470,7 @@ impl Store {
                 updated_at: row.get::<_, i64>(4)? as u64,
                 is_fledgling,
                 fledgling_sponsor_member_pubkey,
+                role,
             })
         })?;
         let mut out = Vec::new();
@@ -3483,36 +3557,72 @@ impl Store {
             if row.updated_at <= local_updated {
                 return Ok(false);
             }
-            self.conn.execute(
-                "UPDATE users SET username = ?, is_active = ?, updated_at = ?, is_fledgling = ?, fledgling_sponsor_pubkey = ? WHERE pubkey = ?",
-                params![
-                    row.username,
-                    if row.is_active { 1i64 } else { 0i64 },
-                    row.updated_at as i64,
-                    if row.is_fledgling { 1i64 } else { 0i64 },
-                    row.fledgling_sponsor_member_pubkey
-                        .as_ref()
-                        .map(hex_encode_pubkey),
-                    hex,
-                ],
-            )?;
+            self.roster_merge_user_fields(row)?;
             return Ok(true);
         }
+        let local_founder = self.member_role_founders_pubkey()?;
+        let mut role = row.role;
+        if role == HouseholdMemberRole::Founder {
+            if let Some(local) = local_founder {
+                eprintln!(
+                    "roster merge: refused peer founder {} on insert while local founder is {}",
+                    hex_encode_pubkey(&row.pubkey),
+                    hex_encode_pubkey(&local)
+                );
+                role = HouseholdMemberRole::User;
+            }
+        }
+        let is_fledgling = role == HouseholdMemberRole::Fledgling || row.is_fledgling;
         self.conn.execute(
-            "INSERT INTO users (pubkey, username, is_active, created_at, updated_at, is_fledgling, fledgling_sponsor_pubkey) VALUES (?, ?, ?, ?, ?, ?, ?)",
+            "INSERT INTO users (pubkey, username, is_active, created_at, updated_at, is_fledgling, fledgling_sponsor_pubkey, role) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
             params![
                 hex,
                 row.username,
                 if row.is_active { 1i64 } else { 0i64 },
                 row.created_at as i64,
                 row.updated_at as i64,
-                if row.is_fledgling { 1i64 } else { 0i64 },
+                if is_fledgling { 1i64 } else { 0i64 },
                 row.fledgling_sponsor_member_pubkey
                     .as_ref()
                     .map(hex_encode_pubkey),
+                role.as_str(),
             ],
         )?;
         Ok(true)
+    }
+
+    fn roster_merge_user_fields(&self, row: &RosterUserRow) -> Result<()> {
+        let hex = hex_encode_pubkey(&row.pubkey);
+        let local_founder = self.member_role_founders_pubkey()?;
+        let mut role = row.role;
+        if role == HouseholdMemberRole::Founder {
+            if let Some(local) = local_founder {
+                if local != row.pubkey {
+                    eprintln!(
+                        "roster merge: refused peer founder {} while local founder is {}",
+                        hex_encode_pubkey(&row.pubkey),
+                        hex_encode_pubkey(&local)
+                    );
+                    role = self.member_role_get(&row.pubkey)?;
+                }
+            }
+        }
+        let is_fledgling = role == HouseholdMemberRole::Fledgling || row.is_fledgling;
+        self.conn.execute(
+            "UPDATE users SET username = ?, is_active = ?, updated_at = ?, is_fledgling = ?, fledgling_sponsor_pubkey = ?, role = ? WHERE pubkey = ?",
+            params![
+                row.username,
+                if row.is_active { 1i64 } else { 0i64 },
+                row.updated_at as i64,
+                if is_fledgling { 1i64 } else { 0i64 },
+                row.fledgling_sponsor_member_pubkey
+                    .as_ref()
+                    .map(hex_encode_pubkey),
+                role.as_str(),
+                hex,
+            ],
+        )?;
+        Ok(())
     }
 
     /// Merge one device row from a peer roster snapshot.
@@ -3561,6 +3671,7 @@ impl Store {
         devices: &[DeviceEntry],
         trust: &[NodeTrustEntry],
         parent_links: &[ParentLinkRow],
+        visibility: &[VisibilitySettingRow],
         now: u64,
     ) -> Result<RosterMergeReport> {
         let mut report = RosterMergeReport::default();
@@ -3602,6 +3713,18 @@ impl Store {
         for link in parent_links {
             if self.parent_link_merge(&link.parent_member_pubkey, &link.child_member_pubkey)? {
                 report.parent_links_inserted += 1;
+            }
+        }
+        for vis in visibility {
+            let existed = self
+                .visibility_local_updated_at(&vis.child_member_pubkey)?
+                .is_some();
+            if self.roster_merge_visibility(vis)? {
+                if existed {
+                    report.visibility_updated += 1;
+                } else {
+                    report.visibility_inserted += 1;
+                }
             }
         }
         Ok(report)
@@ -3847,7 +3970,158 @@ impl Store {
                 Err(e) => return Err(e.into()),
             }
         }
+        self.users_member_role_init()?;
         Ok(())
+    }
+
+    /// Ensure `users.role` exists and run the one-time role migration.
+    pub fn users_member_role_init(&self) -> Result<()> {
+        self.conn.execute_batch(CREATE_USERS)?;
+        match self.conn.execute_batch(ADD_USERS_ROLE) {
+            Ok(()) => {}
+            Err(e) if e.to_string().contains("duplicate column name") => {}
+            Err(e) => return Err(e.into()),
+        }
+        self.users_member_role_migrate()?;
+        Ok(())
+    }
+
+    fn users_member_role_migrate(&self) -> Result<()> {
+        let founder_count: i64 = self.conn.query_row(
+            "SELECT COUNT(*) FROM users WHERE role = 'founder'",
+            [],
+            |row| row.get(0),
+        )?;
+        if founder_count > 0 {
+            return Ok(());
+        }
+        self.conn.execute(
+            "UPDATE users SET role = 'fledgling' WHERE is_fledgling = 1 AND role = 'user'",
+            [],
+        )?;
+        let mut founder_stmt = self.conn.prepare(
+            "SELECT pubkey FROM users WHERE is_active = 1 AND is_fledgling = 0 ORDER BY created_at ASC, id ASC LIMIT 1",
+        )?;
+        let founder_hex: Option<String> = match founder_stmt.query([])?.next()? {
+            Some(row) => row.get(0).ok(),
+            None => None,
+        };
+        if let Some(hex) = founder_hex {
+            self.conn.execute(
+                "UPDATE users SET role = 'founder' WHERE pubkey = ? AND role = 'user'",
+                params![hex],
+            )?;
+        }
+        Ok(())
+    }
+
+    /// Assigned role for a registered member (`user` when unknown).
+    pub fn member_role_get(&self, member_pubkey: &[u8; PUBKEY_SIZE]) -> Result<HouseholdMemberRole> {
+        self.users_member_role_init()?;
+        let hex = hex_encode_pubkey(member_pubkey);
+        let mut stmt = self.conn.prepare("SELECT role FROM users WHERE pubkey = ?")?;
+        let mut rows = stmt.query(params![hex])?;
+        match rows.next()? {
+            Some(row) => {
+                let text: String = row.get(0)?;
+                Ok(HouseholdMemberRole::from_db(&text).unwrap_or(HouseholdMemberRole::User))
+            }
+            None => Ok(HouseholdMemberRole::User),
+        }
+    }
+
+    /// Whether `member` is a household admin (`founder` or `super_user`).
+    pub fn member_is_admin(&self, member: &[u8; PUBKEY_SIZE]) -> Result<bool> {
+        Ok(self.member_role_get(member)?.is_admin())
+    }
+
+    fn member_apply_role_row(
+        &self,
+        member_pubkey: &[u8; PUBKEY_SIZE],
+        role: HouseholdMemberRole,
+        fledgling_sponsor: Option<[u8; PUBKEY_SIZE]>,
+        updated_at: u64,
+    ) -> Result<()> {
+        self.users_member_role_init()?;
+        let hex = hex_encode_pubkey(member_pubkey);
+        let (is_fledgling, sponsor_hex) = if role == HouseholdMemberRole::Fledgling {
+            let sponsor = fledgling_sponsor.ok_or_else(|| {
+                invalid("fledgling role requires fledgling_sponsor_member_pubkey")
+            })?;
+            (1i64, Some(hex_encode_pubkey(&sponsor)))
+        } else {
+            (0i64, None)
+        };
+        let changed = self.conn.execute(
+            "UPDATE users SET role = ?, is_fledgling = ?, fledgling_sponsor_pubkey = ?, updated_at = ? WHERE pubkey = ?",
+            params![
+                role.as_str(),
+                is_fledgling,
+                sponsor_hex,
+                updated_at as i64,
+                hex,
+            ],
+        )?;
+        if changed == 0 {
+            return Err(invalid("member is not registered"));
+        }
+        Ok(())
+    }
+
+    /// Change a member's role (authorization rules enforced by caller).
+    pub fn member_role_set(
+        &self,
+        member_pubkey: &[u8; PUBKEY_SIZE],
+        role: HouseholdMemberRole,
+        fledgling_sponsor: Option<[u8; PUBKEY_SIZE]>,
+        now: u64,
+    ) -> Result<()> {
+        if role == HouseholdMemberRole::Fledgling && fledgling_sponsor.is_none() {
+            return Err(invalid("fledgling role requires sponsor"));
+        }
+        if role != HouseholdMemberRole::Fledgling && fledgling_sponsor.is_some() {
+            return Err(invalid("sponsor only allowed for fledgling role"));
+        }
+        self.member_apply_role_row(member_pubkey, role, fledgling_sponsor, now)
+    }
+
+    /// Every member role row (active or not) for `GET /family/roles`.
+    pub fn member_roles_list(&self) -> Result<Vec<([u8; PUBKEY_SIZE], HouseholdMemberRole)>> {
+        self.users_member_role_init()?;
+        let mut stmt = self
+            .conn
+            .prepare("SELECT pubkey, role FROM users ORDER BY pubkey ASC")?;
+        let rows = stmt.query_map([], |row| {
+            let hex: String = row.get(0)?;
+            let role_text: String = row.get(1)?;
+            Ok((hex, role_text))
+        })?;
+        let mut out = Vec::new();
+        for r in rows {
+            let (hex, role_text) = r?;
+            let Some(pubkey) = hex_text_to_pubkey(&hex) else {
+                continue;
+            };
+            let role =
+                HouseholdMemberRole::from_db(&role_text).unwrap_or(HouseholdMemberRole::User);
+            out.push((pubkey, role));
+        }
+        Ok(out)
+    }
+
+    pub fn member_role_founders_pubkey(&self) -> Result<Option<[u8; PUBKEY_SIZE]>> {
+        self.users_member_role_init()?;
+        let mut stmt = self
+            .conn
+            .prepare("SELECT pubkey FROM users WHERE role = 'founder' LIMIT 1")?;
+        let mut rows = stmt.query([])?;
+        match rows.next()? {
+            Some(row) => {
+                let hex: String = row.get(0)?;
+                Ok(hex_text_to_pubkey(&hex))
+            }
+            None => Ok(None),
+        }
     }
 
     /// Whether `member_pubkey` is a fledgling (limited) member.
@@ -3872,16 +4146,16 @@ impl Store {
         sponsor_member_pubkey: &[u8; PUBKEY_SIZE],
     ) -> Result<()> {
         self.users_fledgling_columns_init()?;
-        let hex = hex_encode_pubkey(member_pubkey);
-        let sponsor_hex = hex_encode_pubkey(sponsor_member_pubkey);
-        let changed = self.conn.execute(
-            "UPDATE users SET is_fledgling = 1, fledgling_sponsor_pubkey = ? WHERE pubkey = ?",
-            params![sponsor_hex, hex],
-        )?;
-        if changed == 0 {
-            return Err(invalid("member is not registered"));
-        }
-        Ok(())
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        self.member_apply_role_row(
+            member_pubkey,
+            HouseholdMemberRole::Fledgling,
+            Some(*sponsor_member_pubkey),
+            now,
+        )
     }
 
     /// Create the `enrollments` table if needed.
@@ -4267,6 +4541,7 @@ impl Store {
         &self,
         code_hash: &[u8; 32],
         approval: &PairingApproval,
+        enroll_role: EnrollMemberRole,
         now: u64,
     ) -> Result<PairingCompleteOutcome> {
         self.pairings_init()?;
@@ -4297,31 +4572,30 @@ impl Store {
                 "stored pairing certificate names different keys than the pairing",
             ));
         }
+        let role = enroll_role.role;
+        let sponsor = enroll_role.fledgling_sponsor_member_pubkey;
+        let is_fledgling = role == HouseholdMemberRole::Fledgling;
         let tx = self.conn.unchecked_transaction()?;
         tx.execute(
-            "INSERT INTO users (pubkey, username, is_active, is_fledgling, fledgling_sponsor_pubkey) VALUES (?, ?, 1, ?, ?) ON CONFLICT(pubkey) DO NOTHING",
+            "INSERT INTO users (pubkey, username, is_active, is_fledgling, fledgling_sponsor_pubkey, role) VALUES (?, ?, 1, ?, ?, ?) ON CONFLICT(pubkey) DO NOTHING",
             params![
                 hex_encode_pubkey(&record.member_pubkey),
                 record.display_name,
-                if record.is_fledgling { 1i64 } else { 0i64 },
-                record
-                    .fledgling_sponsor_member_pubkey
-                    .as_ref()
-                    .map(hex_encode_pubkey),
+                if is_fledgling { 1i64 } else { 0i64 },
+                sponsor.as_ref().map(hex_encode_pubkey),
+                role.as_str(),
             ],
         )?;
-        if record.is_fledgling {
-            tx.execute(
-                "UPDATE users SET is_fledgling = 1, fledgling_sponsor_pubkey = ? WHERE pubkey = ?",
-                params![
-                    record
-                        .fledgling_sponsor_member_pubkey
-                        .as_ref()
-                        .map(hex_encode_pubkey),
-                    hex_encode_pubkey(&record.member_pubkey),
-                ],
-            )?;
-        }
+        tx.execute(
+            "UPDATE users SET is_fledgling = ?, fledgling_sponsor_pubkey = ?, role = ?, updated_at = ? WHERE pubkey = ?",
+            params![
+                if is_fledgling { 1i64 } else { 0i64 },
+                sponsor.as_ref().map(hex_encode_pubkey),
+                role.as_str(),
+                now as i64,
+                hex_encode_pubkey(&record.member_pubkey),
+            ],
+        )?;
         insert_device_row(&tx, &cert, &record.cert, &record.cert_hash, now)?;
         insert_enrollment_row(
             &tx,
@@ -4737,6 +5011,77 @@ impl Store {
             Some(row) => Ok(VisibilityLevel::from_db(&row.get::<_, String>(0)?)),
             None => Ok(VisibilityLevel::None),
         }
+    }
+
+    /// Local updated_at for one child's visibility row (for roster merge).
+    fn visibility_local_updated_at(
+        &self,
+        child: &[u8; PUBKEY_SIZE],
+    ) -> Result<Option<u64>> {
+        self.sessions_init()?;
+        let mut stmt = self
+            .conn
+            .prepare("SELECT updated_at FROM visibility_settings WHERE child_member_pubkey = ?")?;
+        let mut rows = stmt.query(params![&child[..]])?;
+        match rows.next()? {
+            Some(row) => Ok(Some(row.get::<_, i64>(0)? as u64)),
+            None => Ok(None),
+        }
+    }
+
+    /// Every visibility row for roster export.
+    pub fn visibility_settings_list(&self) -> Result<Vec<VisibilitySettingRow>> {
+        self.sessions_init()?;
+        let mut stmt = self.conn.prepare(
+            "SELECT child_member_pubkey, level, set_by, updated_at FROM visibility_settings ORDER BY child_member_pubkey ASC",
+        )?;
+        let rows = stmt.query_map([], |row| {
+            let child: Vec<u8> = row.get(0)?;
+            let set_by: Vec<u8> = row.get(2)?;
+            Ok((child, row.get::<_, String>(1)?, set_by, row.get::<_, i64>(3)?))
+        })?;
+        let mut out = Vec::new();
+        for r in rows {
+            let (child, level_text, set_by, updated_at) = r?;
+            if child.len() == PUBKEY_SIZE && set_by.len() == PUBKEY_SIZE {
+                let mut child_pk = [0u8; PUBKEY_SIZE];
+                let mut set_by_pk = [0u8; PUBKEY_SIZE];
+                child_pk.copy_from_slice(&child);
+                set_by_pk.copy_from_slice(&set_by);
+                out.push(VisibilitySettingRow {
+                    child_member_pubkey: child_pk,
+                    level: VisibilityLevel::from_db(&level_text),
+                    set_by: set_by_pk,
+                    updated_at: updated_at as u64,
+                });
+            }
+        }
+        Ok(out)
+    }
+
+    /// Merge one visibility row from a peer roster (latest timestamp
+    /// wins; on ties keep the stricter level).
+    pub fn roster_merge_visibility(&self, row: &VisibilitySettingRow) -> Result<bool> {
+        self.sessions_init()?;
+        let local = self.visibility_local_updated_at(&row.child_member_pubkey)?;
+        if let Some(local_at) = local {
+            if row.updated_at < local_at {
+                return Ok(false);
+            }
+            if row.updated_at == local_at {
+                let local_level = self.visibility_get(&row.child_member_pubkey)?;
+                if row.level.strictness_rank() >= local_level.strictness_rank() {
+                    return Ok(false);
+                }
+            }
+        }
+        self.visibility_set(
+            &row.child_member_pubkey,
+            row.level,
+            &row.set_by,
+            row.updated_at,
+        )?;
+        Ok(true)
     }
 
     /// Add a member to a conversation's member list (the
@@ -7671,47 +8016,30 @@ impl Store {
         Ok(())
     }
 
-    /// Whether `member` manages the household config: a
-    /// recorded parent of any household member, or the
-    /// founding (first-registered) member.
+    /// Whether `member` may run household-admin actions
+    /// (`founder` or `super_user`). Parent links are ignored.
     pub fn is_household_parent(&self, member: &[u8; PUBKEY_SIZE]) -> Result<bool> {
-        self.sessions_init()?;
-        let count: i64 = self.conn.query_row(
-            "SELECT COUNT(*) FROM parent_links WHERE parent_member_pubkey = ?",
-            params![&member[..]],
-            |row| row.get(0),
-        )?;
-        if count > 0 {
-            return Ok(true);
-        }
-        let first: Option<Vec<u8>> = {
-            let mut stmt = self
-                .conn
-                .prepare("SELECT pubkey FROM users WHERE is_active = 1 ORDER BY id ASC LIMIT 1")?;
-            let mut rows = stmt.query(params![])?;
-            match rows.next()? {
-                Some(row) => {
-                    let hex: String = row.get(0)?;
-                    // users.pubkey is hex text (user_register).
-                    let bytes: Option<Vec<u8>> = (0..hex.len())
-                        .step_by(2)
-                        .map(|i| u8::from_str_radix(&hex[i..i + 2], 16).ok())
-                        .collect();
-                    bytes
-                }
-                None => None,
-            }
-        };
-        Ok(first.as_deref() == Some(&member[..]))
+        self.member_is_admin(member)
     }
 
     /// Register a user directly (founding bootstrap and tests):
     /// an active `users` row for `user_pubkey` under `username`.
     /// A no-op when the pubkey is already registered.
     pub fn user_register(&self, user_pubkey: &[u8; PUBKEY_SIZE], username: &str) -> Result<()> {
+        self.user_register_with_role(user_pubkey, username, HouseholdMemberRole::User)
+    }
+
+    /// Register with an explicit role (e.g. founding bootstrap).
+    pub fn user_register_with_role(
+        &self,
+        user_pubkey: &[u8; PUBKEY_SIZE],
+        username: &str,
+        role: HouseholdMemberRole,
+    ) -> Result<()> {
+        self.users_member_role_init()?;
         self.conn.execute(
-            "INSERT INTO users (pubkey, username, is_active) VALUES (?, ?, 1) ON CONFLICT(pubkey) DO NOTHING",
-            params![hex_encode_pubkey(user_pubkey), username],
+            "INSERT INTO users (pubkey, username, is_active, role) VALUES (?, ?, 1, ?) ON CONFLICT(pubkey) DO NOTHING",
+            params![hex_encode_pubkey(user_pubkey), username, role.as_str()],
         )?;
         Ok(())
     }
@@ -9442,6 +9770,13 @@ mod tests {
         }
     }
 
+    fn default_enroll_role() -> EnrollMemberRole {
+        EnrollMemberRole {
+            role: HouseholdMemberRole::User,
+            fledgling_sponsor_member_pubkey: None,
+        }
+    }
+
     #[test]
     fn pairing_create_get_and_fresh_begin_retires_prior_code() {
         const NOW: u64 = 1_700_000_000;
@@ -9489,7 +9824,7 @@ mod tests {
             "expired"
         );
         assert_eq!(
-            store.pairing_complete(&hash_a, &parent_approval(), NOW + 2)
+            store.pairing_complete(&hash_a, &parent_approval(), default_enroll_role(), NOW + 2)
                 .unwrap(),
             PairingCompleteOutcome::Expired
         );
@@ -9559,7 +9894,7 @@ mod tests {
         // Unknown codes complete nothing.
         assert_eq!(
             store
-                .pairing_complete(&[0xFF; 32], &parent_approval(), NOW + 1)
+                .pairing_complete(&[0xFF; 32], &parent_approval(), default_enroll_role(), NOW + 1)
                 .unwrap(),
             PairingCompleteOutcome::UnknownCode
         );
@@ -9567,7 +9902,7 @@ mod tests {
 
         assert_eq!(
             store
-                .pairing_complete(&code_hash, &parent_approval(), NOW + 1)
+                .pairing_complete(&code_hash, &parent_approval(), default_enroll_role(), NOW + 1)
                 .unwrap(),
             PairingCompleteOutcome::Completed
         );
@@ -9594,7 +9929,7 @@ mod tests {
         // The same code never completes twice.
         assert_eq!(
             store
-                .pairing_complete(&code_hash, &parent_approval(), NOW + 2)
+                .pairing_complete(&code_hash, &parent_approval(), default_enroll_role(), NOW + 2)
                 .unwrap(),
             PairingCompleteOutcome::AlreadyUsed
         );
@@ -9612,7 +9947,7 @@ mod tests {
             .unwrap();
         assert_eq!(
             store
-                .pairing_complete(&code_hash, &parent_approval(), NOW + 600)
+                .pairing_complete(&code_hash, &parent_approval(), default_enroll_role(), NOW + 600)
                 .unwrap(),
             PairingCompleteOutcome::Expired
         );
@@ -9764,6 +10099,44 @@ mod tests {
             );
         }
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn users_member_role_migration_assigns_founder_and_is_idempotent() {
+        let store = test_store();
+        let first = [0x11u8; 32];
+        let second = [0x22u8; 32];
+        let fledgling = [0x33u8; 32];
+        let sponsor = [0x44u8; 32];
+        store.user_register(&first, "First").unwrap();
+        store
+            .connection()
+            .execute(
+                "UPDATE users SET created_at = 100 WHERE pubkey = ?",
+                params![hex_encode_pubkey(&first)],
+            )
+            .unwrap();
+        store.user_register(&second, "Second").unwrap();
+        store.user_register(&fledgling, "Guest").unwrap();
+        store.member_set_fledgling(&fledgling, &sponsor).unwrap();
+        store.users_member_role_init().unwrap();
+        assert_eq!(
+            store.member_role_get(&first).unwrap(),
+            HouseholdMemberRole::Founder
+        );
+        assert_eq!(
+            store.member_role_get(&second).unwrap(),
+            HouseholdMemberRole::User
+        );
+        assert_eq!(
+            store.member_role_get(&fledgling).unwrap(),
+            HouseholdMemberRole::Fledgling
+        );
+        store.users_member_role_init().unwrap();
+        assert_eq!(
+            store.member_role_get(&first).unwrap(),
+            HouseholdMemberRole::Founder
+        );
     }
 
     #[test]

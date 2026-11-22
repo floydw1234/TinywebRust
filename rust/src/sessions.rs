@@ -726,13 +726,20 @@ pub fn set_child_visibility(
     level: VisibilityLevel,
     now: u64,
 ) -> Result<()> {
-    if !store.parents_of(child)?.contains(set_by) {
+    if !store.member_is_admin(set_by)? {
         eprintln!(
-            "sessions: rejected visibility change for child={} by non-parent={}",
+            "sessions: rejected visibility change for child={} by non-admin={}",
             hex(child),
             hex(set_by)
         );
-        return Err(malformed("only a parent of the child may set their visibility level"));
+        return Err(malformed("only a household admin may set visibility level"));
+    }
+    let target_role = store.member_role_get(child)?;
+    if !matches!(
+        target_role,
+        crate::store::HouseholdMemberRole::User | crate::store::HouseholdMemberRole::Fledgling
+    ) {
+        return Err(malformed("visibility targets must be user or fledgling members"));
     }
     store.visibility_set(child, level, set_by, now)?;
     Ok(())
@@ -1487,6 +1494,14 @@ mod tests {
         join(&store, &b);
         join(&store, &kid);
         store.parent_link_add(&parent.member_pk, &kid.member_pk).unwrap();
+        store
+            .member_role_set(
+                &parent.member_pk,
+                crate::store::HouseholdMemberRole::SuperUser,
+                None,
+                NOW,
+            )
+            .unwrap();
         (store, a, b, kid, parent)
     }
 
