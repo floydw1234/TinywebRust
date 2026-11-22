@@ -366,6 +366,9 @@ pub struct GossipPeerInfo {
     pub first_seen: u64,
     pub last_seen: u64,
     pub tags: String,
+    /// SHA-256 fingerprint (hex) of this peer box's HTTPS certificate,
+    /// learned at pairing or bootstrap. Empty when not yet known.
+    pub tls_cert_sha256: String,
 }
 
 /// One row of the `node_trust` table: a node/member public key
@@ -1003,6 +1006,8 @@ pub struct BoxPairRequest {
     pub address: String,
     pub gossip_port: u16,
     pub api_port: u16,
+    /// Requesting box's TLS certificate pin from `POST /sync/pair/request`.
+    pub tls_cert_sha256: Option<String>,
     /// `pending`, `approved`, or `denied`.
     pub status: String,
     pub requested_at: u64,
@@ -1264,6 +1269,10 @@ const CREATE_IDX_PEERS_LAST_SEEN: &str =
     "CREATE INDEX IF NOT EXISTS idx_gossip_peers_last_seen ON gossip_peers(last_seen);";
 const CREATE_IDX_PEERS_PUBKEY: &str =
     "CREATE INDEX IF NOT EXISTS idx_gossip_peers_node_pubkey ON gossip_peers(node_pubkey);";
+const ADD_PEER_TLS_CERT_SHA256: &str =
+    "ALTER TABLE gossip_peers ADD COLUMN tls_cert_sha256 TEXT;";
+const ADD_BOX_PAIR_TLS: &str =
+    "ALTER TABLE box_pair_requests ADD COLUMN tls_cert_sha256 TEXT;";
 const CREATE_NODE_TRUST: &str = "CREATE TABLE IF NOT EXISTS node_trust ( node_pubkey BLOB PRIMARY KEY, hostname TEXT, trusted_at INTEGER NOT NULL, source TEXT NOT NULL DEFAULT '');";
 const CREATE_DEVICES: &str = "CREATE TABLE IF NOT EXISTS devices ( member_pubkey BLOB NOT NULL, device_pubkey BLOB NOT NULL, label TEXT NOT NULL DEFAULT '', cert BLOB NOT NULL, cert_hash BLOB NOT NULL, status TEXT NOT NULL DEFAULT 'active', issued_at INTEGER NOT NULL DEFAULT 0, expires_at INTEGER NOT NULL DEFAULT 0, revoked_at INTEGER, created_at INTEGER NOT NULL DEFAULT (strftime('%s','now')), updated_at INTEGER NOT NULL DEFAULT (strftime('%s','now')), PRIMARY KEY (member_pubkey, device_pubkey));";
 const CREATE_PAIRING_CODES: &str = "CREATE TABLE IF NOT EXISTS pairing_codes ( code_hash BLOB PRIMARY KEY, member_pubkey BLOB NOT NULL, device_pubkey BLOB NOT NULL, display_name TEXT NOT NULL DEFAULT '', cert BLOB NOT NULL, cert_hash BLOB NOT NULL, status TEXT NOT NULL DEFAULT 'pending', created_at INTEGER NOT NULL, expires_at INTEGER NOT NULL, used_at INTEGER, invite_id TEXT, is_fledgling INTEGER NOT NULL DEFAULT 0, fledgling_sponsor_member_pubkey BLOB);";
@@ -2918,7 +2927,62 @@ impl Store {
         }
         self.conn.execute_batch(CREATE_IDX_PEERS_LAST_SEEN)?;
         self.conn.execute_batch(CREATE_IDX_PEERS_PUBKEY)?;
+        match self.conn.execute_batch(ADD_PEER_TLS_CERT_SHA256) {
+            Ok(()) => {}
+            Err(e) if e.to_string().contains("duplicate column name") => {}
+            Err(e) => return Err(e.into()),
+        }
         self.node_trust_init()
+    }
+
+    /// Stored TLS certificate pin for a gossip peer, if any.
+    pub fn gossip_peers_tls_pin_get(&self, hostname: &str) -> Result<Option<String>> {
+        self.gossip_peers_init()?;
+        let mut stmt = self
+            .conn
+            .prepare("SELECT tls_cert_sha256 FROM gossip_peers WHERE hostname = ?")?;
+        let mut rows = stmt.query(params![hostname])?;
+        match rows.next()? {
+            Some(row) => {
+                let pin: Option<String> = row.get(0)?;
+                Ok(pin.filter(|p| !p.is_empty() && crate::tls::is_tls_pin_hex(p)))
+            }
+            None => Ok(None),
+        }
+    }
+
+    /// Persist the peer box TLS pin for `hostname` (pairing or bootstrap).
+    pub fn gossip_peers_tls_pin_set(&self, hostname: &str, tls_cert_sha256: &str) -> Result<()> {
+        if hostname.is_empty() {
+            return Err(invalid("hostname is empty"));
+        }
+        if !crate::tls::is_tls_pin_hex(tls_cert_sha256) {
+            return Err(invalid("tls_cert_sha256 is not valid hex"));
+        }
+        self.gossip_peers_init()?;
+        let changed = self.conn.execute(
+            "UPDATE gossip_peers SET tls_cert_sha256 = ? WHERE hostname = ?",
+            params![tls_cert_sha256, hostname],
+        )?;
+        if changed == 0 {
+            return Err(invalid("unknown gossip peer hostname"));
+        }
+        Ok(())
+    }
+
+    /// After `GET /sync/pair/status` reports `approved`, record the home
+    /// peer's address book row, trust, and TLS pin.
+    pub fn pairing_apply_approved_peer(
+        &self,
+        node_pubkey: &[u8; PUBKEY_SIZE],
+        address: &str,
+        gossip_port: u16,
+        api_port: u16,
+        tls_cert_sha256: &str,
+    ) -> Result<()> {
+        self.node_trust_add(node_pubkey, Some(address), "pairing")?;
+        self.gossip_peers_add_or_update(address, gossip_port, api_port, None)?;
+        self.gossip_peers_tls_pin_set(address, tls_cert_sha256)
     }
 
     /// Create the `node_trust` table and migrate any legacy
@@ -2999,7 +3063,7 @@ impl Store {
     pub fn gossip_peers_fetch_all(&self) -> Result<Vec<GossipPeerInfo>> {
         self.gossip_peers_init()?;
         let mut stmt = self.conn.prepare(
-            "SELECT hostname, gossip_port, api_port, COALESCE((SELECT node_pubkey FROM node_trust WHERE node_trust.hostname = gossip_peers.hostname ORDER BY trusted_at ASC LIMIT 1), node_pubkey), first_seen, last_seen, COALESCE(tags, '') FROM gossip_peers ORDER BY hostname",
+            "SELECT hostname, gossip_port, api_port, COALESCE((SELECT node_pubkey FROM node_trust WHERE node_trust.hostname = gossip_peers.hostname ORDER BY trusted_at ASC LIMIT 1), node_pubkey), first_seen, last_seen, COALESCE(tags, ''), COALESCE(tls_cert_sha256, '') FROM gossip_peers ORDER BY hostname",
         )?;
         let rows = stmt.query_map(params![], peer_from_row)?;
         let mut out = Vec::new();
@@ -3122,6 +3186,11 @@ impl Store {
     /// Create the `box_pair_requests` table if needed.
     pub fn box_pair_init(&self) -> Result<()> {
         self.conn.execute_batch(CREATE_BOX_PAIR_REQUESTS)?;
+        match self.conn.execute_batch(ADD_BOX_PAIR_TLS) {
+            Ok(()) => {}
+            Err(e) if e.to_string().contains("duplicate column name") => {}
+            Err(e) => return Err(e.into()),
+        }
         Ok(())
     }
 
@@ -3136,11 +3205,17 @@ impl Store {
         address: &str,
         gossip_port: u16,
         api_port: u16,
+        tls_cert_sha256: Option<&str>,
         now: u64,
     ) -> Result<i64> {
         self.box_pair_init()?;
         if address.is_empty() {
             return Err(invalid("box pair address is empty"));
+        }
+        if let Some(pin) = tls_cert_sha256 {
+            if !crate::tls::is_tls_pin_hex(pin) {
+                return Err(invalid("tls_cert_sha256 is not valid hex"));
+            }
         }
         if let Some(existing) = self.box_pair_get_by_pubkey(node_pubkey)? {
             if existing.status == "approved" {
@@ -3149,11 +3224,12 @@ impl Store {
             let status = "pending";
             let resolved_at: Option<i64> = None;
             self.conn.execute(
-                "UPDATE box_pair_requests SET address = ?, gossip_port = ?, api_port = ?, status = ?, requested_at = ?, resolved_at = ? WHERE node_pubkey = ?",
+                "UPDATE box_pair_requests SET address = ?, gossip_port = ?, api_port = ?, tls_cert_sha256 = COALESCE(?, tls_cert_sha256), status = ?, requested_at = ?, resolved_at = ? WHERE node_pubkey = ?",
                 params![
                     address,
                     gossip_port as i64,
                     api_port as i64,
+                    tls_cert_sha256,
                     status,
                     now as i64,
                     resolved_at,
@@ -3163,12 +3239,13 @@ impl Store {
             return Ok(existing.id);
         }
         self.conn.execute(
-            "INSERT INTO box_pair_requests (node_pubkey, address, gossip_port, api_port, status, requested_at, resolved_at) VALUES (?, ?, ?, ?, 'pending', ?, NULL)",
+            "INSERT INTO box_pair_requests (node_pubkey, address, gossip_port, api_port, tls_cert_sha256, status, requested_at, resolved_at) VALUES (?, ?, ?, ?, ?, 'pending', ?, NULL)",
             params![
                 &node_pubkey[..],
                 address,
                 gossip_port as i64,
                 api_port as i64,
+                tls_cert_sha256,
                 now as i64,
             ],
         )?;
@@ -3178,7 +3255,7 @@ impl Store {
     pub fn box_pair_get_by_id(&self, id: i64) -> Result<Option<BoxPairRequest>> {
         self.box_pair_init()?;
         let mut stmt = self.conn.prepare(
-            "SELECT id, node_pubkey, address, gossip_port, api_port, status, requested_at, resolved_at FROM box_pair_requests WHERE id = ?",
+            "SELECT id, node_pubkey, address, gossip_port, api_port, tls_cert_sha256, status, requested_at, resolved_at FROM box_pair_requests WHERE id = ?",
         )?;
         let mut rows = stmt.query(params![id])?;
         match rows.next()? {
@@ -3193,7 +3270,7 @@ impl Store {
     ) -> Result<Option<BoxPairRequest>> {
         self.box_pair_init()?;
         let mut stmt = self.conn.prepare(
-            "SELECT id, node_pubkey, address, gossip_port, api_port, status, requested_at, resolved_at FROM box_pair_requests WHERE node_pubkey = ?",
+            "SELECT id, node_pubkey, address, gossip_port, api_port, tls_cert_sha256, status, requested_at, resolved_at FROM box_pair_requests WHERE node_pubkey = ?",
         )?;
         let mut rows = stmt.query(params![&node_pubkey[..]])?;
         match rows.next()? {
@@ -3205,7 +3282,7 @@ impl Store {
     pub fn box_pair_list_pending(&self) -> Result<Vec<BoxPairRequest>> {
         self.box_pair_init()?;
         let mut stmt = self.conn.prepare(
-            "SELECT id, node_pubkey, address, gossip_port, api_port, status, requested_at, resolved_at FROM box_pair_requests WHERE status = 'pending' ORDER BY requested_at ASC, id ASC",
+            "SELECT id, node_pubkey, address, gossip_port, api_port, tls_cert_sha256, status, requested_at, resolved_at FROM box_pair_requests WHERE status = 'pending' ORDER BY requested_at ASC, id ASC",
         )?;
         let rows = stmt.query_map([], box_pair_from_row)?;
         let mut out = Vec::new();
@@ -3235,6 +3312,9 @@ impl Store {
         }
         self.node_trust_add(&req.node_pubkey, Some(&req.address), "pairing")?;
         self.gossip_peers_add_or_update(&req.address, req.gossip_port, req.api_port, None)?;
+        if let Some(pin) = &req.tls_cert_sha256 {
+            let _ = self.gossip_peers_tls_pin_set(&req.address, pin);
+        }
         Ok(true)
     }
 
@@ -7795,15 +7875,17 @@ fn pairing_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<PairingRecord> 
 
 fn box_pair_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<BoxPairRequest> {
     let node_blob: Vec<u8> = row.get(1)?;
-    let resolved: Option<i64> = row.get(7)?;
+    let resolved: Option<i64> = row.get(8)?;
+    let pin: Option<String> = row.get(5)?;
     Ok(BoxPairRequest {
         id: row.get(0)?,
         node_pubkey: blob_to_array(&node_blob),
         address: row.get(2)?,
         gossip_port: row.get::<_, i64>(3)? as u16,
         api_port: row.get::<_, i64>(4)? as u16,
-        status: row.get(5)?,
-        requested_at: row.get::<_, i64>(6)? as u64,
+        tls_cert_sha256: pin.filter(|p| !p.is_empty()),
+        status: row.get(6)?,
+        requested_at: row.get::<_, i64>(7)? as u64,
         resolved_at: resolved.map(|v| v as u64),
     })
 }
@@ -8191,6 +8273,7 @@ fn peer_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<GossipPeerInfo> {
         first_seen: row.get::<_, i64>(4)? as u64,
         last_seen: row.get::<_, i64>(5)? as u64,
         tags: row.get(6)?,
+        tls_cert_sha256: row.get::<_, String>(7)?,
     })
 }
 
@@ -8696,7 +8779,7 @@ mod tests {
         let store = test_store();
         let key = [0x77u8; 32];
         let id = store
-            .box_pair_upsert_request(&key, "box-new", 9001, 8001, 100)
+            .box_pair_upsert_request(&key, "box-new", 9001, 8001, None, 100)
             .unwrap();
         assert!(id > 0);
         let req = store.box_pair_get_by_id(id).unwrap().unwrap();
@@ -8704,7 +8787,7 @@ mod tests {
         assert_eq!(req.address, "box-new");
 
         let id2 = store
-            .box_pair_upsert_request(&key, "box-new-2", 9002, 8002, 101)
+            .box_pair_upsert_request(&key, "box-new-2", 9002, 8002, None, 101)
             .unwrap();
         assert_eq!(id2, id);
         assert_eq!(
@@ -8717,11 +8800,22 @@ mod tests {
         assert!(store.node_trust_is_trusted(&key).unwrap());
         let peers = store.gossip_peers_fetch_all().unwrap();
         assert!(peers.iter().any(|p| p.hostname == "box-new-2" && p.api_port == 8002));
+
+        let newcomer_pin = "a".repeat(64);
+        let key2 = [0x99u8; 32];
+        let id_pin = store
+            .box_pair_upsert_request(&key2, "pinned-box", 9005, 8005, Some(&newcomer_pin), 105)
+            .unwrap();
+        assert!(store.box_pair_approve(id_pin, 106).unwrap());
+        assert_eq!(
+            store.gossip_peers_tls_pin_get("pinned-box").unwrap(),
+            Some(newcomer_pin)
+        );
         assert!(!store.box_pair_approve(id, 201).unwrap());
 
         let other = [0x88u8; 32];
         let id3 = store
-            .box_pair_upsert_request(&other, "box-c", 9003, 8003, 102)
+            .box_pair_upsert_request(&other, "box-c", 9003, 8003, None, 102)
             .unwrap();
         assert!(store.box_pair_deny(id3, 103).unwrap());
         assert_eq!(
@@ -8729,7 +8823,7 @@ mod tests {
             "denied"
         );
         let id4 = store
-            .box_pair_upsert_request(&other, "box-c", 9003, 8003, 104)
+            .box_pair_upsert_request(&other, "box-c", 9003, 8003, None, 104)
             .unwrap();
         assert_eq!(id4, id3);
         assert_eq!(
