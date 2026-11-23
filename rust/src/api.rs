@@ -145,6 +145,8 @@ pub enum RequestAuthResult {
     /// The same authenticated request was presented again within
     /// the timestamp window (replay cache).
     ReplayDetected,
+    /// `X-Nonce` was present but not 32 lowercase hex chars (16 bytes).
+    InvalidNonce,
 }
 
 impl RequestAuthResult {
@@ -161,6 +163,7 @@ impl RequestAuthResult {
             RequestAuthResult::FutureTimestamp => "Request timestamp too far in future",
             RequestAuthResult::Error => "Authentication error",
             RequestAuthResult::ReplayDetected => "Replayed request",
+            RequestAuthResult::InvalidNonce => "Invalid nonce format",
         }
     }
 }
@@ -186,6 +189,20 @@ pub fn compute_request_digest_legacy(
     hasher.finalize().into()
 }
 
+/// Parse an `X-Nonce` header: exactly 32 lowercase hex chars
+/// (16 raw bytes). Anything else is malformed.
+pub fn parse_nonce(header: &str) -> Option<[u8; 16]> {
+    let bytes = header.as_bytes();
+    if bytes.len() != 32
+        || !bytes
+            .iter()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(b))
+    {
+        return None;
+    }
+    <[u8; 16]>::try_from(hex_decode(header)?.as_slice()).ok()
+}
+
 /// The request signing digest (current clients):
 /// `SHA256("TWREQUEST\0" || method || uri || query? || timestamp || pubkey32 || SHA256(body))`.
 /// `query` is included only when non-empty (C `hm->query.len > 0`).
@@ -198,6 +215,22 @@ pub fn compute_request_digest(
     pubkey: &[u8; 32],
     body: &[u8],
 ) -> [u8; 32] {
+    compute_request_digest_with_nonce(method, uri, query, timestamp, pubkey, None, body)
+}
+
+/// TWREQUEST digest with the optional nonce (spec `/tmp/nonce-spec.md`):
+/// when `nonce` is present, the 16 raw nonce bytes are inserted
+/// after the pubkey and before `SHA256(body)`; when absent the
+/// digest is exactly [`compute_request_digest`].
+pub fn compute_request_digest_with_nonce(
+    method: &str,
+    uri: &str,
+    query: &str,
+    timestamp: &str,
+    pubkey: &[u8; 32],
+    nonce: Option<&[u8; 16]>,
+    body: &[u8],
+) -> [u8; 32] {
     let mut hasher = Sha256::new();
     hasher.update(b"TWREQUEST\0");
     hasher.update(method.as_bytes());
@@ -207,25 +240,37 @@ pub fn compute_request_digest(
     }
     hasher.update(timestamp.as_bytes());
     hasher.update(pubkey);
+    if let Some(nonce) = nonce {
+        hasher.update(nonce);
+    }
     let body_hash: [u8; 32] = Sha256::digest(body).into();
     hasher.update(body_hash);
     hasher.finalize().into()
 }
 
-/// In-memory replay cache for signed HTTP requests. The same
-/// `(device_pubkey, timestamp, signature)` seen twice while the
-/// timestamp is still inside [`REQUEST_TIMESTAMP_WINDOW`] is
-/// refused.
+/// In-memory replay cache for signed HTTP requests. Without a
+/// nonce, the same `(device_pubkey, timestamp, signature)` seen
+/// twice while the timestamp is still inside
+/// [`REQUEST_TIMESTAMP_WINDOW`] is refused. With a valid nonce,
+/// the replay key is `(device_pubkey, nonce16)` (spec
+/// `/tmp/nonce-spec.md`).
 #[derive(Debug)]
 pub struct RequestReplayCache {
-    inner: Mutex<HashMap<RequestReplayKey, ()>>,
+    /// Key -> request timestamp (for window pruning).
+    inner: Mutex<HashMap<RequestReplayKey, u64>>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-struct RequestReplayKey {
-    device: [u8; 32],
-    timestamp: u64,
-    signature: [u8; 64],
+enum RequestReplayKey {
+    Signature {
+        device: [u8; 32],
+        timestamp: u64,
+        signature: [u8; 64],
+    },
+    Nonce {
+        device: [u8; 32],
+        nonce: [u8; 16],
+    },
 }
 
 impl RequestReplayCache {
@@ -244,20 +289,39 @@ impl RequestReplayCache {
         signature: &[u8; 64],
         now: u64,
     ) -> bool {
-        let key = RequestReplayKey {
-            device: *device,
-            timestamp,
-            signature: *signature,
+        self.note_success_with_nonce(device, timestamp, signature, None, now)
+    }
+
+    /// Like [`Self::note_success`], but when `nonce` is present the
+    /// replay key is `(device, nonce)` instead of the signature triple.
+    pub fn note_success_with_nonce(
+        &self,
+        device: &[u8; 32],
+        timestamp: u64,
+        signature: &[u8; 64],
+        nonce: Option<&[u8; 16]>,
+        now: u64,
+    ) -> bool {
+        let key = match nonce {
+            Some(nonce) => RequestReplayKey::Nonce {
+                device: *device,
+                nonce: *nonce,
+            },
+            None => RequestReplayKey::Signature {
+                device: *device,
+                timestamp,
+                signature: *signature,
+            },
         };
         let mut guard = self.inner.lock().unwrap();
-        guard.retain(|k, _| {
-            k.timestamp >= now.saturating_sub(REQUEST_TIMESTAMP_WINDOW)
-                && k.timestamp <= now.saturating_add(REQUEST_FUTURE_SKEW)
+        guard.retain(|_, ts| {
+            *ts >= now.saturating_sub(REQUEST_TIMESTAMP_WINDOW)
+                && *ts <= now.saturating_add(REQUEST_FUTURE_SKEW)
         });
         if guard.contains_key(&key) {
             return true;
         }
-        guard.insert(key, ());
+        guard.insert(key, timestamp);
         false
     }
 }
@@ -332,20 +396,30 @@ pub fn validate_request_auth_at(
     };
     let signature: [u8; 64] = signature.try_into().unwrap();
 
+    // 3b. Optional nonce: present but malformed is an auth failure.
+    let nonce: Option<[u8; 16]> = match request.header("X-Nonce") {
+        Some(v) => match parse_nonce(v) {
+            Some(n) => Some(n),
+            None => return Err(RequestAuthResult::InvalidNonce),
+        },
+        None => None,
+    };
+
     // 4+5. Digest and Ed25519 verification (body-bound).
-    let digest = compute_request_digest(
+    let digest = compute_request_digest_with_nonce(
         &request.method,
         &request.path,
         &request.query,
         &timestamp_str,
         &pubkey,
+        nonce.as_ref(),
         &request.body,
     );
     if !validation::verify_signature(&signature, &digest, &pubkey) {
         return Err(RequestAuthResult::InvalidSignature);
     }
 
-    if replay.note_success(&pubkey, timestamp, &signature, now) {
+    if replay.note_success_with_nonce(&pubkey, timestamp, &signature, nonce.as_ref(), now) {
         eprintln!(
             "request_auth: rejected replayed TWREQUEST from {}",
             hex_encode(&pubkey)
@@ -8749,6 +8823,43 @@ mod tests {
         }
     }
 
+    fn signed_request_with_nonce(
+        signing: &SigningKey,
+        pubkey: &[u8; 32],
+        method: &str,
+        path: &str,
+        query: &str,
+        timestamp: u64,
+        body: &[u8],
+        nonce: Option<&[u8; 16]>,
+    ) -> Request {
+        let timestamp = test_sign_timestamp(timestamp);
+        let digest = compute_request_digest_with_nonce(
+            method,
+            path,
+            query,
+            &timestamp.to_string(),
+            pubkey,
+            nonce,
+            body,
+        );
+        let signature = signing.sign(&digest).to_bytes();
+        let mut headers = HashMap::new();
+        headers.insert("x-user-pubkey".to_string(), hex_encode(pubkey));
+        headers.insert("x-signature".to_string(), hex_encode(&signature));
+        headers.insert("x-timestamp".to_string(), timestamp.to_string());
+        if let Some(nonce) = nonce {
+            headers.insert("x-nonce".to_string(), hex_encode(nonce));
+        }
+        Request {
+            method: method.to_string(),
+            path: path.to_string(),
+            query: query.to_string(),
+            headers,
+            body: body.to_vec(),
+        }
+    }
+
     fn insert_test_device(
         store: &Store,
         member: &[u8; 32],
@@ -8911,6 +9022,179 @@ mod tests {
         assert_eq!(
             validate_request_auth_at(&req, &store, &state.request_replay_cache, now),
             Err(RequestAuthResult::ReplayDetected)
+        );
+    }
+
+    #[test]
+    fn nonce_digest_inserts_raw_nonce_after_pubkey() {
+        let pubkey = [3u8; 32];
+        let nonce = [0xabu8; 16];
+        let body = b"payload";
+        let body_hash: [u8; 32] = Sha256::digest(body).into();
+        let mut hasher = Sha256::new();
+        hasher.update(b"TWREQUEST\0");
+        hasher.update(b"GET");
+        hasher.update(b"/messages/recent");
+        hasher.update(b"user=ab");
+        hasher.update(b"1700000000");
+        hasher.update(pubkey);
+        hasher.update(nonce);
+        hasher.update(body_hash);
+        let expected: [u8; 32] = hasher.finalize().into();
+        assert_eq!(
+            compute_request_digest_with_nonce(
+                "GET",
+                "/messages/recent",
+                "user=ab",
+                "1700000000",
+                &pubkey,
+                Some(&nonce),
+                body,
+            ),
+            expected
+        );
+        // Absent nonce is exactly the legacy digest.
+        assert_eq!(
+            compute_request_digest_with_nonce(
+                "GET",
+                "/messages/recent",
+                "user=ab",
+                "1700000000",
+                &pubkey,
+                None,
+                body,
+            ),
+            compute_request_digest(
+                "GET",
+                "/messages/recent",
+                "user=ab",
+                "1700000000",
+                &pubkey,
+                body,
+            )
+        );
+    }
+
+    #[test]
+    fn nonce_different_nonces_identical_requests_both_pass() {
+        let (state, pubkey, signing) = test_state();
+        let now = 1_700_000_000;
+        let store = state.store.lock().unwrap();
+        let nonce_a = [0x11u8; 16];
+        let nonce_b = [0x22u8; 16];
+        let req_a = signed_request_with_nonce(
+            &signing, &pubkey, "GET", "/health", "", now, &[], Some(&nonce_a),
+        );
+        let req_b = signed_request_with_nonce(
+            &signing, &pubkey, "GET", "/health", "", now, &[], Some(&nonce_b),
+        );
+        assert_eq!(
+            validate_request_auth_at(&req_a, &store, &state.request_replay_cache, now),
+            Ok(pubkey)
+        );
+        assert_eq!(
+            validate_request_auth_at(&req_b, &store, &state.request_replay_cache, now),
+            Ok(pubkey)
+        );
+    }
+
+    #[test]
+    fn nonce_same_nonce_twice_rejected_as_replay() {
+        let (state, pubkey, signing) = test_state();
+        let now = 1_700_000_000;
+        let store = state.store.lock().unwrap();
+        let nonce = [0x33u8; 16];
+        let req = signed_request_with_nonce(
+            &signing, &pubkey, "GET", "/health", "", now, &[], Some(&nonce),
+        );
+        assert_eq!(
+            validate_request_auth_at(&req, &store, &state.request_replay_cache, now),
+            Ok(pubkey)
+        );
+        // Identical replay.
+        assert_eq!(
+            validate_request_auth_at(&req, &store, &state.request_replay_cache, now),
+            Err(RequestAuthResult::ReplayDetected)
+        );
+        // Re-signed with a different timestamp (different signature)
+        // but the same nonce: still a replay, keyed on (pubkey, nonce).
+        let req2 = signed_request_with_nonce(
+            &signing, &pubkey, "GET", "/health", "", now + 1, &[], Some(&nonce),
+        );
+        assert_eq!(
+            validate_request_auth_at(&req2, &store, &state.request_replay_cache, now + 1),
+            Err(RequestAuthResult::ReplayDetected)
+        );
+    }
+
+    #[test]
+    fn nonce_signature_without_nonce_fails_when_header_present() {
+        let (state, pubkey, signing) = test_state();
+        let now = 1_700_000_000;
+        let store = state.store.lock().unwrap();
+        // Signed without the nonce (legacy digest), then X-Nonce added.
+        let mut req = signed_request(&signing, &pubkey, "GET", "/health", "", now);
+        req.headers
+            .insert("x-nonce".to_string(), hex_encode(&[0x44u8; 16]));
+        assert_eq!(
+            validate_request_auth_at(&req, &store, &state.request_replay_cache, now),
+            Err(RequestAuthResult::InvalidSignature)
+        );
+    }
+
+    #[test]
+    fn nonce_malformed_is_auth_failure() {
+        let (state, pubkey, signing) = test_state();
+        let now = 1_700_000_000;
+        let store = state.store.lock().unwrap();
+        for bad in [
+            "",
+            "abcd",
+            "zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz",
+            "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+            "aabbccddeeff001122334455667788990",
+        ] {
+            let mut req = signed_request_with_nonce(
+                &signing,
+                &pubkey,
+                "GET",
+                "/health",
+                "",
+                now,
+                &[],
+                Some(&[0x55u8; 16]),
+            );
+            req.headers.insert("x-nonce".to_string(), bad.to_string());
+            assert_eq!(
+                validate_request_auth_at(&req, &store, &state.request_replay_cache, now),
+                Err(RequestAuthResult::InvalidNonce),
+                "nonce {bad:?} must be an auth failure"
+            );
+        }
+    }
+
+    #[test]
+    fn nonce_legacy_requests_behave_as_before() {
+        let (state, pubkey, signing) = test_state();
+        let now = 1_700_000_000;
+        let store = state.store.lock().unwrap();
+        // No X-Nonce header at all: valid request passes.
+        let req = signed_request(&signing, &pubkey, "GET", "/health", "", now);
+        assert!(!req.headers.contains_key("x-nonce"));
+        assert_eq!(
+            validate_request_auth_at(&req, &store, &state.request_replay_cache, now),
+            Ok(pubkey)
+        );
+        // Signature-keyed replay still applies without a nonce.
+        assert_eq!(
+            validate_request_auth_at(&req, &store, &state.request_replay_cache, now),
+            Err(RequestAuthResult::ReplayDetected)
+        );
+        // A distinct legacy request (different timestamp/signature) passes.
+        let req2 = signed_request(&signing, &pubkey, "GET", "/health", "", now + 1);
+        assert_eq!(
+            validate_request_auth_at(&req2, &store, &state.request_replay_cache, now + 1),
+            Ok(pubkey)
         );
     }
 
