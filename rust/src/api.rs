@@ -7715,7 +7715,7 @@ fn handle_family_roles_get(state: &ApiState, request: &Request) -> Response {
         match store.member_roles_list() {
             Ok(rows) => Ok(rows
                 .into_iter()
-                .filter(|(pk, _)| store.user_exists(pk))
+                .filter(|(pk, _, _)| store.user_exists(pk))
                 .collect::<Vec<_>>()),
             Err(e) => Err(e),
         }
@@ -7724,17 +7724,30 @@ fn handle_family_roles_get(state: &ApiState, request: &Request) -> Response {
         Ok(rows) => {
             let members: Vec<serde_json::Value> = rows
                 .iter()
-                .map(|(pk, role)| {
-                    json!({
-                        "member_pubkey": hex_encode(pk),
-                        "role": role.as_str(),
-                    })
-                })
+                .map(|(pk, role, sponsor)| family_role_member_json(pk, role, sponsor.as_ref()))
                 .collect();
             Response::json(200, json!({ "members": members }).to_string())
         }
         Err(_) => Response::json_error(500, "Store error"),
     }
+}
+
+fn family_role_member_json(
+    pk: &[u8; PUBKEY_SIZE],
+    role: &crate::store::HouseholdMemberRole,
+    sponsor: Option<&[u8; PUBKEY_SIZE]>,
+) -> serde_json::Value {
+    let mut obj = json!({
+        "member_pubkey": hex_encode(pk),
+        "role": role.as_str(),
+    });
+    if *role == crate::store::HouseholdMemberRole::Fledgling {
+        obj["fledgling_sponsor_member_pubkey"] = match sponsor {
+            Some(s) => json!(hex_encode(s)),
+            None => serde_json::Value::Null,
+        };
+    }
+    obj
 }
 
 /// `POST /family/roles` — change a member's role (device-signed).
@@ -7830,15 +7843,16 @@ fn handle_family_roles_set(state: &ApiState, request: &Request) -> Response {
     let now = now_epoch();
     if let Err(e) = store.member_role_set(&target, new_role, sponsor, now) {
         family_roles_reject("set", &format!("store error: {e}"));
-        return Response::json_error(400, "Could not set role");
+        return Response::json_error(500, "Store error");
     }
+    let sponsor_out = if new_role == HouseholdMemberRole::Fledgling {
+        sponsor
+    } else {
+        None
+    };
     Response::json(
         200,
-        json!({
-            "member_pubkey": hex_encode(&target),
-            "role": new_role.as_str(),
-        })
-        .to_string(),
+        family_role_member_json(&target, &new_role, sponsor_out.as_ref()).to_string(),
     )
 }
 
@@ -15959,6 +15973,19 @@ mod tests {
                 .member_role_get(&victim.member_pk)
                 .unwrap(),
             crate::store::HouseholdMemberRole::Fledgling
+        );
+        let resp = handle_request(&state, &signed_get(&founder, role_path, ""));
+        assert_eq!(resp.status, 200);
+        let list_v: serde_json::Value = serde_json::from_slice(&resp.body).unwrap();
+        let entry = list_v["members"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|m| m["member_pubkey"] == hex_encode(&victim.member_pk))
+            .unwrap();
+        assert_eq!(
+            entry["fledgling_sponsor_member_pubkey"],
+            json!(hex_encode(&sponsor))
         );
     }
 
