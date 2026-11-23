@@ -5956,14 +5956,12 @@ fn handle_games(state: &ApiState, request: &Request) -> Response {
 fn sync_reject(context: &str, reason: &str) {
     eprintln!("api sync: rejected {context}: {reason}");
 }
-/// Auth for the box-to-box sync endpoints: either an
-/// enrolled device (the phones and the test page, as before)
-/// or a peer BOX presenting its node key — the key must be
-/// in node_trust (pairing put it there) and the request must
+/// Auth for the box-to-box sync data endpoints: node auth
+/// only. A peer BOX must present its node key — the key must
+/// be in node_trust (pairing put it there) and the request must
 /// carry a fresh signature from it (crate::sync node auth).
-/// A request carrying node headers is judged on them alone:
-/// a bad node signature is a rejection, never a fall-through
-/// to device auth.
+/// Member/enrolled-device auth does not suffice for these
+/// endpoints, which expose the whole household store.
 fn authenticate_sync(state: &ApiState, request: &Request) -> Result<(), Response> {
     if let Some(pubkey_hex) = request.header("X-Node-Pubkey") {
         let reject = |reason: &str| {
@@ -6006,7 +6004,8 @@ fn authenticate_sync(state: &ApiState, request: &Request) -> Result<(), Response
         }
         return Ok(());
     }
-    authenticate_enrolled(state, request, "sync").map(|_| ())
+    sync_reject("node auth", "missing node pubkey header");
+    Err(Response::json_error(401, "Invalid node signature"))
 }
 
 fn sync_pair_reject(context: &str, reason: &str) {
@@ -14320,6 +14319,48 @@ mod tests {
         bad.headers
             .insert("x-node-signature".to_string(), "00".repeat(128));
         assert_eq!(handle_request(&state, &bad).status, 401);
+    }
+
+    #[test]
+    fn sync_data_endpoints_require_node_auth_not_enrolled_member() {
+        let state = empty_state();
+        let member = group_test_member(&state, "Member");
+        // Enrolled member (even fledgling-grade) cannot pull sync data.
+        for (method, path) in [
+            ("GET", "/sync/fingerprint"),
+            ("GET", "/sync/digests"),
+            ("GET", "/sync/roster"),
+            ("GET", "/sync/blob-ids"),
+            ("POST", "/sync/pull"),
+        ] {
+            let resp = if method == "POST" {
+                handle_request(&state, &signed_json(&member, method, path, json!({ "digests": [] })))
+            } else {
+                handle_request(&state, &signed_get(&member, path, ""))
+            };
+            assert_eq!(resp.status, 401, "{method} {path}: {}", String::from_utf8_lossy(&resp.body));
+        }
+        // Trusted node succeeds on fingerprint/digests.
+        let node = SigningKey::from_bytes(&[0xDD; 32]);
+        let node_pk = node.verifying_key().to_bytes();
+        {
+            let store = state.store.lock().unwrap();
+            store.node_trust_add(&node_pk, Some("peer-box"), "pairing").unwrap();
+        }
+        assert_eq!(
+            handle_request(&state, &signed_node_request(&node, "GET", "/sync/fingerprint", Vec::new())).status,
+            200
+        );
+        assert_eq!(
+            handle_request(&state, &signed_node_request(&node, "GET", "/sync/digests", Vec::new())).status,
+            200
+        );
+        // Untrusted node is refused.
+        let rogue = SigningKey::from_bytes(&[0x99; 32]);
+        assert_eq!(
+            handle_request(&state, &signed_node_request(&rogue, "GET", "/sync/fingerprint", Vec::new())).status,
+            401
+        );
     }
 
     #[test]
