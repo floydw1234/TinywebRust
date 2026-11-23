@@ -910,8 +910,8 @@ their side, so a correct 200 matters.
 
 ### POST /household/config
 
-Parent-only replacement of the enabled-Apps list (a recorded
-parent of a household member, or the founding member).
+Parent-only replacement of the enabled-Apps list (a household
+admin: `founder` or `super_user` assigned role).
 Authenticated; non-parents get `403`. Body:
 
 ```json
@@ -1483,15 +1483,14 @@ following read already reflects it.
 
 ### How "parent" is determined
 
-TV control authority (below) uses the same parent
+TV control authority (below) uses the same admin
 determination the node already uses for parent-only
 household config (`POST /household/config`):
 `Store::is_household_parent` — a member is a household
-parent iff they are a recorded parent of any household
-member (a row in `parent_links` naming them as
-`parent_member_pubkey`) OR they are the founding
-(first-registered, active) member. There is no separate TV
-parent flag.
+parent (admin) iff their assigned role is `founder` or
+`super_user`. Parent links are retained for calendar and
+legacy data but no longer confer admin authority. There is
+no separate TV parent flag.
 
 ### TV state (content type 169)
 

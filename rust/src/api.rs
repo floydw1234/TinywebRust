@@ -41,7 +41,8 @@ use crate::proto::{
 };
 use crate::store::{
     DeviceStatus, EnrollmentRecord, EventRecord, GroupRecord, LocationRecord, PairingRecord,
-    PermissionScope, ReactionRecord, Store, PERMISSION_VIEW_LOCATION, PUBKEY_SIZE,
+    PermissionScope, ReactionRecord, Store, DEFAULT_ENABLED_APPS, PERMISSION_VIEW_LOCATION,
+    PUBKEY_SIZE,
 };
 use crate::validation::{
     self, GossipValidationConfig,
@@ -610,8 +611,7 @@ impl Response {
         }
     }
     fn json_error(status: u16, error: &str) -> Self {
-        // The exact literal shape the C handlers reply with.
-        Response::json(status, format!("{{\"error\":\"{error}\"}}"))
+        Response::json(status, json!({ "error": error }).to_string())
     }
     fn plain(status: u16, body: &str) -> Self {
         Response {
@@ -729,7 +729,8 @@ pub enum Route {
     WatchItems,
     /// `DELETE /watch/items/:id` — remove one library item.
     WatchItem { item_id: String },
-    /// `GET /watch/progress` — own Watch resume progress.
+
+/// `GET /watch/progress` — own Watch resume progress.
     WatchProgress,
     /// `POST /watch/stream-token` — issue a playback token.
     WatchStreamToken,
@@ -2343,7 +2344,8 @@ fn handle_get_location(state: &ApiState, request: &Request) -> Response {
     };
     let latest = match latest {
         Ok(Some(d)) => d,
-        _ => return Response::json_error(404, "Location not found"),
+        Ok(None) => return Response::json_error(404, "Location not found"),
+        Err(_) => return Response::json_error(500, "Store error"),
     };
     let body = json!({
         "is_envelope": latest.is_envelope,
@@ -3692,17 +3694,24 @@ fn group_json(store: &Store, record: &GroupRecord) -> serde_json::Value {
     })
 }
 
-/// "Enrolled" for group purposes: a registered user with at
-/// least one device on record. Enrollment (Phase B3) writes
-/// both atomically, so a bare `users` row (a pre-enrollment
-/// legacy registration) has no device and cannot take part in
-/// group crypto.
+/// "Enrolled": a registered user with at least one currently
+/// trusted device (active, unexpired, cert verifies). Revoked
+/// or expired devices do not count, so revoking a lost phone
+/// cuts off enrolled-gated endpoints.
 fn is_enrolled(store: &Store, member: &[u8; PUBKEY_SIZE]) -> bool {
-    store.user_exists(member)
-        && store
-            .device_list(member)
-            .map(|devices| !devices.is_empty())
-            .unwrap_or(false)
+    if !store.user_exists(member) {
+        return false;
+    }
+    let now = now_epoch();
+    match store.device_list(member) {
+        Ok(devices) => devices.iter().any(|d| {
+            matches!(
+                store.device_is_trusted(member, &d.device_pubkey, now),
+                Ok(true)
+            )
+        }),
+        Err(_) => false,
+    }
 }
 
 /// Fire the Phase B4 rotation trigger for one group after a
@@ -4318,6 +4327,17 @@ fn handle_revoke_device(state: &ApiState, request: &Request) -> Response {
 
 fn content_reject(context: &str, reason: &str) {
     eprintln!("api content: rejected {context}: {reason}");
+}
+
+fn content_project_or_fail(
+    label: &str,
+    result: crate::store::Result<usize>,
+) -> Result<(), Response> {
+    result.map_err(|e| {
+        content_reject("submit", &format!("{label} projection failed: {e}"));
+        Response::json_error(500, "Projection failed")
+    })?;
+    Ok(())
 }
 
 /// `POST /content/submit` — the generalized content path
@@ -5107,9 +5127,12 @@ fn handle_content_submit(state: &ApiState, request: &Request) -> Response {
         if store.gossip_store_save_envelope(&envelope, expires_at).is_err() {
             return Response::json_error(500, "Storage failed");
         }
-        let _ = store.gossip_store_mark_seen(&digest, expires_at);
+        if let Err(e) = store.gossip_store_mark_seen(&digest, expires_at) {
+            content_reject("submit", &format!("mark_seen failed: {e}"));
+            return Response::json_error(500, "Store error");
+        }
         if let Some((share, sm, sd, rm, rd)) = &share_audit {
-            let _ = store.share_record_insert(
+            if let Err(e) = store.share_record_insert(
                 &share.session_id,
                 &share.group_id,
                 sm,
@@ -5117,71 +5140,88 @@ fn handle_content_submit(state: &ApiState, request: &Request) -> Response {
                 rm,
                 rd,
                 request.body.as_slice(),
-            );
+            ) {
+                content_reject("submit", &format!("share_record_insert failed: {e}"));
+                return Response::json_error(500, "Store error");
+            }
         }
-        if event_submit.is_some() {
-            // Fold the new version into the events projection
-            // right away (the projection pass would catch it on
-            // the next read regardless).
-            let _ = store.events_project_pending();
+        macro_rules! project_if {
+            ($cond:expr, $label:expr, $call:expr) => {
+                if $cond {
+                    if let Err(r) = content_project_or_fail($label, $call) {
+                        return r;
+                    }
+                }
+            };
         }
-        if reaction_submit.is_some() {
-            let _ = store.reactions_project_pending();
-        }
-        if location_submit.is_some() {
-            let _ = store.locations_project_pending();
-        }
-        if blob_submit.is_some() {
-            let _ = store.blobs_project_pending();
-        }
-        if watch_item_submit.is_some() {
-            let _ = store.watch_items_project_pending();
-        }
-        if watch_progress_submit.is_some() {
-            let _ = store.watch_progress_project_pending();
-        }
-        if call_signal_submit.is_some() {
-            let _ = store.call_signals_project_pending();
-        }
-        if tv_state_submit.is_some() {
-            let _ = store.tv_state_project_pending();
-        }
-        if couch_seat_submit.is_some() {
-            let _ = store.couch_seats_project_pending();
-        }
-        if couch_chat_submit.is_some() {
-            let _ = store.couch_chat_project_pending();
-        }
-        if missed_note_submit.is_some() {
-            let _ = store.missed_notes_project_pending();
-        }
-        if game_record_submit.is_some() {
-            let _ = store.game_records_project_pending();
-        }
-        if game_chat_submit.is_some() {
-            let _ = store.game_chats_project_pending();
-        }
-        if photo_comment_submit.is_some() {
-            let _ = store.photo_comments_project_pending();
-        }
-        if lobby_presence_submit.is_some() {
-            let _ = store.lobby_presence_project_pending();
-        }
-        if lobby_signal_submit.is_some() {
-            let _ = store.lobby_signals_project_pending();
-        }
-        if house_announcement_submit.is_some() {
-            let _ = store.house_announcements_project_pending();
-        }
-        if event_rsvp_submit.is_some() {
-            let _ = store.event_rsvps_project_pending();
-        }
-        if chore_definition_submit.is_some() {
-            let _ = store.chores_definitions_project_pending();
-        }
-        if chore_update_submit.is_some() {
-            let _ = store.chores_updates_project_pending();
-        }
+        project_if!(event_submit.is_some(), "events", store.events_project_pending());
+        project_if!(reaction_submit.is_some(), "reactions", store.reactions_project_pending());
+        project_if!(location_submit.is_some(), "locations", store.locations_project_pending());
+        project_if!(blob_submit.is_some(), "blobs", store.blobs_project_pending());
+        project_if!(watch_item_submit.is_some(), "watch_items", store.watch_items_project_pending());
+        project_if!(
+            watch_progress_submit.is_some(),
+            "watch_progress",
+            store.watch_progress_project_pending()
+        );
+        project_if!(
+            call_signal_submit.is_some(),
+            "call_signals",
+            store.call_signals_project_pending()
+        );
+        project_if!(tv_state_submit.is_some(), "tv_state", store.tv_state_project_pending());
+        project_if!(
+            couch_seat_submit.is_some(),
+            "couch_seats",
+            store.couch_seats_project_pending()
+        );
+        project_if!(
+            couch_chat_submit.is_some(),
+            "couch_chat",
+            store.couch_chat_project_pending()
+        );
+        project_if!(
+            missed_note_submit.is_some(),
+            "missed_notes",
+            store.missed_notes_project_pending()
+        );
+        project_if!(
+            game_record_submit.is_some(),
+            "game_records",
+            store.game_records_project_pending()
+        );
+        project_if!(game_chat_submit.is_some(), "game_chats", store.game_chats_project_pending());
+        project_if!(
+            photo_comment_submit.is_some(),
+            "photo_comments",
+            store.photo_comments_project_pending()
+        );
+        project_if!(
+            lobby_presence_submit.is_some(),
+            "lobby_presence",
+            store.lobby_presence_project_pending()
+        );
+        project_if!(
+            lobby_signal_submit.is_some(),
+            "lobby_signals",
+            store.lobby_signals_project_pending()
+        );
+        project_if!(
+            house_announcement_submit.is_some(),
+            "house_announcements",
+            store.house_announcements_project_pending()
+        );
+        project_if!(event_rsvp_submit.is_some(), "event_rsvps", store.event_rsvps_project_pending());
+        project_if!(
+            chore_definition_submit.is_some(),
+            "chores_definitions",
+            store.chores_definitions_project_pending()
+        );
+        project_if!(
+            chore_update_submit.is_some(),
+            "chores_updates",
+            store.chores_updates_project_pending()
+        );
     }
     // Push wake-up: an accepted INVITE wakes the addressee's
     // devices via the control plane. Fire-and-forget on a
@@ -5301,6 +5341,9 @@ fn stream_token_member(
         return None;
     }
     if record.blob_id != blob_id[..] {
+        return None;
+    }
+    if !store.user_exists(&record.member_pubkey) || !is_enrolled(&store, &record.member_pubkey) {
         return None;
     }
     Some(record.member_pubkey)
@@ -5631,9 +5674,62 @@ fn handle_watch_items(state: &ApiState, request: &Request) -> Response {
     }
 }
 
+/// Whether `blob_id` is still referenced by a live record
+/// other than watch item `exclude_item_id`: another live watch
+/// item, a photo with comments, a missed-note voice blob, or a
+/// live non-library blob announcement (photo/voice/file whose
+/// bytes are its own content). Errors read as referenced
+/// (fail closed: keep the bytes).
+fn blob_still_referenced(store: &Store, blob_id: &[u8; 32], exclude_item_id: &[u8]) -> bool {
+    match store.watch_items_list(false) {
+        Ok(items) => {
+            if items.iter().any(|i| {
+                i.item_id != exclude_item_id
+                    && (i.media_blob_id == blob_id[..] || i.poster_blob_id == blob_id[..])
+            }) {
+                return true;
+            }
+        }
+        Err(_) => return true,
+    }
+    match store.photo_comments_for_blob(blob_id, 0) {
+        Ok(rows) if !rows.is_empty() => return true,
+        Ok(_) => {}
+        Err(_) => return true,
+    }
+    if store.missed_notes_project_pending().is_err() {
+        return true;
+    }
+    {
+        let conn = store.connection();
+        match conn.query_row(
+            "SELECT COUNT(*) FROM missed_notes WHERE voice_blob_id = ?1",
+            rusqlite::params![&blob_id[..]],
+            |r| r.get::<_, i64>(0),
+        ) {
+            Ok(n) if n > 0 => return true,
+            Ok(_) => {}
+            Err(_) => return true,
+        }
+    }
+    match store.blob_get(blob_id) {
+        Ok(Some(rec)) if !rec.deleted && !rec.library => return true,
+        _ => {}
+    }
+    false
+}
+
 /// `DELETE /watch/items/:id` — remove a library item by item id
-/// or media/poster blob id (hex). Parent-only; drops read-table
-/// rows and deletes on-disk blob bytes when present.
+/// or media/poster blob id (hex). Parent-only. Like event
+/// deletion, a deletion is a family fact, so it is content, not
+/// a bare API call: the body must carry the signed tombstone
+/// envelope (`deleted = true`, newer `updated_at`, signed by
+/// the item adder's device) for the item named in the path.
+/// The tombstone is stored/broadcast via the same
+/// verify/project path as `POST /content/submit`, so peers fold
+/// it and stop serving the item. Blob bytes are reclaimed
+/// locally only when no other live record references them;
+/// byte-delete failures are logged, never silent.
 fn handle_watch_item_delete(state: &ApiState, request: &Request, id_hex: &str) -> Response {
     let requester = match authenticate_enrolled(state, request, "watch delete") {
         Ok(k) => k,
@@ -5671,35 +5767,123 @@ fn handle_watch_item_delete(state: &ApiState, request: &Request, id_hex: &str) -
         );
         return Response::json_error(404, "Watch item not found");
     };
-    let item_id = item.item_id.clone();
-    let media = item.media_blob_id.clone();
-    let poster = item.poster_blob_id.clone();
-    let deleted = {
+    if request.body.is_empty() {
+        watch_reject(
+            "delete",
+            "DELETE requires the signed tombstone envelope in the body",
+        );
+        return Response::json_error(
+            400,
+            "DELETE requires the signed tombstone envelope in the body",
+        );
+    }
+    if request.body.len() > MAX_BODY_BYTES {
+        return Response::json_error(413, "Payload too large");
+    }
+    let envelope = match Envelope::decode(request.body.as_slice()) {
+        Ok(e) => e,
+        Err(_) => {
+            watch_reject("delete", "body is not a valid Envelope protobuf");
+            return Response::json_error(400, "Invalid protobuf");
+        }
+    };
+    if let Err(e) = validation::gossip_validate_envelope(
+        &envelope,
+        &state.validation_config,
+        now_epoch(),
+    ) {
+        let result = Err(e);
+        let reason = validation::gossip_validation_error_string(&result);
+        watch_reject("delete", &format!("envelope validation failed: {reason}"));
+        return Response::json_error(400, reason);
+    }
+    let header = envelope.header.as_ref().expect("validated envelope has header");
+    if header.content_type != crate::watch::CONTENT_WATCH_LIBRARY_ITEM {
+        watch_reject("delete", "envelope is not a watch library item");
+        return Response::json_error(400, "Invalid content type");
+    }
+    let now = now_epoch();
+    let tombstone = {
         let store = state.store.lock().unwrap();
-        match store.watch_item_delete_local(&item_id) {
-            Ok(v) => v,
-            Err(_) => {
-                watch_reject("delete", "store error");
-                return Response::json_error(500, "Store error");
+        match crate::watch::verify_watch_item_envelope(&store, &envelope, now) {
+            Ok(t) => t,
+            Err(e) => {
+                watch_reject("delete", &format!("tombstone rejected: {e}"));
+                return Response::json_error(403, &format!("Watch item rejected: {e}"));
             }
         }
     };
-    if !deleted {
-        watch_reject(
-            "delete",
-            &format!("no live watch item for id {}", id_hex),
-        );
-        return Response::json_error(404, "Watch item not found");
+    if !tombstone.deleted {
+        watch_reject("delete", "envelope is not a tombstone version (deleted = false)");
+        return Response::json_error(400, "Not a tombstone version");
     }
-    if media.len() == 32 {
-        let mut media_id = [0u8; 32];
-        media_id.copy_from_slice(&media);
-        let _ = crate::blobs::blob_delete_bytes(&state.blob_dir, &media_id);
+    if tombstone.item_id != item.item_id {
+        watch_reject("delete", "tombstone item id does not match path id");
+        return Response::json_error(400, "Watch item id mismatch");
     }
-    if poster.len() == 32 {
-        let mut poster_id = [0u8; 32];
-        poster_id.copy_from_slice(&poster);
-        let _ = crate::blobs::blob_delete_bytes(&state.blob_dir, &poster_id);
+    if tombstone.actor_member_pubkey != requester.as_slice() {
+        watch_reject("delete", "tombstone actor is not the requester");
+        return Response::json_error(403, "Watch item actor must be the requesting member");
+    }
+    let item_id = item.item_id.clone();
+    let media = item.media_blob_id.clone();
+    let poster = item.poster_blob_id.clone();
+    let digest = crate::store::location_store_compute_digest_envelope(&envelope);
+    let expires_at = validation::gossip_validation_expiration(&envelope, &state.validation_config);
+    {
+        let store = state.store.lock().unwrap();
+        match store.gossip_store_has_seen(&digest) {
+            Ok(true) => {}
+            Ok(false) => {
+                if store.gossip_store_save_envelope(&envelope, expires_at).is_err() {
+                    watch_reject("delete", "store error saving tombstone");
+                    return Response::json_error(500, "Storage failed");
+                }
+                let _ = store.gossip_store_mark_seen(&digest, expires_at);
+            }
+            Err(_) => return Response::json_error(500, "Internal error"),
+        }
+        if let Err(e) = store.watch_items_project_pending() {
+            watch_reject("delete", &format!("tombstone projection failed: {e}"));
+            return Response::json_error(500, "Store error");
+        }
+        // Confirm the tombstone folded: the item must no longer be live.
+        match store.watch_item_resolve(&item_id) {
+            Ok(None) => {}
+            Ok(Some(_)) => {
+                watch_reject("delete", "tombstone did not fold (item still live)");
+                return Response::json_error(500, "Store error");
+            }
+            Err(_) => return Response::json_error(500, "Store error"),
+        }
+    }
+    if let Some(gossip) = &state.gossip {
+        let service = gossip.lock().unwrap();
+        let _ = service.broadcast_envelope(&envelope);
+    }
+    // Local blob-byte cleanup, reference-checked.
+    for (label, blob) in [("media", &media), ("poster", &poster)] {
+        if blob.len() == 32 {
+            let mut blob_id = [0u8; 32];
+            blob_id.copy_from_slice(blob);
+            let referenced = {
+                let store = state.store.lock().unwrap();
+                blob_still_referenced(&store, &blob_id, &item_id)
+            };
+            if referenced {
+                watch_reject(
+                    "delete",
+                    &format!("{label} blob {} still referenced; keeping bytes", hex_encode(&blob_id)),
+                );
+                continue;
+            }
+            if let Err(e) = crate::blobs::blob_delete_bytes(&state.blob_dir, &blob_id) {
+                watch_reject(
+                    "delete",
+                    &format!("failed to delete {label} blob {} bytes: {e}", hex_encode(&blob_id)),
+                );
+            }
+        }
     }
     Response::json(
         200,
@@ -5949,14 +6133,12 @@ fn handle_games(state: &ApiState, request: &Request) -> Response {
 fn sync_reject(context: &str, reason: &str) {
     eprintln!("api sync: rejected {context}: {reason}");
 }
-/// Auth for the box-to-box sync endpoints: either an
-/// enrolled device (the phones and the test page, as before)
-/// or a peer BOX presenting its node key — the key must be
-/// in node_trust (pairing put it there) and the request must
+/// Auth for the box-to-box sync data endpoints: node auth
+/// only. A peer BOX must present its node key — the key must
+/// be in node_trust (pairing put it there) and the request must
 /// carry a fresh signature from it (crate::sync node auth).
-/// A request carrying node headers is judged on them alone:
-/// a bad node signature is a rejection, never a fall-through
-/// to device auth.
+/// Member/enrolled-device auth does not suffice for these
+/// endpoints, which expose the whole household store.
 fn authenticate_sync(state: &ApiState, request: &Request) -> Result<(), Response> {
     if let Some(pubkey_hex) = request.header("X-Node-Pubkey") {
         let reject = |reason: &str| {
@@ -5999,7 +6181,8 @@ fn authenticate_sync(state: &ApiState, request: &Request) -> Result<(), Response
         }
         return Ok(());
     }
-    authenticate_enrolled(state, request, "sync").map(|_| ())
+    sync_reject("node auth", "missing node pubkey header");
+    Err(Response::json_error(401, "Invalid node signature"))
 }
 
 fn sync_pair_reject(context: &str, reason: &str) {
@@ -7125,9 +7308,16 @@ fn handle_call_stats(state: &ApiState, request: &Request) -> Response {
                     Err(_) => return Err(Response::json_error(500, "Store error")),
                 }
             }
-            match trusted.first() {
-                Some(d) => Ok(*d),
-                None => Err(Response::json_error(403, "Not enrolled")),
+            match trusted.as_slice() {
+                [only] => Ok(*only),
+                [] => Err(Response::json_error(403, "Not enrolled")),
+                _ => {
+                    callstats_reject("device_pubkey required: caller has several devices");
+                    Err(Response::json_error(
+                        400,
+                        "device_pubkey required: caller has several enrolled devices",
+                    ))
+                }
             }
         })();
         match resolved {
@@ -7364,8 +7554,8 @@ fn parent_links_reject(context: &str, reason: &str) {
 }
 
 fn parse_parent_link_pubkeys(body: &serde_json::Value) -> Option<([u8; PUBKEY_SIZE], [u8; PUBKEY_SIZE])> {
-    let parent = json_hex_32(body, "parent_member_pubkey")?;
-    let child = json_hex_32(body, "child_member_pubkey")?;
+    let parent = json_hex_32(body, "parent_member_pubkey").or_else(|| json_hex_32(body, "parent"))?;
+    let child = json_hex_32(body, "child_member_pubkey").or_else(|| json_hex_32(body, "child"))?;
     Some((parent, child))
 }
 
@@ -7386,8 +7576,8 @@ fn handle_family_parent_links_get(state: &ApiState, request: &Request) -> Respon
                 .iter()
                 .map(|row| {
                     json!({
-                        "parent": hex_encode(&row.parent_member_pubkey),
-                        "child": hex_encode(&row.child_member_pubkey),
+                        "parent_member_pubkey": hex_encode(&row.parent_member_pubkey),
+                        "child_member_pubkey": hex_encode(&row.child_member_pubkey),
                     })
                 })
                 .collect();
@@ -7425,6 +7615,10 @@ fn handle_family_parent_links_add(state: &ApiState, request: &Request) -> Respon
         parent_links_reject("add", "missing or invalid parent/child pubkeys");
         return Response::json_error(400, "Missing or invalid parent_member_pubkey or child_member_pubkey");
     };
+    if parent == child {
+        parent_links_reject("add", "parent and child are the same member");
+        return Response::json_error(400, "Parent and child must not be the same member");
+    }
     let store = state.store.lock().unwrap();
     if !store.user_exists(&parent) {
         parent_links_reject(
@@ -7447,8 +7641,8 @@ fn handle_family_parent_links_add(state: &ApiState, request: &Request) -> Respon
         200,
         json!({
             "status": "linked",
-            "parent": hex_encode(&parent),
-            "child": hex_encode(&child),
+            "parent_member_pubkey": hex_encode(&parent),
+            "child_member_pubkey": hex_encode(&child),
         })
         .to_string(),
     )
@@ -7480,6 +7674,10 @@ fn handle_family_parent_links_remove(state: &ApiState, request: &Request) -> Res
         parent_links_reject("remove", "missing or invalid parent/child pubkeys");
         return Response::json_error(400, "Missing or invalid parent_member_pubkey or child_member_pubkey");
     };
+    if parent == child {
+        parent_links_reject("remove", "parent and child are the same member");
+        return Response::json_error(400, "Parent and child must not be the same member");
+    }
     let store = state.store.lock().unwrap();
     if !store.user_exists(&parent) {
         parent_links_reject(
@@ -7502,8 +7700,8 @@ fn handle_family_parent_links_remove(state: &ApiState, request: &Request) -> Res
         200,
         json!({
             "status": "unlinked",
-            "parent": hex_encode(&parent),
-            "child": hex_encode(&child),
+            "parent_member_pubkey": hex_encode(&parent),
+            "child_member_pubkey": hex_encode(&child),
         })
         .to_string(),
     )
@@ -7525,7 +7723,7 @@ fn handle_family_roles_get(state: &ApiState, request: &Request) -> Response {
         match store.member_roles_list() {
             Ok(rows) => Ok(rows
                 .into_iter()
-                .filter(|(pk, _)| store.user_exists(pk))
+                .filter(|(pk, _, _)| store.user_exists(pk))
                 .collect::<Vec<_>>()),
             Err(e) => Err(e),
         }
@@ -7534,17 +7732,30 @@ fn handle_family_roles_get(state: &ApiState, request: &Request) -> Response {
         Ok(rows) => {
             let members: Vec<serde_json::Value> = rows
                 .iter()
-                .map(|(pk, role)| {
-                    json!({
-                        "member_pubkey": hex_encode(pk),
-                        "role": role.as_str(),
-                    })
-                })
+                .map(|(pk, role, sponsor)| family_role_member_json(pk, role, sponsor.as_ref()))
                 .collect();
             Response::json(200, json!({ "members": members }).to_string())
         }
         Err(_) => Response::json_error(500, "Store error"),
     }
+}
+
+fn family_role_member_json(
+    pk: &[u8; PUBKEY_SIZE],
+    role: &crate::store::HouseholdMemberRole,
+    sponsor: Option<&[u8; PUBKEY_SIZE]>,
+) -> serde_json::Value {
+    let mut obj = json!({
+        "member_pubkey": hex_encode(pk),
+        "role": role.as_str(),
+    });
+    if *role == crate::store::HouseholdMemberRole::Fledgling {
+        obj["fledgling_sponsor_member_pubkey"] = match sponsor {
+            Some(s) => json!(hex_encode(s)),
+            None => serde_json::Value::Null,
+        };
+    }
+    obj
 }
 
 /// `POST /family/roles` — change a member's role (device-signed).
@@ -7640,15 +7851,16 @@ fn handle_family_roles_set(state: &ApiState, request: &Request) -> Response {
     let now = now_epoch();
     if let Err(e) = store.member_role_set(&target, new_role, sponsor, now) {
         family_roles_reject("set", &format!("store error: {e}"));
-        return Response::json_error(400, "Could not set role");
+        return Response::json_error(500, "Store error");
     }
+    let sponsor_out = if new_role == HouseholdMemberRole::Fledgling {
+        sponsor
+    } else {
+        None
+    };
     Response::json(
         200,
-        json!({
-            "member_pubkey": hex_encode(&target),
-            "role": new_role.as_str(),
-        })
-        .to_string(),
+        family_role_member_json(&target, &new_role, sponsor_out.as_ref()).to_string(),
     )
 }
 
@@ -7901,8 +8113,14 @@ fn handle_family_visibility_get(state: &ApiState, request: &Request) -> Response
             family_visibility_reject("get", "non-admin cannot read another member's visibility");
             return Response::json_error(403, "Forbidden");
         }
-        let level = store.visibility_get(&target).unwrap_or(crate::store::VisibilityLevel::None);
-        let monitoring = store.monitoring_enabled().unwrap_or(false);
+        let level = match store.visibility_get(&target) {
+            Ok(l) => l,
+            Err(_) => return Response::json_error(500, "Store error"),
+        };
+        let monitoring = match store.monitoring_enabled() {
+            Ok(m) => m,
+            Err(_) => return Response::json_error(500, "Store error"),
+        };
         let effective = if monitoring { level } else { crate::store::VisibilityLevel::None };
         return Response::json(
             200,
@@ -7923,7 +8141,10 @@ fn handle_family_visibility_get(state: &ApiState, request: &Request) -> Response
         Ok(v) => v,
         Err(_) => return Response::json_error(500, "Store error"),
     };
-    let monitoring = store.monitoring_enabled().unwrap_or(false);
+    let monitoring = match store.monitoring_enabled() {
+        Ok(m) => m,
+        Err(_) => return Response::json_error(500, "Store error"),
+    };
     let settings: Vec<serde_json::Value> = rows
         .iter()
         .map(|row| {
@@ -7986,13 +8207,27 @@ fn handle_household_config_set(state: &ApiState, request: &Request) -> Response 
         household_reject("config set", "missing or invalid enabled_apps");
         return Response::json_error(400, "Missing or invalid enabled_apps");
     };
+    if apps_value.is_empty() {
+        household_reject("config set", "enabled_apps is empty");
+        return Response::json_error(400, "enabled_apps must not be empty");
+    }
     let mut apps: Vec<String> = Vec::new();
     for value in apps_value {
         let Some(app) = value.as_str().filter(|s| !s.is_empty()) else {
             household_reject("config set", "enabled_apps holds a non-string or empty entry");
             return Response::json_error(400, "Invalid enabled_apps entry");
         };
-        apps.push(app.to_string());
+        if !DEFAULT_ENABLED_APPS.contains(&app) {
+            household_reject("config set", &format!("unknown app id {app}"));
+            return Response::json_error(400, &format!("Unknown app id: {app}"));
+        }
+        if !apps.iter().any(|a| a == app) {
+            apps.push(app.to_string());
+        }
+    }
+    if apps.is_empty() {
+        household_reject("config set", "enabled_apps is empty after validation");
+        return Response::json_error(400, "enabled_apps must not be empty");
     }
     let now = now_epoch();
     let result = {
@@ -8133,8 +8368,14 @@ fn submit_event_envelope(
                 if store.gossip_store_save_envelope(envelope, expires_at).is_err() {
                     return Err(Response::json_error(500, "Storage failed"));
                 }
-                let _ = store.gossip_store_mark_seen(&digest, expires_at);
-                let _ = store.events_project_pending();
+                if let Err(e) = store.gossip_store_mark_seen(&digest, expires_at) {
+                    events_reject("submit", &format!("mark_seen failed: {e}"));
+                    return Err(Response::json_error(500, "Store error"));
+                }
+                if let Err(e) = store.events_project_pending() {
+                    events_reject("submit", &format!("events projection failed: {e}"));
+                    return Err(Response::json_error(500, "Projection failed"));
+                }
                 false
             }
             Err(_) => return Err(Response::json_error(500, "Internal error")),
@@ -8283,7 +8524,7 @@ fn handle_delete_event(state: &ApiState, request: &Request, event_id_hex: &str) 
 /// `GET /events/:id` — one event's currently held version
 /// (including a tombstone; the record says `deleted`).
 fn handle_get_event(state: &ApiState, request: &Request, event_id_hex: &str) -> Response {
-    if let Err(r) = authenticate(state, request) {
+    if let Err(r) = authenticate_enrolled(state, request, "event get") {
         return r;
     }
     let event_id = match parse_event_id("get", event_id_hex) {
@@ -8295,7 +8536,7 @@ fn handle_get_event(state: &ApiState, request: &Request, event_id_hex: &str) -> 
         store.event_get(&event_id)
     };
     match record {
-        Ok(Some(rec)) => Response::json(200, event_json(&rec).to_string()),
+        Ok(Some(rec)) => Response::json(200, json!({ "event": event_json(&rec) }).to_string()),
         Ok(None) => Response::json_error(404, "Event not found"),
         Err(_) => Response::json_error(500, "Store error"),
     }
@@ -8322,7 +8563,7 @@ fn query_i64(request: &Request, name: &str, default: i64) -> Result<i64, Respons
 /// Tombstones are hidden unless `include_deleted=1`.
 /// Defaults: from = 0, to = 2100-01-01 UTC.
 fn handle_list_events(state: &ApiState, request: &Request) -> Response {
-    if let Err(r) = authenticate(state, request) {
+    if let Err(r) = authenticate_enrolled(state, request, "events") {
         return r;
     }
     let from = match query_i64(request, "from", 0) {
@@ -8384,11 +8625,11 @@ fn reaction_json(reaction: &ReactionRecord) -> serde_json::Value {
 /// or was addressed to, and reaction envelopes are addressed
 /// to no key (like events). It therefore cannot serve a
 /// thread's reactions, from all members, to a thread reader;
-/// this projection-backed endpoint can. Any authenticated
+/// this projection-backed endpoint can. Any enrolled
 /// household member may read a context's reactions (the same
 /// household visibility events have).
 fn handle_list_reactions(state: &ApiState, request: &Request) -> Response {
-    if let Err(r) = authenticate(state, request) {
+    if let Err(r) = authenticate_enrolled(state, request, "reactions") {
         return r;
     }
     let Some(context) = request.query_var("context").filter(|c| !c.is_empty()) else {
@@ -8449,15 +8690,21 @@ fn location_json(location: &LocationRecord) -> serde_json::Value {
 /// sender/recipient and location envelopes are addressed to
 /// no key (like events/reactions), so it cannot serve every
 /// member's current location; this projection-backed
-/// endpoint can. Any authenticated household member may read
-/// it (the same household visibility events/reactions have).
+/// endpoint can. Only enrolled members may read it, and only
+/// locations they may view (self + permitted members) are returned.
 fn handle_list_locations(state: &ApiState, request: &Request) -> Response {
-    if let Err(r) = authenticate(state, request) {
-        return r;
-    }
+    let requester = match authenticate_enrolled(state, request, "locations") {
+        Ok(k) => k,
+        Err(r) => return r,
+    };
     let records = {
         let store = state.store.lock().unwrap();
-        store.locations_list()
+        store.locations_list().map(|records| {
+            records
+                .into_iter()
+                .filter(|r| location_can_view(&store, &requester, &r.actor_member_pubkey))
+                .collect::<Vec<_>>()
+        })
     };
     match records {
         Ok(records) => {
@@ -8512,7 +8759,7 @@ fn is_broadcast_content_type(content_type: u32) -> bool {
 }
 
 fn handle_content_recent(state: &ApiState, request: &Request) -> Response {
-    let requester = match authenticate(state, request) {
+    let requester = match authenticate_enrolled(state, request, "content recent") {
         Ok(k) => k,
         Err(r) => return r,
     };
@@ -9227,6 +9474,21 @@ mod tests {
             validate_request_auth_at(&req, &store, &state.request_replay_cache, now),
             Err(RequestAuthResult::InvalidSignature)
         );
+    }
+
+    #[test]
+    fn is_enrolled_requires_currently_trusted_device() {
+        let (state, pubkey, signing) = test_state();
+        let device = SigningKey::from_bytes(&[6u8; 32]).verifying_key().to_bytes();
+        let device2 = SigningKey::from_bytes(&[8u8; 32]).verifying_key().to_bytes();
+        let store = state.store.lock().unwrap();
+        assert!(!is_enrolled(&store, &pubkey));
+        insert_test_device(&store, &pubkey, &device, &signing);
+        assert!(is_enrolled(&store, &pubkey));
+        store.device_revoke(&pubkey, &device, now_epoch()).unwrap();
+        assert!(!is_enrolled(&store, &pubkey), "revoked device must not count");
+        insert_test_device(&store, &pubkey, &device2, &signing);
+        assert!(is_enrolled(&store, &pubkey), "second trusted device counts");
     }
 
     #[test]
@@ -12445,9 +12707,24 @@ mod tests {
         // Both devices revoked: the B4 distribution for a group
         // containing parent + child now offers the child nothing
         // (revocation feeds distribution through the trust check
-        // — verified here, not reimplemented).
-        let (_, created) = create_group(&state, &parent, "Family", &[&child]);
-        let (group_id, _hex) = group_id_of(&created);
+        // — verified here, not reimplemented). The group is created
+        // at the store level because HTTP create requires enrolled
+        // members and the child no longer has a trusted device.
+        let mut group_id = [0u8; 16];
+        getrandom::getrandom(&mut group_id).unwrap();
+        {
+            let now = now_epoch();
+            let store = state.store.lock().unwrap();
+            store
+                .group_create(&group_id, "Family", &parent.member_pk, now)
+                .unwrap();
+            store
+                .conversation_member_add(&group_id, &parent.member_pk, now)
+                .unwrap();
+            store
+                .conversation_member_add(&group_id, &child.member_pk, now)
+                .unwrap();
+        }
         let store = state.store.lock().unwrap();
         let dist = crate::sessions::compute_distribution(
             &store,
@@ -14122,7 +14399,8 @@ mod tests {
             now_epoch(),
         );
         assert_eq!(handle_request(&state, &del_child).status, 403);
-        let del_parent = signed_request(
+        // Bare DELETE without a signed tombstone envelope is refused.
+        let del_bare = signed_request(
             &parent.signing,
             &parent.member_pk,
             "DELETE",
@@ -14130,7 +14408,32 @@ mod tests {
             "",
             now_epoch(),
         );
-        assert_eq!(handle_request(&state, &del_parent).status, 200);
+        assert_eq!(handle_request(&state, &del_bare).status, 400);
+        // Signed tombstone (adder's device) deletes via the synced path.
+        let mut tomb = sample_watch_item(hex_decode(&blob_hex).unwrap(), now + 10);
+        tomb.deleted = true;
+        tomb.created_at = now;
+        tomb.added_by_member_pubkey = parent.member_pk.to_vec();
+        tomb.added_by_device_pubkey = parent.device_pk.to_vec();
+        let tomb_env = crate::watch::build_watch_item_envelope(&parent.ks, "phone", &tomb).unwrap();
+        let del_parent = signed_request_with_body(
+            &parent.signing,
+            &parent.member_pk,
+            "DELETE",
+            &format!("/watch/items/{item_hex}"),
+            "",
+            now_epoch(),
+            &tomb_env.encode_to_vec(),
+        );
+        let del_resp = handle_request(&state, &del_parent);
+        assert_eq!(del_resp.status, 200, "delete: {}", String::from_utf8_lossy(&del_resp.body));
+        // Tombstone is held (deleted version), not a hard delete.
+        {
+            let store = state.store.lock().unwrap();
+            let all = store.watch_items_list(true).unwrap();
+            assert_eq!(all.len(), 1);
+            assert!(all[0].deleted);
+        }
         let items_after = handle_request(&state, &signed_get(&parent, "/watch/items", ""));
         let after: serde_json::Value = serde_json::from_slice(&items_after.body).unwrap();
         assert_eq!(after["count"], 0);
@@ -14145,6 +14448,62 @@ mod tests {
             now_epoch(),
         );
         assert_eq!(handle_request(&state, &del_missing).status, 404);
+        let _ = std::fs::remove_dir_all(&state.blob_dir);
+    }
+
+    #[test]
+    fn watch_item_delete_keeps_shared_blob_bytes() {
+        let (state, parent, _child) = blob_state("watch-shared-blob");
+        let now = now_epoch();
+        let file = b"shared movie bytes";
+        let blob_hex = seed_watch_item(&state, &parent, file.to_vec(), now);
+        // Second live item referencing the same media blob.
+        let mut item2 = sample_watch_item(hex_decode(&blob_hex).unwrap(), now + 1);
+        item2.item_id = vec![8u8; 16];
+        let env2 = crate::watch::build_watch_item_envelope(&parent.ks, "phone", &item2).unwrap();
+        assert_eq!(submit_content(&state, &parent, &env2).status, 202);
+        let blob_id = hex_decode(&blob_hex).unwrap();
+        assert!(crate::blobs::blob_has_bytes(&state.blob_dir, &blob_id));
+        // Delete first item: bytes must survive (second item references them).
+        let mut tomb = sample_watch_item(blob_id.clone(), now + 10);
+        tomb.deleted = true;
+        tomb.created_at = now;
+        tomb.added_by_member_pubkey = parent.member_pk.to_vec();
+        tomb.added_by_device_pubkey = parent.device_pk.to_vec();
+        let tomb_env = crate::watch::build_watch_item_envelope(&parent.ks, "phone", &tomb).unwrap();
+        let del = signed_request_with_body(
+            &parent.signing,
+            &parent.member_pk,
+            "DELETE",
+            &format!("/watch/items/{}", hex_encode(&[7u8; 16])),
+            "",
+            now_epoch(),
+            &tomb_env.encode_to_vec(),
+        );
+        assert_eq!(handle_request(&state, &del).status, 200);
+        assert!(
+            crate::blobs::blob_has_bytes(&state.blob_dir, &blob_id),
+            "shared blob bytes must be kept"
+        );
+        // Delete second item: now unreferenced, bytes are reclaimed.
+        let mut tomb2 = sample_watch_item(blob_id.clone(), now + 20);
+        tomb2.item_id = vec![8u8; 16];
+        tomb2.deleted = true;
+        tomb2.created_at = now + 1;
+        tomb2.added_by_member_pubkey = parent.member_pk.to_vec();
+        tomb2.added_by_device_pubkey = parent.device_pk.to_vec();
+        let tomb2_env = crate::watch::build_watch_item_envelope(&parent.ks, "phone", &tomb2).unwrap();
+        let del2 = signed_request_with_body(
+            &parent.signing,
+            &parent.member_pk,
+            "DELETE",
+            &format!("/watch/items/{}", hex_encode(&[8u8; 16])),
+            "",
+            now_epoch(),
+            &tomb2_env.encode_to_vec(),
+        );
+        assert_eq!(handle_request(&state, &del2).status, 200);
+        assert!(!crate::blobs::blob_has_bytes(&state.blob_dir, &blob_id));
         let _ = std::fs::remove_dir_all(&state.blob_dir);
     }
 
@@ -14292,6 +14651,48 @@ mod tests {
         bad.headers
             .insert("x-node-signature".to_string(), "00".repeat(128));
         assert_eq!(handle_request(&state, &bad).status, 401);
+    }
+
+    #[test]
+    fn sync_data_endpoints_require_node_auth_not_enrolled_member() {
+        let state = empty_state();
+        let member = group_test_member(&state, "Member");
+        // Enrolled member (even fledgling-grade) cannot pull sync data.
+        for (method, path) in [
+            ("GET", "/sync/fingerprint"),
+            ("GET", "/sync/digests"),
+            ("GET", "/sync/roster"),
+            ("GET", "/sync/blob-ids"),
+            ("POST", "/sync/pull"),
+        ] {
+            let resp = if method == "POST" {
+                handle_request(&state, &signed_json(&member, method, path, json!({ "digests": [] })))
+            } else {
+                handle_request(&state, &signed_get(&member, path, ""))
+            };
+            assert_eq!(resp.status, 401, "{method} {path}: {}", String::from_utf8_lossy(&resp.body));
+        }
+        // Trusted node succeeds on fingerprint/digests.
+        let node = SigningKey::from_bytes(&[0xDD; 32]);
+        let node_pk = node.verifying_key().to_bytes();
+        {
+            let store = state.store.lock().unwrap();
+            store.node_trust_add(&node_pk, Some("peer-box"), "pairing").unwrap();
+        }
+        assert_eq!(
+            handle_request(&state, &signed_node_request(&node, "GET", "/sync/fingerprint", Vec::new())).status,
+            200
+        );
+        assert_eq!(
+            handle_request(&state, &signed_node_request(&node, "GET", "/sync/digests", Vec::new())).status,
+            200
+        );
+        // Untrusted node is refused.
+        let rogue = SigningKey::from_bytes(&[0x99; 32]);
+        assert_eq!(
+            handle_request(&state, &signed_node_request(&rogue, "GET", "/sync/fingerprint", Vec::new())).status,
+            401
+        );
     }
 
     #[test]
@@ -14851,6 +15252,40 @@ mod tests {
     }
 
     #[test]
+    fn call_stats_requires_device_pubkey_when_member_has_several() {
+        let state = empty_state();
+        let a = group_test_member(&state, "A");
+        let tablet_signing = SigningKey::from_bytes(&[0x71; 32]);
+        let tablet_pk = tablet_signing.verifying_key().to_bytes();
+        let now = now_epoch();
+        let cert = crate::identity::create_device_certificate(
+            a.ks.member_keystore(),
+            &tablet_pk,
+            "tablet",
+            now,
+            0,
+        )
+        .unwrap();
+        state.store.lock().unwrap().device_add(&cert, now).unwrap();
+        let resp = handle_request(
+            &state,
+            &signed_json(&a, "POST", "/calls/stats", valid_call_stats()),
+        );
+        assert_eq!(resp.status, 400, "{}", String::from_utf8_lossy(&resp.body));
+        let mut body = valid_call_stats();
+        body["device_pubkey"] = json!(hex_encode(&a.device_pk));
+        let resp = handle_request(&state, &signed_json(&a, "POST", "/calls/stats", body));
+        assert_eq!(resp.status, 200);
+    }
+
+    #[test]
+    fn json_error_body_escapes_special_characters() {
+        let resp = Response::json_error(400, r#"say "hi"\"#);
+        let v: serde_json::Value = serde_json::from_slice(&resp.body).unwrap();
+        assert_eq!(v["error"].as_str().unwrap(), r#"say "hi"\"#);
+    }
+
+    #[test]
     fn call_stats_malformed_body_is_rejected() {
         let state = empty_state();
         let a = group_test_member(&state, "A");
@@ -15374,6 +15809,24 @@ mod tests {
     }
 
     #[test]
+    fn stream_token_denied_when_issuer_is_no_longer_enrolled() {
+        let (state, parent, child) = blob_state("stream-unenrolled");
+        let blob_hex = seed_watch_item(&state, &parent, vec![1, 2, 3], now_epoch());
+        let resp = issue_stream_token(&state, &child, &blob_hex);
+        assert_eq!(resp.status, 200);
+        let v: serde_json::Value = serde_json::from_slice(&resp.body).unwrap();
+        let token = v["stream_token"].as_str().unwrap().to_string();
+        {
+            let store = state.store.lock().unwrap();
+            store
+                .device_revoke(&child.member_pk, &child.device_pk, now_epoch())
+                .unwrap();
+        }
+        let got = handle_request(&state, &get_blob_with_token(&blob_hex, &token, None));
+        assert_eq!(got.status, 401, "{}", String::from_utf8_lossy(&got.body));
+    }
+
+    #[test]
     fn stream_token_expired_and_unknown_refused() {
         let (state, parent, _child) = blob_state("stream-expiry");
         let now = now_epoch();
@@ -15587,6 +16040,11 @@ mod tests {
             ),
         );
         assert_eq!(resp.status, 200);
+        let set_v: serde_json::Value = serde_json::from_slice(&resp.body).unwrap();
+        assert_eq!(
+            set_v["fledgling_sponsor_member_pubkey"],
+            json!(hex_encode(&sponsor))
+        );
         assert_eq!(
             state
                 .store
@@ -15595,6 +16053,19 @@ mod tests {
                 .member_role_get(&victim.member_pk)
                 .unwrap(),
             crate::store::HouseholdMemberRole::Fledgling
+        );
+        let resp = handle_request(&state, &signed_get(&founder, role_path, ""));
+        assert_eq!(resp.status, 200);
+        let list_v: serde_json::Value = serde_json::from_slice(&resp.body).unwrap();
+        let entry = list_v["members"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|m| m["member_pubkey"] == hex_encode(&victim.member_pk))
+            .unwrap();
+        assert_eq!(
+            entry["fledgling_sponsor_member_pubkey"],
+            json!(hex_encode(&sponsor))
         );
     }
 
@@ -16185,6 +16656,11 @@ mod tests {
             &signed_json(&founder, "POST", path, link_body(&adult.member_pk, &kid.member_pk)),
         );
         assert_eq!(resp.status, 200, "founder link: {}", String::from_utf8_lossy(&resp.body));
+        let resp = handle_request(
+            &state,
+            &signed_json(&founder, "POST", path, link_body(&adult.member_pk, &adult.member_pk)),
+        );
+        assert_eq!(resp.status, 400, "self-link: {}", String::from_utf8_lossy(&resp.body));
         assert!(
             !state
                 .store
@@ -16223,11 +16699,11 @@ mod tests {
         let v: serde_json::Value = serde_json::from_slice(&resp.body).unwrap();
         assert_eq!(v["parent_links"].as_array().unwrap().len(), 1);
         assert_eq!(
-            v["parent_links"][0]["parent"],
+            v["parent_links"][0]["parent_member_pubkey"],
             json!(hex_encode(&adult.member_pk))
         );
         assert_eq!(
-            v["parent_links"][0]["child"],
+            v["parent_links"][0]["child_member_pubkey"],
             json!(hex_encode(&kid.member_pk))
         );
 
@@ -16326,6 +16802,30 @@ mod tests {
         let resp = handle_request(&state, &signed_get(&child, "/household/config", ""));
         let v: serde_json::Value = serde_json::from_slice(&resp.body).unwrap();
         assert_eq!(v["enabled_apps"], json!(["messages", "photos"]));
+        // Unknown app id, empty list are rejected; duplicates are deduped.
+        for (body, want) in [
+            (json!({ "enabled_apps": ["messages", "bogus"] }), 400),
+            (json!({ "enabled_apps": [] }), 400),
+            (json!({ "enabled_apps": [""] }), 400),
+        ] {
+            let resp = handle_request(
+                &state,
+                &signed_json(&parent, "POST", "/household/config", body),
+            );
+            assert_eq!(resp.status, want, "{}", String::from_utf8_lossy(&resp.body));
+        }
+        let resp = handle_request(
+            &state,
+            &signed_json(
+                &parent,
+                "POST",
+                "/household/config",
+                json!({ "enabled_apps": ["photos", "messages", "photos"] }),
+            ),
+        );
+        assert_eq!(resp.status, 200);
+        let v: serde_json::Value = serde_json::from_slice(&resp.body).unwrap();
+        assert_eq!(v["enabled_apps"], json!(["photos", "messages"]));
         // Unauthenticated read refuses (phones warn on this).
         assert_eq!(
             handle_request(&state, &bare_request("GET", "/household/config")).status,
@@ -16357,8 +16857,8 @@ mod tests {
         );
         assert_eq!(unauthenticated.status, 401);
 
-        // Submit + fetch: A publishes, B (another member) reads
-        // the current locations.
+        // Submit + fetch: A publishes and reads its own location;
+        // B without view permission does not see A's location.
         let resp = send_location(
             &state,
             &a,
@@ -16366,6 +16866,9 @@ mod tests {
         );
         assert_eq!(resp.status, 202, "submit: {}", String::from_utf8_lossy(&resp.body));
         let (status, list) = list_locations(&state, &b);
+        assert_eq!(status, 200);
+        assert_eq!(list["count"], 0, "B must not see A without permission: {list}");
+        let (status, list) = list_locations(&state, &a);
         assert_eq!(status, 200);
         assert_eq!(list["count"], 1, "list: {list}");
         assert_eq!(
@@ -16384,7 +16887,7 @@ mod tests {
             &build_location_for(&a, &sample_location(39.75, -104.99, 8.0, false, now + 10)),
         );
         assert_eq!(resp.status, 202, "supersede: {}", String::from_utf8_lossy(&resp.body));
-        let (_, list) = list_locations(&state, &b);
+        let (_, list) = list_locations(&state, &a);
         assert_eq!(list["count"], 1);
         assert_eq!(list["locations"][0]["latitude"], 39.75);
         assert_eq!(list["locations"][0]["updated_at"], now + 10);
@@ -16396,7 +16899,7 @@ mod tests {
             &build_location_for(&a, &sample_location(38.0, -103.0, 5.0, false, now + 5)),
         );
         assert_eq!(resp.status, 403, "stale: {}", String::from_utf8_lossy(&resp.body));
-        let (_, list) = list_locations(&state, &b);
+        let (_, list) = list_locations(&state, &a);
         assert_eq!(list["locations"][0]["latitude"], 39.75);
 
         // A second member's location is a separate entry.
@@ -16407,7 +16910,11 @@ mod tests {
         );
         assert_eq!(resp.status, 202);
         let (_, list) = list_locations(&state, &a);
-        assert_eq!(list["count"], 2, "list: {list}");
+        assert_eq!(list["count"], 1, "A sees only self without permission: {list}");
+        assert_eq!(list["locations"][0]["member_pubkey"], hex_encode(&a.member_pk));
+        let (_, list) = list_locations(&state, &b);
+        assert_eq!(list["count"], 1, "B sees only self: {list}");
+        assert_eq!(list["locations"][0]["member_pubkey"], hex_encode(&b.member_pk));
 
         // Tombstone: A's newer sharing_off version removes A
         // from GET /locations; B's entry is untouched.
@@ -16423,6 +16930,75 @@ mod tests {
             list["locations"][0]["member_pubkey"],
             hex_encode(&b.member_pk)
         );
+    }
+
+    #[test]
+    fn locations_list_filters_by_view_permission_and_enrolled_gate() {
+        let state = empty_state();
+        let a = group_test_member(&state, "A");
+        let b = group_test_member(&state, "B");
+        let now = now_epoch();
+        let resp = send_location(
+            &state,
+            &a,
+            &build_location_for(&a, &sample_location(39.0, -104.0, 10.0, false, now)),
+        );
+        assert_eq!(resp.status, 202);
+        // Self sees it, other enrolled member without permission does not.
+        assert_eq!(list_locations(&state, &a).1["count"], 1);
+        assert_eq!(list_locations(&state, &b).1["count"], 0);
+        // Grant B VIEW_LOCATION (Global scope) via legacy RBAC tables.
+        {
+            let store = state.store.lock().unwrap();
+            let conn = store.connection();
+            conn.execute("INSERT INTO roles (name) VALUES ('viewer')", []).unwrap();
+            let role_id = conn.last_insert_rowid();
+            conn.execute(
+                "INSERT INTO permissions (name, permission_flags, scope_flags, condition_flags, category) VALUES ('view_location', ?1, 0, 0, 0)",
+                rusqlite::params![PERMISSION_VIEW_LOCATION as i64],
+            )
+            .unwrap();
+            let perm_id = conn.last_insert_rowid();
+            let user_id: i64 = conn
+                .query_row(
+                    "SELECT id FROM users WHERE pubkey = ?1",
+                    rusqlite::params![hex_encode(&b.member_pk)],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            conn.execute(
+                "INSERT INTO user_roles (user_id, role_id) VALUES (?1, ?2)",
+                rusqlite::params![user_id, role_id],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO role_permissions (role_id, permission_id, scope_flags, condition_flags) VALUES (?1, ?2, ?3, ?4)",
+                rusqlite::params![
+                    role_id,
+                    perm_id,
+                    PermissionScope::Global.bit() as i64,
+                    crate::store::CONDITION_ALWAYS as i64
+                ],
+            )
+            .unwrap();
+        }
+        assert_eq!(list_locations(&state, &b).1["count"], 1);
+        // Registered-but-not-enrolled member gets 403 on aligned read endpoints.
+        let stranger = SigningKey::from_bytes(&[77u8; 32]);
+        let stranger_pk = stranger.verifying_key().to_bytes();
+        {
+            let store = state.store.lock().unwrap();
+            store.user_register(&stranger_pk, "Stranger").unwrap();
+        }
+        let mut req = signed_request(&stranger, &stranger_pk, "GET", "/locations", "", now_epoch());
+        req.path = "/locations".to_string();
+        assert_eq!(handle_request(&state, &req).status, 403);
+        let mut req = signed_request(&stranger, &stranger_pk, "GET", "/events", "", now_epoch());
+        req.path = "/events".to_string();
+        assert_eq!(handle_request(&state, &req).status, 403);
+        let mut req = signed_request(&stranger, &stranger_pk, "GET", "/reactions", "context=x", now_epoch());
+        req.path = "/reactions".to_string();
+        assert_eq!(handle_request(&state, &req).status, 403);
     }
 
     #[test]
@@ -16521,7 +17097,7 @@ mod tests {
         let resp = handle_request(&state, &signed_get(&a, &format!("/events/{id_hex}"), ""));
         assert_eq!(resp.status, 200);
         let v: serde_json::Value = serde_json::from_slice(&resp.body).unwrap();
-        assert_eq!(v["title"], "Picnic (moved)");
+        assert_eq!(v["event"]["title"], "Picnic (moved)");
 
         // A stranger (not creator, not a recorded parent)
         // may not update it.
