@@ -23,7 +23,7 @@ use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use prost::Message as _;
-use rusqlite::{params, Connection};
+use rusqlite::{params, Connection, OptionalExtension};
 use sha2::{Digest, Sha256};
 
 use crate::proto::{
@@ -1569,15 +1569,16 @@ impl Store {
         let conn = Connection::open(path)?;
         // C: `PRAGMA journal_mode=WAL;` via sqlite3_exec, fatal on error.
         let _: String = conn.query_row("PRAGMA journal_mode=WAL;", [], |row| row.get(0))?;
+        conn.execute_batch("PRAGMA foreign_keys=ON; PRAGMA busy_timeout=5000;")?;
         Ok(Store { conn })
     }
 
     /// In-memory database, for tests. No WAL pragma (meaningless for
     /// `:memory:`, which reports mode `memory`).
     pub fn open_in_memory() -> Result<Self> {
-        Ok(Store {
-            conn: Connection::open_in_memory()?,
-        })
+        let conn = Connection::open_in_memory()?;
+        conn.execute_batch("PRAGMA foreign_keys=ON; PRAGMA busy_timeout=5000;")?;
+        Ok(Store { conn })
     }
 
     /// Borrow the raw connection (`db_get_handle`). Mainly so callers
@@ -1643,6 +1644,7 @@ impl Store {
         // but ensure it exists on migrated ones too.
         self.conn.execute_batch(CREATE_NODES)?;
         self.conn.execute_batch(CREATE_IDX_NODES_ID)?;
+        self.users_member_role_bootstrap()?;
         self.schema_set_version(CURRENT_SCHEMA_VERSION)?;
         Ok(())
     }
@@ -1748,8 +1750,7 @@ impl Store {
     }
     /// `gossip_store_save_envelope`. Header fields and the encrypted
     /// payload are stored in separate columns; keywraps go to the
-    /// recipients junction table. Invalid keywraps are skipped, as
-    /// in C. Like C, this is not wrapped in a transaction.
+    /// recipients junction table. Invalid keywraps abort the save.
     pub fn gossip_store_save_envelope(
         &self,
         envelope: &Envelope,
@@ -1779,6 +1780,7 @@ impl Store {
         } else {
             Some(&header.group_id[..])
         };
+        self.conn.execute_batch("BEGIN IMMEDIATE")?;
         self.conn.execute(
             "INSERT INTO gossip_envelopes(version, content_type, schema_version, timestamp, sender, group_id, payload_nonce, ephemeral_pubkey, encrypted_payload, signature, expires_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);",
             params![
@@ -1796,18 +1798,21 @@ impl Store {
             ],
         )?;
         let envelope_id = self.conn.last_insert_rowid();
+        let mut skipped = 0usize;
         for wrap in &envelope.keywraps {
             if wrap.recipient_pubkey.len() != PUBKEY_SIZE {
+                skipped += 1;
                 continue;
             }
             if wrap.key_nonce.len() != 24 {
+                skipped += 1;
                 continue;
             }
             if wrap.wrapped_key.is_empty() {
+                skipped += 1;
                 continue;
             }
-            // C logs and continues on recipient insert failure.
-            let _ = self.conn.execute(
+            self.conn.execute(
                 "INSERT INTO gossip_envelope_recipients(envelope_id, recipient_pubkey, key_nonce, wrapped_key) VALUES (?, ?, ?, ?);",
                 params![
                     envelope_id,
@@ -1815,8 +1820,16 @@ impl Store {
                     &wrap.key_nonce[..],
                     &wrap.wrapped_key[..]
                 ],
-            );
+            )?;
         }
+        if skipped > 0 {
+            let _ = self.conn.execute_batch("ROLLBACK");
+            eprintln!(
+                "gossip_store_save_envelope: skipped {skipped} invalid keywrap rows (envelope not stored)"
+            );
+            return Err(invalid("envelope had invalid keywrap rows"));
+        }
+        self.conn.execute_batch("COMMIT")?;
         Ok(())
     }
 
@@ -2047,26 +2060,38 @@ impl Store {
     fn gossip_store_sync_projection_seen_digests(
         &self,
     ) -> Result<std::collections::BTreeSet<[u8; 32]>> {
-        let _ = self.events_project_pending();
-        let _ = self.reactions_project_pending();
-        let _ = self.locations_project_pending();
-        let _ = self.blobs_project_pending();
-        let _ = self.watch_items_project_pending();
-        let _ = self.watch_progress_project_pending();
-        let _ = self.call_signals_project_pending();
-        let _ = self.missed_notes_project_pending();
-        let _ = self.game_records_project_pending();
-        let _ = self.game_chats_project_pending();
-        let _ = self.photo_comments_project_pending();
-        let _ = self.lobby_presence_project_pending();
-        let _ = self.lobby_signals_project_pending();
-        let _ = self.house_announcements_project_pending();
-        let _ = self.event_rsvps_project_pending();
-        let _ = self.chores_definitions_project_pending();
-        let _ = self.chores_updates_project_pending();
-        let _ = self.tv_state_project_pending();
-        let _ = self.couch_seats_project_pending();
-        let _ = self.couch_chat_project_pending();
+        let mut projection_failures = 0usize;
+        let mut run = |name: &str, f: Result<usize>| {
+            if let Err(e) = f {
+                projection_failures += 1;
+                eprintln!("sync projection {name} failed: {e:?}");
+            }
+        };
+        run("events", self.events_project_pending());
+        run("reactions", self.reactions_project_pending());
+        run("locations", self.locations_project_pending());
+        run("blobs", self.blobs_project_pending());
+        run("watch_items", self.watch_items_project_pending());
+        run("watch_progress", self.watch_progress_project_pending());
+        run("call_signals", self.call_signals_project_pending());
+        run("missed_notes", self.missed_notes_project_pending());
+        run("game_records", self.game_records_project_pending());
+        run("game_chats", self.game_chats_project_pending());
+        run("photo_comments", self.photo_comments_project_pending());
+        run("lobby_presence", self.lobby_presence_project_pending());
+        run("lobby_signals", self.lobby_signals_project_pending());
+        run("house_announcements", self.house_announcements_project_pending());
+        run("event_rsvps", self.event_rsvps_project_pending());
+        run("chores_definitions", self.chores_definitions_project_pending());
+        run("chores_updates", self.chores_updates_project_pending());
+        run("tv_state", self.tv_state_project_pending());
+        run("couch_seats", self.couch_seats_project_pending());
+        run("couch_chat", self.couch_chat_project_pending());
+        if projection_failures > 0 {
+            return Err(invalid(&format!(
+                "{projection_failures} projection passes failed; sync fingerprint unavailable"
+            )));
+        }
         let tables = [
             "events",
             "reactions",
@@ -2116,7 +2141,12 @@ impl Store {
         })?;
         let mut out = Vec::new();
         for r in rows {
-            out.push(r?);
+            match r {
+                Ok(digest) => out.push(digest),
+                Err(e) => {
+                    eprintln!("sync: skipped bad envelope_digest in {table}: {e}");
+                }
+            }
         }
         Ok(out)
     }
@@ -3533,18 +3563,42 @@ impl Store {
         if req.status != "pending" {
             return Ok(false);
         }
+        self.conn.execute_batch("BEGIN IMMEDIATE")?;
         let changed = self.conn.execute(
             "UPDATE box_pair_requests SET status = 'approved', resolved_at = ? WHERE id = ? AND status = 'pending'",
             params![now as i64, id],
         )?;
         if changed == 0 {
+            let _ = self.conn.execute_batch("ROLLBACK");
             return Ok(false);
         }
-        self.node_trust_add(&req.node_pubkey, Some(&req.address), "pairing")?;
-        self.gossip_peers_add_or_update(&req.address, req.gossip_port, req.api_port, None)?;
+        self.conn.execute(
+            "INSERT INTO node_trust (node_pubkey, hostname, trusted_at, source) VALUES (?, ?, ?, ?) ON CONFLICT(node_pubkey) DO UPDATE SET hostname=COALESCE(excluded.hostname, node_trust.hostname), source=excluded.source",
+            params![
+                &req.node_pubkey[..],
+                req.address.as_str(),
+                now as i64,
+                "pairing",
+            ],
+        )?;
+        self.conn.execute(
+            "INSERT INTO gossip_peers (hostname, gossip_port, api_port, first_seen, last_seen, tags) VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT(hostname) DO UPDATE SET gossip_port=excluded.gossip_port, api_port=CASE WHEN excluded.api_port != 0 THEN excluded.api_port ELSE gossip_peers.api_port END, last_seen=excluded.last_seen, tags=excluded.tags",
+            params![
+                req.address.as_str(),
+                req.gossip_port as i64,
+                req.api_port as i64,
+                now as i64,
+                now as i64,
+                None::<&str>,
+            ],
+        )?;
         if let Some(pin) = &req.tls_cert_sha256 {
-            let _ = self.gossip_peers_tls_pin_set(&req.address, pin);
+            self.conn.execute(
+                "UPDATE gossip_peers SET tls_cert_sha256 = ? WHERE hostname = ?",
+                params![pin, req.address.as_str()],
+            )?;
         }
+        self.conn.execute_batch("COMMIT")?;
         Ok(true)
     }
 
@@ -3906,6 +3960,14 @@ impl Store {
                 }
             }
         }
+        let local_role = self.member_role_get(&row.pubkey)?;
+        if role == HouseholdMemberRole::SuperUser && !local_role.is_admin() {
+            eprintln!(
+                "roster merge: refused peer super_user escalation for {}",
+                hex_encode_pubkey(&row.pubkey)
+            );
+            role = local_role;
+        }
         let is_fledgling = role == HouseholdMemberRole::Fledgling || row.is_fledgling;
         let incoming_removed = row.removed_at.is_some();
         let is_active = row.is_active && !incoming_removed;
@@ -3950,9 +4012,7 @@ impl Store {
         }
         // A removed member's devices stay dropped: a stale
         // active device row never re-trusts them.
-        let member_removed = self
-            .member_is_removed(&entry.member_pubkey)
-            .unwrap_or(false);
+        let member_removed = self.member_is_removed(&entry.member_pubkey)?;
         if let Some(local) = self.device_get(&entry.member_pubkey, &entry.device_pubkey)? {
             if entry.updated_at <= local.updated_at && !member_removed {
                 return Ok(false);
@@ -3996,9 +4056,11 @@ impl Store {
         parent_links: &[ParentLinkRow],
         visibility: &[VisibilitySettingRow],
         monitoring: Option<&MonitoringSetting>,
+        issued_at: u64,
         now: u64,
     ) -> Result<RosterMergeReport> {
-        let mut report = self.roster_merge_inner(users, devices, trust, parent_links, visibility, now)?;
+        let mut report =
+            self.roster_merge_inner(users, devices, trust, parent_links, visibility, issued_at, now)?;
         if let Some(m) = monitoring {
             report.monitoring_applied = self.roster_merge_monitoring(m)?;
         }
@@ -4015,7 +4077,7 @@ impl Store {
         visibility: &[VisibilitySettingRow],
         now: u64,
     ) -> Result<RosterMergeReport> {
-        self.roster_merge_inner(users, devices, trust, parent_links, visibility, now)
+        self.roster_merge_inner(users, devices, trust, parent_links, visibility, now, now)
     }
 
     fn roster_merge_inner(
@@ -4025,8 +4087,10 @@ impl Store {
         trust: &[NodeTrustEntry],
         parent_links: &[ParentLinkRow],
         visibility: &[VisibilitySettingRow],
+        _issued_at: u64,
         now: u64,
     ) -> Result<RosterMergeReport> {
+        self.conn.execute_batch("BEGIN IMMEDIATE")?;
         let mut report = RosterMergeReport::default();
         for user in users {
             match self.roster_user_exists_before_merge(user)? {
@@ -4045,11 +4109,23 @@ impl Store {
             let existed = self
                 .device_get(&device.member_pubkey, &device.device_pubkey)?
                 .is_some();
-            if self.roster_merge_device(device, now)? {
-                if existed {
-                    report.devices_updated += 1;
-                } else {
-                    report.devices_inserted += 1;
+            match self.roster_merge_device(device, now) {
+                Ok(applied) => {
+                    if applied {
+                        if existed {
+                            report.devices_updated += 1;
+                        } else {
+                            report.devices_inserted += 1;
+                        }
+                    }
+                }
+                Err(e) => {
+                    report.devices_skipped += 1;
+                    eprintln!(
+                        "roster merge: skipped device {} for member {}: {e:?}",
+                        hex_encode_pubkey(&device.device_pubkey),
+                        hex_encode_pubkey(&device.member_pubkey)
+                    );
                 }
             }
             // A snapshot reporting the device revoked must also
@@ -4117,6 +4193,7 @@ impl Store {
                 }
             }
         }
+        self.conn.execute_batch("COMMIT")?;
         Ok(report)
     }
 
@@ -4404,11 +4481,40 @@ impl Store {
             Err(e) => return Err(e.into()),
         }
         self.users_removal_columns_init()?;
-        self.users_member_role_migrate()?;
         Ok(())
     }
 
-    fn users_member_role_migrate(&self) -> Result<()> {
+    /// One-time founder/fledgling role backfill at startup only.
+    pub fn users_member_role_bootstrap(&self) -> Result<()> {
+        self.users_member_role_init()?;
+        self.household_settings_init()?;
+        let already: Option<String> = self
+            .conn
+            .query_row(
+                "SELECT value FROM household_settings WHERE key = 'users_member_role_bootstrapped'",
+                [],
+                |row| row.get(0),
+            )
+            .optional()?;
+        if already.as_deref() == Some("1") {
+            return Ok(());
+        }
+        self.users_member_role_migrate()?;
+        let founder_count: i64 = self.conn.query_row(
+            "SELECT COUNT(*) FROM users WHERE role = 'founder'",
+            [],
+            |row| row.get(0),
+        )?;
+        if founder_count > 0 {
+            self.conn.execute(
+                "INSERT INTO household_settings (key, value, set_by, updated_at) VALUES ('users_member_role_bootstrapped', '1', NULL, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at",
+                params![now_epoch() as i64],
+            )?;
+        }
+        Ok(())
+    }
+
+    pub fn users_member_role_migrate(&self) -> Result<()> {
         let founder_count: i64 = self.conn.query_row(
             "SELECT COUNT(*) FROM users WHERE role = 'founder'",
             [],
@@ -8297,7 +8403,9 @@ impl Store {
             |row| {
                 let mut digest = [0u8; GOSSIP_SEEN_DIGEST_SIZE];
                 let blob: Vec<u8> = row.get(8)?;
-                digest.copy_from_slice(&blob);
+                if blob.len() == GOSSIP_SEEN_DIGEST_SIZE {
+                    digest.copy_from_slice(&blob);
+                }
                 Ok(LobbySignalRow {
                     room: row.get(0)?,
                     kind: row.get(1)?,
@@ -10726,7 +10834,7 @@ mod tests {
         store.user_register(&second, "Second").unwrap();
         store.user_register(&fledgling, "Guest").unwrap();
         store.member_set_fledgling(&fledgling, &sponsor).unwrap();
-        store.users_member_role_init().unwrap();
+        store.users_member_role_migrate().unwrap();
         assert_eq!(
             store.member_role_get(&first).unwrap(),
             HouseholdMemberRole::Founder
@@ -10739,7 +10847,7 @@ mod tests {
             store.member_role_get(&fledgling).unwrap(),
             HouseholdMemberRole::Fledgling
         );
-        store.users_member_role_init().unwrap();
+        store.users_member_role_migrate().unwrap();
         assert_eq!(
             store.member_role_get(&first).unwrap(),
             HouseholdMemberRole::Founder
