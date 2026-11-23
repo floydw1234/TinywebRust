@@ -441,6 +441,8 @@ pub struct RosterMergeReport {
     pub trust_skipped: usize,
     /// Device rows skipped on import (bad/expired cert, removed member, ...).
     pub devices_skipped: usize,
+    /// Trust rows removed because a snapshot reported the device revoked.
+    pub trust_removed: usize,
     pub parent_links_inserted: usize,
     pub visibility_inserted: usize,
     pub visibility_updated: usize,
@@ -3578,8 +3580,14 @@ impl Store {
             .map(|p| p.node_pubkey)
             .collect();
         let devices = self.roster_devices_list()?;
+        // Only active devices confer sender trust: a revoked device's
+        // stale trust row must not re-authorize it or be re-exported.
+        let active_devices: Vec<&DeviceEntry> = devices
+            .iter()
+            .filter(|d| d.status == DeviceStatus::Active)
+            .collect();
         let device_keys: std::collections::BTreeSet<[u8; PUBKEY_SIZE]> =
-            devices.iter().map(|d| d.device_pubkey).collect();
+            active_devices.iter().map(|d| d.device_pubkey).collect();
         let mut out: std::collections::BTreeMap<[u8; PUBKEY_SIZE], NodeTrustEntry> =
             std::collections::BTreeMap::new();
         for entry in self.node_trust_list()? {
@@ -3587,7 +3595,7 @@ impl Store {
                 continue;
             }
             if device_keys.contains(&entry.node_pubkey)
-                || devices
+                || active_devices
                     .iter()
                     .any(|d| d.member_pubkey == entry.node_pubkey)
             {
@@ -3676,10 +3684,25 @@ impl Store {
         revoked_at: u64,
     ) -> Result<usize> {
         self.devices_init()?;
+        // Collect the member's device keys first so their trust rows
+        // can be deleted with the revocation (H6).
+        let device_keys: Vec<[u8; PUBKEY_SIZE]> = self
+            .device_list(member_pubkey)?
+            .into_iter()
+            .map(|d| d.device_pubkey)
+            .collect();
         let changed = self.conn.execute(
             "UPDATE devices SET status='revoked', revoked_at=?, updated_at=? WHERE member_pubkey=? AND status='active'",
             params![revoked_at as i64, revoked_at as i64, &member_pubkey[..]],
         )?;
+        for key in &device_keys {
+            if self.node_trust_remove(key)? {
+                eprintln!(
+                    "store: removed node_trust for revoked device {}",
+                    hex_encode_pubkey(key)
+                );
+            }
+        }
         Ok(changed)
     }
 
@@ -3725,6 +3748,13 @@ impl Store {
             return Err(invalid("member is not registered"));
         }
         self.device_revoke_all(member_pubkey, now)?;
+        // The member key itself must not retain sender/node trust.
+        if self.node_trust_remove(member_pubkey)? {
+            eprintln!(
+                "store: removed node_trust for removed member {}",
+                hex_encode_pubkey(member_pubkey)
+            );
+        }
         self.sessions_init()?;
         self.conn.execute(
             "DELETE FROM conversation_members WHERE member_pubkey = ?",
@@ -3973,6 +4003,17 @@ impl Store {
                     report.devices_inserted += 1;
                 }
             }
+            // A snapshot reporting the device revoked must also
+            // remove its trust locally (merge must be able to revoke).
+            if device.status == DeviceStatus::Revoked
+                && self.node_trust_remove(&device.device_pubkey)?
+            {
+                report.trust_removed += 1;
+                eprintln!(
+                    "roster merge: removed node_trust for revoked device {}",
+                    hex_encode_pubkey(&device.device_pubkey)
+                );
+            }
         }
         // Import filter (mirror of the export filter): only trust
         // keys that are, after the user/device merge above, an active
@@ -4181,6 +4222,12 @@ impl Store {
                 &device_pubkey[..]
             ],
         )?;
+        if changed > 0 && self.node_trust_remove(device_pubkey)? {
+            eprintln!(
+                "store: removed node_trust for revoked device {}",
+                hex_encode_pubkey(device_pubkey)
+            );
+        }
         Ok(changed > 0)
     }
 
@@ -9974,6 +10021,43 @@ mod tests {
         assert_eq!(entry.status, DeviceStatus::Active);
         assert_eq!(entry.revoked_at, None);
         assert!(store.device_is_trusted(&member_pk, &device_pk, NOW + 10).unwrap());
+    }
+
+    #[test]
+    fn revoke_and_remove_delete_trust_and_trust_view_excludes_revoked() {
+        const NOW: u64 = 1_700_000_000;
+        let store = test_store();
+        let (_m, cert, member_pk, device_pk) = member_with_cert("phone", NOW);
+        store.user_register(&member_pk, "Member").unwrap();
+        store.device_add(&cert, NOW).unwrap();
+        store.node_trust_add(&device_pk, None, "enrollment").unwrap();
+        store.node_trust_add(&member_pk, None, "enrollment").unwrap();
+        assert!(store
+            .roster_sender_trust_list()
+            .unwrap()
+            .iter()
+            .any(|e| e.node_pubkey == device_pk));
+        assert!(store.gossip_ingest_sender_is_authorized(&device_pk).unwrap());
+
+        assert!(store.device_revoke(&member_pk, &device_pk, NOW + 5).unwrap());
+        assert!(!store.node_trust_is_trusted(&device_pk).unwrap());
+        assert!(!store
+            .roster_sender_trust_list()
+            .unwrap()
+            .iter()
+            .any(|e| e.node_pubkey == device_pk));
+
+        // Re-activate + re-trust, then revoke-all via member removal.
+        store.device_add(&cert, NOW + 10).unwrap();
+        store.node_trust_add(&device_pk, None, "enrollment").unwrap();
+        store.member_remove(&member_pk, &[0xAA; 32], NOW + 20).unwrap();
+        assert!(!store.node_trust_is_trusted(&device_pk).unwrap());
+        assert!(!store.node_trust_is_trusted(&member_pk).unwrap());
+        assert!(!store
+            .roster_sender_trust_list()
+            .unwrap()
+            .iter()
+            .any(|e| e.node_pubkey == device_pk || e.node_pubkey == member_pk));
     }
 
     #[test]
