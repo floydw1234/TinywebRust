@@ -7307,9 +7307,16 @@ fn handle_call_stats(state: &ApiState, request: &Request) -> Response {
                     Err(_) => return Err(Response::json_error(500, "Store error")),
                 }
             }
-            match trusted.first() {
-                Some(d) => Ok(*d),
-                None => Err(Response::json_error(403, "Not enrolled")),
+            match trusted.as_slice() {
+                [only] => Ok(*only),
+                [] => Err(Response::json_error(403, "Not enrolled")),
+                _ => {
+                    callstats_reject("device_pubkey required: caller has several devices");
+                    Err(Response::json_error(
+                        400,
+                        "device_pubkey required: caller has several enrolled devices",
+                    ))
+                }
             }
         })();
         match resolved {
@@ -15226,6 +15233,40 @@ mod tests {
         assert_eq!(rows[0].member_pubkey, a.member_pk);
         assert_eq!(rows[0].device_pubkey, a.device_pk);
         assert!(rows[0].received_at > 0);
+    }
+
+    #[test]
+    fn call_stats_requires_device_pubkey_when_member_has_several() {
+        let state = empty_state();
+        let a = group_test_member(&state, "A");
+        let tablet_signing = SigningKey::from_bytes(&[0x71; 32]);
+        let tablet_pk = tablet_signing.verifying_key().to_bytes();
+        let now = now_epoch();
+        let cert = crate::identity::create_device_certificate(
+            a.ks.member_keystore(),
+            &tablet_pk,
+            "tablet",
+            now,
+            0,
+        )
+        .unwrap();
+        state.store.lock().unwrap().device_add(&cert, now).unwrap();
+        let resp = handle_request(
+            &state,
+            &signed_json(&a, "POST", "/calls/stats", valid_call_stats()),
+        );
+        assert_eq!(resp.status, 400, "{}", String::from_utf8_lossy(&resp.body));
+        let mut body = valid_call_stats();
+        body["device_pubkey"] = json!(hex_encode(&a.device_pk));
+        let resp = handle_request(&state, &signed_json(&a, "POST", "/calls/stats", body));
+        assert_eq!(resp.status, 200);
+    }
+
+    #[test]
+    fn json_error_body_escapes_special_characters() {
+        let resp = Response::json_error(400, r#"say "hi"\"#);
+        let v: serde_json::Value = serde_json::from_slice(&resp.body).unwrap();
+        assert_eq!(v["error"].as_str().unwrap(), r#"say "hi"\"#);
     }
 
     #[test]
