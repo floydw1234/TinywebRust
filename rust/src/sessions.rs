@@ -686,7 +686,7 @@ pub fn compute_distribution(
             if member_set.contains(&parent) {
                 continue; // a member parent is an ordinary member
             }
-            match store.visibility_get(child)? {
+            match store.visibility_effective_get(child)? {
                 VisibilityLevel::Full => {
                     if !distribution.full_parents.contains(&parent) {
                         distribution.full_parents.push(parent);
@@ -1502,6 +1502,7 @@ mod tests {
                 NOW,
             )
             .unwrap();
+        store.monitoring_set(true, &a.member_pk, NOW).unwrap();
         (store, a, b, kid, parent)
     }
 

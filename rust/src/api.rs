@@ -647,6 +647,8 @@ pub enum Route {
     FamilyRoles,
     /// `GET|PUT /family/visibility` — parental visibility per child.
     FamilyVisibility,
+    /// `GET|PUT /family/monitoring` — founder-only monitoring switch.
+    FamilyMonitoring,
     /// `GET /watch/items` — Watch library listing.
     WatchItems,
     /// `DELETE /watch/items/:id` — remove one library item.
@@ -759,6 +761,7 @@ pub fn route(path: &str) -> Route {
         "/family/parent-links" => Route::FamilyParentLinks,
         "/family/roles" => Route::FamilyRoles,
         "/family/visibility" => Route::FamilyVisibility,
+        "/family/monitoring" => Route::FamilyMonitoring,
         "/watch/items" => Route::WatchItems,
         "/watch/progress" => Route::WatchProgress,
         "/watch/stream-token" => Route::WatchStreamToken,
@@ -876,6 +879,7 @@ fn allowed_methods_for(path: &str) -> &'static str {
         "/family/parent-links" => "GET, POST, DELETE, OPTIONS",
         "/family/roles" => "GET, POST, OPTIONS",
         "/family/visibility" => "GET, PUT, OPTIONS",
+        "/family/monitoring" => "GET, PUT, OPTIONS",
         "/watch/items" | "/watch/progress" => "GET, OPTIONS",
         _ if path.starts_with("/watch/items/") => "DELETE, OPTIONS",
         "/watch/stream-token" => "POST, OPTIONS",
@@ -1560,6 +1564,11 @@ pub fn handle_request(state: &ApiState, request: &Request) -> Response {
         Route::FamilyVisibility => match request.method.as_str() {
             "GET" => handle_family_visibility_get(state, request),
             "PUT" => handle_family_visibility_put(state, request),
+            _ => Response::json_error(405, "Method Not Allowed"),
+        },
+        Route::FamilyMonitoring => match request.method.as_str() {
+            "GET" => handle_family_monitoring_get(state, request),
+            "PUT" => handle_family_monitoring_put(state, request),
             _ => Response::json_error(405, "Method Not Allowed"),
         },
         Route::WatchItems => match request.method.as_str() {
@@ -7552,6 +7561,51 @@ fn handle_family_roles_set(state: &ApiState, request: &Request) -> Response {
     )
 }
 
+fn monitoring_json(s: &crate::store::MonitoringSetting) -> serde_json::Value {
+    json!({
+        "enabled": s.enabled,
+        "set_by": s.set_by.map(|k| hex_encode(&k)),
+        "updated_at": s.updated_at,
+    })
+}
+
+/// `PUT /family/monitoring` — founder exactly (not super_user) flips the switch.
+fn handle_family_monitoring_put(state: &ApiState, request: &Request) -> Response {
+    let requester = match authenticate_enrolled(state, request, "monitoring put") {
+        Ok(k) => k,
+        Err(r) => return r,
+    };
+    let store = state.store.lock().unwrap();
+    if store.member_role_get(&requester).unwrap_or(crate::store::HouseholdMemberRole::User)
+        != crate::store::HouseholdMemberRole::Founder
+    {
+        return Response::json_error(403, "Only the founder may change monitoring");
+    }
+    let Some(body) = json_body(request) else {
+        return Response::json_error(400, "Invalid JSON body");
+    };
+    let Some(enabled) = body.get("enabled").and_then(|v| v.as_bool()) else {
+        return Response::json_error(400, "Missing or invalid enabled");
+    };
+    let now = now_epoch();
+    if store.monitoring_set(enabled, &requester, now).is_err() {
+        return Response::json_error(500, "Store error");
+    }
+    Response::json(200, monitoring_json(&crate::store::MonitoringSetting {
+        enabled, set_by: Some(requester), updated_at: now,
+    }).to_string())
+}
+
+/// `GET /family/monitoring` — any enrolled member reads the switch.
+fn handle_family_monitoring_get(state: &ApiState, request: &Request) -> Response {
+    if let Err(r) = authenticate_enrolled(state, request, "monitoring get") { return r; }
+    let store = state.store.lock().unwrap();
+    match store.monitoring_get() {
+        Ok(s) => Response::json(200, monitoring_json(&s).to_string()),
+        Err(_) => Response::json_error(500, "Store error"),
+    }
+}
+
 fn family_visibility_reject(context: &str, reason: &str) {
     eprintln!("api family-visibility: rejected {context}: {reason}");
 }
@@ -7597,6 +7651,10 @@ fn handle_family_visibility_put(state: &ApiState, request: &Request) -> Response
         return Response::json_error(400, "Missing or invalid level");
     };
     let store = state.store.lock().unwrap();
+    if level != crate::store::VisibilityLevel::None && !store.monitoring_enabled().unwrap_or(false) {
+        family_visibility_reject("put", "monitoring is disabled");
+        return Response::json_error(403, "Monitoring is disabled");
+    }
     let target_role = store.member_role_get(&target).unwrap_or(HouseholdMemberRole::User);
     if !matches!(
         target_role,
@@ -7645,11 +7703,15 @@ fn handle_family_visibility_get(state: &ApiState, request: &Request) -> Response
             return Response::json_error(403, "Forbidden");
         }
         let level = store.visibility_get(&target).unwrap_or(crate::store::VisibilityLevel::None);
+        let monitoring = store.monitoring_enabled().unwrap_or(false);
+        let effective = if monitoring { level } else { crate::store::VisibilityLevel::None };
         return Response::json(
             200,
             json!({
                 "member_pubkey": hex_encode(&target),
                 "level": level.as_str(),
+                "effective_level": effective.as_str(),
+                "monitoring_enabled": monitoring,
             })
             .to_string(),
         );
@@ -7662,18 +7724,21 @@ fn handle_family_visibility_get(state: &ApiState, request: &Request) -> Response
         Ok(v) => v,
         Err(_) => return Response::json_error(500, "Store error"),
     };
+    let monitoring = store.monitoring_enabled().unwrap_or(false);
     let settings: Vec<serde_json::Value> = rows
         .iter()
         .map(|row| {
+            let effective = if monitoring { row.level } else { crate::store::VisibilityLevel::None };
             json!({
                 "member_pubkey": hex_encode(&row.child_member_pubkey),
                 "level": row.level.as_str(),
+                "effective_level": effective.as_str(),
                 "set_by": hex_encode(&row.set_by),
                 "updated_at": row.updated_at,
             })
         })
         .collect();
-    Response::json(200, json!({ "visibility": settings }).to_string())
+    Response::json(200, json!({ "visibility": settings, "monitoring_enabled": monitoring }).to_string())
 }
 
 /// `GET /household/config` — `{"enabled_apps": [...]}`:
@@ -15130,6 +15195,7 @@ mod tests {
         let founder = group_test_member(&state, "Founder");
         let kid = group_test_member(&state, "Kid");
         let stranger = group_test_member(&state, "Stranger");
+        assert_eq!(handle_request(&state, &signed_json(&founder, "PUT", "/family/monitoring", json!({"enabled": true}))).status, 200);
         let put = |actor: &GroupTestMember, target: &[u8; 32], level: &str| {
             handle_request(
                 &state,
@@ -15166,6 +15232,79 @@ mod tests {
             .status,
             403
         );
+    }
+
+    #[test]
+    fn monitoring_founder_only_default_off_and_visibility_gate() {
+        let state = empty_state();
+        let founder = group_test_member(&state, "Founder");
+        let super_user = group_test_member(&state, "Super");
+        let kid = group_test_member(&state, "Kid");
+        { let s = state.store.lock().unwrap(); s.member_role_set(&super_user.member_pk, crate::store::HouseholdMemberRole::SuperUser, None, now_epoch()).unwrap(); }
+        let mon = |a: &GroupTestMember, en: bool| handle_request(&state, &signed_json(a, "PUT", "/family/monitoring", json!({"enabled": en})));
+        let vis = |a: &GroupTestMember, lvl: &str| handle_request(&state, &signed_json(a, "PUT", "/family/visibility", json!({"member_pubkey": hex_encode(&kid.member_pk), "level": lvl})));
+        // Default OFF readable by any enrolled member.
+        let r = handle_request(&state, &signed_get(&kid, "/family/monitoring", ""));
+        assert_eq!(r.status, 200);
+        let v: serde_json::Value = serde_json::from_slice(&r.body).unwrap();
+        assert_eq!(v["enabled"], false);
+        // super_user and plain user refused; founder allowed.
+        assert_eq!(mon(&super_user, true).status, 403);
+        assert_eq!(mon(&kid, true).status, 403);
+        // Visibility >none refused while OFF, none allowed.
+        assert_eq!(vis(&founder, "full").status, 403);
+        assert_eq!(vis(&founder, "none").status, 200);
+        assert_eq!(mon(&founder, true).status, 200);
+        let r = handle_request(&state, &signed_get(&kid, "/family/monitoring", ""));
+        let v: serde_json::Value = serde_json::from_slice(&r.body).unwrap();
+        assert_eq!(v["enabled"], true);
+        assert_eq!(v["set_by"], hex_encode(&founder.member_pk));
+        assert_eq!(vis(&founder, "full").status, 200);
+        // Stored full but effective none after founder turns OFF.
+        assert_eq!(mon(&founder, false).status, 200);
+        let r = handle_request(&state, &signed_get(&founder, "/family/visibility", ""));
+        assert_eq!(r.status, 200);
+        let v: serde_json::Value = serde_json::from_slice(&r.body).unwrap();
+        assert_eq!(v["monitoring_enabled"], false);
+        let row = v["visibility"].as_array().unwrap().iter().find(|x| x["member_pubkey"] == hex_encode(&kid.member_pk)).unwrap();
+        assert_eq!(row["level"], "full");
+        assert_eq!(row["effective_level"], "none");
+        // Single-member read also reports effective none.
+        let r = handle_request(&state, &signed_get(&kid, "/family/visibility", &format!("member={}", hex_encode(&kid.member_pk))));
+        let v: serde_json::Value = serde_json::from_slice(&r.body).unwrap();
+        assert_eq!(v["level"], "full");
+        assert_eq!(v["effective_level"], "none");
+    }
+
+    #[test]
+    fn monitoring_roster_merge_founder_attribution_newest_wins() {
+        use ed25519_dalek::SigningKey;
+        let node = SigningKey::from_bytes(&[0xE3; 32]);
+        let node_pk = node.verifying_key().to_bytes();
+        let state = empty_state();
+        let founder = group_test_member(&state, "Founder");
+        let kid = group_test_member(&state, "Kid");
+        let _ = kid;
+        { let s = state.store.lock().unwrap(); s.monitoring_set(true, &founder.member_pk, 1_800_000_100).unwrap(); }
+        let snapshot = { let s = state.store.lock().unwrap(); crate::sync::roster_snapshot_response_json(&s, &node_pk, &node, 1_800_000_110).unwrap() };
+        assert_eq!(snapshot["monitoring"]["enabled"], true);
+        assert_eq!(snapshot["monitoring"]["set_by"], hex_encode(&founder.member_pk));
+        let peer = Store::open_in_memory().unwrap();
+        peer.init_schema().unwrap();
+        peer.user_register_with_role(&founder.member_pk, "Founder", crate::store::HouseholdMemberRole::Founder).unwrap();
+        peer.gossip_peers_add_or_update("peer-a", 9000, 9443, None).unwrap();
+        peer.node_trust_add(&node_pk, Some("peer-a"), "seed").unwrap();
+        let report = crate::sync::apply_peer_roster_snapshot(&peer, &snapshot).unwrap();
+        assert!(report.monitoring_applied);
+        assert!(peer.monitoring_enabled().unwrap());
+        // Peer holds NEWER founder value: older snapshot must not overwrite.
+        peer.monitoring_set(false, &founder.member_pk, 1_800_000_200).unwrap();
+        let report2 = crate::sync::apply_peer_roster_snapshot(&peer, &snapshot).unwrap();
+        assert!(!report2.monitoring_applied);
+        assert!(!peer.monitoring_enabled().unwrap());
+        // Non-founder attribution refused via direct merge.
+        assert!(!peer.roster_merge_monitoring(&crate::store::MonitoringSetting { enabled: true, set_by: Some(kid.member_pk), updated_at: 1_800_000_300 }).unwrap());
+        assert!(!peer.monitoring_enabled().unwrap());
     }
 
     #[test]

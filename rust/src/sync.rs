@@ -593,6 +593,7 @@ pub fn roster_body_json(
     let parent_links: Vec<serde_json::Value> =
         parent_links.iter().map(roster_parent_link_json).collect();
     let visibility: Vec<serde_json::Value> = visibility.iter().map(roster_visibility_json).collect();
+    let monitoring = store.monitoring_get()?;
     Ok(serde_json::json!({
         "version": ROSTER_SNAPSHOT_VERSION,
         "issued_at": issued_at,
@@ -602,6 +603,11 @@ pub fn roster_body_json(
         "sender_trust": sender_trust,
         "parent_links": parent_links,
         "visibility_settings": visibility,
+        "monitoring": {
+            "enabled": monitoring.enabled,
+            "set_by": monitoring.set_by.map(|k| hex_encode(&k)),
+            "updated_at": monitoring.updated_at,
+        },
     }))
 }
 
@@ -838,13 +844,21 @@ pub fn apply_peer_roster_snapshot(
             .unwrap_or(&serde_json::Value::Null),
     )
     .unwrap_or_default();
+    let monitoring = snapshot.get("monitoring").and_then(|m| {
+        Some(crate::store::MonitoringSetting {
+            enabled: m.get("enabled")?.as_bool()?,
+            set_by: m.get("set_by").and_then(|v| v.as_str()).and_then(hex_decode_32),
+            updated_at: m.get("updated_at")?.as_u64()?,
+        })
+    });
     store
-        .roster_merge(
+        .roster_merge_with_monitoring(
             &users,
             &devices,
             &trust,
             &parent_links,
             &visibility,
+            monitoring.as_ref(),
             now_unix(),
         )
         .map_err(|e| format!("roster merge store error: {e:?}"))
