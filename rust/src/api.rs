@@ -2615,6 +2615,38 @@ fn parse_enroll_member_role(
     }
 }
 
+/// `approval_version` on an approve body: absent/`null`/`1` is the
+/// legacy v1 digest, `2` is the role-binding v2 digest.
+fn parse_approval_version(body: &serde_json::Value) -> std::result::Result<u64, &'static str> {
+    match body.get("approval_version") {
+        None | Some(serde_json::Value::Null) => Ok(1),
+        Some(v) => match v.as_u64() {
+            Some(1) | Some(2) => Ok(v.as_u64().unwrap()),
+            _ => Err("invalid approval_version"),
+        },
+    }
+}
+
+fn enroll_role_byte(role: crate::store::HouseholdMemberRole) -> u8 {
+    use crate::store::HouseholdMemberRole;
+    match role {
+        HouseholdMemberRole::SuperUser => crate::identity::ENROLL_ROLE_BYTE_SUPER_USER,
+        HouseholdMemberRole::Fledgling => crate::identity::ENROLL_ROLE_BYTE_FLEDGLING,
+        // Founder is never enrolled via approve; it maps to the user
+        // byte so a stray founder value cannot be signed into being.
+        HouseholdMemberRole::User | HouseholdMemberRole::Founder => {
+            crate::identity::ENROLL_ROLE_BYTE_USER
+        }
+    }
+}
+
+fn plain_user_enroll_role() -> crate::store::EnrollMemberRole {
+    crate::store::EnrollMemberRole {
+        role: crate::store::HouseholdMemberRole::User,
+        fledgling_sponsor_member_pubkey: None,
+    }
+}
+
 fn is_valid_invite_id(s: &str) -> bool {
     s.len() == 32
         && s.bytes()
@@ -2889,7 +2921,14 @@ fn handle_enroll_presence_challenge(state: &ApiState, request: &Request) -> Resp
 /// device key over the enrollment approval digest, binding
 /// the joining member key, device key, and certificate hash
 /// at `timestamp` (see
-/// `crate::identity::enrollment_approval_digest`). Every
+/// `crate::identity::enrollment_approval_digest`). With
+/// `"approval_version": 2` the signature is over the v2 digest
+/// (`crate::identity::enrollment_approval_digest_v2`), which also
+/// binds the enrolled role and fledgling sponsor; a legacy v1
+/// signature enrolls a plain `user` with no sponsor regardless of
+/// any role/sponsor fields in the body. Enrolling a `super_user`
+/// via v2 additionally requires the approver to be the founder.
+/// Every
 /// approval must also carry a valid Bluetooth presence proof
 /// (`presence_nonce` + `presence_signature`, see
 /// [`handle_enroll_presence_challenge`]); an approval without
@@ -2991,6 +3030,7 @@ fn handle_enroll_approve(state: &ApiState, request: &Request) -> Response {
         return Response::json_error(400, "Approval timestamp outside window");
     }
 
+    let mut signed_enroll_role: Option<crate::store::EnrollMemberRole>;
     let parent = (
         json_hex_32(&body, "approver_member_pubkey"),
         json_hex_32(&body, "approver_device_pubkey"),
@@ -3055,14 +3095,90 @@ fn handle_enroll_approve(state: &ApiState, request: &Request) -> Response {
                     return Response::json_error(500, "Internal error");
                 }
             }
-            if let Err(e) = crate::identity::verify_enrollment_approval(
-                &approver_device,
-                &record.member_pubkey,
-                &record.device_pubkey,
-                &record.cert_hash,
-                timestamp,
-                &signature,
-            ) {
+            // Versioned digest: v2 binds role+sponsor; legacy v1
+            // ignores any role/sponsor in the body (plain user).
+            let approval_version = match parse_approval_version(&body) {
+                Ok(v) => v,
+                Err(reason) => {
+                    enroll_reject(&context, reason);
+                    return Response::json_error(400, reason);
+                }
+            };
+            let signed_role = if approval_version == 2 {
+                match parse_enroll_member_role(&body) {
+                    Ok(v) => v,
+                    Err(reason) => {
+                        enroll_reject(&context, reason);
+                        return Response::json_error(400, reason);
+                    }
+                }
+            } else {
+                plain_user_enroll_role()
+            };
+            if signed_role.role == crate::store::HouseholdMemberRole::SuperUser {
+                match store.member_role_get(&approver_member) {
+                    Ok(crate::store::HouseholdMemberRole::Founder) => {}
+                    Ok(_) => {
+                        enroll_reject(
+                            &context,
+                            &format!(
+                                "approver member={} is not the founder; only the founder may enroll a super_user",
+                                enroll_key_prefix(&approver_member)
+                            ),
+                        );
+                        return Response::json_error(
+                            403,
+                            "Only the founder may enroll a super_user",
+                        );
+                    }
+                    Err(e) => {
+                        enroll_reject(&context, &format!("store error loading approver role: {e}"));
+                        return Response::json_error(500, "Internal error");
+                    }
+                }
+            }
+            signed_enroll_role = Some(signed_role);
+            let verify_result = if approval_version == 2 {
+                let sponsor_or_zero = if signed_role.role
+                    == crate::store::HouseholdMemberRole::Fledgling
+                {
+                    match signed_role.fledgling_sponsor_member_pubkey {
+                        Some(s) => s,
+                        None => {
+                            enroll_reject(
+                                &context,
+                                "fledgling enrollment requires fledgling_sponsor_member_pubkey",
+                            );
+                            return Response::json_error(
+                                400,
+                                "fledgling enrollment requires fledgling_sponsor_member_pubkey",
+                            );
+                        }
+                    }
+                } else {
+                    [0u8; 32]
+                };
+                crate::identity::verify_enrollment_approval_v2(
+                    &approver_device,
+                    &record.member_pubkey,
+                    &record.device_pubkey,
+                    &record.cert_hash,
+                    timestamp,
+                    enroll_role_byte(signed_role.role),
+                    &sponsor_or_zero,
+                    &signature,
+                )
+            } else {
+                crate::identity::verify_enrollment_approval(
+                    &approver_device,
+                    &record.member_pubkey,
+                    &record.device_pubkey,
+                    &record.cert_hash,
+                    timestamp,
+                    &signature,
+                )
+            };
+            if let Err(e) = verify_result {
                 enroll_reject(&context, &format!("approval signature rejected: {e}"));
                 return Response::json_error(401, "Invalid approval signature");
             }
@@ -3153,13 +3269,10 @@ fn handle_enroll_approve(state: &ApiState, request: &Request) -> Response {
         }
     }
 
-    let enroll_role = match parse_enroll_member_role(&body) {
-        Ok(v) => v,
-        Err(reason) => {
-            enroll_reject(&context, reason);
-            return Response::json_error(400, reason);
-        }
-    };
+    // Role/sponsor come only from what was signed: the v2 signed
+    // role above, or plain `user` for a legacy v1 approval. Any
+    // role/sponsor fields in a v1 body are ignored here.
+    let enroll_role = signed_enroll_role.unwrap_or_else(plain_user_enroll_role);
     if enroll_role.role == crate::store::HouseholdMemberRole::Fledgling {
         let Some(sponsor) = enroll_role.fledgling_sponsor_member_pubkey else {
             enroll_reject(&context, "fledgling enrollment requires fledgling_sponsor_member_pubkey");
@@ -10739,6 +10852,209 @@ mod tests {
         )
     }
 
+    fn approve_v2_as_parent(
+        state: &ApiState,
+        code: &str,
+        approver: &TestIdentity,
+        target: &TestIdentity,
+        timestamp: u64,
+        role_text: &str,
+        sponsor: Option<&[u8; 32]>,
+    ) -> Response {
+        let (mint_status, mint) = mint_presence_challenge(state, approver, code);
+        assert_eq!(mint_status, 200, "mint body: {mint}");
+        let nonce = mint["nonce"].as_str().unwrap().to_string();
+        let sig = presence_signature(target, &nonce, code, approver);
+        let cert_hash: [u8; 32] = Sha256::digest(target.cert.encode_to_vec()).into();
+        let role_byte = match role_text {
+            "super_user" => crate::identity::ENROLL_ROLE_BYTE_SUPER_USER,
+            "fledgling" => crate::identity::ENROLL_ROLE_BYTE_FLEDGLING,
+            _ => crate::identity::ENROLL_ROLE_BYTE_USER,
+        };
+        let sponsor_or_zero = sponsor.copied().unwrap_or([0u8; 32]);
+        let digest = crate::identity::enrollment_approval_digest_v2(
+            &target.member_pk,
+            &target.device_pk,
+            &cert_hash,
+            timestamp,
+            role_byte,
+            &sponsor_or_zero,
+        );
+        let signature = approver.device.sign(&digest).to_bytes();
+        let mut body = json!({
+            "code": code,
+            "timestamp": timestamp,
+            "signature": hex_encode(&signature),
+            "approver_member_pubkey": hex_encode(&approver.member_pk),
+            "approver_device_pubkey": hex_encode(&approver.device_pk),
+            "presence_nonce": nonce,
+            "presence_signature": sig,
+            "approval_version": 2,
+            "role": role_text,
+        });
+        if let Some(s) = sponsor {
+            body["fledgling_sponsor_member_pubkey"] = json!(hex_encode(s));
+        }
+        approve_with_body(state, body)
+    }
+
+    #[test]
+    fn legacy_v1_approval_ignores_unsigned_body_role() {
+        let (state, founder, _recovery) = founder_and_state();
+        let now = now_epoch();
+        let newcomer = make_identity(21, 22, "phone", now);
+        let (status, begin) = enroll_begin(&state, &newcomer, "New Member");
+        assert_eq!(status, 200);
+        let code = begin["code"].as_str().unwrap().to_string();
+        let (mint_status, mint) = mint_presence_challenge(&state, &founder, &code);
+        assert_eq!(mint_status, 200);
+        let nonce = mint["nonce"].as_str().unwrap().to_string();
+        let sig = presence_signature(&newcomer, &nonce, &code, &founder);
+        let cert_hash: [u8; 32] = Sha256::digest(newcomer.cert.encode_to_vec()).into();
+        let ts = now_epoch();
+        let digest = crate::identity::enrollment_approval_digest(
+            &newcomer.member_pk,
+            &newcomer.device_pk,
+            &cert_hash,
+            ts,
+        );
+        let signature = founder.device.sign(&digest).to_bytes();
+        // v1 signature, but the unsigned body tries to claim admin.
+        let resp = approve_with_body(
+            &state,
+            json!({
+                "code": code,
+                "timestamp": ts,
+                "signature": hex_encode(&signature),
+                "approver_member_pubkey": hex_encode(&founder.member_pk),
+                "approver_device_pubkey": hex_encode(&founder.device_pk),
+                "presence_nonce": nonce,
+                "presence_signature": sig,
+                "role": "super_user",
+            }),
+        );
+        assert_eq!(resp.status, 200, "body: {}", String::from_utf8_lossy(&resp.body));
+        let store = state.store.lock().unwrap();
+        assert_eq!(
+            store.member_role_get(&newcomer.member_pk).unwrap(),
+            crate::store::HouseholdMemberRole::User
+        );
+    }
+
+    #[test]
+    fn v2_approval_enrolls_signed_super_user_by_founder() {
+        let (state, founder, _recovery) = founder_and_state();
+        let now = now_epoch();
+        let newcomer = make_identity(21, 22, "phone", now);
+        let (status, begin) = enroll_begin(&state, &newcomer, "Admin");
+        assert_eq!(status, 200);
+        let code = begin["code"].as_str().unwrap().to_string();
+        let resp = approve_v2_as_parent(
+            &state, &code, &founder, &newcomer, now_epoch(), "super_user", None,
+        );
+        assert_eq!(resp.status, 200, "body: {}", String::from_utf8_lossy(&resp.body));
+        let store = state.store.lock().unwrap();
+        assert_eq!(
+            store.member_role_get(&newcomer.member_pk).unwrap(),
+            crate::store::HouseholdMemberRole::SuperUser
+        );
+    }
+
+    #[test]
+    fn v2_approval_role_tamper_is_rejected() {
+        let (state, founder, _recovery) = founder_and_state();
+        let now = now_epoch();
+        let newcomer = make_identity(21, 22, "phone", now);
+        let (status, begin) = enroll_begin(&state, &newcomer, "New Member");
+        assert_eq!(status, 200);
+        let code = begin["code"].as_str().unwrap().to_string();
+        let (mint_status, mint) = mint_presence_challenge(&state, &founder, &code);
+        assert_eq!(mint_status, 200);
+        let nonce = mint["nonce"].as_str().unwrap().to_string();
+        let sig = presence_signature(&newcomer, &nonce, &code, &founder);
+        let cert_hash: [u8; 32] = Sha256::digest(newcomer.cert.encode_to_vec()).into();
+        let ts = now_epoch();
+        // Approver signs plain `user`; body then claims `super_user`.
+        let digest = crate::identity::enrollment_approval_digest_v2(
+            &newcomer.member_pk,
+            &newcomer.device_pk,
+            &cert_hash,
+            ts,
+            crate::identity::ENROLL_ROLE_BYTE_USER,
+            &[0u8; 32],
+        );
+        let signature = founder.device.sign(&digest).to_bytes();
+        let resp = approve_with_body(
+            &state,
+            json!({
+                "code": code,
+                "timestamp": ts,
+                "signature": hex_encode(&signature),
+                "approver_member_pubkey": hex_encode(&founder.member_pk),
+                "approver_device_pubkey": hex_encode(&founder.device_pk),
+                "presence_nonce": nonce,
+                "presence_signature": sig,
+                "approval_version": 2,
+                "role": "super_user",
+            }),
+        );
+        assert_eq!(resp.status, 401, "body: {}", String::from_utf8_lossy(&resp.body));
+        let store = state.store.lock().unwrap();
+        assert!(!store.user_exists(&newcomer.member_pk));
+    }
+
+    #[test]
+    fn v2_super_user_requires_founder_not_merely_admin() {
+        let (state, founder, _recovery) = founder_and_state();
+        let now = now_epoch();
+        // Founder enrolls an admin via v2.
+        let admin = make_identity(21, 22, "phone", now);
+        let (status, begin) = enroll_begin(&state, &admin, "Admin");
+        assert_eq!(status, 200);
+        let code = begin["code"].as_str().unwrap().to_string();
+        let resp = approve_v2_as_parent(
+            &state, &code, &founder, &admin, now_epoch(), "super_user", None,
+        );
+        assert_eq!(resp.status, 200, "body: {}", String::from_utf8_lossy(&resp.body));
+        // That admin (super_user, not founder) cannot enroll another admin.
+        let newcomer = make_identity(31, 32, "phone", now_epoch());
+        let (status, begin) = enroll_begin(&state, &newcomer, "Second Admin");
+        assert_eq!(status, 200);
+        let code = begin["code"].as_str().unwrap().to_string();
+        let resp = approve_v2_as_parent(
+            &state, &code, &admin, &newcomer, now_epoch(), "super_user", None,
+        );
+        assert_eq!(resp.status, 403, "body: {}", String::from_utf8_lossy(&resp.body));
+        assert!(String::from_utf8_lossy(&resp.body).contains("Only the founder"));
+        let store = state.store.lock().unwrap();
+        assert!(!store.user_exists(&newcomer.member_pk));
+    }
+
+    #[test]
+    fn v2_fledgling_enrolls_with_signed_sponsor() {
+        let (state, founder, _recovery) = founder_and_state();
+        let now = now_epoch();
+        let newcomer = make_identity(21, 22, "phone", now);
+        let (status, begin) = enroll_begin(&state, &newcomer, "Kid");
+        assert_eq!(status, 200);
+        let code = begin["code"].as_str().unwrap().to_string();
+        let resp = approve_v2_as_parent(
+            &state,
+            &code,
+            &founder,
+            &newcomer,
+            now_epoch(),
+            "fledgling",
+            Some(&founder.member_pk),
+        );
+        assert_eq!(resp.status, 200, "body: {}", String::from_utf8_lossy(&resp.body));
+        let store = state.store.lock().unwrap();
+        assert_eq!(
+            store.member_role_get(&newcomer.member_pk).unwrap(),
+            crate::store::HouseholdMemberRole::Fledgling
+        );
+    }
+
     #[test]
     fn presence_challenge_mint_by_parent_succeeds_and_stores_only_the_hash() {
         let (state, founder, _recovery) = founder_and_state();
@@ -15489,32 +15805,16 @@ mod tests {
         let newcomer = make_identity(21, 22, "phone", now_epoch());
         let (status, begin) = enroll_begin(&state, &newcomer, "Super");
         assert_eq!(status, 200);
-        let code = begin["code"].as_str().unwrap();
-        let (mint_status, mint) = mint_presence_challenge(&state, &founder, code);
-        assert_eq!(mint_status, 200);
-        let nonce = mint["nonce"].as_str().unwrap();
-        let presence_sig = presence_signature(&newcomer, nonce, code, &founder);
-        let timestamp = now_epoch();
-        let cert_hash: [u8; 32] = Sha256::digest(newcomer.cert.encode_to_vec()).into();
-        let digest = crate::identity::enrollment_approval_digest(
-            &newcomer.member_pk,
-            &newcomer.device_pk,
-            &cert_hash,
-            timestamp,
-        );
-        let signature = founder.device.sign(&digest).to_bytes();
-        let resp = approve_with_body(
+        let code = begin["code"].as_str().unwrap().to_string();
+        // Admin enrollment requires the v2 digest signed by the founder.
+        let resp = approve_v2_as_parent(
             &state,
-            json!({
-                "code": code,
-                "timestamp": timestamp,
-                "signature": hex_encode(&signature),
-                "approver_member_pubkey": hex_encode(&founder.member_pk),
-                "approver_device_pubkey": hex_encode(&founder.device_pk),
-                "presence_nonce": nonce,
-                "presence_signature": presence_sig,
-                "role": "super_user",
-            }),
+            &code,
+            &founder,
+            &newcomer,
+            now_epoch(),
+            "super_user",
+            None,
         );
         assert_eq!(resp.status, 200, "{}", String::from_utf8_lossy(&resp.body));
         assert!(

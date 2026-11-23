@@ -550,9 +550,15 @@ way back in by design.
   "approver_member_pubkey": "<64 hex chars>",
   "approver_device_pubkey": "<64 hex chars>",
   "presence_nonce": "<64 hex chars>",
-  "presence_signature": "<128 hex chars>"
+  "presence_signature": "<128 hex chars>",
+  "approval_version": 2,
+  "role": "user"
 }
 ```
+
+(`approval_version` and `role` are optional; see the versioned
+approval digest below. For a fledgling, `role` is `"fledgling"` and
+`fledgling_sponsor_member_pubkey` is also required.)
 
 (Replace `"code"` with `"code_hash": "<64 lowercase hex chars
 from GET /enroll/pending>"` to identify the pending by hash.)
@@ -588,12 +594,57 @@ from GET /enroll/pending>"` to identify the pending by hash.)
   (see "Presence proof"); an approval carrying neither field, or
   only one of them, is rejected.
 
-The approval digest is:
+The approval digest is versioned by the optional
+`approval_version` body field (number):
 
-```
-SHA256("TWENROLLAPPROVE\0" || member_pubkey || device_pubkey
-       || cert_hash || timestamp (u64 LE))
-```
+- **Legacy v1** (`approval_version` absent, `null`, or `1`):
+
+  ```
+  SHA256("TWENROLLAPPROVE\0" || member_pubkey || device_pubkey
+         || cert_hash || timestamp (u64 LE))
+  ```
+
+  A v1 signature does **not** bind any role or sponsor. When a v1
+  signature is presented, the server ignores any `role`,
+  `is_fledgling`, and `fledgling_sponsor_member_pubkey` fields in
+  the body and enrolls the joiner as plain `user` with no sponsor.
+  Old clients therefore keep working for plain joins; enrolling an
+  admin or a fledgling requires an updated client using v2.
+
+- **v2** (`"approval_version": 2`): the approver additionally sends
+  `role` (`"user"`, `"super_user"`, or `"fledgling"`; absent means
+  `"user"`) and, for `"fledgling"`,
+  `fledgling_sponsor_member_pubkey` (64 hex chars). The signature is
+  Ed25519 by `approver_device_pubkey` over exactly these bytes, in
+  this order, with no separators or length prefixes:
+
+  ```
+  SHA256(
+    "TWENROLLAPPROVE2\0"        (17 bytes: ASCII TWENROLLAPPROVE2 + 0x00)
+    || member_pubkey             (32 bytes, joining member key)
+    || device_pubkey             (32 bytes, joining device key)
+    || cert_hash                 (32 bytes, SHA-256 of serialized cert)
+    || timestamp                 (8 bytes, u64 little-endian, same value
+                                  as the body's `timestamp` field)
+    || role_byte                 (1 byte: 0 = user, 1 = super_user,
+                                  2 = fledgling)
+    || sponsor_or_zero           (32 bytes: the fledgling sponsor member
+                                  pubkey when role_byte = 2, otherwise
+                                  32 zero bytes)
+  )
+  ```
+
+  Total preimage after the hash: 17 + 32 + 32 + 32 + 8 + 1 + 32 = 154
+  bytes fed to SHA-256; the Ed25519 signature is over the resulting
+  32-byte digest. When a v2 signature is presented, the enrolled
+  role and sponsor come only from these signed values: changing
+  `role` or `fledgling_sponsor_member_pubkey` in the body after
+  signing invalidates the signature (HTTP 401). Enrolling a
+  `super_user` via v2 additionally requires the approver to be the
+  household **founder** (not merely an admin/super_user), else
+  HTTP 403 `Only the founder may enroll a super_user` — mirroring
+  `POST /family/roles`. Any other `approval_version` value is
+  HTTP 400 `invalid approval_version`.
 
 where `member_pubkey`/`device_pubkey` are the **joining** member and
 device keys, and `cert_hash` is the SHA-256 of the joining device's
@@ -684,7 +735,10 @@ Errors (all `{"error": ...}`):
 | 403 | `Approver is not an enrolled member` | Approver member not registered/active. |
 | 403 | `Approver device revoked` | Approver device revoked. |
 | 403 | `Approver device not trusted` | Approver device not currently trusted. |
-| 401 | `Invalid approval signature` | Signature does not verify. |
+| 403 | `Only the founder may enroll a super_user` | A v2 approval signing `role: "super_user"` by an approver who is an admin but not the founder. |
+| 400 | `invalid approval_version` | `approval_version` is present but not `1` or `2`. |
+| 400 | `invalid role` | A v2 approval carries an unknown `role` value. |
+| 401 | `Invalid approval signature` | Signature does not verify (for v2, including a body `role`/sponsor that differs from what was signed). |
 | 400 | `Missing presence proof` | Neither `presence_nonce` nor `presence_signature` is present. |
 | 400 | `Missing or invalid presence_nonce` | A presence field is present but `presence_nonce` is missing, non-hex, or not 32 bytes. |
 | 400 | `Missing or invalid presence_signature` | A presence field is present but `presence_signature` is missing, non-hex, or not 64 bytes. |
