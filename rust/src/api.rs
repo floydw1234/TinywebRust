@@ -8134,13 +8134,27 @@ fn handle_household_config_set(state: &ApiState, request: &Request) -> Response 
         household_reject("config set", "missing or invalid enabled_apps");
         return Response::json_error(400, "Missing or invalid enabled_apps");
     };
+    if apps_value.is_empty() {
+        household_reject("config set", "enabled_apps is empty");
+        return Response::json_error(400, "enabled_apps must not be empty");
+    }
     let mut apps: Vec<String> = Vec::new();
     for value in apps_value {
         let Some(app) = value.as_str().filter(|s| !s.is_empty()) else {
             household_reject("config set", "enabled_apps holds a non-string or empty entry");
             return Response::json_error(400, "Invalid enabled_apps entry");
         };
-        apps.push(app.to_string());
+        if !DEFAULT_ENABLED_APPS.contains(&app) {
+            household_reject("config set", &format!("unknown app id {app}"));
+            return Response::json_error(400, &format!("Unknown app id: {app}"));
+        }
+        if !apps.iter().any(|a| a == app) {
+            apps.push(app.to_string());
+        }
+    }
+    if apps.is_empty() {
+        household_reject("config set", "enabled_apps is empty after validation");
+        return Response::json_error(400, "enabled_apps must not be empty");
     }
     let now = now_epoch();
     let result = {
@@ -16619,6 +16633,30 @@ mod tests {
         let resp = handle_request(&state, &signed_get(&child, "/household/config", ""));
         let v: serde_json::Value = serde_json::from_slice(&resp.body).unwrap();
         assert_eq!(v["enabled_apps"], json!(["messages", "photos"]));
+        // Unknown app id, empty list are rejected; duplicates are deduped.
+        for (body, want) in [
+            (json!({ "enabled_apps": ["messages", "bogus"] }), 400),
+            (json!({ "enabled_apps": [] }), 400),
+            (json!({ "enabled_apps": [""] }), 400),
+        ] {
+            let resp = handle_request(
+                &state,
+                &signed_json(&parent, "POST", "/household/config", body),
+            );
+            assert_eq!(resp.status, want, "{}", String::from_utf8_lossy(&resp.body));
+        }
+        let resp = handle_request(
+            &state,
+            &signed_json(
+                &parent,
+                "POST",
+                "/household/config",
+                json!({ "enabled_apps": ["photos", "messages", "photos"] }),
+            ),
+        );
+        assert_eq!(resp.status, 200);
+        let v: serde_json::Value = serde_json::from_slice(&resp.body).unwrap();
+        assert_eq!(v["enabled_apps"], json!(["photos", "messages"]));
         // Unauthenticated read refuses (phones warn on this).
         assert_eq!(
             handle_request(&state, &bare_request("GET", "/household/config")).status,
