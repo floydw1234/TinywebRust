@@ -7547,8 +7547,8 @@ fn parent_links_reject(context: &str, reason: &str) {
 }
 
 fn parse_parent_link_pubkeys(body: &serde_json::Value) -> Option<([u8; PUBKEY_SIZE], [u8; PUBKEY_SIZE])> {
-    let parent = json_hex_32(body, "parent_member_pubkey")?;
-    let child = json_hex_32(body, "child_member_pubkey")?;
+    let parent = json_hex_32(body, "parent_member_pubkey").or_else(|| json_hex_32(body, "parent"))?;
+    let child = json_hex_32(body, "child_member_pubkey").or_else(|| json_hex_32(body, "child"))?;
     Some((parent, child))
 }
 
@@ -7569,8 +7569,8 @@ fn handle_family_parent_links_get(state: &ApiState, request: &Request) -> Respon
                 .iter()
                 .map(|row| {
                     json!({
-                        "parent": hex_encode(&row.parent_member_pubkey),
-                        "child": hex_encode(&row.child_member_pubkey),
+                        "parent_member_pubkey": hex_encode(&row.parent_member_pubkey),
+                        "child_member_pubkey": hex_encode(&row.child_member_pubkey),
                     })
                 })
                 .collect();
@@ -7608,6 +7608,10 @@ fn handle_family_parent_links_add(state: &ApiState, request: &Request) -> Respon
         parent_links_reject("add", "missing or invalid parent/child pubkeys");
         return Response::json_error(400, "Missing or invalid parent_member_pubkey or child_member_pubkey");
     };
+    if parent == child {
+        parent_links_reject("add", "parent and child are the same member");
+        return Response::json_error(400, "Parent and child must not be the same member");
+    }
     let store = state.store.lock().unwrap();
     if !store.user_exists(&parent) {
         parent_links_reject(
@@ -7630,8 +7634,8 @@ fn handle_family_parent_links_add(state: &ApiState, request: &Request) -> Respon
         200,
         json!({
             "status": "linked",
-            "parent": hex_encode(&parent),
-            "child": hex_encode(&child),
+            "parent_member_pubkey": hex_encode(&parent),
+            "child_member_pubkey": hex_encode(&child),
         })
         .to_string(),
     )
@@ -7663,6 +7667,10 @@ fn handle_family_parent_links_remove(state: &ApiState, request: &Request) -> Res
         parent_links_reject("remove", "missing or invalid parent/child pubkeys");
         return Response::json_error(400, "Missing or invalid parent_member_pubkey or child_member_pubkey");
     };
+    if parent == child {
+        parent_links_reject("remove", "parent and child are the same member");
+        return Response::json_error(400, "Parent and child must not be the same member");
+    }
     let store = state.store.lock().unwrap();
     if !store.user_exists(&parent) {
         parent_links_reject(
@@ -7685,8 +7693,8 @@ fn handle_family_parent_links_remove(state: &ApiState, request: &Request) -> Res
         200,
         json!({
             "status": "unlinked",
-            "parent": hex_encode(&parent),
-            "child": hex_encode(&child),
+            "parent_member_pubkey": hex_encode(&parent),
+            "child_member_pubkey": hex_encode(&child),
         })
         .to_string(),
     )
@@ -16580,11 +16588,11 @@ mod tests {
         let v: serde_json::Value = serde_json::from_slice(&resp.body).unwrap();
         assert_eq!(v["parent_links"].as_array().unwrap().len(), 1);
         assert_eq!(
-            v["parent_links"][0]["parent"],
+            v["parent_links"][0]["parent_member_pubkey"],
             json!(hex_encode(&adult.member_pk))
         );
         assert_eq!(
-            v["parent_links"][0]["child"],
+            v["parent_links"][0]["child_member_pubkey"],
             json!(hex_encode(&kid.member_pk))
         );
 
