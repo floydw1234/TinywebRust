@@ -3030,7 +3030,7 @@ fn handle_enroll_approve(state: &ApiState, request: &Request) -> Response {
         return Response::json_error(400, "Approval timestamp outside window");
     }
 
-    let mut signed_enroll_role: Option<crate::store::EnrollMemberRole>;
+    let signed_enroll_role: Option<crate::store::EnrollMemberRole>;
     let parent = (
         json_hex_32(&body, "approver_member_pubkey"),
         json_hex_32(&body, "approver_device_pubkey"),
@@ -9023,6 +9023,45 @@ mod tests {
                 &pubkey,
                 body,
             ),
+            expected
+        );
+    }
+
+    #[test]
+    fn setup_api_doc_twrequest_digest_known_answer() {
+        // Doc-derived: SETUP_API.md must describe the body-bound
+        // digest the server actually verifies, not the legacy form.
+        let doc = include_str!("../SETUP_API.md");
+        let documented = "SHA256(\"TWREQUEST\\0\" || method || path || query-if-non-empty || timestamp-literal || pubkey32 || nonce16-if-X-Nonce-present || SHA256(body))";
+        assert!(
+            doc.matches(documented).count() >= 2,
+            "both SETUP_API.md TWREQUEST passages must document the body-bound digest"
+        );
+        assert!(
+            !doc.contains("|| query || timestamp || pubkey)`"),
+            "the pre-body-binding digest must not be documented as current"
+        );
+        // Known answer following the documented layout for an
+        // empty-body GET (body hash is still appended).
+        let pubkey = [3u8; 32];
+        let empty_hash: [u8; 32] = Sha256::digest(b"").into();
+        let mut hasher = Sha256::new();
+        hasher.update(b"TWREQUEST\0");
+        hasher.update(b"GET");
+        hasher.update(b"/enroll/pending");
+        // No query bytes (empty query), literal timestamp string.
+        hasher.update(b"1700000000");
+        hasher.update(pubkey);
+        hasher.update(empty_hash);
+        let expected: [u8; 32] = hasher.finalize().into();
+        assert_eq!(
+            compute_request_digest("GET", "/enroll/pending", "", "1700000000", &pubkey, b""),
+            expected
+        );
+        // The legacy (documented-before) digest differs and is rejected
+        // by construction: it lacks the body-hash term.
+        assert_ne!(
+            compute_request_digest_legacy("GET", "/enroll/pending", "", "1700000000", &pubkey),
             expected
         );
     }

@@ -328,9 +328,14 @@ reads the `cert_hash` it needs.
 
 An enrolled approver looks up who is asking to join. Signed: the
 request carries the approver's TWREQUEST headers (`X-User-Pubkey`,
-`X-Signature`, `X-Timestamp`, member key over
-`SHA256("TWREQUEST\0" || method || path || query || timestamp || pubkey)`),
-exactly like other signed endpoints. Restricted to enrolled members
+`X-Signature`, `X-Timestamp`, and optionally `X-Nonce`), with the
+member key signing
+`SHA256("TWREQUEST\0" || method || path || query-if-non-empty || timestamp-literal || pubkey32 || nonce16-if-X-Nonce-present || SHA256(body))`,
+exactly like other signed endpoints. `query` is included only when
+non-empty, `timestamp` is the literal `X-Timestamp` header string,
+the optional nonce is the 16 raw bytes of a valid `X-Nonce` header
+(32 lowercase hex chars), and `SHA256(body)` is always appended —
+including for empty-body GETs. Restricted to enrolled members
 (a registered member with at least one device on record) — the same
 authority the approve path requires, on both forms below.
 
@@ -440,14 +445,18 @@ An enrolled parent member creates a Bluetooth presence challenge
 for a pending enrollment, so the approver can prove the joining
 device was physically nearby before approving. Signed: the request
 carries the parent's TWREQUEST headers (`X-User-Pubkey`,
-`X-Signature`, `X-Timestamp`, member key over
-`SHA256("TWREQUEST\0" || method || path || query || timestamp || pubkey)`),
-exactly like other signed endpoints.
+`X-Signature`, `X-Timestamp`, and optionally `X-Nonce`), with the
+member key signing
+`SHA256("TWREQUEST\0" || method || path || query-if-non-empty || timestamp-literal || pubkey32 || nonce16-if-X-Nonce-present || SHA256(body))`,
+exactly like other signed endpoints. `query` is included only when
+non-empty, `timestamp` is the literal `X-Timestamp` header string,
+the optional nonce is the 16 raw bytes of a valid `X-Nonce` header
+(32 lowercase hex chars), and `SHA256(body)` is always appended —
+including for empty-body GETs.
 
-Only parent members may mint. A parent is an enrolled member in
-good standing, the same standing
-`POST /enroll/approve`'s parent path requires — a registered member
-with at least one device on record.
+Only approvers may mint: an active member with an admin role
+(`founder` or `super_user`) and at least one currently trusted
+device — the same standing `POST /enroll/approve` requires.
 
 ### Request
 
