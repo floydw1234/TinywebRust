@@ -775,7 +775,7 @@ fn parse_roster_trust(value: &serde_json::Value) -> Option<Vec<crate::store::Nod
 
 fn is_paired_peer_node(store: &Store, node_pubkey: &[u8; 32]) -> bool {
     if !store
-        .node_trust_is_trusted(node_pubkey)
+        .node_trust_is_pairing_trusted(node_pubkey)
         .unwrap_or(false)
     {
         return false;
@@ -2152,6 +2152,42 @@ mod tests {
             .any(|d| d.status == crate::store::DeviceStatus::Active));
         let device_pk = alice.device_public_key("phone").unwrap();
         assert!(store.node_trust_is_trusted(&device_pk).unwrap());
+    }
+
+    #[test]
+    fn roster_snapshot_cannot_mint_trust_for_arbitrary_key() {
+        let node = SigningKey::from_bytes(&[0xAD; 32]);
+        let node_pk = node.verifying_key().to_bytes();
+        let source = test_store();
+        let (alice, _now) = enroll_member(&source, "Alice");
+        let alice_pk = alice.member_public_key().unwrap();
+        let mut snapshot =
+            roster_snapshot_response_json(&source, &node_pk, &node, now_unix()).unwrap();
+        // Craft: inject trust for an arbitrary key, spoofing pairing.
+        let arbitrary = [0x99u8; 32];
+        snapshot["sender_trust"] = serde_json::json!([
+            {"pubkey": hex_encode(&alice_pk), "trusted_at": 10, "source": "pairing", "hostname": ""},
+            {"pubkey": hex_encode(&arbitrary), "trusted_at": 10, "source": "pairing", "hostname": ""}
+        ]);
+        // Re-sign over the tampered body (peer holds its node key).
+        let mut body = snapshot.clone();
+        body.as_object_mut().unwrap().remove("signature");
+        let issued = body["issued_at"].as_u64().unwrap();
+        let sig = roster_sign(
+            &node,
+            &node_pk,
+            issued,
+            &serde_json::to_vec(&body).unwrap(),
+        );
+        snapshot["signature"] = serde_json::json!(hex_encode(&sig));
+
+        let peer = test_store();
+        wire_paired_peer(&peer, "box-a", &node_pk);
+        let report = apply_peer_roster_snapshot(&peer, &snapshot).unwrap();
+        assert_eq!(report.trust_skipped, 1);
+        assert!(!peer.node_trust_is_trusted(&arbitrary).unwrap());
+        assert!(peer.node_trust_is_trusted(&alice_pk).unwrap());
+        assert!(!peer.node_trust_is_pairing_trusted(&alice_pk).unwrap());
     }
 
     #[test]

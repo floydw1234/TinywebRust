@@ -437,6 +437,10 @@ pub struct RosterMergeReport {
     pub devices_updated: usize,
     pub trust_inserted: usize,
     pub trust_updated: usize,
+    /// Trust entries dropped on import (key not an active device / registered member).
+    pub trust_skipped: usize,
+    /// Device rows skipped on import (bad/expired cert, removed member, ...).
+    pub devices_skipped: usize,
     pub parent_links_inserted: usize,
     pub visibility_inserted: usize,
     pub visibility_updated: usize,
@@ -3209,6 +3213,24 @@ impl Store {
         Ok(())
     }
 
+    /// Fixed source tagged on trust rows imported via roster merge.
+    /// The wire `source` is never honoured, so a peer cannot spoof
+    /// `"pairing"`. Roster-imported trust must never satisfy node auth.
+    pub const ROSTER_TRUST_SOURCE: &'static str = "roster";
+
+    /// Pairing-grade trust: granted locally by pairing approval,
+    /// explicit seeding, or legacy migration — never by roster import
+    /// or enrollment. Node-auth (box-to-box) requires this grade.
+    pub fn node_trust_is_pairing_trusted(
+        &self,
+        node_pubkey: &[u8; PUBKEY_SIZE],
+    ) -> Result<bool> {
+        let Some(entry) = self.node_trust_get(node_pubkey)? else {
+            return Ok(false);
+        };
+        Ok(matches!(entry.source.as_str(), "pairing" | "seed" | "migrated"))
+    }
+
     /// Whether `node_pubkey` is currently trusted.
     pub fn node_trust_is_trusted(&self, node_pubkey: &[u8; PUBKEY_SIZE]) -> Result<bool> {
         self.node_trust_init()?;
@@ -3301,14 +3323,20 @@ impl Store {
     /// Merge one trust row from a peer roster snapshot. Inserts
     /// when absent; when present, updates only if the remote
     /// `trusted_at` is strictly newer (merge-only, never revokes).
+    /// The wire `source` is ignored: imported rows are always tagged
+    /// [`Self::ROSTER_TRUST_SOURCE`] so they cannot satisfy node auth.
+    /// A locally pairing-grade row is never downgraded by an import.
     pub fn node_trust_merge(&self, entry: &NodeTrustEntry) -> Result<bool> {
         self.node_trust_init()?;
         if let Some(local) = self.node_trust_get(&entry.node_pubkey)? {
+            if matches!(local.source.as_str(), "pairing" | "seed" | "migrated") {
+                return Ok(false);
+            }
             if entry.trusted_at <= local.trusted_at {
                 return Ok(false);
             }
             let hostname = if entry.hostname.is_empty() {
-                local.hostname
+                local.hostname.clone()
             } else {
                 entry.hostname.clone()
             };
@@ -3316,7 +3344,7 @@ impl Store {
                 "UPDATE node_trust SET trusted_at = ?, source = ?, hostname = ? WHERE node_pubkey = ?",
                 params![
                     entry.trusted_at as i64,
-                    entry.source,
+                    Self::ROSTER_TRUST_SOURCE,
                     hostname,
                     &entry.node_pubkey[..],
                 ],
@@ -3328,7 +3356,7 @@ impl Store {
         } else {
             Some(entry.hostname.as_str())
         };
-        self.node_trust_add(&entry.node_pubkey, host, &entry.source)?;
+        self.node_trust_add(&entry.node_pubkey, host, Self::ROSTER_TRUST_SOURCE)?;
         Ok(true)
     }
 
@@ -3946,7 +3974,33 @@ impl Store {
                 }
             }
         }
+        // Import filter (mirror of the export filter): only trust
+        // keys that are, after the user/device merge above, an active
+        // device key, the member key of an active device, or a
+        // registered member key may be imported. Anything else is
+        // dropped, logged and counted — never silently granted.
+        let allowed_trust: std::collections::BTreeSet<[u8; PUBKEY_SIZE]> = {
+            let mut set = std::collections::BTreeSet::new();
+            for d in self.roster_devices_list()? {
+                if d.status == DeviceStatus::Active {
+                    set.insert(d.device_pubkey);
+                    set.insert(d.member_pubkey);
+                }
+            }
+            for u in self.roster_users_list()? {
+                set.insert(u.pubkey);
+            }
+            set
+        };
         for entry in trust {
+            if !allowed_trust.contains(&entry.node_pubkey) {
+                report.trust_skipped += 1;
+                eprintln!(
+                    "roster merge: skipped sender_trust for unknown key {} (not an active device or registered member)",
+                    hex_encode_pubkey(&entry.node_pubkey)
+                );
+                continue;
+            }
             let existed = self.node_trust_is_trusted(&entry.node_pubkey)?;
             if self.node_trust_merge(entry)? {
                 if existed {
@@ -9656,6 +9710,44 @@ mod tests {
         assert!(store.node_trust_remove(&key1).unwrap());
         assert!(!store.node_trust_is_trusted(&key1).unwrap());
         assert!(!store.node_trust_remove(&key1).unwrap());
+    }
+
+    #[test]
+    fn roster_imported_trust_is_filtered_and_never_pairing_grade() {
+        let store = test_store();
+        let member = [0x71u8; 32];
+        let arbitrary = [0x72u8; 32];
+        store.user_register(&member, "Member").unwrap();
+        let mk = |k: [u8; 32]| NodeTrustEntry {
+            node_pubkey: k,
+            hostname: String::new(),
+            trusted_at: 500,
+            source: "pairing".to_string(), // spoofed wire source
+        };
+        let report = store
+            .roster_merge(&[], &[], &[mk(member), mk(arbitrary)], &[], &[], 1000)
+            .unwrap();
+        assert_eq!(report.trust_inserted, 1);
+        assert_eq!(report.trust_skipped, 1);
+        assert!(store.node_trust_is_trusted(&member).unwrap());
+        assert!(!store.node_trust_is_trusted(&arbitrary).unwrap());
+        let entry = store.node_trust_get(&member).unwrap().unwrap();
+        assert_eq!(entry.source, Store::ROSTER_TRUST_SOURCE);
+        assert!(!store.node_trust_is_pairing_trusted(&member).unwrap());
+        // A direct merge with spoofed source is likewise re-tagged.
+        let other = [0x73u8; 32];
+        store.user_register(&other, "Other").unwrap();
+        store.node_trust_merge(&mk(other)).unwrap();
+        assert_eq!(
+            store.node_trust_get(&other).unwrap().unwrap().source,
+            Store::ROSTER_TRUST_SOURCE
+        );
+        assert!(!store.node_trust_is_pairing_trusted(&other).unwrap());
+        // Local pairing-grade trust is never downgraded by an import.
+        let paired = [0x74u8; 32];
+        store.node_trust_add(&paired, None, "pairing").unwrap();
+        store.roster_merge(&[], &[], &[mk(paired)], &[], &[], 1000).unwrap();
+        assert!(store.node_trust_is_pairing_trusted(&paired).unwrap());
     }
 
     /// Sync needs a peer's API port to survive the address-

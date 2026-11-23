@@ -5981,7 +5981,12 @@ fn authenticate_sync(state: &ApiState, request: &Request) -> Result<(), Response
         };
         let trusted = {
             let store = state.store.lock().unwrap();
-            store.node_trust_is_trusted(&node_pubkey).unwrap_or(false)
+            // Pairing-grade only: roster-imported trust must not
+            // satisfy node auth (roster merge is a pairing bypass
+            // otherwise).
+            store
+                .node_trust_is_pairing_trusted(&node_pubkey)
+                .unwrap_or(false)
         };
         if !trusted {
             return Err(reject("node key is not trusted"));
