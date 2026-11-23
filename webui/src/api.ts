@@ -813,6 +813,7 @@ export async function uploadBlob(
     xhr.setRequestHeader('X-User-Pubkey', auth['X-User-Pubkey'])
     xhr.setRequestHeader('X-Signature', auth['X-Signature'])
     xhr.setRequestHeader('X-Timestamp', auth['X-Timestamp'])
+    xhr.setRequestHeader('X-Nonce', auth['X-Nonce'])
     xhr.setRequestHeader('Content-Type', 'application/octet-stream')
     xhr.upload.onprogress = (e) => {
       if (e.lengthComputable && e.total > 0) onProgress(Math.round((e.loaded / e.total) * 100))
