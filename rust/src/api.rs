@@ -40,7 +40,7 @@ use crate::proto::{
     Envelope, GroupKeyShare, MemberLocation, Message, MessageList, MessageReaction,
 };
 use crate::store::{
-    DeviceStatus, EnrollmentRecord, EventRecord, GroupRecord, LocationRecord, PairingRecord,
+    DeviceStatus, EventRecord, GroupRecord, LocationRecord, PairingRecord,
     PermissionScope, ReactionRecord, Store, PERMISSION_VIEW_LOCATION, PUBKEY_SIZE,
 };
 use crate::validation::{
@@ -147,6 +147,8 @@ pub enum RequestAuthResult {
     ReplayDetected,
     /// `X-Nonce` was present but not 32 lowercase hex chars (16 bytes).
     InvalidNonce,
+    /// `X-Timestamp` was present but not a canonical unsigned decimal.
+    InvalidTimestamp,
 }
 
 impl RequestAuthResult {
@@ -164,6 +166,7 @@ impl RequestAuthResult {
             RequestAuthResult::Error => "Authentication error",
             RequestAuthResult::ReplayDetected => "Replayed request",
             RequestAuthResult::InvalidNonce => "Invalid nonce format",
+            RequestAuthResult::InvalidTimestamp => "Invalid X-Timestamp header",
         }
     }
 }
@@ -207,6 +210,10 @@ pub fn parse_nonce(header: &str) -> Option<[u8; 16]> {
 /// `SHA256("TWREQUEST\0" || method || uri || query? || timestamp || pubkey32 || SHA256(body))`.
 /// `query` is included only when non-empty (C `hm->query.len > 0`).
 /// `timestamp` is the literal `X-Timestamp` header value.
+///
+/// Field concatenation has no length prefixes; distinct path/query splits
+/// can yield the same digest (accepted client-compat risk — do not change
+/// without a versioned migration).
 pub fn compute_request_digest(
     method: &str,
     uri: &str,
@@ -326,16 +333,16 @@ impl RequestReplayCache {
     }
 }
 
-/// C `strtoull` for the timestamp header: leading digits, 0 when
-/// there are none.
-fn parse_timestamp(value: &str) -> u64 {
-    let digits: String = value
-        .trim_start()
-        .trim_start_matches('+')
-        .chars()
-        .take_while(|c| c.is_ascii_digit())
-        .collect();
-    digits.parse::<u64>().unwrap_or(u64::MAX)
+/// Parse `X-Timestamp`: the whole header (after trim) must be ASCII
+/// digits that fit in `u64`; anything else is rejected.
+fn parse_timestamp_header(value: &str) -> Result<u64, RequestAuthResult> {
+    let trimmed = value.trim();
+    if trimmed.is_empty() || !trimmed.chars().all(|c| c.is_ascii_digit()) {
+        return Err(RequestAuthResult::InvalidTimestamp);
+    }
+    trimmed
+        .parse::<u64>()
+        .map_err(|_| RequestAuthResult::InvalidTimestamp)
 }
 
 /// Validate a signed request at wall-clock time (C
@@ -377,7 +384,7 @@ pub fn validate_request_auth_at(
         Some(v) if !v.is_empty() => v.to_string(),
         _ => return Err(RequestAuthResult::MissingTimestamp),
     };
-    let timestamp = parse_timestamp(&timestamp_str);
+    let timestamp = parse_timestamp_header(&timestamp_str)?;
     if timestamp > now.saturating_add(REQUEST_FUTURE_SKEW) {
         return Err(RequestAuthResult::FutureTimestamp);
     }
@@ -419,6 +426,14 @@ pub fn validate_request_auth_at(
         return Err(RequestAuthResult::InvalidSignature);
     }
 
+    // 6. The user must be registered before a replay slot is recorded
+    // (unregistered keys cannot grow the cache). Replay state remains
+    // process-local — a restart clears it while timestamps may still
+    // be inside the window.
+    if !store.user_exists(&pubkey) {
+        return Err(RequestAuthResult::UserNotRegistered);
+    }
+
     if replay.note_success_with_nonce(&pubkey, timestamp, &signature, nonce.as_ref(), now) {
         eprintln!(
             "request_auth: rejected replayed TWREQUEST from {}",
@@ -427,11 +442,44 @@ pub fn validate_request_auth_at(
         return Err(RequestAuthResult::ReplayDetected);
     }
 
-    // 6. The user must be registered.
-    if !store.user_exists(&pubkey) {
-        return Err(RequestAuthResult::UserNotRegistered);
-    }
     Ok(pubkey)
+}
+
+/// Maximum `display_name` length on unauthenticated `/enroll/begin`.
+pub const ENROLL_BEGIN_DISPLAY_NAME_MAX_LEN: usize = 128;
+/// Global cap on still-pending pairing rows.
+pub const ENROLL_BEGIN_PENDING_GLOBAL_MAX: usize = 500;
+/// Per-joining-member cap on concurrent pending pairings.
+pub const ENROLL_BEGIN_PENDING_PER_MEMBER_MAX: usize = 8;
+/// Minimum seconds between `/enroll/begin` for the same member+device.
+pub const ENROLL_BEGIN_MIN_INTERVAL_SECONDS: u64 = 10;
+
+/// Throttles repeated unauthenticated enrollment begins from one pair.
+#[derive(Debug)]
+pub struct EnrollBeginThrottle {
+    last_begin: Mutex<std::collections::HashMap<([u8; PUBKEY_SIZE], [u8; PUBKEY_SIZE]), u64>>,
+}
+
+impl EnrollBeginThrottle {
+    pub fn new() -> Self {
+        EnrollBeginThrottle {
+            last_begin: Mutex::new(std::collections::HashMap::new()),
+        }
+    }
+
+    /// Returns `false` when the pair began too recently.
+    pub fn allow(&self, member: &[u8; PUBKEY_SIZE], device: &[u8; PUBKEY_SIZE], now: u64) -> bool {
+        let key = (*member, *device);
+        let mut guard = self.last_begin.lock().unwrap();
+        guard.retain(|_, ts| now.saturating_sub(*ts) <= ENROLL_BEGIN_MIN_INTERVAL_SECONDS * 10);
+        if let Some(prev) = guard.get(&key) {
+            if now.saturating_sub(*prev) < ENROLL_BEGIN_MIN_INTERVAL_SECONDS {
+                return false;
+            }
+        }
+        guard.insert(key, now);
+        true
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1034,6 +1082,10 @@ pub struct ApiState {
     pub node_pubkey: Option<[u8; PUBKEY_SIZE]>,
     /// Short-lived replay cache for TWREQUEST-authenticated HTTP.
     pub request_replay_cache: Arc<RequestReplayCache>,
+    /// Short-lived replay cache for node-authenticated sync HTTP.
+    pub node_auth_replay_cache: Arc<crate::sync::NodeAuthReplayCache>,
+    /// Throttle rapid unauthenticated `/enroll/begin` from the same pair.
+    pub enroll_begin_throttle: Arc<EnrollBeginThrottle>,
     /// SHA-256 fingerprint (hex) of this box's TLS certificate for
     /// client pinning; unset in unit tests that bypass the listener.
     pub tls_cert_sha256: Option<String>,
@@ -1057,6 +1109,8 @@ impl ApiState {
             node_api_port: 0,
             node_pubkey: None,
             request_replay_cache: Arc::new(RequestReplayCache::new()),
+            node_auth_replay_cache: Arc::new(crate::sync::NodeAuthReplayCache::new()),
+            enroll_begin_throttle: Arc::new(EnrollBeginThrottle::new()),
             tls_cert_sha256: None,
         }
     }
@@ -1080,6 +1134,8 @@ impl ApiState {
             node_api_port: 0,
             node_pubkey: None,
             request_replay_cache: Arc::new(RequestReplayCache::new()),
+            node_auth_replay_cache: Arc::new(crate::sync::NodeAuthReplayCache::new()),
+            enroll_begin_throttle: Arc::new(EnrollBeginThrottle::new()),
             tls_cert_sha256: None,
         }
     }
@@ -2703,6 +2759,10 @@ fn handle_enroll_begin(state: &ApiState, request: &Request) -> Response {
     } else {
         display_name
     };
+    if display_name.chars().count() > ENROLL_BEGIN_DISPLAY_NAME_MAX_LEN {
+        enroll_reject(&context, "display_name is too long");
+        return Response::json_error(400, "display_name is too long");
+    }
     let invite_id: Option<String> = match body.get("invite_id") {
         None | Some(serde_json::Value::Null) => None,
         Some(serde_json::Value::String(s)) if is_valid_invite_id(s) => Some(s.clone()),
@@ -2745,6 +2805,28 @@ fn handle_enroll_begin(state: &ApiState, request: &Request) -> Response {
         );
     }
     let store = state.store.lock().unwrap();
+    match store.pairing_pending_count() {
+        Ok(n) if n >= ENROLL_BEGIN_PENDING_GLOBAL_MAX => {
+            enroll_reject(&context, "too many pending enrollments globally");
+            return Response::json_error(503, "Too many pending enrollments");
+        }
+        Err(e) => {
+            enroll_reject(&context, &format!("store error counting pending pairings: {e}"));
+            return Response::json_error(500, "Internal error");
+        }
+        Ok(_) => {}
+    }
+    match store.pairing_pending_count_for_member(&member_pubkey) {
+        Ok(n) if n >= ENROLL_BEGIN_PENDING_PER_MEMBER_MAX => {
+            enroll_reject(&context, "too many pending enrollments for member");
+            return Response::json_error(429, "Too many pending enrollments for this member");
+        }
+        Err(e) => {
+            enroll_reject(&context, &format!("store error counting member pending pairings: {e}"));
+            return Response::json_error(500, "Internal error");
+        }
+        Ok(_) => {}
+    }
     match store.device_is_trusted(&member_pubkey, &device_pubkey, now) {
         Ok(true) => {
             enroll_reject(&context, "device is already enrolled");
@@ -2755,6 +2837,13 @@ fn handle_enroll_begin(state: &ApiState, request: &Request) -> Response {
             enroll_reject(&context, &format!("store error checking device: {e}"));
             return Response::json_error(500, "Internal error");
         }
+    }
+    if !state
+        .enroll_begin_throttle
+        .allow(&member_pubkey, &device_pubkey, now)
+    {
+        enroll_reject(&context, "enrollment begin rate limited");
+        return Response::json_error(429, "Too many enrollment attempts; try again later");
     }
     let Some((code, code_hash)) = generate_pairing_code() else {
         enroll_reject(&context, "failed to generate pairing code");
@@ -2832,11 +2921,33 @@ fn handle_enroll_presence_challenge(state: &ApiState, request: &Request) -> Resp
             return Response::json_error(401, e.error_string());
         }
     };
-    if !is_enrolled(&store, &requester) {
+    if !store.member_is_admin(&requester).unwrap_or(false) {
         enroll_reject(
             "presence-challenge",
             &format!(
-                "{} is not an enrolled parent member",
+                "{} is not a household admin",
+                enroll_key_prefix(&requester)
+            ),
+        );
+        return Response::json_error(
+            403,
+            "Only household admins may create presence challenges",
+        );
+    }
+    let has_trusted_device = store
+        .device_list(&requester)
+        .unwrap_or_default()
+        .iter()
+        .any(|d| {
+            store
+                .device_is_trusted(&requester, &d.device_pubkey, now)
+                .unwrap_or(false)
+        });
+    if !has_trusted_device {
+        enroll_reject(
+            "presence-challenge",
+            &format!(
+                "{} has no trusted device",
                 enroll_key_prefix(&requester)
             ),
         );
@@ -3049,25 +3160,6 @@ fn handle_enroll_approve(state: &ApiState, request: &Request) -> Response {
                 );
                 return Response::json_error(403, "Approver is not an enrolled member");
             }
-            match store.device_get(&approver_member, &approver_device) {
-                Ok(Some(entry))
-                    if entry.status == crate::store::DeviceStatus::Revoked =>
-                {
-                    enroll_reject(
-                        &context,
-                        &format!(
-                            "approver device={} is revoked",
-                            enroll_key_prefix(&approver_device)
-                        ),
-                    );
-                    return Response::json_error(403, "Approver device revoked");
-                }
-                Ok(_) => {}
-                Err(e) => {
-                    enroll_reject(&context, &format!("store error loading approver device: {e}"));
-                    return Response::json_error(500, "Internal error");
-                }
-            }
             if !store.member_is_admin(&approver_member).unwrap_or(false) {
                 enroll_reject(
                     &context,
@@ -3199,6 +3291,32 @@ fn handle_enroll_approve(state: &ApiState, request: &Request) -> Response {
         }
     };
 
+    // Role/sponsor come only from what was signed: the v2 signed
+    // role above, or plain `user` for a legacy v1 approval. Any
+    // role/sponsor fields in a v1 body are ignored here. Validate
+    // before presence or completion so a failed check never burns
+    // the single-use challenge.
+    let enroll_role = signed_enroll_role.unwrap_or_else(plain_user_enroll_role);
+    if enroll_role.role == crate::store::HouseholdMemberRole::Fledgling {
+        let Some(sponsor) = enroll_role.fledgling_sponsor_member_pubkey else {
+            enroll_reject(&context, "fledgling enrollment requires fledgling_sponsor_member_pubkey");
+            return Response::json_error(
+                400,
+                "fledgling enrollment requires fledgling_sponsor_member_pubkey",
+            );
+        };
+        if !store.user_exists(&sponsor) {
+            enroll_reject(
+                &context,
+                &format!(
+                    "fledgling sponsor member={} is not enrolled",
+                    enroll_key_prefix(&sponsor)
+                ),
+            );
+            return Response::json_error(400, "Fledgling sponsor is not an enrolled member");
+        }
+    }
+
     // Presence proof is required: without both presence fields
     // there is no way to approve.
     if presence.is_none() {
@@ -3208,9 +3326,9 @@ fn handle_enroll_approve(state: &ApiState, request: &Request) -> Response {
 
     // Presence proof: verified before approving, after the
     // approver (and thus the parent device key the transcript
-    // binds) and the approval signature are known. On success the
-    // challenge is consumed so it cannot be reused. Any failure
-    // is a clear 4xx and approves nothing.
+    // binds) and the approval signature are known. Consumption
+    // happens inside `pairing_complete` so challenge, user, and
+    // pairing state commit or roll back together.
     if let Some((nonce_bytes, presence_signature)) = &presence {
         let Some(parent_device_pubkey) = approval.approver_device_pubkey else {
             enroll_reject(&context, "presence proof requires a parent approver");
@@ -3256,53 +3374,9 @@ fn handle_enroll_approve(state: &ApiState, request: &Request) -> Response {
             enroll_reject(&context, &format!("presence signature rejected: {e}"));
             return Response::json_error(401, "Invalid presence signature");
         }
-        match store.presence_challenge_consume(&code_hash, now) {
-            Ok(true) => {}
-            Ok(false) => {
-                enroll_reject(&context, "presence challenge already used");
-                return Response::json_error(400, "Presence challenge already used");
-            }
-            Err(e) => {
-                enroll_reject(&context, &format!("store error consuming presence challenge: {e}"));
-                return Response::json_error(500, "Internal error");
-            }
-        }
     }
 
-    // Role/sponsor come only from what was signed: the v2 signed
-    // role above, or plain `user` for a legacy v1 approval. Any
-    // role/sponsor fields in a v1 body are ignored here.
-    let enroll_role = signed_enroll_role.unwrap_or_else(plain_user_enroll_role);
-    if enroll_role.role == crate::store::HouseholdMemberRole::Fledgling {
-        let Some(sponsor) = enroll_role.fledgling_sponsor_member_pubkey else {
-            enroll_reject(&context, "fledgling enrollment requires fledgling_sponsor_member_pubkey");
-            return Response::json_error(
-                400,
-                "fledgling enrollment requires fledgling_sponsor_member_pubkey",
-            );
-        };
-        if !store.user_exists(&sponsor) {
-            enroll_reject(
-                &context,
-                &format!(
-                    "fledgling sponsor member={} is not enrolled",
-                    enroll_key_prefix(&sponsor)
-                ),
-            );
-            return Response::json_error(400, "Fledgling sponsor is not an enrolled member");
-        }
-        if let Err(e) = store.pairing_set_fledgling_flags(&code_hash, true, Some(&sponsor)) {
-            enroll_reject(&context, &format!("store error setting fledgling flags: {e}"));
-            return Response::json_error(500, "Internal error");
-        }
-    } else if record.is_fledgling || record.fledgling_sponsor_member_pubkey.is_some() {
-        if let Err(e) = store.pairing_set_fledgling_flags(&code_hash, false, None) {
-            enroll_reject(&context, &format!("store error clearing fledgling flags: {e}"));
-            return Response::json_error(500, "Internal error");
-        }
-    }
-
-    match store.pairing_complete(&code_hash, &approval, enroll_role, now) {
+    match store.pairing_complete_with_presence(&code_hash, &approval, enroll_role, now) {
         Ok(crate::store::PairingCompleteOutcome::Completed) => {
             enroll_info(&format!(
                 "approve approved approver={} joiner={} approver_device={} joiner_device={} form={id_form} code_hash={}",
@@ -3729,42 +3803,19 @@ fn handle_setup_founder(state: &ApiState, request: &Request) -> Response {
         setup_reject(&format!("{context}: device certificate rejected: {e}"));
         return Response::json_error(400, "Device certificate rejected");
     }
-    // All validation is done before any write, and the writes
-    // below are exactly the founding bootstrap's, in its order.
-    if let Err(e) = store.user_register_with_role(
+  // All validation is done before any write; the four bootstrap
+    // records commit in one store transaction.
+    let cert_hash: [u8; 32] = Sha256::digest(cert_bytes.as_slice()).into();
+    if let Err(e) = store.founder_setup_from_request(
         &member_pubkey,
         &display_name,
-        crate::store::HouseholdMemberRole::Founder,
+        &cert,
+        &cert_bytes,
+        &cert_hash,
+        &recovery_pubkey,
+        now,
     ) {
-        setup_reject(&format!("{context}: store error registering founder: {e}"));
-        return Response::json_error(500, "Internal error");
-    }
-    if let Err(e) = store.device_add(&cert, now) {
-        setup_reject(&format!("{context}: store error recording device: {e}"));
-        return Response::json_error(500, "Internal error");
-    }
-    if let Err(e) = store.recovery_approver_add(&recovery_pubkey, "backup card", now) {
-        setup_reject(&format!(
-            "{context}: store error registering recovery key: {e}"
-        ));
-        return Response::json_error(500, "Internal error");
-    }
-    let cert_hash: [u8; 32] = Sha256::digest(cert.encode_to_vec()).into();
-    if let Err(e) = store.enrollment_insert(&EnrollmentRecord {
-        id: 0,
-        member_pubkey,
-        device_pubkey,
-        cert_hash,
-        approver_kind: "founder".to_string(),
-        approver_member_pubkey: None,
-        approver_device_pubkey: None,
-        approval_signature: Vec::new(),
-        approval_timestamp: now,
-        created_at: now,
-    }) {
-        setup_reject(&format!(
-            "{context}: store error writing enrollment record: {e}"
-        ));
+        setup_reject(&format!("{context}: founder setup failed: {e}"));
         return Response::json_error(500, "Internal error");
     }
     Response::json(
@@ -6099,16 +6150,25 @@ fn authenticate_sync(state: &ApiState, request: &Request) -> Result<(), Response
         if !trusted {
             return Err(reject("node key is not trusted"));
         }
+        let now = crate::sync::now_unix();
         if !crate::sync::node_auth_verify(
             &node_pubkey,
             &signature,
             &request.method,
             &request.path,
+            &request.query,
             timestamp,
             &request.body,
-            crate::sync::now_unix(),
+            now,
         ) {
             return Err(reject("signature does not verify"));
+        }
+        if state
+            .node_auth_replay_cache
+            .note_success(&node_pubkey, timestamp, &signature, now)
+        {
+            sync_reject("node auth", "replayed node-authenticated request");
+            return Err(Response::json_error(401, "Invalid node signature"));
         }
         return Ok(());
     }
@@ -6149,14 +6209,16 @@ fn authenticate_untrusted_node(request: &Request, context: &str) -> Result<[u8; 
     else {
         return Err(reject("missing or malformed node timestamp header"));
     };
+    let now = crate::sync::now_unix();
     if !crate::sync::node_auth_verify(
         &node_pubkey,
         &signature,
         &request.method,
         &request.path,
+        &request.query,
         timestamp,
         &request.body,
-        crate::sync::now_unix(),
+        now,
     ) {
         return Err(reject("signature does not verify"));
     }
@@ -10240,7 +10302,7 @@ mod tests {
         assert_eq!(resp.status, 403);
         assert!(String::from_utf8(resp.body)
             .unwrap()
-            .contains("Approver device revoked"));
+            .contains("Approver device not trusted"));
         let store = state.store.lock().unwrap();
         assert!(!store.user_exists(&newcomer.member_pk));
     }
@@ -11165,7 +11227,7 @@ mod tests {
         assert!(body["error"]
             .as_str()
             .unwrap()
-            .contains("Only enrolled parent members"));
+            .contains("Only household admins"));
         // No challenge was created by any refused attempt.
         let store = state.store.lock().unwrap();
         store.presence_challenges_init().unwrap();
@@ -14528,15 +14590,23 @@ mod tests {
     ) -> Request {
         let pubkey = signing.verifying_key().to_bytes();
         let timestamp = crate::sync::now_unix();
-        let signature = crate::sync::node_auth_sign(signing, method, path, timestamp, &body);
+        let (bare_path, query) = crate::sync::split_path_and_query(path);
+        let signature = crate::sync::node_auth_sign(
+            signing,
+            method,
+            bare_path,
+            query,
+            timestamp,
+            &body,
+        );
         let mut headers = HashMap::new();
         headers.insert("x-node-pubkey".to_string(), hex_encode(&pubkey));
         headers.insert("x-node-signature".to_string(), hex_encode(&signature));
         headers.insert("x-node-timestamp".to_string(), timestamp.to_string());
         Request {
             method: method.to_string(),
-            path: path.to_string(),
-            query: String::new(),
+            path: bare_path.to_string(),
+            query: query.to_string(),
             headers,
             body,
         }
@@ -15078,16 +15148,19 @@ mod tests {
     }
 
     impl crate::turn::TurnFetcher for CountingTurnFetcher {
-        fn fetch_ice_servers(
+        fn fetch_turn_credentials(
             &self,
             _url: &str,
             _secret: &str,
-        ) -> Result<Vec<serde_json::Value>, String> {
+        ) -> Result<crate::turn::TurnFetchResult, String> {
             self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             if self.fail {
                 return Err("turn upstream returned status 503".to_string());
             }
-            Ok(vec![json!({"urls": "turn:example.invalid:3478", "username": "u", "credential": "p"})])
+            Ok(crate::turn::TurnFetchResult {
+                ice_servers: vec![json!({"urls": "turn:example.invalid:3478", "username": "u", "credential": "p"})],
+                upstream_ttl_seconds: None,
+            })
         }
     }
 
