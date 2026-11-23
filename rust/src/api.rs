@@ -8290,7 +8290,7 @@ fn handle_delete_event(state: &ApiState, request: &Request, event_id_hex: &str) 
 /// `GET /events/:id` — one event's currently held version
 /// (including a tombstone; the record says `deleted`).
 fn handle_get_event(state: &ApiState, request: &Request, event_id_hex: &str) -> Response {
-    if let Err(r) = authenticate(state, request) {
+    if let Err(r) = authenticate_enrolled(state, request, "event get") {
         return r;
     }
     let event_id = match parse_event_id("get", event_id_hex) {
@@ -8329,7 +8329,7 @@ fn query_i64(request: &Request, name: &str, default: i64) -> Result<i64, Respons
 /// Tombstones are hidden unless `include_deleted=1`.
 /// Defaults: from = 0, to = 2100-01-01 UTC.
 fn handle_list_events(state: &ApiState, request: &Request) -> Response {
-    if let Err(r) = authenticate(state, request) {
+    if let Err(r) = authenticate_enrolled(state, request, "events") {
         return r;
     }
     let from = match query_i64(request, "from", 0) {
@@ -8391,11 +8391,11 @@ fn reaction_json(reaction: &ReactionRecord) -> serde_json::Value {
 /// or was addressed to, and reaction envelopes are addressed
 /// to no key (like events). It therefore cannot serve a
 /// thread's reactions, from all members, to a thread reader;
-/// this projection-backed endpoint can. Any authenticated
+/// this projection-backed endpoint can. Any enrolled
 /// household member may read a context's reactions (the same
 /// household visibility events have).
 fn handle_list_reactions(state: &ApiState, request: &Request) -> Response {
-    if let Err(r) = authenticate(state, request) {
+    if let Err(r) = authenticate_enrolled(state, request, "reactions") {
         return r;
     }
     let Some(context) = request.query_var("context").filter(|c| !c.is_empty()) else {
@@ -8456,15 +8456,21 @@ fn location_json(location: &LocationRecord) -> serde_json::Value {
 /// sender/recipient and location envelopes are addressed to
 /// no key (like events/reactions), so it cannot serve every
 /// member's current location; this projection-backed
-/// endpoint can. Any authenticated household member may read
-/// it (the same household visibility events/reactions have).
+/// endpoint can. Only enrolled members may read it, and only
+/// locations they may view (self + permitted members) are returned.
 fn handle_list_locations(state: &ApiState, request: &Request) -> Response {
-    if let Err(r) = authenticate(state, request) {
-        return r;
-    }
+    let requester = match authenticate_enrolled(state, request, "locations") {
+        Ok(k) => k,
+        Err(r) => return r,
+    };
     let records = {
         let store = state.store.lock().unwrap();
-        store.locations_list()
+        store.locations_list().map(|records| {
+            records
+                .into_iter()
+                .filter(|r| location_can_view(&store, &requester, &r.actor_member_pubkey))
+                .collect::<Vec<_>>()
+        })
     };
     match records {
         Ok(records) => {
@@ -8519,7 +8525,7 @@ fn is_broadcast_content_type(content_type: u32) -> bool {
 }
 
 fn handle_content_recent(state: &ApiState, request: &Request) -> Response {
-    let requester = match authenticate(state, request) {
+    let requester = match authenticate_enrolled(state, request, "content recent") {
         Ok(k) => k,
         Err(r) => return r,
     };
@@ -16379,8 +16385,8 @@ mod tests {
         );
         assert_eq!(unauthenticated.status, 401);
 
-        // Submit + fetch: A publishes, B (another member) reads
-        // the current locations.
+        // Submit + fetch: A publishes and reads its own location;
+        // B without view permission does not see A's location.
         let resp = send_location(
             &state,
             &a,
@@ -16388,6 +16394,9 @@ mod tests {
         );
         assert_eq!(resp.status, 202, "submit: {}", String::from_utf8_lossy(&resp.body));
         let (status, list) = list_locations(&state, &b);
+        assert_eq!(status, 200);
+        assert_eq!(list["count"], 0, "B must not see A without permission: {list}");
+        let (status, list) = list_locations(&state, &a);
         assert_eq!(status, 200);
         assert_eq!(list["count"], 1, "list: {list}");
         assert_eq!(
@@ -16406,7 +16415,7 @@ mod tests {
             &build_location_for(&a, &sample_location(39.75, -104.99, 8.0, false, now + 10)),
         );
         assert_eq!(resp.status, 202, "supersede: {}", String::from_utf8_lossy(&resp.body));
-        let (_, list) = list_locations(&state, &b);
+        let (_, list) = list_locations(&state, &a);
         assert_eq!(list["count"], 1);
         assert_eq!(list["locations"][0]["latitude"], 39.75);
         assert_eq!(list["locations"][0]["updated_at"], now + 10);
@@ -16418,7 +16427,7 @@ mod tests {
             &build_location_for(&a, &sample_location(38.0, -103.0, 5.0, false, now + 5)),
         );
         assert_eq!(resp.status, 403, "stale: {}", String::from_utf8_lossy(&resp.body));
-        let (_, list) = list_locations(&state, &b);
+        let (_, list) = list_locations(&state, &a);
         assert_eq!(list["locations"][0]["latitude"], 39.75);
 
         // A second member's location is a separate entry.
@@ -16429,7 +16438,11 @@ mod tests {
         );
         assert_eq!(resp.status, 202);
         let (_, list) = list_locations(&state, &a);
-        assert_eq!(list["count"], 2, "list: {list}");
+        assert_eq!(list["count"], 1, "A sees only self without permission: {list}");
+        assert_eq!(list["locations"][0]["member_pubkey"], hex_encode(&a.member_pk));
+        let (_, list) = list_locations(&state, &b);
+        assert_eq!(list["count"], 1, "B sees only self: {list}");
+        assert_eq!(list["locations"][0]["member_pubkey"], hex_encode(&b.member_pk));
 
         // Tombstone: A's newer sharing_off version removes A
         // from GET /locations; B's entry is untouched.
@@ -16445,6 +16458,75 @@ mod tests {
             list["locations"][0]["member_pubkey"],
             hex_encode(&b.member_pk)
         );
+    }
+
+    #[test]
+    fn locations_list_filters_by_view_permission_and_enrolled_gate() {
+        let state = empty_state();
+        let a = group_test_member(&state, "A");
+        let b = group_test_member(&state, "B");
+        let now = now_epoch();
+        let resp = send_location(
+            &state,
+            &a,
+            &build_location_for(&a, &sample_location(39.0, -104.0, 10.0, false, now)),
+        );
+        assert_eq!(resp.status, 202);
+        // Self sees it, other enrolled member without permission does not.
+        assert_eq!(list_locations(&state, &a).1["count"], 1);
+        assert_eq!(list_locations(&state, &b).1["count"], 0);
+        // Grant B VIEW_LOCATION (Global scope) via legacy RBAC tables.
+        {
+            let store = state.store.lock().unwrap();
+            let conn = store.connection();
+            conn.execute("INSERT INTO roles (name) VALUES ('viewer')", []).unwrap();
+            let role_id = conn.last_insert_rowid();
+            conn.execute(
+                "INSERT INTO permissions (name, permission_flags, scope_flags, condition_flags, category) VALUES ('view_location', ?1, 0, 0, 0)",
+                rusqlite::params![PERMISSION_VIEW_LOCATION as i64],
+            )
+            .unwrap();
+            let perm_id = conn.last_insert_rowid();
+            let user_id: i64 = conn
+                .query_row(
+                    "SELECT id FROM users WHERE pubkey = ?1",
+                    rusqlite::params![hex_encode(&b.member_pk)],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            conn.execute(
+                "INSERT INTO user_roles (user_id, role_id) VALUES (?1, ?2)",
+                rusqlite::params![user_id, role_id],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO role_permissions (role_id, permission_id, scope_flags, condition_flags) VALUES (?1, ?2, ?3, ?4)",
+                rusqlite::params![
+                    role_id,
+                    perm_id,
+                    PermissionScope::Global.bit() as i64,
+                    crate::store::CONDITION_ALWAYS as i64
+                ],
+            )
+            .unwrap();
+        }
+        assert_eq!(list_locations(&state, &b).1["count"], 1);
+        // Registered-but-not-enrolled member gets 403 on aligned read endpoints.
+        let stranger = SigningKey::from_bytes(&[77u8; 32]);
+        let stranger_pk = stranger.verifying_key().to_bytes();
+        {
+            let store = state.store.lock().unwrap();
+            store.user_register(&stranger_pk, "Stranger").unwrap();
+        }
+        let mut req = signed_request(&stranger, &stranger_pk, "GET", "/locations", "", now_epoch());
+        req.path = "/locations".to_string();
+        assert_eq!(handle_request(&state, &req).status, 403);
+        let mut req = signed_request(&stranger, &stranger_pk, "GET", "/events", "", now_epoch());
+        req.path = "/events".to_string();
+        assert_eq!(handle_request(&state, &req).status, 403);
+        let mut req = signed_request(&stranger, &stranger_pk, "GET", "/reactions", "context=x", now_epoch());
+        req.path = "/reactions".to_string();
+        assert_eq!(handle_request(&state, &req).status, 403);
     }
 
     #[test]
