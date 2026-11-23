@@ -426,6 +426,7 @@ pub struct RosterMergeReport {
     pub parent_links_inserted: usize,
     pub visibility_inserted: usize,
     pub visibility_updated: usize,
+    pub monitoring_applied: bool,
 }
 
 enum RosterUserMerge {
@@ -987,6 +988,22 @@ pub struct EnrollMemberRole {
     pub fledgling_sponsor_member_pubkey: Option<[u8; PUBKEY_SIZE]>,
 }
 
+/// Household-wide monitoring switch (William, Nov 22, 2026).
+/// Stored as `household_settings` key `monitoring_enabled`
+/// (`"0"`/`"1"`); absent row means OFF.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MonitoringSetting {
+    pub enabled: bool,
+    pub set_by: Option<[u8; PUBKEY_SIZE]>,
+    pub updated_at: u64,
+}
+
+impl Default for MonitoringSetting {
+    fn default() -> Self {
+        Self { enabled: false, set_by: None, updated_at: 0 }
+    }
+}
+
 /// One row of `visibility_settings` for roster export/merge.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct VisibilitySettingRow {
@@ -1368,6 +1385,7 @@ const CREATE_SESSION_SKIPPED_KEYS: &str = "CREATE TABLE IF NOT EXISTS session_sk
 const CREATE_GROUP_KEY_SHARES: &str = "CREATE TABLE IF NOT EXISTS group_key_shares ( id INTEGER PRIMARY KEY AUTOINCREMENT, session_id BLOB NOT NULL, group_id BLOB NOT NULL, sender_member_pubkey BLOB NOT NULL, sender_device_pubkey BLOB NOT NULL, recipient_member_pubkey BLOB NOT NULL, recipient_device_pubkey BLOB NOT NULL, envelope BLOB NOT NULL, created_at INTEGER NOT NULL DEFAULT (strftime('%s','now')));";
 const CREATE_PARENT_LINKS: &str = "CREATE TABLE IF NOT EXISTS parent_links ( parent_member_pubkey BLOB NOT NULL, child_member_pubkey BLOB NOT NULL, created_at INTEGER NOT NULL DEFAULT (strftime('%s','now')), PRIMARY KEY (parent_member_pubkey, child_member_pubkey));";
 const CREATE_VISIBILITY_SETTINGS: &str = "CREATE TABLE IF NOT EXISTS visibility_settings ( child_member_pubkey BLOB PRIMARY KEY, level TEXT NOT NULL DEFAULT 'none', set_by BLOB NOT NULL, updated_at INTEGER NOT NULL DEFAULT (strftime('%s','now')));";
+const CREATE_HOUSEHOLD_SETTINGS: &str = "CREATE TABLE IF NOT EXISTS household_settings ( key TEXT PRIMARY KEY, value TEXT NOT NULL, set_by BLOB, updated_at INTEGER NOT NULL DEFAULT 0);";
 const CREATE_CONVERSATION_MEMBERS: &str = "CREATE TABLE IF NOT EXISTS conversation_members ( group_id BLOB NOT NULL, member_pubkey BLOB NOT NULL, joined_at INTEGER NOT NULL DEFAULT (strftime('%s','now')), PRIMARY KEY (group_id, member_pubkey));";
 const CREATE_GROUPS: &str = "CREATE TABLE IF NOT EXISTS groups ( group_id BLOB PRIMARY KEY, name TEXT NOT NULL DEFAULT '', creator_pubkey BLOB NOT NULL, created_at INTEGER NOT NULL);";
 const CREATE_GROUP_RETIRED_SESSIONS: &str = "CREATE TABLE IF NOT EXISTS group_retired_sessions ( session_id BLOB PRIMARY KEY, group_id BLOB NOT NULL, retired_at INTEGER NOT NULL);";
@@ -3664,8 +3682,37 @@ impl Store {
         Ok(true)
     }
 
+    pub fn roster_merge_with_monitoring(
+        &self,
+        users: &[RosterUserRow],
+        devices: &[DeviceEntry],
+        trust: &[NodeTrustEntry],
+        parent_links: &[ParentLinkRow],
+        visibility: &[VisibilitySettingRow],
+        monitoring: Option<&MonitoringSetting>,
+        now: u64,
+    ) -> Result<RosterMergeReport> {
+        let mut report = self.roster_merge_inner(users, devices, trust, parent_links, visibility, now)?;
+        if let Some(m) = monitoring {
+            report.monitoring_applied = self.roster_merge_monitoring(m)?;
+        }
+        Ok(report)
+    }
+
     /// Apply a parsed peer roster snapshot (merge-only).
     pub fn roster_merge(
+        &self,
+        users: &[RosterUserRow],
+        devices: &[DeviceEntry],
+        trust: &[NodeTrustEntry],
+        parent_links: &[ParentLinkRow],
+        visibility: &[VisibilitySettingRow],
+        now: u64,
+    ) -> Result<RosterMergeReport> {
+        self.roster_merge_inner(users, devices, trust, parent_links, visibility, now)
+    }
+
+    fn roster_merge_inner(
         &self,
         users: &[RosterUserRow],
         devices: &[DeviceEntry],
@@ -4692,6 +4739,7 @@ impl Store {
         self.conn.execute_batch(CREATE_GROUP_KEY_SHARES)?;
         self.conn.execute_batch(CREATE_PARENT_LINKS)?;
         self.conn.execute_batch(CREATE_VISIBILITY_SETTINGS)?;
+        self.conn.execute_batch(CREATE_HOUSEHOLD_SETTINGS)?;
         self.conn.execute_batch(CREATE_CONVERSATION_MEMBERS)?;
         Ok(())
     }
@@ -5081,6 +5129,69 @@ impl Store {
             &row.set_by,
             row.updated_at,
         )?;
+        Ok(true)
+    }
+
+    pub fn household_settings_init(&self) -> Result<()> {
+        self.conn.execute_batch(CREATE_HOUSEHOLD_SETTINGS)?;
+        Ok(())
+    }
+
+    /// Current monitoring switch; absent row reads OFF.
+    pub fn monitoring_get(&self) -> Result<MonitoringSetting> {
+        self.household_settings_init()?;
+        let mut stmt = self.conn.prepare(
+            "SELECT value, set_by, updated_at FROM household_settings WHERE key = 'monitoring_enabled'",
+        )?;
+        let mut rows = stmt.query(params![])?;
+        match rows.next()? {
+            Some(row) => {
+                let value: String = row.get(0)?;
+                let set_by: Option<Vec<u8>> = row.get(1)?;
+                let updated_at: i64 = row.get(2)?;
+                Ok(MonitoringSetting {
+                    enabled: value == "1",
+                    set_by: set_by.and_then(|b| <[u8; PUBKEY_SIZE]>::try_from(b.as_slice()).ok()),
+                    updated_at: updated_at as u64,
+                })
+            }
+            None => Ok(MonitoringSetting::default()),
+        }
+    }
+
+    pub fn monitoring_set(&self, enabled: bool, set_by: &[u8; PUBKEY_SIZE], now: u64) -> Result<()> {
+        self.household_settings_init()?;
+        self.conn.execute(
+            "INSERT INTO household_settings (key, value, set_by, updated_at) VALUES ('monitoring_enabled', ?, ?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value, set_by = excluded.set_by, updated_at = excluded.updated_at",
+            params![if enabled { "1" } else { "0" }, &set_by[..], now as i64],
+        )?;
+        Ok(())
+    }
+
+    pub fn monitoring_enabled(&self) -> Result<bool> {
+        Ok(self.monitoring_get()?.enabled)
+    }
+
+    /// Stored level gated by the switch: OFF forces `none` everywhere.
+    pub fn visibility_effective_get(&self, child: &[u8; PUBKEY_SIZE]) -> Result<VisibilityLevel> {
+        if !self.monitoring_enabled()? {
+            return Ok(VisibilityLevel::None);
+        }
+        self.visibility_get(child)
+    }
+
+    /// Merge a peer monitoring value: only founder-attributed, strictly newer wins.
+    pub fn roster_merge_monitoring(&self, incoming: &MonitoringSetting) -> Result<bool> {
+        let Some(set_by) = incoming.set_by else { return Ok(false) };
+        let Some(founder) = self.member_role_founders_pubkey()? else { return Ok(false) };
+        if set_by != founder {
+            return Ok(false);
+        }
+        let local = self.monitoring_get()?;
+        if incoming.updated_at <= local.updated_at {
+            return Ok(false);
+        }
+        self.monitoring_set(incoming.enabled, &set_by, incoming.updated_at)?;
         Ok(true)
     }
 
@@ -10181,6 +10292,32 @@ mod tests {
         assert!(store.conversation_member_remove(&group_id, &child).unwrap());
         assert!(!store.conversation_member_remove(&group_id, &child).unwrap());
         assert_eq!(store.conversation_members(&group_id).unwrap(), vec![parent]);
+    }
+
+    #[test]
+    fn monitoring_default_off_and_merge_founder_newest_wins() {
+        let store = test_store();
+        let founder = [0xF1u8; 32];
+        let other = [0xF2u8; 32];
+        let child = [0xF3u8; 32];
+        store.user_register_with_role(&founder, "Founder", HouseholdMemberRole::Founder).unwrap();
+        store.user_register(&other, "Other").unwrap();
+        // Default OFF, absent = off.
+        assert!(!store.monitoring_get().unwrap().enabled);
+        assert_eq!(store.monitoring_get().unwrap().set_by, None);
+        store.visibility_set(&child, VisibilityLevel::Full, &founder, 100).unwrap();
+        assert_eq!(store.visibility_effective_get(&child).unwrap(), VisibilityLevel::None);
+        store.monitoring_set(true, &founder, 100).unwrap();
+        assert_eq!(store.visibility_effective_get(&child).unwrap(), VisibilityLevel::Full);
+        // Non-founder attribution refused.
+        assert!(!store.roster_merge_monitoring(&MonitoringSetting { enabled: false, set_by: Some(other), updated_at: 200 }).unwrap());
+        assert!(store.monitoring_enabled().unwrap());
+        // Older founder value refused (newer local kept).
+        assert!(!store.roster_merge_monitoring(&MonitoringSetting { enabled: false, set_by: Some(founder), updated_at: 50 }).unwrap());
+        assert!(store.monitoring_enabled().unwrap());
+        // Newer founder value applies.
+        assert!(store.roster_merge_monitoring(&MonitoringSetting { enabled: false, set_by: Some(founder), updated_at: 300 }).unwrap());
+        assert!(!store.monitoring_enabled().unwrap());
     }
 
     #[test]
