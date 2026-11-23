@@ -405,6 +405,20 @@ pub struct RosterUserRow {
     pub fledgling_sponsor_member_pubkey: Option<[u8; PUBKEY_SIZE]>,
     /// Assigned flat role (`founder` | `super_user` | `user` | `fledgling`).
     pub role: HouseholdMemberRole,
+    /// Removal tombstone: when the member was removed (epoch
+    /// seconds), if ever. `Some` means removed — it wins over
+    /// any older active state in roster merges.
+    pub removed_at: Option<u64>,
+    /// Member who removed this member, when removed.
+    pub removed_by: Option<[u8; PUBKEY_SIZE]>,
+}
+
+/// Removal record for one member (`users.removed_at/removed_by`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MemberRemoval {
+    pub member_pubkey: [u8; PUBKEY_SIZE],
+    pub removed_at: u64,
+    pub removed_by: [u8; PUBKEY_SIZE],
 }
 
 /// One parent–child link row from `parent_links`.
@@ -513,6 +527,10 @@ pub struct GroupRecord {
     pub creator_pubkey: [u8; PUBKEY_SIZE],
     /// Creation time (epoch seconds).
     pub created_at: u64,
+    /// When the group was archived (its creator was removed),
+    /// if ever. Archived groups stay in the store; their rows
+    /// and history are never deleted.
+    pub archived_at: Option<u64>,
 }
 
 /// One row of the `events` projection (Phase C3): the newest
@@ -1309,10 +1327,12 @@ const CREATE_IDX_ENV_SENDER: &str =
     "CREATE INDEX IF NOT EXISTS idx_gossip_env_sender ON gossip_envelopes(sender);";
 const CREATE_ENVELOPE_RECIPIENTS: &str = "CREATE TABLE IF NOT EXISTS gossip_envelope_recipients (envelope_id INTEGER NOT NULL,recipient_pubkey BLOB NOT NULL,key_nonce BLOB NOT NULL,wrapped_key BLOB NOT NULL,PRIMARY KEY (envelope_id, recipient_pubkey),FOREIGN KEY (envelope_id) REFERENCES gossip_envelopes(id) ON DELETE CASCADE);";
 const CREATE_IDX_ENV_RECIPIENT: &str = "CREATE INDEX IF NOT EXISTS idx_gossip_env_recipient ON gossip_envelope_recipients(recipient_pubkey);";
-const CREATE_USERS: &str = "CREATE TABLE IF NOT EXISTS users (    id INTEGER PRIMARY KEY AUTOINCREMENT,    pubkey TEXT NOT NULL UNIQUE,    username TEXT NOT NULL,    age INTEGER,    registration_transaction_id INTEGER,    created_at INTEGER NOT NULL DEFAULT (strftime('%s','now')),    updated_at INTEGER NOT NULL DEFAULT (strftime('%s','now')),    is_active INTEGER DEFAULT 1,    is_fledgling INTEGER NOT NULL DEFAULT 0,    fledgling_sponsor_pubkey TEXT,    role TEXT NOT NULL DEFAULT 'user');";
+const CREATE_USERS: &str = "CREATE TABLE IF NOT EXISTS users (    id INTEGER PRIMARY KEY AUTOINCREMENT,    pubkey TEXT NOT NULL UNIQUE,    username TEXT NOT NULL,    age INTEGER,    registration_transaction_id INTEGER,    created_at INTEGER NOT NULL DEFAULT (strftime('%s','now')),    updated_at INTEGER NOT NULL DEFAULT (strftime('%s','now')),    is_active INTEGER DEFAULT 1,    is_fledgling INTEGER NOT NULL DEFAULT 0,    fledgling_sponsor_pubkey TEXT,    role TEXT NOT NULL DEFAULT 'user',    removed_at INTEGER,    removed_by TEXT);";
 const ADD_USERS_IS_FLEDGLING: &str = "ALTER TABLE users ADD COLUMN is_fledgling INTEGER NOT NULL DEFAULT 0;";
 const ADD_USERS_FLEDGLING_SPONSOR: &str = "ALTER TABLE users ADD COLUMN fledgling_sponsor_pubkey TEXT;";
 const ADD_USERS_ROLE: &str = "ALTER TABLE users ADD COLUMN role TEXT NOT NULL DEFAULT 'user';";
+const ADD_USERS_REMOVED_AT: &str = "ALTER TABLE users ADD COLUMN removed_at INTEGER;";
+const ADD_USERS_REMOVED_BY: &str = "ALTER TABLE users ADD COLUMN removed_by TEXT;";
 const CREATE_ROLES: &str = "CREATE TABLE IF NOT EXISTS roles (    id INTEGER PRIMARY KEY AUTOINCREMENT,    name TEXT NOT NULL UNIQUE,    description TEXT,    created_at INTEGER NOT NULL DEFAULT (strftime('%s','now')),    updated_at INTEGER NOT NULL DEFAULT (strftime('%s','now')));";
 const CREATE_PERMISSIONS: &str = "CREATE TABLE IF NOT EXISTS permissions (    id INTEGER PRIMARY KEY AUTOINCREMENT,    name TEXT NOT NULL UNIQUE,    permission_flags INTEGER NOT NULL,    scope_flags INTEGER NOT NULL,    condition_flags INTEGER NOT NULL,    category INTEGER NOT NULL,    description TEXT,    created_at INTEGER NOT NULL DEFAULT (strftime('%s','now')),    updated_at INTEGER NOT NULL DEFAULT (strftime('%s','now')));";
 const CREATE_USER_ROLES: &str = "CREATE TABLE IF NOT EXISTS user_roles (    id INTEGER PRIMARY KEY AUTOINCREMENT,    user_id INTEGER NOT NULL,    role_id INTEGER NOT NULL,    assigned_at INTEGER NOT NULL DEFAULT (strftime('%s','now')),    assigned_by_user_id INTEGER,    assignment_transaction_id INTEGER,    is_active INTEGER DEFAULT 1,    UNIQUE(user_id, role_id));";
@@ -1387,7 +1407,8 @@ const CREATE_PARENT_LINKS: &str = "CREATE TABLE IF NOT EXISTS parent_links ( par
 const CREATE_VISIBILITY_SETTINGS: &str = "CREATE TABLE IF NOT EXISTS visibility_settings ( child_member_pubkey BLOB PRIMARY KEY, level TEXT NOT NULL DEFAULT 'none', set_by BLOB NOT NULL, updated_at INTEGER NOT NULL DEFAULT (strftime('%s','now')));";
 const CREATE_HOUSEHOLD_SETTINGS: &str = "CREATE TABLE IF NOT EXISTS household_settings ( key TEXT PRIMARY KEY, value TEXT NOT NULL, set_by BLOB, updated_at INTEGER NOT NULL DEFAULT 0);";
 const CREATE_CONVERSATION_MEMBERS: &str = "CREATE TABLE IF NOT EXISTS conversation_members ( group_id BLOB NOT NULL, member_pubkey BLOB NOT NULL, joined_at INTEGER NOT NULL DEFAULT (strftime('%s','now')), PRIMARY KEY (group_id, member_pubkey));";
-const CREATE_GROUPS: &str = "CREATE TABLE IF NOT EXISTS groups ( group_id BLOB PRIMARY KEY, name TEXT NOT NULL DEFAULT '', creator_pubkey BLOB NOT NULL, created_at INTEGER NOT NULL);";
+const CREATE_GROUPS: &str = "CREATE TABLE IF NOT EXISTS groups ( group_id BLOB PRIMARY KEY, name TEXT NOT NULL DEFAULT '', creator_pubkey BLOB NOT NULL, created_at INTEGER NOT NULL, archived_at INTEGER);";
+const ADD_GROUPS_ARCHIVED_AT: &str = "ALTER TABLE groups ADD COLUMN archived_at INTEGER;";
 const CREATE_GROUP_RETIRED_SESSIONS: &str = "CREATE TABLE IF NOT EXISTS group_retired_sessions ( session_id BLOB PRIMARY KEY, group_id BLOB NOT NULL, retired_at INTEGER NOT NULL);";
 const CREATE_MESSAGE_SESSION_RECIPIENTS: &str = "CREATE TABLE IF NOT EXISTS message_session_recipients ( id INTEGER PRIMARY KEY AUTOINCREMENT, message_id INTEGER NOT NULL, recipient_pubkey BLOB NOT NULL, FOREIGN KEY (message_id) REFERENCES user_messages(id) ON DELETE CASCADE);";
 const CREATE_EVENTS: &str = "CREATE TABLE IF NOT EXISTS events ( event_id BLOB PRIMARY KEY, title TEXT NOT NULL DEFAULT '', notes TEXT NOT NULL DEFAULT '', location TEXT NOT NULL DEFAULT '', start_unix INTEGER NOT NULL DEFAULT 0, end_unix INTEGER NOT NULL DEFAULT 0, timezone TEXT NOT NULL DEFAULT '', all_day INTEGER NOT NULL DEFAULT 0, rrule TEXT NOT NULL DEFAULT '', created_by BLOB NOT NULL, created_at INTEGER NOT NULL DEFAULT 0, updated_at INTEGER NOT NULL DEFAULT 0, deleted INTEGER NOT NULL DEFAULT 0, envelope_digest BLOB NOT NULL, payload BLOB NOT NULL);";
@@ -3463,7 +3484,7 @@ impl Store {
     pub fn roster_users_list(&self) -> Result<Vec<RosterUserRow>> {
         self.users_fledgling_columns_init()?;
         let mut stmt = self.conn.prepare(
-            "SELECT pubkey, username, is_active, created_at, updated_at, is_fledgling, fledgling_sponsor_pubkey, role FROM users ORDER BY pubkey ASC",
+            "SELECT pubkey, username, is_active, created_at, updated_at, is_fledgling, fledgling_sponsor_pubkey, role, removed_at, removed_by FROM users ORDER BY pubkey ASC",
         )?;
         let rows = stmt.query_map([], |row| {
             let hex: String = row.get(0)?;
@@ -3480,6 +3501,8 @@ impl Store {
             if is_fledgling {
                 role = HouseholdMemberRole::Fledgling;
             }
+            let removed_at: Option<i64> = row.get(8)?;
+            let removed_by_hex: Option<String> = row.get(9)?;
             Ok(RosterUserRow {
                 pubkey,
                 username: row.get(1)?,
@@ -3489,6 +3512,8 @@ impl Store {
                 is_fledgling,
                 fledgling_sponsor_member_pubkey,
                 role,
+                removed_at: removed_at.map(|v| v as u64),
+                removed_by: removed_by_hex.as_deref().and_then(hex_text_to_pubkey),
             })
         })?;
         let mut out = Vec::new();
@@ -3567,15 +3592,161 @@ impl Store {
         }
     }
 
+    /// Whether a `users` row exists at all (active or removed).
+    pub fn member_is_registered(&self, member_pubkey: &[u8; PUBKEY_SIZE]) -> Result<bool> {
+        self.users_fledgling_columns_init()?;
+        let hex = hex_encode_pubkey(member_pubkey);
+        let count: i64 = self.conn.query_row(
+            "SELECT COUNT(*) FROM users WHERE pubkey = ?",
+            params![hex],
+            |row| row.get(0),
+        )?;
+        Ok(count > 0)
+    }
+
+    /// The removal record for a member, when they were removed.
+    pub fn member_removal_get(
+        &self,
+        member_pubkey: &[u8; PUBKEY_SIZE],
+    ) -> Result<Option<MemberRemoval>> {
+        self.users_fledgling_columns_init()?;
+        let hex = hex_encode_pubkey(member_pubkey);
+        let mut stmt = self
+            .conn
+            .prepare("SELECT removed_at, removed_by FROM users WHERE pubkey = ?")?;
+        let mut rows = stmt.query(params![hex])?;
+        match rows.next()? {
+            Some(row) => {
+                let removed_at: Option<i64> = row.get(0)?;
+                let removed_by_hex: Option<String> = row.get(1)?;
+                match removed_at {
+                    Some(at) => Ok(Some(MemberRemoval {
+                        member_pubkey: *member_pubkey,
+                        removed_at: at as u64,
+                        removed_by: removed_by_hex
+                            .as_deref()
+                            .and_then(hex_text_to_pubkey)
+                            .unwrap_or([0u8; PUBKEY_SIZE]),
+                    })),
+                    None => Ok(None),
+                }
+            }
+            None => Ok(None),
+        }
+    }
+
+    /// Whether the member carries a removal tombstone.
+    pub fn member_is_removed(&self, member_pubkey: &[u8; PUBKEY_SIZE]) -> Result<bool> {
+        Ok(self.member_removal_get(member_pubkey)?.is_some())
+    }
+
+    /// Revoke every active device of a member. Returns how many
+    /// devices were revoked. Rows are kept (audit), never deleted.
+    pub fn device_revoke_all(
+        &self,
+        member_pubkey: &[u8; PUBKEY_SIZE],
+        revoked_at: u64,
+    ) -> Result<usize> {
+        self.devices_init()?;
+        let changed = self.conn.execute(
+            "UPDATE devices SET status='revoked', revoked_at=?, updated_at=? WHERE member_pubkey=? AND status='active'",
+            params![revoked_at as i64, revoked_at as i64, &member_pubkey[..]],
+        )?;
+        Ok(changed)
+    }
+
+    /// Archive every group created by `member`: flag the row
+    /// (`archived_at`), never delete it or its history.
+    pub fn groups_archive_for_creator(
+        &self,
+        member_pubkey: &[u8; PUBKEY_SIZE],
+        now: u64,
+    ) -> Result<usize> {
+        self.groups_init()?;
+        let changed = self.conn.execute(
+            "UPDATE groups SET archived_at=? WHERE creator_pubkey=? AND archived_at IS NULL",
+            params![now as i64, &member_pubkey[..]],
+        )?;
+        Ok(changed)
+    }
+
+    /// Mark a member removed: `is_active = 0` plus the
+    /// `removed_at`/`removed_by` tombstone, all their devices
+    /// revoked, their conversation memberships dropped, and
+    /// groups they created archived (flagged, never deleted).
+    /// Messages/envelopes they already sent are untouched.
+    /// Returns the removal record, or the existing one when the
+    /// member was already removed. Errors when unregistered.
+    /// Removing a sponsor does NOT touch their fledglings.
+    pub fn member_remove(
+        &self,
+        member_pubkey: &[u8; PUBKEY_SIZE],
+        removed_by: &[u8; PUBKEY_SIZE],
+        now: u64,
+    ) -> Result<MemberRemoval> {
+        self.users_fledgling_columns_init()?;
+        if let Some(existing) = self.member_removal_get(member_pubkey)? {
+            return Ok(existing);
+        }
+        let hex = hex_encode_pubkey(member_pubkey);
+        let changed = self.conn.execute(
+            "UPDATE users SET is_active=0, removed_at=?, removed_by=?, updated_at=? WHERE pubkey=?",
+            params![now as i64, hex_encode_pubkey(removed_by), now as i64, hex],
+        )?;
+        if changed == 0 {
+            return Err(invalid("member is not registered"));
+        }
+        self.device_revoke_all(member_pubkey, now)?;
+        self.sessions_init()?;
+        self.conn.execute(
+            "DELETE FROM conversation_members WHERE member_pubkey = ?",
+            params![&member_pubkey[..]],
+        )?;
+        self.groups_archive_for_creator(member_pubkey, now)?;
+        Ok(MemberRemoval {
+            member_pubkey: *member_pubkey,
+            removed_at: now,
+            removed_by: *removed_by,
+        })
+    }
+
     /// Merge users from a peer roster snapshot (insert or update
     /// when the remote row is newer; never deletes locals).
+    /// Removal tombstones win over older active state: a locally
+    /// removed member is never resurrected by an active peer row,
+    /// and an incoming removal applies to an active local member
+    /// regardless of ordinary last-writer-wins ordering.
     pub fn roster_merge_user(&self, row: &RosterUserRow) -> Result<bool> {
+        self.users_fledgling_columns_init()?;
         let hex = hex_encode_pubkey(&row.pubkey);
+        let incoming_removed = row.removed_at.is_some();
         if let Some(local_updated) = self.roster_local_user_updated_at(&row.pubkey)? {
+            let local_removed = self.member_is_removed(&row.pubkey)?;
+            if local_removed && !incoming_removed {
+                // Never resurrect: only a founder-signed re-add
+                // (not built) could reverse a removal.
+                return Ok(false);
+            }
+            if incoming_removed && !local_removed {
+                self.roster_merge_user_fields(row)?;
+                let at = row.removed_at.unwrap_or(row.updated_at);
+                self.device_revoke_all(&row.pubkey, at)?;
+                self.sessions_init()?;
+                self.conn.execute(
+                    "DELETE FROM conversation_members WHERE member_pubkey = ?",
+                    params![&row.pubkey[..]],
+                )?;
+                self.groups_archive_for_creator(&row.pubkey, at)?;
+                return Ok(true);
+            }
             if row.updated_at <= local_updated {
                 return Ok(false);
             }
             self.roster_merge_user_fields(row)?;
+            if incoming_removed {
+                let at = row.removed_at.unwrap_or(row.updated_at);
+                self.device_revoke_all(&row.pubkey, at)?;
+            }
             return Ok(true);
         }
         let local_founder = self.member_role_founders_pubkey()?;
@@ -3591,12 +3762,13 @@ impl Store {
             }
         }
         let is_fledgling = role == HouseholdMemberRole::Fledgling || row.is_fledgling;
+        let is_active = row.is_active && !incoming_removed;
         self.conn.execute(
-            "INSERT INTO users (pubkey, username, is_active, created_at, updated_at, is_fledgling, fledgling_sponsor_pubkey, role) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+            "INSERT INTO users (pubkey, username, is_active, created_at, updated_at, is_fledgling, fledgling_sponsor_pubkey, role, removed_at, removed_by) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
             params![
                 hex,
                 row.username,
-                if row.is_active { 1i64 } else { 0i64 },
+                if is_active { 1i64 } else { 0i64 },
                 row.created_at as i64,
                 row.updated_at as i64,
                 if is_fledgling { 1i64 } else { 0i64 },
@@ -3604,6 +3776,8 @@ impl Store {
                     .as_ref()
                     .map(hex_encode_pubkey),
                 role.as_str(),
+                row.removed_at.map(|v| v as i64),
+                row.removed_by.as_ref().map(hex_encode_pubkey),
             ],
         )?;
         Ok(true)
@@ -3626,17 +3800,28 @@ impl Store {
             }
         }
         let is_fledgling = role == HouseholdMemberRole::Fledgling || row.is_fledgling;
+        let incoming_removed = row.removed_at.is_some();
+        let is_active = row.is_active && !incoming_removed;
+        // A tombstone keeps the newest updated_at so later
+        // snapshots order after the removal.
+        let updated_at = if incoming_removed {
+            row.updated_at.max(row.removed_at.unwrap_or(row.updated_at))
+        } else {
+            row.updated_at
+        };
         self.conn.execute(
-            "UPDATE users SET username = ?, is_active = ?, updated_at = ?, is_fledgling = ?, fledgling_sponsor_pubkey = ?, role = ? WHERE pubkey = ?",
+            "UPDATE users SET username = ?, is_active = ?, updated_at = ?, is_fledgling = ?, fledgling_sponsor_pubkey = ?, role = ?, removed_at = ?, removed_by = ? WHERE pubkey = ?",
             params![
                 row.username,
-                if row.is_active { 1i64 } else { 0i64 },
-                row.updated_at as i64,
+                if is_active { 1i64 } else { 0i64 },
+                updated_at as i64,
                 if is_fledgling { 1i64 } else { 0i64 },
                 row.fledgling_sponsor_member_pubkey
                     .as_ref()
                     .map(hex_encode_pubkey),
                 role.as_str(),
+                row.removed_at.map(|v| v as i64),
+                row.removed_by.as_ref().map(hex_encode_pubkey),
                 hex,
             ],
         )?;
@@ -3656,13 +3841,27 @@ impl Store {
         {
             return Err(invalid("roster device cert names different keys than the row"));
         }
+        // A removed member's devices stay dropped: a stale
+        // active device row never re-trusts them.
+        let member_removed = self
+            .member_is_removed(&entry.member_pubkey)
+            .unwrap_or(false);
         if let Some(local) = self.device_get(&entry.member_pubkey, &entry.device_pubkey)? {
-            if entry.updated_at <= local.updated_at {
+            if entry.updated_at <= local.updated_at && !member_removed {
+                return Ok(false);
+            }
+            if member_removed && local.status == DeviceStatus::Revoked {
                 return Ok(false);
             }
         }
-        let status = entry.status.as_str();
-        let revoked_at = entry.revoked_at.map(|t| t as i64);
+        let (status, revoked_at) = if member_removed {
+            (
+                DeviceStatus::Revoked.as_str(),
+                Some(entry.revoked_at.unwrap_or(now) as i64),
+            )
+        } else {
+            (entry.status.as_str(), entry.revoked_at.map(|t| t as i64))
+        };
         self.conn.execute(
             "INSERT INTO devices (member_pubkey, device_pubkey, label, cert, cert_hash, status, issued_at, expires_at, revoked_at, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(member_pubkey, device_pubkey) DO UPDATE SET label=excluded.label, cert=excluded.cert, cert_hash=excluded.cert_hash, status=excluded.status, issued_at=excluded.issued_at, expires_at=excluded.expires_at, revoked_at=excluded.revoked_at, updated_at=excluded.updated_at",
             params![
@@ -3808,8 +4007,19 @@ impl Store {
     fn roster_user_exists_before_merge(&self, row: &RosterUserRow) -> Result<RosterUserMerge> {
         match self.roster_local_user_updated_at(&row.pubkey)? {
             None => Ok(RosterUserMerge::Inserted),
-            Some(local) if row.updated_at > local => Ok(RosterUserMerge::Updated),
-            Some(_) => Ok(RosterUserMerge::Unchanged),
+            Some(local) => {
+                let local_removed = self.member_is_removed(&row.pubkey)?;
+                let incoming_removed = row.removed_at.is_some();
+                if local_removed && !incoming_removed {
+                    Ok(RosterUserMerge::Unchanged)
+                } else if incoming_removed && !local_removed {
+                    Ok(RosterUserMerge::Updated)
+                } else if row.updated_at > local {
+                    Ok(RosterUserMerge::Updated)
+                } else {
+                    Ok(RosterUserMerge::Unchanged)
+                }
+            }
         }
     }
 
@@ -4007,6 +4217,19 @@ impl Store {
         Ok(())
     }
 
+    /// Ensure `users` has removal tombstone columns (lazy migration).
+    pub fn users_removal_columns_init(&self) -> Result<()> {
+        self.conn.execute_batch(CREATE_USERS)?;
+        for ddl in [ADD_USERS_REMOVED_AT, ADD_USERS_REMOVED_BY] {
+            match self.conn.execute_batch(ddl) {
+                Ok(()) => {}
+                Err(e) if e.to_string().contains("duplicate column name") => {}
+                Err(e) => return Err(e.into()),
+            }
+        }
+        Ok(())
+    }
+
     /// Ensure `users` has fledgling columns (lazy migration).
     pub fn users_fledgling_columns_init(&self) -> Result<()> {
         self.conn.execute_batch(CREATE_USERS)?;
@@ -4017,6 +4240,7 @@ impl Store {
                 Err(e) => return Err(e.into()),
             }
         }
+        self.users_removal_columns_init()?;
         self.users_member_role_init()?;
         Ok(())
     }
@@ -4029,6 +4253,7 @@ impl Store {
             Err(e) if e.to_string().contains("duplicate column name") => {}
             Err(e) => return Err(e.into()),
         }
+        self.users_removal_columns_init()?;
         self.users_member_role_migrate()?;
         Ok(())
     }
@@ -5256,6 +5481,11 @@ impl Store {
     /// like the other lazy inits.
     pub fn groups_init(&self) -> Result<()> {
         self.conn.execute_batch(CREATE_GROUPS)?;
+        match self.conn.execute_batch(ADD_GROUPS_ARCHIVED_AT) {
+            Ok(()) => {}
+            Err(e) if e.to_string().contains("duplicate column name") => {}
+            Err(e) => return Err(e.into()),
+        }
         self.conn.execute_batch(CREATE_GROUP_RETIRED_SESSIONS)?;
         Ok(())
     }
@@ -5281,7 +5511,7 @@ impl Store {
     pub fn group_get(&self, group_id: &[u8]) -> Result<Option<GroupRecord>> {
         self.groups_init()?;
         let mut stmt = self.conn.prepare(
-            "SELECT group_id, name, creator_pubkey, created_at FROM groups WHERE group_id = ?",
+            "SELECT group_id, name, creator_pubkey, created_at, archived_at FROM groups WHERE group_id = ?",
         )?;
         let mut rows = stmt.query(params![group_id])?;
         match rows.next()? {
@@ -5298,7 +5528,7 @@ impl Store {
         self.groups_init()?;
         self.sessions_init()?;
         let mut stmt = self.conn.prepare(
-            "SELECT g.group_id, g.name, g.creator_pubkey, g.created_at FROM groups g JOIN conversation_members cm ON cm.group_id = g.group_id WHERE cm.member_pubkey = ? ORDER BY g.created_at ASC, g.group_id ASC",
+            "SELECT g.group_id, g.name, g.creator_pubkey, g.created_at, g.archived_at FROM groups g JOIN conversation_members cm ON cm.group_id = g.group_id WHERE cm.member_pubkey = ? ORDER BY g.created_at ASC, g.group_id ASC",
         )?;
         let rows = stmt.query_map(params![&member_pubkey[..]], group_from_row)?;
         let mut out = Vec::new();
@@ -8573,11 +8803,13 @@ fn group_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<GroupRecord> {
     if creator_blob.len() == PUBKEY_SIZE {
         creator_pubkey.copy_from_slice(&creator_blob);
     }
+    let archived_at: Option<i64> = row.get(4).unwrap_or(None);
     Ok(GroupRecord {
         group_id: row.get(0)?,
         name: row.get(1)?,
         creator_pubkey,
         created_at: row.get::<_, i64>(3)? as u64,
+        archived_at: archived_at.map(|v| v as u64),
     })
 }
 
@@ -10292,6 +10524,48 @@ mod tests {
         assert!(store.conversation_member_remove(&group_id, &child).unwrap());
         assert!(!store.conversation_member_remove(&group_id, &child).unwrap());
         assert_eq!(store.conversation_members(&group_id).unwrap(), vec![parent]);
+    }
+
+    #[test]
+    fn member_removal_tombstone_wins_over_stale_active_merge() {
+        let store = test_store();
+        let founder = [0xD1u8; 32];
+        let victim = [0xD2u8; 32];
+        store
+            .user_register_with_role(&founder, "Founder", HouseholdMemberRole::Founder)
+            .unwrap();
+        store.user_register(&victim, "Victim").unwrap();
+        let row = |active: bool, updated: u64, removed_at: Option<u64>| RosterUserRow {
+            pubkey: victim,
+            username: "Victim".to_string(),
+            is_active: active,
+            created_at: 10,
+            updated_at: updated,
+            is_fledgling: false,
+            fledgling_sponsor_member_pubkey: None,
+            role: HouseholdMemberRole::User,
+            removed_at,
+            removed_by: removed_at.map(|_| founder),
+        };
+        // An older removal still applies to an active local member.
+        assert!(store.roster_merge_user(&row(false, 50, Some(50))).unwrap());
+        assert!(!store.user_exists(&victim));
+        let removal = store.member_removal_get(&victim).unwrap().unwrap();
+        assert_eq!(removal.removed_at, 50);
+        assert_eq!(removal.removed_by, founder);
+        // A stale (even newer-stamped) active row never resurrects.
+        assert!(!store.roster_merge_user(&row(true, 999_999, None)).unwrap());
+        assert!(!store.user_exists(&victim));
+        assert!(store.member_is_removed(&victim).unwrap());
+        // Direct removal records the tombstone and drops devices.
+        let other = [0xD3u8; 32];
+        store.user_register(&other, "Other").unwrap();
+        let rec = store.member_remove(&other, &founder, 700).unwrap();
+        assert_eq!(rec.removed_at, 700);
+        assert!(!store.user_exists(&other));
+        // Idempotent: the first removal stands.
+        let again = store.member_remove(&other, &founder, 800).unwrap();
+        assert_eq!(again.removed_at, 700);
     }
 
     #[test]
