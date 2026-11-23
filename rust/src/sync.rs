@@ -228,14 +228,34 @@ fn hex_encode(data: &[u8]) -> String {
 }
 
 fn hex_decode(hex: &str) -> Option<Vec<u8>> {
-    if hex.len() % 2 != 0 {
+    // Byte-wise (the api.rs pattern): slicing a &str at byte offsets
+    // panics on non-ASCII peer input. Reject non-ASCII up front.
+    if !hex.is_ascii() {
         return None;
     }
-    let mut out = Vec::with_capacity(hex.len() / 2);
-    for i in (0..hex.len()).step_by(2) {
-        out.push(u8::from_str_radix(&hex[i..i + 2], 16).ok()?);
+    let bytes = hex.as_bytes();
+    if bytes.len() % 2 != 0 {
+        return None;
+    }
+    let mut out = Vec::with_capacity(bytes.len() / 2);
+    for pair in bytes.chunks_exact(2) {
+        let hi = char::from(pair[0]).to_digit(16)?;
+        let lo = char::from(pair[1]).to_digit(16)?;
+        out.push((hi * 16 + lo) as u8);
     }
     Some(out)
+}
+
+/// Poison-tolerant store lock for sync paths: one panic while the
+/// lock is held must not wedge every later sync round.
+pub fn lock_store(store: &Mutex<Store>) -> std::sync::MutexGuard<'_, Store> {
+    match store.lock() {
+        Ok(guard) => guard,
+        Err(poisoned) => {
+            eprintln!("sync: store lock poisoned by an earlier panic; recovering");
+            poisoned.into_inner()
+        }
+    }
 }
 
 fn hex_decode_32(hex: &str) -> Option<[u8; 32]> {
@@ -993,7 +1013,7 @@ pub fn sync_with_peer<T: SyncTransport, I: FnMut(&Envelope) -> std::result::Resu
     let (mut roster_merged, mut roster_refused) = (false, false);
     match transport.get_json("/sync/roster") {
         Ok(snapshot) => {
-            let store = store.lock().unwrap();
+            let store = lock_store(store);
             match apply_peer_roster_snapshot(&store, &snapshot) {
                 Ok(_) => roster_merged = true,
                 Err(_) => roster_refused = true,
@@ -1010,7 +1030,7 @@ pub fn sync_with_peer<T: SyncTransport, I: FnMut(&Envelope) -> std::result::Resu
     let remote_fp = parse_fingerprint_response(&transport.get_json("/sync/fingerprint")?)
         .ok_or_else(|| "peer fingerprint reply is malformed".to_string())?;
     let local_fp = {
-        let store = store.lock().unwrap();
+        let store = lock_store(store);
         household_fingerprint(&store).map_err(|e| format!("store error: {e:?}"))?
     };
     let mut pulled = 0usize;
@@ -1019,7 +1039,7 @@ pub fn sync_with_peer<T: SyncTransport, I: FnMut(&Envelope) -> std::result::Resu
         let remote_digests = parse_digests_response(&transport.get_json("/sync/digests")?)
             .ok_or_else(|| "peer digests reply is malformed".to_string())?;
         let local_digests = {
-            let store = store.lock().unwrap();
+            let store = lock_store(store);
             store
                 .gossip_store_envelope_digests()
                 .map_err(|e| format!("store error: {e:?}"))?
@@ -1077,7 +1097,7 @@ pub fn sync_with_peer<T: SyncTransport, I: FnMut(&Envelope) -> std::result::Resu
         }
     }
     let local_after = {
-        let store = store.lock().unwrap();
+        let store = lock_store(store);
         household_fingerprint(&store).map_err(|e| format!("store error: {e:?}"))?
     };
     let blobs_after = blob_fingerprint(&blobs.ids()?);
@@ -1362,7 +1382,7 @@ pub fn run_sync_rounds(
     blob_dir: std::path::PathBuf,
 ) {
     let peers = {
-        let store = store.lock().unwrap();
+        let store = lock_store(store);
         match store.gossip_peers_fetch_all() {
             Ok(peers) => peers,
             Err(e) => {
@@ -1392,14 +1412,14 @@ pub fn run_sync_rounds(
             continue;
         }
         let trusted = {
-            let store = store.lock().unwrap();
+            let store = lock_store(store);
             store.node_trust_is_trusted(&peer.node_pubkey).unwrap_or(false)
         };
         if !trusted {
             continue;
         }
         let transport = {
-            let mut store_guard = store.lock().unwrap();
+            let mut store_guard = lock_store(store);
             match HttpSyncTransport::for_peer(
                 &mut store_guard,
                 peer,
@@ -1596,6 +1616,31 @@ mod tests {
         assert_eq!(cmp.len(), 1);
         assert_eq!(cmp[0].state, TypeSyncState::Diverged);
         assert!(!all_in_sync(&cmp));
+    }
+
+    #[test]
+    fn hex_decode_rejects_non_ascii_without_panicking() {
+        assert_eq!(hex_decode("€€"), None);
+        assert_eq!(hex_decode("é0"), None);
+        assert_eq!(hex_decode("zz"), None);
+        assert_eq!(hex_decode("abc"), None);
+        assert_eq!(hex_decode("00ff10"), Some(vec![0x00, 0xff, 0x10]));
+        assert_eq!(hex_decode_32("€€"), None);
+        assert!(hex_decode_32(&"ab".repeat(32)).is_some());
+    }
+
+    #[test]
+    fn lock_store_recovers_from_poison() {
+        let store = std::sync::Arc::new(Mutex::new(test_store()));
+        let s2 = store.clone();
+        let _ = std::thread::spawn(move || {
+            let _g = s2.lock().unwrap();
+            panic!("deliberate poison for test");
+        })
+        .join();
+        // The mutex is now poisoned; lock_store must still yield it.
+        let guard = lock_store(&store);
+        assert!(guard.gossip_store_envelope_digests().is_ok());
     }
 
     #[test]
