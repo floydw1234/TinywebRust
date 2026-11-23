@@ -396,15 +396,30 @@ pub fn parse_pull_response(value: &serde_json::Value) -> Option<Vec<Envelope>> {
 /// from being replayed later.
 pub const NODE_AUTH_WINDOW_SECONDS: u64 = 300;
 
+/// Split an HTTP path that may include `?query` into path and raw
+/// query (without `?`), for node-auth signing on client and server.
+pub fn split_path_and_query(path_and_query: &str) -> (&str, &str) {
+    match path_and_query.split_once('?') {
+        Some((path, query)) => (path, query),
+        None => (path_and_query, ""),
+    }
+}
+
 /// The exact bytes a node signs to authenticate a sync
-/// request: a domain line, the method, the path, the
-/// timestamp, and the SHA-256 of the body (hex). Both boxes
-/// build this string independently; only the signature
+/// request: domain line, method, path, raw query string (may be
+/// empty), timestamp, and the SHA-256 of the body (hex). Both
+/// boxes build this string independently; only the signature
 /// crosses the wire.
-pub fn node_auth_message(method: &str, path: &str, timestamp: u64, body: &[u8]) -> Vec<u8> {
+pub fn node_auth_message(
+    method: &str,
+    path: &str,
+    query: &str,
+    timestamp: u64,
+    body: &[u8],
+) -> Vec<u8> {
     let body_hash: [u8; 32] = Sha256::digest(body).into();
     format!(
-        "TWNODE1\n{method}\n{path}\n{timestamp}\n{}",
+        "TWNODE2\n{method}\n{path}\n{query}\n{timestamp}\n{}",
         hex_encode(&body_hash)
     )
     .into_bytes()
@@ -415,11 +430,12 @@ pub fn node_auth_sign(
     signing_key: &SigningKey,
     method: &str,
     path: &str,
+    query: &str,
     timestamp: u64,
     body: &[u8],
 ) -> [u8; 64] {
     signing_key
-        .sign(&node_auth_message(method, path, timestamp, body))
+        .sign(&node_auth_message(method, path, query, timestamp, body))
         .to_bytes()
 }
 
@@ -432,6 +448,7 @@ pub fn node_auth_verify(
     signature: &[u8; 64],
     method: &str,
     path: &str,
+    query: &str,
     timestamp: u64,
     body: &[u8],
     now: u64,
@@ -443,10 +460,53 @@ pub fn node_auth_verify(
         return false;
     };
     key.verify(
-        &node_auth_message(method, path, timestamp, body),
+        &node_auth_message(method, path, query, timestamp, body),
         &Signature::from_bytes(signature),
     )
     .is_ok()
+}
+
+/// In-memory replay cache for node-authenticated sync requests.
+/// The same `(node_pubkey, timestamp, signature)` presented twice
+/// within [`NODE_AUTH_WINDOW_SECONDS`] is refused.
+#[derive(Debug)]
+pub struct NodeAuthReplayCache {
+    inner: std::sync::Mutex<
+        std::collections::HashMap<([u8; 32], u64, [u8; 64]), u64>,
+    >,
+}
+
+impl NodeAuthReplayCache {
+    pub fn new() -> Self {
+        NodeAuthReplayCache {
+            inner: std::sync::Mutex::new(std::collections::HashMap::new()),
+        }
+    }
+
+    /// Record a successful auth and return `true` when this triple
+    /// was already seen inside the replay window.
+    pub fn note_success(
+        &self,
+        node_pubkey: &[u8; 32],
+        timestamp: u64,
+        signature: &[u8; 64],
+        now: u64,
+    ) -> bool {
+        let key = (*node_pubkey, timestamp, *signature);
+        let mut guard = self.inner.lock().unwrap();
+        guard.retain(|_, ts| now.abs_diff(*ts) <= NODE_AUTH_WINDOW_SECONDS);
+        if guard.contains_key(&key) {
+            return true;
+        }
+        guard.insert(key, timestamp);
+        false
+    }
+}
+
+impl Default for NodeAuthReplayCache {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 /// Seconds since the Unix epoch (0 if the clock is broken).
@@ -1207,8 +1267,16 @@ impl HttpSyncTransport {
     }
 
     fn auth_headers(&self, method: &str, path: &str, body: &[u8]) -> (String, String, String) {
+        let (bare_path, query) = split_path_and_query(path);
         let ts = now_unix();
-        let sig = node_auth_sign(&self.signing_key, method, path, ts, body);
+        let sig = node_auth_sign(
+            &self.signing_key,
+            method,
+            bare_path,
+            query,
+            ts,
+            body,
+        );
         (
             hex_encode(&self.node_pubkey),
             hex_encode(&sig),
@@ -1250,8 +1318,7 @@ impl SyncTransport for HttpSyncTransport {
     }
 
     fn get_bytes(&self, path: &str) -> std::result::Result<Vec<u8>, String> {
-        let bare = path.split('?').next().unwrap_or(path);
-        let (pk, sig, ts) = self.auth_headers("GET", bare, &[]);
+        let (pk, sig, ts) = self.auth_headers("GET", path, &[]);
         let mut reader = self
             .agent
             .get(&format!("{}{}", self.base_url, path))
@@ -1652,16 +1719,45 @@ mod tests {
         let pubkey = key.verifying_key().to_bytes();
         let now = 1_700_000_000u64;
         let body = b"{\"digests\":[]}";
-        let sig = node_auth_sign(&key, "POST", "/sync/pull", now, body);
+        let sig = node_auth_sign(&key, "POST", "/sync/pull", "", now, body);
         assert!(node_auth_verify(
-            &pubkey, &sig, "POST", "/sync/pull", now, body, now
+            &pubkey, &sig, "POST", "/sync/pull", "", now, body, now
         ));
         // A different body or path fails.
         assert!(!node_auth_verify(
-            &pubkey, &sig, "POST", "/sync/pull", now, b"{}", now
+            &pubkey, &sig, "POST", "/sync/pull", "", now, b"{}", now
         ));
         assert!(!node_auth_verify(
-            &pubkey, &sig, "POST", "/sync/digests", now, body, now
+            &pubkey, &sig, "POST", "/sync/digests", "", now, body, now
+        ));
+        // Query string is bound: same path with a different query fails.
+        let with_q = node_auth_sign(
+            &key,
+            "GET",
+            "/sync/blob",
+            "id=aa",
+            now,
+            b"",
+        );
+        assert!(node_auth_verify(
+            &pubkey,
+            &with_q,
+            "GET",
+            "/sync/blob",
+            "id=aa",
+            now,
+            b"",
+            now
+        ));
+        assert!(!node_auth_verify(
+            &pubkey,
+            &with_q,
+            "GET",
+            "/sync/blob",
+            "id=bb",
+            now,
+            b"",
+            now
         ));
         // The same signature under a different key fails.
         let other = SigningKey::from_bytes(&[9u8; 32]);
@@ -1670,22 +1766,27 @@ mod tests {
             &sig,
             "POST",
             "/sync/pull",
+            "",
             now,
             body,
             now
         ));
         // A stale timestamp fails even with a valid signature
         // over it (replay protection).
-        let stale = node_auth_sign(&key, "POST", "/sync/pull", now - 10_000, body);
+        let stale = node_auth_sign(&key, "POST", "/sync/pull", "", now - 10_000, body);
         assert!(!node_auth_verify(
             &pubkey,
             &stale,
             "POST",
             "/sync/pull",
+            "",
             now - 10_000,
             body,
             now
         ));
+        let cache = NodeAuthReplayCache::new();
+        assert!(!cache.note_success(&pubkey, now, &sig, now));
+        assert!(cache.note_success(&pubkey, now, &sig, now));
     }
 
     /// A peer box standing in for the network: answers the
