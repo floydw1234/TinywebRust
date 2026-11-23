@@ -8514,7 +8514,7 @@ fn handle_get_event(state: &ApiState, request: &Request, event_id_hex: &str) -> 
         store.event_get(&event_id)
     };
     match record {
-        Ok(Some(rec)) => Response::json(200, event_json(&rec).to_string()),
+        Ok(Some(rec)) => Response::json(200, json!({ "event": event_json(&rec) }).to_string()),
         Ok(None) => Response::json_error(404, "Event not found"),
         Err(_) => Response::json_error(500, "Store error"),
     }
@@ -16985,7 +16985,7 @@ mod tests {
         let resp = handle_request(&state, &signed_get(&a, &format!("/events/{id_hex}"), ""));
         assert_eq!(resp.status, 200);
         let v: serde_json::Value = serde_json::from_slice(&resp.body).unwrap();
-        assert_eq!(v["title"], "Picnic (moved)");
+        assert_eq!(v["event"]["title"], "Picnic (moved)");
 
         // A stranger (not creator, not a recorded parent)
         // may not update it.
