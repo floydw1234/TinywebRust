@@ -18,14 +18,32 @@ pub const DEFAULT_TURN_URL: &str = "https://tinyweb.win/v1/turn/credentials";
 /// How long a successful fetch may be served from cache.
 pub const TURN_CACHE_TTL_SECONDS: u64 = 3600;
 
-/// Fetch fresh iceServers from the control plane. Returns the
-/// `iceServers` array on success; errors carry no secret.
+/// Successful control-plane fetch: ice servers plus an optional
+/// upstream-advertised TTL in seconds (when present).
+pub struct TurnFetchResult {
+    pub ice_servers: Vec<serde_json::Value>,
+    pub upstream_ttl_seconds: Option<u64>,
+}
+
+/// Optional TTL hints from the control-plane JSON (top-level only).
+pub fn parse_turn_upstream_ttl(value: &serde_json::Value) -> Option<u64> {
+    for key in ["ttl_seconds", "ttl", "expires_in", "credential_ttl"] {
+        if let Some(n) = value.get(key).and_then(|v| v.as_u64()) {
+            if n > 0 {
+                return Some(n);
+            }
+        }
+    }
+    None
+}
+
+/// Fetch fresh TURN credentials from the control plane.
 pub trait TurnFetcher: Send + Sync {
-    fn fetch_ice_servers(
+    fn fetch_turn_credentials(
         &self,
         url: &str,
         secret: &str,
-    ) -> Result<Vec<serde_json::Value>, String>;
+    ) -> Result<TurnFetchResult, String>;
 }
 
 /// Extract the iceServers array from a control-plane response:
@@ -49,11 +67,11 @@ pub fn parse_ice_servers(value: &serde_json::Value) -> Result<Vec<serde_json::Va
 pub struct UreqTurnFetcher;
 
 impl TurnFetcher for UreqTurnFetcher {
-    fn fetch_ice_servers(
+    fn fetch_turn_credentials(
         &self,
         url: &str,
         secret: &str,
-    ) -> Result<Vec<serde_json::Value>, String> {
+    ) -> Result<TurnFetchResult, String> {
         let agent = ureq::AgentBuilder::new()
             .timeout(Duration::from_secs(10))
             .build();
@@ -71,13 +89,19 @@ impl TurnFetcher for UreqTurnFetcher {
         let value: serde_json::Value = response
             .into_json()
             .map_err(|e| format!("turn response is not JSON: {e}"))?;
-        parse_ice_servers(&value)
+        Ok(TurnFetchResult {
+            ice_servers: parse_ice_servers(&value)?,
+            upstream_ttl_seconds: parse_turn_upstream_ttl(&value),
+        })
     }
 }
 
 struct CachedCredentials {
     ice_servers: Vec<serde_json::Value>,
     fetched_at: u64,
+    /// Epoch second through which this cache entry may be served
+    /// (exclusive upper bound style: serve while `now < valid_until`).
+    valid_until: u64,
 }
 
 /// TURN service: control-plane URL + wake secret + fetcher,
@@ -107,9 +131,9 @@ impl TurnService {
         }
     }
 
-    /// Credentials as of `now`: the cached copy when it is
-    /// younger than [`TURN_CACHE_TTL_SECONDS`], otherwise a
-    /// fresh fetch (which replaces the cache on success).
+    /// Credentials as of `now`: the cached copy while inside the
+    /// effective lifetime (upstream TTL when present, capped at
+    /// [`TURN_CACHE_TTL_SECONDS`]), otherwise a fresh fetch.
     /// Returns `(ice_servers, fetched_at, served_from_cache)`.
     pub fn credentials(
         &self,
@@ -118,20 +142,26 @@ impl TurnService {
         {
             let cache = self.cache.lock().unwrap();
             if let Some(cached) = cache.as_ref() {
-                if now >= cached.fetched_at
-                    && now - cached.fetched_at < TURN_CACHE_TTL_SECONDS
-                {
+                if now < cached.valid_until {
                     return Ok((cached.ice_servers.clone(), cached.fetched_at, true));
                 }
             }
         }
-        let ice_servers = self.fetcher.fetch_ice_servers(&self.url, &self.secret)?;
+        let fetched = self.fetcher.fetch_turn_credentials(&self.url, &self.secret)?;
+        const SAFETY_MARGIN_SECONDS: u64 = 30;
+        let upstream = fetched
+            .upstream_ttl_seconds
+            .unwrap_or(TURN_CACHE_TTL_SECONDS);
+        let capped = upstream.min(TURN_CACHE_TTL_SECONDS);
+        let valid_for = capped.saturating_sub(SAFETY_MARGIN_SECONDS).max(1);
+        let valid_until = now.saturating_add(valid_for);
         let mut cache = self.cache.lock().unwrap();
         *cache = Some(CachedCredentials {
-            ice_servers: ice_servers.clone(),
+            ice_servers: fetched.ice_servers.clone(),
             fetched_at: now,
+            valid_until,
         });
-        Ok((ice_servers, now, false))
+        Ok((fetched.ice_servers, now, false))
     }
 }
 
@@ -145,24 +175,27 @@ mod tests {
     }
 
     impl TurnFetcher for CountingFetcher {
-        fn fetch_ice_servers(
+        fn fetch_turn_credentials(
             &self,
             _url: &str,
             _secret: &str,
-        ) -> Result<Vec<serde_json::Value>, String> {
+        ) -> Result<TurnFetchResult, String> {
             self.calls.fetch_add(1, Ordering::SeqCst);
-            Ok(vec![serde_json::json!({"urls": "turn:example.invalid:3478"})])
+            Ok(TurnFetchResult {
+                ice_servers: vec![serde_json::json!({"urls": "turn:example.invalid:3478"})],
+                upstream_ttl_seconds: None,
+            })
         }
     }
 
     struct FailingFetcher;
 
     impl TurnFetcher for FailingFetcher {
-        fn fetch_ice_servers(
+        fn fetch_turn_credentials(
             &self,
             _url: &str,
             _secret: &str,
-        ) -> Result<Vec<serde_json::Value>, String> {
+        ) -> Result<TurnFetchResult, String> {
             Err("turn upstream returned status 503".to_string())
         }
     }
@@ -179,6 +212,38 @@ mod tests {
     }
 
     #[test]
+    fn honors_shorter_upstream_ttl() {
+        struct ShortTtlFetcher;
+
+        impl TurnFetcher for ShortTtlFetcher {
+            fn fetch_turn_credentials(
+                &self,
+                _url: &str,
+                _secret: &str,
+            ) -> Result<TurnFetchResult, String> {
+                Ok(TurnFetchResult {
+                    ice_servers: vec![serde_json::json!({"urls": "turn:short"})],
+                    upstream_ttl_seconds: Some(120),
+                })
+            }
+        }
+        let service = TurnService::with_fetcher(
+            "https://control.invalid/v1/turn/credentials",
+            "test-secret",
+            Arc::new(ShortTtlFetcher),
+        );
+        let base = 1_700_000_000u64;
+        let (_, _, cached) = service.credentials(base).unwrap();
+        assert!(!cached);
+        // 120s upstream minus 30s margin => 90s cache window.
+        let (_, _, cached) = service.credentials(base + 89).unwrap();
+        assert!(cached);
+        let (_, fetched_at, cached) = service.credentials(base + 90).unwrap();
+        assert!(!cached);
+        assert_eq!(fetched_at, base + 90);
+    }
+
+    #[test]
     fn cache_serves_for_an_hour_then_refetches() {
         let fetcher = Arc::new(CountingFetcher {
             calls: AtomicUsize::new(0),
@@ -192,12 +257,12 @@ mod tests {
         assert_eq!(servers.len(), 1);
         assert_eq!(fetched_at, 1_700_000_000);
         assert!(!cached);
-        let (_, fetched_at, cached) = service.credentials(1_700_000_000 + 3599).unwrap();
+        let (_, fetched_at, cached) = service.credentials(1_700_000_000 + 3569).unwrap();
         assert_eq!(fetched_at, 1_700_000_000);
         assert!(cached);
         assert_eq!(fetcher.calls.load(Ordering::SeqCst), 1);
-        let (_, fetched_at, cached) = service.credentials(1_700_000_000 + 3600).unwrap();
-        assert_eq!(fetched_at, 1_700_000_000 + 3600);
+        let (_, fetched_at, cached) = service.credentials(1_700_000_000 + 3570).unwrap();
+        assert_eq!(fetched_at, 1_700_000_000 + 3570);
         assert!(!cached);
         assert_eq!(fetcher.calls.load(Ordering::SeqCst), 2);
     }
