@@ -3692,17 +3692,24 @@ fn group_json(store: &Store, record: &GroupRecord) -> serde_json::Value {
     })
 }
 
-/// "Enrolled" for group purposes: a registered user with at
-/// least one device on record. Enrollment (Phase B3) writes
-/// both atomically, so a bare `users` row (a pre-enrollment
-/// legacy registration) has no device and cannot take part in
-/// group crypto.
+/// "Enrolled": a registered user with at least one currently
+/// trusted device (active, unexpired, cert verifies). Revoked
+/// or expired devices do not count, so revoking a lost phone
+/// cuts off enrolled-gated endpoints.
 fn is_enrolled(store: &Store, member: &[u8; PUBKEY_SIZE]) -> bool {
-    store.user_exists(member)
-        && store
-            .device_list(member)
-            .map(|devices| !devices.is_empty())
-            .unwrap_or(false)
+    if !store.user_exists(member) {
+        return false;
+    }
+    let now = now_epoch();
+    match store.device_list(member) {
+        Ok(devices) => devices.iter().any(|d| {
+            matches!(
+                store.device_is_trusted(member, &d.device_pubkey, now),
+                Ok(true)
+            )
+        }),
+        Err(_) => false,
+    }
 }
 
 /// Fire the Phase B4 rotation trigger for one group after a
@@ -9227,6 +9234,21 @@ mod tests {
             validate_request_auth_at(&req, &store, &state.request_replay_cache, now),
             Err(RequestAuthResult::InvalidSignature)
         );
+    }
+
+    #[test]
+    fn is_enrolled_requires_currently_trusted_device() {
+        let (state, pubkey, signing) = test_state();
+        let device = SigningKey::from_bytes(&[6u8; 32]).verifying_key().to_bytes();
+        let device2 = SigningKey::from_bytes(&[8u8; 32]).verifying_key().to_bytes();
+        let store = state.store.lock().unwrap();
+        assert!(!is_enrolled(&store, &pubkey));
+        insert_test_device(&store, &pubkey, &device, &signing);
+        assert!(is_enrolled(&store, &pubkey));
+        store.device_revoke(&pubkey, &device, now_epoch()).unwrap();
+        assert!(!is_enrolled(&store, &pubkey), "revoked device must not count");
+        insert_test_device(&store, &pubkey, &device2, &signing);
+        assert!(is_enrolled(&store, &pubkey), "second trusted device counts");
     }
 
     #[test]
