@@ -2344,7 +2344,8 @@ fn handle_get_location(state: &ApiState, request: &Request) -> Response {
     };
     let latest = match latest {
         Ok(Some(d)) => d,
-        _ => return Response::json_error(404, "Location not found"),
+        Ok(None) => return Response::json_error(404, "Location not found"),
+        Err(_) => return Response::json_error(500, "Store error"),
     };
     let body = json!({
         "is_envelope": latest.is_envelope,
@@ -8049,8 +8050,14 @@ fn handle_family_visibility_get(state: &ApiState, request: &Request) -> Response
             family_visibility_reject("get", "non-admin cannot read another member's visibility");
             return Response::json_error(403, "Forbidden");
         }
-        let level = store.visibility_get(&target).unwrap_or(crate::store::VisibilityLevel::None);
-        let monitoring = store.monitoring_enabled().unwrap_or(false);
+        let level = match store.visibility_get(&target) {
+            Ok(l) => l,
+            Err(_) => return Response::json_error(500, "Store error"),
+        };
+        let monitoring = match store.monitoring_enabled() {
+            Ok(m) => m,
+            Err(_) => return Response::json_error(500, "Store error"),
+        };
         let effective = if monitoring { level } else { crate::store::VisibilityLevel::None };
         return Response::json(
             200,
@@ -8071,7 +8078,10 @@ fn handle_family_visibility_get(state: &ApiState, request: &Request) -> Response
         Ok(v) => v,
         Err(_) => return Response::json_error(500, "Store error"),
     };
-    let monitoring = store.monitoring_enabled().unwrap_or(false);
+    let monitoring = match store.monitoring_enabled() {
+        Ok(m) => m,
+        Err(_) => return Response::json_error(500, "Store error"),
+    };
     let settings: Vec<serde_json::Value> = rows
         .iter()
         .map(|row| {
