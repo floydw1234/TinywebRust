@@ -729,7 +729,8 @@ pub enum Route {
     WatchItems,
     /// `DELETE /watch/items/:id` — remove one library item.
     WatchItem { item_id: String },
-    /// `GET /watch/progress` — own Watch resume progress.
+
+/// `GET /watch/progress` — own Watch resume progress.
     WatchProgress,
     /// `POST /watch/stream-token` — issue a playback token.
     WatchStreamToken,
@@ -5638,9 +5639,62 @@ fn handle_watch_items(state: &ApiState, request: &Request) -> Response {
     }
 }
 
+/// Whether `blob_id` is still referenced by a live record
+/// other than watch item `exclude_item_id`: another live watch
+/// item, a photo with comments, a missed-note voice blob, or a
+/// live non-library blob announcement (photo/voice/file whose
+/// bytes are its own content). Errors read as referenced
+/// (fail closed: keep the bytes).
+fn blob_still_referenced(store: &Store, blob_id: &[u8; 32], exclude_item_id: &[u8]) -> bool {
+    match store.watch_items_list(false) {
+        Ok(items) => {
+            if items.iter().any(|i| {
+                i.item_id != exclude_item_id
+                    && (i.media_blob_id == blob_id[..] || i.poster_blob_id == blob_id[..])
+            }) {
+                return true;
+            }
+        }
+        Err(_) => return true,
+    }
+    match store.photo_comments_for_blob(blob_id, 0) {
+        Ok(rows) if !rows.is_empty() => return true,
+        Ok(_) => {}
+        Err(_) => return true,
+    }
+    if store.missed_notes_project_pending().is_err() {
+        return true;
+    }
+    {
+        let conn = store.connection();
+        match conn.query_row(
+            "SELECT COUNT(*) FROM missed_notes WHERE voice_blob_id = ?1",
+            rusqlite::params![&blob_id[..]],
+            |r| r.get::<_, i64>(0),
+        ) {
+            Ok(n) if n > 0 => return true,
+            Ok(_) => {}
+            Err(_) => return true,
+        }
+    }
+    match store.blob_get(blob_id) {
+        Ok(Some(rec)) if !rec.deleted && !rec.library => return true,
+        _ => {}
+    }
+    false
+}
+
 /// `DELETE /watch/items/:id` — remove a library item by item id
-/// or media/poster blob id (hex). Parent-only; drops read-table
-/// rows and deletes on-disk blob bytes when present.
+/// or media/poster blob id (hex). Parent-only. Like event
+/// deletion, a deletion is a family fact, so it is content, not
+/// a bare API call: the body must carry the signed tombstone
+/// envelope (`deleted = true`, newer `updated_at`, signed by
+/// the item adder's device) for the item named in the path.
+/// The tombstone is stored/broadcast via the same
+/// verify/project path as `POST /content/submit`, so peers fold
+/// it and stop serving the item. Blob bytes are reclaimed
+/// locally only when no other live record references them;
+/// byte-delete failures are logged, never silent.
 fn handle_watch_item_delete(state: &ApiState, request: &Request, id_hex: &str) -> Response {
     let requester = match authenticate_enrolled(state, request, "watch delete") {
         Ok(k) => k,
@@ -5678,35 +5732,123 @@ fn handle_watch_item_delete(state: &ApiState, request: &Request, id_hex: &str) -
         );
         return Response::json_error(404, "Watch item not found");
     };
-    let item_id = item.item_id.clone();
-    let media = item.media_blob_id.clone();
-    let poster = item.poster_blob_id.clone();
-    let deleted = {
+    if request.body.is_empty() {
+        watch_reject(
+            "delete",
+            "DELETE requires the signed tombstone envelope in the body",
+        );
+        return Response::json_error(
+            400,
+            "DELETE requires the signed tombstone envelope in the body",
+        );
+    }
+    if request.body.len() > MAX_BODY_BYTES {
+        return Response::json_error(413, "Payload too large");
+    }
+    let envelope = match Envelope::decode(request.body.as_slice()) {
+        Ok(e) => e,
+        Err(_) => {
+            watch_reject("delete", "body is not a valid Envelope protobuf");
+            return Response::json_error(400, "Invalid protobuf");
+        }
+    };
+    if let Err(e) = validation::gossip_validate_envelope(
+        &envelope,
+        &state.validation_config,
+        now_epoch(),
+    ) {
+        let result = Err(e);
+        let reason = validation::gossip_validation_error_string(&result);
+        watch_reject("delete", &format!("envelope validation failed: {reason}"));
+        return Response::json_error(400, reason);
+    }
+    let header = envelope.header.as_ref().expect("validated envelope has header");
+    if header.content_type != crate::watch::CONTENT_WATCH_LIBRARY_ITEM {
+        watch_reject("delete", "envelope is not a watch library item");
+        return Response::json_error(400, "Invalid content type");
+    }
+    let now = now_epoch();
+    let tombstone = {
         let store = state.store.lock().unwrap();
-        match store.watch_item_delete_local(&item_id) {
-            Ok(v) => v,
-            Err(_) => {
-                watch_reject("delete", "store error");
-                return Response::json_error(500, "Store error");
+        match crate::watch::verify_watch_item_envelope(&store, &envelope, now) {
+            Ok(t) => t,
+            Err(e) => {
+                watch_reject("delete", &format!("tombstone rejected: {e}"));
+                return Response::json_error(403, &format!("Watch item rejected: {e}"));
             }
         }
     };
-    if !deleted {
-        watch_reject(
-            "delete",
-            &format!("no live watch item for id {}", id_hex),
-        );
-        return Response::json_error(404, "Watch item not found");
+    if !tombstone.deleted {
+        watch_reject("delete", "envelope is not a tombstone version (deleted = false)");
+        return Response::json_error(400, "Not a tombstone version");
     }
-    if media.len() == 32 {
-        let mut media_id = [0u8; 32];
-        media_id.copy_from_slice(&media);
-        let _ = crate::blobs::blob_delete_bytes(&state.blob_dir, &media_id);
+    if tombstone.item_id != item.item_id {
+        watch_reject("delete", "tombstone item id does not match path id");
+        return Response::json_error(400, "Watch item id mismatch");
     }
-    if poster.len() == 32 {
-        let mut poster_id = [0u8; 32];
-        poster_id.copy_from_slice(&poster);
-        let _ = crate::blobs::blob_delete_bytes(&state.blob_dir, &poster_id);
+    if tombstone.actor_member_pubkey != requester.as_slice() {
+        watch_reject("delete", "tombstone actor is not the requester");
+        return Response::json_error(403, "Watch item actor must be the requesting member");
+    }
+    let item_id = item.item_id.clone();
+    let media = item.media_blob_id.clone();
+    let poster = item.poster_blob_id.clone();
+    let digest = crate::store::location_store_compute_digest_envelope(&envelope);
+    let expires_at = validation::gossip_validation_expiration(&envelope, &state.validation_config);
+    {
+        let store = state.store.lock().unwrap();
+        match store.gossip_store_has_seen(&digest) {
+            Ok(true) => {}
+            Ok(false) => {
+                if store.gossip_store_save_envelope(&envelope, expires_at).is_err() {
+                    watch_reject("delete", "store error saving tombstone");
+                    return Response::json_error(500, "Storage failed");
+                }
+                let _ = store.gossip_store_mark_seen(&digest, expires_at);
+            }
+            Err(_) => return Response::json_error(500, "Internal error"),
+        }
+        if let Err(e) = store.watch_items_project_pending() {
+            watch_reject("delete", &format!("tombstone projection failed: {e}"));
+            return Response::json_error(500, "Store error");
+        }
+        // Confirm the tombstone folded: the item must no longer be live.
+        match store.watch_item_resolve(&item_id) {
+            Ok(None) => {}
+            Ok(Some(_)) => {
+                watch_reject("delete", "tombstone did not fold (item still live)");
+                return Response::json_error(500, "Store error");
+            }
+            Err(_) => return Response::json_error(500, "Store error"),
+        }
+    }
+    if let Some(gossip) = &state.gossip {
+        let service = gossip.lock().unwrap();
+        let _ = service.broadcast_envelope(&envelope);
+    }
+    // Local blob-byte cleanup, reference-checked.
+    for (label, blob) in [("media", &media), ("poster", &poster)] {
+        if blob.len() == 32 {
+            let mut blob_id = [0u8; 32];
+            blob_id.copy_from_slice(blob);
+            let referenced = {
+                let store = state.store.lock().unwrap();
+                blob_still_referenced(&store, &blob_id, &item_id)
+            };
+            if referenced {
+                watch_reject(
+                    "delete",
+                    &format!("{label} blob {} still referenced; keeping bytes", hex_encode(&blob_id)),
+                );
+                continue;
+            }
+            if let Err(e) = crate::blobs::blob_delete_bytes(&state.blob_dir, &blob_id) {
+                watch_reject(
+                    "delete",
+                    &format!("failed to delete {label} blob {} bytes: {e}", hex_encode(&blob_id)),
+                );
+            }
+        }
     }
     Response::json(
         200,
@@ -14149,7 +14291,8 @@ mod tests {
             now_epoch(),
         );
         assert_eq!(handle_request(&state, &del_child).status, 403);
-        let del_parent = signed_request(
+        // Bare DELETE without a signed tombstone envelope is refused.
+        let del_bare = signed_request(
             &parent.signing,
             &parent.member_pk,
             "DELETE",
@@ -14157,7 +14300,32 @@ mod tests {
             "",
             now_epoch(),
         );
-        assert_eq!(handle_request(&state, &del_parent).status, 200);
+        assert_eq!(handle_request(&state, &del_bare).status, 400);
+        // Signed tombstone (adder's device) deletes via the synced path.
+        let mut tomb = sample_watch_item(hex_decode(&blob_hex).unwrap(), now + 10);
+        tomb.deleted = true;
+        tomb.created_at = now;
+        tomb.added_by_member_pubkey = parent.member_pk.to_vec();
+        tomb.added_by_device_pubkey = parent.device_pk.to_vec();
+        let tomb_env = crate::watch::build_watch_item_envelope(&parent.ks, "phone", &tomb).unwrap();
+        let del_parent = signed_request_with_body(
+            &parent.signing,
+            &parent.member_pk,
+            "DELETE",
+            &format!("/watch/items/{item_hex}"),
+            "",
+            now_epoch(),
+            &tomb_env.encode_to_vec(),
+        );
+        let del_resp = handle_request(&state, &del_parent);
+        assert_eq!(del_resp.status, 200, "delete: {}", String::from_utf8_lossy(&del_resp.body));
+        // Tombstone is held (deleted version), not a hard delete.
+        {
+            let store = state.store.lock().unwrap();
+            let all = store.watch_items_list(true).unwrap();
+            assert_eq!(all.len(), 1);
+            assert!(all[0].deleted);
+        }
         let items_after = handle_request(&state, &signed_get(&parent, "/watch/items", ""));
         let after: serde_json::Value = serde_json::from_slice(&items_after.body).unwrap();
         assert_eq!(after["count"], 0);
@@ -14172,6 +14340,62 @@ mod tests {
             now_epoch(),
         );
         assert_eq!(handle_request(&state, &del_missing).status, 404);
+        let _ = std::fs::remove_dir_all(&state.blob_dir);
+    }
+
+    #[test]
+    fn watch_item_delete_keeps_shared_blob_bytes() {
+        let (state, parent, _child) = blob_state("watch-shared-blob");
+        let now = now_epoch();
+        let file = b"shared movie bytes";
+        let blob_hex = seed_watch_item(&state, &parent, file.to_vec(), now);
+        // Second live item referencing the same media blob.
+        let mut item2 = sample_watch_item(hex_decode(&blob_hex).unwrap(), now + 1);
+        item2.item_id = vec![8u8; 16];
+        let env2 = crate::watch::build_watch_item_envelope(&parent.ks, "phone", &item2).unwrap();
+        assert_eq!(submit_content(&state, &parent, &env2).status, 202);
+        let blob_id = hex_decode(&blob_hex).unwrap();
+        assert!(crate::blobs::blob_has_bytes(&state.blob_dir, &blob_id));
+        // Delete first item: bytes must survive (second item references them).
+        let mut tomb = sample_watch_item(blob_id.clone(), now + 10);
+        tomb.deleted = true;
+        tomb.created_at = now;
+        tomb.added_by_member_pubkey = parent.member_pk.to_vec();
+        tomb.added_by_device_pubkey = parent.device_pk.to_vec();
+        let tomb_env = crate::watch::build_watch_item_envelope(&parent.ks, "phone", &tomb).unwrap();
+        let del = signed_request_with_body(
+            &parent.signing,
+            &parent.member_pk,
+            "DELETE",
+            &format!("/watch/items/{}", hex_encode(&[7u8; 16])),
+            "",
+            now_epoch(),
+            &tomb_env.encode_to_vec(),
+        );
+        assert_eq!(handle_request(&state, &del).status, 200);
+        assert!(
+            crate::blobs::blob_has_bytes(&state.blob_dir, &blob_id),
+            "shared blob bytes must be kept"
+        );
+        // Delete second item: now unreferenced, bytes are reclaimed.
+        let mut tomb2 = sample_watch_item(blob_id.clone(), now + 20);
+        tomb2.item_id = vec![8u8; 16];
+        tomb2.deleted = true;
+        tomb2.created_at = now + 1;
+        tomb2.added_by_member_pubkey = parent.member_pk.to_vec();
+        tomb2.added_by_device_pubkey = parent.device_pk.to_vec();
+        let tomb2_env = crate::watch::build_watch_item_envelope(&parent.ks, "phone", &tomb2).unwrap();
+        let del2 = signed_request_with_body(
+            &parent.signing,
+            &parent.member_pk,
+            "DELETE",
+            &format!("/watch/items/{}", hex_encode(&[8u8; 16])),
+            "",
+            now_epoch(),
+            &tomb2_env.encode_to_vec(),
+        );
+        assert_eq!(handle_request(&state, &del2).status, 200);
+        assert!(!crate::blobs::blob_has_bytes(&state.blob_dir, &blob_id));
         let _ = std::fs::remove_dir_all(&state.blob_dir);
     }
 
