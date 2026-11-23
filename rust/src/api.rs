@@ -4329,6 +4329,17 @@ fn content_reject(context: &str, reason: &str) {
     eprintln!("api content: rejected {context}: {reason}");
 }
 
+fn content_project_or_fail(
+    label: &str,
+    result: crate::store::Result<usize>,
+) -> Result<(), Response> {
+    result.map_err(|e| {
+        content_reject("submit", &format!("{label} projection failed: {e}"));
+        Response::json_error(500, "Projection failed")
+    })?;
+    Ok(())
+}
+
 /// `POST /content/submit` — the generalized content path
 /// (DESIGN.md §5): one signed `Envelope` submitted by an
 /// enrolled member over TWREQUEST auth, stored in the same
@@ -5116,9 +5127,12 @@ fn handle_content_submit(state: &ApiState, request: &Request) -> Response {
         if store.gossip_store_save_envelope(&envelope, expires_at).is_err() {
             return Response::json_error(500, "Storage failed");
         }
-        let _ = store.gossip_store_mark_seen(&digest, expires_at);
+        if let Err(e) = store.gossip_store_mark_seen(&digest, expires_at) {
+            content_reject("submit", &format!("mark_seen failed: {e}"));
+            return Response::json_error(500, "Store error");
+        }
         if let Some((share, sm, sd, rm, rd)) = &share_audit {
-            let _ = store.share_record_insert(
+            if let Err(e) = store.share_record_insert(
                 &share.session_id,
                 &share.group_id,
                 sm,
@@ -5126,71 +5140,88 @@ fn handle_content_submit(state: &ApiState, request: &Request) -> Response {
                 rm,
                 rd,
                 request.body.as_slice(),
-            );
+            ) {
+                content_reject("submit", &format!("share_record_insert failed: {e}"));
+                return Response::json_error(500, "Store error");
+            }
         }
-        if event_submit.is_some() {
-            // Fold the new version into the events projection
-            // right away (the projection pass would catch it on
-            // the next read regardless).
-            let _ = store.events_project_pending();
+        macro_rules! project_if {
+            ($cond:expr, $label:expr, $call:expr) => {
+                if $cond {
+                    if let Err(r) = content_project_or_fail($label, $call) {
+                        return r;
+                    }
+                }
+            };
         }
-        if reaction_submit.is_some() {
-            let _ = store.reactions_project_pending();
-        }
-        if location_submit.is_some() {
-            let _ = store.locations_project_pending();
-        }
-        if blob_submit.is_some() {
-            let _ = store.blobs_project_pending();
-        }
-        if watch_item_submit.is_some() {
-            let _ = store.watch_items_project_pending();
-        }
-        if watch_progress_submit.is_some() {
-            let _ = store.watch_progress_project_pending();
-        }
-        if call_signal_submit.is_some() {
-            let _ = store.call_signals_project_pending();
-        }
-        if tv_state_submit.is_some() {
-            let _ = store.tv_state_project_pending();
-        }
-        if couch_seat_submit.is_some() {
-            let _ = store.couch_seats_project_pending();
-        }
-        if couch_chat_submit.is_some() {
-            let _ = store.couch_chat_project_pending();
-        }
-        if missed_note_submit.is_some() {
-            let _ = store.missed_notes_project_pending();
-        }
-        if game_record_submit.is_some() {
-            let _ = store.game_records_project_pending();
-        }
-        if game_chat_submit.is_some() {
-            let _ = store.game_chats_project_pending();
-        }
-        if photo_comment_submit.is_some() {
-            let _ = store.photo_comments_project_pending();
-        }
-        if lobby_presence_submit.is_some() {
-            let _ = store.lobby_presence_project_pending();
-        }
-        if lobby_signal_submit.is_some() {
-            let _ = store.lobby_signals_project_pending();
-        }
-        if house_announcement_submit.is_some() {
-            let _ = store.house_announcements_project_pending();
-        }
-        if event_rsvp_submit.is_some() {
-            let _ = store.event_rsvps_project_pending();
-        }
-        if chore_definition_submit.is_some() {
-            let _ = store.chores_definitions_project_pending();
-        }
-        if chore_update_submit.is_some() {
-            let _ = store.chores_updates_project_pending();
-        }
+        project_if!(event_submit.is_some(), "events", store.events_project_pending());
+        project_if!(reaction_submit.is_some(), "reactions", store.reactions_project_pending());
+        project_if!(location_submit.is_some(), "locations", store.locations_project_pending());
+        project_if!(blob_submit.is_some(), "blobs", store.blobs_project_pending());
+        project_if!(watch_item_submit.is_some(), "watch_items", store.watch_items_project_pending());
+        project_if!(
+            watch_progress_submit.is_some(),
+            "watch_progress",
+            store.watch_progress_project_pending()
+        );
+        project_if!(
+            call_signal_submit.is_some(),
+            "call_signals",
+            store.call_signals_project_pending()
+        );
+        project_if!(tv_state_submit.is_some(), "tv_state", store.tv_state_project_pending());
+        project_if!(
+            couch_seat_submit.is_some(),
+            "couch_seats",
+            store.couch_seats_project_pending()
+        );
+        project_if!(
+            couch_chat_submit.is_some(),
+            "couch_chat",
+            store.couch_chat_project_pending()
+        );
+        project_if!(
+            missed_note_submit.is_some(),
+            "missed_notes",
+            store.missed_notes_project_pending()
+        );
+        project_if!(
+            game_record_submit.is_some(),
+            "game_records",
+            store.game_records_project_pending()
+        );
+        project_if!(game_chat_submit.is_some(), "game_chats", store.game_chats_project_pending());
+        project_if!(
+            photo_comment_submit.is_some(),
+            "photo_comments",
+            store.photo_comments_project_pending()
+        );
+        project_if!(
+            lobby_presence_submit.is_some(),
+            "lobby_presence",
+            store.lobby_presence_project_pending()
+        );
+        project_if!(
+            lobby_signal_submit.is_some(),
+            "lobby_signals",
+            store.lobby_signals_project_pending()
+        );
+        project_if!(
+            house_announcement_submit.is_some(),
+            "house_announcements",
+            store.house_announcements_project_pending()
+        );
+        project_if!(event_rsvp_submit.is_some(), "event_rsvps", store.event_rsvps_project_pending());
+        project_if!(
+            chore_definition_submit.is_some(),
+            "chores_definitions",
+            store.chores_definitions_project_pending()
+        );
+        project_if!(
+            chore_update_submit.is_some(),
+            "chores_updates",
+            store.chores_updates_project_pending()
+        );
     }
     // Push wake-up: an accepted INVITE wakes the addressee's
     // devices via the control plane. Fire-and-forget on a
@@ -8305,8 +8336,14 @@ fn submit_event_envelope(
                 if store.gossip_store_save_envelope(envelope, expires_at).is_err() {
                     return Err(Response::json_error(500, "Storage failed"));
                 }
-                let _ = store.gossip_store_mark_seen(&digest, expires_at);
-                let _ = store.events_project_pending();
+                if let Err(e) = store.gossip_store_mark_seen(&digest, expires_at) {
+                    events_reject("submit", &format!("mark_seen failed: {e}"));
+                    return Err(Response::json_error(500, "Store error"));
+                }
+                if let Err(e) = store.events_project_pending() {
+                    events_reject("submit", &format!("events projection failed: {e}"));
+                    return Err(Response::json_error(500, "Projection failed"));
+                }
                 false
             }
             Err(_) => return Err(Response::json_error(500, "Internal error")),
