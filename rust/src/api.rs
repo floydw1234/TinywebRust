@@ -649,6 +649,8 @@ pub enum Route {
     FamilyVisibility,
     /// `GET|PUT /family/monitoring` — founder-only monitoring switch.
     FamilyMonitoring,
+    /// `POST /family/remove` — remove a household member.
+    FamilyRemove,
     /// `GET /watch/items` — Watch library listing.
     WatchItems,
     /// `DELETE /watch/items/:id` — remove one library item.
@@ -762,6 +764,7 @@ pub fn route(path: &str) -> Route {
         "/family/roles" => Route::FamilyRoles,
         "/family/visibility" => Route::FamilyVisibility,
         "/family/monitoring" => Route::FamilyMonitoring,
+        "/family/remove" => Route::FamilyRemove,
         "/watch/items" => Route::WatchItems,
         "/watch/progress" => Route::WatchProgress,
         "/watch/stream-token" => Route::WatchStreamToken,
@@ -880,6 +883,7 @@ fn allowed_methods_for(path: &str) -> &'static str {
         "/family/roles" => "GET, POST, OPTIONS",
         "/family/visibility" => "GET, PUT, OPTIONS",
         "/family/monitoring" => "GET, PUT, OPTIONS",
+        "/family/remove" => "POST, OPTIONS",
         "/watch/items" | "/watch/progress" => "GET, OPTIONS",
         _ if path.starts_with("/watch/items/") => "DELETE, OPTIONS",
         "/watch/stream-token" => "POST, OPTIONS",
@@ -1569,6 +1573,10 @@ pub fn handle_request(state: &ApiState, request: &Request) -> Response {
         Route::FamilyMonitoring => match request.method.as_str() {
             "GET" => handle_family_monitoring_get(state, request),
             "PUT" => handle_family_monitoring_put(state, request),
+            _ => Response::json_error(405, "Method Not Allowed"),
+        },
+        Route::FamilyRemove => match request.method.as_str() {
+            "POST" => handle_family_remove(state, request),
             _ => Response::json_error(405, "Method Not Allowed"),
         },
         Route::WatchItems => match request.method.as_str() {
@@ -3604,6 +3612,8 @@ fn group_json(store: &Store, record: &GroupRecord) -> serde_json::Value {
         "name": record.name,
         "creator": hex_encode(&record.creator_pubkey),
         "created_at": record.created_at,
+        "archived": record.archived_at.is_some(),
+        "archived_at": record.archived_at,
         "members": members.iter().map(|m| hex_encode(m)).collect::<Vec<_>>(),
     })
 }
@@ -7429,15 +7439,22 @@ fn family_roles_reject(context: &str, reason: &str) {
     eprintln!("api family-roles: rejected {context}: {reason}");
 }
 
-/// `GET /family/roles` — every member's assigned role. Any enrolled
-/// member may read.
+/// `GET /family/roles` — every active member's assigned role.
+/// Any enrolled member may read. Removed members disappear
+/// from this active roster (their tombstone still replicates).
 fn handle_family_roles_get(state: &ApiState, request: &Request) -> Response {
     if let Err(r) = authenticate_enrolled(state, request, "roles get") {
         return r;
     }
     let roles = {
         let store = state.store.lock().unwrap();
-        store.member_roles_list()
+        match store.member_roles_list() {
+            Ok(rows) => Ok(rows
+                .into_iter()
+                .filter(|(pk, _)| store.user_exists(pk))
+                .collect::<Vec<_>>()),
+            Err(e) => Err(e),
+        }
     };
     match roles {
         Ok(rows) => {
@@ -7604,6 +7621,114 @@ fn handle_family_monitoring_get(state: &ApiState, request: &Request) -> Response
         Ok(s) => Response::json(200, monitoring_json(&s).to_string()),
         Err(_) => Response::json_error(500, "Store error"),
     }
+}
+
+fn family_remove_reject(reason: &str) {
+    eprintln!("api family-remove: rejected: {reason}");
+}
+
+/// `POST /family/remove` — remove a household member
+/// (device-signed). Body: `member_pubkey` (hex). The founder
+/// removes anyone except themselves; a `super_user` removes
+/// fledglings only; `user`/`fledgling` remove nobody. The
+/// member is tombstoned (`is_active = 0`, `removed_at/by`),
+/// their devices are revoked, groups they created are
+/// archived, and their earlier records stay readable. A
+/// fledgling's sponsor being removed does not remove them.
+fn handle_family_remove(state: &ApiState, request: &Request) -> Response {
+    use crate::store::HouseholdMemberRole;
+    let requester = match authenticate_enrolled(state, request, "family remove") {
+        Ok(k) => k,
+        Err(r) => return r,
+    };
+    let Some(body) = json_body(request) else {
+        family_remove_reject("body is not valid JSON");
+        return Response::json_error(400, "Invalid JSON body");
+    };
+    let Some(target) = json_hex_32(&body, "member_pubkey") else {
+        family_remove_reject("missing or invalid member_pubkey");
+        return Response::json_error(400, "Missing or invalid member_pubkey");
+    };
+    if target == requester {
+        family_remove_reject("self-removal refused");
+        return Response::json_error(403, "Cannot remove yourself");
+    }
+    // Groups the target belongs to, for session rotation after
+    // their membership is dropped by the store write.
+    let affected_groups: Vec<Vec<u8>> = {
+        let store = state.store.lock().unwrap();
+        store
+            .groups_for_member(&target)
+            .map(|gs| gs.iter().map(|g| g.group_id.clone()).collect())
+            .unwrap_or_default()
+    };
+    let now = now_epoch();
+    let removal = {
+        let store = state.store.lock().unwrap();
+        if !store.member_is_registered(&target).unwrap_or(false) {
+            family_remove_reject("target is not enrolled");
+            return Response::json_error(403, "Member not enrolled");
+        }
+        if let Ok(Some(existing)) = store.member_removal_get(&target) {
+            return Response::json(
+                200,
+                json!({
+                    "status": "already_removed",
+                    "member_pubkey": hex_encode(&target),
+                    "removed_at": existing.removed_at,
+                    "removed_by": hex_encode(&existing.removed_by),
+                })
+                .to_string(),
+            );
+        }
+        let actor_role = match store.member_role_get(&requester) {
+            Ok(r) => r,
+            Err(_) => return Response::json_error(500, "Store error"),
+        };
+        let target_role = match store.member_role_get(&target) {
+            Ok(r) => r,
+            Err(_) => return Response::json_error(500, "Store error"),
+        };
+        let allowed = match actor_role {
+            HouseholdMemberRole::Founder => true,
+            HouseholdMemberRole::SuperUser => target_role == HouseholdMemberRole::Fledgling,
+            HouseholdMemberRole::User | HouseholdMemberRole::Fledgling => false,
+        };
+        if !allowed {
+            family_remove_reject(&format!(
+                "actor role {} may not remove target role {}",
+                actor_role.as_str(),
+                target_role.as_str()
+            ));
+            return Response::json_error(403, "Not permitted to remove this member");
+        }
+        match store.member_remove(&target, &requester, now) {
+            Ok(r) => r,
+            Err(e) => {
+                family_remove_reject(&format!("store error: {e}"));
+                return Response::json_error(500, "Store error");
+            }
+        }
+    };
+    // Membership is already dropped; retiring each affected
+    // group's sessions keeps the removed member's devices out
+    // of every later distribution.
+    {
+        let store = state.store.lock().unwrap();
+        for group_id in &affected_groups {
+            trigger_group_rotation(&store, group_id, now);
+        }
+    }
+    Response::json(
+        200,
+        json!({
+            "status": "removed",
+            "member_pubkey": hex_encode(&target),
+            "removed_at": removal.removed_at,
+            "removed_by": hex_encode(&removal.removed_by),
+        })
+        .to_string(),
+    )
 }
 
 fn family_visibility_reject(context: &str, reason: &str) {
@@ -15373,6 +15498,316 @@ mod tests {
             peer.visibility_get(&kid.member_pk).unwrap(),
             crate::store::VisibilityLevel::RecipientsAndTimes
         );
+    }
+
+    #[test]
+    fn family_remove_founder_removes_user_full_effect() {
+        let state = empty_state();
+        let founder = group_test_member(&state, "Founder");
+        let victim = group_test_member(&state, "Victim");
+        {
+            let store = state.store.lock().unwrap();
+            store
+                .member_role_set(
+                    &founder.member_pk,
+                    crate::store::HouseholdMemberRole::Founder,
+                    None,
+                    now_epoch(),
+                )
+                .unwrap();
+        }
+        assert_eq!(route("/family/remove"), Route::FamilyRemove);
+        // Victim sends a record to the founder before removal.
+        let mut msg = Message {
+            header: Some(crate::proto::MessageHeader {
+                version: 1,
+                timestamp: now_epoch(),
+                sender_pubkey: victim.member_pk.to_vec(),
+                recipients_pubkey: vec![founder.member_pk.to_vec()],
+                group_id: Vec::new(),
+            }),
+            payload_nonce: vec![9u8; 24],
+            ephemeral_pubkey: vec![8u8; 32],
+            payload_ciphertext: b"sent before removal".to_vec(),
+            keywraps: Vec::new(),
+            signature: Vec::new(),
+            session_id: Vec::new(),
+            message_index: 0,
+        };
+        let digest = validation::compute_message_signing_digest(&msg).unwrap();
+        msg.signature = victim.signing.sign(&digest).to_bytes().to_vec();
+        assert_eq!(submit(&state, &victim, &msg).status, 202);
+        // Victim's own room (group they created).
+        let (status, created) = create_group(&state, &victim, "VictimRoom", &[&founder]);
+        assert_eq!(status, 200, "create: {created}");
+        let (room_id, _room_hex) = group_id_of(&created);
+
+        let resp = handle_request(
+            &state,
+            &signed_json(
+                &founder,
+                "POST",
+                "/family/remove",
+                json!({ "member_pubkey": hex_encode(&victim.member_pk) }),
+            ),
+        );
+        assert_eq!(resp.status, 200, "remove: {}", String::from_utf8_lossy(&resp.body));
+        let v: serde_json::Value = serde_json::from_slice(&resp.body).unwrap();
+        assert_eq!(v["status"], "removed");
+        assert_eq!(v["member_pubkey"], hex_encode(&victim.member_pk));
+        assert_eq!(v["removed_by"], hex_encode(&founder.member_pk));
+        assert!(v["removed_at"].as_u64().unwrap() > 0);
+
+        {
+            let store = state.store.lock().unwrap();
+            assert!(!store.user_exists(&victim.member_pk));
+            let removal = store.member_removal_get(&victim.member_pk).unwrap().unwrap();
+            assert_eq!(removal.removed_by, founder.member_pk);
+            // Devices dropped (revoked, rows kept).
+            let devices = store.device_list(&victim.member_pk).unwrap();
+            assert!(!devices.is_empty());
+            assert!(devices
+                .iter()
+                .all(|d| d.status == crate::store::DeviceStatus::Revoked));
+            assert!(!store
+                .device_is_trusted(&victim.member_pk, &victim.device_pk, now_epoch())
+                .unwrap());
+            // Room archived, not deleted; membership dropped.
+            let room = store.group_get(&room_id).unwrap().unwrap();
+            assert!(room.archived_at.is_some());
+            assert!(!store
+                .conversation_members(&room_id)
+                .unwrap()
+                .contains(&victim.member_pk));
+        }
+        // Disappears from the active roster.
+        let users = handle_request(&state, &signed_get(&founder, "/users", ""));
+        assert_eq!(users.status, 200);
+        assert!(!String::from_utf8_lossy(&users.body).contains("Victim"));
+        let roles = handle_request(&state, &signed_get(&founder, "/family/roles", ""));
+        assert_eq!(roles.status, 200);
+        assert!(!String::from_utf8_lossy(&roles.body).contains(&hex_encode(&victim.member_pk)));
+        // Removed member's signed requests fail auth.
+        assert_eq!(
+            handle_request(&state, &signed_get(&victim, "/users", "")).status,
+            401
+        );
+        // Records they already sent stay readable by the founder.
+        let recent = fetch_recent(&state, &founder);
+        assert!(recent.iter().any(|m| {
+            m.header.as_ref().unwrap().sender_pubkey == victim.member_pk.to_vec()
+        }));
+        // Second removal is an idempotent already_removed.
+        let again = handle_request(
+            &state,
+            &signed_json(
+                &founder,
+                "POST",
+                "/family/remove",
+                json!({ "member_pubkey": hex_encode(&victim.member_pk) }),
+            ),
+        );
+        assert_eq!(again.status, 200);
+        let v: serde_json::Value = serde_json::from_slice(&again.body).unwrap();
+        assert_eq!(v["status"], "already_removed");
+    }
+
+    #[test]
+    fn family_remove_super_user_only_fledglings_others_nobody() {
+        let state = empty_state();
+        let founder = group_test_member(&state, "Founder");
+        let super_u = group_test_member(&state, "Super");
+        let kid = group_test_member(&state, "Kid");
+        let guest = group_test_member(&state, "Guest");
+        let plain = group_test_member(&state, "Plain");
+        {
+            let store = state.store.lock().unwrap();
+            let now = now_epoch();
+            store
+                .member_role_set(&founder.member_pk, crate::store::HouseholdMemberRole::Founder, None, now)
+                .unwrap();
+            store
+                .member_role_set(&super_u.member_pk, crate::store::HouseholdMemberRole::SuperUser, None, now)
+                .unwrap();
+            store
+                .member_role_set(
+                    &guest.member_pk,
+                    crate::store::HouseholdMemberRole::Fledgling,
+                    Some(super_u.member_pk),
+                    now,
+                )
+                .unwrap();
+        }
+        let remove = |actor: &GroupTestMember, target: &[u8; 32]| {
+            handle_request(
+                &state,
+                &signed_json(
+                    actor,
+                    "POST",
+                    "/family/remove",
+                    json!({ "member_pubkey": hex_encode(target) }),
+                ),
+            )
+        };
+        // user and fledgling remove nobody.
+        assert_eq!(remove(&plain, &kid.member_pk).status, 403);
+        assert_eq!(remove(&guest, &kid.member_pk).status, 403);
+        // super_user removes fledglings only, not a user.
+        assert_eq!(remove(&super_u, &kid.member_pk).status, 403);
+        assert_eq!(remove(&super_u, &guest.member_pk).status, 200);
+        assert!(!state.store.lock().unwrap().user_exists(&guest.member_pk));
+        assert!(state.store.lock().unwrap().user_exists(&kid.member_pk));
+    }
+
+    #[test]
+    fn family_remove_founder_self_refused() {
+        let state = empty_state();
+        let founder = group_test_member(&state, "Founder");
+        let other = group_test_member(&state, "Other");
+        {
+            let store = state.store.lock().unwrap();
+            store
+                .member_role_set(
+                    &founder.member_pk,
+                    crate::store::HouseholdMemberRole::Founder,
+                    None,
+                    now_epoch(),
+                )
+                .unwrap();
+        }
+        let resp = handle_request(
+            &state,
+            &signed_json(
+                &founder,
+                "POST",
+                "/family/remove",
+                json!({ "member_pubkey": hex_encode(&founder.member_pk) }),
+            ),
+        );
+        assert_eq!(resp.status, 403);
+        // Founder is untouched and still authenticates.
+        assert!(state.store.lock().unwrap().user_exists(&founder.member_pk));
+        assert!(state
+            .store
+            .lock()
+            .unwrap()
+            .member_removal_get(&founder.member_pk)
+            .unwrap()
+            .is_none());
+        assert_eq!(
+            handle_request(&state, &signed_get(&founder, "/users", "")).status,
+            200
+        );
+        let _ = other;
+    }
+
+    #[test]
+    fn family_remove_sponsor_leaving_keeps_fledgling() {
+        let state = empty_state();
+        let founder = group_test_member(&state, "Founder");
+        let sponsor = group_test_member(&state, "Sponsor");
+        let guest = group_test_member(&state, "Guest");
+        {
+            let store = state.store.lock().unwrap();
+            let now = now_epoch();
+            store
+                .member_role_set(&founder.member_pk, crate::store::HouseholdMemberRole::Founder, None, now)
+                .unwrap();
+            store
+                .member_role_set(
+                    &guest.member_pk,
+                    crate::store::HouseholdMemberRole::Fledgling,
+                    Some(sponsor.member_pk),
+                    now,
+                )
+                .unwrap();
+        }
+        let resp = handle_request(
+            &state,
+            &signed_json(
+                &founder,
+                "POST",
+                "/family/remove",
+                json!({ "member_pubkey": hex_encode(&sponsor.member_pk) }),
+            ),
+        );
+        assert_eq!(resp.status, 200);
+        let store = state.store.lock().unwrap();
+        assert!(!store.user_exists(&sponsor.member_pk));
+        // No cascade: the fledgling is neither removed nor deactivated.
+        assert!(store.user_exists(&guest.member_pk));
+        assert!(store.member_removal_get(&guest.member_pk).unwrap().is_none());
+    }
+
+    #[test]
+    fn family_remove_roster_merge_keeps_removal_against_stale_active() {
+        use ed25519_dalek::SigningKey;
+        let node = SigningKey::from_bytes(&[0xE4; 32]);
+        let node_pk = node.verifying_key().to_bytes();
+        let state = empty_state();
+        let founder = group_test_member(&state, "Founder");
+        let victim = group_test_member(&state, "Victim");
+        {
+            let store = state.store.lock().unwrap();
+            store
+                .member_role_set(
+                    &founder.member_pk,
+                    crate::store::HouseholdMemberRole::Founder,
+                    None,
+                    now_epoch(),
+                )
+                .unwrap();
+        }
+        // Stale snapshot taken while the victim was still active.
+        let stale = {
+            let store = state.store.lock().unwrap();
+            crate::sync::roster_snapshot_response_json(&store, &node_pk, &node, now_epoch()).unwrap()
+        };
+        let resp = handle_request(
+            &state,
+            &signed_json(
+                &founder,
+                "POST",
+                "/family/remove",
+                json!({ "member_pubkey": hex_encode(&victim.member_pk) }),
+            ),
+        );
+        assert_eq!(resp.status, 200);
+        let removed_snapshot = {
+            let store = state.store.lock().unwrap();
+            crate::sync::roster_snapshot_response_json(&store, &node_pk, &node, now_epoch()).unwrap()
+        };
+        let victim_json = removed_snapshot["users"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|u| u["pubkey"].as_str() == Some(&hex_encode(&victim.member_pk)))
+            .unwrap();
+        assert_eq!(victim_json["is_active"], false);
+        assert!(victim_json["removed_at"].as_u64().unwrap() > 0);
+        assert_eq!(victim_json["removed_by"], hex_encode(&founder.member_pk));
+
+        let peer = Store::open_in_memory().unwrap();
+        peer.init_schema().unwrap();
+        peer.user_register_with_role(
+            &founder.member_pk,
+            "Founder",
+            crate::store::HouseholdMemberRole::Founder,
+        )
+        .unwrap();
+        peer.gossip_peers_add_or_update("peer-a", 9000, 9443, None).unwrap();
+        peer.node_trust_add(&node_pk, Some("peer-a"), "seed").unwrap();
+        // Removal replicates to the peer...
+        crate::sync::apply_peer_roster_snapshot(&peer, &removed_snapshot).unwrap();
+        assert!(!peer.user_exists(&victim.member_pk));
+        assert!(peer.member_removal_get(&victim.member_pk).unwrap().is_some());
+        // ...and a stale active roster never resurrects them.
+        crate::sync::apply_peer_roster_snapshot(&peer, &stale).unwrap();
+        assert!(!peer.user_exists(&victim.member_pk));
+        assert!(peer.member_removal_get(&victim.member_pk).unwrap().is_some());
+        assert!(!peer
+            .device_is_trusted(&victim.member_pk, &victim.device_pk, now_epoch())
+            .unwrap());
     }
 
     #[test]

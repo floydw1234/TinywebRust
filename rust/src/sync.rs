@@ -522,6 +522,8 @@ fn roster_user_json(u: &crate::store::RosterUserRow) -> serde_json::Value {
         "created_at": u.created_at,
         "updated_at": u.updated_at,
         "is_fledgling": u.is_fledgling,
+        "removed_at": u.removed_at,
+        "removed_by": u.removed_by.map(|k| hex_encode(&k)),
     });
     if let Some(sponsor) = u.fledgling_sponsor_member_pubkey {
         obj["fledgling_sponsor_member_pubkey"] = serde_json::json!(hex_encode(&sponsor));
@@ -656,15 +658,22 @@ fn parse_roster_users(value: &serde_json::Value) -> Option<Vec<crate::store::Ros
             } else {
                 crate::store::HouseholdMemberRole::User
             });
+        let removed_at = entry.get("removed_at").and_then(|v| v.as_u64());
+        let removed_by = entry
+            .get("removed_by")
+            .and_then(|v| v.as_str())
+            .and_then(hex_decode_32);
         out.push(crate::store::RosterUserRow {
             pubkey: entry.get("pubkey")?.as_str().and_then(hex_decode_32)?,
             username: entry.get("username")?.as_str()?.to_string(),
-            is_active: entry.get("is_active")?.as_bool()?,
+            is_active: entry.get("is_active")?.as_bool()? && removed_at.is_none(),
             created_at: entry.get("created_at")?.as_u64()?,
             updated_at: entry.get("updated_at")?.as_u64()?,
             is_fledgling,
             fledgling_sponsor_member_pubkey: fledgling_sponsor,
             role,
+            removed_at,
+            removed_by,
         });
     }
     Some(out)
