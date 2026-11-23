@@ -610,8 +610,7 @@ impl Response {
         }
     }
     fn json_error(status: u16, error: &str) -> Self {
-        // The exact literal shape the C handlers reply with.
-        Response::json(status, format!("{{\"error\":\"{error}\"}}"))
+        Response::json(status, json!({ "error": error }).to_string())
     }
     fn plain(status: u16, body: &str) -> Self {
         Response {
