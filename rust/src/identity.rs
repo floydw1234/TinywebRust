@@ -341,6 +341,46 @@ pub fn enrollment_approval_digest(
     hasher.finalize().into()
 }
 
+/// Domain separator for the v2 enrollment-approval signing digest.
+pub const ENROLL_APPROVAL_DOMAIN_V2: &[u8] = b"TWENROLLAPPROVE2\0";
+
+/// Role byte for plain `user` in the v2 approval digest.
+pub const ENROLL_ROLE_BYTE_USER: u8 = 0;
+/// Role byte for `super_user` in the v2 approval digest.
+pub const ENROLL_ROLE_BYTE_SUPER_USER: u8 = 1;
+/// Role byte for `fledgling` in the v2 approval digest.
+pub const ENROLL_ROLE_BYTE_FLEDGLING: u8 = 2;
+
+/// Signing digest for a v2 enrollment approval:
+/// `SHA256("TWENROLLAPPROVE2\0" || member_pubkey (32) ||
+/// device_pubkey (32) || cert_hash (32) || timestamp (u64 LE, 8) ||
+/// role_byte (1) || sponsor_or_zero (32))`.
+///
+/// `role_byte` is [`ENROLL_ROLE_BYTE_USER`] (0),
+/// [`ENROLL_ROLE_BYTE_SUPER_USER`] (1), or
+/// [`ENROLL_ROLE_BYTE_FLEDGLING`] (2). `sponsor_or_zero` is the
+/// fledgling sponsor member pubkey when `role_byte` is fledgling,
+/// and 32 zero bytes otherwise. Unlike the v1 digest, the role and
+/// sponsor the member is enrolled with are signed by the approver.
+pub fn enrollment_approval_digest_v2(
+    member_pubkey: &[u8; SIGN_PUBKEY_SIZE],
+    device_pubkey: &[u8; SIGN_PUBKEY_SIZE],
+    cert_hash: &[u8; 32],
+    timestamp: u64,
+    role_byte: u8,
+    sponsor_or_zero: &[u8; 32],
+) -> [u8; 32] {
+    let mut hasher = Sha256::new();
+    hasher.update(ENROLL_APPROVAL_DOMAIN_V2);
+    hasher.update(member_pubkey);
+    hasher.update(device_pubkey);
+    hasher.update(cert_hash);
+    hasher.update(timestamp.to_le_bytes());
+    hasher.update([role_byte]);
+    hasher.update(sponsor_or_zero);
+    hasher.finalize().into()
+}
+
 /// Domain separator for the presence-proof signing digest.
 pub const PRESENCE_DOMAIN: &[u8] = b"TWPRESENCE\0";
 
@@ -413,6 +453,41 @@ pub fn verify_enrollment_approval(
         Err(e) => {
             eprintln!(
                 "identity: rejected enrollment approval signer={} member={} device={}: {e}",
+                hex(signer_pubkey),
+                hex(member_pubkey),
+                hex(device_pubkey)
+            );
+            Err(e)
+        }
+    }
+}
+
+/// Verify a v2 enrollment approval signed over
+/// [`enrollment_approval_digest_v2`]. Every rejection is logged.
+#[allow(clippy::too_many_arguments)]
+pub fn verify_enrollment_approval_v2(
+    signer_pubkey: &[u8; SIGN_PUBKEY_SIZE],
+    member_pubkey: &[u8; SIGN_PUBKEY_SIZE],
+    device_pubkey: &[u8; SIGN_PUBKEY_SIZE],
+    cert_hash: &[u8; 32],
+    timestamp: u64,
+    role_byte: u8,
+    sponsor_or_zero: &[u8; 32],
+    signature: &[u8],
+) -> Result<()> {
+    let digest = enrollment_approval_digest_v2(
+        member_pubkey,
+        device_pubkey,
+        cert_hash,
+        timestamp,
+        role_byte,
+        sponsor_or_zero,
+    );
+    match verify_signature(signer_pubkey, &digest, signature) {
+        Ok(()) => Ok(()),
+        Err(e) => {
+            eprintln!(
+                "identity: rejected v2 enrollment approval signer={} member={} device={} role_byte={role_byte}: {e}",
                 hex(signer_pubkey),
                 hex(member_pubkey),
                 hex(device_pubkey)
@@ -656,5 +731,113 @@ mod tests {
             digest,
             device_certificate_digest(&member_pubkey, &device_pubkey, "phone", NOW, 0)
         );
+    }
+
+    #[test]
+    fn enrollment_approval_v2_known_answer_and_role_binding() {
+        let member_pk = [0x11u8; 32];
+        let device_pk = [0x22u8; 32];
+        let cert_hash = [0x33u8; 32];
+        let sponsor = [0x44u8; 32];
+        let zero = [0u8; 32];
+        // Known answer built byte-by-byte from the documented layout.
+        let mut hasher = Sha256::new();
+        hasher.update(b"TWENROLLAPPROVE2\0");
+        hasher.update(member_pk);
+        hasher.update(device_pk);
+        hasher.update(cert_hash);
+        hasher.update(NOW.to_le_bytes());
+        hasher.update([ENROLL_ROLE_BYTE_FLEDGLING]);
+        hasher.update(sponsor);
+        let expected: [u8; 32] = hasher.finalize().into();
+        assert_eq!(
+            enrollment_approval_digest_v2(
+                &member_pk,
+                &device_pk,
+                &cert_hash,
+                NOW,
+                ENROLL_ROLE_BYTE_FLEDGLING,
+                &sponsor
+            ),
+            expected
+        );
+        // Role and sponsor are bound: changing either changes the digest.
+        assert_ne!(
+            expected,
+            enrollment_approval_digest_v2(
+                &member_pk,
+                &device_pk,
+                &cert_hash,
+                NOW,
+                ENROLL_ROLE_BYTE_USER,
+                &zero
+            )
+        );
+        assert_ne!(
+            expected,
+            enrollment_approval_digest_v2(
+                &member_pk,
+                &device_pk,
+                &cert_hash,
+                NOW,
+                ENROLL_ROLE_BYTE_FLEDGLING,
+                &zero
+            )
+        );
+        // v2 is domain-separated from v1.
+        assert_ne!(
+            enrollment_approval_digest_v2(
+                &member_pk,
+                &device_pk,
+                &cert_hash,
+                NOW,
+                ENROLL_ROLE_BYTE_USER,
+                &zero
+            ),
+            enrollment_approval_digest(&member_pk, &device_pk, &cert_hash, NOW)
+        );
+    }
+
+    #[test]
+    fn enrollment_approval_v2_verify_rejects_role_tamper() {
+        use ed25519_dalek::Signer;
+        let signing = SigningKey::from_bytes(&[5u8; 32]);
+        let signer_pk = signing.verifying_key().to_bytes();
+        let member_pk = [0x11u8; 32];
+        let device_pk = [0x22u8; 32];
+        let cert_hash = [0x33u8; 32];
+        let zero = [0u8; 32];
+        let digest = enrollment_approval_digest_v2(
+            &member_pk,
+            &device_pk,
+            &cert_hash,
+            NOW,
+            ENROLL_ROLE_BYTE_USER,
+            &zero,
+        );
+        let signature = signing.sign(&digest).to_bytes();
+        verify_enrollment_approval_v2(
+            &signer_pk,
+            &member_pk,
+            &device_pk,
+            &cert_hash,
+            NOW,
+            ENROLL_ROLE_BYTE_USER,
+            &zero,
+            &signature,
+        )
+        .expect("v2 user approval verifies");
+        // The same signature presented as a super_user approval fails.
+        assert!(verify_enrollment_approval_v2(
+            &signer_pk,
+            &member_pk,
+            &device_pk,
+            &cert_hash,
+            NOW,
+            ENROLL_ROLE_BYTE_SUPER_USER,
+            &zero,
+            &signature,
+        )
+        .is_err());
     }
 }

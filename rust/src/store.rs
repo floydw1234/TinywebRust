@@ -4511,6 +4511,31 @@ impl Store {
         }
     }
 
+    /// Count still-pending pairings (for enrollment begin caps).
+    pub fn pairing_pending_count(&self) -> Result<usize> {
+        self.pairings_init()?;
+        let count: i64 = self.conn.query_row(
+            "SELECT COUNT(*) FROM pairing_codes WHERE status = 'pending'",
+            [],
+            |row| row.get(0),
+        )?;
+        Ok(count as usize)
+    }
+
+    /// Count still-pending pairings for one joining member.
+    pub fn pairing_pending_count_for_member(
+        &self,
+        member_pubkey: &[u8; PUBKEY_SIZE],
+    ) -> Result<usize> {
+        self.pairings_init()?;
+        let count: i64 = self.conn.query_row(
+            "SELECT COUNT(*) FROM pairing_codes WHERE status = 'pending' AND member_pubkey = ?",
+            params![&member_pubkey[..]],
+            |row| row.get(0),
+        )?;
+        Ok(count as usize)
+    }
+
     /// All still-pending pairings, oldest first. Expiry is not
     /// applied here: the caller marks a pairing expired when it
     /// notices it past `expires_at` (as `pairing_get` callers do).
@@ -4814,12 +4839,36 @@ impl Store {
         Ok(())
     }
 
+    /// Like [`Self::pairing_complete`], but also consumes the live
+    /// presence challenge and updates pairing fledgling markers in
+    /// the same transaction (parent approve path).
+    pub fn pairing_complete_with_presence(
+        &self,
+        code_hash: &[u8; 32],
+        approval: &PairingApproval,
+        enroll_role: EnrollMemberRole,
+        now: u64,
+    ) -> Result<PairingCompleteOutcome> {
+        self.pairing_complete_inner(code_hash, approval, enroll_role, now, true)
+    }
+
     pub fn pairing_complete(
         &self,
         code_hash: &[u8; 32],
         approval: &PairingApproval,
         enroll_role: EnrollMemberRole,
         now: u64,
+    ) -> Result<PairingCompleteOutcome> {
+        self.pairing_complete_inner(code_hash, approval, enroll_role, now, false)
+    }
+
+    fn pairing_complete_inner(
+        &self,
+        code_hash: &[u8; 32],
+        approval: &PairingApproval,
+        enroll_role: EnrollMemberRole,
+        now: u64,
+        consume_presence: bool,
     ) -> Result<PairingCompleteOutcome> {
         self.pairings_init()?;
         self.enrollments_init()?;
@@ -4853,7 +4902,28 @@ impl Store {
         let sponsor = enroll_role.fledgling_sponsor_member_pubkey;
         let is_fledgling = role == HouseholdMemberRole::Fledgling;
         let tx = self.conn.unchecked_transaction()?;
+        if consume_presence {
+            self.presence_challenges_init()?;
+            let changed = tx.execute(
+                "UPDATE presence_challenges SET status='used', used_at = ? WHERE code_hash = ? AND status = 'pending'",
+                params![now as i64, &code_hash[..]],
+            )?;
+            if changed == 0 {
+                return Err(invalid(
+                    "presence challenge not available at enrollment completion",
+                ));
+            }
+        }
+        let pairing_fledgling = if is_fledgling { 1i64 } else { 0i64 };
         tx.execute(
+            "UPDATE pairing_codes SET is_fledgling = ?, fledgling_sponsor_member_pubkey = ? WHERE code_hash = ?",
+            params![
+                pairing_fledgling,
+                sponsor.as_ref().map(|k| &k[..]),
+                &code_hash[..],
+            ],
+        )?;
+        let created = tx.execute(
             "INSERT INTO users (pubkey, username, is_active, is_fledgling, fledgling_sponsor_pubkey, role) VALUES (?, ?, 1, ?, ?, ?) ON CONFLICT(pubkey) DO NOTHING",
             params![
                 hex_encode_pubkey(&record.member_pubkey),
@@ -4863,16 +4933,21 @@ impl Store {
                 role.as_str(),
             ],
         )?;
-        tx.execute(
-            "UPDATE users SET is_fledgling = ?, fledgling_sponsor_pubkey = ?, role = ?, updated_at = ? WHERE pubkey = ?",
-            params![
-                if is_fledgling { 1i64 } else { 0i64 },
-                sponsor.as_ref().map(hex_encode_pubkey),
-                role.as_str(),
-                now as i64,
-                hex_encode_pubkey(&record.member_pubkey),
-            ],
-        )?;
+        // Only a newly created user takes the approved role/fledgling
+        // columns. An existing member adding another device keeps
+        // their current role, sponsor, and fledgling flag (H1).
+        if created > 0 {
+            tx.execute(
+                "UPDATE users SET is_fledgling = ?, fledgling_sponsor_pubkey = ?, role = ?, updated_at = ? WHERE pubkey = ?",
+                params![
+                    if is_fledgling { 1i64 } else { 0i64 },
+                    sponsor.as_ref().map(hex_encode_pubkey),
+                    role.as_str(),
+                    now as i64,
+                    hex_encode_pubkey(&record.member_pubkey),
+                ],
+            )?;
+        }
         insert_device_row(&tx, &cert, &record.cert, &record.cert_hash, now)?;
         insert_enrollment_row(
             &tx,
@@ -4910,6 +4985,60 @@ impl Store {
     pub fn enrollment_insert(&self, record: &EnrollmentRecord) -> Result<i64> {
         self.enrollments_init()?;
         insert_enrollment_row(&self.conn, record)
+    }
+
+    /// Atomic founder setup for `POST /setup/founder`: user, device,
+    /// recovery approver, and enrollment audit row commit together.
+    pub fn founder_setup_from_request(
+        &self,
+        member_pubkey: &[u8; PUBKEY_SIZE],
+        display_name: &str,
+        cert: &DeviceCertificate,
+        cert_bytes: &[u8],
+        cert_hash: &[u8; 32],
+        recovery_pubkey: &[u8; PUBKEY_SIZE],
+        now: u64,
+    ) -> Result<()> {
+        self.users_member_role_init()?;
+        self.devices_init()?;
+        self.recovery_approvers_init()?;
+        self.enrollments_init()?;
+        let tx = self.conn.unchecked_transaction()?;
+        tx.execute(
+            "INSERT INTO users (pubkey, username, is_active, role) VALUES (?, ?, 1, ?)",
+            params![
+                hex_encode_pubkey(member_pubkey),
+                display_name,
+                HouseholdMemberRole::Founder.as_str(),
+            ],
+        )?;
+        insert_device_row(&tx, cert, cert_bytes, cert_hash, now)?;
+        tx.execute(
+            "INSERT INTO recovery_approvers (recovery_pubkey, label, created_at) VALUES (?, ?, ?)",
+            params![&recovery_pubkey[..], "backup card", now as i64],
+        )?;
+        let device_pubkey: [u8; PUBKEY_SIZE] = cert
+            .device_pubkey
+            .as_slice()
+            .try_into()
+            .map_err(|_| invalid("device certificate device_pubkey length invalid"))?;
+        insert_enrollment_row(
+            &tx,
+            &EnrollmentRecord {
+                id: 0,
+                member_pubkey: *member_pubkey,
+                device_pubkey,
+                cert_hash: *cert_hash,
+                approver_kind: "founder".to_string(),
+                approver_member_pubkey: None,
+                approver_device_pubkey: None,
+                approval_signature: Vec::new(),
+                approval_timestamp: now,
+                created_at: now,
+            },
+        )?;
+        tx.commit()?;
+        Ok(())
     }
 
     /// All enrollment records for a member, oldest first (the
@@ -10282,6 +10411,48 @@ mod tests {
             PairingCompleteOutcome::AlreadyUsed
         );
         assert_eq!(store.enrollments_for_member(&member_pk).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn pairing_complete_second_device_keeps_existing_role() {
+        const NOW: u64 = 1_700_000_000;
+        let store = test_store();
+        let (_member, cert, member_pk, _device_pk) = member_with_cert("phone", NOW);
+        let hash_a = [0xD5; 32];
+        store
+            .pairing_create(&hash_a, &cert, "Admin", NOW, NOW + 600, None, false, None)
+            .unwrap();
+        let admin_role = EnrollMemberRole {
+            role: HouseholdMemberRole::SuperUser,
+            fledgling_sponsor_member_pubkey: None,
+        };
+        assert_eq!(
+            store
+                .pairing_complete(&hash_a, &parent_approval(), admin_role, NOW + 1)
+                .unwrap(),
+            PairingCompleteOutcome::Completed
+        );
+        assert_eq!(
+            store.member_role_get(&member_pk).unwrap(),
+            HouseholdMemberRole::SuperUser
+        );
+        // Second device for the same member, approved with the
+        // default plain-user role: the existing role must survive.
+        let hash_b = [0xD6; 32];
+        store
+            .pairing_create(&hash_b, &cert, "Admin", NOW + 2, NOW + 602, None, false, None)
+            .unwrap();
+        assert_eq!(
+            store
+                .pairing_complete(&hash_b, &parent_approval(), default_enroll_role(), NOW + 3)
+                .unwrap(),
+            PairingCompleteOutcome::Completed
+        );
+        assert_eq!(
+            store.member_role_get(&member_pk).unwrap(),
+            HouseholdMemberRole::SuperUser,
+            "second-device enrollment must not demote an existing member"
+        );
     }
 
     #[test]
