@@ -1599,10 +1599,51 @@ impl Store {
     /// `location_store_init` + `gossip_peers_init`, the combination
     /// the C test harness sets up). Idempotent.
     pub fn init_schema(&self) -> Result<()> {
+        // Every table the code uses, idempotently (all DDL is
+        // IF NOT EXISTS / duplicate-tolerant), so opening any
+        // existing database vintage — e.g. a Pi DB with no
+        // household_config — self-heals at startup instead of
+        // failing later with "no such table". Startup (main)
+        // calls this on both paths; it also stamps schema_version.
         self.gossip_store_init()?;
         self.message_store_init()?;
         self.location_store_init()?;
         self.gossip_peers_init()?;
+        self.node_trust_init()?;
+        self.box_pair_init()?;
+        self.devices_init()?;
+        self.pairings_init()?;
+        self.household_settings_init()?;
+        self.users_fledgling_columns_init()?;
+        self.enrollments_init()?;
+        self.recovery_approvers_init()?;
+        self.presence_challenges_init()?;
+        self.stream_tokens_init()?;
+        self.push_tokens_init()?;
+        self.call_stats_init()?;
+        self.message_sessions_init()?;
+        self.sessions_init()?;
+        self.groups_init()?;
+        self.events_init()?;
+        self.reactions_init()?;
+        self.locations_init()?;
+        self.blobs_init()?;
+        self.watch_init()?;
+        self.call_signals_init()?;
+        self.missed_notes_init()?;
+        self.games_init()?;
+        self.photo_comments_init()?;
+        self.house_announcements_init()?;
+        self.event_rsvps_init()?;
+        self.chores_init()?;
+        self.lobby_init()?;
+        self.tv_init()?;
+        self.household_config_init()?;
+        // nodes table (schema v2) — part of gossip DDL on fresh DBs
+        // but ensure it exists on migrated ones too.
+        self.conn.execute_batch(CREATE_NODES)?;
+        self.conn.execute_batch(CREATE_IDX_NODES_ID)?;
+        self.schema_set_version(CURRENT_SCHEMA_VERSION)?;
         Ok(())
     }
 
@@ -2359,12 +2400,20 @@ impl Store {
         Ok(())
     }
 
-    /// `schema_migrate`. Faithful to C, including its quirk that a
-    /// 0 -> 2 request stops at version 1.
+    /// `schema_migrate`: chain 0 -> 1 -> 2 (a 0 -> 2 request now
+    /// reaches 2, unlike the C quirk that stopped at 1). Startup
+    /// follows migration with `init_schema`, which creates any
+    /// table the stepwise lists omit (recipients, nodes, ...).
     pub fn schema_migrate(&self, from_version: i32, to_version: i32) -> Result<()> {
+        if from_version == to_version && (0..=CURRENT_SCHEMA_VERSION).contains(&from_version) {
+            return Ok(());
+        }
         if from_version == 0 && to_version >= 1 {
             self.exec_all(MIGRATE_0_TO_1)?;
             self.schema_set_version(1)?;
+            if to_version >= 2 {
+                return self.schema_migrate(1, to_version);
+            }
             return Ok(());
         }
         if from_version == 1 && to_version >= 2 {
@@ -9311,8 +9360,8 @@ mod tests {
         ] {
             assert!(table_exists(&store, table), "missing table {table}");
         }
-        // Schema versioning: starts at 0, set/check round-trips.
-        assert_eq!(store.schema_check_version().unwrap(), 0);
+        // Schema versioning: init_schema stamps the current version.
+        assert_eq!(store.schema_check_version().unwrap(), CURRENT_SCHEMA_VERSION);
         store.schema_set_version(CURRENT_SCHEMA_VERSION).unwrap();
         assert_eq!(store.schema_check_version().unwrap(), 2);
 
@@ -9325,6 +9374,43 @@ mod tests {
         assert_eq!(fresh.schema_check_version().unwrap(), 2);
         assert!(table_exists(&fresh, "nodes"));
         assert!(fresh.schema_migrate(2, 3).is_err());
+        // A direct 0 -> 2 request chains through 1.
+        let direct = Store::open_in_memory().unwrap();
+        direct.schema_migrate(0, CURRENT_SCHEMA_VERSION).unwrap();
+        assert_eq!(direct.schema_check_version().unwrap(), 2);
+    }
+
+    #[test]
+    fn old_shaped_db_self_heals_on_init_schema() {
+        // Minimal old-shaped DB: a `users` table with none of the
+        // later columns, and no household_config / nodes / etc.
+        let store = Store::open_in_memory().unwrap();
+        store
+            .connection()
+            .execute_batch(
+                "CREATE TABLE users (id INTEGER PRIMARY KEY AUTOINCREMENT, pubkey TEXT NOT NULL UNIQUE, username TEXT NOT NULL, is_active INTEGER DEFAULT 1, created_at INTEGER NOT NULL DEFAULT 0, updated_at INTEGER NOT NULL DEFAULT 0);\
+                 INSERT INTO users (pubkey, username, is_active) VALUES ('aa', 'Old', 1);",
+            )
+            .unwrap();
+        assert!(!table_exists(&store, "household_config"));
+        store.init_schema().unwrap();
+        store.init_schema().unwrap(); // idempotent
+        assert!(table_exists(&store, "household_config"));
+        assert!(table_exists(&store, "nodes"));
+        assert!(table_exists(&store, "box_pair_requests"));
+        assert!(table_exists(&store, "devices"));
+        assert_eq!(store.schema_check_version().unwrap(), CURRENT_SCHEMA_VERSION);
+        // Accessors that hard-failed with "no such table" on the Pi.
+        let apps = store.household_enabled_apps().unwrap();
+        assert!(!apps.is_empty());
+        store
+            .household_set_enabled_apps(&apps, &[0xAA; 32], 100)
+            .unwrap();
+        assert_eq!(store.household_enabled_apps().unwrap(), apps);
+        assert_eq!(store.user_count().unwrap(), 1);
+        assert!(store.nodes_get_by_id("nope").unwrap().is_none());
+        let digests = store.gossip_store_envelope_digests().unwrap();
+        assert!(digests.is_empty());
     }
 
     #[test]
@@ -10366,11 +10452,13 @@ mod tests {
     fn pairing_on_pre_invite_schema_migrates_and_defaults_to_none() {
         const NOW: u64 = 1_700_000_000;
         let store = test_store();
-        // Simulate a database created before invite_id existed.
+        // Simulate a database created before invite_id existed
+        // (init_schema already created the current table, so drop
+        // it and recreate the old shape).
         store
             .connection()
             .execute_batch(
-                "CREATE TABLE pairing_codes ( code_hash BLOB PRIMARY KEY, member_pubkey BLOB NOT NULL, device_pubkey BLOB NOT NULL, display_name TEXT NOT NULL DEFAULT '', cert BLOB NOT NULL, cert_hash BLOB NOT NULL, status TEXT NOT NULL DEFAULT 'pending', created_at INTEGER NOT NULL, expires_at INTEGER NOT NULL, used_at INTEGER);",
+                "DROP TABLE pairing_codes; CREATE TABLE pairing_codes ( code_hash BLOB PRIMARY KEY, member_pubkey BLOB NOT NULL, device_pubkey BLOB NOT NULL, display_name TEXT NOT NULL DEFAULT '', cert BLOB NOT NULL, cert_hash BLOB NOT NULL, status TEXT NOT NULL DEFAULT 'pending', created_at INTEGER NOT NULL, expires_at INTEGER NOT NULL, used_at INTEGER);",
             )
             .unwrap();
         let (_member, cert, _member_pk, _device_pk) = member_with_cert("phone", NOW);
