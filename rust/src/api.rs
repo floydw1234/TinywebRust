@@ -5343,6 +5343,9 @@ fn stream_token_member(
     if record.blob_id != blob_id[..] {
         return None;
     }
+    if !store.user_exists(&record.member_pubkey) || !is_enrolled(&store, &record.member_pubkey) {
+        return None;
+    }
     Some(record.member_pubkey)
 }
 
