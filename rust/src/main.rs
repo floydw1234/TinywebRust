@@ -978,6 +978,7 @@ fn run() -> i32 {
             String::new()
         },
         config.api_port,
+        config.gossip_port,
         keystore::keystore_get_public_key().ok(),
     )
     .with_tls_cert_sha256(Some(tls_identity.cert_sha256.clone()));

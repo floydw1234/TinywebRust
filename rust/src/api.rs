@@ -1030,6 +1030,8 @@ pub struct ApiState {
     pub node_address: String,
     /// This box's HTTP API port (same).
     pub node_api_port: u16,
+    /// This box's gossip UDP port (`GET /sync/pair/status` peer info).
+    pub node_gossip_port: u16,
     /// This box's node Ed25519 public key (pair-status peer info).
     pub node_pubkey: Option<[u8; PUBKEY_SIZE]>,
     /// Short-lived replay cache for TWREQUEST-authenticated HTTP.
@@ -1055,6 +1057,7 @@ impl ApiState {
             turn_service: None,
             node_address: String::new(),
             node_api_port: 0,
+            node_gossip_port: 0,
             node_pubkey: None,
             request_replay_cache: Arc::new(RequestReplayCache::new()),
             tls_cert_sha256: None,
@@ -1078,6 +1081,7 @@ impl ApiState {
             turn_service: None,
             node_address: String::new(),
             node_api_port: 0,
+            node_gossip_port: 0,
             node_pubkey: None,
             request_replay_cache: Arc::new(RequestReplayCache::new()),
             tls_cert_sha256: None,
@@ -1103,10 +1107,12 @@ impl ApiState {
         mut self,
         address: String,
         api_port: u16,
+        gossip_port: u16,
         node_pubkey: Option<[u8; PUBKEY_SIZE]>,
     ) -> Self {
         self.node_address = address;
         self.node_api_port = api_port;
+        self.node_gossip_port = gossip_port;
         self.node_pubkey = node_pubkey;
         self
     }
@@ -6139,15 +6145,24 @@ fn handle_sync_pair_request(state: &ApiState, request: &Request) -> Response {
     };
     match result {
         Ok(id) => {
+            let status = {
+                let store = state.store.lock().unwrap();
+                store
+                    .box_pair_get_by_id(id)
+                    .ok()
+                    .flatten()
+                    .map(|r| r.status)
+                    .unwrap_or_else(|| "pending".to_string())
+            };
             sync_pair_info(&format!(
-                "request id={id} node={} address={address}",
+                "request id={id} node={} address={address} status={status}",
                 enroll_key_prefix(&body_pubkey)
             ));
             Response::json(
                 200,
                 json!({
                     "request_id": id,
-                    "status": "pending",
+                    "status": status,
                     "tls_cert_sha256": tls_pin_field(state),
                 })
                 .to_string(),
@@ -6300,6 +6315,7 @@ fn handle_sync_pair_status(state: &ApiState, request: &Request) -> Response {
                     "node_pubkey": hex_encode(&home_pubkey),
                     "address": address,
                     "api_port": state.node_api_port,
+                    "gossip_port": state.node_gossip_port,
                     "tls_cert_sha256": tls_pin_field(state),
                 });
             }
@@ -6339,7 +6355,13 @@ fn handle_sync_roster(state: &ApiState, request: &Request) -> Response {
         crate::sync::roster_snapshot_response_json(&store, &pubkey, &signing_key, issued_at)
     };
     match snapshot {
-        Ok(body) => Response::json(200, body.to_string()),
+        Ok(body) => match serde_json::to_vec(&body) {
+            Ok(wire) => Response::json(
+                200,
+                String::from_utf8(wire).unwrap_or_else(|_| body.to_string()),
+            ),
+            Err(_) => Response::json_error(500, "Store error"),
+        },
         Err(_) => Response::json_error(500, "Store error"),
     }
 }
@@ -6418,7 +6440,11 @@ fn handle_sync_blob_fingerprint(state: &ApiState, request: &Request) -> Response
     let blobs = crate::sync::DirBlobStore {
         dir: state.blob_dir.clone(),
     };
-    match blobs.ids() {
+    let ids = {
+        let store = state.store.lock().unwrap();
+        crate::sync::servable_blob_ids(&store, &blobs)
+    };
+    match ids {
         Ok(ids) => Response::json(
             200,
             crate::sync::blob_fingerprint_response_json(&crate::sync::blob_fingerprint(&ids))
@@ -6436,7 +6462,11 @@ fn handle_sync_blob_ids(state: &ApiState, request: &Request) -> Response {
     let blobs = crate::sync::DirBlobStore {
         dir: state.blob_dir.clone(),
     };
-    match blobs.ids() {
+    let ids = {
+        let store = state.store.lock().unwrap();
+        crate::sync::servable_blob_ids(&store, &blobs)
+    };
+    match ids {
         Ok(ids) => Response::json(
             200,
             crate::sync::blob_ids_response_json(&ids).to_string(),
@@ -6531,10 +6561,20 @@ fn handle_sync_digests(state: &ApiState, request: &Request) -> Response {
         store.gossip_store_envelope_digests()
     };
     match digests {
-        Ok(digests) => Response::json(
-            200,
-            crate::sync::digests_response_json(&digests).to_string(),
-        ),
+        Ok(mut digests) => {
+            if digests.len() > crate::sync::SYNC_DIGESTS_MAX {
+                eprintln!(
+                    "sync digests: capping response at {} (store holds {})",
+                    crate::sync::SYNC_DIGESTS_MAX,
+                    digests.len()
+                );
+                digests.truncate(crate::sync::SYNC_DIGESTS_MAX);
+            }
+            Response::json(
+                200,
+                crate::sync::digests_response_json(&digests).to_string(),
+            )
+        }
         Err(_) => Response::json_error(500, "Store error"),
     }
 }
@@ -11598,6 +11638,9 @@ mod tests {
             let store = state.store.lock().unwrap();
             store.user_register(&member_pk, name).unwrap();
             store.device_add(&cert, now).unwrap();
+            if store.member_role_founders_pubkey().unwrap().is_none() {
+                store.users_member_role_migrate().unwrap();
+            }
         }
         GroupTestMember {
             ks,
@@ -14202,6 +14245,7 @@ mod tests {
         let state = empty_state().with_node_identity(
             "home-box".to_string(),
             8000,
+            9000,
             Some(home_pk),
         );
         let parent = group_test_member(&state, "Parent");
@@ -14754,7 +14798,7 @@ mod tests {
         (
             empty_state()
                 .with_turn_service(Some(service))
-                .with_node_identity("home.box".to_string(), 8000, None),
+                .with_node_identity("home.box".to_string(), 8000, 9000, None),
             fetcher,
         )
     }
@@ -15700,7 +15744,7 @@ mod tests {
         let kid = group_test_member(&state, "Kid");
         let _ = kid;
         { let s = state.store.lock().unwrap(); s.monitoring_set(true, &founder.member_pk, 1_800_000_100).unwrap(); }
-        let snapshot = { let s = state.store.lock().unwrap(); crate::sync::roster_snapshot_response_json(&s, &node_pk, &node, 1_800_000_110).unwrap() };
+        let snapshot = { let s = state.store.lock().unwrap(); crate::sync::roster_snapshot_response_json(&s, &node_pk, &node, now_epoch()).unwrap() };
         assert_eq!(snapshot["monitoring"]["enabled"], true);
         assert_eq!(snapshot["monitoring"]["set_by"], hex_encode(&founder.member_pk));
         let peer = Store::open_in_memory().unwrap();
@@ -15751,7 +15795,7 @@ mod tests {
         }
         let snapshot = {
             let store = state.store.lock().unwrap();
-            crate::sync::roster_snapshot_response_json(&store, &node_pk, &node, 1_800_000_020)
+            crate::sync::roster_snapshot_response_json(&store, &node_pk, &node, now_epoch())
                 .unwrap()
         };
         assert_eq!(snapshot["version"], 2);
@@ -16268,7 +16312,7 @@ mod tests {
         let node_pk = node.verifying_key().to_bytes();
         let snapshot = {
             let store = state.store.lock().unwrap();
-            crate::sync::roster_snapshot_response_json(&store, &node_pk, &node, 1_800_000_000)
+            crate::sync::roster_snapshot_response_json(&store, &node_pk, &node, now_epoch())
                 .unwrap()
         };
         assert!(snapshot.get("parent_links").unwrap().as_array().unwrap().len() >= 1);
