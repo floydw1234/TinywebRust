@@ -254,6 +254,9 @@ mod tests {
         let cert = crate::identity::issue_device_certificate(&ks, "phone", now, 0).unwrap();
         store.user_register(&member_pk, name).unwrap();
         store.device_add(&cert, now).unwrap();
+        if store.member_role_founders_pubkey().unwrap().is_none() {
+            store.users_member_role_migrate().unwrap();
+        }
         ks
     }
 

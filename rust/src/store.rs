@@ -23,7 +23,7 @@ use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use prost::Message as _;
-use rusqlite::{params, Connection};
+use rusqlite::{params, Connection, OptionalExtension};
 use sha2::{Digest, Sha256};
 
 use crate::proto::{
@@ -437,6 +437,12 @@ pub struct RosterMergeReport {
     pub devices_updated: usize,
     pub trust_inserted: usize,
     pub trust_updated: usize,
+    /// Trust entries dropped on import (key not an active device / registered member).
+    pub trust_skipped: usize,
+    /// Device rows skipped on import (bad/expired cert, removed member, ...).
+    pub devices_skipped: usize,
+    /// Trust rows removed because a snapshot reported the device revoked.
+    pub trust_removed: usize,
     pub parent_links_inserted: usize,
     pub visibility_inserted: usize,
     pub visibility_updated: usize,
@@ -1563,15 +1569,16 @@ impl Store {
         let conn = Connection::open(path)?;
         // C: `PRAGMA journal_mode=WAL;` via sqlite3_exec, fatal on error.
         let _: String = conn.query_row("PRAGMA journal_mode=WAL;", [], |row| row.get(0))?;
+        conn.execute_batch("PRAGMA foreign_keys=ON; PRAGMA busy_timeout=5000;")?;
         Ok(Store { conn })
     }
 
     /// In-memory database, for tests. No WAL pragma (meaningless for
     /// `:memory:`, which reports mode `memory`).
     pub fn open_in_memory() -> Result<Self> {
-        Ok(Store {
-            conn: Connection::open_in_memory()?,
-        })
+        let conn = Connection::open_in_memory()?;
+        conn.execute_batch("PRAGMA foreign_keys=ON; PRAGMA busy_timeout=5000;")?;
+        Ok(Store { conn })
     }
 
     /// Borrow the raw connection (`db_get_handle`). Mainly so callers
@@ -1593,10 +1600,52 @@ impl Store {
     /// `location_store_init` + `gossip_peers_init`, the combination
     /// the C test harness sets up). Idempotent.
     pub fn init_schema(&self) -> Result<()> {
+        // Every table the code uses, idempotently (all DDL is
+        // IF NOT EXISTS / duplicate-tolerant), so opening any
+        // existing database vintage — e.g. a Pi DB with no
+        // household_config — self-heals at startup instead of
+        // failing later with "no such table". Startup (main)
+        // calls this on both paths; it also stamps schema_version.
         self.gossip_store_init()?;
         self.message_store_init()?;
         self.location_store_init()?;
         self.gossip_peers_init()?;
+        self.node_trust_init()?;
+        self.box_pair_init()?;
+        self.devices_init()?;
+        self.pairings_init()?;
+        self.household_settings_init()?;
+        self.users_fledgling_columns_init()?;
+        self.enrollments_init()?;
+        self.recovery_approvers_init()?;
+        self.presence_challenges_init()?;
+        self.stream_tokens_init()?;
+        self.push_tokens_init()?;
+        self.call_stats_init()?;
+        self.message_sessions_init()?;
+        self.sessions_init()?;
+        self.groups_init()?;
+        self.events_init()?;
+        self.reactions_init()?;
+        self.locations_init()?;
+        self.blobs_init()?;
+        self.watch_init()?;
+        self.call_signals_init()?;
+        self.missed_notes_init()?;
+        self.games_init()?;
+        self.photo_comments_init()?;
+        self.house_announcements_init()?;
+        self.event_rsvps_init()?;
+        self.chores_init()?;
+        self.lobby_init()?;
+        self.tv_init()?;
+        self.household_config_init()?;
+        // nodes table (schema v2) — part of gossip DDL on fresh DBs
+        // but ensure it exists on migrated ones too.
+        self.conn.execute_batch(CREATE_NODES)?;
+        self.conn.execute_batch(CREATE_IDX_NODES_ID)?;
+        self.users_member_role_bootstrap()?;
+        self.schema_set_version(CURRENT_SCHEMA_VERSION)?;
         Ok(())
     }
 
@@ -1701,8 +1750,7 @@ impl Store {
     }
     /// `gossip_store_save_envelope`. Header fields and the encrypted
     /// payload are stored in separate columns; keywraps go to the
-    /// recipients junction table. Invalid keywraps are skipped, as
-    /// in C. Like C, this is not wrapped in a transaction.
+    /// recipients junction table. Invalid keywraps abort the save.
     pub fn gossip_store_save_envelope(
         &self,
         envelope: &Envelope,
@@ -1732,6 +1780,7 @@ impl Store {
         } else {
             Some(&header.group_id[..])
         };
+        self.conn.execute_batch("BEGIN IMMEDIATE")?;
         self.conn.execute(
             "INSERT INTO gossip_envelopes(version, content_type, schema_version, timestamp, sender, group_id, payload_nonce, ephemeral_pubkey, encrypted_payload, signature, expires_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);",
             params![
@@ -1749,18 +1798,21 @@ impl Store {
             ],
         )?;
         let envelope_id = self.conn.last_insert_rowid();
+        let mut skipped = 0usize;
         for wrap in &envelope.keywraps {
             if wrap.recipient_pubkey.len() != PUBKEY_SIZE {
+                skipped += 1;
                 continue;
             }
             if wrap.key_nonce.len() != 24 {
+                skipped += 1;
                 continue;
             }
             if wrap.wrapped_key.is_empty() {
+                skipped += 1;
                 continue;
             }
-            // C logs and continues on recipient insert failure.
-            let _ = self.conn.execute(
+            self.conn.execute(
                 "INSERT INTO gossip_envelope_recipients(envelope_id, recipient_pubkey, key_nonce, wrapped_key) VALUES (?, ?, ?, ?);",
                 params![
                     envelope_id,
@@ -1768,8 +1820,16 @@ impl Store {
                     &wrap.key_nonce[..],
                     &wrap.wrapped_key[..]
                 ],
-            );
+            )?;
         }
+        if skipped > 0 {
+            let _ = self.conn.execute_batch("ROLLBACK");
+            eprintln!(
+                "gossip_store_save_envelope: skipped {skipped} invalid keywrap rows (envelope not stored)"
+            );
+            return Err(invalid("envelope had invalid keywrap rows"));
+        }
+        self.conn.execute_batch("COMMIT")?;
         Ok(())
     }
 
@@ -2000,26 +2060,38 @@ impl Store {
     fn gossip_store_sync_projection_seen_digests(
         &self,
     ) -> Result<std::collections::BTreeSet<[u8; 32]>> {
-        let _ = self.events_project_pending();
-        let _ = self.reactions_project_pending();
-        let _ = self.locations_project_pending();
-        let _ = self.blobs_project_pending();
-        let _ = self.watch_items_project_pending();
-        let _ = self.watch_progress_project_pending();
-        let _ = self.call_signals_project_pending();
-        let _ = self.missed_notes_project_pending();
-        let _ = self.game_records_project_pending();
-        let _ = self.game_chats_project_pending();
-        let _ = self.photo_comments_project_pending();
-        let _ = self.lobby_presence_project_pending();
-        let _ = self.lobby_signals_project_pending();
-        let _ = self.house_announcements_project_pending();
-        let _ = self.event_rsvps_project_pending();
-        let _ = self.chores_definitions_project_pending();
-        let _ = self.chores_updates_project_pending();
-        let _ = self.tv_state_project_pending();
-        let _ = self.couch_seats_project_pending();
-        let _ = self.couch_chat_project_pending();
+        let mut projection_failures = 0usize;
+        let mut run = |name: &str, f: Result<usize>| {
+            if let Err(e) = f {
+                projection_failures += 1;
+                eprintln!("sync projection {name} failed: {e:?}");
+            }
+        };
+        run("events", self.events_project_pending());
+        run("reactions", self.reactions_project_pending());
+        run("locations", self.locations_project_pending());
+        run("blobs", self.blobs_project_pending());
+        run("watch_items", self.watch_items_project_pending());
+        run("watch_progress", self.watch_progress_project_pending());
+        run("call_signals", self.call_signals_project_pending());
+        run("missed_notes", self.missed_notes_project_pending());
+        run("game_records", self.game_records_project_pending());
+        run("game_chats", self.game_chats_project_pending());
+        run("photo_comments", self.photo_comments_project_pending());
+        run("lobby_presence", self.lobby_presence_project_pending());
+        run("lobby_signals", self.lobby_signals_project_pending());
+        run("house_announcements", self.house_announcements_project_pending());
+        run("event_rsvps", self.event_rsvps_project_pending());
+        run("chores_definitions", self.chores_definitions_project_pending());
+        run("chores_updates", self.chores_updates_project_pending());
+        run("tv_state", self.tv_state_project_pending());
+        run("couch_seats", self.couch_seats_project_pending());
+        run("couch_chat", self.couch_chat_project_pending());
+        if projection_failures > 0 {
+            return Err(invalid(&format!(
+                "{projection_failures} projection passes failed; sync fingerprint unavailable"
+            )));
+        }
         let tables = [
             "events",
             "reactions",
@@ -2069,7 +2141,12 @@ impl Store {
         })?;
         let mut out = Vec::new();
         for r in rows {
-            out.push(r?);
+            match r {
+                Ok(digest) => out.push(digest),
+                Err(e) => {
+                    eprintln!("sync: skipped bad envelope_digest in {table}: {e}");
+                }
+            }
         }
         Ok(out)
     }
@@ -2353,12 +2430,20 @@ impl Store {
         Ok(())
     }
 
-    /// `schema_migrate`. Faithful to C, including its quirk that a
-    /// 0 -> 2 request stops at version 1.
+    /// `schema_migrate`: chain 0 -> 1 -> 2 (a 0 -> 2 request now
+    /// reaches 2, unlike the C quirk that stopped at 1). Startup
+    /// follows migration with `init_schema`, which creates any
+    /// table the stepwise lists omit (recipients, nodes, ...).
     pub fn schema_migrate(&self, from_version: i32, to_version: i32) -> Result<()> {
+        if from_version == to_version && (0..=CURRENT_SCHEMA_VERSION).contains(&from_version) {
+            return Ok(());
+        }
         if from_version == 0 && to_version >= 1 {
             self.exec_all(MIGRATE_0_TO_1)?;
             self.schema_set_version(1)?;
+            if to_version >= 2 {
+                return self.schema_migrate(1, to_version);
+            }
             return Ok(());
         }
         if from_version == 1 && to_version >= 2 {
@@ -3209,6 +3294,24 @@ impl Store {
         Ok(())
     }
 
+    /// Fixed source tagged on trust rows imported via roster merge.
+    /// The wire `source` is never honoured, so a peer cannot spoof
+    /// `"pairing"`. Roster-imported trust must never satisfy node auth.
+    pub const ROSTER_TRUST_SOURCE: &'static str = "roster";
+
+    /// Pairing-grade trust: granted locally by pairing approval,
+    /// explicit seeding, or legacy migration — never by roster import
+    /// or enrollment. Node-auth (box-to-box) requires this grade.
+    pub fn node_trust_is_pairing_trusted(
+        &self,
+        node_pubkey: &[u8; PUBKEY_SIZE],
+    ) -> Result<bool> {
+        let Some(entry) = self.node_trust_get(node_pubkey)? else {
+            return Ok(false);
+        };
+        Ok(matches!(entry.source.as_str(), "pairing" | "seed" | "migrated"))
+    }
+
     /// Whether `node_pubkey` is currently trusted.
     pub fn node_trust_is_trusted(&self, node_pubkey: &[u8; PUBKEY_SIZE]) -> Result<bool> {
         self.node_trust_init()?;
@@ -3301,14 +3404,20 @@ impl Store {
     /// Merge one trust row from a peer roster snapshot. Inserts
     /// when absent; when present, updates only if the remote
     /// `trusted_at` is strictly newer (merge-only, never revokes).
+    /// The wire `source` is ignored: imported rows are always tagged
+    /// [`Self::ROSTER_TRUST_SOURCE`] so they cannot satisfy node auth.
+    /// A locally pairing-grade row is never downgraded by an import.
     pub fn node_trust_merge(&self, entry: &NodeTrustEntry) -> Result<bool> {
         self.node_trust_init()?;
         if let Some(local) = self.node_trust_get(&entry.node_pubkey)? {
+            if matches!(local.source.as_str(), "pairing" | "seed" | "migrated") {
+                return Ok(false);
+            }
             if entry.trusted_at <= local.trusted_at {
                 return Ok(false);
             }
             let hostname = if entry.hostname.is_empty() {
-                local.hostname
+                local.hostname.clone()
             } else {
                 entry.hostname.clone()
             };
@@ -3316,7 +3425,7 @@ impl Store {
                 "UPDATE node_trust SET trusted_at = ?, source = ?, hostname = ? WHERE node_pubkey = ?",
                 params![
                     entry.trusted_at as i64,
-                    entry.source,
+                    Self::ROSTER_TRUST_SOURCE,
                     hostname,
                     &entry.node_pubkey[..],
                 ],
@@ -3328,7 +3437,7 @@ impl Store {
         } else {
             Some(entry.hostname.as_str())
         };
-        self.node_trust_add(&entry.node_pubkey, host, &entry.source)?;
+        self.node_trust_add(&entry.node_pubkey, host, Self::ROSTER_TRUST_SOURCE)?;
         Ok(true)
     }
 
@@ -3454,18 +3563,42 @@ impl Store {
         if req.status != "pending" {
             return Ok(false);
         }
+        self.conn.execute_batch("BEGIN IMMEDIATE")?;
         let changed = self.conn.execute(
             "UPDATE box_pair_requests SET status = 'approved', resolved_at = ? WHERE id = ? AND status = 'pending'",
             params![now as i64, id],
         )?;
         if changed == 0 {
+            let _ = self.conn.execute_batch("ROLLBACK");
             return Ok(false);
         }
-        self.node_trust_add(&req.node_pubkey, Some(&req.address), "pairing")?;
-        self.gossip_peers_add_or_update(&req.address, req.gossip_port, req.api_port, None)?;
+        self.conn.execute(
+            "INSERT INTO node_trust (node_pubkey, hostname, trusted_at, source) VALUES (?, ?, ?, ?) ON CONFLICT(node_pubkey) DO UPDATE SET hostname=COALESCE(excluded.hostname, node_trust.hostname), source=excluded.source",
+            params![
+                &req.node_pubkey[..],
+                req.address.as_str(),
+                now as i64,
+                "pairing",
+            ],
+        )?;
+        self.conn.execute(
+            "INSERT INTO gossip_peers (hostname, gossip_port, api_port, first_seen, last_seen, tags) VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT(hostname) DO UPDATE SET gossip_port=excluded.gossip_port, api_port=CASE WHEN excluded.api_port != 0 THEN excluded.api_port ELSE gossip_peers.api_port END, last_seen=excluded.last_seen, tags=excluded.tags",
+            params![
+                req.address.as_str(),
+                req.gossip_port as i64,
+                req.api_port as i64,
+                now as i64,
+                now as i64,
+                None::<&str>,
+            ],
+        )?;
         if let Some(pin) = &req.tls_cert_sha256 {
-            let _ = self.gossip_peers_tls_pin_set(&req.address, pin);
+            self.conn.execute(
+                "UPDATE gossip_peers SET tls_cert_sha256 = ? WHERE hostname = ?",
+                params![pin, req.address.as_str()],
+            )?;
         }
+        self.conn.execute_batch("COMMIT")?;
         Ok(true)
     }
 
@@ -3550,8 +3683,14 @@ impl Store {
             .map(|p| p.node_pubkey)
             .collect();
         let devices = self.roster_devices_list()?;
+        // Only active devices confer sender trust: a revoked device's
+        // stale trust row must not re-authorize it or be re-exported.
+        let active_devices: Vec<&DeviceEntry> = devices
+            .iter()
+            .filter(|d| d.status == DeviceStatus::Active)
+            .collect();
         let device_keys: std::collections::BTreeSet<[u8; PUBKEY_SIZE]> =
-            devices.iter().map(|d| d.device_pubkey).collect();
+            active_devices.iter().map(|d| d.device_pubkey).collect();
         let mut out: std::collections::BTreeMap<[u8; PUBKEY_SIZE], NodeTrustEntry> =
             std::collections::BTreeMap::new();
         for entry in self.node_trust_list()? {
@@ -3559,7 +3698,7 @@ impl Store {
                 continue;
             }
             if device_keys.contains(&entry.node_pubkey)
-                || devices
+                || active_devices
                     .iter()
                     .any(|d| d.member_pubkey == entry.node_pubkey)
             {
@@ -3648,10 +3787,25 @@ impl Store {
         revoked_at: u64,
     ) -> Result<usize> {
         self.devices_init()?;
+        // Collect the member's device keys first so their trust rows
+        // can be deleted with the revocation (H6).
+        let device_keys: Vec<[u8; PUBKEY_SIZE]> = self
+            .device_list(member_pubkey)?
+            .into_iter()
+            .map(|d| d.device_pubkey)
+            .collect();
         let changed = self.conn.execute(
             "UPDATE devices SET status='revoked', revoked_at=?, updated_at=? WHERE member_pubkey=? AND status='active'",
             params![revoked_at as i64, revoked_at as i64, &member_pubkey[..]],
         )?;
+        for key in &device_keys {
+            if self.node_trust_remove(key)? {
+                eprintln!(
+                    "store: removed node_trust for revoked device {}",
+                    hex_encode_pubkey(key)
+                );
+            }
+        }
         Ok(changed)
     }
 
@@ -3697,6 +3851,13 @@ impl Store {
             return Err(invalid("member is not registered"));
         }
         self.device_revoke_all(member_pubkey, now)?;
+        // The member key itself must not retain sender/node trust.
+        if self.node_trust_remove(member_pubkey)? {
+            eprintln!(
+                "store: removed node_trust for removed member {}",
+                hex_encode_pubkey(member_pubkey)
+            );
+        }
         self.sessions_init()?;
         self.conn.execute(
             "DELETE FROM conversation_members WHERE member_pubkey = ?",
@@ -3799,6 +3960,14 @@ impl Store {
                 }
             }
         }
+        let local_role = self.member_role_get(&row.pubkey)?;
+        if role == HouseholdMemberRole::SuperUser && !local_role.is_admin() {
+            eprintln!(
+                "roster merge: refused peer super_user escalation for {}",
+                hex_encode_pubkey(&row.pubkey)
+            );
+            role = local_role;
+        }
         let is_fledgling = role == HouseholdMemberRole::Fledgling || row.is_fledgling;
         let incoming_removed = row.removed_at.is_some();
         let is_active = row.is_active && !incoming_removed;
@@ -3843,9 +4012,7 @@ impl Store {
         }
         // A removed member's devices stay dropped: a stale
         // active device row never re-trusts them.
-        let member_removed = self
-            .member_is_removed(&entry.member_pubkey)
-            .unwrap_or(false);
+        let member_removed = self.member_is_removed(&entry.member_pubkey)?;
         if let Some(local) = self.device_get(&entry.member_pubkey, &entry.device_pubkey)? {
             if entry.updated_at <= local.updated_at && !member_removed {
                 return Ok(false);
@@ -3889,9 +4056,11 @@ impl Store {
         parent_links: &[ParentLinkRow],
         visibility: &[VisibilitySettingRow],
         monitoring: Option<&MonitoringSetting>,
+        issued_at: u64,
         now: u64,
     ) -> Result<RosterMergeReport> {
-        let mut report = self.roster_merge_inner(users, devices, trust, parent_links, visibility, now)?;
+        let mut report =
+            self.roster_merge_inner(users, devices, trust, parent_links, visibility, issued_at, now)?;
         if let Some(m) = monitoring {
             report.monitoring_applied = self.roster_merge_monitoring(m)?;
         }
@@ -3908,7 +4077,7 @@ impl Store {
         visibility: &[VisibilitySettingRow],
         now: u64,
     ) -> Result<RosterMergeReport> {
-        self.roster_merge_inner(users, devices, trust, parent_links, visibility, now)
+        self.roster_merge_inner(users, devices, trust, parent_links, visibility, now, now)
     }
 
     fn roster_merge_inner(
@@ -3918,8 +4087,10 @@ impl Store {
         trust: &[NodeTrustEntry],
         parent_links: &[ParentLinkRow],
         visibility: &[VisibilitySettingRow],
+        _issued_at: u64,
         now: u64,
     ) -> Result<RosterMergeReport> {
+        self.conn.execute_batch("BEGIN IMMEDIATE")?;
         let mut report = RosterMergeReport::default();
         for user in users {
             match self.roster_user_exists_before_merge(user)? {
@@ -3938,15 +4109,64 @@ impl Store {
             let existed = self
                 .device_get(&device.member_pubkey, &device.device_pubkey)?
                 .is_some();
-            if self.roster_merge_device(device, now)? {
-                if existed {
-                    report.devices_updated += 1;
-                } else {
-                    report.devices_inserted += 1;
+            match self.roster_merge_device(device, now) {
+                Ok(applied) => {
+                    if applied {
+                        if existed {
+                            report.devices_updated += 1;
+                        } else {
+                            report.devices_inserted += 1;
+                        }
+                    }
+                }
+                Err(e) => {
+                    report.devices_skipped += 1;
+                    eprintln!(
+                        "roster merge: skipped device {} for member {}: {e:?}",
+                        hex_encode_pubkey(&device.device_pubkey),
+                        hex_encode_pubkey(&device.member_pubkey)
+                    );
                 }
             }
+            // A snapshot reporting the device revoked must also
+            // remove its trust locally (merge must be able to revoke).
+            if device.status == DeviceStatus::Revoked
+                && self.node_trust_remove(&device.device_pubkey)?
+            {
+                report.trust_removed += 1;
+                eprintln!(
+                    "roster merge: removed node_trust for revoked device {}",
+                    hex_encode_pubkey(&device.device_pubkey)
+                );
+            }
         }
+        // Import filter (mirror of the export filter): only trust
+        // keys that are, after the user/device merge above, an active
+        // device key, the member key of an active device, or a
+        // registered member key may be imported. Anything else is
+        // dropped, logged and counted — never silently granted.
+        let allowed_trust: std::collections::BTreeSet<[u8; PUBKEY_SIZE]> = {
+            let mut set = std::collections::BTreeSet::new();
+            for d in self.roster_devices_list()? {
+                if d.status == DeviceStatus::Active {
+                    set.insert(d.device_pubkey);
+                    set.insert(d.member_pubkey);
+                }
+            }
+            for u in self.roster_users_list()? {
+                set.insert(u.pubkey);
+            }
+            set
+        };
         for entry in trust {
+            if !allowed_trust.contains(&entry.node_pubkey) {
+                report.trust_skipped += 1;
+                eprintln!(
+                    "roster merge: skipped sender_trust for unknown key {} (not an active device or registered member)",
+                    hex_encode_pubkey(&entry.node_pubkey)
+                );
+                continue;
+            }
             let existed = self.node_trust_is_trusted(&entry.node_pubkey)?;
             if self.node_trust_merge(entry)? {
                 if existed {
@@ -3973,6 +4193,7 @@ impl Store {
                 }
             }
         }
+        self.conn.execute_batch("COMMIT")?;
         Ok(report)
     }
 
@@ -4127,6 +4348,12 @@ impl Store {
                 &device_pubkey[..]
             ],
         )?;
+        if changed > 0 && self.node_trust_remove(device_pubkey)? {
+            eprintln!(
+                "store: removed node_trust for revoked device {}",
+                hex_encode_pubkey(device_pubkey)
+            );
+        }
         Ok(changed > 0)
     }
 
@@ -4254,11 +4481,40 @@ impl Store {
             Err(e) => return Err(e.into()),
         }
         self.users_removal_columns_init()?;
-        self.users_member_role_migrate()?;
         Ok(())
     }
 
-    fn users_member_role_migrate(&self) -> Result<()> {
+    /// One-time founder/fledgling role backfill at startup only.
+    pub fn users_member_role_bootstrap(&self) -> Result<()> {
+        self.users_member_role_init()?;
+        self.household_settings_init()?;
+        let already: Option<String> = self
+            .conn
+            .query_row(
+                "SELECT value FROM household_settings WHERE key = 'users_member_role_bootstrapped'",
+                [],
+                |row| row.get(0),
+            )
+            .optional()?;
+        if already.as_deref() == Some("1") {
+            return Ok(());
+        }
+        self.users_member_role_migrate()?;
+        let founder_count: i64 = self.conn.query_row(
+            "SELECT COUNT(*) FROM users WHERE role = 'founder'",
+            [],
+            |row| row.get(0),
+        )?;
+        if founder_count > 0 {
+            self.conn.execute(
+                "INSERT INTO household_settings (key, value, set_by, updated_at) VALUES ('users_member_role_bootstrapped', '1', NULL, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at",
+                params![now_epoch() as i64],
+            )?;
+        }
+        Ok(())
+    }
+
+    pub fn users_member_role_migrate(&self) -> Result<()> {
         let founder_count: i64 = self.conn.query_row(
             "SELECT COUNT(*) FROM users WHERE role = 'founder'",
             [],
@@ -8281,7 +8537,9 @@ impl Store {
             |row| {
                 let mut digest = [0u8; GOSSIP_SEEN_DIGEST_SIZE];
                 let blob: Vec<u8> = row.get(8)?;
-                digest.copy_from_slice(&blob);
+                if blob.len() == GOSSIP_SEEN_DIGEST_SIZE {
+                    digest.copy_from_slice(&blob);
+                }
                 Ok(LobbySignalRow {
                     room: row.get(0)?,
                     kind: row.get(1)?,
@@ -9344,8 +9602,8 @@ mod tests {
         ] {
             assert!(table_exists(&store, table), "missing table {table}");
         }
-        // Schema versioning: starts at 0, set/check round-trips.
-        assert_eq!(store.schema_check_version().unwrap(), 0);
+        // Schema versioning: init_schema stamps the current version.
+        assert_eq!(store.schema_check_version().unwrap(), CURRENT_SCHEMA_VERSION);
         store.schema_set_version(CURRENT_SCHEMA_VERSION).unwrap();
         assert_eq!(store.schema_check_version().unwrap(), 2);
 
@@ -9358,6 +9616,43 @@ mod tests {
         assert_eq!(fresh.schema_check_version().unwrap(), 2);
         assert!(table_exists(&fresh, "nodes"));
         assert!(fresh.schema_migrate(2, 3).is_err());
+        // A direct 0 -> 2 request chains through 1.
+        let direct = Store::open_in_memory().unwrap();
+        direct.schema_migrate(0, CURRENT_SCHEMA_VERSION).unwrap();
+        assert_eq!(direct.schema_check_version().unwrap(), 2);
+    }
+
+    #[test]
+    fn old_shaped_db_self_heals_on_init_schema() {
+        // Minimal old-shaped DB: a `users` table with none of the
+        // later columns, and no household_config / nodes / etc.
+        let store = Store::open_in_memory().unwrap();
+        store
+            .connection()
+            .execute_batch(
+                "CREATE TABLE users (id INTEGER PRIMARY KEY AUTOINCREMENT, pubkey TEXT NOT NULL UNIQUE, username TEXT NOT NULL, is_active INTEGER DEFAULT 1, created_at INTEGER NOT NULL DEFAULT 0, updated_at INTEGER NOT NULL DEFAULT 0);\
+                 INSERT INTO users (pubkey, username, is_active) VALUES ('aa', 'Old', 1);",
+            )
+            .unwrap();
+        assert!(!table_exists(&store, "household_config"));
+        store.init_schema().unwrap();
+        store.init_schema().unwrap(); // idempotent
+        assert!(table_exists(&store, "household_config"));
+        assert!(table_exists(&store, "nodes"));
+        assert!(table_exists(&store, "box_pair_requests"));
+        assert!(table_exists(&store, "devices"));
+        assert_eq!(store.schema_check_version().unwrap(), CURRENT_SCHEMA_VERSION);
+        // Accessors that hard-failed with "no such table" on the Pi.
+        let apps = store.household_enabled_apps().unwrap();
+        assert!(!apps.is_empty());
+        store
+            .household_set_enabled_apps(&apps, &[0xAA; 32], 100)
+            .unwrap();
+        assert_eq!(store.household_enabled_apps().unwrap(), apps);
+        assert_eq!(store.user_count().unwrap(), 1);
+        assert!(store.nodes_get_by_id("nope").unwrap().is_none());
+        let digests = store.gossip_store_envelope_digests().unwrap();
+        assert!(digests.is_empty());
     }
 
     #[test]
@@ -9792,6 +10087,44 @@ mod tests {
         assert!(!store.node_trust_remove(&key1).unwrap());
     }
 
+    #[test]
+    fn roster_imported_trust_is_filtered_and_never_pairing_grade() {
+        let store = test_store();
+        let member = [0x71u8; 32];
+        let arbitrary = [0x72u8; 32];
+        store.user_register(&member, "Member").unwrap();
+        let mk = |k: [u8; 32]| NodeTrustEntry {
+            node_pubkey: k,
+            hostname: String::new(),
+            trusted_at: 500,
+            source: "pairing".to_string(), // spoofed wire source
+        };
+        let report = store
+            .roster_merge(&[], &[], &[mk(member), mk(arbitrary)], &[], &[], 1000)
+            .unwrap();
+        assert_eq!(report.trust_inserted, 1);
+        assert_eq!(report.trust_skipped, 1);
+        assert!(store.node_trust_is_trusted(&member).unwrap());
+        assert!(!store.node_trust_is_trusted(&arbitrary).unwrap());
+        let entry = store.node_trust_get(&member).unwrap().unwrap();
+        assert_eq!(entry.source, Store::ROSTER_TRUST_SOURCE);
+        assert!(!store.node_trust_is_pairing_trusted(&member).unwrap());
+        // A direct merge with spoofed source is likewise re-tagged.
+        let other = [0x73u8; 32];
+        store.user_register(&other, "Other").unwrap();
+        store.node_trust_merge(&mk(other)).unwrap();
+        assert_eq!(
+            store.node_trust_get(&other).unwrap().unwrap().source,
+            Store::ROSTER_TRUST_SOURCE
+        );
+        assert!(!store.node_trust_is_pairing_trusted(&other).unwrap());
+        // Local pairing-grade trust is never downgraded by an import.
+        let paired = [0x74u8; 32];
+        store.node_trust_add(&paired, None, "pairing").unwrap();
+        store.roster_merge(&[], &[], &[mk(paired)], &[], &[], 1000).unwrap();
+        assert!(store.node_trust_is_pairing_trusted(&paired).unwrap());
+    }
+
     /// Sync needs a peer's API port to survive the address-
     /// book writes that don't know it (discovery touches,
     /// peer-sink persistence): an update carrying api_port 0
@@ -10016,6 +10349,43 @@ mod tests {
         assert_eq!(entry.status, DeviceStatus::Active);
         assert_eq!(entry.revoked_at, None);
         assert!(store.device_is_trusted(&member_pk, &device_pk, NOW + 10).unwrap());
+    }
+
+    #[test]
+    fn revoke_and_remove_delete_trust_and_trust_view_excludes_revoked() {
+        const NOW: u64 = 1_700_000_000;
+        let store = test_store();
+        let (_m, cert, member_pk, device_pk) = member_with_cert("phone", NOW);
+        store.user_register(&member_pk, "Member").unwrap();
+        store.device_add(&cert, NOW).unwrap();
+        store.node_trust_add(&device_pk, None, "enrollment").unwrap();
+        store.node_trust_add(&member_pk, None, "enrollment").unwrap();
+        assert!(store
+            .roster_sender_trust_list()
+            .unwrap()
+            .iter()
+            .any(|e| e.node_pubkey == device_pk));
+        assert!(store.gossip_ingest_sender_is_authorized(&device_pk).unwrap());
+
+        assert!(store.device_revoke(&member_pk, &device_pk, NOW + 5).unwrap());
+        assert!(!store.node_trust_is_trusted(&device_pk).unwrap());
+        assert!(!store
+            .roster_sender_trust_list()
+            .unwrap()
+            .iter()
+            .any(|e| e.node_pubkey == device_pk));
+
+        // Re-activate + re-trust, then revoke-all via member removal.
+        store.device_add(&cert, NOW + 10).unwrap();
+        store.node_trust_add(&device_pk, None, "enrollment").unwrap();
+        store.member_remove(&member_pk, &[0xAA; 32], NOW + 20).unwrap();
+        assert!(!store.node_trust_is_trusted(&device_pk).unwrap());
+        assert!(!store.node_trust_is_trusted(&member_pk).unwrap());
+        assert!(!store
+            .roster_sender_trust_list()
+            .unwrap()
+            .iter()
+            .any(|e| e.node_pubkey == device_pk || e.node_pubkey == member_pk));
     }
 
     #[test]
@@ -10324,11 +10694,13 @@ mod tests {
     fn pairing_on_pre_invite_schema_migrates_and_defaults_to_none() {
         const NOW: u64 = 1_700_000_000;
         let store = test_store();
-        // Simulate a database created before invite_id existed.
+        // Simulate a database created before invite_id existed
+        // (init_schema already created the current table, so drop
+        // it and recreate the old shape).
         store
             .connection()
             .execute_batch(
-                "CREATE TABLE pairing_codes ( code_hash BLOB PRIMARY KEY, member_pubkey BLOB NOT NULL, device_pubkey BLOB NOT NULL, display_name TEXT NOT NULL DEFAULT '', cert BLOB NOT NULL, cert_hash BLOB NOT NULL, status TEXT NOT NULL DEFAULT 'pending', created_at INTEGER NOT NULL, expires_at INTEGER NOT NULL, used_at INTEGER);",
+                "DROP TABLE pairing_codes; CREATE TABLE pairing_codes ( code_hash BLOB PRIMARY KEY, member_pubkey BLOB NOT NULL, device_pubkey BLOB NOT NULL, display_name TEXT NOT NULL DEFAULT '', cert BLOB NOT NULL, cert_hash BLOB NOT NULL, status TEXT NOT NULL DEFAULT 'pending', created_at INTEGER NOT NULL, expires_at INTEGER NOT NULL, used_at INTEGER);",
             )
             .unwrap();
         let (_member, cert, _member_pk, _device_pk) = member_with_cert("phone", NOW);
@@ -10638,7 +11010,7 @@ mod tests {
         store.user_register(&second, "Second").unwrap();
         store.user_register(&fledgling, "Guest").unwrap();
         store.member_set_fledgling(&fledgling, &sponsor).unwrap();
-        store.users_member_role_init().unwrap();
+        store.users_member_role_migrate().unwrap();
         assert_eq!(
             store.member_role_get(&first).unwrap(),
             HouseholdMemberRole::Founder
@@ -10651,7 +11023,7 @@ mod tests {
             store.member_role_get(&fledgling).unwrap(),
             HouseholdMemberRole::Fledgling
         );
-        store.users_member_role_init().unwrap();
+        store.users_member_role_migrate().unwrap();
         assert_eq!(
             store.member_role_get(&first).unwrap(),
             HouseholdMemberRole::Founder

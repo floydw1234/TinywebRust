@@ -444,6 +444,9 @@ mod tests {
         let cert = crate::identity::issue_device_certificate(&ks, "phone", 1_700_000_000, 0).unwrap();
         store.user_register(&mpk, name).unwrap();
         store.device_add(&cert, 1_700_000_000).unwrap();
+        if store.member_role_founders_pubkey().unwrap().is_none() {
+            store.users_member_role_migrate().unwrap();
+        }
         ks
     }
     fn test_store() -> Store { let s = Store::open_in_memory().unwrap(); s.init_schema().unwrap(); s }
