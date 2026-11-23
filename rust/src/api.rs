@@ -41,7 +41,8 @@ use crate::proto::{
 };
 use crate::store::{
     DeviceStatus, EnrollmentRecord, EventRecord, GroupRecord, LocationRecord, PairingRecord,
-    PermissionScope, ReactionRecord, Store, PERMISSION_VIEW_LOCATION, PUBKEY_SIZE,
+    PermissionScope, ReactionRecord, Store, DEFAULT_ENABLED_APPS, PERMISSION_VIEW_LOCATION,
+    PUBKEY_SIZE,
 };
 use crate::validation::{
     self, GossipValidationConfig,
@@ -12706,9 +12707,24 @@ mod tests {
         // Both devices revoked: the B4 distribution for a group
         // containing parent + child now offers the child nothing
         // (revocation feeds distribution through the trust check
-        // — verified here, not reimplemented).
-        let (_, created) = create_group(&state, &parent, "Family", &[&child]);
-        let (group_id, _hex) = group_id_of(&created);
+        // — verified here, not reimplemented). The group is created
+        // at the store level because HTTP create requires enrolled
+        // members and the child no longer has a trusted device.
+        let mut group_id = [0u8; 16];
+        getrandom::getrandom(&mut group_id).unwrap();
+        {
+            let now = now_epoch();
+            let store = state.store.lock().unwrap();
+            store
+                .group_create(&group_id, "Family", &parent.member_pk, now)
+                .unwrap();
+            store
+                .conversation_member_add(&group_id, &parent.member_pk, now)
+                .unwrap();
+            store
+                .conversation_member_add(&group_id, &child.member_pk, now)
+                .unwrap();
+        }
         let store = state.store.lock().unwrap();
         let dist = crate::sessions::compute_distribution(
             &store,
@@ -15793,6 +15809,24 @@ mod tests {
     }
 
     #[test]
+    fn stream_token_denied_when_issuer_is_no_longer_enrolled() {
+        let (state, parent, child) = blob_state("stream-unenrolled");
+        let blob_hex = seed_watch_item(&state, &parent, vec![1, 2, 3], now_epoch());
+        let resp = issue_stream_token(&state, &child, &blob_hex);
+        assert_eq!(resp.status, 200);
+        let v: serde_json::Value = serde_json::from_slice(&resp.body).unwrap();
+        let token = v["stream_token"].as_str().unwrap().to_string();
+        {
+            let store = state.store.lock().unwrap();
+            store
+                .device_revoke(&child.member_pk, &child.device_pk, now_epoch())
+                .unwrap();
+        }
+        let got = handle_request(&state, &get_blob_with_token(&blob_hex, &token, None));
+        assert_eq!(got.status, 401, "{}", String::from_utf8_lossy(&got.body));
+    }
+
+    #[test]
     fn stream_token_expired_and_unknown_refused() {
         let (state, parent, _child) = blob_state("stream-expiry");
         let now = now_epoch();
@@ -16006,6 +16040,11 @@ mod tests {
             ),
         );
         assert_eq!(resp.status, 200);
+        let set_v: serde_json::Value = serde_json::from_slice(&resp.body).unwrap();
+        assert_eq!(
+            set_v["fledgling_sponsor_member_pubkey"],
+            json!(hex_encode(&sponsor))
+        );
         assert_eq!(
             state
                 .store
@@ -16617,6 +16656,11 @@ mod tests {
             &signed_json(&founder, "POST", path, link_body(&adult.member_pk, &kid.member_pk)),
         );
         assert_eq!(resp.status, 200, "founder link: {}", String::from_utf8_lossy(&resp.body));
+        let resp = handle_request(
+            &state,
+            &signed_json(&founder, "POST", path, link_body(&adult.member_pk, &adult.member_pk)),
+        );
+        assert_eq!(resp.status, 400, "self-link: {}", String::from_utf8_lossy(&resp.body));
         assert!(
             !state
                 .store
