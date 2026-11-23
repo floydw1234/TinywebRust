@@ -4848,7 +4848,7 @@ impl Store {
         let sponsor = enroll_role.fledgling_sponsor_member_pubkey;
         let is_fledgling = role == HouseholdMemberRole::Fledgling;
         let tx = self.conn.unchecked_transaction()?;
-        tx.execute(
+        let created = tx.execute(
             "INSERT INTO users (pubkey, username, is_active, is_fledgling, fledgling_sponsor_pubkey, role) VALUES (?, ?, 1, ?, ?, ?) ON CONFLICT(pubkey) DO NOTHING",
             params![
                 hex_encode_pubkey(&record.member_pubkey),
@@ -4858,16 +4858,21 @@ impl Store {
                 role.as_str(),
             ],
         )?;
-        tx.execute(
-            "UPDATE users SET is_fledgling = ?, fledgling_sponsor_pubkey = ?, role = ?, updated_at = ? WHERE pubkey = ?",
-            params![
-                if is_fledgling { 1i64 } else { 0i64 },
-                sponsor.as_ref().map(hex_encode_pubkey),
-                role.as_str(),
-                now as i64,
-                hex_encode_pubkey(&record.member_pubkey),
-            ],
-        )?;
+        // Only a newly created user takes the approved role/fledgling
+        // columns. An existing member adding another device keeps
+        // their current role, sponsor, and fledgling flag (H1).
+        if created > 0 {
+            tx.execute(
+                "UPDATE users SET is_fledgling = ?, fledgling_sponsor_pubkey = ?, role = ?, updated_at = ? WHERE pubkey = ?",
+                params![
+                    if is_fledgling { 1i64 } else { 0i64 },
+                    sponsor.as_ref().map(hex_encode_pubkey),
+                    role.as_str(),
+                    now as i64,
+                    hex_encode_pubkey(&record.member_pubkey),
+                ],
+            )?;
+        }
         insert_device_row(&tx, &cert, &record.cert, &record.cert_hash, now)?;
         insert_enrollment_row(
             &tx,
@@ -10277,6 +10282,48 @@ mod tests {
             PairingCompleteOutcome::AlreadyUsed
         );
         assert_eq!(store.enrollments_for_member(&member_pk).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn pairing_complete_second_device_keeps_existing_role() {
+        const NOW: u64 = 1_700_000_000;
+        let store = test_store();
+        let (_member, cert, member_pk, _device_pk) = member_with_cert("phone", NOW);
+        let hash_a = [0xD5; 32];
+        store
+            .pairing_create(&hash_a, &cert, "Admin", NOW, NOW + 600, None, false, None)
+            .unwrap();
+        let admin_role = EnrollMemberRole {
+            role: HouseholdMemberRole::SuperUser,
+            fledgling_sponsor_member_pubkey: None,
+        };
+        assert_eq!(
+            store
+                .pairing_complete(&hash_a, &parent_approval(), admin_role, NOW + 1)
+                .unwrap(),
+            PairingCompleteOutcome::Completed
+        );
+        assert_eq!(
+            store.member_role_get(&member_pk).unwrap(),
+            HouseholdMemberRole::SuperUser
+        );
+        // Second device for the same member, approved with the
+        // default plain-user role: the existing role must survive.
+        let hash_b = [0xD6; 32];
+        store
+            .pairing_create(&hash_b, &cert, "Admin", NOW + 2, NOW + 602, None, false, None)
+            .unwrap();
+        assert_eq!(
+            store
+                .pairing_complete(&hash_b, &parent_approval(), default_enroll_role(), NOW + 3)
+                .unwrap(),
+            PairingCompleteOutcome::Completed
+        );
+        assert_eq!(
+            store.member_role_get(&member_pk).unwrap(),
+            HouseholdMemberRole::SuperUser,
+            "second-device enrollment must not demote an existing member"
+        );
     }
 
     #[test]
