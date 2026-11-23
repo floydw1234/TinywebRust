@@ -4358,25 +4358,30 @@ impl Store {
     }
 
     /// Every member role row (active or not) for `GET /family/roles`.
-    pub fn member_roles_list(&self) -> Result<Vec<([u8; PUBKEY_SIZE], HouseholdMemberRole)>> {
+    pub fn member_roles_list(
+        &self,
+    ) -> Result<Vec<([u8; PUBKEY_SIZE], HouseholdMemberRole, Option<[u8; PUBKEY_SIZE]>)>> {
         self.users_member_role_init()?;
-        let mut stmt = self
-            .conn
-            .prepare("SELECT pubkey, role FROM users ORDER BY pubkey ASC")?;
+        self.users_fledgling_columns_init()?;
+        let mut stmt = self.conn.prepare(
+            "SELECT pubkey, role, fledgling_sponsor_pubkey FROM users ORDER BY pubkey ASC",
+        )?;
         let rows = stmt.query_map([], |row| {
             let hex: String = row.get(0)?;
             let role_text: String = row.get(1)?;
-            Ok((hex, role_text))
+            let sponsor_hex: Option<String> = row.get(2)?;
+            Ok((hex, role_text, sponsor_hex))
         })?;
         let mut out = Vec::new();
         for r in rows {
-            let (hex, role_text) = r?;
+            let (hex, role_text, sponsor_hex) = r?;
             let Some(pubkey) = hex_text_to_pubkey(&hex) else {
                 continue;
             };
             let role =
                 HouseholdMemberRole::from_db(&role_text).unwrap_or(HouseholdMemberRole::User);
-            out.push((pubkey, role));
+            let sponsor = sponsor_hex.and_then(|s| hex_text_to_pubkey(&s));
+            out.push((pubkey, role, sponsor));
         }
         Ok(out)
     }
