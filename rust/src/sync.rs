@@ -55,6 +55,7 @@ pub fn fingerprint_from_digests(digests: &[(u32, [u8; 32])]) -> Vec<TypeFingerpr
         .into_iter()
         .map(|(content_type, mut set)| {
             set.sort_unstable();
+            set.dedup();
             let mut hasher = Sha256::new();
             for digest in &set {
                 hasher.update(digest);
@@ -195,6 +196,13 @@ pub fn all_in_sync(comparison: &[TypeComparison]) -> bool {
 /// pull interrupted mid-way loses nothing — the next
 /// check-in simply re-computes what is still missing.
 pub const PULL_BATCH: usize = 100;
+
+/// Cap for `GET /sync/digests` replies (household-scale bound).
+pub const SYNC_DIGESTS_MAX: usize = 100_000;
+
+/// Roster merge accepts `updated_at` only within this skew of
+/// the snapshot `issued_at` and the local clock.
+pub const ROSTER_UPDATED_AT_MAX_SKEW_SECONDS: u64 = NODE_AUTH_WINDOW_SECONDS;
 
 /// What `local` lacks that `remote` holds: the (content
 /// type, digest) pairs present in `remote`'s digest list
@@ -663,8 +671,8 @@ fn parse_roster_users(value: &serde_json::Value) -> Option<Vec<crate::store::Ros
             .unwrap_or(false);
         let fledgling_sponsor = if is_fledgling {
             entry
-                .get("fledgling_sponsor_member_pubkey")?
-                .as_str()
+                .get("fledgling_sponsor_member_pubkey")
+                .and_then(|v| v.as_str())
                 .and_then(hex_decode_32)
         } else {
             None
@@ -806,12 +814,95 @@ fn is_paired_peer_node(store: &Store, node_pubkey: &[u8; 32]) -> bool {
     peers.iter().any(|p| p.node_pubkey == *node_pubkey)
 }
 
-/// Parse, verify, and merge a peer roster snapshot. Refuses
-/// snapshots whose signing node is not a trusted paired peer,
-/// or whose signature does not verify.
+/// Unsigned roster body bytes: splice out the top-level
+/// `signature` field from the raw wire JSON (no re-serialize).
+pub fn roster_unsigned_body_from_wire(wire: &[u8]) -> std::result::Result<Vec<u8>, String> {
+    let s = std::str::from_utf8(wire).map_err(|_| "roster snapshot is not utf-8".to_string())?;
+    let needle = "\"signature\"";
+    let Some(sig_key) = s.find(needle) else {
+        return Err("roster snapshot signature missing".to_string());
+    };
+    let mut out = String::with_capacity(s.len());
+    let bytes = s.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if i == sig_key {
+            i += needle.len();
+            while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+                i += 1;
+            }
+            if i < bytes.len() && bytes[i] == b':' {
+                i += 1;
+            }
+            while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+                i += 1;
+            }
+            if i < bytes.len() && bytes[i] == b'"' {
+                i += 1;
+                while i < bytes.len() {
+                    if bytes[i] == b'\\' {
+                        i += 2;
+                        continue;
+                    }
+                    if bytes[i] == b'"' {
+                        i += 1;
+                        break;
+                    }
+                    i += 1;
+                }
+            }
+            while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+                i += 1;
+            }
+            if i < bytes.len() && bytes[i] == b',' {
+                i += 1;
+            }
+            continue;
+        }
+        out.push(bytes[i] as char);
+        i += 1;
+    }
+    Ok(out.replace(",}", "}").replace("{,", "{").into_bytes())
+}
+
+fn roster_clamp_updated_at(wire: u64, issued_at: u64, now: u64) -> u64 {
+    let ceiling = now
+        .saturating_add(ROSTER_UPDATED_AT_MAX_SKEW_SECONDS)
+        .max(issued_at.saturating_add(ROSTER_UPDATED_AT_MAX_SKEW_SECONDS));
+    let floor = issued_at.saturating_sub(ROSTER_UPDATED_AT_MAX_SKEW_SECONDS);
+    wire.clamp(floor, ceiling)
+}
+
+/// Parse, verify, and merge a peer roster snapshot from the raw
+/// `GET /sync/roster` wire bytes (signature checked over the
+/// unsigned payload spliced from those bytes).
+pub fn apply_peer_roster_snapshot_from_wire(
+    store: &Store,
+    wire: &[u8],
+) -> std::result::Result<crate::store::RosterMergeReport, String> {
+    let snapshot: serde_json::Value =
+        serde_json::from_slice(wire).map_err(|e| format!("roster snapshot json: {e}"))?;
+    let body_bytes = roster_unsigned_body_from_wire(wire)?;
+    apply_peer_roster_snapshot_verified(store, &snapshot, &body_bytes)
+}
+
+/// Parse, verify, and merge a peer roster snapshot (parsed JSON).
 pub fn apply_peer_roster_snapshot(
     store: &Store,
     snapshot: &serde_json::Value,
+) -> std::result::Result<crate::store::RosterMergeReport, String> {
+    let mut body = snapshot.clone();
+    body.as_object_mut()
+        .ok_or_else(|| "roster snapshot is not an object".to_string())?
+        .remove("signature");
+    let body_bytes = serde_json::to_vec(&body).map_err(|e| format!("roster body encode: {e}"))?;
+    apply_peer_roster_snapshot_verified(store, snapshot, &body_bytes)
+}
+
+fn apply_peer_roster_snapshot_verified(
+    store: &Store,
+    snapshot: &serde_json::Value,
+    body_bytes: &[u8],
 ) -> std::result::Result<crate::store::RosterMergeReport, String> {
     let version = snapshot
         .get("version")
@@ -824,6 +915,16 @@ pub fn apply_peer_roster_snapshot(
         .get("issued_at")
         .and_then(|v| v.as_u64())
         .ok_or_else(|| "roster snapshot issued_at missing".to_string())?;
+    // Freshness: a captured snapshot must not be replayable forever
+    // (it would resurrect removed trust/links). Same window as
+    // node auth; both boxes deploy together so no compat issue.
+    if now_unix().abs_diff(issued_at) > NODE_AUTH_WINDOW_SECONDS {
+        eprintln!(
+            "sync roster: refused snapshot from peer: issued_at {issued_at} outside {}s freshness window",
+            NODE_AUTH_WINDOW_SECONDS
+        );
+        return Err("roster snapshot stale or from the future".to_string());
+    }
     let node_pubkey = snapshot
         .get("node_pubkey")
         .and_then(|v| v.as_str())
@@ -835,12 +936,7 @@ pub fn apply_peer_roster_snapshot(
         .and_then(hex_decode)
         .and_then(|b| <[u8; 64]>::try_from(b.as_slice()).ok())
         .ok_or_else(|| "roster snapshot signature malformed".to_string())?;
-    let mut body = snapshot.clone();
-    body.as_object_mut()
-        .ok_or_else(|| "roster snapshot is not an object".to_string())?
-        .remove("signature");
-    let body_bytes = serde_json::to_vec(&body).map_err(|e| format!("roster body encode: {e}"))?;
-    if !roster_verify(&node_pubkey, &signature, issued_at, &body_bytes) {
+    if !roster_verify(&node_pubkey, &signature, issued_at, body_bytes) {
         eprintln!(
             "sync roster: refused snapshot from {}: signature does not verify",
             hex_encode(&node_pubkey)
@@ -880,6 +976,14 @@ pub fn apply_peer_roster_snapshot(
             updated_at: m.get("updated_at")?.as_u64()?,
         })
     });
+    let now = now_unix();
+    let users: Vec<_> = users
+        .into_iter()
+        .map(|mut u| {
+            u.updated_at = roster_clamp_updated_at(u.updated_at, issued_at, now);
+            u
+        })
+        .collect();
     store
         .roster_merge_with_monitoring(
             &users,
@@ -888,9 +992,35 @@ pub fn apply_peer_roster_snapshot(
             &parent_links,
             &visibility,
             monitoring.as_ref(),
-            now_unix(),
+            issued_at,
+            now,
         )
         .map_err(|e| format!("roster merge store error: {e:?}"))
+}
+
+/// Blob ids advertised for sync: on disk and announced-live.
+pub fn servable_blob_ids(
+    store: &Store,
+    blobs: &DirBlobStore,
+) -> std::result::Result<Vec<[u8; 32]>, String> {
+    let announced: std::collections::BTreeSet<[u8; 32]> = store
+        .blobs_list(false)
+        .map_err(|e| format!("store blobs_list: {e:?}"))?
+        .into_iter()
+        .filter_map(|r| {
+            if r.blob_id.len() != 32 {
+                return None;
+            }
+            let mut id = [0u8; 32];
+            id.copy_from_slice(&r.blob_id);
+            Some(id)
+        })
+        .collect();
+    Ok(blobs
+        .ids()?
+        .into_iter()
+        .filter(|id| announced.contains(id))
+        .collect())
 }
 
 // ---------------------------------------------------------------------------
@@ -1011,10 +1141,10 @@ pub fn sync_with_peer<T: SyncTransport, I: FnMut(&Envelope) -> std::result::Resu
     blobs: &dyn SyncBlobStore,
 ) -> std::result::Result<PeerSyncReport, String> {
     let (mut roster_merged, mut roster_refused) = (false, false);
-    match transport.get_json("/sync/roster") {
-        Ok(snapshot) => {
+    match transport.get_bytes("/sync/roster") {
+        Ok(wire) => {
             let store = lock_store(store);
-            match apply_peer_roster_snapshot(&store, &snapshot) {
+            match apply_peer_roster_snapshot_from_wire(&store, &wire) {
                 Ok(_) => roster_merged = true,
                 Err(_) => roster_refused = true,
             }
@@ -1069,7 +1199,26 @@ pub fn sync_with_peer<T: SyncTransport, I: FnMut(&Envelope) -> std::result::Resu
     let remote_blob_fp =
         parse_blob_fingerprint_response(&transport.get_json("/sync/blob-fingerprint")?)
             .ok_or_else(|| "peer blob fingerprint reply is malformed".to_string())?;
-    let local_blob_ids = blobs.ids()?;
+    let local_blob_ids = {
+        let store_guard = lock_store(store);
+        let disk = blobs.ids()?;
+        let announced: std::collections::BTreeSet<[u8; 32]> = store_guard
+            .blobs_list(false)
+            .map_err(|e| format!("store blobs_list: {e:?}"))?
+            .into_iter()
+            .filter_map(|r| {
+                if r.blob_id.len() != 32 {
+                    return None;
+                }
+                let mut id = [0u8; 32];
+                id.copy_from_slice(&r.blob_id);
+                Some(id)
+            })
+            .collect();
+        disk.into_iter()
+            .filter(|id| announced.contains(id))
+            .collect::<Vec<_>>()
+    };
     let local_blob_fp = blob_fingerprint(&local_blob_ids);
     let mut blobs_pulled = 0usize;
     let mut blobs_failed = 0usize;
@@ -1118,6 +1267,10 @@ fn normalize_tls_pin(s: &str) -> String {
 }
 
 /// `GET /node/info` over HTTPS for peers paired before pins were stored.
+///
+/// SECURITY: This is unauthenticated TOFU — a MITM on the first fetch can
+/// pin the wrong certificate permanently (see review finding 11). Prefer pins
+/// from the pairing exchange; recovery requires manual DB edit.
 pub fn bootstrap_peer_tls_pin(hostname: &str, api_port: u16) -> std::result::Result<String, String> {
     use std::sync::{Arc, Mutex};
     let observed = Arc::new(Mutex::new(None));
@@ -1418,15 +1571,27 @@ pub fn run_sync_rounds(
         if !trusted {
             continue;
         }
-        let transport = {
-            let mut store_guard = lock_store(store);
-            match HttpSyncTransport::for_peer(
-                &mut store_guard,
-                peer,
-                node_pubkey,
-                signing_key.clone(),
-            ) {
-                Ok(t) => t,
+        let pin = {
+            let store_guard = lock_store(store);
+            match store_guard.gossip_peers_tls_pin_get(&peer.hostname) {
+                Ok(Some(p)) => Ok(p),
+                Ok(None) => Err(()),
+                Err(e) => {
+                    eprintln!("sync: {} — read TLS pin: {e:?}", peer.hostname);
+                    continue;
+                }
+            }
+        };
+        let pin = match pin {
+            Ok(p) => p,
+            Err(()) => match bootstrap_peer_tls_pin(&peer.hostname, peer.api_port) {
+                Ok(p) => {
+                    if let Err(e) = lock_store(store).gossip_peers_tls_pin_set(&peer.hostname, &p) {
+                        eprintln!("sync: {} — persist TLS pin: {e:?}", peer.hostname);
+                        continue;
+                    }
+                    p
+                }
                 Err(e) => {
                     record_peer_status(
                         &peer.hostname,
@@ -1443,8 +1608,14 @@ pub fn run_sync_rounds(
                     eprintln!("sync: {} — round failed: {e}", peer.hostname);
                     continue;
                 }
-            }
+            },
         };
+        let transport = HttpSyncTransport::new_https(
+            format!("https://{}:{}", peer.hostname, peer.api_port),
+            &pin,
+            node_pubkey,
+            signing_key.clone(),
+        );
         let pipeline = pipeline.clone();
         let mut ingest = |env: &Envelope| {
             pipeline
@@ -1759,14 +1930,23 @@ mod tests {
                         .gossip_store_envelope_digests()
                         .map_err(|e| format!("{e:?}"))?,
                 )),
-                "/sync/blob-fingerprint" => Ok(blob_fingerprint_response_json(
-                    &blob_fingerprint(
-                        &self.peer_blobs.keys().copied().collect::<Vec<_>>(),
-                    ),
-                )),
-                "/sync/blob-ids" => Ok(blob_ids_response_json(
-                    &self.peer_blobs.keys().copied().collect::<Vec<_>>(),
-                )),
+                "/sync/blob-fingerprint" => {
+                    let ids: Vec<[u8; 32]> = self
+                        .peer_blobs
+                        .keys()
+                        .copied()
+                        .filter(|id| store.blob_get(id).ok().flatten().is_some())
+                        .collect();
+                    Ok(blob_fingerprint_response_json(&blob_fingerprint(&ids)))
+                }
+                "/sync/blob-ids" => {
+                    let disk: Vec<[u8; 32]> = self.peer_blobs.keys().copied().collect();
+                    let ids: Vec<[u8; 32]> = disk
+                        .into_iter()
+                        .filter(|id| store.blob_get(id).ok().flatten().is_some())
+                        .collect();
+                    Ok(blob_ids_response_json(&ids))
+                }
                 _ => Err(format!("unknown path {path}")),
             }
         }
@@ -1788,6 +1968,18 @@ mod tests {
         }
 
         fn get_bytes(&self, path: &str) -> std::result::Result<Vec<u8>, String> {
+            if path == "/sync/roster" {
+                let store = self.peer.lock().unwrap();
+                let pubkey = self.peer_node_key.verifying_key().to_bytes();
+                let json = roster_snapshot_response_json(
+                    &store,
+                    &pubkey,
+                    &self.peer_node_key,
+                    now_unix(),
+                )
+                .map_err(|e| format!("{e:?}"))?;
+                return serde_json::to_vec(&json).map_err(|e| format!("roster encode: {e}"));
+            }
             let id = path
                 .strip_prefix("/sync/blob?id=")
                 .and_then(hex_decode_32)
@@ -2047,24 +2239,55 @@ mod tests {
         assert_eq!(store.gossip_store_envelope_digests().unwrap().len(), 1);
     }
 
+    fn announce_blob_on_disk(store: &Store, id: &[u8; 32], size: u64) {
+        store.blobs_init().unwrap();
+        let digest = [0u8; 32];
+        let sender = [0u8; 32];
+        store
+            .connection()
+            .execute(
+                "INSERT INTO blobs (blob_id, size, kind, filename, sender_member_pubkey, sender_device_pubkey, group_id, session_id, created_at, updated_at, deleted, envelope_digest, payload) VALUES (?, ?, 'file', '', ?, ?, ?, ?, 1, 1, 0, ?, ?)",
+                rusqlite::params![
+                    &id[..],
+                    size as i64,
+                    &sender[..],
+                    &sender[..],
+                    &[] as &[u8],
+                    &[] as &[u8],
+                    &digest[..],
+                    &[] as &[u8],
+                ],
+            )
+            .unwrap();
+    }
+
     #[test]
     fn sync_round_pulls_blobs_and_verifies_them_by_hash() {
         let a = std::sync::Arc::new(Mutex::new(test_store()));
         let b = test_store();
+        let peer_node = SigningKey::from_bytes(&[0xAB; 32]);
+        let peer_node_pk = peer_node.verifying_key().to_bytes();
+        wire_paired_peer(&a.lock().unwrap(), "peer-b", &peer_node_pk);
+        b.gossip_peers_add_or_update("peer-a", 9000, 8000, None)
+            .unwrap();
+        b.node_trust_add(&peer_node_pk, Some("peer-a"), "pairing")
+            .unwrap();
         let photo: &[u8] = b"pretend these are photo ciphertext bytes";
         let photo_id: [u8; 32] = Sha256::digest(photo).into();
+        announce_blob_on_disk(&b, &photo_id, photo.len() as u64);
         let mut peer_blobs = std::collections::HashMap::new();
         peer_blobs.insert(photo_id, photo.to_vec());
         let transport = FakeTransport {
             peer: Mutex::new(b),
             peer_blobs,
-            peer_node_key: SigningKey::from_bytes(&[0xAB; 32]),
+            peer_node_key: peer_node,
         };
         let local_blobs = MemBlobStore::default();
         let mut ingest = |_: &Envelope| Ok(());
         let report = sync_with_peer(&a, &transport, &mut ingest, &local_blobs).unwrap();
         assert_eq!(report.blobs_pulled, 1);
         assert_eq!(report.blobs_failed, 0);
+        announce_blob_on_disk(&a.lock().unwrap(), &photo_id, photo.len() as u64);
         assert!(report.in_sync_after);
         assert_eq!(local_blobs.ids().unwrap(), vec![photo_id]);
         // A second round moves nothing.
@@ -2081,6 +2304,7 @@ mod tests {
         // it lists them under: the transfer must be refused
         // and nothing stored.
         let claimed_id: [u8; 32] = Sha256::digest(b"the real bytes").into();
+        announce_blob_on_disk(&b, &claimed_id, b"the real bytes".len() as u64);
         let mut peer_blobs = std::collections::HashMap::new();
         peer_blobs.insert(claimed_id, b"forged bytes".to_vec());
         let transport = FakeTransport {
@@ -2200,6 +2424,56 @@ mod tests {
     }
 
     #[test]
+    fn roster_snapshot_stale_or_future_is_rejected() {
+        let node = SigningKey::from_bytes(&[0xAE; 32]);
+        let node_pk = node.verifying_key().to_bytes();
+        let source = test_store();
+        enroll_member(&source, "Alice");
+        let peer = test_store();
+        wire_paired_peer(&peer, "box-a", &node_pk);
+        for issued in [now_unix().saturating_sub(10_000), now_unix() + 10_000] {
+            let snapshot =
+                roster_snapshot_response_json(&source, &node_pk, &node, issued).unwrap();
+            let err = apply_peer_roster_snapshot(&peer, &snapshot).unwrap_err();
+            assert!(err.contains("stale"), "issued={issued}: {err}");
+        }
+        let fresh =
+            roster_snapshot_response_json(&source, &node_pk, &node, now_unix()).unwrap();
+        assert!(apply_peer_roster_snapshot(&peer, &fresh).is_ok());
+    }
+
+    #[test]
+    fn household_fingerprint_dedupes_duplicate_digests() {
+        let digest = [0xABu8; 32];
+        let fp = fingerprint_from_digests(&[(TEST_NOTE, digest), (TEST_NOTE, digest)]);
+        assert_eq!(fp.len(), 1);
+        assert_eq!(fp[0].count, 1);
+    }
+
+    #[test]
+    fn roster_sponsorless_fledgling_round_trips() {
+        let node = SigningKey::from_bytes(&[0xB0; 32]);
+        let node_pk = node.verifying_key().to_bytes();
+        let source = test_store();
+        let guest = [0xC0u8; 32];
+        source.user_register(&guest, "Guest").unwrap();
+        source
+            .connection()
+            .execute(
+                "UPDATE users SET is_fledgling = 1, role = 'fledgling', fledgling_sponsor_pubkey = NULL WHERE pubkey = ?",
+                rusqlite::params![hex_encode(&guest)],
+            )
+            .unwrap();
+        let wire = serde_json::to_vec(
+            &roster_snapshot_response_json(&source, &node_pk, &node, now_unix()).unwrap(),
+        )
+        .unwrap();
+        let peer = test_store();
+        wire_paired_peer(&peer, "box-a", &node_pk);
+        assert!(apply_peer_roster_snapshot_from_wire(&peer, &wire).is_ok());
+    }
+
+    #[test]
     fn roster_snapshot_cannot_mint_trust_for_arbitrary_key() {
         let node = SigningKey::from_bytes(&[0xAD; 32]);
         let node_pk = node.verifying_key().to_bytes();
@@ -2248,7 +2522,7 @@ mod tests {
         store.user_register(&child, "Child").unwrap();
         store.parent_link_add(&parent, &child).unwrap();
         let snapshot =
-            roster_snapshot_response_json(&store, &node_pk, &node, 1_700_000_100).unwrap();
+            roster_snapshot_response_json(&store, &node_pk, &node, now_unix()).unwrap();
         let links = snapshot.get("parent_links").unwrap().as_array().unwrap();
         assert_eq!(links.len(), 1);
 
@@ -2333,7 +2607,7 @@ mod tests {
         store.user_register(&guest, "Guest").unwrap();
         store.member_set_fledgling(&guest, &sponsor).unwrap();
         let snapshot =
-            roster_snapshot_response_json(&store, &node_pk, &node, 1_700_000_000).unwrap();
+            roster_snapshot_response_json(&store, &node_pk, &node, now_unix()).unwrap();
         let users = snapshot.get("users").unwrap().as_array().unwrap();
         let guest_json = users
             .iter()
@@ -2445,7 +2719,7 @@ mod tests {
             },
         )
         .with_tls_cert_sha256(Some(pin.clone()))
-        .with_node_identity("127.0.0.1".to_string(), port, Some(node_pk));
+        .with_node_identity("127.0.0.1".to_string(), port, 9000, Some(node_pk));
         let server =
             crate::api::ApiServer::start(port, state, tls.server_config()).expect("https server");
         (server, pin, port, store, node_key)
