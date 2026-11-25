@@ -1745,6 +1745,37 @@ mod tests {
         assert_eq!(stored_envelope_count(&store), 0);
     }
 
+    /// A legacy paired box (pinned TLS on `gossip_peers`) migrates as
+    /// `pairing` and may ingest gossip like an explicitly trusted peer.
+    #[test]
+    fn ingest_accepts_pinned_legacy_migrated_peer_pubkey() {
+        const PIN: &str =
+            "abcdabcdabcdabcdabcdabcdabcdabcdabcdabcdabcdabcdabcdabcdabcdabcd";
+        let store = test_store();
+        let (envelope, pubkey) = signed_envelope(0x73, 999);
+        {
+            let guard = store.lock().unwrap();
+            guard
+                .connection()
+                .execute(
+                    "INSERT INTO gossip_peers (hostname, gossip_port, api_port, node_pubkey, first_seen, last_seen, tags, tls_cert_sha256) VALUES ('paired', 9000, 8000, ?1, 100, 100, NULL, ?2)",
+                    rusqlite::params![&pubkey[..], PIN],
+                )
+                .unwrap();
+            assert!(guard.node_trust_is_trusted(&pubkey).unwrap());
+            assert_eq!(
+                guard.node_trust_get(&pubkey).unwrap().unwrap().source,
+                "pairing"
+            );
+            assert!(guard.gossip_ingest_sender_is_authorized(&pubkey).unwrap());
+        }
+        let mut service = GossipService::new(0, None, None);
+        let pipeline = service.attach_ingest(store.clone(), test_config(), None);
+        let source: SocketAddr = "127.0.0.1:59987".parse().unwrap();
+        pipeline.ingest_envelope(&envelope, Some(source)).unwrap();
+        assert_eq!(stored_envelope_count(&store), 1);
+    }
+
     #[test]
     fn ingest_accepts_enrolled_household_device_without_explicit_trust_row() {
         let store = test_store();

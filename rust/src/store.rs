@@ -3195,10 +3195,26 @@ impl Store {
         // The migration reads gossip_peers, so make sure it
         // exists even when a trust call comes first.
         self.conn.execute_batch(CREATE_GOSSIP_PEERS)?;
+        match self.conn.execute_batch(ADD_PEER_TLS_CERT_SHA256) {
+            Ok(()) => {}
+            Err(e) if e.to_string().contains("duplicate column name") => {}
+            Err(e) => return Err(e.into()),
+        }
         self.conn.execute_batch(CREATE_NODE_TRUST)?;
+        let pk_len = PUBKEY_SIZE as i64;
+        // Pinned-cert peers are real pairings; cert-less rows are discovery.
         self.conn.execute(
-            "INSERT OR IGNORE INTO node_trust (node_pubkey, hostname, trusted_at, source) SELECT node_pubkey, hostname, first_seen, 'migrated' FROM gossip_peers WHERE node_pubkey IS NOT NULL AND length(node_pubkey) = ?",
-            params![PUBKEY_SIZE as i64],
+            "INSERT OR IGNORE INTO node_trust (node_pubkey, hostname, trusted_at, source) SELECT node_pubkey, hostname, first_seen, 'pairing' FROM gossip_peers WHERE node_pubkey IS NOT NULL AND length(node_pubkey) = ? AND tls_cert_sha256 IS NOT NULL AND tls_cert_sha256 != ''",
+            params![pk_len],
+        )?;
+        self.conn.execute(
+            "INSERT OR IGNORE INTO node_trust (node_pubkey, hostname, trusted_at, source) SELECT node_pubkey, hostname, first_seen, 'migrated' FROM gossip_peers WHERE node_pubkey IS NOT NULL AND length(node_pubkey) = ? AND (tls_cert_sha256 IS NULL OR tls_cert_sha256 = '')",
+            params![pk_len],
+        )?;
+        // Databases that already ran the old all-'migrated' migration.
+        self.conn.execute(
+            "UPDATE node_trust SET source = 'pairing' WHERE source = 'migrated' AND node_pubkey IN (SELECT node_pubkey FROM gossip_peers WHERE node_pubkey IS NOT NULL AND length(node_pubkey) = ? AND tls_cert_sha256 IS NOT NULL AND tls_cert_sha256 != '')",
+            params![pk_len],
         )?;
         Ok(())
     }
@@ -10200,6 +10216,68 @@ mod tests {
             !store.gossip_ingest_sender_is_authorized(&key).unwrap(),
             "migrated discovery peer must not authorize gossip ingest"
         );
+    }
+
+    const TEST_TLS_PIN: &str =
+        "abcdabcdabcdabcdabcdabcdabcdabcdabcdabcdabcdabcdabcdabcdabcdabcd";
+
+    /// Legacy `gossip_peers` rows that carried a pairing TLS pin
+    /// migrate as `pairing` and satisfy the gossip sender-trust view.
+    #[test]
+    fn node_trust_migrates_pinned_peer_pubkeys_as_pairing() {
+        let store = test_store();
+        let key = [0x25u8; 32];
+        store
+            .connection()
+            .execute(
+                "INSERT INTO gossip_peers (hostname, gossip_port, api_port, node_pubkey, first_seen, last_seen, tags, tls_cert_sha256) VALUES ('paired-box', 9000, 8000, ?1, 200, 200, NULL, ?2)",
+                params![&key[..], TEST_TLS_PIN],
+            )
+            .unwrap();
+        assert!(store.node_trust_is_trusted(&key).unwrap());
+        let entry = store.node_trust_get(&key).unwrap().unwrap();
+        assert_eq!(entry.source, "pairing");
+        assert_eq!(entry.hostname, "paired-box");
+        assert_eq!(entry.trusted_at, 200);
+        assert!(
+            store.gossip_ingest_sender_is_authorized(&key).unwrap(),
+            "pinned legacy pairing peer must authorize gossip ingest"
+        );
+    }
+
+    /// A row left as `migrated` by the old migration is upgraded when
+    /// its `gossip_peers` row has a TLS pin (production fix path).
+    #[test]
+    fn node_trust_upgrades_migrated_to_pairing_when_tls_pinned() {
+        let store = test_store();
+        let key = [0x26u8; 32];
+        store
+            .connection()
+            .execute(
+                "INSERT INTO gossip_peers (hostname, gossip_port, api_port, node_pubkey, first_seen, last_seen, tags, tls_cert_sha256) VALUES ('was-stranded', 9000, 8000, ?1, 300, 300, NULL, ?2)",
+                params![&key[..], TEST_TLS_PIN],
+            )
+            .unwrap();
+        store
+            .connection()
+            .execute(
+                "INSERT INTO node_trust (node_pubkey, hostname, trusted_at, source) VALUES (?1, 'was-stranded', 300, 'migrated')",
+                params![&key[..]],
+            )
+            .unwrap();
+        let pre: String = store
+            .connection()
+            .query_row(
+                "SELECT source FROM node_trust WHERE node_pubkey = ?1",
+                params![&key[..]],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(pre, "migrated");
+        store.node_trust_init().unwrap();
+        let entry = store.node_trust_get(&key).unwrap().unwrap();
+        assert_eq!(entry.source, "pairing");
+        assert!(store.gossip_ingest_sender_is_authorized(&key).unwrap());
     }
 
     /// The Wave 2 smoke scenario at store level (DESIGN.md
