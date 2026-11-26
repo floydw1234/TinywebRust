@@ -5260,7 +5260,7 @@ impl Store {
     }
 
     /// Atomic founder setup for `POST /setup/founder`: user, device,
-    /// recovery approver, and enrollment audit row commit together.
+    /// optional recovery approver, and enrollment audit row commit together.
     pub fn founder_setup_from_request(
         &self,
         member_pubkey: &[u8; PUBKEY_SIZE],
@@ -5268,7 +5268,7 @@ impl Store {
         cert: &DeviceCertificate,
         cert_bytes: &[u8],
         cert_hash: &[u8; 32],
-        recovery_pubkey: &[u8; PUBKEY_SIZE],
+        recovery_pubkey: Option<&[u8; PUBKEY_SIZE]>,
         now: u64,
     ) -> Result<()> {
         self.users_member_role_init()?;
@@ -5285,10 +5285,12 @@ impl Store {
             ],
         )?;
         insert_device_row(&tx, cert, cert_bytes, cert_hash, now)?;
-        tx.execute(
-            "INSERT INTO recovery_approvers (recovery_pubkey, label, created_at) VALUES (?, ?, ?)",
-            params![&recovery_pubkey[..], "backup card", now as i64],
-        )?;
+        if let Some(recovery_pubkey) = recovery_pubkey {
+            tx.execute(
+                "INSERT INTO recovery_approvers (recovery_pubkey, label, created_at) VALUES (?, ?, ?)",
+                params![&recovery_pubkey[..], "backup card", now as i64],
+            )?;
+        }
         let device_pubkey: [u8; PUBKEY_SIZE] = cert
             .device_pubkey
             .as_slice()

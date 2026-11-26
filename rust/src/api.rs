@@ -3710,11 +3710,12 @@ fn handle_setup_status(state: &ApiState) -> Response {
 /// `display_name`, `device_label`, `member_pubkey` (hex),
 /// `device_pubkey` (hex), `device_cert` (hex of the serialized
 /// member-signed `DeviceCertificate`, exactly the bytes the node
-/// stores for enrolled devices), and `recovery_pubkey` (hex).
-/// On success it writes exactly the records
+/// stores for enrolled devices), and optionally `recovery_pubkey`
+/// (hex). On success it writes exactly the records
 /// `bootstrap_founder_in_store` writes: an active founder user row,
-/// the first device active with its certificate stored, the
-/// recovery key recorded as a `backup card` record, and a
+/// the first device active with its certificate stored, and when
+/// `recovery_pubkey` is supplied, that key recorded as a `backup card`
+/// record, and a
 /// `founder` enrollment audit record with an empty approval
 /// signature. Replies `{"member_pubkey": hex, "device_pubkey": hex}`.
 fn handle_setup_founder(state: &ApiState, request: &Request) -> Response {
@@ -3765,9 +3766,19 @@ fn handle_setup_founder(state: &ApiState, request: &Request) -> Response {
         setup_reject("missing or invalid device_pubkey");
         return Response::json_error(400, "Missing or invalid device_pubkey");
     };
-    let Some(recovery_pubkey) = json_hex_32(&body, "recovery_pubkey") else {
-        setup_reject("missing or invalid recovery_pubkey");
-        return Response::json_error(400, "Missing or invalid recovery_pubkey");
+    let recovery_pubkey = match body.get("recovery_pubkey") {
+        None => None,
+        Some(value) => {
+            let Some(hex) = value.as_str() else {
+                setup_reject("missing or invalid recovery_pubkey");
+                return Response::json_error(400, "Missing or invalid recovery_pubkey");
+            };
+            let Some(pk) = hex_decode_32(hex) else {
+                setup_reject("missing or invalid recovery_pubkey");
+                return Response::json_error(400, "Missing or invalid recovery_pubkey");
+            };
+            Some(pk)
+        }
     };
     let context = format!(
         "member={} device={}",
@@ -3820,7 +3831,7 @@ fn handle_setup_founder(state: &ApiState, request: &Request) -> Response {
         &cert,
         &cert_bytes,
         &cert_hash,
-        &recovery_pubkey,
+        recovery_pubkey.as_ref(),
         now,
     ) {
         setup_reject(&format!("{context}: founder setup failed: {e}"));
@@ -10194,19 +10205,20 @@ mod tests {
         id: &TestIdentity,
         name: &str,
         label: &str,
-        recovery_pk: &[u8; 32],
+        recovery_pk: Option<&[u8; 32]>,
     ) -> (u16, serde_json::Value) {
-        let mut req = bare_request("POST", "/setup/founder");
-        req.body = json!({
+        let mut body = json!({
             "display_name": name,
             "device_label": label,
             "member_pubkey": hex_encode(&id.member_pk),
             "device_pubkey": hex_encode(&id.device_pk),
             "device_cert": hex_encode(&id.cert.encode_to_vec()),
-            "recovery_pubkey": hex_encode(recovery_pk),
-        })
-        .to_string()
-        .into_bytes();
+        });
+        if let Some(recovery_pk) = recovery_pk {
+            body["recovery_pubkey"] = json!(hex_encode(recovery_pk));
+        }
+        let mut req = bare_request("POST", "/setup/founder");
+        req.body = body.to_string().into_bytes();
         let resp = handle_request(state, &req);
         let value: serde_json::Value =
             serde_json::from_slice(&resp.body).unwrap_or(serde_json::Value::Null);
@@ -12092,7 +12104,13 @@ mod tests {
         let recovery = SigningKey::from_bytes(&[99u8; 32]);
         let recovery_pk = recovery.verifying_key().to_bytes();
 
-        let (status, body) = setup_founder(&state, &founder, "Founder", "phone", &recovery_pk);
+        let (status, body) = setup_founder(
+            &state,
+            &founder,
+            "Founder",
+            "phone",
+            Some(&recovery_pk),
+        );
         assert_eq!(status, 200, "setup body: {body}");
         assert_eq!(body["member_pubkey"], hex_encode(&founder.member_pk));
         assert_eq!(body["device_pubkey"], hex_encode(&founder.device_pk));
@@ -12154,11 +12172,23 @@ mod tests {
         let recovery_pk = SigningKey::from_bytes(&[99u8; 32])
             .verifying_key()
             .to_bytes();
-        let (status, _) = setup_founder(&state, &founder, "Founder", "phone", &recovery_pk);
+        let (status, _) = setup_founder(
+            &state,
+            &founder,
+            "Founder",
+            "phone",
+            Some(&recovery_pk),
+        );
         assert_eq!(status, 200);
 
         let second = make_identity(21, 22, "phone", now_epoch());
-        let (status, body) = setup_founder(&state, &second, "Second", "phone", &recovery_pk);
+        let (status, body) = setup_founder(
+            &state,
+            &second,
+            "Second",
+            "phone",
+            Some(&recovery_pk),
+        );
         assert_eq!(status, 409, "second setup body: {body}");
         assert!(body["error"]
             .as_str()
@@ -12179,8 +12209,13 @@ mod tests {
         // A device label that breaks the keystore label rules.
         let state = empty_state();
         let founder = make_identity(11, 12, "phone", now);
-        let (status, body) =
-            setup_founder(&state, &founder, "Founder", "bad label!", &recovery_pk);
+        let (status, body) = setup_founder(
+            &state,
+            &founder,
+            "Founder",
+            "bad label!",
+            Some(&recovery_pk),
+        );
         assert_eq!(status, 400, "label body: {body}");
         assert_eq!(
             state.store.lock().unwrap().user_count().unwrap(),
@@ -12189,7 +12224,13 @@ mod tests {
 
         // A label that does not match the certificate's label.
         let state = empty_state();
-        let (status, _) = setup_founder(&state, &founder, "Founder", "tablet", &recovery_pk);
+        let (status, _) = setup_founder(
+            &state,
+            &founder,
+            "Founder",
+            "tablet",
+            Some(&recovery_pk),
+        );
         assert_eq!(status, 400);
         assert_eq!(state.store.lock().unwrap().user_count().unwrap(), 0);
 
@@ -12237,7 +12278,13 @@ mod tests {
         let recovery_pk = SigningKey::from_bytes(&[99u8; 32])
             .verifying_key()
             .to_bytes();
-        let (status, _) = setup_founder(&state, &founder, "Founder", "phone", &recovery_pk);
+        let (status, _) = setup_founder(
+            &state,
+            &founder,
+            "Founder",
+            "phone",
+            Some(&recovery_pk),
+        );
         assert_eq!(status, 200);
 
         let newcomer = make_identity(21, 22, "phone", now_epoch());
@@ -12266,6 +12313,48 @@ mod tests {
     }
 
     #[test]
+    fn setup_founder_without_recovery_pubkey_creates_no_recovery_approver() {
+        let state = empty_state();
+        let now = now_epoch();
+        let founder = make_identity(11, 12, "phone", now);
+
+        let (status, body) = setup_founder(&state, &founder, "Founder", "phone", None);
+        assert_eq!(status, 200, "setup body: {body}");
+        assert_eq!(body["member_pubkey"], hex_encode(&founder.member_pk));
+
+        let store = state.store.lock().unwrap();
+        let count: i64 = store
+            .connection()
+            .query_row("SELECT COUNT(*) FROM recovery_approvers", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(count, 0);
+        assert_eq!(store.user_count().unwrap(), 1);
+        assert!(store.user_exists(&founder.member_pk));
+    }
+
+    #[test]
+    fn setup_founder_malformed_recovery_pubkey_is_400() {
+        let state = empty_state();
+        let now = now_epoch();
+        let founder = make_identity(11, 12, "phone", now);
+        let mut req = bare_request("POST", "/setup/founder");
+        req.body = json!({
+            "display_name": "Founder",
+            "device_label": "phone",
+            "member_pubkey": hex_encode(&founder.member_pk),
+            "device_pubkey": hex_encode(&founder.device_pk),
+            "device_cert": hex_encode(&founder.cert.encode_to_vec()),
+            "recovery_pubkey": "not-valid-hex",
+        })
+        .to_string()
+        .into_bytes();
+        let resp = handle_request(&state, &req);
+        assert_eq!(resp.status, 400);
+        assert!(String::from_utf8_lossy(&resp.body).contains("recovery_pubkey"));
+        assert_eq!(state.store.lock().unwrap().user_count().unwrap(), 0);
+    }
+
+    #[test]
     fn setup_status_reports_fresh_before_and_not_fresh_after() {
         let state = empty_state();
         let (status, body) = setup_status(&state);
@@ -12277,7 +12366,13 @@ mod tests {
         let recovery_pk = SigningKey::from_bytes(&[99u8; 32])
             .verifying_key()
             .to_bytes();
-        let (status, _) = setup_founder(&state, &founder, "Founder", "phone", &recovery_pk);
+        let (status, _) = setup_founder(
+            &state,
+            &founder,
+            "Founder",
+            "phone",
+            Some(&recovery_pk),
+        );
         assert_eq!(status, 200);
 
         let (status, body) = setup_status(&state);
