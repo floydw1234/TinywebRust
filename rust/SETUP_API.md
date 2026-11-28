@@ -38,7 +38,7 @@ validation):
 
 ### Request
 
-All six fields are required.
+Five fields are required; `recovery_pubkey` is optional.
 
 | Field | Type | Encoding / rules |
 | --- | --- | --- |
@@ -47,7 +47,7 @@ All six fields are required.
 | `member_pubkey` | string | Hex, 32 bytes (64 hex chars). The founding member's Ed25519 public key. |
 | `device_pubkey` | string | Hex, 32 bytes. The first device's Ed25519 public key. |
 | `device_cert` | string | Hex of the serialized `DeviceCertificate` protobuf (see "Device certificates" below). Must bind exactly `member_pubkey` + `device_pubkey`. |
-| `recovery_pubkey` | string | Hex, 32 bytes. The household recovery (backup card) public key. |
+| `recovery_pubkey` | string | Optional. Hex, 32 bytes. Absent → setup succeeds, no `recovery_approvers` row; valid → recorded; malformed → 400. |
 
 Example:
 
@@ -62,6 +62,8 @@ Example:
 }
 ```
 
+`recovery_pubkey` is optional; omit it to set up with no recovery key.
+
 ### Validation (bad input -> HTTP 400)
 
 In order (the body must parse as JSON before the fresh-household
@@ -75,11 +77,14 @@ check above can run):
    applies when a device key is created), else
    `{"error": "Missing or invalid device_label"}` or
    `{"error": "Invalid device label"}`.
-4. `member_pubkey`, `device_pubkey`, and `recovery_pubkey` must each be
-   hex decoding to exactly 32 bytes, else
+4. `member_pubkey` and `device_pubkey` must each be hex decoding
+   to exactly 32 bytes, else
    `{"error": "Missing or invalid member_pubkey"}` /
-   `{"error": "Missing or invalid device_pubkey"}` /
-   `{"error": "Missing or invalid recovery_pubkey"}`.
+   `{"error": "Missing or invalid device_pubkey"}`.
+   `recovery_pubkey`, when present, must be hex decoding to
+   exactly 32 bytes, else
+   `{"error": "Missing or invalid recovery_pubkey"}`; absent is
+   not an error.
 5. `device_cert` must be present (`{"error": "Missing device_cert"}`),
    must be hex (`{"error": "Invalid device_cert"}`), and must decode as
    a `DeviceCertificate` protobuf
@@ -121,9 +126,10 @@ indistinguishable from a CLI-bootstrapped founder in the database:
   `label` = the certificate label, `cert` = the serialized certificate
   bytes, `cert_hash` = SHA-256 of those bytes, `status = 'active'`,
   and `issued_at` / `expires_at` taken from the certificate.
-- `recovery_approvers`: one row, `recovery_pubkey` = the request's
-  recovery key, `label = 'backup card'`. This record is kept at
-  setup only: the recovery key confers no approval right and
+- `recovery_approvers`: one row only when `recovery_pubkey` was
+  supplied, `recovery_pubkey` = the request's recovery key,
+  `label = 'backup card'`; omitted → no row. This record is kept
+  at setup only: the recovery key confers no approval right and
   cannot approve an enrollment (see `POST /enroll/approve`).
 - `enrollments`: one audit row with `member_pubkey`, `device_pubkey`,
   `cert_hash`, `approver_kind = 'founder'`,
