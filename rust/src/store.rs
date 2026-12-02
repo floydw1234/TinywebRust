@@ -449,6 +449,8 @@ pub struct RosterMergeReport {
     pub visibility_updated: usize,
     pub monitoring_applied: bool,
     pub box_capabilities_applied: bool,
+    /// Backup-key rows applied by roster merge (registrations and clears).
+    pub backup_keys_applied: usize,
 }
 
 enum RosterUserMerge {
@@ -519,6 +521,11 @@ pub struct DeviceEntry {
     pub created_at: u64,
     /// Last row modification (epoch seconds).
     pub updated_at: u64,
+    /// Backup pubkey that blessed this device (Brief BK1), when
+    /// enrolled by backup blessing instead of a member-signed
+    /// certificate. The stored cert then carries the backup
+    /// key's blessing signature, re-verified against this key.
+    pub backup_pubkey: Option<[u8; PUBKEY_SIZE]>,
 }
 
 /// One row of the `groups` table (Phase C1): a named group
@@ -1052,6 +1059,22 @@ pub struct VisibilitySettingRow {
     pub updated_at: u64,
 }
 
+/// One per-member backup-key record (Brief BK1). `backup_pubkey`
+/// is `None` for a clear tombstone: the row stays so roster merge
+/// can propagate the clear and refuse older registrations.
+/// `signature` is the member key over
+/// `crate::identity::backup_registration_digest` (empty for a
+/// tombstone, whose authority is `set_by` being the member or
+/// the founder).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BackupKeyRow {
+    pub member_pubkey: [u8; PUBKEY_SIZE],
+    pub backup_pubkey: Option<[u8; PUBKEY_SIZE]>,
+    pub set_by: [u8; PUBKEY_SIZE],
+    pub updated_at: u64,
+    pub signature: Vec<u8>,
+}
+
 /// One row of the `sessions` table (Phase B4, DESIGN.md §9):
 /// one device's ratchet state for one sender session. The row
 /// is keyed by (session, owning device) because every device
@@ -1407,7 +1430,10 @@ const ADD_PEER_TLS_CERT_SHA256: &str =
 const ADD_BOX_PAIR_TLS: &str =
     "ALTER TABLE box_pair_requests ADD COLUMN tls_cert_sha256 TEXT;";
 const CREATE_NODE_TRUST: &str = "CREATE TABLE IF NOT EXISTS node_trust ( node_pubkey BLOB PRIMARY KEY, hostname TEXT, trusted_at INTEGER NOT NULL, source TEXT NOT NULL DEFAULT '');";
-const CREATE_DEVICES: &str = "CREATE TABLE IF NOT EXISTS devices ( member_pubkey BLOB NOT NULL, device_pubkey BLOB NOT NULL, label TEXT NOT NULL DEFAULT '', cert BLOB NOT NULL, cert_hash BLOB NOT NULL, status TEXT NOT NULL DEFAULT 'active', issued_at INTEGER NOT NULL DEFAULT 0, expires_at INTEGER NOT NULL DEFAULT 0, revoked_at INTEGER, created_at INTEGER NOT NULL DEFAULT (strftime('%s','now')), updated_at INTEGER NOT NULL DEFAULT (strftime('%s','now')), PRIMARY KEY (member_pubkey, device_pubkey));";
+const CREATE_DEVICES: &str = "CREATE TABLE IF NOT EXISTS devices ( member_pubkey BLOB NOT NULL, device_pubkey BLOB NOT NULL, label TEXT NOT NULL DEFAULT '', cert BLOB NOT NULL, cert_hash BLOB NOT NULL, status TEXT NOT NULL DEFAULT 'active', issued_at INTEGER NOT NULL DEFAULT 0, expires_at INTEGER NOT NULL DEFAULT 0, revoked_at INTEGER, created_at INTEGER NOT NULL DEFAULT (strftime('%s','now')), updated_at INTEGER NOT NULL DEFAULT (strftime('%s','now')), backup_pubkey BLOB, PRIMARY KEY (member_pubkey, device_pubkey));";
+const ADD_DEVICES_BACKUP_PUBKEY: &str =
+    "ALTER TABLE devices ADD COLUMN backup_pubkey BLOB;";
+const CREATE_BACKUP_KEYS: &str = "CREATE TABLE IF NOT EXISTS backup_keys ( member_pubkey BLOB PRIMARY KEY, backup_pubkey BLOB, set_by BLOB NOT NULL, updated_at INTEGER NOT NULL DEFAULT 0, signature BLOB NOT NULL DEFAULT '');";
 const CREATE_PAIRING_CODES: &str = "CREATE TABLE IF NOT EXISTS pairing_codes ( code_hash BLOB PRIMARY KEY, member_pubkey BLOB NOT NULL, device_pubkey BLOB NOT NULL, display_name TEXT NOT NULL DEFAULT '', cert BLOB NOT NULL, cert_hash BLOB NOT NULL, status TEXT NOT NULL DEFAULT 'pending', created_at INTEGER NOT NULL, expires_at INTEGER NOT NULL, used_at INTEGER, invite_id TEXT, is_fledgling INTEGER NOT NULL DEFAULT 0, fledgling_sponsor_member_pubkey BLOB);";
 const ADD_PAIRING_INVITE_ID: &str = "ALTER TABLE pairing_codes ADD COLUMN invite_id TEXT;";
 const ADD_PAIRING_IS_FLEDGLING: &str = "ALTER TABLE pairing_codes ADD COLUMN is_fledgling INTEGER NOT NULL DEFAULT 0;";
@@ -3678,7 +3704,7 @@ impl Store {
     pub fn roster_devices_list(&self) -> Result<Vec<DeviceEntry>> {
         self.devices_init()?;
         let mut stmt = self.conn.prepare(
-            "SELECT member_pubkey, device_pubkey, label, cert, cert_hash, status, issued_at, expires_at, revoked_at, created_at, updated_at FROM devices ORDER BY member_pubkey ASC, device_pubkey ASC",
+            "SELECT member_pubkey, device_pubkey, label, cert, cert_hash, status, issued_at, expires_at, revoked_at, created_at, updated_at, backup_pubkey FROM devices ORDER BY member_pubkey ASC, device_pubkey ASC",
         )?;
         let rows = stmt.query_map([], device_from_row)?;
         let mut out = Vec::new();
@@ -4020,13 +4046,35 @@ impl Store {
         self.devices_init()?;
         let cert = crate::proto::DeviceCertificate::decode(entry.cert.as_slice())
             .map_err(|e| invalid(&format!("roster device cert decode: {e}")))?;
-        crate::identity::verify_device_certificate(&cert, now).map_err(|e| {
-            invalid(&format!("roster device cert rejected: {e}"))
-        })?;
         if cert.member_pubkey != entry.member_pubkey[..]
             || cert.device_pubkey != entry.device_pubkey[..]
         {
             return Err(invalid("roster device cert names different keys than the row"));
+        }
+        if crate::identity::verify_device_certificate(&cert, now).is_err() {
+            // Backup-blessed device: accept only when the key
+            // that blessed it is the member's currently
+            // registered backup key and the blessing verifies.
+            let Some(backup_pubkey) = entry.backup_pubkey else {
+                return Err(invalid("roster device cert rejected"));
+            };
+            let registered = self
+                .backup_key_get(&entry.member_pubkey)?
+                .and_then(|r| r.backup_pubkey);
+            if registered != Some(backup_pubkey) {
+                return Err(invalid(
+                    "roster backup-blessed device names an unregistered backup key",
+                ));
+            }
+            crate::identity::verify_backup_blessing(
+                &backup_pubkey,
+                &entry.member_pubkey,
+                &entry.device_pubkey,
+                &cert.label,
+                cert.issued_at,
+                &cert.signature,
+            )
+            .map_err(|e| invalid(&format!("roster backup blessing rejected: {e}")))?;
         }
         // A removed member's devices stay dropped: a stale
         // active device row never re-trusts them.
@@ -4048,7 +4096,7 @@ impl Store {
             (entry.status.as_str(), entry.revoked_at.map(|t| t as i64))
         };
         self.conn.execute(
-            "INSERT INTO devices (member_pubkey, device_pubkey, label, cert, cert_hash, status, issued_at, expires_at, revoked_at, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(member_pubkey, device_pubkey) DO UPDATE SET label=excluded.label, cert=excluded.cert, cert_hash=excluded.cert_hash, status=excluded.status, issued_at=excluded.issued_at, expires_at=excluded.expires_at, revoked_at=excluded.revoked_at, updated_at=excluded.updated_at",
+            "INSERT INTO devices (member_pubkey, device_pubkey, label, cert, cert_hash, status, issued_at, expires_at, revoked_at, created_at, updated_at, backup_pubkey) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(member_pubkey, device_pubkey) DO UPDATE SET label=excluded.label, cert=excluded.cert, cert_hash=excluded.cert_hash, status=excluded.status, issued_at=excluded.issued_at, expires_at=excluded.expires_at, revoked_at=excluded.revoked_at, updated_at=excluded.updated_at, backup_pubkey=excluded.backup_pubkey",
             params![
                 &entry.member_pubkey[..],
                 &entry.device_pubkey[..],
@@ -4061,6 +4109,7 @@ impl Store {
                 revoked_at,
                 entry.created_at as i64,
                 entry.updated_at as i64,
+                entry.backup_pubkey.as_ref().map(|k| &k[..]),
             ],
         )?;
         Ok(true)
@@ -4077,8 +4126,45 @@ impl Store {
         issued_at: u64,
         now: u64,
     ) -> Result<RosterMergeReport> {
-        let mut report =
-            self.roster_merge_inner(users, devices, trust, parent_links, visibility, issued_at, now)?;
+        self.roster_merge_full(
+            users,
+            devices,
+            trust,
+            parent_links,
+            visibility,
+            monitoring,
+            &[],
+            issued_at,
+            now,
+        )
+    }
+
+    /// Roster merge including backup-key rows (Brief BK1), merged
+    /// before devices so backup-blessed device rows can be
+    /// checked against the registration they name.
+    #[allow(clippy::too_many_arguments)]
+    pub fn roster_merge_full(
+        &self,
+        users: &[RosterUserRow],
+        devices: &[DeviceEntry],
+        trust: &[NodeTrustEntry],
+        parent_links: &[ParentLinkRow],
+        visibility: &[VisibilitySettingRow],
+        monitoring: Option<&MonitoringSetting>,
+        backup_keys: &[BackupKeyRow],
+        issued_at: u64,
+        now: u64,
+    ) -> Result<RosterMergeReport> {
+        let mut report = self.roster_merge_inner(
+            users,
+            devices,
+            trust,
+            parent_links,
+            visibility,
+            backup_keys,
+            issued_at,
+            now,
+        )?;
         if let Some(m) = monitoring {
             report.monitoring_applied = self.roster_merge_monitoring(m)?;
         }
@@ -4119,7 +4205,7 @@ impl Store {
         visibility: &[VisibilitySettingRow],
         now: u64,
     ) -> Result<RosterMergeReport> {
-        self.roster_merge_inner(users, devices, trust, parent_links, visibility, now, now)
+        self.roster_merge_inner(users, devices, trust, parent_links, visibility, &[], now, now)
     }
 
     fn roster_merge_inner(
@@ -4129,6 +4215,7 @@ impl Store {
         trust: &[NodeTrustEntry],
         parent_links: &[ParentLinkRow],
         visibility: &[VisibilitySettingRow],
+        backup_keys: &[BackupKeyRow],
         _issued_at: u64,
         now: u64,
     ) -> Result<RosterMergeReport> {
@@ -4145,6 +4232,16 @@ impl Store {
                     report.users_updated += 1;
                 }
                 RosterUserMerge::Unchanged => {}
+            }
+        }
+        for row in backup_keys {
+            match self.roster_merge_backup_key(row) {
+                Ok(true) => report.backup_keys_applied += 1,
+                Ok(false) => {}
+                Err(e) => eprintln!(
+                    "roster merge: refused backup key for member {}: {e:?}",
+                    hex_encode_pubkey(&row.member_pubkey)
+                ),
             }
         }
         for device in devices {
@@ -4292,6 +4389,16 @@ impl Store {
     /// this first, like the C `ensure_initialized`.
     pub fn devices_init(&self) -> Result<()> {
         self.conn.execute_batch(CREATE_DEVICES)?;
+        match self.conn.execute_batch(ADD_DEVICES_BACKUP_PUBKEY) {
+            Ok(()) => {}
+            Err(e) if e.to_string().contains("duplicate column name") => {}
+            Err(e) => return Err(e.into()),
+        }
+        Ok(())
+    }
+
+    pub fn backup_keys_init(&self) -> Result<()> {
+        self.conn.execute_batch(CREATE_BACKUP_KEYS)?;
         Ok(())
     }
 
@@ -4325,7 +4432,7 @@ impl Store {
     ) -> Result<Option<DeviceEntry>> {
         self.devices_init()?;
         let mut stmt = self.conn.prepare(
-            "SELECT member_pubkey, device_pubkey, label, cert, cert_hash, status, issued_at, expires_at, revoked_at, created_at, updated_at FROM devices WHERE member_pubkey = ? AND device_pubkey = ?",
+            "SELECT member_pubkey, device_pubkey, label, cert, cert_hash, status, issued_at, expires_at, revoked_at, created_at, updated_at, backup_pubkey FROM devices WHERE member_pubkey = ? AND device_pubkey = ?",
         )?;
         let mut rows = stmt.query(params![&member_pubkey[..], &device_pubkey[..]])?;
         match rows.next()? {
@@ -4359,7 +4466,7 @@ impl Store {
     pub fn device_list(&self, member_pubkey: &[u8; PUBKEY_SIZE]) -> Result<Vec<DeviceEntry>> {
         self.devices_init()?;
         let mut stmt = self.conn.prepare(
-            "SELECT member_pubkey, device_pubkey, label, cert, cert_hash, status, issued_at, expires_at, revoked_at, created_at, updated_at FROM devices WHERE member_pubkey = ? ORDER BY issued_at ASC, device_pubkey ASC",
+            "SELECT member_pubkey, device_pubkey, label, cert, cert_hash, status, issued_at, expires_at, revoked_at, created_at, updated_at, backup_pubkey FROM devices WHERE member_pubkey = ? ORDER BY issued_at ASC, device_pubkey ASC",
         )?;
         let rows = stmt.query_map(params![&member_pubkey[..]], device_from_row)?;
         let mut out = Vec::new();
@@ -4463,7 +4570,30 @@ impl Store {
             );
             return Ok(false);
         }
-        Ok(crate::identity::verify_device_certificate(&cert, now).is_ok())
+        if crate::identity::verify_device_certificate(&cert, now).is_ok() {
+            return Ok(true);
+        }
+        // Backup-blessed device (Brief BK1): the stored cert
+        // carries the backup key's blessing signature instead of
+        // a member signature. Re-verify that blessing against
+        // the backup key recorded at enrollment, so a tampered
+        // row does not become trusted and later backup rotation
+        // or clearing does not untrust an enrolled device.
+        if let Some(backup_pubkey) = entry.backup_pubkey {
+            if cert.expires_at != 0 && now >= cert.expires_at {
+                return Ok(false);
+            }
+            return Ok(crate::identity::verify_backup_blessing(
+                &backup_pubkey,
+                member_pubkey,
+                device_pubkey,
+                &cert.label,
+                cert.issued_at,
+                &cert.signature,
+            )
+            .is_ok());
+        }
+        Ok(false)
     }
 
     // -- enrollment (Phase B3, DESIGN.md §3.2) --------------------
@@ -5905,6 +6035,257 @@ impl Store {
         }
         self.monitoring_set(incoming.enabled, &set_by, incoming.updated_at)?;
         Ok(true)
+    }
+
+    // -- backup keys (Brief BK1) --------------------------------
+
+    /// Register or replace a member's backup key. The caller
+    /// (API layer) has verified the member signature; this stores
+    /// it so roster merge can re-verify on other boxes.
+    pub fn backup_key_set(
+        &self,
+        member_pubkey: &[u8; PUBKEY_SIZE],
+        backup_pubkey: &[u8; PUBKEY_SIZE],
+        set_by: &[u8; PUBKEY_SIZE],
+        updated_at: u64,
+        signature: &[u8],
+    ) -> Result<()> {
+        self.backup_keys_init()?;
+        self.conn.execute(
+            "INSERT INTO backup_keys (member_pubkey, backup_pubkey, set_by, updated_at, signature) VALUES (?, ?, ?, ?, ?) ON CONFLICT(member_pubkey) DO UPDATE SET backup_pubkey=excluded.backup_pubkey, set_by=excluded.set_by, updated_at=excluded.updated_at, signature=excluded.signature",
+            params![&member_pubkey[..], &backup_pubkey[..], &set_by[..], updated_at as i64, signature],
+        )?;
+        Ok(())
+    }
+
+    /// The full backup-key row for a member (including a clear
+    /// tombstone), `Ok(None)` when never recorded.
+    pub fn backup_key_record_get(
+        &self,
+        member_pubkey: &[u8; PUBKEY_SIZE],
+    ) -> Result<Option<BackupKeyRow>> {
+        self.backup_keys_init()?;
+        let mut stmt = self.conn.prepare(
+            "SELECT member_pubkey, backup_pubkey, set_by, updated_at, signature FROM backup_keys WHERE member_pubkey = ?",
+        )?;
+        let mut rows = stmt.query(params![&member_pubkey[..]])?;
+        match rows.next()? {
+            Some(row) => {
+                let member: Vec<u8> = row.get(0)?;
+                let backup: Option<Vec<u8>> = row.get(1)?;
+                let set_by: Vec<u8> = row.get(2)?;
+                if member.len() != PUBKEY_SIZE || set_by.len() != PUBKEY_SIZE {
+                    return Ok(None);
+                }
+                Ok(Some(BackupKeyRow {
+                    member_pubkey: blob_to_array(&member),
+                    backup_pubkey: backup.and_then(|b| blob_to_opt_pubkey(Some(b))),
+                    set_by: blob_to_array(&set_by),
+                    updated_at: row.get::<_, i64>(3)? as u64,
+                    signature: row.get(4)?,
+                }))
+            }
+            None => Ok(None),
+        }
+    }
+
+    /// The active backup-key row for a member: `None` when no
+    /// key is registered or it was cleared (fails closed).
+    pub fn backup_key_get(
+        &self,
+        member_pubkey: &[u8; PUBKEY_SIZE],
+    ) -> Result<Option<BackupKeyRow>> {
+        Ok(self
+            .backup_key_record_get(member_pubkey)?
+            .filter(|r| r.backup_pubkey.is_some()))
+    }
+
+    /// Every backup-key row (including tombstones) for roster export.
+    pub fn backup_keys_list(&self) -> Result<Vec<BackupKeyRow>> {
+        self.backup_keys_init()?;
+        let mut stmt = self.conn.prepare(
+            "SELECT member_pubkey, backup_pubkey, set_by, updated_at, signature FROM backup_keys ORDER BY member_pubkey ASC",
+        )?;
+        let rows = stmt.query_map([], |row| {
+            let member: Vec<u8> = row.get(0)?;
+            let backup: Option<Vec<u8>> = row.get(1)?;
+            let set_by: Vec<u8> = row.get(2)?;
+            Ok((member, backup, set_by, row.get::<_, i64>(3)?, row.get::<_, Vec<u8>>(4)?))
+        })?;
+        let mut out = Vec::new();
+        for r in rows {
+            let (member, backup, set_by, updated_at, signature) = r?;
+            if member.len() == PUBKEY_SIZE && set_by.len() == PUBKEY_SIZE {
+                out.push(BackupKeyRow {
+                    member_pubkey: blob_to_array(&member),
+                    backup_pubkey: backup.and_then(|b| blob_to_opt_pubkey(Some(b))),
+                    set_by: blob_to_array(&set_by),
+                    updated_at: updated_at as u64,
+                    signature,
+                });
+            }
+        }
+        Ok(out)
+    }
+
+    /// Clear a member's backup key, leaving a tombstone so the
+    /// clear propagates by roster merge and older registrations
+    /// cannot resurrect it. Returns whether an active key was cleared.
+    pub fn backup_key_clear(
+        &self,
+        member_pubkey: &[u8; PUBKEY_SIZE],
+        set_by: &[u8; PUBKEY_SIZE],
+        now: u64,
+    ) -> Result<bool> {
+        self.backup_keys_init()?;
+        if self.backup_key_get(member_pubkey)?.is_none() {
+            return Ok(false);
+        }
+        self.conn.execute(
+            "INSERT INTO backup_keys (member_pubkey, backup_pubkey, set_by, updated_at, signature) VALUES (?, NULL, ?, ?, ?) ON CONFLICT(member_pubkey) DO UPDATE SET backup_pubkey=NULL, set_by=excluded.set_by, updated_at=excluded.updated_at, signature=excluded.signature",
+            params![&member_pubkey[..], &set_by[..], now as i64, &[] as &[u8]],
+        )?;
+        Ok(true)
+    }
+
+    /// Merge one backup-key row from a peer roster. A
+    /// registration is accepted only when `set_by` is the member
+    /// and the stored member signature verifies over the
+    /// registration digest — the relaying box is never trusted.
+    /// A clear tombstone is accepted only from the member or
+    /// the founder. Strictly newer `updated_at` wins.
+    pub fn roster_merge_backup_key(&self, row: &BackupKeyRow) -> Result<bool> {
+        self.backup_keys_init()?;
+        if let Some(local) = self.backup_key_record_get(&row.member_pubkey)? {
+            if row.updated_at <= local.updated_at {
+                return Ok(false);
+            }
+        }
+        match row.backup_pubkey {
+            Some(backup) => {
+                if row.set_by != row.member_pubkey {
+                    eprintln!(
+                        "roster merge: refused backup key for member {}: set_by is not the member",
+                        hex_encode_pubkey(&row.member_pubkey)
+                    );
+                    return Ok(false);
+                }
+                if !self.user_exists(&row.member_pubkey) {
+                    eprintln!(
+                        "roster merge: refused backup key for unregistered member {}",
+                        hex_encode_pubkey(&row.member_pubkey)
+                    );
+                    return Ok(false);
+                }
+                if crate::identity::verify_backup_registration(
+                    &row.member_pubkey,
+                    &backup,
+                    row.updated_at,
+                    &row.signature,
+                )
+                .is_err()
+                {
+                    return Ok(false);
+                }
+                self.backup_key_set(
+                    &row.member_pubkey,
+                    &backup,
+                    &row.set_by,
+                    row.updated_at,
+                    &row.signature,
+                )?;
+            }
+            None => {
+                let founder = self.member_role_founders_pubkey()?;
+                if row.set_by != row.member_pubkey && Some(row.set_by) != founder {
+                    eprintln!(
+                        "roster merge: refused backup-key clear for member {}: set_by is neither member nor founder",
+                        hex_encode_pubkey(&row.member_pubkey)
+                    );
+                    return Ok(false);
+                }
+                self.conn.execute(
+                    "INSERT INTO backup_keys (member_pubkey, backup_pubkey, set_by, updated_at, signature) VALUES (?, NULL, ?, ?, ?) ON CONFLICT(member_pubkey) DO UPDATE SET backup_pubkey=NULL, set_by=excluded.set_by, updated_at=excluded.updated_at, signature=excluded.signature",
+                    params![&row.member_pubkey[..], &row.set_by[..], row.updated_at as i64, &[] as &[u8]],
+                )?;
+            }
+        }
+        Ok(true)
+    }
+
+    /// Enroll a device blessed by the member's registered backup
+    /// key (Brief BK1): verifies the blessing against the stored
+    /// registration, then writes the device row and enrollment
+    /// audit record in one transaction. The stored certificate
+    /// carries the backup blessing signature and `backup_pubkey`
+    /// records which key blessed it, so trust checks re-verify
+    /// the blessing (never the member cert signature) and survive
+    /// later backup rotation or clearing. The member's user row
+    /// and role are untouched — standing follows the member record.
+    #[allow(clippy::too_many_arguments)]
+    pub fn device_enroll_backup_blessed(
+        &self,
+        member_pubkey: &[u8; PUBKEY_SIZE],
+        device_pubkey: &[u8; PUBKEY_SIZE],
+        label: &str,
+        timestamp: u64,
+        signature: &[u8],
+        now: u64,
+    ) -> Result<()> {
+        self.devices_init()?;
+        self.enrollments_init()?;
+        let Some(row) = self.backup_key_get(member_pubkey)? else {
+            return Err(invalid("no backup key registered for member"));
+        };
+        let backup_pubkey = row.backup_pubkey.expect("active row has a backup key");
+        crate::identity::verify_backup_blessing(
+            &backup_pubkey,
+            member_pubkey,
+            device_pubkey,
+            label,
+            timestamp,
+            signature,
+        )
+        .map_err(|e| invalid(&format!("backup blessing rejected: {e}")))?;
+        if self.device_get(member_pubkey, device_pubkey)?.is_some() {
+            return Err(invalid("device already enrolled or revoked"));
+        }
+        let cert = DeviceCertificate {
+            member_pubkey: member_pubkey.to_vec(),
+            device_pubkey: device_pubkey.to_vec(),
+            label: label.to_string(),
+            issued_at: timestamp,
+            expires_at: 0,
+            signature: signature.to_vec(),
+        };
+        let cert_bytes = cert.encode_to_vec();
+        let cert_hash: [u8; 32] = Sha256::digest(&cert_bytes).into();
+        let tx = self.conn.unchecked_transaction()?;
+        insert_device_row_with_backup(
+            &tx,
+            &cert,
+            &cert_bytes,
+            &cert_hash,
+            now,
+            Some(&backup_pubkey),
+        )?;
+        insert_enrollment_row(
+            &tx,
+            &EnrollmentRecord {
+                id: 0,
+                member_pubkey: *member_pubkey,
+                device_pubkey: *device_pubkey,
+                cert_hash,
+                approver_kind: "backup".to_string(),
+                approver_member_pubkey: None,
+                approver_device_pubkey: None,
+                approval_signature: signature.to_vec(),
+                approval_timestamp: timestamp,
+                created_at: now,
+            },
+        )?;
+        tx.commit()?;
+        Ok(())
     }
 
     /// Add a member to a conversation's member list (the
@@ -9261,8 +9642,19 @@ fn insert_device_row(
     cert_hash: &[u8; 32],
     now: u64,
 ) -> Result<()> {
+    insert_device_row_with_backup(conn, cert, cert_bytes, cert_hash, now, None)
+}
+
+fn insert_device_row_with_backup(
+    conn: &Connection,
+    cert: &DeviceCertificate,
+    cert_bytes: &[u8],
+    cert_hash: &[u8; 32],
+    now: u64,
+    backup_pubkey: Option<&[u8; PUBKEY_SIZE]>,
+) -> Result<()> {
     conn.execute(
-        "INSERT INTO devices (member_pubkey, device_pubkey, label, cert, cert_hash, status, issued_at, expires_at, revoked_at, created_at, updated_at) VALUES (?, ?, ?, ?, ?, 'active', ?, ?, NULL, ?, ?) ON CONFLICT(member_pubkey, device_pubkey) DO UPDATE SET label=excluded.label, cert=excluded.cert, cert_hash=excluded.cert_hash, status='active', issued_at=excluded.issued_at, expires_at=excluded.expires_at, revoked_at=NULL, updated_at=excluded.updated_at",
+        "INSERT INTO devices (member_pubkey, device_pubkey, label, cert, cert_hash, status, issued_at, expires_at, revoked_at, created_at, updated_at, backup_pubkey) VALUES (?, ?, ?, ?, ?, 'active', ?, ?, NULL, ?, ?, ?) ON CONFLICT(member_pubkey, device_pubkey) DO UPDATE SET label=excluded.label, cert=excluded.cert, cert_hash=excluded.cert_hash, status='active', issued_at=excluded.issued_at, expires_at=excluded.expires_at, revoked_at=NULL, updated_at=excluded.updated_at, backup_pubkey=excluded.backup_pubkey",
         params![
             &cert.member_pubkey[..],
             &cert.device_pubkey[..],
@@ -9273,6 +9665,7 @@ fn insert_device_row(
             cert.expires_at as i64,
             now as i64,
             now as i64,
+            backup_pubkey.map(|k| &k[..]),
         ],
     )?;
     Ok(())
@@ -9446,6 +9839,7 @@ fn device_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<DeviceEntry> {
         revoked_at: row.get::<_, Option<i64>>(8)?.map(|v| v as u64),
         created_at: row.get::<_, i64>(9)? as u64,
         updated_at: row.get::<_, i64>(10)? as u64,
+        backup_pubkey: blob_to_opt_pubkey(row.get(11)?),
     })
 }
 

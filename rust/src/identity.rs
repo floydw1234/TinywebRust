@@ -381,6 +381,95 @@ pub fn enrollment_approval_digest_v2(
     hasher.finalize().into()
 }
 
+/// Domain separator for the backup-key registration digest.
+pub const BACKUP_REGISTRATION_DOMAIN: &[u8] = b"TWBACKUPREG\0";
+/// Domain separator for the backup device-blessing digest.
+pub const BACKUP_BLESSING_DOMAIN: &[u8] = b"TWBACKUPBLESS\0";
+
+/// Signing digest for a backup-key registration:
+/// `SHA256("TWBACKUPREG\0" || member_pubkey || backup_pubkey ||
+/// updated_at (LE u64))`. Signed by the member key; the
+/// `updated_at` term stops a relaying box replaying an old
+/// registration under a forged newer timestamp.
+pub fn backup_registration_digest(
+    member_pubkey: &[u8; SIGN_PUBKEY_SIZE],
+    backup_pubkey: &[u8; SIGN_PUBKEY_SIZE],
+    updated_at: u64,
+) -> [u8; 32] {
+    let mut hasher = Sha256::new();
+    hasher.update(BACKUP_REGISTRATION_DOMAIN);
+    hasher.update(member_pubkey);
+    hasher.update(backup_pubkey);
+    hasher.update(updated_at.to_le_bytes());
+    hasher.finalize().into()
+}
+
+/// Signing digest for a backup device blessing:
+/// `SHA256("TWBACKUPBLESS\0" || member_pubkey || device_pubkey ||
+/// SHA256(label) || timestamp (LE u64))`. Signed by the backup
+/// key; mirrors `device_certificate_digest` (label hashed).
+pub fn backup_device_blessing_digest(
+    member_pubkey: &[u8; SIGN_PUBKEY_SIZE],
+    device_pubkey: &[u8; SIGN_PUBKEY_SIZE],
+    label: &str,
+    timestamp: u64,
+) -> [u8; 32] {
+    let mut hasher = Sha256::new();
+    hasher.update(BACKUP_BLESSING_DOMAIN);
+    hasher.update(member_pubkey);
+    hasher.update(device_pubkey);
+    hasher.update(sha256(label.as_bytes()));
+    hasher.update(timestamp.to_le_bytes());
+    hasher.finalize().into()
+}
+
+/// Verify a backup-key registration signed by the member key
+/// over [`backup_registration_digest`]. Rejections are logged.
+pub fn verify_backup_registration(
+    member_pubkey: &[u8; SIGN_PUBKEY_SIZE],
+    backup_pubkey: &[u8; SIGN_PUBKEY_SIZE],
+    updated_at: u64,
+    signature: &[u8],
+) -> Result<()> {
+    let digest = backup_registration_digest(member_pubkey, backup_pubkey, updated_at);
+    match verify_signature(member_pubkey, &digest, signature) {
+        Ok(()) => Ok(()),
+        Err(e) => {
+            eprintln!(
+                "identity: rejected backup-key registration member={} backup={}: {e}",
+                hex(member_pubkey),
+                hex(backup_pubkey)
+            );
+            Err(e)
+        }
+    }
+}
+
+/// Verify a backup device blessing signed by the backup key
+/// over [`backup_device_blessing_digest`]. Rejections are logged.
+pub fn verify_backup_blessing(
+    backup_pubkey: &[u8; SIGN_PUBKEY_SIZE],
+    member_pubkey: &[u8; SIGN_PUBKEY_SIZE],
+    device_pubkey: &[u8; SIGN_PUBKEY_SIZE],
+    label: &str,
+    timestamp: u64,
+    signature: &[u8],
+) -> Result<()> {
+    let digest = backup_device_blessing_digest(member_pubkey, device_pubkey, label, timestamp);
+    match verify_signature(backup_pubkey, &digest, signature) {
+        Ok(()) => Ok(()),
+        Err(e) => {
+            eprintln!(
+                "identity: rejected backup device blessing member={} device={} backup={}: {e}",
+                hex(member_pubkey),
+                hex(device_pubkey),
+                hex(backup_pubkey)
+            );
+            Err(e)
+        }
+    }
+}
+
 /// Domain separator for the presence-proof signing digest.
 pub const PRESENCE_DOMAIN: &[u8] = b"TWPRESENCE\0";
 
@@ -839,5 +928,74 @@ mod tests {
             &signature,
         )
         .is_err());
+    }
+
+    #[test]
+    fn backup_digests_known_answers_and_domain_separation() {
+        let member_pk = [0x11u8; 32];
+        let backup_pk = [0x22u8; 32];
+        let device_pk = [0x33u8; 32];
+        let mut h = Sha256::new();
+        h.update(b"TWBACKUPREG\0");
+        h.update(member_pk);
+        h.update(backup_pk);
+        h.update(NOW.to_le_bytes());
+        let expected_reg: [u8; 32] = h.finalize().into();
+        assert_eq!(backup_registration_digest(&member_pk, &backup_pk, NOW), expected_reg);
+        let mut h = Sha256::new();
+        h.update(b"TWBACKUPBLESS\0");
+        h.update(member_pk);
+        h.update(device_pk);
+        h.update(sha256(b"phone"));
+        h.update(NOW.to_le_bytes());
+        let expected_bless: [u8; 32] = h.finalize().into();
+        assert_eq!(
+            backup_device_blessing_digest(&member_pk, &device_pk, "phone", NOW),
+            expected_bless
+        );
+        assert_ne!(expected_reg, expected_bless);
+        assert_ne!(
+            expected_bless,
+            device_certificate_digest(&member_pk, &device_pk, "phone", NOW, 0)
+        );
+        assert_ne!(
+            backup_registration_digest(&member_pk, &backup_pk, NOW),
+            backup_registration_digest(&member_pk, &backup_pk, NOW + 1)
+        );
+        assert_ne!(
+            backup_device_blessing_digest(&member_pk, &device_pk, "phone", NOW),
+            backup_device_blessing_digest(&member_pk, &device_pk, "tablet", NOW)
+        );
+    }
+
+    #[test]
+    fn backup_verify_round_trip_and_wrong_key() {
+        use ed25519_dalek::Signer as _;
+        let member = SigningKey::from_bytes(&[3u8; 32]);
+        let backup = SigningKey::from_bytes(&[4u8; 32]);
+        let wrong = SigningKey::from_bytes(&[5u8; 32]);
+        let member_pk = member.verifying_key().to_bytes();
+        let backup_pk = backup.verifying_key().to_bytes();
+        let device_pk = [9u8; 32];
+        let reg_sig = member.sign(&backup_registration_digest(&member_pk, &backup_pk, NOW)).to_bytes();
+        verify_backup_registration(&member_pk, &backup_pk, NOW, &reg_sig).expect("registration verifies");
+        // A backup-key signature over the registration digest is not a member registration.
+        let backup_sig = backup.sign(&backup_registration_digest(&member_pk, &backup_pk, NOW)).to_bytes();
+        assert!(matches!(
+            verify_backup_registration(&member_pk, &backup_pk, NOW, &backup_sig),
+            Err(Error::BadSignature)
+        ));
+        let bless_sig = backup
+            .sign(&backup_device_blessing_digest(&member_pk, &device_pk, "phone", NOW))
+            .to_bytes();
+        verify_backup_blessing(&backup_pk, &member_pk, &device_pk, "phone", NOW, &bless_sig)
+            .expect("blessing verifies");
+        let wrong_sig = wrong
+            .sign(&backup_device_blessing_digest(&member_pk, &device_pk, "phone", NOW))
+            .to_bytes();
+        assert!(matches!(
+            verify_backup_blessing(&backup_pk, &member_pk, &device_pk, "phone", NOW, &wrong_sig),
+            Err(Error::BadSignature)
+        ));
     }
 }

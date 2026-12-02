@@ -620,6 +620,16 @@ fn roster_user_json(u: &crate::store::RosterUserRow) -> serde_json::Value {
     obj
 }
 
+fn roster_backup_key_json(v: &crate::store::BackupKeyRow) -> serde_json::Value {
+    serde_json::json!({
+        "member_pubkey": hex_encode(&v.member_pubkey),
+        "backup_pubkey": v.backup_pubkey.map(|k| hex_encode(&k)),
+        "set_by": hex_encode(&v.set_by),
+        "updated_at": v.updated_at,
+        "signature": hex_encode(&v.signature),
+    })
+}
+
 fn roster_visibility_json(v: &crate::store::VisibilitySettingRow) -> serde_json::Value {
     serde_json::json!({
         "child_member_pubkey": hex_encode(&v.child_member_pubkey),
@@ -647,6 +657,7 @@ fn roster_device_json(d: &crate::store::DeviceEntry) -> serde_json::Value {
         "revoked_at": d.revoked_at,
         "created_at": d.created_at,
         "updated_at": d.updated_at,
+        "backup_pubkey": d.backup_pubkey.map(|k| hex_encode(&k)),
     })
 }
 
@@ -725,6 +736,9 @@ pub fn roster_body_json(
     let trust = store.roster_sender_trust_list()?;
     let parent_links = store.parent_links_list()?;
     let visibility = store.visibility_settings_list()?;
+    let backup_keys = store.backup_keys_list()?;
+    let backup_keys: Vec<serde_json::Value> =
+        backup_keys.iter().map(roster_backup_key_json).collect();
     let users: Vec<serde_json::Value> = users.iter().map(roster_user_json).collect();
     let devices: Vec<serde_json::Value> = devices.iter().map(roster_device_json).collect();
     let sender_trust: Vec<serde_json::Value> = trust.iter().map(roster_trust_json).collect();
@@ -742,6 +756,7 @@ pub fn roster_body_json(
         "sender_trust": sender_trust,
         "parent_links": parent_links,
         "visibility_settings": visibility,
+        "backup_keys": backup_keys,
         "monitoring": {
             "enabled": monitoring.enabled,
             "set_by": monitoring.set_by.map(|k| hex_encode(&k)),
@@ -843,6 +858,32 @@ fn parse_roster_visibility(
     Some(out)
 }
 
+fn parse_roster_backup_keys(
+    value: &serde_json::Value,
+) -> Option<Vec<crate::store::BackupKeyRow>> {
+    let entries = value.as_array()?;
+    let mut out = Vec::new();
+    for entry in entries {
+        out.push(crate::store::BackupKeyRow {
+            member_pubkey: entry
+                .get("member_pubkey")?
+                .as_str()
+                .and_then(hex_decode_32)?,
+            backup_pubkey: match entry.get("backup_pubkey") {
+                None | Some(serde_json::Value::Null) => None,
+                Some(v) => Some(v.as_str().and_then(hex_decode_32)?),
+            },
+            set_by: entry.get("set_by")?.as_str().and_then(hex_decode_32)?,
+            updated_at: entry.get("updated_at")?.as_u64()?,
+            signature: match entry.get("signature") {
+                None | Some(serde_json::Value::Null) => Vec::new(),
+                Some(v) => hex_decode(v.as_str()?)?,
+            },
+        });
+    }
+    Some(out)
+}
+
 fn parse_roster_devices(value: &serde_json::Value) -> Option<Vec<crate::store::DeviceEntry>> {
     use crate::store::DeviceStatus;
     let entries = value.as_array()?;
@@ -873,6 +914,10 @@ fn parse_roster_devices(value: &serde_json::Value) -> Option<Vec<crate::store::D
             revoked_at: entry.get("revoked_at").and_then(|v| v.as_u64()),
             created_at: entry.get("created_at")?.as_u64()?,
             updated_at: entry.get("updated_at")?.as_u64()?,
+            backup_pubkey: match entry.get("backup_pubkey") {
+                None | Some(serde_json::Value::Null) => None,
+                Some(v) => Some(v.as_str().and_then(hex_decode_32)?),
+            },
         });
     }
     Some(out)
@@ -1084,6 +1129,11 @@ fn apply_peer_roster_snapshot_verified(
             .unwrap_or(&serde_json::Value::Null),
     )
     .unwrap_or_default();
+    // Absent on pre-BK1 peers: no backup keys to merge.
+    let backup_keys = parse_roster_backup_keys(
+        snapshot.get("backup_keys").unwrap_or(&serde_json::Value::Null),
+    )
+    .unwrap_or_default();
     let monitoring = snapshot.get("monitoring").and_then(|m| {
         Some(crate::store::MonitoringSetting {
             enabled: m.get("enabled")?.as_bool()?,
@@ -1102,19 +1152,25 @@ fn apply_peer_roster_snapshot_verified(
     let box_capabilities = snapshot
         .get("box_capabilities")
         .and_then(parse_roster_box_capabilities);
-    store
-        .roster_merge_with_monitoring_and_box_capabilities(
+    let mut report = store
+        .roster_merge_full(
             &users,
             &devices,
             &trust,
             &parent_links,
             &visibility,
             monitoring.as_ref(),
-            box_capabilities.as_ref(),
+            &backup_keys,
             issued_at,
             now,
         )
-        .map_err(|e| format!("roster merge store error: {e:?}"))
+        .map_err(|e| format!("roster merge store error: {e:?}"))?;
+    if let Some(caps) = box_capabilities.as_ref() {
+        report.box_capabilities_applied = store
+            .roster_merge_box_capabilities(caps)
+            .map_err(|e| format!("roster merge store error: {e:?}"))?;
+    }
+    Ok(report)
 }
 
 /// Blob ids advertised for sync: on disk and announced-live.
