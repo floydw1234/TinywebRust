@@ -356,30 +356,6 @@ fn matches_hostname_prefix(hostname: &str, prefix: &str) -> bool {
     !prefix.is_empty() && hostname.starts_with(prefix)
 }
 
-/// C `extract_node_index`: the two-digit numeric suffix after
-/// `prefix` (e.g. `tw_node01` with prefix `tw_node` yields 1), or
-/// `None` when the hostname is not exactly prefix plus two digits.
-/// Ported for parity; the C helper is likewise unused by its
-/// backend's peer loop.
-#[allow(dead_code)]
-fn extract_node_index(hostname: &str, prefix: &str) -> Option<u32> {
-    let (hostname, prefix) = (hostname.as_bytes(), prefix.as_bytes());
-    if hostname.len() < prefix.len() + 2 {
-        return None;
-    }
-    if &hostname[..prefix.len()] != prefix {
-        return None;
-    }
-    let suffix = &hostname[prefix.len()..];
-    if suffix.len() != 2 {
-        return None;
-    }
-    if !suffix[0].is_ascii_digit() || !suffix[1].is_ascii_digit() {
-        return None;
-    }
-    Some(u32::from(suffix[0] - b'0') * 10 + u32::from(suffix[1] - b'0'))
-}
-
 /// C `atoi`: skips leading whitespace, accepts an optional sign,
 /// then reads digits up to the first non-digit; no digits yields
 /// 0 (so trailing junk after the digits is ignored).
@@ -1296,13 +1272,6 @@ mod tests {
         assert!(!matches_hostname_prefix("TW-node01", "tw-"));
         assert!(!matches_hostname_prefix("tw", "tw-node"));
 
-        assert_eq!(extract_node_index("tw_node01", "tw_node"), Some(1));
-        assert_eq!(extract_node_index("tw_node99", "tw_node"), Some(99));
-        assert_eq!(extract_node_index("tw_node00", "tw_node"), Some(0));
-        assert_eq!(extract_node_index("tw_node1", "tw_node"), None);
-        assert_eq!(extract_node_index("tw_node012", "tw_node"), None);
-        assert_eq!(extract_node_index("tw_node0a", "tw_node"), None);
-        assert_eq!(extract_node_index("other01", "tw_node"), None);
     }
 }
 

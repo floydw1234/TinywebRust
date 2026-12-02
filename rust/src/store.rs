@@ -883,19 +883,6 @@ pub struct ChoreDefinitionRow {
     pub payload: Vec<u8>,
 }
 
-/// One chore update row in the projection.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ChoreUpdateRow {
-    pub chore_id: i64,
-    pub action: String,
-    pub created_at: u64,
-    pub actor_member_pubkey: Vec<u8>,
-    pub actor_device_pubkey: Vec<u8>,
-    pub envelope_id: i64,
-    pub envelope_digest: [u8; GOSSIP_SEEN_DIGEST_SIZE],
-    pub payload: Vec<u8>,
-}
-
 /// One row of the `photo_comments` projection.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PhotoCommentRow {
@@ -3199,21 +3186,6 @@ impl Store {
         Ok(())
     }
 
-    /// After `GET /sync/pair/status` reports `approved`, record the home
-    /// peer's address book row, trust, and TLS pin.
-    pub fn pairing_apply_approved_peer(
-        &self,
-        node_pubkey: &[u8; PUBKEY_SIZE],
-        address: &str,
-        gossip_port: u16,
-        api_port: u16,
-        tls_cert_sha256: &str,
-    ) -> Result<()> {
-        self.node_trust_add(node_pubkey, Some(address), "pairing")?;
-        self.gossip_peers_add_or_update(address, gossip_port, api_port, None)?;
-        self.gossip_peers_tls_pin_set(address, tls_cert_sha256)
-    }
-
     /// Create the `node_trust` table and migrate any legacy
     /// `gossip_peers.node_pubkey` values into it (DESIGN.md §10).
     /// The migration is one-way and idempotent: rows already in
@@ -4942,17 +4914,6 @@ impl Store {
         Ok(changed > 0)
     }
 
-    /// Consume a still-pending presence challenge. Returns whether
-    /// a row changed, so a challenge is consumed at most once.
-    pub fn presence_challenge_consume(&self, code_hash: &[u8; 32], now: u64) -> Result<bool> {
-        self.presence_challenges_init()?;
-        let changed = self.conn.execute(
-            "UPDATE presence_challenges SET status='used', used_at = ? WHERE code_hash = ? AND status = 'pending'",
-            params![now as i64, &code_hash[..]],
-        )?;
-        Ok(changed > 0)
-    }
-
     // -- stream tokens (Watch playback) ----------------------
 
     /// Create the `stream_tokens` table if needed.
@@ -5134,35 +5095,6 @@ impl Store {
             params![&token_hash[..]],
         )?;
         Ok(changed > 0)
-    }
-
-    /// Complete a pairing atomically (the store half of
-    /// `/enroll/approve`, after the API layer has verified the
-    /// approval signature and the approver's standing): in one
-    /// transaction, register the member (a no-op when the member
-    /// already exists — an existing member is adding a device),
-    /// record the device certificate, write the enrollment
-    /// audit record, and mark the pairing used. The certificate
-    /// is re-verified at completion time, so a certificate that
-    /// lapsed between begin and approve completes nothing.
-    /// Set fledgling enrollment markers on a pending pairing
-    /// (parent approver path, after validation).
-    pub fn pairing_set_fledgling_flags(
-        &self,
-        code_hash: &[u8; 32],
-        is_fledgling: bool,
-        fledgling_sponsor_member_pubkey: Option<&[u8; PUBKEY_SIZE]>,
-    ) -> Result<()> {
-        self.pairings_init()?;
-        self.conn.execute(
-            "UPDATE pairing_codes SET is_fledgling = ?, fledgling_sponsor_member_pubkey = ? WHERE code_hash = ?",
-            params![
-                if is_fledgling { 1i64 } else { 0i64 },
-                fledgling_sponsor_member_pubkey.map(|k| &k[..]),
-                &code_hash[..],
-            ],
-        )?;
-        Ok(())
     }
 
     /// Like [`Self::pairing_complete`], but also consumes the live
@@ -7126,26 +7058,6 @@ impl Store {
             }
         }
         Ok(None)
-    }
-
-    /// Drop a live watch item and all held progress rows for it.
-    pub fn watch_item_delete_local(&self, item_id: &[u8]) -> Result<bool> {
-        self.watch_init()?;
-        let Some(row) = self.watch_item_row(item_id)? else {
-            return Ok(false);
-        };
-        if row.deleted {
-            return Ok(false);
-        }
-        self.conn.execute(
-            "DELETE FROM watch_items WHERE item_id = ?",
-            params![item_id],
-        )?;
-        self.conn.execute(
-            "DELETE FROM watch_progress WHERE item_id = ?",
-            params![item_id],
-        )?;
-        Ok(true)
     }
 
     pub fn watch_progress_apply_version(&self, record: &WatchProgress, envelope_digest: &[u8; GOSSIP_SEEN_DIGEST_SIZE]) -> Result<bool> {

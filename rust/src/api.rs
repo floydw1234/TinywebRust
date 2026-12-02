@@ -24,7 +24,7 @@
 
 use std::collections::HashMap;
 use std::io::{Read, Write};
-use std::net::{TcpListener, TcpStream};
+use std::net::TcpListener;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
@@ -40,7 +40,7 @@ use crate::proto::{
     Envelope, GroupKeyShare, MemberLocation, Message, MessageList, MessageReaction,
 };
 use crate::store::{
-    DeviceStatus, EnrollmentRecord, EventRecord, GroupRecord, LocationRecord, PairingRecord,
+    DeviceStatus, EventRecord, GroupRecord, LocationRecord, PairingRecord,
     PermissionScope, ReactionRecord, Store, DEFAULT_ENABLED_APPS, PERMISSION_VIEW_LOCATION,
     PUBKEY_SIZE,
 };
@@ -1514,10 +1514,7 @@ fn handle_io_connection(stream: &mut (impl Read + Write), state: &ApiState) -> s
     write_response(stream, &response)
 }
 
-fn handle_connection(mut stream: TcpStream, state: &ApiState) -> std::io::Result<()> {
-    let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(30)));
-    handle_io_connection(&mut stream, state)
-}
+
 
 // ---------------------------------------------------------------------------
 // Route dispatch and endpoint handlers
@@ -9423,6 +9420,7 @@ fn handle_group_share_recipients(
 mod tests {
     use super::*;
     use ed25519_dalek::{Signer, SigningKey};
+    use std::net::TcpStream;
 
     fn test_state() -> (ApiState, [u8; 32], SigningKey) {
         reset_test_sign_timestamp_counter();
@@ -14801,8 +14799,8 @@ mod tests {
         let addr = listener.local_addr().unwrap();
         let conn_state = state.clone();
         let server = std::thread::spawn(move || {
-            let (stream, _) = listener.accept().expect("accept");
-            let _ = handle_connection(stream, &conn_state);
+            let (mut stream, _) = listener.accept().expect("accept");
+            let _ = handle_io_connection(&mut stream, &conn_state);
         });
         let target = path.to_string();
         let mut req = format!(
@@ -14834,8 +14832,8 @@ mod tests {
         let addr = listener.local_addr().unwrap();
         let conn_state = state.clone();
         let server = std::thread::spawn(move || {
-            let (stream, _) = listener.accept().expect("accept");
-            let _ = handle_connection(stream, &conn_state);
+            let (mut stream, _) = listener.accept().expect("accept");
+            let _ = handle_io_connection(&mut stream, &conn_state);
         });
         let target = path.to_string();
         let mut req = format!(

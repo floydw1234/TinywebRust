@@ -961,11 +961,6 @@ pub fn keystore_get_private_key() -> Result<[u8; SIGN_SECRET_SIZE]> {
     global_keystore_lock().get_private_key()
 }
 
-/// C `_keystore_get_encryption_private_key`, on the module-level keystore.
-pub fn keystore_get_encryption_private_key() -> Result<[u8; SECRET_SIZE]> {
-    global_keystore_lock().get_encryption_private_key()
-}
-
 /// C `keystore_is_keypair_loaded`, on the module-level keystore.
 pub fn keystore_is_keypair_loaded() -> bool {
     global_keystore_lock().is_keypair_loaded()
