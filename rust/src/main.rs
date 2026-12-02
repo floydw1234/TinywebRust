@@ -37,6 +37,7 @@ pub mod proto;
 pub mod push;
 pub mod reactions;
 pub mod rsvp;
+pub mod scanner;
 pub mod sessions;
 pub mod store;
 pub mod stun;
@@ -819,9 +820,42 @@ fn run() -> i32 {
             return 1;
         }
     };
-    // Held for the lifetime of the node; only its pubkey is
-    // advertised in this phase (no decryption yet).
-    let _reader_keystore = reader_keystore;
+    // Box auto-scan (Brief S3): with a node signing key loaded,
+    // build the scanner (node key signs flag records; the reader
+    // keypair opens the box's session shares). Without a node key
+    // there is nothing to sign flags with, so scanning stays off
+    // and the node says so once, plainly. The classifier path
+    // taken (ONNX or wordlist fallback) is named in the log line;
+    // no message content is ever logged.
+    let box_scanner: Option<Arc<scanner::BoxScanner>> = if key_loaded {
+        match keystore::keystore_get_private_key() {
+            Ok(secret) => {
+                let mut seed = [0u8; 32];
+                seed.copy_from_slice(&secret[..32]);
+                let node_signing = SigningKey::from_bytes(&seed);
+                match scanner::BoxScanner::new(node_signing, reader_keystore) {
+                    Ok(scanner) => {
+                        println!(
+                            "Box auto-scan ready (classifier={})",
+                            scanner.classifier_name()
+                        );
+                        Some(Arc::new(scanner))
+                    }
+                    Err(e) => {
+                        eprintln!("error: box auto-scan unavailable: {e}");
+                        None
+                    }
+                }
+            }
+            Err(e) => {
+                eprintln!("error: box auto-scan unavailable: node key not loaded: {e}");
+                None
+            }
+        }
+    } else {
+        println!("Box auto-scan disabled (no node keypair loaded)");
+        None
+    };
 
     // Self-assert this box's reader pubkey in its own
     // box_capabilities entry (founder controls only key_holder).
@@ -853,6 +887,9 @@ fn run() -> i32 {
         validation_config,
         Some(decryptor),
     );
+    if let Some(scanner) = &box_scanner {
+        _pipeline.set_scanner(scanner.clone());
+    }
     let service = Arc::new(Mutex::new(service));
     {
         let mut svc = service.lock().unwrap();
@@ -1035,7 +1072,8 @@ fn run() -> i32 {
         config.gossip_port,
         keystore::keystore_get_public_key().ok(),
     )
-    .with_tls_cert_sha256(Some(tls_identity.cert_sha256.clone()));
+    .with_tls_cert_sha256(Some(tls_identity.cert_sha256.clone()))
+    .with_scanner(box_scanner.clone());
     let mut api_server =
         match api::ApiServer::start(config.api_port, api_state, tls_identity.server_config()) {
         Ok(s) => s,
