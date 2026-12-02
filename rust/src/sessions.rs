@@ -48,14 +48,17 @@
 //! this — William accepted that risk on Nov 14, 2026
 //! (iMessage keys never rotate either).
 //!
-//! Parental visibility (William's decision, Nov 14, 2026):
-//! for a child in a group conversation, a parent who is NOT
-//! a member is governed by a per-child setting — `none`
-//! (receives nothing), `recipients_and_times` (receives a
-//! content-free [`ConversationMetadata`] record per message,
-//! never a key), or `full` (their devices receive shares
-//! like a member's). A parent who IS a member is an ordinary
-//! member and the setting does not apply. [`compute_distribution`]
+//! Parental visibility (settled model, Dec 2, 2026): a kid
+//! (role `user`) is viewable only when the household master
+//! switch is ON, the kid's per-member `monitored` flag is ON,
+//! and a level is set. At `full` the trusted devices of every
+//! admin (founder + super users) who is not already a
+//! conversation member receive shares, and every key-holder
+//! box's reader pubkey receives a box share; at
+//! `recipients_and_times` those admins receive content-free
+//! [`ConversationMetadata`] records, never a key. The old
+//! `parents_of` link model grants nothing here. An admin who
+//! IS a member is an ordinary member. [`compute_distribution`]
 //! is where the rule is applied.
 
 use std::fmt;
@@ -465,6 +468,15 @@ fn verify_share_envelope_inner(
     envelope: &Envelope,
     now: u64,
 ) -> Result<GroupKeyShare> {
+    verify_share_envelope_inner_checked(store, envelope, now, true)
+}
+
+fn verify_share_envelope_inner_checked(
+    store: &Store,
+    envelope: &Envelope,
+    now: u64,
+    check_enrollment: bool,
+) -> Result<GroupKeyShare> {
     let header = envelope
         .header
         .as_ref()
@@ -537,7 +549,9 @@ fn verify_share_envelope_inner(
     verify_digest_signature(sender_device, &digest, &share.signature)?;
 
     // Enrollment: shares move only between enrolled, verified
-    // devices (DESIGN.md §9 hard rule).
+    // devices (DESIGN.md §9 hard rule). Box shares skip this:
+    // their recipient is a key-holder box reader key, gated by
+    // `household_box_reader_pubkeys` in `accept_box_share`.
     if !store.device_is_trusted(sender_member, sender_device, now)? {
         return Err(Error::SenderNotEnrolled(format!(
             "member={} device={}",
@@ -545,7 +559,7 @@ fn verify_share_envelope_inner(
             hex(sender_device)
         )));
     }
-    if !store.device_is_trusted(recipient_member, recipient_device, now)? {
+    if check_enrollment && !store.device_is_trusted(recipient_member, recipient_device, now)? {
         return Err(Error::RecipientNotEnrolled(format!(
             "member={} device={}",
             hex(recipient_member),
@@ -610,6 +624,81 @@ pub fn accept_share(
     Ok(session_id)
 }
 
+/// Build a share envelope for a key-holder box's reader pubkey.
+/// The reader key names both recipient fields: it is not a member
+/// device, so these envelopes must not go through
+/// [`verify_share_envelope`]/[`accept_share`]; use
+/// [`accept_box_share`].
+pub fn build_box_share_envelope(
+    sender: &MemberKeystore,
+    device_label: &str,
+    reader_pubkey: &[u8; PUBKEY_SIZE],
+    group_id: &[u8; GROUP_ID_SIZE],
+    session_id: &[u8; SESSION_ID_SIZE],
+    root_key: &[u8; SYMMETRIC_KEY_SIZE],
+    created_at: u64,
+) -> Result<Envelope> {
+    build_share_envelope(
+        sender, device_label, reader_pubkey, reader_pubkey, group_id, session_id, root_key,
+        created_at,
+    )
+}
+
+/// Accept a box share as the box: verify signatures (sender must
+/// be enrolled; the box recipient is gated on being a current
+/// key-holder reader), unwrap with the reader keypair, and store
+/// `received` ratchet state owned by the reader pubkey so
+/// [`decrypt_session_message`] works for the box. Never logs keys.
+pub fn accept_box_share(
+    store: &Store,
+    envelope: &Envelope,
+    reader_keystore: &Keystore,
+    now: u64,
+) -> Result<[u8; SESSION_ID_SIZE]> {
+    let share = verify_share_envelope_inner_checked(store, envelope, now, false)?;
+    let reader_pubkey = reader_keystore.get_public_key()?;
+    if share.recipient_member_pubkey != reader_pubkey.as_slice()
+        || share.recipient_device_pubkey != reader_pubkey.as_slice()
+    {
+        return Err(Error::NotRecipient);
+    }
+    if !store.household_box_reader_pubkeys()?.contains(&reader_pubkey) {
+        return Err(Error::RecipientNotEnrolled(
+            "reader is not a key-holder box".to_string(),
+        ));
+    }
+    let root_key = crate::encryption::unwrap_wrapped_key(
+        &envelope.ephemeral_pubkey,
+        &envelope.keywraps[0],
+        reader_keystore,
+    )?;
+    let sender_member = key_arg(&share.sender_member_pubkey, "sender_member_pubkey")?;
+    let sender_device = key_arg(&share.sender_device_pubkey, "sender_device_pubkey")?;
+    store.session_save(
+        &share.session_id,
+        &reader_pubkey,
+        &share.group_id,
+        sender_member,
+        sender_device,
+        "received",
+        &root_key,
+        0,
+        now,
+    )?;
+    store.share_record_insert(
+        &share.session_id,
+        &share.group_id,
+        sender_member,
+        sender_device,
+        &reader_pubkey,
+        &reader_pubkey,
+        &envelope.encode_to_vec(),
+    )?;
+    let mut session_id = [0u8; SESSION_ID_SIZE];
+    session_id.copy_from_slice(&share.session_id);
+    Ok(session_id)
+}
+
 // ---------------------------------------------------------------------------
 // Distribution (membership + revocation + visibility)
 // ---------------------------------------------------------------------------
@@ -620,18 +709,21 @@ pub fn accept_share(
 pub struct ShareDistribution {
     /// (member, device) pairs that receive a session share:
     /// every trusted device of every conversation member
-    /// (except the sending device itself), plus the devices
-    /// of non-member parents whose visibility level for a
-    /// child in the conversation is `full`.
+    /// (except the sending device itself), plus the trusted
+    /// devices of non-member admins when a kid in the
+    /// conversation is at effective `full`.
     pub devices: Vec<([u8; PUBKEY_SIZE], [u8; PUBKEY_SIZE])>,
-    /// Non-member parents at the `recipients_and_times`
-    /// level for a child in the conversation: they receive
-    /// content-free metadata records, never a key.
+    /// Non-member admins at effective `recipients_and_times`
+    /// for a kid in the conversation: content-free metadata
+    /// records, never a key. (Field name kept from the retired
+    /// parent-link model; these are admins as a class.)
     pub metadata_parents: Vec<[u8; PUBKEY_SIZE]>,
-    /// The subset of parents included in `devices` via the
-    /// `full` visibility level (informational; their devices
-    /// are already in `devices`).
+    /// The subset of non-member admins included in `devices`
+    /// via effective `full` (informational).
     pub full_parents: Vec<[u8; PUBKEY_SIZE]>,
+    /// Reader pubkeys of key-holder boxes, present only when
+    /// some kid in the conversation is at effective `full`.
+    pub box_reader_pubkeys: Vec<[u8; PUBKEY_SIZE]>,
 }
 
 /// Append (member, device) to a distribution's device list
@@ -680,34 +772,49 @@ pub fn compute_distribution(
         }
     }
 
-    // Parental visibility for children in the conversation.
+    // Admin visibility for kids (role `user`) in the
+    // conversation: admins as a class, never `parents_of` links.
+    let admins = store.admin_member_pubkeys()?;
+    let mut any_full = false;
     for child in &members {
-        for parent in store.parents_of(child)? {
-            if member_set.contains(&parent) {
-                continue; // a member parent is an ordinary member
-            }
-            match store.visibility_effective_get(child)? {
-                VisibilityLevel::Full => {
-                    if !distribution.full_parents.contains(&parent) {
-                        distribution.full_parents.push(parent);
+        if store.member_role_get(child)? != crate::store::HouseholdMemberRole::User {
+            continue;
+        }
+        match store.visibility_effective_get(child)? {
+            VisibilityLevel::Full => {
+                any_full = true;
+                for admin in &admins {
+                    if member_set.contains(admin) {
+                        continue; // a member admin is an ordinary member
                     }
-                    for entry in store.device_list(&parent)? {
-                        if store.device_is_trusted(&parent, &entry.device_pubkey, now)? {
-                            push_device(&mut distribution, parent, entry.device_pubkey);
+                    if !distribution.full_parents.contains(admin) {
+                        distribution.full_parents.push(*admin);
+                    }
+                    for entry in store.device_list(admin)? {
+                        if store.device_is_trusted(admin, &entry.device_pubkey, now)? {
+                            push_device(&mut distribution, *admin, entry.device_pubkey);
                         }
                     }
                 }
-                VisibilityLevel::RecipientsAndTimes => {
-                    if !distribution.metadata_parents.contains(&parent) {
-                        distribution.metadata_parents.push(parent);
+            }
+            VisibilityLevel::RecipientsAndTimes => {
+                for admin in &admins {
+                    if member_set.contains(admin) {
+                        continue;
+                    }
+                    if !distribution.metadata_parents.contains(admin) {
+                        distribution.metadata_parents.push(*admin);
                     }
                 }
-                VisibilityLevel::None => {}
             }
+            VisibilityLevel::None => {}
         }
     }
+    if any_full {
+        distribution.box_reader_pubkeys = store.household_box_reader_pubkeys()?;
+    }
 
-    // A parent who receives the key at `full` for any child
+    // An admin who receives the key at `full` for any kid
     // needs no metadata records.
     distribution
         .metadata_parents
@@ -761,6 +868,8 @@ pub struct StartedSession {
     pub session_id: [u8; SESSION_ID_SIZE],
     /// One share envelope per recipient device.
     pub shares: Vec<Envelope>,
+    /// One share envelope per key-holder box reader pubkey.
+    pub box_shares: Vec<Envelope>,
     /// The distribution the shares were computed from.
     pub distribution: ShareDistribution,
 }
@@ -828,9 +937,32 @@ pub fn start_session(
         )?;
         shares.push(envelope);
     }
+    let mut box_shares = Vec::with_capacity(distribution.box_reader_pubkeys.len());
+    for reader in &distribution.box_reader_pubkeys {
+        let envelope = build_box_share_envelope(
+            sender,
+            device_label,
+            reader,
+            group_id,
+            &session_id,
+            &root_key,
+            now,
+        )?;
+        store.share_record_insert(
+            &session_id,
+            group_id,
+            &sender_member,
+            &sender_device,
+            reader,
+            reader,
+            &envelope.encode_to_vec(),
+        )?;
+        box_shares.push(envelope);
+    }
     Ok(StartedSession {
         session_id,
         shares,
+        box_shares,
         distribution,
     })
 }
@@ -1508,17 +1640,14 @@ mod tests {
         (store, a, b, kid, parent)
     }
 
+    fn set_monitored_visibility(store: &Store, kid: &TestMember, level: VisibilityLevel, monitored: bool, by: &TestMember) {
+        store.visibility_set(&kid.member_pk, level, monitored, &by.member_pk, NOW).unwrap();
+    }
+
     #[test]
     fn visibility_full_parent_decrypts_childs_group_message() {
         let (store, a, b, _kid, parent) = family_setup();
-        set_child_visibility(
-            &store,
-            &parent.member_pk,
-            &_kid.member_pk,
-            VisibilityLevel::Full,
-            NOW,
-        )
-        .unwrap();
+        set_monitored_visibility(&store, &_kid, VisibilityLevel::Full, true, &parent);
         let started = start_session(&store, &a.ks, "phone", &GROUP, NOW).unwrap();
         assert!(started.distribution.full_parents.contains(&parent.member_pk));
         assert!(started
@@ -1548,14 +1677,7 @@ mod tests {
     #[test]
     fn visibility_recipients_and_times_parent_gets_metadata_not_key() {
         let (store, a, b, kid, parent) = family_setup();
-        set_child_visibility(
-            &store,
-            &parent.member_pk,
-            &kid.member_pk,
-            VisibilityLevel::RecipientsAndTimes,
-            NOW,
-        )
-        .unwrap();
+        set_monitored_visibility(&store, &kid, VisibilityLevel::RecipientsAndTimes, true, &parent);
         let started = start_session(&store, &a.ks, "phone", &GROUP, NOW).unwrap();
         assert!(!started
             .distribution
@@ -1711,5 +1833,139 @@ mod tests {
             decrypt_session_message(&store, &b.device_pk, &future, NOW + 24),
             Err(Error::TooFarAhead { .. })
         ));
+    }
+
+    // -- Brief S2 proof tests -------------------------------------
+
+    fn make_reader() -> (Keystore, [u8; PUBKEY_SIZE]) {
+        let mut ks = Keystore::new();
+        ks.generate_keypair().unwrap();
+        let pk = ks.get_public_key().unwrap();
+        (ks, pk)
+    }
+
+    fn hex32(pk: &[u8; PUBKEY_SIZE]) -> String {
+        pk.iter().map(|b| format!("{b:02x}")).collect()
+    }
+
+    /// Sender A, member B, kid K in GROUP; admin P (super user)
+    /// and founder F are NOT members; L is a parents_of-linked
+    /// non-admin; two boxes (holder + unflagged) have readers.
+    fn s2_setup() -> (Store, TestMember, TestMember, TestMember, TestMember, TestMember, TestMember, Keystore, [u8; PUBKEY_SIZE], Keystore, [u8; PUBKEY_SIZE]) {
+        let store = Store::open_in_memory().unwrap();
+        store.init_schema().unwrap();
+        let a = make_member(&store, "A");
+        let b = make_member(&store, "B");
+        let kid = make_member(&store, "K");
+        let admin = make_member(&store, "P");
+        let founder = make_member(&store, "F");
+        let linked = make_member(&store, "L");
+        join(&store, &a);
+        join(&store, &b);
+        join(&store, &kid);
+        store.member_role_set(&admin.member_pk, crate::store::HouseholdMemberRole::SuperUser, None, NOW).unwrap();
+        store.member_role_set(&founder.member_pk, crate::store::HouseholdMemberRole::Founder, None, NOW).unwrap();
+        store.parent_link_add(&linked.member_pk, &kid.member_pk).unwrap();
+        store.monitoring_set(true, &founder.member_pk, NOW).unwrap();
+        let (holder_ks, holder_pk) = make_reader();
+        let (plain_ks, plain_pk) = make_reader();
+        let holder_node = [0xB1u8; 32];
+        let plain_node = [0xB2u8; 32];
+        store.household_record_own_reader_pubkey(&holder_node, &holder_pk, NOW).unwrap();
+        store.household_record_own_reader_pubkey(&plain_node, &plain_pk, NOW).unwrap();
+        let mut caps = std::collections::BTreeMap::new();
+        caps.insert(hex32(&holder_node), crate::store::BoxCapability { key_holder: true, reader_pubkey: None });
+        caps.insert(hex32(&plain_node), crate::store::BoxCapability { key_holder: false, reader_pubkey: None });
+        store.household_set_box_capabilities(&caps, &founder.member_pk, NOW).unwrap();
+        // Founder write preserved the self-asserted readers.
+        assert_eq!(store.household_box_reader_pubkeys().unwrap(), vec![holder_pk]);
+        (store, a, b, kid, admin, founder, linked, holder_ks, holder_pk, plain_ks, plain_pk)
+    }
+
+    fn assert_no_admin_or_box(dist: &ShareDistribution, admin: &TestMember, founder: &TestMember, linked: &TestMember) {
+        for m in [admin, founder, linked] {
+            assert!(!dist.devices.contains(&(m.member_pk, m.device_pk)), "unexpected device share");
+            assert!(!dist.metadata_parents.contains(&m.member_pk));
+            assert!(!dist.full_parents.contains(&m.member_pk));
+        }
+        assert!(dist.box_reader_pubkeys.is_empty(), "unexpected box readers");
+    }
+
+    #[test]
+    fn s2_gates_monitored_master_level_linked_and_unflagged() {
+        let (store, a, _b, kid, admin, founder, linked, _hks, holder_pk, _pks, plain_pk) = s2_setup();
+        // (a) monitored off -> nothing, even at full with master on.
+        set_monitored_visibility(&store, &kid, VisibilityLevel::Full, false, &admin);
+        let dist = compute_distribution(&store, &GROUP, &a.member_pk, &a.device_pk, NOW).unwrap();
+        assert_no_admin_or_box(&dist, &admin, &founder, &linked);
+        // (a) master off -> nothing, even monitored + full.
+        set_monitored_visibility(&store, &kid, VisibilityLevel::Full, true, &admin);
+        store.monitoring_set(false, &founder.member_pk, NOW).unwrap();
+        let dist = compute_distribution(&store, &GROUP, &a.member_pk, &a.device_pk, NOW).unwrap();
+        assert_no_admin_or_box(&dist, &admin, &founder, &linked);
+        // (a) level none -> nothing.
+        store.monitoring_set(true, &founder.member_pk, NOW).unwrap();
+        set_monitored_visibility(&store, &kid, VisibilityLevel::None, true, &admin);
+        let dist = compute_distribution(&store, &GROUP, &a.member_pk, &a.device_pk, NOW).unwrap();
+        assert_no_admin_or_box(&dist, &admin, &founder, &linked);
+        // (b)+(d) full: both admins as a class, linked non-admin
+        // nothing, holder box present, unflagged box absent.
+        set_monitored_visibility(&store, &kid, VisibilityLevel::Full, true, &admin);
+        let dist = compute_distribution(&store, &GROUP, &a.member_pk, &a.device_pk, NOW).unwrap();
+        assert!(dist.devices.contains(&(admin.member_pk, admin.device_pk)));
+        assert!(dist.devices.contains(&(founder.member_pk, founder.device_pk)));
+        assert!(dist.full_parents.contains(&admin.member_pk));
+        assert!(dist.full_parents.contains(&founder.member_pk));
+        assert!(!dist.devices.contains(&(linked.member_pk, linked.device_pk)));
+        assert!(!dist.metadata_parents.contains(&linked.member_pk));
+        assert!(!dist.full_parents.contains(&linked.member_pk));
+        assert_eq!(dist.box_reader_pubkeys, vec![holder_pk]);
+        assert!(!dist.box_reader_pubkeys.contains(&plain_pk));
+        // RecipientsAndTimes: admins metadata only, no box.
+        set_monitored_visibility(&store, &kid, VisibilityLevel::RecipientsAndTimes, true, &admin);
+        let dist = compute_distribution(&store, &GROUP, &a.member_pk, &a.device_pk, NOW).unwrap();
+        assert!(dist.metadata_parents.contains(&admin.member_pk));
+        assert!(dist.metadata_parents.contains(&founder.member_pk));
+        assert!(!dist.devices.contains(&(admin.member_pk, admin.device_pk)));
+        assert!(dist.box_reader_pubkeys.is_empty());
+        // (e) monitored off stops NEW shares (fresh session).
+        set_monitored_visibility(&store, &kid, VisibilityLevel::Full, true, &admin);
+        let started = start_session(&store, &a.ks, "phone", &GROUP, NOW).unwrap();
+        assert!(!started.box_shares.is_empty());
+        set_monitored_visibility(&store, &kid, VisibilityLevel::Full, false, &admin);
+        let fresh = start_session(&store, &a.ks, "phone", &GROUP, NOW + 1).unwrap();
+        assert_no_admin_or_box(&fresh.distribution, &admin, &founder, &linked);
+        assert!(fresh.box_shares.is_empty());
+    }
+
+    #[test]
+    fn s2_box_reader_unwraps_share_and_decrypts_group_and_1to1() {
+        let (store, a, b, kid, admin, _founder, _linked, holder_ks, holder_pk, _pks, _ppk) = s2_setup();
+        set_monitored_visibility(&store, &kid, VisibilityLevel::Full, true, &admin);
+        // (c) group: box unwraps with reader private key, decrypts.
+        let started = start_session(&store, &a.ks, "phone", &GROUP, NOW).unwrap();
+        assert_eq!(started.box_shares.len(), 1);
+        let box_env = started.box_shares[0].clone();
+        let root = crate::encryption::unwrap_wrapped_key(&box_env.ephemeral_pubkey, &box_env.keywraps[0], &holder_ks).unwrap();
+        assert_eq!(root.len(), 32);
+        accept_box_share(&store, &box_env, &holder_ks, NOW).unwrap();
+        accept_share(&store, &share_for(&started, &b), &b.ks, "phone", NOW).unwrap();
+        let msg = encrypt_session_message(&store, &started.session_id, &a.ks, "phone", &[a.member_pk, b.member_pk, kid.member_pk], &group_plaintext("box can read this"), NOW + 10, NOW + 10).unwrap();
+        let pt = decrypt_session_message(&store, &holder_pk, &msg, NOW + 10).unwrap();
+        assert_eq!(GroupMessage::decode(pt.as_slice()).unwrap().text, "box can read this");
+        // Deliverable 4: a 1:1 conversation is a 2-member
+        // conversation under the same sender-session machinery.
+        const DM: [u8; GROUP_ID_SIZE] = [0x6B; GROUP_ID_SIZE];
+        store.conversation_member_add(&DM, &a.member_pk, NOW).unwrap();
+        store.conversation_member_add(&DM, &kid.member_pk, NOW).unwrap();
+        let dm = start_session(&store, &a.ks, "phone", &DM, NOW + 20).unwrap();
+        assert!(dm.distribution.devices.contains(&(admin.member_pk, admin.device_pk)));
+        assert_eq!(dm.distribution.box_reader_pubkeys, vec![holder_pk]);
+        assert_eq!(dm.box_shares.len(), 1);
+        accept_box_share(&store, &dm.box_shares[0], &holder_ks, NOW + 20).unwrap();
+        let dm_pt = GroupMessage { text: "dm secret".to_string(), group_id: DM.to_vec(), media_ref: Vec::new(), reply_to_timestamp: 0 }.encode_to_vec();
+        let dm_msg = encrypt_session_message(&store, &dm.session_id, &a.ks, "phone", &[a.member_pk, kid.member_pk], &dm_pt, NOW + 30, NOW + 30).unwrap();
+        let pt = decrypt_session_message(&store, &holder_pk, &dm_msg, NOW + 30).unwrap();
+        assert_eq!(GroupMessage::decode(pt.as_slice()).unwrap().text, "dm secret");
     }
 }
