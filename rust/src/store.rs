@@ -18,6 +18,7 @@
 //! sources so a database file created by either build is readable
 //! by the other.
 
+use std::collections::BTreeMap;
 use std::fmt;
 use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -1026,6 +1027,16 @@ impl Default for MonitoringSetting {
     fn default() -> Self {
         Self { enabled: false, set_by: None, updated_at: 0 }
     }
+}
+
+/// Per-box capability flags (Brief S1). Stored as the
+/// `household_config` key `box_capabilities`, a JSON object mapping
+/// node pubkey hex -> `{"key_holder": bool}`. `key_holder` marks a
+/// box the founder trusts to be given monitored children's message
+/// keys in later phases; nothing here moves key material.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct BoxCapability {
+    pub key_holder: bool,
 }
 
 /// One row of `visibility_settings` for roster export/merge.
@@ -8749,6 +8760,95 @@ impl Store {
         }
     }
 
+    /// The household's per-box capability flags: the founder-set
+    /// map when one is stored, otherwise empty. Stored under
+    /// `household_config` key `box_capabilities` as a JSON object
+    /// mapping node pubkey hex -> `{"key_holder": bool}`.
+    /// Malformed stored values are logged and read as empty
+    /// (fail closed: no box is a key holder).
+    pub fn household_box_capabilities(&self) -> Result<BTreeMap<String, BoxCapability>> {
+        self.household_config_init()?;
+        let mut stmt = self
+            .conn
+            .prepare("SELECT value FROM household_config WHERE key = 'box_capabilities'")?;
+        let mut rows = stmt.query(params![])?;
+        match rows.next()? {
+            Some(row) => {
+                let raw: String = row.get(0)?;
+                let parsed: std::result::Result<serde_json::Value, _> =
+                    serde_json::from_str(&raw);
+                let value = match parsed {
+                    Ok(v) => v,
+                    Err(e) => {
+                        eprintln!(
+                            "household config: stored box_capabilities does not parse ({e}); using empty"
+                        );
+                        return Ok(BTreeMap::new());
+                    }
+                };
+                let Some(object) = value.as_object() else {
+                    eprintln!(
+                        "household config: stored box_capabilities is not a JSON object; using empty"
+                    );
+                    return Ok(BTreeMap::new());
+                };
+                let mut out = BTreeMap::new();
+                for (key, entry) in object {
+                    let Some(pubkey) = hex_text_to_pubkey(key) else {
+                        eprintln!(
+                            "household config: stored box_capabilities key {key:?} is not a hex pubkey; skipping"
+                        );
+                        continue;
+                    };
+                    let Some(key_holder) =
+                        entry.get("key_holder").and_then(|v| v.as_bool())
+                    else {
+                        eprintln!(
+                            "household config: stored box_capabilities entry for {key} has no bool key_holder; skipping"
+                        );
+                        continue;
+                    };
+                    out.insert(
+                        hex_encode_pubkey(&pubkey),
+                        BoxCapability { key_holder },
+                    );
+                }
+                Ok(out)
+            }
+            None => Ok(BTreeMap::new()),
+        }
+    }
+
+    /// Replace the per-box capability map (founder-only at the API
+    /// layer; `updated_by`/`now` are the audit fact). Keys must be
+    /// hex pubkeys; they are normalized to lowercase hex.
+    pub fn household_set_box_capabilities(
+        &self,
+        caps: &BTreeMap<String, BoxCapability>,
+        updated_by: &[u8; PUBKEY_SIZE],
+        now: u64,
+    ) -> Result<()> {
+        self.household_config_init()?;
+        let mut object = serde_json::Map::new();
+        for (key, cap) in caps {
+            let Some(pubkey) = hex_text_to_pubkey(key) else {
+                return Err(Error::InvalidArgument(format!(
+                    "box_capabilities key {key:?} is not a hex pubkey"
+                )));
+            };
+            object.insert(
+                hex_encode_pubkey(&pubkey),
+                serde_json::json!({ "key_holder": cap.key_holder }),
+            );
+        }
+        let raw = serde_json::Value::Object(object).to_string();
+        self.conn.execute(
+            "INSERT INTO household_config (key, value, updated_by, updated_at) VALUES ('box_capabilities', ?, ?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_by = excluded.updated_by, updated_at = excluded.updated_at",
+            params![raw, &updated_by[..], now as i64],
+        )?;
+        Ok(())
+    }
+
     /// Replace the enabled-Apps list (parent-only at the API
     /// layer; `updated_by`/`now` are the audit fact).
     pub fn household_set_enabled_apps(
@@ -9671,6 +9771,47 @@ mod tests {
         assert!(store.nodes_get_by_id("nope").unwrap().is_none());
         let digests = store.gossip_store_envelope_digests().unwrap();
         assert!(digests.is_empty());
+    }
+
+    #[test]
+    fn box_capabilities_default_empty_and_round_trip() {
+        let store = Store::open_in_memory().unwrap();
+        store.init_schema().unwrap();
+        // (b) capabilities default to empty.
+        assert!(store.household_box_capabilities().unwrap().is_empty());
+        let mut caps = std::collections::BTreeMap::new();
+        caps.insert(
+            hex_encode_pubkey(&[0xAA; 32]),
+            BoxCapability { key_holder: true },
+        );
+        caps.insert(
+            hex_encode_pubkey(&[0xBB; 32]),
+            BoxCapability { key_holder: false },
+        );
+        store
+            .household_set_box_capabilities(&caps, &[0xAA; 32], 100)
+            .unwrap();
+        assert_eq!(store.household_box_capabilities().unwrap(), caps);
+        // Stored value is the documented JSON object shape.
+        let raw: String = store
+            .connection()
+            .query_row(
+                "SELECT value FROM household_config WHERE key = 'box_capabilities'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        let stored: serde_json::Value = serde_json::from_str(&raw).unwrap();
+        assert_eq!(
+            stored[hex_encode_pubkey(&[0xAA; 32])]["key_holder"],
+            serde_json::json!(true)
+        );
+        // A non-hex key is refused at the store layer too.
+        let mut bad = std::collections::BTreeMap::new();
+        bad.insert("not-hex".to_string(), BoxCapability { key_holder: true });
+        assert!(store
+            .household_set_box_capabilities(&bad, &[0xAA; 32], 101)
+            .is_err());
     }
 
     #[test]
