@@ -448,6 +448,7 @@ pub struct RosterMergeReport {
     pub visibility_inserted: usize,
     pub visibility_updated: usize,
     pub monitoring_applied: bool,
+    pub box_capabilities_applied: bool,
 }
 
 enum RosterUserMerge {
@@ -1029,14 +1030,26 @@ impl Default for MonitoringSetting {
     }
 }
 
-/// Per-box capability flags (Brief S1). Stored as the
+/// Per-box capability flags (Brief S1, reader pubkey S2). Stored as the
 /// `household_config` key `box_capabilities`, a JSON object mapping
-/// node pubkey hex -> `{"key_holder": bool}`. `key_holder` marks a
-/// box the founder trusts to be given monitored children's message
-/// keys in later phases; nothing here moves key material.
+/// node pubkey hex -> `{"key_holder": bool, "reader_pubkey": hex?}`.
+/// `key_holder` is founder-controlled; `reader_pubkey` is self-asserted
+/// by the box itself at startup and is never accepted from a founder
+/// PUT caller (a founder write preserves the stored value).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct BoxCapability {
     pub key_holder: bool,
+    pub reader_pubkey: Option<[u8; PUBKEY_SIZE]>,
+}
+
+/// Founder-attributed `box_capabilities` value for roster sync:
+/// the capability map plus who set the founder-controlled part
+/// and when (mirrors [`MonitoringSetting`]).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct BoxCapabilitiesSetting {
+    pub caps: std::collections::BTreeMap<String, BoxCapability>,
+    pub updated_by: Option<[u8; PUBKEY_SIZE]>,
+    pub updated_at: u64,
 }
 
 /// One row of `visibility_settings` for roster export/merge.
@@ -4100,6 +4113,30 @@ impl Store {
         Ok(report)
     }
 
+    /// [`roster_merge_with_monitoring`] plus a founder-attributed
+    /// box-capabilities value (Brief S2 sync).
+    #[allow(clippy::too_many_arguments)]
+    pub fn roster_merge_with_monitoring_and_box_capabilities(
+        &self,
+        users: &[RosterUserRow],
+        devices: &[DeviceEntry],
+        trust: &[NodeTrustEntry],
+        parent_links: &[ParentLinkRow],
+        visibility: &[VisibilitySettingRow],
+        monitoring: Option<&MonitoringSetting>,
+        box_capabilities: Option<&BoxCapabilitiesSetting>,
+        issued_at: u64,
+        now: u64,
+    ) -> Result<RosterMergeReport> {
+        let mut report = self.roster_merge_with_monitoring(
+            users, devices, trust, parent_links, visibility, monitoring, issued_at, now,
+        )?;
+        if let Some(caps) = box_capabilities {
+            report.box_capabilities_applied = self.roster_merge_box_capabilities(caps)?;
+        }
+        Ok(report)
+    }
+
     /// Apply a parsed peer roster snapshot (merge-only).
     pub fn roster_merge(
         &self,
@@ -5894,12 +5931,33 @@ impl Store {
         Ok(self.monitoring_get()?.enabled)
     }
 
-    /// Stored level gated by the switch: OFF forces `none` everywhere.
+    /// Effective visibility (v2): a level above `none` requires
+    /// ALL of the household master switch ON, the kid's per-member
+    /// `monitored` flag ON, and a stored level. Fails closed.
     pub fn visibility_effective_get(&self, child: &[u8; PUBKEY_SIZE]) -> Result<VisibilityLevel> {
         if !self.monitoring_enabled()? {
             return Ok(VisibilityLevel::None);
         }
+        if !self.visibility_monitored_get(child)? {
+            return Ok(VisibilityLevel::None);
+        }
         self.visibility_get(child)
+    }
+
+    /// Active household admins as a class (founder + super users).
+    pub fn admin_member_pubkeys(&self) -> Result<Vec<[u8; PUBKEY_SIZE]>> {
+        self.users_member_role_init()?;
+        let mut stmt = self.conn.prepare(
+            "SELECT pubkey FROM users WHERE role IN ('founder', 'super_user') AND is_active = 1 ORDER BY pubkey ASC",
+        )?;
+        let rows = stmt.query_map([], |row| row.get::<_, String>(0))?;
+        let mut out = Vec::new();
+        for r in rows {
+            if let Some(pk) = hex_text_to_pubkey(&r?) {
+                out.push(pk);
+            }
+        }
+        Ok(out)
     }
 
     /// Merge a peer monitoring value: only founder-attributed, strictly newer wins.
@@ -8886,9 +8944,21 @@ impl Store {
                         );
                         continue;
                     };
+                    let reader_pubkey = match entry.get("reader_pubkey") {
+                        None | Some(serde_json::Value::Null) => None,
+                        Some(v) => match v.as_str().and_then(hex_text_to_pubkey) {
+                            Some(pk) => Some(pk),
+                            None => {
+                                eprintln!(
+                                    "household config: stored box_capabilities entry for {key} has malformed reader_pubkey; skipping reader"
+                                );
+                                None
+                            }
+                        },
+                    };
                     out.insert(
                         hex_encode_pubkey(&pubkey),
-                        BoxCapability { key_holder },
+                        BoxCapability { key_holder, reader_pubkey },
                     );
                 }
                 Ok(out)
@@ -8897,13 +8967,33 @@ impl Store {
         }
     }
 
-    /// Replace the per-box capability map (founder-only at the API
-    /// layer; `updated_by`/`now` are the audit fact). Keys must be
-    /// hex pubkeys; they are normalized to lowercase hex.
-    pub fn household_set_box_capabilities(
+    /// The capability map with its founder-attribution metadata.
+    pub fn household_box_capabilities_setting(&self) -> Result<BoxCapabilitiesSetting> {
+        self.household_config_init()?;
+        let caps = self.household_box_capabilities()?;
+        let mut stmt = self.conn.prepare(
+            "SELECT updated_by, updated_at FROM household_config WHERE key = 'box_capabilities'",
+        )?;
+        let mut rows = stmt.query(params![])?;
+        match rows.next()? {
+            Some(row) => {
+                let updated_by: Option<Vec<u8>> = row.get(0)?;
+                let updated_at: i64 = row.get(1)?;
+                Ok(BoxCapabilitiesSetting {
+                    caps,
+                    updated_by: updated_by
+                        .and_then(|b| <[u8; PUBKEY_SIZE]>::try_from(b.as_slice()).ok()),
+                    updated_at: updated_at as u64,
+                })
+            }
+            None => Ok(BoxCapabilitiesSetting { caps, updated_by: None, updated_at: 0 }),
+        }
+    }
+
+    fn household_write_box_capabilities(
         &self,
         caps: &BTreeMap<String, BoxCapability>,
-        updated_by: &[u8; PUBKEY_SIZE],
+        updated_by: Option<&[u8; PUBKEY_SIZE]>,
         now: u64,
     ) -> Result<()> {
         self.household_config_init()?;
@@ -8914,17 +9004,101 @@ impl Store {
                     "box_capabilities key {key:?} is not a hex pubkey"
                 )));
             };
-            object.insert(
-                hex_encode_pubkey(&pubkey),
-                serde_json::json!({ "key_holder": cap.key_holder }),
-            );
+            let mut entry = serde_json::json!({ "key_holder": cap.key_holder });
+            if let Some(reader) = cap.reader_pubkey {
+                entry["reader_pubkey"] = serde_json::json!(hex_encode_pubkey(&reader));
+            }
+            object.insert(hex_encode_pubkey(&pubkey), entry);
         }
         let raw = serde_json::Value::Object(object).to_string();
         self.conn.execute(
             "INSERT INTO household_config (key, value, updated_by, updated_at) VALUES ('box_capabilities', ?, ?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_by = excluded.updated_by, updated_at = excluded.updated_at",
-            params![raw, &updated_by[..], now as i64],
+            params![raw, updated_by.map(|k| &k[..]), now as i64],
         )?;
         Ok(())
+    }
+
+    /// Replace the founder-controlled capability map. A stored
+    /// `reader_pubkey` is always preserved: callers never supply it.
+    pub fn household_set_box_capabilities(
+        &self,
+        caps: &BTreeMap<String, BoxCapability>,
+        updated_by: &[u8; PUBKEY_SIZE],
+        now: u64,
+    ) -> Result<()> {
+        let existing = self.household_box_capabilities()?;
+        let mut merged = caps.clone();
+        for (key, cap) in merged.iter_mut() {
+            if cap.reader_pubkey.is_none() {
+                if let Some(old) = existing.get(key) {
+                    cap.reader_pubkey = old.reader_pubkey;
+                }
+            }
+        }
+        self.household_write_box_capabilities(&merged, Some(updated_by), now)
+    }
+
+    /// Record this node's OWN reader pubkey (self-asserted at
+    /// startup). Preserves `key_holder` and the founder attribution.
+    pub fn household_record_own_reader_pubkey(
+        &self,
+        node_pubkey: &[u8; PUBKEY_SIZE],
+        reader_pubkey: &[u8; PUBKEY_SIZE],
+        now: u64,
+    ) -> Result<()> {
+        let setting = self.household_box_capabilities_setting()?;
+        let key = hex_encode_pubkey(node_pubkey);
+        let mut caps = setting.caps;
+        let entry = caps.entry(key).or_default();
+        if entry.reader_pubkey == Some(*reader_pubkey) && setting.updated_by.is_some() {
+            return Ok(());
+        }
+        entry.reader_pubkey = Some(*reader_pubkey);
+        let updated_at = if setting.updated_by.is_some() { setting.updated_at } else { now };
+        self.household_write_box_capabilities(&caps, setting.updated_by.as_ref(), updated_at)
+    }
+
+    /// Reader pubkeys of boxes flagged `key_holder` (sorted by node key).
+    pub fn household_box_reader_pubkeys(&self) -> Result<Vec<[u8; PUBKEY_SIZE]>> {
+        let mut out = Vec::new();
+        for cap in self.household_box_capabilities()?.values() {
+            if cap.key_holder {
+                if let Some(reader) = cap.reader_pubkey {
+                    if !out.contains(&reader) {
+                        out.push(reader);
+                    }
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    /// Merge a peer box-capabilities value: only founder-attributed,
+    /// strictly newer wins (mirrors `roster_merge_monitoring`).
+    /// A local reader pubkey survives when the incoming entry has none.
+    pub fn roster_merge_box_capabilities(
+        &self,
+        incoming: &BoxCapabilitiesSetting,
+    ) -> Result<bool> {
+        let Some(updated_by) = incoming.updated_by else { return Ok(false) };
+        let Some(founder) = self.member_role_founders_pubkey()? else { return Ok(false) };
+        if updated_by != founder {
+            return Ok(false);
+        }
+        let local = self.household_box_capabilities_setting()?;
+        if incoming.updated_at <= local.updated_at {
+            return Ok(false);
+        }
+        let mut caps = incoming.caps.clone();
+        for (key, cap) in caps.iter_mut() {
+            if cap.reader_pubkey.is_none() {
+                if let Some(old) = local.caps.get(key) {
+                    cap.reader_pubkey = old.reader_pubkey;
+                }
+            }
+        }
+        self.household_write_box_capabilities(&caps, Some(&updated_by), incoming.updated_at)?;
+        Ok(true)
     }
 
     /// Replace the enabled-Apps list (parent-only at the API
@@ -9860,11 +10034,11 @@ mod tests {
         let mut caps = std::collections::BTreeMap::new();
         caps.insert(
             hex_encode_pubkey(&[0xAA; 32]),
-            BoxCapability { key_holder: true },
+            BoxCapability { key_holder: true, reader_pubkey: None },
         );
         caps.insert(
             hex_encode_pubkey(&[0xBB; 32]),
-            BoxCapability { key_holder: false },
+            BoxCapability { key_holder: false, reader_pubkey: None },
         );
         store
             .household_set_box_capabilities(&caps, &[0xAA; 32], 100)
@@ -9886,10 +10060,36 @@ mod tests {
         );
         // A non-hex key is refused at the store layer too.
         let mut bad = std::collections::BTreeMap::new();
-        bad.insert("not-hex".to_string(), BoxCapability { key_holder: true });
+        bad.insert("not-hex".to_string(), BoxCapability { key_holder: true, reader_pubkey: None });
         assert!(store
             .household_set_box_capabilities(&bad, &[0xAA; 32], 101)
             .is_err());
+    }
+
+    #[test]
+    fn box_capabilities_reader_preserved_and_sync_founder_newest_wins() {
+        let store = Store::open_in_memory().unwrap();
+        store.init_schema().unwrap();
+        let founder = [0xF1u8; 32];
+        let other = [0xF2u8; 32];
+        let node = [0xAAu8; 32];
+        let reader = [0xCCu8; 32];
+        store.user_register_with_role(&founder, "Founder", HouseholdMemberRole::Founder).unwrap();
+        store.household_record_own_reader_pubkey(&node, &reader, 100).unwrap();
+        let mut caps = std::collections::BTreeMap::new();
+        caps.insert(hex_encode_pubkey(&node), BoxCapability { key_holder: true, reader_pubkey: None });
+        store.household_set_box_capabilities(&caps, &founder, 100).unwrap();
+        assert_eq!(store.household_box_reader_pubkeys().unwrap(), vec![reader]);
+        // Non-founder sync refused; older founder refused; newer applies.
+        let mut incoming_caps = std::collections::BTreeMap::new();
+        incoming_caps.insert(hex_encode_pubkey(&node), BoxCapability { key_holder: false, reader_pubkey: None });
+        assert!(!store.roster_merge_box_capabilities(&BoxCapabilitiesSetting { caps: incoming_caps.clone(), updated_by: Some(other), updated_at: 200 }).unwrap());
+        assert!(store.household_box_reader_pubkeys().unwrap() == vec![reader]);
+        assert!(!store.roster_merge_box_capabilities(&BoxCapabilitiesSetting { caps: incoming_caps.clone(), updated_by: Some(founder), updated_at: 50 }).unwrap());
+        assert!(store.roster_merge_box_capabilities(&BoxCapabilitiesSetting { caps: incoming_caps, updated_by: Some(founder), updated_at: 300 }).unwrap());
+        // key_holder now false; local reader survived (incoming had none).
+        assert!(store.household_box_reader_pubkeys().unwrap().is_empty());
+        assert_eq!(store.household_box_capabilities().unwrap()[&hex_encode_pubkey(&node)].reader_pubkey, Some(reader));
     }
 
     #[test]
@@ -11498,6 +11698,9 @@ mod tests {
         store.visibility_set(&child, VisibilityLevel::Full, false, &founder, 100).unwrap();
         assert_eq!(store.visibility_effective_get(&child).unwrap(), VisibilityLevel::None);
         store.monitoring_set(true, &founder, 100).unwrap();
+        // v2: master ON alone is not enough — the per-kid monitored flag gates too.
+        assert_eq!(store.visibility_effective_get(&child).unwrap(), VisibilityLevel::None);
+        store.visibility_set(&child, VisibilityLevel::Full, true, &founder, 101).unwrap();
         assert_eq!(store.visibility_effective_get(&child).unwrap(), VisibilityLevel::Full);
         // Non-founder attribution refused.
         assert!(!store.roster_merge_monitoring(&MonitoringSetting { enabled: false, set_by: Some(other), updated_at: 200 }).unwrap());
