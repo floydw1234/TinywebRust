@@ -769,6 +769,14 @@ pub enum Route {
     FamilyRoles,
     /// `GET|PUT /family/visibility` — parental visibility per child.
     FamilyVisibility,
+    /// `GET /monitoring/conversations` — a kid's conversations (metadata).
+    MonitoringConversations,
+    /// `GET /monitoring/thread` — one thread's stored records (Full).
+    MonitoringThread,
+    /// `GET /monitoring/messages` — recent records across a kid's threads (Full).
+    MonitoringMessages,
+    /// `GET /monitoring/flags` — a kid's flag inbox (metadata).
+    MonitoringFlags,
     /// `GET|PUT /family/monitoring` — founder-only monitoring switch.
     FamilyMonitoring,
     /// `GET|PUT /family/box-capabilities` — per-box key-holder flags.
@@ -888,6 +896,10 @@ pub fn route(path: &str) -> Route {
         "/family/parent-links" => Route::FamilyParentLinks,
         "/family/roles" => Route::FamilyRoles,
         "/family/visibility" => Route::FamilyVisibility,
+        "/monitoring/conversations" => Route::MonitoringConversations,
+        "/monitoring/thread" => Route::MonitoringThread,
+        "/monitoring/messages" => Route::MonitoringMessages,
+        "/monitoring/flags" => Route::MonitoringFlags,
         "/family/monitoring" => Route::FamilyMonitoring,
         "/family/box-capabilities" => Route::FamilyBoxCapabilities,
         "/family/remove" => Route::FamilyRemove,
@@ -1008,6 +1020,8 @@ fn allowed_methods_for(path: &str) -> &'static str {
         "/family/parent-links" => "GET, POST, DELETE, OPTIONS",
         "/family/roles" => "GET, POST, OPTIONS",
         "/family/visibility" => "GET, PUT, OPTIONS",
+        "/monitoring/conversations" | "/monitoring/thread" | "/monitoring/messages"
+        | "/monitoring/flags" => "GET, OPTIONS",
         "/family/monitoring" => "GET, PUT, OPTIONS",
         "/family/box-capabilities" => "GET, PUT, OPTIONS",
         "/family/remove" => "POST, OPTIONS",
@@ -1726,6 +1740,22 @@ pub fn handle_request(state: &ApiState, request: &Request) -> Response {
         Route::FamilyVisibility => match request.method.as_str() {
             "GET" => handle_family_visibility_get(state, request),
             "PUT" => handle_family_visibility_put(state, request),
+            _ => Response::json_error(405, "Method Not Allowed"),
+        },
+        Route::MonitoringConversations => match request.method.as_str() {
+            "GET" => handle_monitoring_conversations(state, request),
+            _ => Response::json_error(405, "Method Not Allowed"),
+        },
+        Route::MonitoringThread => match request.method.as_str() {
+            "GET" => handle_monitoring_thread(state, request),
+            _ => Response::json_error(405, "Method Not Allowed"),
+        },
+        Route::MonitoringMessages => match request.method.as_str() {
+            "GET" => handle_monitoring_messages(state, request),
+            _ => Response::json_error(405, "Method Not Allowed"),
+        },
+        Route::MonitoringFlags => match request.method.as_str() {
+            "GET" => handle_monitoring_flags(state, request),
             _ => Response::json_error(405, "Method Not Allowed"),
         },
         Route::FamilyMonitoring => match request.method.as_str() {
@@ -8596,6 +8626,265 @@ fn handle_family_visibility_get(state: &ApiState, request: &Request) -> Response
         })
         .collect();
     Response::json(200, json!({ "visibility": settings, "monitoring_enabled": monitoring }).to_string())
+}
+
+// -- monitoring reads (Brief S4) ----------------------------------
+
+fn monitoring_reject(endpoint: &str, reason: &str) {
+    // Reason only: never a member key, flag, or message content.
+    eprintln!("api monitoring: rejected {endpoint}: {reason}");
+}
+
+/// Shared Brief S4 gate, fails closed: TWREQUEST-enrolled
+/// admin caller (founder or super user), target enrolled with
+/// role `user` (kid), and effective visibility (master ON +
+/// kid's monitored ON + level) at or above the endpoint's
+/// need. Every failure is 403 except a malformed `member`.
+fn monitoring_authorize(
+    state: &ApiState,
+    request: &Request,
+    endpoint: &str,
+    need_full: bool,
+) -> Result<([u8; PUBKEY_SIZE], crate::store::VisibilityLevel), Response> {
+    use crate::store::{HouseholdMemberRole, VisibilityLevel};
+    let requester = authenticate_enrolled(state, request, "monitoring")?;
+    let store = state.store.lock().unwrap();
+    if !store.member_is_admin(&requester).unwrap_or(false) {
+        monitoring_reject(endpoint, "caller is not an admin");
+        return Err(Response::json_error(403, "Only an admin may use monitoring"));
+    }
+    let Some(target) = query_pubkey(request, "member") else {
+        monitoring_reject(endpoint, "missing or invalid member query");
+        return Err(Response::json_error(400, "Missing or invalid member"));
+    };
+    if !store.user_exists(&target) {
+        monitoring_reject(endpoint, "target is not enrolled");
+        return Err(Response::json_error(403, "Member not enrolled"));
+    }
+    let role = store
+        .member_role_get(&target)
+        .unwrap_or(HouseholdMemberRole::Fledgling);
+    if role != HouseholdMemberRole::User {
+        monitoring_reject(endpoint, "target is not a user (kid) member");
+        return Err(Response::json_error(
+            403,
+            "Monitoring applies only to user (kid) members",
+        ));
+    }
+    let effective = match store.visibility_effective_get(&target) {
+        Ok(level) => level,
+        Err(_) => {
+            monitoring_reject(endpoint, "visibility lookup failed");
+            return Err(Response::json_error(403, "Monitoring is not available"));
+        }
+    };
+    if effective == VisibilityLevel::None {
+        monitoring_reject(endpoint, "effective visibility is none");
+        return Err(Response::json_error(403, "Monitoring is not available for this member"));
+    }
+    if need_full && effective != VisibilityLevel::Full {
+        monitoring_reject(endpoint, "endpoint requires full visibility");
+        return Err(Response::json_error(403, "Full visibility is required"));
+    }
+    Ok((target, effective))
+}
+
+/// One stored message record as JSON (Brief S4): the envelope
+/// is ciphertext + keywraps exactly as stored — the server
+/// never decrypts it. `sender_device_pubkey` is the session
+/// sender's device (the stored ephemeral field of a session
+/// message); `null` for legacy keywrap messages.
+fn monitoring_message_json(record: &crate::store::MonitoringMessageRecord) -> serde_json::Value {
+    let msg = &record.message;
+    let header = msg.header.as_ref();
+    let sender_member: Vec<u8> = header.map(|h| h.sender_pubkey.clone()).unwrap_or_default();
+    let recipients: Vec<String> = header
+        .map(|h| h.recipients_pubkey.iter().map(|r| hex_encode(r)).collect())
+        .unwrap_or_default();
+    let group_id: Vec<u8> = header.map(|h| h.group_id.clone()).unwrap_or_default();
+    let timestamp = header.map(|h| h.timestamp).unwrap_or(0);
+    let version = header.map(|h| h.version).unwrap_or(0);
+    json!({
+        "id": record.id,
+        "group_id": if group_id.is_empty() { serde_json::Value::Null } else { json!(hex_encode(&group_id)) },
+        "sender_member_pubkey": hex_encode(&sender_member),
+        "sender_device_pubkey": if msg.session_id.is_empty() { serde_json::Value::Null } else { json!(hex_encode(&msg.ephemeral_pubkey)) },
+        "timestamp": timestamp,
+        "envelope": {
+            "version": version,
+            "timestamp": timestamp,
+            "sender_pubkey": hex_encode(&sender_member),
+            "recipients_pubkey": recipients,
+            "group_id": if group_id.is_empty() { serde_json::Value::Null } else { json!(hex_encode(&group_id)) },
+            "payload_nonce": hex_encode(&msg.payload_nonce),
+            "ephemeral_pubkey": hex_encode(&msg.ephemeral_pubkey),
+            "payload_ciphertext": hex_encode(&msg.payload_ciphertext),
+            "keywraps": msg.keywraps.iter().map(|w| json!({
+                "recipient_pubkey": hex_encode(&w.recipient_pubkey),
+                "key_nonce": hex_encode(&w.key_nonce),
+                "wrapped_key": hex_encode(&w.wrapped_key),
+            })).collect::<Vec<_>>(),
+            "signature": hex_encode(&msg.signature),
+            "session_id": if msg.session_id.is_empty() { serde_json::Value::Null } else { json!(hex_encode(&msg.session_id)) },
+            "message_index": msg.message_index,
+        },
+    })
+}
+
+fn monitoring_flag_ref_json(value: &Option<crate::store::MonitoringFlagRef>) -> serde_json::Value {
+    use crate::store::MonitoringFlagRef;
+    match value {
+        None => serde_json::Value::Null,
+        Some(MonitoringFlagRef::Integer(i)) => json!(*i),
+        Some(MonitoringFlagRef::Bytes(b)) => json!(hex_encode(b)),
+        Some(MonitoringFlagRef::Text(t)) => json!(t),
+    }
+}
+
+/// `GET /monitoring/conversations?member=<kid hex>` — metadata level and up.
+fn handle_monitoring_conversations(state: &ApiState, request: &Request) -> Response {
+    let (target, level) = match monitoring_authorize(state, request, "conversations", false) {
+        Ok(v) => v,
+        Err(r) => return r,
+    };
+    let store = state.store.lock().unwrap();
+    let conversations = match store.monitoring_conversations(&target) {
+        Ok(v) => v,
+        Err(_) => return Response::json_error(500, "Store error"),
+    };
+    let list: Vec<serde_json::Value> = conversations
+        .iter()
+        .map(|c| {
+            json!({
+                "group_id": hex_encode(&c.group_id),
+                "kind": c.kind,
+                "counterparties": c.counterparties.iter().map(|m| hex_encode(m)).collect::<Vec<_>>(),
+                "last_activity": c.last_activity,
+                "message_count": c.message_count,
+            })
+        })
+        .collect();
+    Response::json(
+        200,
+        json!({
+            "member_pubkey": hex_encode(&target),
+            "level": level.as_str(),
+            "conversations": list,
+        })
+        .to_string(),
+    )
+}
+
+/// `GET /monitoring/thread?member=<kid hex>&group=<hex>&limit=<n>&before=<id>` — Full only.
+fn handle_monitoring_thread(state: &ApiState, request: &Request) -> Response {
+    let (target, level) = match monitoring_authorize(state, request, "thread", true) {
+        Ok(v) => v,
+        Err(r) => return r,
+    };
+    let Some(group_id) = request
+        .query_var("group")
+        .and_then(|v| hex_decode(&v))
+        .filter(|b| !b.is_empty())
+    else {
+        monitoring_reject("thread", "missing or invalid group query");
+        return Response::json_error(400, "Missing or invalid group");
+    };
+    let before: Option<i64> = match request.query_var("before") {
+        None => None,
+        Some(v) => match v.parse::<i64>() {
+            Ok(n) if n > 0 => Some(n),
+            _ => {
+                monitoring_reject("thread", "invalid before query");
+                return Response::json_error(400, "Invalid before");
+            }
+        },
+    };
+    let limit = query_limit(request, 100);
+    let store = state.store.lock().unwrap();
+    match store.monitoring_child_in_conversation(&target, &group_id) {
+        Ok(true) => {}
+        Ok(false) => {
+            monitoring_reject("thread", "member is not in that conversation");
+            return Response::json_error(403, "Member is not in that conversation");
+        }
+        Err(_) => return Response::json_error(500, "Store error"),
+    }
+    let records = match store.monitoring_thread(&group_id, limit, before) {
+        Ok(v) => v,
+        Err(_) => return Response::json_error(500, "Store error"),
+    };
+    Response::json(
+        200,
+        json!({
+            "member_pubkey": hex_encode(&target),
+            "group_id": hex_encode(&group_id),
+            "level": level.as_str(),
+            "messages": records.iter().map(monitoring_message_json).collect::<Vec<_>>(),
+        })
+        .to_string(),
+    )
+}
+
+/// `GET /monitoring/messages?member=<kid hex>&limit=<n>` — Full only.
+/// Recent records across all the kid's conversations; the app
+/// builds its search index client-side (the box holds no plaintext).
+fn handle_monitoring_messages(state: &ApiState, request: &Request) -> Response {
+    let (target, level) = match monitoring_authorize(state, request, "messages", true) {
+        Ok(v) => v,
+        Err(r) => return r,
+    };
+    let limit = query_limit(request, 100);
+    let store = state.store.lock().unwrap();
+    let records = match store.monitoring_recent_messages(&target, limit) {
+        Ok(v) => v,
+        Err(_) => return Response::json_error(500, "Store error"),
+    };
+    Response::json(
+        200,
+        json!({
+            "member_pubkey": hex_encode(&target),
+            "level": level.as_str(),
+            "messages": records.iter().map(monitoring_message_json).collect::<Vec<_>>(),
+        })
+        .to_string(),
+    )
+}
+
+/// `GET /monitoring/flags?member=<kid hex>` — metadata level and up.
+fn handle_monitoring_flags(state: &ApiState, request: &Request) -> Response {
+    let (target, level) = match monitoring_authorize(state, request, "flags", false) {
+        Ok(v) => v,
+        Err(r) => return r,
+    };
+    let store = state.store.lock().unwrap();
+    let flags = match store.monitoring_flags_for_child(&target) {
+        Ok(v) => v,
+        Err(_) => return Response::json_error(500, "Store error"),
+    };
+    let list: Vec<serde_json::Value> = flags
+        .iter()
+        .map(|f| {
+            json!({
+                "flag_id": monitoring_flag_ref_json(&f.flag_id),
+                "child_member": hex_encode(&f.child_member),
+                "group_id": f.group_id.as_ref().map(|g| hex_encode(g)),
+                "message_id": monitoring_flag_ref_json(&f.message_id),
+                "sender_member": f.sender_member.as_ref().map(|s| hex_encode(s)),
+                "category": f.category,
+                "score": f.score,
+                "created_at": f.created_at,
+            })
+        })
+        .collect();
+    Response::json(
+        200,
+        json!({
+            "member_pubkey": hex_encode(&target),
+            "level": level.as_str(),
+            "flags": list,
+        })
+        .to_string(),
+    )
 }
 
 /// `GET /household/config` — `{"enabled_apps": [...]}`:
@@ -17304,6 +17593,214 @@ mod tests {
         // Non-founder attribution refused via direct merge.
         assert!(!peer.roster_merge_monitoring(&crate::store::MonitoringSetting { enabled: true, set_by: Some(kid.member_pk), updated_at: 1_800_000_300 }).unwrap());
         assert!(!peer.monitoring_enabled().unwrap());
+    }
+
+    /// Brief S4 (a), (b), (c), (f): authorization fails closed.
+    #[test]
+    fn monitoring_gates_fail_closed() {
+        use crate::store::{HouseholdMemberRole, VisibilityLevel};
+        let state = empty_state();
+        let founder = group_test_member(&state, "Founder");
+        let admin = group_test_member(&state, "Admin");
+        let kid = group_test_member(&state, "Kid");
+        let stranger = group_test_member(&state, "Stranger");
+        let guest = group_test_member(&state, "Guest");
+        let now = now_epoch();
+        {
+            let store = state.store.lock().unwrap();
+            store.member_role_set(&admin.member_pk, HouseholdMemberRole::SuperUser, None, now).unwrap();
+            store.member_role_set(&guest.member_pk, HouseholdMemberRole::Fledgling, Some(founder.member_pk), now).unwrap();
+            store.monitoring_set(true, &founder.member_pk, now).unwrap();
+            store.visibility_set(&kid.member_pk, VisibilityLevel::Full, true, &founder.member_pk, now).unwrap();
+            // Even a directly stored Full row must not serve a fledgling/admin target.
+            store.visibility_set(&guest.member_pk, VisibilityLevel::Full, true, &founder.member_pk, now).unwrap();
+            store.visibility_set(&admin.member_pk, VisibilityLevel::Full, true, &founder.member_pk, now).unwrap();
+            store.conversation_member_add(&[0x6Au8; 16], &kid.member_pk, now).unwrap();
+        }
+        let gid_hex = hex_encode(&[0x6Au8; 16]);
+        let paths: Vec<(String, String)> = vec![
+            ("/monitoring/conversations".into(), format!("member={}", hex_encode(&kid.member_pk))),
+            ("/monitoring/thread".into(), format!("member={}&group={gid_hex}", hex_encode(&kid.member_pk))),
+            ("/monitoring/messages".into(), format!("member={}", hex_encode(&kid.member_pk))),
+            ("/monitoring/flags".into(), format!("member={}", hex_encode(&kid.member_pk))),
+        ];
+        let get = |actor: &GroupTestMember, path: &str, query: &str| {
+            handle_request(&state, &signed_get(actor, path, query)).status
+        };
+        // (a) non-admin callers -> 403 everywhere; super user is an admin.
+        for (path, query) in &paths {
+            assert_eq!(get(&kid, path, query), 403, "kid caller {path}");
+            assert_eq!(get(&stranger, path, query), 403, "user caller {path}");
+            assert_eq!(get(&admin, path, query), 200, "super user caller {path}");
+        }
+        let set_vis = |level: VisibilityLevel, monitored: bool| {
+            state.store.lock().unwrap().visibility_set(&kid.member_pk, level, monitored, &founder.member_pk, now_epoch()).unwrap();
+        };
+        // (b) level None / monitored off / master off -> 403.
+        set_vis(VisibilityLevel::None, true);
+        for (path, query) in &paths { assert_eq!(get(&founder, path, query), 403, "none {path}"); }
+        set_vis(VisibilityLevel::Full, false);
+        for (path, query) in &paths { assert_eq!(get(&founder, path, query), 403, "unmonitored {path}"); }
+        set_vis(VisibilityLevel::Full, true);
+        state.store.lock().unwrap().monitoring_set(false, &founder.member_pk, now_epoch()).unwrap();
+        for (path, query) in &paths { assert_eq!(get(&founder, path, query), 403, "master off {path}"); }
+        state.store.lock().unwrap().monitoring_set(true, &founder.member_pk, now_epoch()).unwrap();
+        // (c) metadata level: conversations + flags OK, bodies refused.
+        set_vis(VisibilityLevel::RecipientsAndTimes, true);
+        assert_eq!(get(&founder, "/monitoring/conversations", &paths[0].1), 200);
+        assert_eq!(get(&founder, "/monitoring/flags", &paths[3].1), 200);
+        assert_eq!(get(&founder, "/monitoring/thread", &paths[1].1), 403);
+        assert_eq!(get(&founder, "/monitoring/messages", &paths[2].1), 403);
+        // (f) fledgling and admin targets are never served.
+        set_vis(VisibilityLevel::Full, true);
+        for target in [&guest, &admin, &founder] {
+            let query = format!("member={}", hex_encode(&target.member_pk));
+            assert_eq!(get(&founder, "/monitoring/conversations", &query), 403);
+            assert_eq!(get(&founder, "/monitoring/flags", &query), 403);
+        }
+    }
+
+    /// Brief S4 (d), (e) plus conversation/message shapes and thread paging.
+    #[test]
+    fn monitoring_full_thread_decrypts_for_parent_and_flags_jump() {
+        use crate::proto::{MessageHeader, MessageRecipientKeyWrap};
+        use crate::store::VisibilityLevel;
+        let state = empty_state();
+        let founder = group_test_member(&state, "Founder");
+        let kid = group_test_member(&state, "Kid");
+        let alice = group_test_member(&state, "Alice");
+        let bob = group_test_member(&state, "Bob");
+        let now = now_epoch();
+        let group: [u8; 16] = [0x6A; 16];
+        let dm: [u8; 16] = [0x6B; 16];
+        {
+            let store = state.store.lock().unwrap();
+            store.monitoring_set(true, &founder.member_pk, now).unwrap();
+            store.visibility_set(&kid.member_pk, VisibilityLevel::Full, true, &founder.member_pk, now).unwrap();
+            store.group_create(&group, "friends", &alice.member_pk, now).unwrap();
+            for m in [&alice, &bob, &kid] {
+                store.conversation_member_add(&group, &m.member_pk, now).unwrap();
+            }
+            for m in [&alice, &kid] {
+                store.conversation_member_add(&dm, &m.member_pk, now).unwrap();
+            }
+        }
+        // S2 machinery: start alice's session at Full, founder (admin,
+        // non-member) receives a share; founder accepts it.
+        let start_and_accept_all = |gid: &[u8; 16]| -> [u8; 16] {
+            let store = state.store.lock().unwrap();
+            let started = crate::sessions::start_session(&store, &alice.ks, "phone", gid, now_epoch()).unwrap();
+            assert!(started.distribution.full_parents.contains(&founder.member_pk));
+            for recipient in [&bob, &kid, &founder] {
+                if recipient.member_pk == bob.member_pk && *gid == dm { continue; }
+                let envelope = started.shares.iter().find(|e| {
+                    e.header.as_ref().unwrap().recipients_pubkey == vec![recipient.device_pk.to_vec()]
+                }).expect("share for recipient");
+                crate::sessions::accept_share(&store, envelope, &recipient.ks, "phone", now_epoch()).unwrap();
+            }
+            started.session_id
+        };
+        let group_session = start_and_accept_all(&group);
+        let dm_session = start_and_accept_all(&dm);
+        let send = |session: &[u8; 16], gid: &[u8; 16], recipients: &[&GroupTestMember], text: &str| {
+            let msg = encrypt_group_msg(&state, &alice, session, gid, recipients, text);
+            assert_eq!(submit(&state, &alice, &msg).status, 202, "submit {text}");
+            msg
+        };
+        let sent1 = send(&group_session, &group, &[&alice, &bob, &kid], "first group note");
+        let sent2 = send(&group_session, &group, &[&alice, &bob, &kid], "second group note");
+        send(&dm_session, &dm, &[&alice, &kid], "dm note");
+        let get_json = |actor: &GroupTestMember, path: &str, query: &str| -> (u16, serde_json::Value) {
+            let r = handle_request(&state, &signed_get(actor, path, query));
+            let v: serde_json::Value = serde_json::from_slice(&r.body).unwrap_or(serde_json::Value::Null);
+            (r.status, v)
+        };
+        let kid_hex = hex_encode(&kid.member_pk);
+        // Conversations: group + dm, metadata shape.
+        let (status, v) = get_json(&founder, "/monitoring/conversations", &format!("member={kid_hex}"));
+        assert_eq!(status, 200, "{v}");
+        assert_eq!(v["level"], "full");
+        let convs = v["conversations"].as_array().unwrap();
+        assert_eq!(convs.len(), 2, "{v}");
+        let g = convs.iter().find(|c| c["group_id"] == hex_encode(&group)).unwrap();
+        assert_eq!(g["kind"], "group");
+        assert_eq!(g["message_count"], 2);
+        assert!(g["counterparties"].as_array().unwrap().contains(&json!(hex_encode(&alice.member_pk))));
+        assert!(g["counterparties"].as_array().unwrap().contains(&json!(hex_encode(&bob.member_pk))));
+        assert!(!g["counterparties"].as_array().unwrap().contains(&json!(kid_hex)));
+        assert!(g["last_activity"].as_u64().unwrap() >= sent2.header.as_ref().unwrap().timestamp);
+        let d = convs.iter().find(|c| c["group_id"] == hex_encode(&dm)).unwrap();
+        assert_eq!(d["kind"], "dm");
+        assert_eq!(d["counterparties"], json!([hex_encode(&alice.member_pk)]));
+        assert_eq!(d["message_count"], 1);
+        // (d) Thread: envelopes in order, exactly as stored.
+        let (status, v) = get_json(&founder, "/monitoring/thread", &format!("member={kid_hex}&group={}", hex_encode(&group)));
+        assert_eq!(status, 200, "{v}");
+        let msgs = v["messages"].as_array().unwrap();
+        assert_eq!(msgs.len(), 2, "{v}");
+        assert!(msgs[0]["id"].as_i64().unwrap() < msgs[1]["id"].as_i64().unwrap());
+        assert_eq!(msgs[0]["sender_member_pubkey"], hex_encode(&alice.member_pk));
+        assert_eq!(msgs[0]["sender_device_pubkey"], hex_encode(&alice.device_pk));
+        assert_eq!(msgs[0]["envelope"]["payload_ciphertext"], hex_encode(&sent1.payload_ciphertext));
+        assert_eq!(msgs[1]["envelope"]["payload_ciphertext"], hex_encode(&sent2.payload_ciphertext));
+        assert_eq!(msgs[0]["envelope"]["session_id"], hex_encode(&group_session));
+        // Reconstruct the first returned envelope and decrypt it as the parent device.
+        let rec = &msgs[0];
+        let env = &rec["envelope"];
+        let hexf = |val: &serde_json::Value| -> Vec<u8> { val.as_str().and_then(hex_decode).unwrap_or_default() };
+        let rebuilt = Message {
+            header: Some(MessageHeader {
+                version: env["version"].as_u64().unwrap() as u32,
+                timestamp: rec["timestamp"].as_u64().unwrap(),
+                sender_pubkey: hexf(&rec["sender_member_pubkey"]),
+                recipients_pubkey: env["recipients_pubkey"].as_array().unwrap().iter().map(|x| hexf(x)).collect(),
+                group_id: hexf(&rec["group_id"]),
+            }),
+            payload_nonce: hexf(&env["payload_nonce"]),
+            ephemeral_pubkey: hexf(&env["ephemeral_pubkey"]),
+            payload_ciphertext: hexf(&env["payload_ciphertext"]),
+            keywraps: env["keywraps"].as_array().unwrap().iter().map(|w| MessageRecipientKeyWrap {
+                recipient_pubkey: hexf(&w["recipient_pubkey"]),
+                key_nonce: hexf(&w["key_nonce"]),
+                wrapped_key: hexf(&w["wrapped_key"]),
+            }).collect(),
+            signature: hexf(&env["signature"]),
+            session_id: hexf(&env["session_id"]),
+            message_index: env["message_index"].as_u64().unwrap(),
+        };
+        assert_eq!(decrypt_text(&state, &founder, &rebuilt).unwrap(), "first group note");
+        // Paging: limit takes the newest page; before walks backwards.
+        let second_id = msgs[1]["id"].as_i64().unwrap();
+        let (status, v) = get_json(&founder, "/monitoring/thread", &format!("member={kid_hex}&group={}&limit=1", hex_encode(&group)));
+        assert_eq!(status, 200);
+        assert_eq!(v["messages"].as_array().unwrap().len(), 1);
+        assert_eq!(v["messages"][0]["id"].as_i64().unwrap(), second_id);
+        let (status, v) = get_json(&founder, "/monitoring/thread", &format!("member={kid_hex}&group={}&before={second_id}", hex_encode(&group)));
+        assert_eq!(status, 200);
+        assert_eq!(v["messages"].as_array().unwrap().len(), 1);
+        assert_eq!(v["messages"][0]["id"].as_i64().unwrap(), msgs[0]["id"].as_i64().unwrap());
+        // Recent across all conversations, newest first.
+        let (status, v) = get_json(&founder, "/monitoring/messages", &format!("member={kid_hex}"));
+        assert_eq!(status, 200, "{v}");
+        assert_eq!(v["messages"].as_array().unwrap().len(), 3);
+        // (e) A seeded flag returns with its jump-to fields.
+        let first_id = msgs[0]["id"].as_i64().unwrap();
+        {
+            let store = state.store.lock().unwrap();
+            store.monitoring_flag_insert(&[0xF1u8; 16], &kid.member_pk, Some(&group), first_id, Some(&alice.member_pk), "test_category", 0.87, now + 5).unwrap();
+        }
+        let (status, v) = get_json(&founder, "/monitoring/flags", &format!("member={kid_hex}"));
+        assert_eq!(status, 200, "{v}");
+        let flags = v["flags"].as_array().unwrap();
+        assert_eq!(flags.len(), 1);
+        assert_eq!(flags[0]["flag_id"], hex_encode(&[0xF1u8; 16]));
+        assert_eq!(flags[0]["child_member"], kid_hex);
+        assert_eq!(flags[0]["group_id"], hex_encode(&group));
+        assert_eq!(flags[0]["message_id"], first_id);
+        assert_eq!(flags[0]["sender_member"], hex_encode(&alice.member_pk));
+        assert_eq!(flags[0]["category"], "test_category");
+        assert!((flags[0]["score"].as_f64().unwrap() - 0.87).abs() < 1e-9);
+        assert_eq!(flags[0]["created_at"], now + 5);
     }
 
     #[test]
