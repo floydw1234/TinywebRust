@@ -541,6 +541,52 @@ pub struct GroupRecord {
     pub archived_at: Option<u64>,
 }
 
+/// One conversation of a monitored kid (Brief S4): metadata
+/// only — membership and message headers, never a body.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MonitoringConversation {
+    pub group_id: Vec<u8>,
+    /// `"dm"` (one counterparty, no `groups` row) or `"group"`.
+    pub kind: String,
+    /// Every other member of the conversation.
+    pub counterparties: Vec<[u8; PUBKEY_SIZE]>,
+    /// Newest message timestamp in the conversation (unix secs, 0 if none).
+    pub last_activity: u64,
+    pub message_count: u64,
+}
+
+/// One stored message record for the monitoring thread/recent
+/// reads (Brief S4): the `user_messages` row id plus the
+/// message exactly as stored (ciphertext + keywraps).
+#[derive(Debug, Clone, PartialEq)]
+pub struct MonitoringMessageRecord {
+    pub id: i64,
+    pub message: Message,
+}
+
+/// A `flag_id` / `message_id` value from `monitoring_flags`,
+/// kept in its stored form so S3-written rows read back
+/// whether they stored an integer id, bytes, or text.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum MonitoringFlagRef {
+    Integer(i64),
+    Bytes(Vec<u8>),
+    Text(String),
+}
+
+/// One row of `monitoring_flags` (Brief S3/S4, content type 183).
+#[derive(Debug, Clone, PartialEq)]
+pub struct MonitoringFlag {
+    pub flag_id: Option<MonitoringFlagRef>,
+    pub child_member: Vec<u8>,
+    pub group_id: Option<Vec<u8>>,
+    pub message_id: Option<MonitoringFlagRef>,
+    pub sender_member: Option<Vec<u8>>,
+    pub category: String,
+    pub score: f64,
+    pub created_at: u64,
+}
+
 /// One row of the `events` projection (Phase C3): the newest
 /// held version of one calendar event. The projection is
 /// derived from `CONTENT_CALENDAR_EVENT` envelopes in
@@ -1434,6 +1480,7 @@ const CREATE_GROUPS: &str = "CREATE TABLE IF NOT EXISTS groups ( group_id BLOB P
 const ADD_GROUPS_ARCHIVED_AT: &str = "ALTER TABLE groups ADD COLUMN archived_at INTEGER;";
 const CREATE_GROUP_RETIRED_SESSIONS: &str = "CREATE TABLE IF NOT EXISTS group_retired_sessions ( session_id BLOB PRIMARY KEY, group_id BLOB NOT NULL, retired_at INTEGER NOT NULL);";
 const CREATE_MESSAGE_SESSION_RECIPIENTS: &str = "CREATE TABLE IF NOT EXISTS message_session_recipients ( id INTEGER PRIMARY KEY AUTOINCREMENT, message_id INTEGER NOT NULL, recipient_pubkey BLOB NOT NULL, FOREIGN KEY (message_id) REFERENCES user_messages(id) ON DELETE CASCADE);";
+const CREATE_MONITORING_FLAGS: &str = "CREATE TABLE IF NOT EXISTS monitoring_flags ( flag_id BLOB PRIMARY KEY, child_member BLOB NOT NULL, group_id BLOB, message_id BLOB, sender_member BLOB, category TEXT NOT NULL DEFAULT '', score REAL NOT NULL DEFAULT 0, created_at INTEGER NOT NULL DEFAULT 0);";
 const CREATE_EVENTS: &str = "CREATE TABLE IF NOT EXISTS events ( event_id BLOB PRIMARY KEY, title TEXT NOT NULL DEFAULT '', notes TEXT NOT NULL DEFAULT '', location TEXT NOT NULL DEFAULT '', start_unix INTEGER NOT NULL DEFAULT 0, end_unix INTEGER NOT NULL DEFAULT 0, timezone TEXT NOT NULL DEFAULT '', all_day INTEGER NOT NULL DEFAULT 0, rrule TEXT NOT NULL DEFAULT '', created_by BLOB NOT NULL, created_at INTEGER NOT NULL DEFAULT 0, updated_at INTEGER NOT NULL DEFAULT 0, deleted INTEGER NOT NULL DEFAULT 0, envelope_digest BLOB NOT NULL, payload BLOB NOT NULL);";
 const CREATE_EVENTS_META: &str = "CREATE TABLE IF NOT EXISTS events_meta ( key TEXT PRIMARY KEY, value INTEGER NOT NULL);";
 const CREATE_IDX_EVENTS_START: &str = "CREATE INDEX IF NOT EXISTS idx_events_start ON events(start_unix);";
@@ -1642,6 +1689,7 @@ impl Store {
         self.message_sessions_init()?;
         self.sessions_init()?;
         self.groups_init()?;
+        self.monitoring_flags_init()?;
         self.events_init()?;
         self.reactions_init()?;
         self.locations_init()?;
@@ -5956,6 +6004,305 @@ impl Store {
                 key.copy_from_slice(&v);
                 out.push(key);
             }
+        }
+        Ok(out)
+    }
+
+    // -- monitoring reads (Brief S4) ------------------------------
+
+    /// Create the `monitoring_flags` table (Brief S3 schema,
+    /// content type 183) if missing. S3 and S4 merge together:
+    /// whichever lands first creates it, the other reads it.
+    pub fn monitoring_flags_init(&self) -> Result<()> {
+        self.conn.execute_batch(CREATE_MONITORING_FLAGS)?;
+        Ok(())
+    }
+
+    /// Whether `child` belongs to `group_id` (a membership row,
+    /// or participation in a stored message of the group).
+    pub fn monitoring_child_in_conversation(
+        &self,
+        child: &[u8; PUBKEY_SIZE],
+        group_id: &[u8],
+    ) -> Result<bool> {
+        self.sessions_init()?;
+        self.message_sessions_init()?;
+        if self.conversation_members(group_id)?.contains(child) {
+            return Ok(true);
+        }
+        let count: i64 = self.conn.query_row(
+            "SELECT COUNT(*) FROM user_messages WHERE group_id = ? AND (sender_pubkey = ? OR recipient_pubkey = ? OR id IN (SELECT message_id FROM message_recipients WHERE recipient_pubkey = ?) OR id IN (SELECT message_id FROM message_session_recipients WHERE recipient_pubkey = ?))",
+            params![group_id, &child[..], &child[..], &child[..], &child[..]],
+            |row| row.get(0),
+        )?;
+        Ok(count > 0)
+    }
+
+    /// The kid's conversations (Brief S4 endpoint 1), newest
+    /// activity first. Metadata only: membership rows and
+    /// message headers — payload columns are never read here.
+    pub fn monitoring_conversations(
+        &self,
+        child: &[u8; PUBKEY_SIZE],
+    ) -> Result<Vec<MonitoringConversation>> {
+        self.sessions_init()?;
+        self.groups_init()?;
+        self.message_sessions_init()?;
+        let mut group_ids: Vec<Vec<u8>> = Vec::new();
+        let push_gid = |gid: Vec<u8>, group_ids: &mut Vec<Vec<u8>>| {
+            if !gid.is_empty() && !group_ids.contains(&gid) {
+                group_ids.push(gid);
+            }
+        };
+        {
+            let mut stmt = self.conn.prepare(
+                "SELECT group_id FROM conversation_members WHERE member_pubkey = ? ORDER BY group_id ASC",
+            )?;
+            let rows = stmt.query_map(params![&child[..]], |row| row.get::<_, Vec<u8>>(0))?;
+            for r in rows {
+                push_gid(r?, &mut group_ids);
+            }
+        }
+        {
+            let mut stmt = self.conn.prepare(
+                "SELECT DISTINCT group_id FROM user_messages WHERE group_id IS NOT NULL AND (sender_pubkey = ? OR recipient_pubkey = ? OR id IN (SELECT message_id FROM message_recipients WHERE recipient_pubkey = ?) OR id IN (SELECT message_id FROM message_session_recipients WHERE recipient_pubkey = ?))",
+            )?;
+            let rows = stmt.query_map(
+                params![&child[..], &child[..], &child[..], &child[..]],
+                |row| row.get::<_, Vec<u8>>(0),
+            )?;
+            for r in rows {
+                push_gid(r?, &mut group_ids);
+            }
+        }
+        let mut out = Vec::new();
+        for gid in &group_ids {
+            let members = self.conversation_members(gid)?;
+            let mut counterparties: Vec<[u8; PUBKEY_SIZE]> = members
+                .iter()
+                .copied()
+                .filter(|m| m != child)
+                .collect();
+            if counterparties.is_empty() {
+                let mut stmt = self.conn.prepare(
+                    "SELECT sender_pubkey FROM user_messages WHERE group_id = ? UNION SELECT recipient_pubkey FROM user_messages WHERE group_id = ?",
+                )?;
+                let rows = stmt.query_map(params![gid, gid], |row| row.get::<_, Vec<u8>>(0))?;
+                for r in rows {
+                    let v = r?;
+                    if v.len() == PUBKEY_SIZE {
+                        let mut pk = [0u8; PUBKEY_SIZE];
+                        pk.copy_from_slice(&v);
+                        if pk != *child && !counterparties.contains(&pk) {
+                            counterparties.push(pk);
+                        }
+                    }
+                }
+                counterparties.sort();
+            }
+            let (count, last): (i64, i64) = self.conn.query_row(
+                "SELECT COUNT(*), COALESCE(MAX(timestamp), 0) FROM user_messages WHERE group_id = ?",
+                params![gid],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )?;
+            let has_group_row = self.group_get(gid)?.is_some();
+            let kind = if has_group_row || counterparties.len() > 1 {
+                "group"
+            } else {
+                "dm"
+            }
+            .to_string();
+            out.push(MonitoringConversation {
+                group_id: gid.clone(),
+                kind,
+                counterparties,
+                last_activity: last as u64,
+                message_count: count as u64,
+            });
+        }
+        out.sort_by(|a, b| {
+            b.last_activity
+                .cmp(&a.last_activity)
+                .then_with(|| a.group_id.cmp(&b.group_id))
+        });
+        Ok(out)
+    }
+
+    fn monitoring_records(&self, raw: &[RawMessageRow]) -> Result<Vec<MonitoringMessageRecord>> {
+        let mut out = Vec::new();
+        for r in raw {
+            if let Some(message) = self.reconstruct_message(r)? {
+                out.push(MonitoringMessageRecord { id: r.id, message });
+            }
+        }
+        Ok(out)
+    }
+
+    /// Stored records of one group the kid belongs to (Brief S4
+    /// endpoint 2), in chronological order. `before` pages
+    /// backwards: only records with `id < before`. Without it,
+    /// the newest `limit` records. Callers gate membership.
+    pub fn monitoring_thread(
+        &self,
+        group_id: &[u8],
+        limit: u32,
+        before: Option<i64>,
+    ) -> Result<Vec<MonitoringMessageRecord>> {
+        self.message_sessions_init()?;
+        let rows: Vec<RawMessageRow> = {
+            let mut stmt = self.conn.prepare(
+                "SELECT id, version, timestamp, sender_pubkey, recipient_pubkey, group_id, payload_nonce, ephemeral_pubkey, encrypted_payload, signature FROM user_messages WHERE group_id = ? AND (? IS NULL OR id < ?) ORDER BY timestamp DESC, id DESC LIMIT ?",
+            )?;
+            let mapped = stmt.query_map(
+                params![group_id, before, before, limit as i64],
+                |row| {
+                    Ok(RawMessageRow {
+                        id: row.get(0)?,
+                        version: row.get::<_, i64>(1)? as u32,
+                        timestamp: row.get::<_, i64>(2)? as u64,
+                        sender: row.get(3)?,
+                        recipient: row.get(4)?,
+                        group_id: row.get(5)?,
+                        payload_nonce: row.get(6)?,
+                        ephemeral_pubkey: row.get(7)?,
+                        encrypted_payload: row.get(8)?,
+                        signature: row.get(9)?,
+                    })
+                },
+            )?;
+            let mut v = Vec::new();
+            for r in mapped {
+                v.push(r?);
+            }
+            v
+        };
+        let mut records = self.monitoring_records(&rows)?;
+        records.reverse();
+        Ok(records)
+    }
+
+    /// Recent stored records across all the kid's conversations
+    /// (Brief S4 endpoint 3), newest first.
+    pub fn monitoring_recent_messages(
+        &self,
+        child: &[u8; PUBKEY_SIZE],
+        limit: u32,
+    ) -> Result<Vec<MonitoringMessageRecord>> {
+        self.sessions_init()?;
+        self.message_sessions_init()?;
+        let rows: Vec<RawMessageRow> = {
+            let mut stmt = self.conn.prepare(
+                "SELECT id, version, timestamp, sender_pubkey, recipient_pubkey, group_id, payload_nonce, ephemeral_pubkey, encrypted_payload, signature FROM user_messages WHERE sender_pubkey = ? OR recipient_pubkey = ? OR id IN (SELECT message_id FROM message_recipients WHERE recipient_pubkey = ?) OR id IN (SELECT message_id FROM message_session_recipients WHERE recipient_pubkey = ?) OR group_id IN (SELECT group_id FROM conversation_members WHERE member_pubkey = ?) ORDER BY timestamp DESC, id DESC LIMIT ?",
+            )?;
+            let mapped = stmt.query_map(
+                params![
+                    &child[..],
+                    &child[..],
+                    &child[..],
+                    &child[..],
+                    &child[..],
+                    limit as i64
+                ],
+                |row| {
+                    Ok(RawMessageRow {
+                        id: row.get(0)?,
+                        version: row.get::<_, i64>(1)? as u32,
+                        timestamp: row.get::<_, i64>(2)? as u64,
+                        sender: row.get(3)?,
+                        recipient: row.get(4)?,
+                        group_id: row.get(5)?,
+                        payload_nonce: row.get(6)?,
+                        ephemeral_pubkey: row.get(7)?,
+                        encrypted_payload: row.get(8)?,
+                        signature: row.get(9)?,
+                    })
+                },
+            )?;
+            let mut v = Vec::new();
+            for r in mapped {
+                v.push(r?);
+            }
+            v
+        };
+        self.monitoring_records(&rows)
+    }
+
+    /// Record one flag (the S3 scanner's write; also the seed
+    /// seam for tests). `message_id` is the `user_messages` row
+    /// id the flag jumps to.
+    #[allow(clippy::too_many_arguments)]
+    pub fn monitoring_flag_insert(
+        &self,
+        flag_id: &[u8],
+        child_member: &[u8; PUBKEY_SIZE],
+        group_id: Option<&[u8]>,
+        message_id: i64,
+        sender_member: Option<&[u8; PUBKEY_SIZE]>,
+        category: &str,
+        score: f64,
+        created_at: u64,
+    ) -> Result<()> {
+        self.monitoring_flags_init()?;
+        self.conn.execute(
+            "INSERT INTO monitoring_flags (flag_id, child_member, group_id, message_id, sender_member, category, score, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+            params![
+                flag_id,
+                &child_member[..],
+                group_id,
+                message_id,
+                sender_member.map(|k| &k[..]),
+                category,
+                score,
+                created_at as i64
+            ],
+        )?;
+        Ok(())
+    }
+
+    /// A kid's flags, newest first (Brief S4 endpoint 4).
+    pub fn monitoring_flags_for_child(
+        &self,
+        child: &[u8; PUBKEY_SIZE],
+    ) -> Result<Vec<MonitoringFlag>> {
+        self.monitoring_flags_init()?;
+        let mut stmt = self.conn.prepare(
+            "SELECT flag_id, child_member, group_id, message_id, sender_member, category, score, created_at FROM monitoring_flags WHERE child_member = ? ORDER BY created_at DESC, flag_id ASC",
+        )?;
+        let rows = stmt.query_map(params![&child[..]], |row| {
+            use rusqlite::types::Value;
+            let flag_ref = |v: Value| -> Option<MonitoringFlagRef> {
+                match v {
+                    Value::Null => None,
+                    Value::Integer(i) => Some(MonitoringFlagRef::Integer(i)),
+                    Value::Text(t) => Some(MonitoringFlagRef::Text(t)),
+                    Value::Blob(b) => Some(MonitoringFlagRef::Bytes(b)),
+                    Value::Real(_) => None,
+                }
+            };
+            Ok((
+                flag_ref(row.get(0)?),
+                row.get::<_, Vec<u8>>(1)?,
+                row.get::<_, Option<Vec<u8>>>(2)?,
+                flag_ref(row.get(3)?),
+                row.get::<_, Option<Vec<u8>>>(4)?,
+                row.get::<_, String>(5)?,
+                row.get::<_, f64>(6)?,
+                row.get::<_, i64>(7)?,
+            ))
+        })?;
+        let mut out = Vec::new();
+        for r in rows {
+            let (flag_id, child_member, group_id, message_id, sender_member, category, score, created_at) = r?;
+            out.push(MonitoringFlag {
+                flag_id,
+                child_member,
+                group_id,
+                message_id,
+                sender_member,
+                category,
+                score,
+                created_at: created_at as u64,
+            });
         }
         Ok(out)
     }
