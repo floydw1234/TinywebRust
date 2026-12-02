@@ -624,6 +624,7 @@ fn roster_visibility_json(v: &crate::store::VisibilitySettingRow) -> serde_json:
     serde_json::json!({
         "child_member_pubkey": hex_encode(&v.child_member_pubkey),
         "level": v.level.as_str(),
+        "monitored": v.monitored,
         "set_by": hex_encode(&v.set_by),
         "updated_at": v.updated_at,
     })
@@ -781,6 +782,11 @@ fn parse_roster_visibility(
             level: crate::store::VisibilityLevel::from_db(
                 entry.get("level")?.as_str()?,
             ),
+            // Absent on pre-S1b peers: fails closed to `false`.
+            monitored: entry
+                .get("monitored")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false),
             set_by: entry.get("set_by")?.as_str().and_then(hex_decode_32)?,
             updated_at: entry.get("updated_at")?.as_u64()?,
         });

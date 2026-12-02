@@ -741,7 +741,9 @@ pub fn set_child_visibility(
     ) {
         return Err(malformed("visibility targets must be user or fledgling members"));
     }
-    store.visibility_set(child, level, set_by, now)?;
+    // Level-only helper: preserve the kid's stored Monitored switch.
+    let monitored = store.visibility_monitored_get(child)?;
+    store.visibility_set(child, level, monitored, set_by, now)?;
     Ok(())
 }
 

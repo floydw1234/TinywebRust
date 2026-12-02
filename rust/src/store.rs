@@ -1040,10 +1040,14 @@ pub struct BoxCapability {
 }
 
 /// One row of `visibility_settings` for roster export/merge.
+/// `monitored` is the per-kid Monitored switch (Brief S1b,
+/// default `false` — fails closed); the visibility `level`
+/// only takes effect while the switch is on.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct VisibilitySettingRow {
     pub child_member_pubkey: [u8; PUBKEY_SIZE],
     pub level: VisibilityLevel,
+    pub monitored: bool,
     pub set_by: [u8; PUBKEY_SIZE],
     pub updated_at: u64,
 }
@@ -1421,7 +1425,9 @@ const CREATE_SESSIONS: &str = "CREATE TABLE IF NOT EXISTS sessions ( session_id 
 const CREATE_SESSION_SKIPPED_KEYS: &str = "CREATE TABLE IF NOT EXISTS session_skipped_keys ( session_id BLOB NOT NULL, owner_device_pubkey BLOB NOT NULL, message_index INTEGER NOT NULL, message_key BLOB NOT NULL, PRIMARY KEY (session_id, owner_device_pubkey, message_index));";
 const CREATE_GROUP_KEY_SHARES: &str = "CREATE TABLE IF NOT EXISTS group_key_shares ( id INTEGER PRIMARY KEY AUTOINCREMENT, session_id BLOB NOT NULL, group_id BLOB NOT NULL, sender_member_pubkey BLOB NOT NULL, sender_device_pubkey BLOB NOT NULL, recipient_member_pubkey BLOB NOT NULL, recipient_device_pubkey BLOB NOT NULL, envelope BLOB NOT NULL, created_at INTEGER NOT NULL DEFAULT (strftime('%s','now')));";
 const CREATE_PARENT_LINKS: &str = "CREATE TABLE IF NOT EXISTS parent_links ( parent_member_pubkey BLOB NOT NULL, child_member_pubkey BLOB NOT NULL, created_at INTEGER NOT NULL DEFAULT (strftime('%s','now')), PRIMARY KEY (parent_member_pubkey, child_member_pubkey));";
-const CREATE_VISIBILITY_SETTINGS: &str = "CREATE TABLE IF NOT EXISTS visibility_settings ( child_member_pubkey BLOB PRIMARY KEY, level TEXT NOT NULL DEFAULT 'none', set_by BLOB NOT NULL, updated_at INTEGER NOT NULL DEFAULT (strftime('%s','now')));";
+const CREATE_VISIBILITY_SETTINGS: &str = "CREATE TABLE IF NOT EXISTS visibility_settings ( child_member_pubkey BLOB PRIMARY KEY, level TEXT NOT NULL DEFAULT 'none', monitored INTEGER NOT NULL DEFAULT 0, set_by BLOB NOT NULL, updated_at INTEGER NOT NULL DEFAULT (strftime('%s','now')));";
+const ADD_VISIBILITY_MONITORED: &str =
+    "ALTER TABLE visibility_settings ADD COLUMN monitored INTEGER NOT NULL DEFAULT 0;";
 const CREATE_HOUSEHOLD_SETTINGS: &str = "CREATE TABLE IF NOT EXISTS household_settings ( key TEXT PRIMARY KEY, value TEXT NOT NULL, set_by BLOB, updated_at INTEGER NOT NULL DEFAULT 0);";
 const CREATE_CONVERSATION_MEMBERS: &str = "CREATE TABLE IF NOT EXISTS conversation_members ( group_id BLOB NOT NULL, member_pubkey BLOB NOT NULL, joined_at INTEGER NOT NULL DEFAULT (strftime('%s','now')), PRIMARY KEY (group_id, member_pubkey));";
 const CREATE_GROUPS: &str = "CREATE TABLE IF NOT EXISTS groups ( group_id BLOB PRIMARY KEY, name TEXT NOT NULL DEFAULT '', creator_pubkey BLOB NOT NULL, created_at INTEGER NOT NULL, archived_at INTEGER);";
@@ -5383,6 +5389,11 @@ impl Store {
         self.conn.execute_batch(CREATE_GROUP_KEY_SHARES)?;
         self.conn.execute_batch(CREATE_PARENT_LINKS)?;
         self.conn.execute_batch(CREATE_VISIBILITY_SETTINGS)?;
+        match self.conn.execute_batch(ADD_VISIBILITY_MONITORED) {
+            Ok(()) => {}
+            Err(e) if e.to_string().contains("duplicate column name") => {}
+            Err(e) => return Err(e.into()),
+        }
         self.conn.execute_batch(CREATE_HOUSEHOLD_SETTINGS)?;
         self.conn.execute_batch(CREATE_CONVERSATION_MEMBERS)?;
         Ok(())
@@ -5664,22 +5675,25 @@ impl Store {
         Ok(out)
     }
 
-    /// Set a child's parental-visibility level. `set_by`
-    /// records which parent set it (the caller checks the
-    /// parent-of link; this layer stores the audit fact).
+    /// Set a child's parental-visibility level and per-kid
+    /// Monitored switch. `set_by` records which parent set it
+    /// (the caller checks the parent-of link; this layer
+    /// stores the audit fact).
     pub fn visibility_set(
         &self,
         child_member_pubkey: &[u8; PUBKEY_SIZE],
         level: VisibilityLevel,
+        monitored: bool,
         set_by: &[u8; PUBKEY_SIZE],
         now: u64,
     ) -> Result<()> {
         self.sessions_init()?;
         self.conn.execute(
-            "INSERT INTO visibility_settings (child_member_pubkey, level, set_by, updated_at) VALUES (?, ?, ?, ?) ON CONFLICT(child_member_pubkey) DO UPDATE SET level = excluded.level, set_by = excluded.set_by, updated_at = excluded.updated_at",
+            "INSERT INTO visibility_settings (child_member_pubkey, level, monitored, set_by, updated_at) VALUES (?, ?, ?, ?, ?) ON CONFLICT(child_member_pubkey) DO UPDATE SET level = excluded.level, monitored = excluded.monitored, set_by = excluded.set_by, updated_at = excluded.updated_at",
             params![
                 &child_member_pubkey[..],
                 level.as_str(),
+                if monitored { 1i64 } else { 0i64 },
                 &set_by[..],
                 now as i64
             ],
@@ -5705,6 +5719,61 @@ impl Store {
         }
     }
 
+    /// A child's per-kid Monitored switch. Children with no
+    /// recorded setting read `false`: monitoring fails closed
+    /// until an admin turns the switch on.
+    pub fn visibility_monitored_get(
+        &self,
+        child_member_pubkey: &[u8; PUBKEY_SIZE],
+    ) -> Result<bool> {
+        self.sessions_init()?;
+        let mut stmt = self
+            .conn
+            .prepare("SELECT monitored FROM visibility_settings WHERE child_member_pubkey = ?")?;
+        let mut rows = stmt.query(params![&child_member_pubkey[..]])?;
+        match rows.next()? {
+            Some(row) => Ok(row.get::<_, i64>(0)? != 0),
+            None => Ok(false),
+        }
+    }
+
+    /// One child's full visibility row, `Ok(None)` when no
+    /// setting has been recorded for them.
+    pub fn visibility_setting_get(
+        &self,
+        child_member_pubkey: &[u8; PUBKEY_SIZE],
+    ) -> Result<Option<VisibilitySettingRow>> {
+        self.sessions_init()?;
+        let mut stmt = self.conn.prepare(
+            "SELECT child_member_pubkey, level, monitored, set_by, updated_at FROM visibility_settings WHERE child_member_pubkey = ?",
+        )?;
+        let mut rows = stmt.query(params![&child_member_pubkey[..]])?;
+        match rows.next()? {
+            Some(row) => {
+                let child: Vec<u8> = row.get(0)?;
+                let level_text: String = row.get(1)?;
+                let monitored: i64 = row.get(2)?;
+                let set_by: Vec<u8> = row.get(3)?;
+                let updated_at: i64 = row.get(4)?;
+                if child.len() != PUBKEY_SIZE || set_by.len() != PUBKEY_SIZE {
+                    return Ok(None);
+                }
+                let mut child_pk = [0u8; PUBKEY_SIZE];
+                let mut set_by_pk = [0u8; PUBKEY_SIZE];
+                child_pk.copy_from_slice(&child);
+                set_by_pk.copy_from_slice(&set_by);
+                Ok(Some(VisibilitySettingRow {
+                    child_member_pubkey: child_pk,
+                    level: VisibilityLevel::from_db(&level_text),
+                    monitored: monitored != 0,
+                    set_by: set_by_pk,
+                    updated_at: updated_at as u64,
+                }))
+            }
+            None => Ok(None),
+        }
+    }
+
     /// Local updated_at for one child's visibility row (for roster merge).
     fn visibility_local_updated_at(
         &self,
@@ -5725,16 +5794,23 @@ impl Store {
     pub fn visibility_settings_list(&self) -> Result<Vec<VisibilitySettingRow>> {
         self.sessions_init()?;
         let mut stmt = self.conn.prepare(
-            "SELECT child_member_pubkey, level, set_by, updated_at FROM visibility_settings ORDER BY child_member_pubkey ASC",
+            "SELECT child_member_pubkey, level, monitored, set_by, updated_at FROM visibility_settings ORDER BY child_member_pubkey ASC",
         )?;
         let rows = stmt.query_map([], |row| {
             let child: Vec<u8> = row.get(0)?;
-            let set_by: Vec<u8> = row.get(2)?;
-            Ok((child, row.get::<_, String>(1)?, set_by, row.get::<_, i64>(3)?))
+            let monitored: i64 = row.get(2)?;
+            let set_by: Vec<u8> = row.get(3)?;
+            Ok((
+                child,
+                row.get::<_, String>(1)?,
+                monitored,
+                set_by,
+                row.get::<_, i64>(4)?,
+            ))
         })?;
         let mut out = Vec::new();
         for r in rows {
-            let (child, level_text, set_by, updated_at) = r?;
+            let (child, level_text, monitored, set_by, updated_at) = r?;
             if child.len() == PUBKEY_SIZE && set_by.len() == PUBKEY_SIZE {
                 let mut child_pk = [0u8; PUBKEY_SIZE];
                 let mut set_by_pk = [0u8; PUBKEY_SIZE];
@@ -5743,6 +5819,7 @@ impl Store {
                 out.push(VisibilitySettingRow {
                     child_member_pubkey: child_pk,
                     level: VisibilityLevel::from_db(&level_text),
+                    monitored: monitored != 0,
                     set_by: set_by_pk,
                     updated_at: updated_at as u64,
                 });
@@ -5770,6 +5847,7 @@ impl Store {
         self.visibility_set(
             &row.child_member_pubkey,
             row.level,
+            row.monitored,
             &row.set_by,
             row.updated_at,
         )?;
@@ -11270,14 +11348,14 @@ mod tests {
         assert_eq!(store.parents_of(&child).unwrap(), vec![parent, other_parent]);
 
         store
-            .visibility_set(&child, VisibilityLevel::RecipientsAndTimes, &parent, NOW)
+            .visibility_set(&child, VisibilityLevel::RecipientsAndTimes, false, &parent, NOW)
             .unwrap();
         assert_eq!(
             store.visibility_get(&child).unwrap(),
             VisibilityLevel::RecipientsAndTimes
         );
         store
-            .visibility_set(&child, VisibilityLevel::Full, &other_parent, NOW + 1)
+            .visibility_set(&child, VisibilityLevel::Full, false, &other_parent, NOW + 1)
             .unwrap();
         assert_eq!(store.visibility_get(&child).unwrap(), VisibilityLevel::Full);
 
@@ -11293,6 +11371,75 @@ mod tests {
         assert!(store.conversation_member_remove(&group_id, &child).unwrap());
         assert!(!store.conversation_member_remove(&group_id, &child).unwrap());
         assert_eq!(store.conversation_members(&group_id).unwrap(), vec![parent]);
+    }
+
+    #[test]
+    fn visibility_monitored_migrates_existing_rows_to_false_and_round_trips() {
+        // (a) A row written on the pre-S1b schema (no `monitored`
+        // column) migrates in place to monitored=false.
+        let store = test_store();
+        let founder = [0x0D; 32];
+        let child = [0x0E; 32];
+        store
+            .connection()
+            .execute_batch(
+                "DROP TABLE visibility_settings; CREATE TABLE visibility_settings ( child_member_pubkey BLOB PRIMARY KEY, level TEXT NOT NULL DEFAULT 'none', set_by BLOB NOT NULL, updated_at INTEGER NOT NULL DEFAULT (strftime('%s','now')));",
+            )
+            .unwrap();
+        store
+            .connection()
+            .execute(
+                "INSERT INTO visibility_settings (child_member_pubkey, level, set_by, updated_at) VALUES (?, 'full', ?, 100)",
+                params![&child[..], &founder[..]],
+            )
+            .unwrap();
+        // Any visibility operation runs the migration.
+        assert_eq!(store.visibility_get(&child).unwrap(), VisibilityLevel::Full);
+        assert!(!store.visibility_monitored_get(&child).unwrap());
+        let rows = store.visibility_settings_list().unwrap();
+        assert_eq!(rows.len(), 1);
+        assert!(!rows[0].monitored);
+        assert_eq!(rows[0].level, VisibilityLevel::Full);
+        // No row at all also fails closed.
+        assert!(!store.visibility_monitored_get(&[0x0F; 32]).unwrap());
+        assert!(store.visibility_setting_get(&[0x0F; 32]).unwrap().is_none());
+
+        // The flag round-trips through the setter/getters.
+        store
+            .visibility_set(&child, VisibilityLevel::Full, true, &founder, 200)
+            .unwrap();
+        assert!(store.visibility_monitored_get(&child).unwrap());
+        let row = store.visibility_setting_get(&child).unwrap().unwrap();
+        assert!(row.monitored);
+        assert_eq!(row.level, VisibilityLevel::Full);
+        assert_eq!(row.set_by, founder);
+        assert_eq!(row.updated_at, 200);
+
+        // (e, store level) Roster merge carries the flag with the
+        // row under the updated_at-wins rule.
+        let peer = test_store();
+        assert!(peer
+            .roster_merge_visibility(&VisibilitySettingRow {
+                child_member_pubkey: child,
+                level: VisibilityLevel::Full,
+                monitored: true,
+                set_by: founder,
+                updated_at: 200,
+            })
+            .unwrap());
+        assert!(peer.visibility_monitored_get(&child).unwrap());
+        // An older row does not overwrite the newer flag.
+        assert!(!peer
+            .roster_merge_visibility(&VisibilitySettingRow {
+                child_member_pubkey: child,
+                level: VisibilityLevel::None,
+                monitored: false,
+                set_by: founder,
+                updated_at: 150,
+            })
+            .unwrap());
+        assert!(peer.visibility_monitored_get(&child).unwrap());
+        assert_eq!(peer.visibility_get(&child).unwrap(), VisibilityLevel::Full);
     }
 
     #[test]
@@ -11348,7 +11495,7 @@ mod tests {
         // Default OFF, absent = off.
         assert!(!store.monitoring_get().unwrap().enabled);
         assert_eq!(store.monitoring_get().unwrap().set_by, None);
-        store.visibility_set(&child, VisibilityLevel::Full, &founder, 100).unwrap();
+        store.visibility_set(&child, VisibilityLevel::Full, false, &founder, 100).unwrap();
         assert_eq!(store.visibility_effective_get(&child).unwrap(), VisibilityLevel::None);
         store.monitoring_set(true, &founder, 100).unwrap();
         assert_eq!(store.visibility_effective_get(&child).unwrap(), VisibilityLevel::Full);
