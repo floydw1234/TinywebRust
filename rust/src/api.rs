@@ -4296,9 +4296,10 @@ fn handle_list_devices(state: &ApiState, request: &Request) -> Response {
 /// member list is already visible to every member via
 /// `GET /users`, and device certificates are gossiped signed
 /// records. No key material or private data is exposed, and
-/// revocation permissions are unchanged (member or recorded
-/// parent only, `POST /devices/revoke`). Each member's
-/// recorded parents ride along so a client can offer a revoke
+/// revocation permissions are unchanged (member themselves, or
+/// the household founder via `POST /devices/revoke`). The
+/// household founder's member pubkey rides along as a top-level
+/// `founder_member_pubkey` so a client can offer a founder revoke
 /// action exactly where the node will allow one, instead of
 /// guessing. Unauthenticated and not-enrolled requesters are
 /// refused and logged.
@@ -4351,6 +4352,10 @@ fn handle_household_devices(state: &ApiState, request: &Request) -> Response {
             Err(_) => return Response::json_error(500, "DB error"),
         }
     };
+    let founder_member_pubkey = store
+        .member_role_founders_pubkey()
+        .map(|f| f.map(|pk| hex_encode(&pk)))
+        .unwrap_or_default();
     let mut members = Vec::new();
     for (pubkey_hex, username) in &rows {
         let Some(member) = pubkey_hex.as_deref().and_then(hex_decode_32) else {
@@ -4360,32 +4365,32 @@ fn handle_household_devices(state: &ApiState, request: &Request) -> Response {
             Ok(d) => d.iter().map(device_json).collect::<Vec<_>>(),
             Err(_) => return Response::json_error(500, "Store error"),
         };
-        let parents = store
-            .parents_of(&member)
-            .map(|ps| ps.iter().map(|p| hex_encode(p)).collect::<Vec<_>>())
-            .unwrap_or_default();
         members.push(json!({
             "member": hex_encode(&member),
             "username": username,
-            "parents": parents,
             "devices": devices,
         }));
     }
-    Response::json(200, json!({ "members": members }).to_string())
+    Response::json(
+        200,
+        json!({ "founder_member_pubkey": founder_member_pubkey, "members": members }).to_string(),
+    )
 }
 
 /// `POST /devices/revoke` — revoke one device. Two
-/// authorizations, per Phase C1: the member themselves (the
-/// request's TWREQUEST signature *is* the member key's), or a
-/// recorded parent of the member signing with their *device
-/// key* over the B2 revocation digest — body fields
-/// `parent_member_pubkey`, `parent_device_pubkey`, `timestamp`
-/// and `signature` (the parent's device key is not a `users`
-/// key, so, exactly as in `/enroll/approve`, the authorization
-/// rides in the body rather than the request headers). The
-/// revocation itself is the B2 store operation; revoked
-/// devices are excluded from future B4 distributions by the
-/// distribution machinery's trust check.
+/// authorizations: the member themselves (the request's
+/// TWREQUEST signature *is* the member key's), or the household
+/// founder (the member whose role is `founder`) signing with a
+/// trusted *device key* over the B2 revocation digest — body
+/// fields `founder_member_pubkey`, `founder_device_pubkey`,
+/// `timestamp` and `signature` (the founder's device key is not
+/// a `users` key, so, exactly as in `/enroll/approve`, the
+/// authorization rides in the body rather than the request
+/// headers). A `parent_links` row grants nothing: a non-founder
+/// signer is refused even if recorded as a parent. The founder
+/// may target any member's device. The revocation itself is the
+/// B2 store operation; revoked devices are excluded from future
+/// B4 distributions by the distribution machinery's trust check.
 fn handle_revoke_device(state: &ApiState, request: &Request) -> Response {
     let Some(body) = json_body(request) else {
         devices_reject("revoke", "body is not valid JSON");
@@ -4406,20 +4411,20 @@ fn handle_revoke_device(state: &ApiState, request: &Request) -> Response {
         .to_string();
     let now = now_epoch();
 
-    if body.get("parent_member_pubkey").is_some()
-        || body.get("parent_device_pubkey").is_some()
+    if body.get("founder_member_pubkey").is_some()
+        || body.get("founder_device_pubkey").is_some()
     {
-        // Parent mode: a recorded parent's trusted device key
-        // signs the revocation digest for the child's device.
-        let (Some(parent_member), Some(parent_device)) = (
-            json_hex_32(&body, "parent_member_pubkey"),
-            json_hex_32(&body, "parent_device_pubkey"),
+        // Founder mode: the household founder's trusted device
+        // key signs the revocation digest for the target device.
+        let (Some(founder_member), Some(founder_device)) = (
+            json_hex_32(&body, "founder_member_pubkey"),
+            json_hex_32(&body, "founder_device_pubkey"),
         ) else {
-            devices_reject("revoke", "incomplete parent authorization");
-            return Response::json_error(400, "Incomplete parent authorization");
+            devices_reject("revoke", "incomplete founder authorization");
+            return Response::json_error(400, "Incomplete founder authorization");
         };
         let Some(timestamp) = body.get("timestamp").and_then(|v| v.as_u64()) else {
-            devices_reject("revoke", "parent authorization has no timestamp");
+            devices_reject("revoke", "founder authorization has no timestamp");
             return Response::json_error(400, "Missing timestamp");
         };
         let Some(signature) = body
@@ -4428,58 +4433,59 @@ fn handle_revoke_device(state: &ApiState, request: &Request) -> Response {
             .and_then(hex_decode)
             .filter(|s| s.len() == 64)
         else {
-            devices_reject("revoke", "parent authorization has no valid signature");
+            devices_reject("revoke", "founder authorization has no valid signature");
             return Response::json_error(400, "Missing or invalid signature");
         };
         let store = state.store.lock().unwrap();
-        let is_parent = store
-            .parents_of(&member)
-            .map(|parents| parents.contains(&parent_member))
+        let is_founder = store
+            .member_role_get(&founder_member)
+            .map(|role| role == crate::store::HouseholdMemberRole::Founder)
             .unwrap_or(false);
-        if !is_parent {
+        if !is_founder {
             devices_reject(
                 "revoke",
                 &format!(
-                    "{} is not a recorded parent of {}",
-                    hex_encode(&parent_member),
-                    hex_encode(&member)
+                    "{} is not the household founder (revoking member {} device {})",
+                    hex_encode(&founder_member),
+                    hex_encode(&member),
+                    hex_encode(&device)
                 ),
             );
-            return Response::json_error(403, "Not a recorded parent of the member");
+            return Response::json_error(403, "Not the household founder");
         }
-        match store.device_is_trusted(&parent_member, &parent_device, now) {
+        match store.device_is_trusted(&founder_member, &founder_device, now) {
             Ok(true) => {}
             _ => {
                 devices_reject(
                     "revoke",
                     &format!(
-                        "parent device {} of {} is not trusted",
-                        hex_encode(&parent_device),
-                        hex_encode(&parent_member)
+                        "founder device {} of {} is not trusted",
+                        hex_encode(&founder_device),
+                        hex_encode(&founder_member)
                     ),
                 );
-                return Response::json_error(403, "Parent device not trusted");
+                return Response::json_error(403, "Founder device not trusted");
             }
         }
         if timestamp > now.saturating_add(REQUEST_FUTURE_SKEW)
             || timestamp < now.saturating_sub(REQUEST_TIMESTAMP_WINDOW)
         {
-            devices_reject("revoke", "parent authorization timestamp out of window");
+            devices_reject("revoke", "founder authorization timestamp out of window");
             return Response::json_error(403, "Authorization timestamp out of window");
         }
         let digest = crate::identity::device_revocation_digest(
             &member, &device, timestamp, &reason,
         );
-        if !validation::verify_signature(&signature, &digest, &parent_device) {
+        if !validation::verify_signature(&signature, &digest, &founder_device) {
             devices_reject(
                 "revoke",
                 &format!(
-                    "parent device signature does not verify for member {} device {}",
+                    "founder device signature does not verify for member {} device {}",
                     hex_encode(&member),
                     hex_encode(&device)
                 ),
             );
-            return Response::json_error(403, "Invalid parent device signature");
+            return Response::json_error(403, "Invalid founder device signature");
         }
     } else {
         // Member mode: TWREQUEST auth, and the requester must
@@ -4492,7 +4498,7 @@ fn handle_revoke_device(state: &ApiState, request: &Request) -> Response {
             devices_reject(
                 "revoke",
                 &format!(
-                    "requester {} is not member {} and presented no parent authorization",
+                    "requester {} is not member {} and presented no founder authorization",
                     hex_encode(&requester),
                     hex_encode(&member)
                 ),
@@ -13204,12 +13210,16 @@ mod tests {
                 .unwrap()
                 .clone()
         };
+        // The household founder is reported once at the top
+        // level (the first member created here became founder via
+        // the role migration), not as per-member parents.
+        assert_eq!(
+            v["founder_member_pubkey"],
+            hex_encode(&parent.member_pk)
+        );
         let child_view = by_member(&child.member_pk);
         assert_eq!(child_view["username"], "Child");
-        assert_eq!(
-            child_view["parents"],
-            json!([hex_encode(&parent.member_pk)])
-        );
+        assert!(child_view.get("parents").is_none());
         assert_eq!(child_view["devices"].as_array().unwrap().len(), 1);
         assert_eq!(
             child_view["devices"][0]["device_pubkey"],
@@ -13221,7 +13231,7 @@ mod tests {
         assert!(child_view["devices"][0]["revoked_at"].as_u64().is_some());
         let parent_view = by_member(&parent.member_pk);
         assert_eq!(parent_view["devices"][0]["status"], "active");
-        assert!(parent_view["parents"].as_array().unwrap().is_empty());
+        assert!(parent_view.get("parents").is_none());
     }
 
     #[test]
@@ -13269,11 +13279,59 @@ mod tests {
     }
 
     #[test]
-    fn devices_revoke_by_member_parent_and_stranger() {
+    fn devices_revoke_founder_only_for_other_members_devices() {
         let state = empty_state();
+        // First member created becomes founder via the role
+        // migration; set roles explicitly so the test does not
+        // depend on creation order alone.
+        let founder = group_test_member(&state, "Founder");
         let parent = group_test_member(&state, "Parent");
         let child = group_test_member(&state, "Child");
+        let linked = group_test_member(&state, "Linked");
         let stranger = group_test_member(&state, "Stranger");
+        {
+            let store = state.store.lock().unwrap();
+            store
+                .member_role_set(
+                    &founder.member_pk,
+                    crate::store::HouseholdMemberRole::Founder,
+                    None,
+                    now_epoch(),
+                )
+                .unwrap();
+            store
+                .member_role_set(
+                    &parent.member_pk,
+                    crate::store::HouseholdMemberRole::SuperUser,
+                    None,
+                    now_epoch(),
+                )
+                .unwrap();
+        }
+        // Body-signed (founder-mode) revoke attempt by `signer`
+        // against `member`/`device` at `ts`, signed correctly.
+        let founder_revoke = |signer: &GroupTestMember,
+                              member: &[u8; PUBKEY_SIZE],
+                              device: &[u8; PUBKEY_SIZE],
+                              ts: u64,
+                              reason: &str|
+         -> Response {
+            let digest = crate::identity::device_revocation_digest(member, device, ts, reason);
+            let sig = device_signing(signer).sign(&digest).to_bytes();
+            let mut req = bare_request("POST", "/devices/revoke");
+            req.body = json!({
+                "member_pubkey": hex_encode(member),
+                "device_pubkey": hex_encode(device),
+                "reason": reason,
+                "founder_member_pubkey": hex_encode(&signer.member_pk),
+                "founder_device_pubkey": hex_encode(&signer.device_pk),
+                "timestamp": ts,
+                "signature": hex_encode(&sig),
+            })
+            .to_string()
+            .into_bytes();
+            handle_request(&state, &req)
+        };
 
         // The child's second device ("tablet"), enrolled at the
         // store level with a member-signed certificate.
@@ -13294,6 +13352,9 @@ mod tests {
             store
                 .parent_link_add(&parent.member_pk, &child.member_pk)
                 .unwrap();
+            store
+                .parent_link_add(&linked.member_pk, &child.member_pk)
+                .unwrap();
         }
         let trusted = |pk: &[u8; PUBKEY_SIZE]| {
             let store = state.store.lock().unwrap();
@@ -13304,7 +13365,7 @@ mod tests {
         assert!(trusted(&tablet_pk));
         assert!(trusted(&child.device_pk));
 
-        // A stranger in member mode (not the member, no parent
+        // A stranger in member mode (not the member, no founder
         // authorization): refused, nothing changes.
         let resp = handle_request(
             &state,
@@ -13321,46 +13382,46 @@ mod tests {
         assert_eq!(resp.status, 403);
         assert!(trusted(&tablet_pk));
 
-        // A forged parent claim (the stranger is not a recorded
-        // parent, whatever their device key signs): refused.
-        let ts = now_epoch();
-        let digest = crate::identity::device_revocation_digest(
-            &child.member_pk,
-            &child.device_pk,
-            ts,
-            "",
+        // (b) A super user (parent) in founder mode: refused
+        // 403 `Not the household founder`, nothing changes —
+        // even though they are a recorded parent of the child.
+        let resp = founder_revoke(&parent, &child.member_pk, &tablet_pk, now_epoch(), "");
+        assert_eq!(
+            resp.status, 403,
+            "super-user revoke: {}",
+            String::from_utf8_lossy(&resp.body)
         );
-        let forged_sig = device_signing(&stranger).sign(&digest).to_bytes();
-        let mut req = bare_request("POST", "/devices/revoke");
-        req.body = json!({
-            "member_pubkey": hex_encode(&child.member_pk),
-            "device_pubkey": hex_encode(&child.device_pk),
-            "parent_member_pubkey": hex_encode(&stranger.member_pk),
-            "parent_device_pubkey": hex_encode(&stranger.device_pk),
-            "timestamp": ts,
-            "signature": hex_encode(&forged_sig),
-        })
-        .to_string()
-        .into_bytes();
-        let resp = handle_request(&state, &req);
+        assert!(String::from_utf8_lossy(&resp.body).contains("Not the household founder"));
+        assert!(trusted(&tablet_pk));
+
+        // (c) A signer recorded in parent_links but not founder
+        // (plain user role): a parent_links row grants nothing.
+        let resp = founder_revoke(&linked, &child.member_pk, &tablet_pk, now_epoch(), "");
+        assert_eq!(resp.status, 403);
+        assert!(String::from_utf8_lossy(&resp.body).contains("Not the household founder"));
+        assert!(trusted(&tablet_pk));
+
+        // A stranger signing in founder mode: also refused.
+        let resp = founder_revoke(&stranger, &child.member_pk, &child.device_pk, now_epoch(), "");
         assert_eq!(resp.status, 403);
         assert!(trusted(&child.device_pk));
 
-        // The real parent, but a signature over the wrong
-        // timestamp: refused.
+        // (f) Founder, but a signature over the wrong timestamp:
+        // refused.
+        let ts = now_epoch();
         let wrong_digest = crate::identity::device_revocation_digest(
             &child.member_pk,
             &child.device_pk,
             ts + 5,
             "",
         );
-        let wrong_sig = device_signing(&parent).sign(&wrong_digest).to_bytes();
+        let wrong_sig = device_signing(&founder).sign(&wrong_digest).to_bytes();
         let mut req = bare_request("POST", "/devices/revoke");
         req.body = json!({
             "member_pubkey": hex_encode(&child.member_pk),
             "device_pubkey": hex_encode(&child.device_pk),
-            "parent_member_pubkey": hex_encode(&parent.member_pk),
-            "parent_device_pubkey": hex_encode(&parent.device_pk),
+            "founder_member_pubkey": hex_encode(&founder.member_pk),
+            "founder_device_pubkey": hex_encode(&founder.device_pk),
             "timestamp": ts,
             "signature": hex_encode(&wrong_sig),
         })
@@ -13370,8 +13431,15 @@ mod tests {
         assert_eq!(resp.status, 403);
         assert!(trusted(&child.device_pk));
 
-        // Member mode: the child revokes their own tablet with
-        // the member key (the TWREQUEST signature).
+        // (f) Founder with a correctly signed but stale
+        // timestamp: refused (window is 300s).
+        let stale = now_epoch().saturating_sub(REQUEST_TIMESTAMP_WINDOW + 100);
+        let resp = founder_revoke(&founder, &child.member_pk, &child.device_pk, stale, "");
+        assert_eq!(resp.status, 403);
+        assert!(trusted(&child.device_pk));
+
+        // (e) Self-revocation unchanged: the child revokes
+        // their own tablet with the member key (TWREQUEST).
         let resp = handle_request(
             &state,
             &signed_json(
@@ -13403,36 +13471,35 @@ mod tests {
             assert_eq!(tablet.status, DeviceStatus::Revoked);
         }
 
-        // Parent mode: the recorded parent revokes the child's
+        // (a) Founder mode: the founder revokes the child's
         // phone with their device key — no TWREQUEST headers
         // involved, the device signature is the authorization.
-        let ts = now_epoch();
-        let digest = crate::identity::device_revocation_digest(
+        let resp = founder_revoke(
+            &founder,
             &child.member_pk,
             &child.device_pk,
-            ts,
+            now_epoch(),
             "lost",
         );
-        let sig = device_signing(&parent).sign(&digest).to_bytes();
-        let mut req = bare_request("POST", "/devices/revoke");
-        req.body = json!({
-            "member_pubkey": hex_encode(&child.member_pk),
-            "device_pubkey": hex_encode(&child.device_pk),
-            "reason": "lost",
-            "parent_member_pubkey": hex_encode(&parent.member_pk),
-            "parent_device_pubkey": hex_encode(&parent.device_pk),
-            "timestamp": ts,
-            "signature": hex_encode(&sig),
-        })
-        .to_string()
-        .into_bytes();
-        let resp = handle_request(&state, &req);
         assert_eq!(
             resp.status, 200,
-            "parent revoke: {}",
+            "founder revoke: {}",
             String::from_utf8_lossy(&resp.body)
         );
+        let v: serde_json::Value = serde_json::from_slice(&resp.body).unwrap();
+        assert_eq!(v["status"], "revoked");
         assert!(!trusted(&child.device_pk));
+        // The device shows revoked in the store listing.
+        {
+            let store = state.store.lock().unwrap();
+            let devices = store.device_list(&child.member_pk).unwrap();
+            let phone = devices
+                .iter()
+                .find(|d| d.device_pubkey == child.device_pk)
+                .unwrap();
+            assert_eq!(phone.status, DeviceStatus::Revoked);
+            assert!(phone.revoked_at.is_some());
+        }
 
         // Unknown device: 404.
         let resp = handle_request(
@@ -13483,6 +13550,29 @@ mod tests {
             dist.devices.is_empty(),
             "revoked devices receive no shares: {dist:?}"
         );
+        drop(store);
+
+        // (d) Founder revokes a super user's device: 200.
+        let resp = founder_revoke(
+            &founder,
+            &parent.member_pk,
+            &parent.device_pk,
+            now_epoch(),
+            "",
+        );
+        assert_eq!(
+            resp.status, 200,
+            "founder revoke super-user: {}",
+            String::from_utf8_lossy(&resp.body)
+        );
+        let store = state.store.lock().unwrap();
+        assert!(
+            !store
+                .device_is_trusted(&parent.member_pk, &parent.device_pk, now_epoch())
+                .unwrap()
+        );
+        let devices = store.device_list(&parent.member_pk).unwrap();
+        assert_eq!(devices[0].status, DeviceStatus::Revoked);
     }
 
     // -- Phase C1 live proof (ignored: needs the running node) --
