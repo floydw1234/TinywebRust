@@ -790,16 +790,6 @@ impl GossipService {
         shared_send_envelope(&self.shared, envelope, None)
     }
 
-    /// C `gossip_service_rebroadcast_envelope`: send to all
-    /// peers except the one at `source`.
-    pub fn rebroadcast_envelope(
-        &self,
-        envelope: &Envelope,
-        source: Option<SocketAddr>,
-    ) -> Result<()> {
-        shared_send_envelope(&self.shared, envelope, source)
-    }
-
     /// C `gossip_service_broadcast_message`.
     pub fn broadcast_message(&self, message: &Message) -> Result<()> {
         shared_send_message(&self.shared, message, None)
@@ -814,19 +804,6 @@ impl GossipService {
         shared_send_message(&self.shared, message, source)
     }
 
-    /// Decode one received datagram and route it to the
-    /// handlers, exactly like the C receive loop: try `Message`
-    /// first (accepted only with a header whose sender key is
-    /// 32 bytes), then fall back to `Envelope`. Exposed so the
-    /// decode routing can be tested without sockets.
-    pub fn handle_datagram(&self, data: &[u8], source: SocketAddr) {
-        dispatch_datagram(
-            data,
-            source,
-            self.envelope_handler.as_ref(),
-            self.message_handler.as_ref(),
-        );
-    }
 }
 
 impl Drop for GossipService {
