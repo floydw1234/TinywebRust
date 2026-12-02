@@ -4377,18 +4377,20 @@ fn handle_household_devices(state: &ApiState, request: &Request) -> Response {
     )
 }
 
-/// `POST /devices/revoke` — revoke one device. Two
-/// authorizations: the member themselves (the request's
-/// TWREQUEST signature *is* the member key's), or the household
-/// founder (the member whose role is `founder`) signing with a
-/// trusted *device key* over the B2 revocation digest — body
-/// fields `founder_member_pubkey`, `founder_device_pubkey`,
-/// `timestamp` and `signature` (the founder's device key is not
-/// a `users` key, so, exactly as in `/enroll/approve`, the
-/// authorization rides in the body rather than the request
-/// headers). A `parent_links` row grants nothing: a non-founder
-/// signer is refused even if recorded as a parent. The founder
-/// may target any member's device. The revocation itself is the
+/// `POST /devices/revoke` — revoke one device. The household
+/// founder (the member whose role is `founder`) is the only
+/// revoker, signing with a trusted *device key* over the B2
+/// revocation digest — body fields `founder_member_pubkey`,
+/// `founder_device_pubkey`, `timestamp` and `signature` (the
+/// founder's device key is not a `users` key, so, exactly as in
+/// `/enroll/approve`, the authorization rides in the body rather
+/// than the request headers). There is no self-revocation: a
+/// request without valid founder authorization is refused 403,
+/// including a member revoking their own device. The founder is
+/// never a valid target and is refused 403 before other checks.
+/// A `parent_links` row grants nothing: a non-founder signer is
+/// refused even if recorded as a parent. The founder may target
+/// any non-founder member's device. The revocation itself is the
 /// B2 store operation; revoked devices are excluded from future
 /// B4 distributions by the distribution machinery's trust check.
 fn handle_revoke_device(state: &ApiState, request: &Request) -> Response {
@@ -4411,21 +4413,42 @@ fn handle_revoke_device(state: &ApiState, request: &Request) -> Response {
         .to_string();
     let now = now_epoch();
 
-    if body.get("founder_member_pubkey").is_some()
-        || body.get("founder_device_pubkey").is_some()
+    // The founder is never a valid target, refused before any
+    // authorization or device-existence check.
     {
-        // Founder mode: the household founder's trusted device
-        // key signs the revocation digest for the target device.
+        let store = state.store.lock().unwrap();
+        let target_is_founder = store
+            .member_role_get(&member)
+            .map(|role| role == crate::store::HouseholdMemberRole::Founder)
+            .unwrap_or(false);
+        if target_is_founder {
+            devices_reject(
+                "revoke",
+                &format!(
+                    "target member {} is the household founder and cannot be revoked",
+                    hex_encode(&member)
+                ),
+            );
+            return Response::json_error(403, "Founder cannot be revoked");
+        }
+    }
+
+    // Founder mode is the only authorization: the household
+    // founder's trusted device key signs the revocation digest
+    // for the target device. A request without valid founder
+    // authorization — including a member's TWREQUEST-signed
+    // attempt to revoke their own device — is refused 403.
+    {
         let (Some(founder_member), Some(founder_device)) = (
             json_hex_32(&body, "founder_member_pubkey"),
             json_hex_32(&body, "founder_device_pubkey"),
         ) else {
-            devices_reject("revoke", "incomplete founder authorization");
-            return Response::json_error(400, "Incomplete founder authorization");
+            devices_reject("revoke", "missing or incomplete founder authorization");
+            return Response::json_error(403, "Founder authorization required");
         };
         let Some(timestamp) = body.get("timestamp").and_then(|v| v.as_u64()) else {
             devices_reject("revoke", "founder authorization has no timestamp");
-            return Response::json_error(400, "Missing timestamp");
+            return Response::json_error(403, "Missing timestamp");
         };
         let Some(signature) = body
             .get("signature")
@@ -4434,7 +4457,7 @@ fn handle_revoke_device(state: &ApiState, request: &Request) -> Response {
             .filter(|s| s.len() == 64)
         else {
             devices_reject("revoke", "founder authorization has no valid signature");
-            return Response::json_error(400, "Missing or invalid signature");
+            return Response::json_error(403, "Missing or invalid signature");
         };
         let store = state.store.lock().unwrap();
         let is_founder = store
@@ -4486,24 +4509,6 @@ fn handle_revoke_device(state: &ApiState, request: &Request) -> Response {
                 ),
             );
             return Response::json_error(403, "Invalid founder device signature");
-        }
-    } else {
-        // Member mode: TWREQUEST auth, and the requester must
-        // be the member whose device is being revoked.
-        let requester = match authenticate(state, request) {
-            Ok(k) => k,
-            Err(r) => return r,
-        };
-        if requester != member {
-            devices_reject(
-                "revoke",
-                &format!(
-                    "requester {} is not member {} and presented no founder authorization",
-                    hex_encode(&requester),
-                    hex_encode(&member)
-                ),
-            );
-            return Response::json_error(403, "Forbidden");
         }
     }
 
@@ -13438,8 +13443,31 @@ mod tests {
         assert_eq!(resp.status, 403);
         assert!(trusted(&child.device_pk));
 
-        // (e) Self-revocation unchanged: the child revokes
-        // their own tablet with the member key (TWREQUEST).
+        // The founder is never a target: even a correctly
+        // founder-signed attempt against the founder is refused
+        // 403, and the founder's device stays trusted.
+        let resp = founder_revoke(
+            &founder,
+            &founder.member_pk,
+            &founder.device_pk,
+            now_epoch(),
+            "",
+        );
+        assert_eq!(
+            resp.status, 403,
+            "founder target: {}",
+            String::from_utf8_lossy(&resp.body)
+        );
+        {
+            let store = state.store.lock().unwrap();
+            assert!(store
+                .device_is_trusted(&founder.member_pk, &founder.device_pk, now_epoch())
+                .unwrap());
+        }
+
+        // (e) Self-revocation removed: the child revoking their
+        // own tablet with the member key (TWREQUEST) is refused
+        // 403 without valid founder authorization; nothing changes.
         let resp = handle_request(
             &state,
             &signed_json(
@@ -13453,14 +13481,11 @@ mod tests {
             ),
         );
         assert_eq!(
-            resp.status, 200,
-            "member revoke: {}",
+            resp.status, 403,
+            "self revoke: {}",
             String::from_utf8_lossy(&resp.body)
         );
-        let v: serde_json::Value = serde_json::from_slice(&resp.body).unwrap();
-        assert_eq!(v["status"], "revoked");
-        assert!(!trusted(&tablet_pk));
-        // The audit row remains, marked revoked.
+        assert!(trusted(&tablet_pk));
         {
             let store = state.store.lock().unwrap();
             let devices = store.device_list(&child.member_pk).unwrap();
@@ -13468,7 +13493,7 @@ mod tests {
                 .iter()
                 .find(|d| d.device_pubkey == tablet_pk)
                 .unwrap();
-            assert_eq!(tablet.status, DeviceStatus::Revoked);
+            assert_eq!(tablet.status, DeviceStatus::Active);
         }
 
         // (a) Founder mode: the founder revokes the child's
@@ -13501,19 +13526,28 @@ mod tests {
             assert!(phone.revoked_at.is_some());
         }
 
-        // Unknown device: 404.
-        let resp = handle_request(
-            &state,
-            &signed_json(
-                &child,
-                "POST",
-                "/devices/revoke",
-                json!({
-                    "member_pubkey": hex_encode(&child.member_pk),
-                    "device_pubkey": hex_encode(&[0x99; 32]),
-                }),
-            ),
+        // The founder also revokes the child's tablet (the
+        // device the refused self-revocation left active), so
+        // both child devices end up revoked below.
+        let resp = founder_revoke(&founder, &child.member_pk, &tablet_pk, now_epoch(), "");
+        assert_eq!(
+            resp.status, 200,
+            "founder revoke tablet: {}",
+            String::from_utf8_lossy(&resp.body)
         );
+        assert!(!trusted(&tablet_pk));
+        {
+            let store = state.store.lock().unwrap();
+            let devices = store.device_list(&child.member_pk).unwrap();
+            let tablet = devices
+                .iter()
+                .find(|d| d.device_pubkey == tablet_pk)
+                .unwrap();
+            assert_eq!(tablet.status, DeviceStatus::Revoked);
+        }
+
+        // Unknown device (valid founder authorization): 404.
+        let resp = founder_revoke(&founder, &child.member_pk, &[0x99; 32], now_epoch(), "");
         assert_eq!(resp.status, 404);
 
         // Both devices revoked: the B4 distribution for a group
@@ -13948,8 +13982,9 @@ mod tests {
         }
 
         // Devices over HTTP: self-list works, a fellow group
-        // member (not a parent) is refused, member-mode revoke
-        // works and shows up in the list.
+        // member (not a parent) is refused, and a member-mode
+        // (self) revoke is refused 403 — only the founder can
+        // revoke — so the device stays active in the list.
         let m2 = &members[2];
         let query = format!("member={}", hex_encode(&m2.member_pk));
         let headers = tw_headers(&m2.signing, &m2.member_pk, "GET", "/devices", &query);
@@ -13974,13 +14009,13 @@ mod tests {
             .to_string()
             .as_bytes(),
         );
-        assert_eq!(status, 200, "revoke: {}", String::from_utf8_lossy(&body));
+        assert_eq!(status, 403, "self revoke: {}", String::from_utf8_lossy(&body));
         let headers = tw_headers(&m2.signing, &m2.member_pk, "GET", "/devices", &query);
         let (status, body) = http_request(&addr, "GET", "/devices", &query, &headers, &[]);
         assert_eq!(status, 200);
         let v: serde_json::Value = serde_json::from_slice(&body).unwrap();
-        assert_eq!(v["devices"][0]["status"], "revoked");
-        println!("PROOF devices list/revoke over HTTP verified");
+        assert_eq!(v["devices"][0]["status"], "active");
+        println!("PROOF devices list/self-revoke-refusal over HTTP verified");
 
         // Cleanup manifest for the operator: the fresh members
         // and the proof group to remove from the node DB (the
