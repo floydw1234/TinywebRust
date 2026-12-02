@@ -729,6 +729,10 @@ pub enum Route {
     /// single-use Bluetooth presence challenge for a pending
     /// enrollment.
     EnrollPresenceChallenge,
+    /// `POST /enroll/backup-approve` — backup-key device blessing (Brief BK1).
+    EnrollBackupApprove,
+    /// `GET|POST|DELETE /members/backup-key` — per-member backup key (Brief BK1).
+    MembersBackupKey,
     /// `POST /setup/founder` (first-run setup)
     SetupFounder,
     /// `GET /setup/status` (first-run setup)
@@ -873,6 +877,8 @@ pub fn route(path: &str) -> Route {
         "/enroll/status" => Route::EnrollStatus,
         "/enroll/pending" => Route::EnrollPending,
         "/enroll/presence-challenge" => Route::EnrollPresenceChallenge,
+        "/enroll/backup-approve" => Route::EnrollBackupApprove,
+        "/members/backup-key" => Route::MembersBackupKey,
         "/setup/founder" => Route::SetupFounder,
         "/setup/status" => Route::SetupStatus,
         "/groups" => Route::Groups,
@@ -993,8 +999,9 @@ pub fn route(path: &str) -> Route {
 /// in gossipApi.c.
 fn allowed_methods_for(path: &str) -> &'static str {
     match path {
+        "/members/backup-key" => "GET, POST, DELETE, OPTIONS",
         "/messages/submit" | "/gossip/message" | "/location/update" | "/enroll/begin"
-        | "/enroll/approve" | "/enroll/presence-challenge"
+        | "/enroll/approve" | "/enroll/presence-challenge" | "/enroll/backup-approve"
         | "/setup/founder" | "/devices/revoke"
         | "/content/submit" | "/push/register" | "/push/unregister" => {
             "POST, OPTIONS"
@@ -1639,6 +1646,16 @@ pub fn handle_request(state: &ApiState, request: &Request) -> Response {
         },
         Route::EnrollPresenceChallenge => match request.method.as_str() {
             "POST" => handle_enroll_presence_challenge(state, request),
+            _ => Response::json_error(405, "Method Not Allowed"),
+        },
+        Route::EnrollBackupApprove => match request.method.as_str() {
+            "POST" => handle_enroll_backup_approve(state, request),
+            _ => Response::json_error(405, "Method Not Allowed"),
+        },
+        Route::MembersBackupKey => match request.method.as_str() {
+            "POST" => handle_backup_key_register(state, request),
+            "DELETE" => handle_backup_key_delete(state, request),
+            "GET" => handle_backup_key_get(state, request),
             _ => Response::json_error(405, "Method Not Allowed"),
         },
         Route::SetupFounder => match request.method.as_str() {
@@ -3456,6 +3473,316 @@ fn handle_enroll_approve(state: &ApiState, request: &Request) -> Response {
         }
         Err(e) => {
             enroll_reject(&context, &format!("enrollment completion failed: {e}"));
+            Response::json_error(400, "Enrollment could not be completed")
+        }
+    }
+}
+
+fn backup_key_reject(context: &str, reason: &str) {
+    eprintln!("api backup-key: rejected {context}: {reason}");
+}
+
+fn backup_key_json(row: &crate::store::BackupKeyRow) -> serde_json::Value {
+    json!({
+        "member_pubkey": hex_encode(&row.member_pubkey),
+        "backup_pubkey": row.backup_pubkey.map(|k| hex_encode(&k)),
+        "set_by": hex_encode(&row.set_by),
+        "updated_at": row.updated_at,
+    })
+}
+
+fn backup_timestamp_in_window(timestamp: u64, now: u64) -> bool {
+    timestamp <= now.saturating_add(REQUEST_FUTURE_SKEW)
+        && timestamp >= now.saturating_sub(REQUEST_TIMESTAMP_WINDOW)
+}
+
+/// `POST /members/backup-key` — register or replace the
+/// caller's backup key (Brief BK1). Authorized by the caller's
+/// own TWREQUEST (member key) plus a member-key signature over
+/// `backup_registration_digest(member, backup, timestamp)`.
+/// Body (JSON): `backup_pubkey`, `timestamp`, `signature` (hex);
+/// `member_pubkey` is optional and must name the caller. The
+/// backup key itself can never authorize a (re)registration.
+fn handle_backup_key_register(state: &ApiState, request: &Request) -> Response {
+    let requester = match authenticate_enrolled(state, request, "backup-key register") {
+        Ok(k) => k,
+        Err(r) => return r,
+    };
+    let Some(body) = json_body(request) else {
+        backup_key_reject("register", "body is not valid JSON");
+        return Response::json_error(400, "Invalid JSON body");
+    };
+    if let Some(claimed) = body.get("member_pubkey") {
+        if !claimed.is_null() && json_hex_32(&body, "member_pubkey") != Some(requester) {
+            backup_key_reject("register", "member_pubkey does not name the caller");
+            return Response::json_error(403, "member_pubkey must name the caller");
+        }
+    }
+    let Some(backup_pubkey) = json_hex_32(&body, "backup_pubkey") else {
+        backup_key_reject("register", "missing or invalid backup_pubkey");
+        return Response::json_error(400, "Missing or invalid backup_pubkey");
+    };
+    if backup_pubkey == requester || backup_pubkey == [0u8; PUBKEY_SIZE] {
+        backup_key_reject("register", "backup_pubkey must be a separate key");
+        return Response::json_error(400, "backup_pubkey must be a separate key");
+    }
+    let Some(timestamp) = body.get("timestamp").and_then(|v| v.as_u64()) else {
+        backup_key_reject("register", "missing or invalid timestamp");
+        return Response::json_error(400, "Missing or invalid timestamp");
+    };
+    let Some(signature) = body
+        .get("signature")
+        .and_then(|v| v.as_str())
+        .and_then(hex_decode)
+        .filter(|s| s.len() == 64)
+    else {
+        backup_key_reject("register", "missing or invalid signature");
+        return Response::json_error(400, "Missing or invalid signature");
+    };
+    let now = now_epoch();
+    if !backup_timestamp_in_window(timestamp, now) {
+        backup_key_reject("register", "registration timestamp outside window");
+        return Response::json_error(400, "Registration timestamp outside window");
+    }
+    if crate::identity::verify_backup_registration(
+        &requester,
+        &backup_pubkey,
+        timestamp,
+        &signature,
+    )
+    .is_err()
+    {
+        backup_key_reject("register", "registration signature rejected");
+        return Response::json_error(401, "Invalid registration signature");
+    }
+    let store = state.store.lock().unwrap();
+    if store
+        .backup_key_set(&requester, &backup_pubkey, &requester, timestamp, &signature)
+        .is_err()
+    {
+        backup_key_reject("register", "store error");
+        return Response::json_error(500, "Store error");
+    }
+    Response::json(
+        200,
+        json!({
+            "member_pubkey": hex_encode(&requester),
+            "backup_pubkey": hex_encode(&backup_pubkey),
+            "set_by": hex_encode(&requester),
+            "updated_at": timestamp,
+        })
+        .to_string(),
+    )
+}
+
+/// `DELETE /members/backup-key` — clear a backup key (Brief
+/// BK1): the member themself, or the founder for any member
+/// (leaked-backup kill switch). A non-founder admin may not
+/// clear another member's. Target: JSON body `member_pubkey`
+/// or `?member=<hex>`; absent means the caller.
+fn handle_backup_key_delete(state: &ApiState, request: &Request) -> Response {
+    let requester = match authenticate_enrolled(state, request, "backup-key delete") {
+        Ok(k) => k,
+        Err(r) => return r,
+    };
+    let mut target = requester;
+    if let Some(hex) = request.query_var("member") {
+        let Some(parsed) = hex_decode_32(&hex) else {
+            backup_key_reject("delete", "invalid member query");
+            return Response::json_error(400, "Invalid member");
+        };
+        target = parsed;
+    } else if !request.body.is_empty() {
+        let Some(body) = json_body(request) else {
+            backup_key_reject("delete", "body is not valid JSON");
+            return Response::json_error(400, "Invalid JSON body");
+        };
+        if let Some(parsed) = json_hex_32(&body, "member_pubkey") {
+            target = parsed;
+        } else if body.get("member_pubkey").is_some_and(|v| !v.is_null()) {
+            backup_key_reject("delete", "missing or invalid member_pubkey");
+            return Response::json_error(400, "Missing or invalid member_pubkey");
+        }
+    }
+    let store = state.store.lock().unwrap();
+    if target != requester {
+        let is_founder = store
+            .member_role_get(&requester)
+            .unwrap_or(crate::store::HouseholdMemberRole::User)
+            == crate::store::HouseholdMemberRole::Founder;
+        if !is_founder {
+            backup_key_reject("delete", "only the founder may clear another member's backup key");
+            return Response::json_error(
+                403,
+                "Only the founder may clear another member's backup key",
+            );
+        }
+    }
+    let now = now_epoch();
+    match store.backup_key_clear(&target, &requester, now) {
+        Ok(true) => Response::json(
+            200,
+            json!({
+                "status": "cleared",
+                "member_pubkey": hex_encode(&target),
+                "updated_at": now,
+            })
+            .to_string(),
+        ),
+        Ok(false) => {
+            backup_key_reject("delete", "no backup key registered for member");
+            Response::json_error(404, "No backup key registered")
+        }
+        Err(_) => Response::json_error(500, "Store error"),
+    }
+}
+
+/// `GET /members/backup-key?member=<hex>` — any enrolled
+/// member may check whether a member has a backup key. Replies
+/// `backup_pubkey` + `updated_at`, or both `null` when none.
+fn handle_backup_key_get(state: &ApiState, request: &Request) -> Response {
+    if let Err(r) = authenticate_enrolled(state, request, "backup-key get") {
+        return r;
+    }
+    let Some(hex) = request.query_var("member") else {
+        backup_key_reject("get", "missing member query");
+        return Response::json_error(400, "Missing member");
+    };
+    let Some(target) = hex_decode_32(&hex) else {
+        backup_key_reject("get", "invalid member query");
+        return Response::json_error(400, "Invalid member");
+    };
+    let store = state.store.lock().unwrap();
+    match store.backup_key_get(&target) {
+        Ok(Some(row)) => Response::json(200, backup_key_json(&row).to_string()),
+        Ok(None) => Response::json(
+            200,
+            json!({
+                "member_pubkey": hex_encode(&target),
+                "backup_pubkey": serde_json::Value::Null,
+                "set_by": serde_json::Value::Null,
+                "updated_at": serde_json::Value::Null,
+            })
+            .to_string(),
+        ),
+        Err(_) => Response::json_error(500, "Store error"),
+    }
+}
+
+/// `POST /enroll/backup-approve` — the backup blessing (Brief
+/// BK1). Unauthenticated like `/enroll/approve`: the new device
+/// has no credentials yet and the backup key is the authority.
+/// Body (JSON): `member_pubkey`, `device_pubkey`,
+/// `device_label`, `timestamp`, `signature` (hex; the backup
+/// key over `backup_device_blessing_digest`). On success the
+/// device is enrolled exactly as an approver-approved device
+/// (same `devices` row and `device_is_trusted` distribution
+/// check), the member's existing role/standing is untouched,
+/// and old devices are NOT auto-revoked.
+fn handle_enroll_backup_approve(state: &ApiState, request: &Request) -> Response {
+    let now = now_epoch();
+    let Some(body) = json_body(request) else {
+        backup_key_reject("backup-approve", "body is not valid JSON");
+        return Response::json_error(400, "Invalid JSON body");
+    };
+    let Some(member_pubkey) = json_hex_32(&body, "member_pubkey") else {
+        backup_key_reject("backup-approve", "missing or invalid member_pubkey");
+        return Response::json_error(400, "Missing or invalid member_pubkey");
+    };
+    let context = format!("backup-approve member={}", enroll_key_prefix(&member_pubkey));
+    let Some(device_pubkey) = json_hex_32(&body, "device_pubkey") else {
+        backup_key_reject(&context, "missing or invalid device_pubkey");
+        return Response::json_error(400, "Missing or invalid device_pubkey");
+    };
+    let Some(label) = body
+        .get("device_label")
+        .and_then(|v| v.as_str())
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty() && s.chars().count() <= 128)
+    else {
+        backup_key_reject(&context, "missing or invalid device_label");
+        return Response::json_error(400, "Missing or invalid device_label");
+    };
+    let Some(timestamp) = body.get("timestamp").and_then(|v| v.as_u64()) else {
+        backup_key_reject(&context, "missing or invalid timestamp");
+        return Response::json_error(400, "Missing or invalid timestamp");
+    };
+    let Some(signature) = body
+        .get("signature")
+        .and_then(|v| v.as_str())
+        .and_then(hex_decode)
+        .filter(|s| s.len() == 64)
+    else {
+        backup_key_reject(&context, "missing or invalid signature");
+        return Response::json_error(400, "Missing or invalid signature");
+    };
+    if !backup_timestamp_in_window(timestamp, now) {
+        backup_key_reject(&context, "blessing timestamp outside window");
+        return Response::json_error(400, "Blessing timestamp outside window");
+    }
+    let store = state.store.lock().unwrap();
+    if !store.user_exists(&member_pubkey) || store.member_is_removed(&member_pubkey).unwrap_or(true) {
+        backup_key_reject(&context, "member is not an enrolled member");
+        return Response::json_error(403, "Member is not enrolled");
+    }
+    let Some(registration) = (match store.backup_key_get(&member_pubkey) {
+        Ok(r) => r,
+        Err(_) => return Response::json_error(500, "Store error"),
+    }) else {
+        backup_key_reject(&context, "no backup key registered for member");
+        return Response::json_error(403, "No backup key registered");
+    };
+    let backup_pubkey = registration.backup_pubkey.expect("active row has a backup key");
+    if crate::identity::verify_backup_blessing(
+        &backup_pubkey,
+        &member_pubkey,
+        &device_pubkey,
+        &label,
+        timestamp,
+        &signature,
+    )
+    .is_err()
+    {
+        backup_key_reject(&context, "blessing signature rejected");
+        return Response::json_error(401, "Invalid blessing signature");
+    }
+    match store.device_get(&member_pubkey, &device_pubkey) {
+        Ok(Some(existing)) => {
+            backup_key_reject(
+                &context,
+                &format!("device already recorded with status {:?}", existing.status),
+            );
+            return Response::json_error(400, "Device already enrolled or revoked");
+        }
+        Ok(None) => {}
+        Err(_) => return Response::json_error(500, "Store error"),
+    }
+    if let Ok(Some(owner)) = store.member_for_device_pubkey(&device_pubkey) {
+        if owner != member_pubkey {
+            backup_key_reject(&context, "device already enrolled for another member");
+            return Response::json_error(400, "Device already enrolled or revoked");
+        }
+    }
+    match store.device_enroll_backup_blessed(
+        &member_pubkey,
+        &device_pubkey,
+        &label,
+        timestamp,
+        &signature,
+        now,
+    ) {
+        Ok(()) => Response::json(
+            200,
+            json!({
+                "status": "approved",
+                "member_pubkey": hex_encode(&member_pubkey),
+                "device_pubkey": hex_encode(&device_pubkey),
+                "approver": "backup",
+            })
+            .to_string(),
+        ),
+        Err(e) => {
+            backup_key_reject(&context, &format!("blessing enrollment failed: {e}"));
             Response::json_error(400, "Enrollment could not be completed")
         }
     }
@@ -12648,6 +12975,59 @@ mod tests {
         )
     }
 
+    fn backup_register(
+        state: &ApiState,
+        member: &GroupTestMember,
+        backup: &SigningKey,
+    ) -> Response {
+        let backup_pk = backup.verifying_key().to_bytes();
+        let timestamp = now_epoch();
+        let digest = crate::identity::backup_registration_digest(
+            &member.member_pk,
+            &backup_pk,
+            timestamp,
+        );
+        let signature = member.signing.sign(&digest).to_bytes();
+        handle_request(
+            state,
+            &signed_json(
+                member,
+                "POST",
+                "/members/backup-key",
+                json!({
+                    "backup_pubkey": hex_encode(&backup_pk),
+                    "timestamp": timestamp,
+                    "signature": hex_encode(&signature),
+                }),
+            ),
+        )
+    }
+
+    fn backup_bless(
+        state: &ApiState,
+        member_pk: &[u8; 32],
+        device_pk: &[u8; 32],
+        label: &str,
+        backup: &SigningKey,
+        timestamp: u64,
+    ) -> Response {
+        let digest = crate::identity::backup_device_blessing_digest(
+            member_pk, device_pk, label, timestamp,
+        );
+        let signature = backup.sign(&digest).to_bytes();
+        let mut req = bare_request("POST", "/enroll/backup-approve");
+        req.body = json!({
+            "member_pubkey": hex_encode(member_pk),
+            "device_pubkey": hex_encode(device_pk),
+            "device_label": label,
+            "timestamp": timestamp,
+            "signature": hex_encode(&signature),
+        })
+        .to_string()
+        .into_bytes();
+        handle_request(state, &req)
+    }
+
     fn create_group(
         state: &ApiState,
         creator: &GroupTestMember,
@@ -18508,5 +18888,317 @@ mod tests {
         }
         server.stop();
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // -- backup keys (Brief BK1) --------------------------------
+
+    #[test]
+    fn backup_key_register_get_round_trip_and_roster_merge() {
+        let state = empty_state();
+        let founder = group_test_member(&state, "Founder");
+        let member = group_test_member(&state, "Member");
+        let backup = SigningKey::from_bytes(&[0xB1; 32]);
+        let backup_pk = backup.verifying_key().to_bytes();
+        // (a) register -> GET round-trip.
+        let resp = backup_register(&state, &member, &backup);
+        assert_eq!(resp.status, 200, "register: {}", String::from_utf8_lossy(&resp.body));
+        let v: serde_json::Value = serde_json::from_slice(&resp.body).unwrap();
+        assert_eq!(v["backup_pubkey"], hex_encode(&backup_pk));
+        assert_eq!(v["member_pubkey"], hex_encode(&member.member_pk));
+        let resp = handle_request(
+            &state,
+            &signed_get(&founder, "/members/backup-key", &format!("member={}", hex_encode(&member.member_pk))),
+        );
+        assert_eq!(resp.status, 200);
+        let v: serde_json::Value = serde_json::from_slice(&resp.body).unwrap();
+        assert_eq!(v["backup_pubkey"], hex_encode(&backup_pk));
+        assert!(v["updated_at"].as_u64().unwrap() > 0);
+        // No registration reads as none (both fields null).
+        let resp = handle_request(
+            &state,
+            &signed_get(&member, "/members/backup-key", &format!("member={}", hex_encode(&founder.member_pk))),
+        );
+        let v: serde_json::Value = serde_json::from_slice(&resp.body).unwrap();
+        assert_eq!(v["backup_pubkey"], serde_json::Value::Null);
+        assert_eq!(v["updated_at"], serde_json::Value::Null);
+        // (a) roster merge to a second store, via the signed snapshot.
+        let node = SigningKey::from_bytes(&[0xE4; 32]);
+        let node_pk = node.verifying_key().to_bytes();
+        let snapshot = {
+            let s = state.store.lock().unwrap();
+            crate::sync::roster_snapshot_response_json(&s, &node_pk, &node, now_epoch()).unwrap()
+        };
+        let bk = snapshot["backup_keys"].as_array().unwrap().iter()
+            .find(|x| x["member_pubkey"] == hex_encode(&member.member_pk)).unwrap();
+        assert_eq!(bk["backup_pubkey"], hex_encode(&backup_pk));
+        let peer = Store::open_in_memory().unwrap();
+        peer.init_schema().unwrap();
+        peer.gossip_peers_add_or_update("peer-a", 9000, 9443, None).unwrap();
+        peer.node_trust_add(&node_pk, Some("peer-a"), "seed").unwrap();
+        let report = crate::sync::apply_peer_roster_snapshot(&peer, &snapshot).unwrap();
+        assert!(report.backup_keys_applied >= 1, "report: {report:?}");
+        assert_eq!(
+            peer.backup_key_get(&member.member_pk).unwrap().unwrap().backup_pubkey,
+            Some(backup_pk)
+        );
+        // A forged registration (relaying box invents a backup key,
+        // member signature missing/wrong) is refused on merge.
+        let forged = crate::store::BackupKeyRow {
+            member_pubkey: member.member_pk,
+            backup_pubkey: Some(SigningKey::from_bytes(&[0xEE; 32]).verifying_key().to_bytes()),
+            set_by: member.member_pk,
+            updated_at: now_epoch() + 100,
+            signature: vec![0u8; 64],
+        };
+        assert!(!peer.roster_merge_backup_key(&forged).unwrap());
+        assert_eq!(
+            peer.backup_key_get(&member.member_pk).unwrap().unwrap().backup_pubkey,
+            Some(backup_pk)
+        );
+    }
+
+    #[test]
+    fn backup_blessing_enrolls_device_trusted_for_distribution() {
+        let state = empty_state();
+        let _founder = group_test_member(&state, "Founder");
+        let member = group_test_member(&state, "Member");
+        let backup = SigningKey::from_bytes(&[0xB2; 32]);
+        assert_eq!(backup_register(&state, &member, &backup).status, 200);
+        let new_device = SigningKey::from_bytes(&[0xD1; 32]);
+        let new_device_pk = new_device.verifying_key().to_bytes();
+        // (b) blessing enrolls the new device.
+        let resp = backup_bless(&state, &member.member_pk, &new_device_pk, "replacement phone", &backup, now_epoch());
+        assert_eq!(resp.status, 200, "bless: {}", String::from_utf8_lossy(&resp.body));
+        let v: serde_json::Value = serde_json::from_slice(&resp.body).unwrap();
+        assert_eq!(v["status"], "approved");
+        assert_eq!(v["approver"], "backup");
+        let (status, group) = create_group(&state, &member, "bk1-group", &[]);
+        assert_eq!(status, 200, "group: {group}");
+        let group_id = hex_decode(group["group_id"].as_str().unwrap()).unwrap();
+        let store = state.store.lock().unwrap();
+        assert!(store.device_is_trusted(&member.member_pk, &new_device_pk, now_epoch()).unwrap());
+        // The trust check used by distribution (sessions::compute_distribution).
+        let dist = crate::sessions::compute_distribution(
+            &store, &group_id, &member.member_pk, &member.device_pk, now_epoch(),
+        ).unwrap();
+        assert!(dist.devices.contains(&(member.member_pk, new_device_pk)), "dist: {dist:?}");
+        // Old device is NOT auto-revoked by the blessing.
+        assert!(store.device_is_trusted(&member.member_pk, &member.device_pk, now_epoch()).unwrap());
+        let enrollments = store.enrollments_for_member(&member.member_pk).unwrap();
+        assert!(enrollments.iter().any(|e| e.approver_kind == "backup" && e.device_pubkey == new_device_pk));
+        drop(store);
+        // The blessed device also survives roster merge to a
+        // second box (backup registration merges first, then the
+        // device row is checked against it).
+        let node = SigningKey::from_bytes(&[0xE5; 32]);
+        let node_pk = node.verifying_key().to_bytes();
+        let snapshot = {
+            let s = state.store.lock().unwrap();
+            crate::sync::roster_snapshot_response_json(&s, &node_pk, &node, now_epoch()).unwrap()
+        };
+        let peer = Store::open_in_memory().unwrap();
+        peer.init_schema().unwrap();
+        peer.gossip_peers_add_or_update("peer-a", 9000, 9443, None).unwrap();
+        peer.node_trust_add(&node_pk, Some("peer-a"), "seed").unwrap();
+        crate::sync::apply_peer_roster_snapshot(&peer, &snapshot).unwrap();
+        assert!(peer.device_is_trusted(&member.member_pk, &new_device_pk, now_epoch()).unwrap());
+    }
+
+    #[test]
+    fn backup_blessing_wrong_key_unregistered_and_stale_refused() {
+        let state = empty_state();
+        let _founder = group_test_member(&state, "Founder");
+        let member = group_test_member(&state, "Member");
+        let other = group_test_member(&state, "Other");
+        let backup = SigningKey::from_bytes(&[0xB3; 32]);
+        assert_eq!(backup_register(&state, &member, &backup).status, 200);
+        let device_pk = SigningKey::from_bytes(&[0xD2; 32]).verifying_key().to_bytes();
+        // (c) wrong key.
+        let wrong = SigningKey::from_bytes(&[0xD3; 32]);
+        let resp = backup_bless(&state, &member.member_pk, &device_pk, "phone", &wrong, now_epoch());
+        assert_eq!(resp.status, 401, "wrong key: {}", String::from_utf8_lossy(&resp.body));
+        // (c) unregistered member (no backup key recorded).
+        let resp = backup_bless(&state, &other.member_pk, &device_pk, "phone", &backup, now_epoch());
+        assert_eq!(resp.status, 403, "unregistered: {}", String::from_utf8_lossy(&resp.body));
+        // (c) stale timestamp with the correct backup key.
+        let resp = backup_bless(
+            &state, &member.member_pk, &device_pk, "phone", &backup, now_epoch() - 10_000,
+        );
+        assert_eq!(resp.status, 400, "stale: {}", String::from_utf8_lossy(&resp.body));
+        // Already-enrolled device cannot be blessed again.
+        let resp = backup_bless(&state, &member.member_pk, &member.device_pk, "phone", &backup, now_epoch());
+        assert_eq!(resp.status, 400, "already enrolled: {}", String::from_utf8_lossy(&resp.body));
+        // A revoked device cannot be re-blessed.
+        let revoked_pk = SigningKey::from_bytes(&[0xD4; 32]).verifying_key().to_bytes();
+        assert_eq!(backup_bless(&state, &member.member_pk, &revoked_pk, "phone2", &backup, now_epoch()).status, 200);
+        {
+            let store = state.store.lock().unwrap();
+            assert!(store.device_revoke(&member.member_pk, &revoked_pk, now_epoch()).unwrap());
+        }
+        let resp = backup_bless(&state, &member.member_pk, &revoked_pk, "phone2", &backup, now_epoch());
+        assert_eq!(resp.status, 400, "revoked: {}", String::from_utf8_lossy(&resp.body));
+        let store = state.store.lock().unwrap();
+        assert!(!store.device_is_trusted(&member.member_pk, &device_pk, now_epoch()).unwrap());
+    }
+
+    #[test]
+    fn backup_key_has_no_standing_for_content_submit_or_role_change() {
+        let state = empty_state();
+        let founder = group_test_member(&state, "Founder");
+        let member = group_test_member(&state, "Member");
+        let backup = SigningKey::from_bytes(&[0xB4; 32]);
+        assert_eq!(backup_register(&state, &member, &backup).status, 200);
+        // (d) content submit: TWREQUEST signed by the backup key.
+        let body = b"not-an-envelope".to_vec();
+        let req = signed_request_with_body(
+            &backup, &member.member_pk, "POST", "/content/submit", "", now_epoch(), &body,
+        );
+        let resp = handle_request(&state, &req);
+        assert_eq!(resp.status, 401, "content submit: {}", String::from_utf8_lossy(&resp.body));
+        let backup_pk = backup.verifying_key().to_bytes();
+        let req = signed_request_with_body(
+            &backup, &backup_pk, "POST", "/content/submit", "", now_epoch(), &body,
+        );
+        assert_eq!(handle_request(&state, &req).status, 401);
+        // (d) role change: POST /family/roles signed by the backup key.
+        let role_body = json!({
+            "member_pubkey": hex_encode(&member.member_pk), "role": "super_user",
+        }).to_string().into_bytes();
+        let req = signed_request_with_body(
+            &backup, &member.member_pk, "POST", "/family/roles", "", now_epoch(), &role_body,
+        );
+        let resp = handle_request(&state, &req);
+        assert_eq!(resp.status, 401, "role change: {}", String::from_utf8_lossy(&resp.body));
+        let store = state.store.lock().unwrap();
+        assert_eq!(
+            store.member_role_get(&member.member_pk).unwrap(),
+            crate::store::HouseholdMemberRole::User
+        );
+        drop(store);
+        let _ = founder;
+    }
+
+    #[test]
+    fn backup_key_replace_by_member_and_backup_key_replace_refused() {
+        let state = empty_state();
+        let _founder = group_test_member(&state, "Founder");
+        let member = group_test_member(&state, "Member");
+        let backup1 = SigningKey::from_bytes(&[0xB5; 32]);
+        let backup2 = SigningKey::from_bytes(&[0xB6; 32]);
+        let backup2_pk = backup2.verifying_key().to_bytes();
+        assert_eq!(backup_register(&state, &member, &backup1).status, 200);
+        // (e) replace by the member works.
+        let resp = backup_register(&state, &member, &backup2);
+        assert_eq!(resp.status, 200, "replace: {}", String::from_utf8_lossy(&resp.body));
+        // (e) replace attempted WITH the backup key: TWREQUEST
+        // signed by the backup key naming the member.
+        let backup3 = SigningKey::from_bytes(&[0xB7; 32]);
+        let backup3_pk = backup3.verifying_key().to_bytes();
+        let timestamp = now_epoch();
+        let digest = crate::identity::backup_registration_digest(&member.member_pk, &backup3_pk, timestamp);
+        let member_sig = backup2.sign(&digest).to_bytes();
+        let body = json!({
+            "backup_pubkey": hex_encode(&backup3_pk),
+            "timestamp": timestamp,
+            "signature": hex_encode(&member_sig),
+        }).to_string().into_bytes();
+        let req = signed_request_with_body(
+            &backup2, &member.member_pk, "POST", "/members/backup-key", "", now_epoch(), &body,
+        );
+        assert_eq!(handle_request(&state, &req).status, 401);
+        // Member TWREQUEST but registration digest signed by the
+        // backup key (not the member key) is also refused.
+        let req = signed_request_with_body(
+            &member.signing, &member.member_pk, "POST", "/members/backup-key", "", now_epoch(), &body,
+        );
+        assert_eq!(handle_request(&state, &req).status, 401);
+        let resp = handle_request(
+            &state,
+            &signed_get(&member, "/members/backup-key", &format!("member={}", hex_encode(&member.member_pk))),
+        );
+        let v: serde_json::Value = serde_json::from_slice(&resp.body).unwrap();
+        assert_eq!(v["backup_pubkey"], hex_encode(&backup2_pk));
+    }
+
+    #[test]
+    fn backup_key_founder_clears_and_non_founder_admin_cannot() {
+        let state = empty_state();
+        let founder = group_test_member(&state, "Founder");
+        let admin = group_test_member(&state, "Admin");
+        let member = group_test_member(&state, "Member");
+        {
+            let store = state.store.lock().unwrap();
+            store.member_role_set(
+                &admin.member_pk, crate::store::HouseholdMemberRole::SuperUser, None, now_epoch(),
+            ).unwrap();
+        }
+        let backup = SigningKey::from_bytes(&[0xB8; 32]);
+        assert_eq!(backup_register(&state, &member, &backup).status, 200);
+        // (f) a non-founder admin cannot clear another member's.
+        let resp = handle_request(
+            &state,
+            &signed_json(&admin, "DELETE", "/members/backup-key", json!({
+                "member_pubkey": hex_encode(&member.member_pk),
+            })),
+        );
+        assert_eq!(resp.status, 403, "admin clear: {}", String::from_utf8_lossy(&resp.body));
+        // (f) the founder clears it; afterwards blessing is refused.
+        let resp = handle_request(
+            &state,
+            &signed_json(&founder, "DELETE", "/members/backup-key", json!({
+                "member_pubkey": hex_encode(&member.member_pk),
+            })),
+        );
+        assert_eq!(resp.status, 200, "founder clear: {}", String::from_utf8_lossy(&resp.body));
+        let device_pk = SigningKey::from_bytes(&[0xD5; 32]).verifying_key().to_bytes();
+        let resp = backup_bless(&state, &member.member_pk, &device_pk, "phone", &backup, now_epoch());
+        assert_eq!(resp.status, 403, "bless after clear: {}", String::from_utf8_lossy(&resp.body));
+        // The member themself may clear their own (re-register first).
+        assert_eq!(backup_register(&state, &member, &backup).status, 200);
+        let resp = handle_request(
+            &state,
+            &signed_json(&member, "DELETE", "/members/backup-key", json!({})),
+        );
+        assert_eq!(resp.status, 200, "self clear: {}", String::from_utf8_lossy(&resp.body));
+    }
+
+    #[test]
+    fn backup_blessing_restores_founder_device_and_founder_auth() {
+        let state = empty_state();
+        let founder = group_test_member(&state, "Founder");
+        let backup = SigningKey::from_bytes(&[0xB9; 32]);
+        assert_eq!(backup_register(&state, &founder, &backup).status, 200);
+        // The founder's only device is lost/revoked.
+        {
+            let store = state.store.lock().unwrap();
+            assert!(store.device_revoke(&founder.member_pk, &founder.device_pk, now_epoch()).unwrap());
+        }
+        let resp = handle_request(&state, &signed_get(&founder, "/family/monitoring", ""));
+        assert_eq!(resp.status, 403, "before blessing: {}", String::from_utf8_lossy(&resp.body));
+        // (g) the founder's backup blessing restores a device.
+        let new_device_pk = SigningKey::from_bytes(&[0xD6; 32]).verifying_key().to_bytes();
+        let resp = backup_bless(
+            &state, &founder.member_pk, &new_device_pk, "replacement phone", &backup, now_epoch(),
+        );
+        assert_eq!(resp.status, 200, "bless: {}", String::from_utf8_lossy(&resp.body));
+        {
+            let store = state.store.lock().unwrap();
+            assert!(store.device_is_trusted(&founder.member_pk, &new_device_pk, now_epoch()).unwrap());
+            assert_eq!(
+                store.member_role_get(&founder.member_pk).unwrap(),
+                crate::store::HouseholdMemberRole::Founder
+            );
+        }
+        // Founder-gated auth passes again (monitoring GET probe,
+        // and the founder-only PUT confirms the role standing).
+        let resp = handle_request(&state, &signed_get(&founder, "/family/monitoring", ""));
+        assert_eq!(resp.status, 200, "monitoring get: {}", String::from_utf8_lossy(&resp.body));
+        let resp = handle_request(
+            &state,
+            &signed_json(&founder, "PUT", "/family/monitoring", json!({"enabled": true})),
+        );
+        assert_eq!(resp.status, 200, "monitoring put: {}", String::from_utf8_lossy(&resp.body));
+        let resp = handle_request(&state, &signed_get(&founder, "/family/box-capabilities", ""));
+        assert_eq!(resp.status, 200, "box-capabilities get: {}", String::from_utf8_lossy(&resp.body));
     }
 }
