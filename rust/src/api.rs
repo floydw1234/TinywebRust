@@ -8419,7 +8419,10 @@ fn parse_visibility_level(body: &serde_json::Value) -> Option<crate::store::Visi
 }
 
 /// `PUT /family/visibility` — set a child's visibility level.
-/// Admins only; target must be `user` or `fledgling`.
+/// Admins only; target must be `user` (kid) — fledgling
+/// (guest) targets are rejected. Body may carry an optional
+/// `monitored` bool alongside `level`: absent keeps the
+/// stored value (no row yet reads as `false`).
 fn handle_family_visibility_put(state: &ApiState, request: &Request) -> Response {
     use crate::store::HouseholdMemberRole;
     let requester = match authenticate_enrolled(state, request, "visibility put") {
@@ -8448,25 +8451,44 @@ fn handle_family_visibility_put(state: &ApiState, request: &Request) -> Response
         family_visibility_reject("put", "missing or invalid level");
         return Response::json_error(400, "Missing or invalid level");
     };
+    let monitored_arg: Option<bool> = match body.get("monitored") {
+        None => None,
+        Some(value) => match value.as_bool() {
+            Some(flag) => Some(flag),
+            None => {
+                family_visibility_reject("put", "monitored is not a bool");
+                return Response::json_error(400, "monitored must be a bool");
+            }
+        },
+    };
     let store = state.store.lock().unwrap();
-    if level != crate::store::VisibilityLevel::None && !store.monitoring_enabled().unwrap_or(false) {
+    if (level != crate::store::VisibilityLevel::None || monitored_arg == Some(true))
+        && !store.monitoring_enabled().unwrap_or(false)
+    {
         family_visibility_reject("put", "monitoring is disabled");
         return Response::json_error(403, "Monitoring is disabled");
     }
     let target_role = store.member_role_get(&target).unwrap_or(HouseholdMemberRole::User);
-    if !matches!(
-        target_role,
-        HouseholdMemberRole::User | HouseholdMemberRole::Fledgling
-    ) {
-        family_visibility_reject("put", "visibility target must be user or fledgling");
-        return Response::json_error(403, "Visibility applies only to user or fledgling members");
+    if target_role != HouseholdMemberRole::User {
+        family_visibility_reject(
+            "put",
+            "visibility target must be user (kid); fledgling and other roles are rejected",
+        );
+        return Response::json_error(
+            403,
+            "Visibility applies only to user (kid) members; fledgling members cannot be monitored",
+        );
     }
     if !store.user_exists(&target) {
         family_visibility_reject("put", "target is not enrolled");
         return Response::json_error(403, "Member not enrolled");
     }
+    let monitored = match monitored_arg {
+        Some(flag) => flag,
+        None => store.visibility_monitored_get(&target).unwrap_or(false),
+    };
     let now = now_epoch();
-    if store.visibility_set(&target, level, &requester, now).is_err() {
+    if store.visibility_set(&target, level, monitored, &requester, now).is_err() {
         return Response::json_error(500, "Store error");
     }
     Response::json(
@@ -8474,6 +8496,7 @@ fn handle_family_visibility_put(state: &ApiState, request: &Request) -> Response
         json!({
             "member_pubkey": hex_encode(&target),
             "level": level.as_str(),
+            "monitored": monitored,
         })
         .to_string(),
     )
@@ -8504,6 +8527,10 @@ fn handle_family_visibility_get(state: &ApiState, request: &Request) -> Response
             Ok(l) => l,
             Err(_) => return Response::json_error(500, "Store error"),
         };
+        let monitored = match store.visibility_monitored_get(&target) {
+            Ok(m) => m,
+            Err(_) => return Response::json_error(500, "Store error"),
+        };
         let monitoring = match store.monitoring_enabled() {
             Ok(m) => m,
             Err(_) => return Response::json_error(500, "Store error"),
@@ -8514,6 +8541,7 @@ fn handle_family_visibility_get(state: &ApiState, request: &Request) -> Response
             json!({
                 "member_pubkey": hex_encode(&target),
                 "level": level.as_str(),
+                "monitored": monitored,
                 "effective_level": effective.as_str(),
                 "monitoring_enabled": monitoring,
             })
@@ -8539,6 +8567,7 @@ fn handle_family_visibility_get(state: &ApiState, request: &Request) -> Response
             json!({
                 "member_pubkey": hex_encode(&row.child_member_pubkey),
                 "level": row.level.as_str(),
+                "monitored": row.monitored,
                 "effective_level": effective.as_str(),
                 "set_by": hex_encode(&row.set_by),
                 "updated_at": row.updated_at,
@@ -16827,6 +16856,131 @@ mod tests {
     }
 
     #[test]
+    fn visibility_monitored_switch_gates_round_trips_and_fledgling_rejected() {
+        // Brief S1b (b), (c), (d) over HTTP.
+        let state = empty_state();
+        let founder = group_test_member(&state, "Founder");
+        let kid = group_test_member(&state, "Kid");
+        let kid2 = group_test_member(&state, "Kid2");
+        let guest = group_test_member(&state, "Guest");
+        {
+            let store = state.store.lock().unwrap();
+            store
+                .member_role_set(
+                    &guest.member_pk,
+                    crate::store::HouseholdMemberRole::Fledgling,
+                    Some(founder.member_pk),
+                    now_epoch(),
+                )
+                .unwrap();
+            // Pre-existing fledgling row (written before the
+            // user-only PUT rule): remains readable, unchanged.
+            store
+                .visibility_set(
+                    &guest.member_pk,
+                    crate::store::VisibilityLevel::RecipientsAndTimes,
+                    false,
+                    &founder.member_pk,
+                    now_epoch(),
+                )
+                .unwrap();
+        }
+        let put = |_target: &GroupTestMember, body: serde_json::Value| {
+            handle_request(&state, &signed_json(&founder, "PUT", "/family/visibility", body))
+        };
+        // (c) monitored=true is rejected while the household
+        // monitoring switch is off — even with level "none".
+        let r = put(
+            &kid,
+            json!({"member_pubkey": hex_encode(&kid.member_pk), "level": "none", "monitored": true}),
+        );
+        assert_eq!(r.status, 403, "monitored gate: {}", String::from_utf8_lossy(&r.body));
+        // A non-bool monitored is a clear 400.
+        let r = put(
+            &kid,
+            json!({"member_pubkey": hex_encode(&kid.member_pk), "level": "none", "monitored": "yes"}),
+        );
+        assert_eq!(r.status, 400);
+        // Turn the household switch on.
+        assert_eq!(
+            handle_request(&state, &signed_json(&founder, "PUT", "/family/monitoring", json!({"enabled": true}))).status,
+            200
+        );
+        // (d) A fledgling (guest) target is rejected on PUT...
+        let r = put(
+            &guest,
+            json!({"member_pubkey": hex_encode(&guest.member_pk), "level": "full", "monitored": true}),
+        );
+        assert_eq!(r.status, 403, "fledgling put: {}", String::from_utf8_lossy(&r.body));
+        assert!(
+            String::from_utf8_lossy(&r.body).contains("fledgling"),
+            "fledgling error must be clear: {}",
+            String::from_utf8_lossy(&r.body)
+        );
+        // ...while its pre-existing row stays readable via GET.
+        let r = handle_request(
+            &state,
+            &signed_get(&founder, "/family/visibility", &format!("member={}", hex_encode(&guest.member_pk))),
+        );
+        assert_eq!(r.status, 200);
+        let v: serde_json::Value = serde_json::from_slice(&r.body).unwrap();
+        assert_eq!(v["level"], "recipients_and_times");
+        assert_eq!(v["monitored"], false);
+
+        // (b) PUT monitored=true round-trips through GET, for an
+        // admin listing all rows and for the kid reading their own.
+        let r = put(
+            &kid,
+            json!({"member_pubkey": hex_encode(&kid.member_pk), "level": "full", "monitored": true}),
+        );
+        assert_eq!(r.status, 200, "user put: {}", String::from_utf8_lossy(&r.body));
+        let v: serde_json::Value = serde_json::from_slice(&r.body).unwrap();
+        assert_eq!(v["monitored"], true);
+        assert_eq!(v["level"], "full");
+        let r = handle_request(&state, &signed_get(&founder, "/family/visibility", ""));
+        assert_eq!(r.status, 200);
+        let v: serde_json::Value = serde_json::from_slice(&r.body).unwrap();
+        let row = v["visibility"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|x| x["member_pubkey"] == hex_encode(&kid.member_pk))
+            .unwrap();
+        assert_eq!(row["monitored"], true);
+        let r = handle_request(
+            &state,
+            &signed_get(&kid, "/family/visibility", &format!("member={}", hex_encode(&kid.member_pk))),
+        );
+        assert_eq!(r.status, 200);
+        let v: serde_json::Value = serde_json::from_slice(&r.body).unwrap();
+        assert_eq!(v["monitored"], true);
+        assert_eq!(v["level"], "full");
+
+        // Absent `monitored` keeps the stored value...
+        let r = put(
+            &kid,
+            json!({"member_pubkey": hex_encode(&kid.member_pk), "level": "recipients_and_times"}),
+        );
+        assert_eq!(r.status, 200);
+        let v: serde_json::Value = serde_json::from_slice(&r.body).unwrap();
+        assert_eq!(v["monitored"], true);
+        // ...and absent on a member with no row yet means false.
+        let r = put(
+            &kid2,
+            json!({"member_pubkey": hex_encode(&kid2.member_pk), "level": "full"}),
+        );
+        assert_eq!(r.status, 200);
+        let v: serde_json::Value = serde_json::from_slice(&r.body).unwrap();
+        assert_eq!(v["monitored"], false);
+        let r = handle_request(
+            &state,
+            &signed_get(&kid2, "/family/visibility", &format!("member={}", hex_encode(&kid2.member_pk))),
+        );
+        let v: serde_json::Value = serde_json::from_slice(&r.body).unwrap();
+        assert_eq!(v["monitored"], false);
+    }
+
+    #[test]
     fn monitoring_founder_only_default_off_and_visibility_gate() {
         let state = empty_state();
         let founder = group_test_member(&state, "Founder");
@@ -17004,6 +17158,7 @@ mod tests {
                 .visibility_set(
                     &kid.member_pk,
                     crate::store::VisibilityLevel::RecipientsAndTimes,
+                    true,
                     &founder.member_pk,
                     1_800_000_000,
                 )
@@ -17030,6 +17185,14 @@ mod tests {
             .unwrap();
         assert_eq!(kid_json["role"], "fledgling");
         assert!(snapshot["visibility_settings"].as_array().unwrap().len() >= 1);
+        // (e) Roster export carries the per-kid Monitored flag.
+        let vis_json = snapshot["visibility_settings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|x| x["child_member_pubkey"] == hex_encode(&kid.member_pk))
+            .unwrap();
+        assert_eq!(vis_json["monitored"], true);
 
         let peer = Store::open_in_memory().unwrap();
         peer.init_schema().unwrap();
@@ -17055,6 +17218,8 @@ mod tests {
             peer.visibility_get(&kid.member_pk).unwrap(),
             crate::store::VisibilityLevel::RecipientsAndTimes
         );
+        // (e) Roster merge carries the flag to the peer.
+        assert!(peer.visibility_monitored_get(&kid.member_pk).unwrap());
     }
 
     #[test]
