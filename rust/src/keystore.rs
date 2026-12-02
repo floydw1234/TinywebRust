@@ -522,6 +522,139 @@ impl Keystore {
 }
 
 // ---------------------------------------------------------------------------
+// Reader keypair (Brief S1): the node's dedicated encryption identity
+// ---------------------------------------------------------------------------
+
+/// Filename of the reader (box encryption) private key inside the
+/// node's keys directory (`state/keys/reader_private.key`), parallel
+/// to the node signing key's `node_private.key`. The reader key is a
+/// SEPARATE Ed25519 keypair from the node signing key: it exists so
+/// other boxes/phones can seal wrapped message keys to this box via
+/// [`crate::encryption::wrap_key_for_recipient`] (which converts the
+/// Ed25519 pubkey to Curve25519), without ever reusing signing material.
+pub const READER_KEY_FILENAME: &str = "reader_private.key";
+
+/// Path of the reader private key file inside `keys_dir`.
+pub fn reader_key_path(keys_dir: &Path) -> PathBuf {
+    keys_dir.join(READER_KEY_FILENAME)
+}
+
+fn reader_hex(bytes: &[u8]) -> String {
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for b in bytes {
+        out.push_str(&format!("{b:02x}"));
+    }
+    out
+}
+
+#[cfg(unix)]
+fn set_permissions_0600(path: &Path) -> std::io::Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))
+}
+
+#[cfg(not(unix))]
+fn set_permissions_0600(_path: &Path) -> std::io::Result<()> {
+    Ok(())
+}
+
+/// Load the reader keypair from `keys_dir`, generating and persisting
+/// it (mode `0600`, raw 64-byte `seed || pubkey` layout identical to
+/// the node key file) when absent. The same public key is returned
+/// across restarts because the file is reused. Never logs secret key
+/// material; failures are logged with their reason and returned.
+pub fn ensure_reader_keypair(keys_dir: &Path) -> Result<Keystore> {
+    if let Err(e) = std::fs::create_dir_all(keys_dir) {
+        eprintln!(
+            "keystore reader: failed to create keys directory {}: {e}",
+            keys_dir.display()
+        );
+        return Err(Error::Io(e));
+    }
+    let path = reader_key_path(keys_dir);
+    if path.is_file() {
+        let bytes = match std::fs::read(&path) {
+            Ok(b) => b,
+            Err(e) => {
+                eprintln!(
+                    "keystore reader: failed to read reader key file {}: {e}",
+                    path.display()
+                );
+                return Err(Error::Io(e));
+            }
+        };
+        if bytes.len() != SIGN_SECRET_SIZE {
+            eprintln!(
+                "keystore reader: rejected reader key file {}: invalid size {} (expected {})",
+                path.display(),
+                bytes.len(),
+                SIGN_SECRET_SIZE
+            );
+            return Err(invalid(&format!(
+                "reader key file has invalid size {} (expected {SIGN_SECRET_SIZE})",
+                bytes.len()
+            )));
+        }
+        let mut secret = [0u8; SIGN_SECRET_SIZE];
+        secret.copy_from_slice(&bytes);
+        let mut keystore = Keystore::new();
+        if let Err(e) = keystore.load_raw_ed25519_keypair(&secret) {
+            eprintln!("keystore reader: failed to load reader keypair: {e}");
+            secret.zeroize();
+            return Err(e);
+        }
+        secret.zeroize();
+        if let Err(e) = set_permissions_0600(&path) {
+            eprintln!(
+                "keystore reader: failed to set 0600 on reader key file {}: {e}",
+                path.display()
+            );
+        }
+        return Ok(keystore);
+    }
+    // Absent: generate a fresh keypair and persist it 0600.
+    let mut keystore = Keystore::new();
+    if let Err(e) = keystore.generate_keypair() {
+        eprintln!("keystore reader: failed to generate reader keypair: {e}");
+        return Err(e);
+    }
+    let mut secret = match keystore.get_private_key() {
+        Ok(s) => s,
+        Err(e) => {
+            eprintln!("keystore reader: failed to read generated reader keypair: {e}");
+            return Err(e);
+        }
+    };
+    let write_result = (|| -> std::io::Result<()> {
+        use std::io::Write;
+        let mut file = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&path)?;
+        file.write_all(&secret)?;
+        file.sync_all()?;
+        set_permissions_0600(&path)?;
+        Ok(())
+    })();
+    secret.zeroize();
+    if let Err(e) = write_result {
+        eprintln!(
+            "keystore reader: failed to persist reader key file {}: {e}",
+            path.display()
+        );
+        return Err(Error::Io(e));
+    }
+    if let Ok(pubkey) = keystore.get_public_key() {
+        println!(
+            "Generated reader keypair (reader_pubkey={}) persisted to {}",
+            reader_hex(&pubkey),
+            path.display()
+        );
+    }
+    Ok(keystore)
+}
+
+// ---------------------------------------------------------------------------
 // Member keystore (DESIGN.md §3.1): a member key plus its device keys
 // ---------------------------------------------------------------------------
 
@@ -1199,6 +1332,52 @@ mod tests {
             KeyKind::Device
         );
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn reader_keypair_stable_across_restarts_and_persisted_0600() {
+        // Brief S1 test (a): fresh store dir per test, start twice.
+        let dir = std::env::temp_dir().join(format!(
+            "tinyweb-keystore-test-{}-reader",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let first = ensure_reader_keypair(&dir).expect("first start");
+        let first_pk = first.get_public_key().expect("reader pk");
+        let first_secret = first.get_private_key().expect("reader secret");
+        let key_file = dir.join(READER_KEY_FILENAME);
+        assert!(key_file.is_file());
+        assert_eq!(std::fs::read(&key_file).expect("read reader file").len(), 64);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&key_file)
+                .expect("metadata")
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(mode, 0o600, "reader key file must be 0600");
+        }
+        // Restart: same dir, same public key and secret.
+        let second = ensure_reader_keypair(&dir).expect("restart");
+        assert_eq!(second.get_public_key().expect("reader pk"), first_pk);
+        assert_eq!(second.get_private_key().expect("reader secret"), first_secret);
+        // The reader identity actually opens wraps sealed to it,
+        // and is not the keystore's signing-key identity by reuse:
+        // a wrap for the reader does not open under a different key.
+        let sealed_key = [9u8; 32];
+        let (ephemeral, wrap) =
+            crate::encryption::wrap_key_for_recipient(&first_pk, &sealed_key).expect("wrap");
+        assert_eq!(
+            crate::encryption::unwrap_wrapped_key(&ephemeral, &wrap, &second)
+                .expect("unwrap with reader"),
+            sealed_key
+        );
+        let mut other = Keystore::new();
+        other.generate_keypair().expect("other keypair");
+        assert_ne!(other.get_public_key().expect("other pk"), first_pk);
+        assert!(crate::encryption::unwrap_wrapped_key(&ephemeral, &wrap, &other).is_err());
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
