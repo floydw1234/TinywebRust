@@ -23,6 +23,12 @@ rustls = { version = "0.23.46", features = ["ring"] }
 rustls21 = { package = "rustls", version = "0.21", default-features = false, features = ["tls12", "dangerous_configuration", "log"] }
 rcgen = "0.14.10"
 rustls-pemfile = "2.2.0"
+# Box auto-scan (Brief S3): in-process ONNX inference for the
+# embedded all-MiniLM-L6-v2 text classifier. `download-binaries`
+# fetches the prebuilt aarch64 ONNX Runtime at build time and
+# links it statically, so the node stays one native program.
+ort = { version = "2.0.0-rc.15", default-features = false, features = ["std", "ndarray", "download-binaries", "tls-native"] }
+tokenizers = "0.22"
 
 [build-dependencies]
 prost-build = "0.13"
