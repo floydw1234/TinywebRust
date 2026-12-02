@@ -65,9 +65,8 @@ use ed25519_dalek::{Signature, Signer, SigningKey, Verifier, VerifyingKey};
 use prost::Message as _;
 use sha2::{Digest, Sha256};
 
-use crate::encryption::{wrap_key_for_recipient, SYMMETRIC_KEY_SIZE};
 use crate::keystore::{self, MemberKeystore};
-use crate::proto::{BlobAnnouncement, BlobKeyWrap, Envelope, EnvelopeHeader};
+use crate::proto::{BlobAnnouncement, Envelope, EnvelopeHeader};
 use crate::sessions::{GROUP_ID_SIZE, SESSION_ID_SIZE};
 use crate::store::{Store, PUBKEY_SIZE};
 use crate::validation;
@@ -249,24 +248,6 @@ pub fn blob_digest(announcement: &BlobAnnouncement) -> [u8; 32] {
     hasher.update(&announcement.actor_device_pubkey);
     hasher.update([announcement.library as u8]);
     hasher.finalize().into()
-}
-
-/// Wrap one blob's fresh symmetric key for one recipient
-/// device, with the B4 wrap machinery. The blob key never
-/// leaves the sending device unwrapped.
-pub fn build_blob_key_wrap(
-    recipient_member_pubkey: &[u8; PUBKEY_SIZE],
-    recipient_device_pubkey: &[u8; PUBKEY_SIZE],
-    blob_key: &[u8; SYMMETRIC_KEY_SIZE],
-) -> Result<BlobKeyWrap> {
-    let (ephemeral, wrap) = wrap_key_for_recipient(recipient_device_pubkey, blob_key)?;
-    Ok(BlobKeyWrap {
-        recipient_member_pubkey: recipient_member_pubkey.to_vec(),
-        recipient_device_pubkey: recipient_device_pubkey.to_vec(),
-        ephemeral_pubkey: ephemeral,
-        key_nonce: wrap.key_nonce,
-        wrapped_key: wrap.wrapped_key,
-    })
 }
 
 /// Build one signed blob envelope issuing `announcement` as
@@ -674,6 +655,7 @@ pub fn sweep_tombstoned_blobs(store: &Store, dir: &Path) -> Result<usize> {
 mod tests {
     use super::*;
     use crate::keystore::MemberKeystore;
+    use crate::proto::BlobKeyWrap;
 
     fn make_member(store: &Store, name: &str) -> MemberKeystore {
         let mut ks = MemberKeystore::new();

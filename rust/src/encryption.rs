@@ -504,22 +504,6 @@ pub fn decrypt_envelope_payload_global(envelope: &Envelope) -> Result<Vec<u8>> {
     decrypt_envelope_payload(envelope, &ks)
 }
 
-/// [`encrypt_message_payload`] using the module-level keystore singleton.
-pub fn encrypt_message_payload_global(
-    plaintext: &[u8],
-    recipient_pubkeys: &[[u8; PUBKEY_SIZE]],
-    message: &mut Message,
-) -> Result<()> {
-    let ks = keystore::global_keystore_lock();
-    encrypt_message_payload(plaintext, recipient_pubkeys, message, &ks)
-}
-
-/// [`decrypt_message_payload`] using the module-level keystore singleton.
-pub fn decrypt_message_payload_global(message: &Message) -> Result<Vec<u8>> {
-    let ks = keystore::global_keystore_lock();
-    decrypt_message_payload(message, &ks)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;

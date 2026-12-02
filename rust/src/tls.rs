@@ -5,7 +5,7 @@
 
 use std::fs::{self, OpenOptions};
 use std::io::Write;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::{Arc, Mutex};
 
 use rcgen::{CertificateParams, DistinguishedName, DnType, KeyPair};
@@ -29,15 +29,6 @@ impl NodeTlsIdentity {
     pub fn server_config(&self) -> Arc<ServerConfig> {
         Arc::clone(&self.server_config)
     }
-}
-
-/// Paths used in production (`state/keys/tls_cert.pem`, `tls_key.pem`).
-pub fn default_tls_paths() -> (PathBuf, PathBuf) {
-    let dir = PathBuf::from("state/keys");
-    (
-        dir.join(TLS_CERT_FILENAME),
-        dir.join(TLS_KEY_FILENAME),
-    )
 }
 
 /// Load existing TLS files or create a self-signed certificate on
