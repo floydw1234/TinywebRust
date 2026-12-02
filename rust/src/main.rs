@@ -333,6 +333,12 @@ pub fn private_key_path() -> PathBuf {
     PathBuf::from("state/keys/node_private.key")
 }
 
+/// `state/keys/reader_private.key` — the reader (encryption)
+/// keypair file, a SEPARATE keypair from the node signing key.
+pub fn reader_key_path() -> PathBuf {
+    PathBuf::from("state/keys").join(keystore::READER_KEY_FILENAME)
+}
+
 /// `state/blobs/` — blob ciphertext files, named by blob id
 /// (Phase D1; the node's data dir for out-of-band bytes).
 pub fn blob_dir() -> PathBuf {
@@ -787,6 +793,36 @@ fn run() -> i32 {
         }
     }
 
+    // Reader (box encryption) keypair: a SEPARATE Ed25519 keypair
+    // from the node signing key, loaded from the state dir or
+    // generated + persisted (0600) on first startup. Failure is
+    // fatal and logged — the node must not run without the
+    // identity peers seal wrapped keys to.
+    let reader_keystore =
+        match keystore::ensure_reader_keypair(std::path::Path::new("state/keys")) {
+        Ok(ks) => ks,
+        Err(e) => {
+            eprintln!("error: failed to load or create reader keypair: {e}");
+            return 1;
+        }
+    };
+    let reader_pubkey = match reader_keystore.get_public_key() {
+        Ok(pk) => {
+            println!(
+                "Reader keypair ready (reader_pubkey={})",
+                hex_encode(&pk)
+            );
+            Some(pk)
+        }
+        Err(e) => {
+            eprintln!("error: reader keypair not loaded after startup: {e}");
+            return 1;
+        }
+    };
+    // Held for the lifetime of the node; only its pubkey is
+    // advertised in this phase (no decryption yet).
+    let _reader_keystore = reader_keystore;
+
     // Gossip service with the `main.c` ingest handlers; attaching
     // the ingest pipeline also initialises the envelope
     // dispatcher with its default content handlers (C
@@ -969,6 +1005,7 @@ fn run() -> i32 {
     )
     .with_wake_service(wake_service)
     .with_turn_service(turn_service)
+    .with_reader_pubkey(reader_pubkey)
     .with_node_identity(
         if !config.hostname.is_empty() {
             config.hostname.clone()

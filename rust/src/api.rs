@@ -771,6 +771,8 @@ pub enum Route {
     FamilyVisibility,
     /// `GET|PUT /family/monitoring` — founder-only monitoring switch.
     FamilyMonitoring,
+    /// `GET|PUT /family/box-capabilities` — per-box key-holder flags.
+    FamilyBoxCapabilities,
     /// `POST /family/remove` — remove a household member.
     FamilyRemove,
     /// `GET /watch/items` — Watch library listing.
@@ -887,6 +889,7 @@ pub fn route(path: &str) -> Route {
         "/family/roles" => Route::FamilyRoles,
         "/family/visibility" => Route::FamilyVisibility,
         "/family/monitoring" => Route::FamilyMonitoring,
+        "/family/box-capabilities" => Route::FamilyBoxCapabilities,
         "/family/remove" => Route::FamilyRemove,
         "/watch/items" => Route::WatchItems,
         "/watch/progress" => Route::WatchProgress,
@@ -1006,6 +1009,7 @@ fn allowed_methods_for(path: &str) -> &'static str {
         "/family/roles" => "GET, POST, OPTIONS",
         "/family/visibility" => "GET, PUT, OPTIONS",
         "/family/monitoring" => "GET, PUT, OPTIONS",
+        "/family/box-capabilities" => "GET, PUT, OPTIONS",
         "/family/remove" => "POST, OPTIONS",
         "/watch/items" | "/watch/progress" => "GET, OPTIONS",
         _ if path.starts_with("/watch/items/") => "DELETE, OPTIONS",
@@ -1083,6 +1087,11 @@ pub struct ApiState {
     pub node_gossip_port: u16,
     /// This box's node Ed25519 public key (pair-status peer info).
     pub node_pubkey: Option<[u8; PUBKEY_SIZE]>,
+    /// This box's reader (encryption) Ed25519 public key, a SEPARATE
+    /// keypair from the node signing key (Brief S1); `GET /health`
+    /// advertises it as `reader_pubkey` so peers can seal wrapped
+    /// keys to this box.
+    pub reader_pubkey: Option<[u8; PUBKEY_SIZE]>,
     /// Short-lived replay cache for TWREQUEST-authenticated HTTP.
     pub request_replay_cache: Arc<RequestReplayCache>,
     /// Short-lived replay cache for node-authenticated sync HTTP.
@@ -1112,6 +1121,7 @@ impl ApiState {
             node_api_port: 0,
             node_gossip_port: 0,
             node_pubkey: None,
+            reader_pubkey: None,
             request_replay_cache: Arc::new(RequestReplayCache::new()),
             node_auth_replay_cache: Arc::new(crate::sync::NodeAuthReplayCache::new()),
             enroll_begin_throttle: Arc::new(EnrollBeginThrottle::new()),
@@ -1138,6 +1148,7 @@ impl ApiState {
             node_api_port: 0,
             node_gossip_port: 0,
             node_pubkey: None,
+            reader_pubkey: None,
             request_replay_cache: Arc::new(RequestReplayCache::new()),
             node_auth_replay_cache: Arc::new(crate::sync::NodeAuthReplayCache::new()),
             enroll_begin_throttle: Arc::new(EnrollBeginThrottle::new()),
@@ -1155,6 +1166,16 @@ impl ApiState {
     /// [`ApiState::new`] with a TURN credentials service.
     pub fn with_turn_service(mut self, turn_service: Option<Arc<crate::turn::TurnService>>) -> Self {
         self.turn_service = turn_service;
+        self
+    }
+
+    /// [`ApiState::new`] with this box's reader (encryption) pubkey
+    /// (Brief S1); advertised as `reader_pubkey` by `GET /health`.
+    pub fn with_reader_pubkey(
+        mut self,
+        reader_pubkey: Option<[u8; PUBKEY_SIZE]>,
+    ) -> Self {
+        self.reader_pubkey = reader_pubkey;
         self
     }
 
@@ -1197,6 +1218,9 @@ fn node_info_body(state: &ApiState) -> serde_json::Value {
     });
     if let Some(pk) = state.node_pubkey {
         out["node_pubkey"] = json!(hex_encode(&pk));
+    }
+    if let Some(pk) = state.reader_pubkey {
+        out["reader_pubkey"] = json!(hex_encode(&pk));
     }
     if state.node_api_port != 0 {
         out["api_port"] = json!(state.node_api_port);
@@ -1710,6 +1734,11 @@ pub fn handle_request(state: &ApiState, request: &Request) -> Response {
         Route::FamilyMonitoring => match request.method.as_str() {
             "GET" => handle_family_monitoring_get(state, request),
             "PUT" => handle_family_monitoring_put(state, request),
+            _ => Response::json_error(405, "Method Not Allowed"),
+        },
+        Route::FamilyBoxCapabilities => match request.method.as_str() {
+            "GET" => handle_family_box_capabilities_get(state, request),
+            "PUT" => handle_family_box_capabilities_put(state, request),
             _ => Response::json_error(405, "Method Not Allowed"),
         },
         Route::FamilyRemove => match request.method.as_str() {
@@ -8137,6 +8166,133 @@ fn handle_family_monitoring_get(state: &ApiState, request: &Request) -> Response
     match store.monitoring_get() {
         Ok(s) => Response::json(200, monitoring_json(&s).to_string()),
         Err(_) => Response::json_error(500, "Store error"),
+    }
+}
+
+fn box_capabilities_reject(context: &str, reason: &str) {
+    eprintln!("api box-capabilities: rejected {context}: {reason}");
+}
+
+fn box_capabilities_json(
+    caps: &std::collections::BTreeMap<String, crate::store::BoxCapability>,
+) -> serde_json::Value {
+    let mut object = serde_json::Map::new();
+    for (key, cap) in caps {
+        object.insert(key.clone(), json!({ "key_holder": cap.key_holder }));
+    }
+    serde_json::Value::Object(object)
+}
+
+/// Validate a box-capabilities map body: a JSON object mapping
+/// 64-char hex pubkeys to `{"key_holder": bool}`. A wrapped
+/// `{"box_capabilities": {...}}` body is also accepted. Returns the
+/// normalized (lowercase-hex) map, or a clear error string.
+fn parse_box_capabilities_body(
+    body: &serde_json::Value,
+) -> std::result::Result<std::collections::BTreeMap<String, crate::store::BoxCapability>, String> {
+    let map_value = match body.get("box_capabilities") {
+        Some(inner) => inner,
+        None => body,
+    };
+    let Some(object) = map_value.as_object() else {
+        return Err(
+            "Invalid box capabilities: body must be a JSON object mapping node pubkey hex to {\"key_holder\": bool}"
+                .to_string(),
+        );
+    };
+    let mut out = std::collections::BTreeMap::new();
+    for (key, entry) in object {
+        let Some(pubkey) = hex_decode_32(key) else {
+            return Err(format!(
+                "Invalid box capabilities: key {key:?} is not a 64-character hex pubkey"
+            ));
+        };
+        let Some(entry_object) = entry.as_object() else {
+            return Err(format!(
+                "Invalid box capabilities: value for {key} must be an object with a bool key_holder"
+            ));
+        };
+        let Some(key_holder) = entry_object.get("key_holder").and_then(|v| v.as_bool()) else {
+            return Err(format!(
+                "Invalid box capabilities: key_holder for {key} must be a bool"
+            ));
+        };
+        out.insert(
+            hex_encode(&pubkey),
+            crate::store::BoxCapability { key_holder },
+        );
+    }
+    Ok(out)
+}
+
+/// `GET /family/box-capabilities` — any enrolled member reads the
+/// map (phones need this to decide key distribution). Returns the
+/// full JSON map: node pubkey hex -> `{"key_holder": bool}`.
+fn handle_family_box_capabilities_get(state: &ApiState, request: &Request) -> Response {
+    if let Err(r) = authenticate_enrolled(state, request, "box-capabilities get") {
+        return r;
+    }
+    let caps = {
+        let store = state.store.lock().unwrap();
+        store.household_box_capabilities()
+    };
+    match caps {
+        Ok(caps) => Response::json(200, box_capabilities_json(&caps).to_string()),
+        Err(e) => {
+            box_capabilities_reject("get", &format!("store error: {e}"));
+            Response::json_error(500, "Store error")
+        }
+    }
+}
+
+/// `PUT /family/box-capabilities` — founder exactly (not
+/// super_user) replaces the map, mirroring
+/// `PUT /family/monitoring`. Body is the full JSON map; malformed
+/// bodies are refused with a clear error and logged.
+fn handle_family_box_capabilities_put(state: &ApiState, request: &Request) -> Response {
+    let requester = match authenticate_enrolled(state, request, "box-capabilities put") {
+        Ok(k) => k,
+        Err(r) => return r,
+    };
+    {
+        let store = state.store.lock().unwrap();
+        let role = store
+            .member_role_get(&requester)
+            .unwrap_or(crate::store::HouseholdMemberRole::User);
+        if role != crate::store::HouseholdMemberRole::Founder {
+            box_capabilities_reject(
+                "put",
+                &format!(
+                    "requester {} with role {} is not the founder",
+                    hex_encode(&requester),
+                    role.as_str()
+                ),
+            );
+            return Response::json_error(403, "Only the founder may change box capabilities");
+        }
+    }
+    let Some(body) = json_body(request) else {
+        box_capabilities_reject("put", "body is not valid JSON");
+        return Response::json_error(400, "Invalid JSON body");
+    };
+    let caps = match parse_box_capabilities_body(&body) {
+        Ok(c) => c,
+        Err(e) => {
+            box_capabilities_reject("put", &e);
+            return Response::json_error(400, &e);
+        }
+    };
+    let now = now_epoch();
+    let result = {
+        let store = state.store.lock().unwrap();
+        store.household_set_box_capabilities(&caps, &requester, now)
+    };
+    match result {
+        Ok(()) => Response::json(200, box_capabilities_json(&caps).to_string()),
+        Err(e) => {
+            box_capabilities_reject("put", &format!("store error: {e}"));
+            Response::json_error(500, "Store error")
+        }
     }
 }
 
@@ -16710,6 +16866,96 @@ mod tests {
         let v: serde_json::Value = serde_json::from_slice(&r.body).unwrap();
         assert_eq!(v["level"], "full");
         assert_eq!(v["effective_level"], "none");
+    }
+
+    #[test]
+    fn health_includes_reader_pubkey_alongside_node_pubkey() {
+        let mut state = empty_state();
+        let node_pk = [0x11u8; 32];
+        let reader_pk = [0x22u8; 32];
+        assert_ne!(node_pk, reader_pk);
+        state.node_pubkey = Some(node_pk);
+        state.reader_pubkey = Some(reader_pk);
+        let resp = handle_request(&state, &bare_request("GET", "/health"));
+        assert_eq!(resp.status, 200);
+        let v: serde_json::Value = serde_json::from_slice(&resp.body).unwrap();
+        assert_eq!(v["node_pubkey"], hex_encode(&node_pk));
+        assert_eq!(v["reader_pubkey"], hex_encode(&reader_pk));
+        assert_eq!(route("/family/box-capabilities"), Route::FamilyBoxCapabilities);
+    }
+
+    #[test]
+    fn box_capabilities_default_empty_founder_round_trip_nonfounder_and_malformed() {
+        // Covers Brief S1 (b)-(e) over HTTP.
+        let state = empty_state();
+        let founder = group_test_member(&state, "Founder");
+        let kid = group_test_member(&state, "Kid");
+        let box_a = hex_encode(&[0xAAu8; 32]);
+        let box_b = hex_encode(&[0xBBu8; 32]);
+        let cap_map = |entries: &[(&str, bool)]| -> serde_json::Value {
+            let mut object = serde_json::Map::new();
+            for (key, holder) in entries {
+                object.insert(key.to_string(), json!({ "key_holder": holder }));
+            }
+            serde_json::Value::Object(object)
+        };
+        let single = |key: &str, value: serde_json::Value| -> serde_json::Value {
+            let mut object = serde_json::Map::new();
+            object.insert(key.to_string(), value);
+            serde_json::Value::Object(object)
+        };
+        // (b) capabilities default to empty, readable by any enrolled member.
+        let r = handle_request(&state, &signed_get(&kid, "/family/box-capabilities", ""));
+        assert_eq!(r.status, 200, "get: {}", String::from_utf8_lossy(&r.body));
+        let v: serde_json::Value = serde_json::from_slice(&r.body).unwrap();
+        assert_eq!(v, json!({}));
+        // (d) non-founder PUT is rejected (403) and stores nothing.
+        let r = handle_request(
+            &state,
+            &signed_json(
+                &kid,
+                "PUT",
+                "/family/box-capabilities",
+                cap_map(&[(&box_a, true)]),
+            ),
+        );
+        assert_eq!(r.status, 403, "non-founder put: {}", String::from_utf8_lossy(&r.body));
+        let r = handle_request(&state, &signed_get(&founder, "/family/box-capabilities", ""));
+        let v: serde_json::Value = serde_json::from_slice(&r.body).unwrap();
+        assert_eq!(v, json!({}));
+        // (e) malformed PUT bodies are rejected (400) for the founder.
+        for body in [
+            json!({ "not-hex": { "key_holder": true } }),
+            json!({ "aabb": { "key_holder": true } }),
+            single(&box_a, json!(true)),
+            single(&box_a, json!({ "key_holder": "yes" })),
+            single(&box_a, json!({})),
+            json!([{ "key_holder": true }]),
+        ] {
+            let r = handle_request(
+                &state,
+                &signed_json(&founder, "PUT", "/family/box-capabilities", body),
+            );
+            assert_eq!(r.status, 400, "malformed must be 400: {}", String::from_utf8_lossy(&r.body));
+        }
+        // (c) founder PUT then GET round-trips the map.
+        let map = cap_map(&[(&box_a, true), (&box_b, false)]);
+        let r = handle_request(
+            &state,
+            &signed_json(&founder, "PUT", "/family/box-capabilities", map.clone()),
+        );
+        assert_eq!(r.status, 200, "founder put: {}", String::from_utf8_lossy(&r.body));
+        let put_v: serde_json::Value = serde_json::from_slice(&r.body).unwrap();
+        assert_eq!(put_v, map);
+        let r = handle_request(&state, &signed_get(&kid, "/family/box-capabilities", ""));
+        assert_eq!(r.status, 200);
+        let get_v: serde_json::Value = serde_json::from_slice(&r.body).unwrap();
+        assert_eq!(get_v, map);
+        // Unauthenticated read is refused.
+        assert_eq!(
+            handle_request(&state, &bare_request("GET", "/family/box-capabilities")).status,
+            401
+        );
     }
 
     #[test]
