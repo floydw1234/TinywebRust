@@ -823,6 +823,23 @@ fn run() -> i32 {
     // advertised in this phase (no decryption yet).
     let _reader_keystore = reader_keystore;
 
+    // Self-assert this box's reader pubkey in its own
+    // box_capabilities entry (founder controls only key_holder).
+    if key_loaded {
+        if let (Ok(node_pubkey), Some(reader_pk)) =
+            (keystore::keystore_get_public_key(), reader_pubkey)
+        {
+            let s = store.lock().unwrap();
+            if let Err(e) = s.household_record_own_reader_pubkey(
+                &node_pubkey,
+                &reader_pk,
+                now_epoch(),
+            ) {
+                eprintln!("error: failed to record own reader pubkey: {e}");
+            }
+        }
+    }
+
     // Gossip service with the `main.c` ingest handlers; attaching
     // the ingest pipeline also initialises the envelope
     // dispatcher with its default content handlers (C

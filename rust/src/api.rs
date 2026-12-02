@@ -8178,7 +8178,11 @@ fn box_capabilities_json(
 ) -> serde_json::Value {
     let mut object = serde_json::Map::new();
     for (key, cap) in caps {
-        object.insert(key.clone(), json!({ "key_holder": cap.key_holder }));
+        let mut entry = json!({ "key_holder": cap.key_holder });
+        if let Some(reader) = cap.reader_pubkey {
+            entry["reader_pubkey"] = json!(hex_encode(&reader));
+        }
+        object.insert(key.clone(), entry);
     }
     serde_json::Value::Object(object)
 }
@@ -8217,9 +8221,11 @@ fn parse_box_capabilities_body(
                 "Invalid box capabilities: key_holder for {key} must be a bool"
             ));
         };
+        // `reader_pubkey` is never accepted from the caller: the
+        // store layer preserves the self-asserted stored value.
         out.insert(
             hex_encode(&pubkey),
-            crate::store::BoxCapability { key_holder },
+            crate::store::BoxCapability { key_holder, reader_pubkey: None },
         );
     }
     Ok(out)
@@ -8288,7 +8294,14 @@ fn handle_family_box_capabilities_put(state: &ApiState, request: &Request) -> Re
         store.household_set_box_capabilities(&caps, &requester, now)
     };
     match result {
-        Ok(()) => Response::json(200, box_capabilities_json(&caps).to_string()),
+        Ok(()) => {
+            // Reply with the stored map so preserved reader pubkeys show.
+            let stored = {
+                let store = state.store.lock().unwrap();
+                store.household_box_capabilities().unwrap_or(caps)
+            };
+            Response::json(200, box_capabilities_json(&stored).to_string())
+        }
         Err(e) => {
             box_capabilities_reject("put", &format!("store error: {e}"));
             Response::json_error(500, "Store error")
@@ -9378,6 +9391,11 @@ fn handle_group_share_recipients(
                 .collect::<Vec<_>>(),
             "full_parents": distribution
                 .full_parents
+                .iter()
+                .map(|p| hex_encode(p))
+                .collect::<Vec<_>>(),
+            "box_reader_pubkeys": distribution
+                .box_reader_pubkeys
                 .iter()
                 .map(|p| hex_encode(p))
                 .collect::<Vec<_>>(),
@@ -17105,6 +17123,28 @@ mod tests {
         assert_eq!(r.status, 200);
         let get_v: serde_json::Value = serde_json::from_slice(&r.body).unwrap();
         assert_eq!(get_v, map);
+        // S2: a box self-asserts its reader; a founder PUT carrying
+        // a bogus reader_pubkey must preserve, never accept, it.
+        let reader_pk = [0xCCu8; 32];
+        let bogus_pk = [0xDDu8; 32];
+        {
+            let store = state.store.lock().unwrap();
+            store.household_record_own_reader_pubkey(&[0xAAu8; 32], &reader_pk, now_epoch()).unwrap();
+        }
+        let r = handle_request(&state, &signed_get(&kid, "/family/box-capabilities", ""));
+        let get_v: serde_json::Value = serde_json::from_slice(&r.body).unwrap();
+        assert_eq!(get_v[&box_a]["reader_pubkey"], hex_encode(&reader_pk));
+        let bogus = single(&box_a, json!({ "key_holder": true, "reader_pubkey": hex_encode(&bogus_pk) }));
+        let mut bogus_map = bogus.as_object().unwrap().clone();
+        bogus_map.insert(box_b.clone(), json!({ "key_holder": false }));
+        let r = handle_request(
+            &state,
+            &signed_json(&founder, "PUT", "/family/box-capabilities", serde_json::Value::Object(bogus_map)),
+        );
+        assert_eq!(r.status, 200, "put with bogus reader: {}", String::from_utf8_lossy(&r.body));
+        let put_v: serde_json::Value = serde_json::from_slice(&r.body).unwrap();
+        assert_eq!(put_v[&box_a]["reader_pubkey"], hex_encode(&reader_pk));
+        assert_ne!(put_v[&box_a]["reader_pubkey"], hex_encode(&bogus_pk));
         // Unauthenticated read is refused.
         assert_eq!(
             handle_request(&state, &bare_request("GET", "/family/box-capabilities")).status,

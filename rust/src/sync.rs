@@ -659,6 +659,53 @@ fn roster_trust_json(t: &crate::store::NodeTrustEntry) -> serde_json::Value {
     })
 }
 
+fn roster_box_capabilities_json(
+    setting: &crate::store::BoxCapabilitiesSetting,
+) -> serde_json::Value {
+    let mut caps = serde_json::Map::new();
+    for (key, cap) in &setting.caps {
+        let mut entry = serde_json::json!({ "key_holder": cap.key_holder });
+        if let Some(reader) = cap.reader_pubkey {
+            entry["reader_pubkey"] = serde_json::json!(hex_encode(&reader));
+        }
+        caps.insert(key.clone(), entry);
+    }
+    serde_json::json!({
+        "caps": caps,
+        "updated_by": setting.updated_by.map(|k| hex_encode(&k)),
+        "updated_at": setting.updated_at,
+    })
+}
+
+fn parse_roster_box_capabilities(
+    value: &serde_json::Value,
+) -> Option<crate::store::BoxCapabilitiesSetting> {
+    let caps_value = value.get("caps")?;
+    let caps_object = caps_value.as_object()?;
+    let mut caps = std::collections::BTreeMap::new();
+    for (key, entry) in caps_object {
+        let pubkey = hex_decode_32(key)?;
+        caps.insert(
+            hex_encode(&pubkey),
+            crate::store::BoxCapability {
+                key_holder: entry.get("key_holder")?.as_bool()?,
+                reader_pubkey: entry
+                    .get("reader_pubkey")
+                    .and_then(|v| v.as_str())
+                    .and_then(hex_decode_32),
+            },
+        );
+    }
+    Some(crate::store::BoxCapabilitiesSetting {
+        caps,
+        updated_by: value
+            .get("updated_by")
+            .and_then(|v| v.as_str())
+            .and_then(hex_decode_32),
+        updated_at: value.get("updated_at")?.as_u64()?,
+    })
+}
+
 fn roster_parent_link_json(link: &crate::store::ParentLinkRow) -> serde_json::Value {
     serde_json::json!({
         "parent_member_pubkey": hex_encode(&link.parent_member_pubkey),
@@ -685,6 +732,7 @@ pub fn roster_body_json(
         parent_links.iter().map(roster_parent_link_json).collect();
     let visibility: Vec<serde_json::Value> = visibility.iter().map(roster_visibility_json).collect();
     let monitoring = store.monitoring_get()?;
+    let box_capabilities = store.household_box_capabilities_setting()?;
     Ok(serde_json::json!({
         "version": ROSTER_SNAPSHOT_VERSION,
         "issued_at": issued_at,
@@ -699,6 +747,7 @@ pub fn roster_body_json(
             "set_by": monitoring.set_by.map(|k| hex_encode(&k)),
             "updated_at": monitoring.updated_at,
         },
+        "box_capabilities": roster_box_capabilities_json(&box_capabilities),
     }))
 }
 
@@ -1050,14 +1099,18 @@ fn apply_peer_roster_snapshot_verified(
             u
         })
         .collect();
+    let box_capabilities = snapshot
+        .get("box_capabilities")
+        .and_then(parse_roster_box_capabilities);
     store
-        .roster_merge_with_monitoring(
+        .roster_merge_with_monitoring_and_box_capabilities(
             &users,
             &devices,
             &trust,
             &parent_links,
             &visibility,
             monitoring.as_ref(),
+            box_capabilities.as_ref(),
             issued_at,
             now,
         )
@@ -2643,6 +2696,32 @@ mod tests {
             "parent links must not grant admin"
         );
         assert_eq!(peer.parent_links_list().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn roster_export_apply_carries_box_capabilities() {
+        use ed25519_dalek::SigningKey;
+        let node = SigningKey::from_bytes(&[0xAD; 32]);
+        let node_pk = node.verifying_key().to_bytes();
+        let store = test_store();
+        let founder = [0x64; 32];
+        let box_node = [0x65; 32];
+        let reader = [0x66; 32];
+        store.user_register_with_role(&founder, "Founder", crate::store::HouseholdMemberRole::Founder).unwrap();
+        store.household_record_own_reader_pubkey(&box_node, &reader, 100).unwrap();
+        let mut caps = std::collections::BTreeMap::new();
+        caps.insert(hex_encode(&box_node), crate::store::BoxCapability { key_holder: true, reader_pubkey: None });
+        store.household_set_box_capabilities(&caps, &founder, 100).unwrap();
+        let snapshot = roster_snapshot_response_json(&store, &node_pk, &node, now_unix()).unwrap();
+        assert_eq!(snapshot["box_capabilities"]["caps"][hex_encode(&box_node)]["key_holder"], true);
+        assert_eq!(snapshot["box_capabilities"]["caps"][hex_encode(&box_node)]["reader_pubkey"], hex_encode(&reader));
+        assert_eq!(snapshot["box_capabilities"]["updated_by"], hex_encode(&founder));
+        let peer = test_store();
+        peer.user_register_with_role(&founder, "Founder", crate::store::HouseholdMemberRole::Founder).unwrap();
+        wire_paired_peer(&peer, "box-a", &node_pk);
+        let report = apply_peer_roster_snapshot(&peer, &snapshot).unwrap();
+        assert!(report.box_capabilities_applied);
+        assert_eq!(peer.household_box_reader_pubkeys().unwrap(), vec![reader]);
     }
 
     #[test]
