@@ -226,6 +226,11 @@ fn request_pairing(
     }
 }
 
+/// Whether a `GET /sync/pair/status` reply says this node is approved.
+fn pair_status_approved(v: &serde_json::Value) -> bool {
+    v.get("status").and_then(|s| s.as_str()) == Some("approved")
+}
+
 #[allow(clippy::too_many_arguments)]
 fn run_sync_round(
     dataset_id: &str,
@@ -255,13 +260,16 @@ fn run_sync_round(
         *relay_pubkey,
         signing_key.clone(),
     );
-    // Probe with /sync/status — a node-authenticated route
-    // sync_with_peer never calls, so the probe cannot replay-collide
-    // with the round's own /sync/roster fetch. If the box does not
-    // trust the relay yet, the probe is refused 401: ask for
-    // pairing and end the round.
-    if let Err(e) = transport.get_bytes("/sync/status") {
-        if e.contains("401") {
+    // Probe with /sync/pair/status — it authenticates the
+    // requesting node by its TWNODE2 signature with no trust
+    // required and reports this node's own pairing status
+    // ("approved" | "pending" | "unknown"). sync_with_peer never
+    // calls it, so the probe cannot replay-collide with the
+    // round's own /sync/roster fetch. Unless the box says this
+    // node is approved, ask for pairing and end the round.
+    match transport.get_json("/sync/pair/status") {
+        Ok(v) if pair_status_approved(&v) => {}
+        _ => {
             request_pairing(&transport, dataset_id, relay_api_port, relay_cert);
             return;
         }
@@ -575,6 +583,23 @@ mod tests {
         );
         let err = parse_relay_config(&text).unwrap_err();
         assert!(err.contains("box node pubkey"), "err: {err}");
+    }
+
+    #[test]
+    fn pair_status_approved_only_for_approved() {
+        assert!(pair_status_approved(
+            &serde_json::json!({"status": "approved"})
+        ));
+        assert!(!pair_status_approved(
+            &serde_json::json!({"status": "pending"})
+        ));
+        assert!(!pair_status_approved(
+            &serde_json::json!({"status": "unknown"})
+        ));
+        assert!(!pair_status_approved(&serde_json::json!({})));
+        assert!(!pair_status_approved(
+            &serde_json::json!({"status": 1})
+        ));
     }
 
     #[test]
