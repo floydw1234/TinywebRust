@@ -1,10 +1,20 @@
 import { useEffect, useState } from 'react'
 import {
+  enrollPresenceChallenge,
+  getEnrollPending,
+  getFamilyRoles,
+  type EnrollPendingEntry,
+  type FamilyRoleMember,
+} from '../api'
+import {
+  approverMemberPubkey,
   beginEnrollment,
   checkEnrollment,
   createEnrollmentIdentity,
   getEnrollmentMeta,
   resetEnrollment,
+  submitEnrollmentApproval,
+  type EnrollApprovalRole,
   type EnrollmentMeta,
 } from '../utils/enrollment'
 import { shortHex } from '../utils/hex'
@@ -26,6 +36,296 @@ function formatCountdown(totalSeconds: number): string {
 
 function groupCode(code: string): string {
   return (code.match(/.{1,4}/g) || []).join(' ')
+}
+
+interface ApproverEntryState {
+  role: EnrollApprovalRole
+  sponsor: string
+  nonce: string
+  nonceExpiresAt: number | null
+  presenceSignature: string
+  steps: string[]
+  busy: boolean
+  error: string
+  note: string
+}
+
+function defaultEntryState(sponsor: string): ApproverEntryState {
+  return {
+    role: 'user',
+    sponsor,
+    nonce: '',
+    nonceExpiresAt: null,
+    presenceSignature: '',
+    steps: [],
+    busy: false,
+    error: '',
+    note: '',
+  }
+}
+
+/**
+ * Approve a joiner (admin) — the approver side of the pairing flow.
+ * The sequence is the node's real one: mint a presence challenge for
+ * the pending enrollment, the joiner signs it with their device key
+ * (out-of-band on this bench — paste the signature back here), then
+ * approve with this browser's device-key v2 signature. Server errors
+ * are shown verbatim.
+ */
+function ApproverPanel() {
+  const [pending, setPending] = useState<EnrollPendingEntry[]>([])
+  const [roles, setRoles] = useState<FamilyRoleMember[]>([])
+  const [selfPubkey, setSelfPubkey] = useState('')
+  const [listBusy, setListBusy] = useState(false)
+  const [listError, setListError] = useState('')
+  const [entries, setEntries] = useState<Record<string, ApproverEntryState>>({})
+
+  const loadPending = async () => {
+    setListBusy(true)
+    setListError('')
+    try {
+      const [list, roleList, self] = await Promise.all([
+        getEnrollPending(),
+        getFamilyRoles().catch(() => [] as FamilyRoleMember[]),
+        approverMemberPubkey().catch(() => null),
+      ])
+      setPending(list)
+      setRoles(roleList)
+      const sponsorDefault = (self || '').toLowerCase()
+      setSelfPubkey(sponsorDefault)
+      setEntries((prev) => {
+        const next: Record<string, ApproverEntryState> = {}
+        for (const entry of list) {
+          next[entry.code_hash] =
+            prev[entry.code_hash] || defaultEntryState(sponsorDefault)
+          if (!next[entry.code_hash].sponsor) next[entry.code_hash].sponsor = sponsorDefault
+        }
+        return next
+      })
+    } catch (e) {
+      setListError(errText(e))
+    } finally {
+      setListBusy(false)
+    }
+  }
+
+  useEffect(() => {
+    void loadPending()
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [])
+
+  const patchEntry = (codeHash: string, patch: Partial<ApproverEntryState>) =>
+    setEntries((prev) => ({
+      ...prev,
+      [codeHash]: { ...(prev[codeHash] || defaultEntryState(selfPubkey)), ...patch },
+    }))
+
+  const sponsorOptions = (() => {
+    const seen = new Map<string, string>()
+    for (const m of roles) seen.set(m.member_pubkey.toLowerCase(), m.member_pubkey)
+    if (selfPubkey) seen.set(selfPubkey, selfPubkey)
+    for (const entry of pending) {
+      if (entry.is_fledgling && entry.fledgling_sponsor_member_pubkey) {
+        seen.set(
+          entry.fledgling_sponsor_member_pubkey.toLowerCase(),
+          entry.fledgling_sponsor_member_pubkey,
+        )
+      }
+    }
+    return [...seen.values()]
+  })()
+
+  const doMintChallenge = async (entry: EnrollPendingEntry) => {
+    patchEntry(entry.code_hash, { busy: true, error: '', note: '' })
+    try {
+      const challenge = await enrollPresenceChallenge({ code_hash: entry.code_hash })
+      patchEntry(entry.code_hash, {
+        busy: false,
+        nonce: challenge.nonce,
+        nonceExpiresAt: challenge.expires_at,
+        steps: [
+          `presence-challenge: nonce minted, expires ${new Date(challenge.expires_at * 1000).toLocaleTimeString()}`,
+          'Show the nonce to the joiner — their device key signs TWPRESENCE(nonce, code_hash, your device pubkey). Paste the signature below, then Approve.',
+        ],
+      })
+    } catch (e) {
+      patchEntry(entry.code_hash, { busy: false, error: errText(e) })
+    }
+  }
+
+  const doApprove = async (entry: EnrollPendingEntry) => {
+    const state = entries[entry.code_hash] || defaultEntryState(selfPubkey)
+    if (!state.nonce) {
+      patchEntry(entry.code_hash, {
+        error: 'Mint a presence challenge first — the node requires a presence proof with every approval.',
+      })
+      return
+    }
+    const presenceSignature = state.presenceSignature.trim().toLowerCase()
+    if (!/^[0-9a-f]{128}$/.test(presenceSignature)) {
+      patchEntry(entry.code_hash, {
+        error: 'Paste the joiner’s presence signature (128 hex chars, 64 bytes) before approving.',
+      })
+      return
+    }
+    if (state.role === 'fledgling' && !state.sponsor) {
+      patchEntry(entry.code_hash, { error: 'Choose a sponsor for the fledgling role.' })
+      return
+    }
+    patchEntry(entry.code_hash, { busy: true, error: '', note: '' })
+    try {
+      const result = await submitEnrollmentApproval({
+        pending: entry,
+        role: state.role,
+        sponsorMemberPubkey: state.sponsor || undefined,
+        presenceNonce: state.nonce,
+        presenceSignature,
+      })
+      patchEntry(entry.code_hash, {
+        busy: false,
+        steps: [
+          ...state.steps,
+          `approve: ${result.status} member=${result.member_pubkey} device=${result.device_pubkey} approver=${result.approver}`,
+        ],
+        note: `Approved — ${entry.display_name} is now enrolled as ${state.role}.`,
+      })
+      await loadPending()
+    } catch (e) {
+      patchEntry(entry.code_hash, { busy: false, error: errText(e) })
+    }
+  }
+
+  return (
+    <div className="card">
+      <h2>Approve a joiner (admin)</h2>
+      <p className="status-line">
+        The approver side of the pairing flow. Mint a presence challenge, the joiner signs it
+        with their device key (TWPRESENCE), then approve — your device key signs the role and
+        sponsor into the enrollment (TWENROLLAPPROVE2, approval_version 2). Founder is never
+        offered. Only household admins may mint or approve, and only the founder may grant
+        super user — the node’s answers are shown verbatim.
+      </p>
+      <div className="row">
+        <button onClick={() => void loadPending()} disabled={listBusy}>
+          {listBusy ? 'Working…' : 'Refresh pending list'}
+        </button>
+        {selfPubkey && (
+          <span className="status-line">
+            Signed in as{' '}
+            <span className="mono" title={selfPubkey}>
+              {shortHex(selfPubkey)}
+            </span>
+          </span>
+        )}
+      </div>
+      {listError && <p className="status-line status-bad">{listError}</p>}
+      {!listError && pending.length === 0 && (
+        <p className="status-line">No pending enrollments.</p>
+      )}
+      {pending.map((entry) => {
+        const state = entries[entry.code_hash] || defaultEntryState(selfPubkey)
+        const expired = entry.expires_at <= Math.floor(Date.now() / 1000)
+        return (
+          <div key={entry.code_hash} style={{ borderTop: '1px solid #ddd', paddingTop: 10, marginTop: 10 }}>
+            <p className="status-line">
+              <strong>{entry.display_name}</strong> ({entry.device_label}){' · '}Member:{' '}
+              <span className="mono" title={entry.member_pubkey}>
+                {shortHex(entry.member_pubkey)}
+              </span>
+              {' · '}Device:{' '}
+              <span className="mono" title={entry.device_pubkey}>
+                {shortHex(entry.device_pubkey)}
+              </span>
+            </p>
+            <p className="status-line">
+              Code hash:{' '}
+              <span className="mono" title={entry.code_hash}>
+                {shortHex(entry.code_hash)}
+              </span>
+              {' · '}
+              {expired
+                ? 'Expired'
+                : `Expires ${new Date(entry.expires_at * 1000).toLocaleString()}`}
+              {entry.is_fledgling ? ' · joiner asked for fledgling' : ''}
+            </p>
+            <label className="field">Role</label>
+            <div className="row">
+              <select
+                value={state.role}
+                onChange={(e) =>
+                  patchEntry(entry.code_hash, { role: e.target.value as EnrollApprovalRole })
+                }
+              >
+                <option value="super_user">super user</option>
+                <option value="user">user</option>
+                <option value="fledgling">fledgling</option>
+              </select>
+            </div>
+            <label className="field">Sponsor (used only for fledgling)</label>
+            <div className="row">
+              <select
+                value={state.sponsor}
+                onChange={(e) => patchEntry(entry.code_hash, { sponsor: e.target.value })}
+                style={{ maxWidth: 420 }}
+              >
+                <option value="">— choose sponsor —</option>
+                {sponsorOptions.map((pk) => (
+                  <option key={pk} value={pk.toLowerCase()}>
+                    {pk.toLowerCase() === selfPubkey ? `${shortHex(pk)} (you)` : shortHex(pk)}
+                  </option>
+                ))}
+              </select>
+            </div>
+            <div className="row" style={{ marginTop: 8 }}>
+              <button
+                className="secondary"
+                onClick={() => void doMintChallenge(entry)}
+                disabled={state.busy}
+              >
+                {state.busy ? 'Working…' : 'Mint presence challenge'}
+              </button>
+              <button onClick={() => void doApprove(entry)} disabled={state.busy || !state.nonce}>
+                {state.busy ? 'Working…' : 'Approve'}
+              </button>
+            </div>
+            {state.nonce && (
+              <div>
+                <p className="status-line">
+                  Presence nonce (show to the joiner; expires{' '}
+                  {state.nonceExpiresAt
+                    ? new Date(state.nonceExpiresAt * 1000).toLocaleTimeString()
+                    : ''}
+                  ):
+                </p>
+                <div className="pairing-code" style={{ fontSize: 13, wordBreak: 'break-all' }}>
+                  {state.nonce}
+                </div>
+                <label className="field">Joiner’s presence signature (hex, from their device key)</label>
+                <div className="row">
+                  <input
+                    type="text"
+                    value={state.presenceSignature}
+                    onChange={(e) =>
+                      patchEntry(entry.code_hash, { presenceSignature: e.target.value })
+                    }
+                    style={{ width: 420 }}
+                    placeholder="128 hex chars"
+                  />
+                </div>
+              </div>
+            )}
+            {state.steps.map((s, i) => (
+              <p key={i} className="status-line">
+                {s}
+              </p>
+            ))}
+            {state.error && <p className="status-line status-bad">{state.error}</p>}
+            {state.note && <p className="status-line status-ok">{state.note}</p>}
+          </div>
+        )
+      })}
+    </div>
+  )
 }
 
 /**
@@ -266,6 +566,7 @@ export default function Enroll({ onIdentityChanged }: Props) {
         {error && <p className="status-line status-bad">{error}</p>}
         {note && <p className="status-line">{note}</p>}
       </div>
+      <ApproverPanel />
     </div>
   )
 }

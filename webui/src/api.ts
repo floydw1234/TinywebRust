@@ -395,6 +395,111 @@ export async function enrollStatus(code: string): Promise<EnrollStatusResult> {
   return r.json as EnrollStatusResult
 }
 
+export interface EnrollPendingEntry {
+  status: 'pending'
+  display_name: string
+  device_label: string
+  member_pubkey: string // hex
+  device_pubkey: string // hex
+  cert_hash: string // hex, SHA-256 of the serialized device certificate
+  code_hash: string // hex, stored pairing-code hash (the enrollment's canonical id)
+  expires_at: number // unix seconds
+  invite_id?: string
+  is_fledgling?: boolean
+  fledgling_sponsor_member_pubkey?: string // hex
+}
+
+export type EnrollPendingLookup = EnrollPendingEntry | { status: string }
+
+/** Raw GET /enroll/pending — status + body, never throws on HTTP errors. Signed (TWREQUEST, member key); enrolled members only. With `code`, looks up one pairing; without, lists every still-pending enrollment. */
+export async function getEnrollPendingRaw(code?: string): Promise<ApiResult> {
+  const path = code ? `/enroll/pending?code=${encodeURIComponent(code)}` : '/enroll/pending'
+  return rawFetch('GET', path, { signed: true })
+}
+
+export async function getEnrollPending(): Promise<EnrollPendingEntry[]>
+export async function getEnrollPending(code: string): Promise<EnrollPendingLookup>
+export async function getEnrollPending(code?: string): Promise<EnrollPendingEntry[] | EnrollPendingLookup> {
+  const r = await getEnrollPendingRaw(code)
+  throwIfError(r, 'Failed to get pending enrollments')
+  if (code) return r.json as EnrollPendingLookup
+  return (r.json?.pending || []) as EnrollPendingEntry[]
+}
+
+export interface EnrollPresenceChallengeRequest {
+  /** The raw pairing code (exactly one of code / pairing_code / code_hash). */
+  code?: string
+  /** Alias for `code` accepted by this handler only. */
+  pairing_code?: string
+  /** 64 lowercase hex of the stored pairing code hash, as listed by GET /enroll/pending. */
+  code_hash?: string
+}
+
+export interface EnrollPresenceChallengeResult {
+  nonce: string // hex, 32 bytes
+  expires_at: number // unix seconds, ~2 minutes out
+}
+
+/** Raw POST /enroll/presence-challenge — status + body, never throws on HTTP errors. Signed (TWREQUEST, member key); household admins with a trusted device only. Minting replaces any live challenge for the enrollment. */
+export async function enrollPresenceChallengeRaw(
+  body: EnrollPresenceChallengeRequest,
+): Promise<ApiResult> {
+  return rawFetch('POST', '/enroll/presence-challenge', {
+    signed: true,
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(body),
+  })
+}
+
+/** POST /enroll/presence-challenge — mint a Bluetooth presence challenge for a pending enrollment. */
+export async function enrollPresenceChallenge(
+  body: EnrollPresenceChallengeRequest,
+): Promise<EnrollPresenceChallengeResult> {
+  const r = await enrollPresenceChallengeRaw(body)
+  throwIfError(r, 'Presence challenge failed')
+  return r.json as EnrollPresenceChallengeResult
+}
+
+export interface EnrollApproveRequest {
+  /** Exactly one of code / code_hash. */
+  code?: string
+  code_hash?: string
+  timestamp: number // unix seconds, within the node's window
+  /** Hex Ed25519 signature by the approver's device key over the v2 digest (approval_version 2). */
+  signature: string
+  approver_member_pubkey: string // hex
+  approver_device_pubkey: string // hex
+  approval_version: 2
+  role: AssignableRole
+  /** Required when role is `fledgling`; omitted otherwise. */
+  fledgling_sponsor_member_pubkey?: string
+  presence_nonce: string // hex, 32 bytes, from POST /enroll/presence-challenge
+  /** Hex Ed25519 signature by the joiner's device key over the TWPRESENCE digest. */
+  presence_signature: string
+}
+
+export interface EnrollApproveResult {
+  status: string // approved
+  member_pubkey: string
+  device_pubkey: string
+  approver: string
+}
+
+/** Raw POST /enroll/approve — status + body, never throws on HTTP errors. UNSIGNED at the transport layer: the approver's device-key signature and the joiner's presence signature in the body are the authorization (rust/src/api.rs `handle_enroll_approve`). */
+export async function enrollApproveRaw(body: EnrollApproveRequest): Promise<ApiResult> {
+  return rawFetch('POST', '/enroll/approve', {
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(body),
+  })
+}
+
+/** POST /enroll/approve — complete a pairing with a v2 (role/sponsor-binding) approval plus the required presence proof. Enrolling a `super_user` additionally requires the approver to be the founder. */
+export async function enrollApprove(body: EnrollApproveRequest): Promise<EnrollApproveResult> {
+  const r = await enrollApproveRaw(body)
+  throwIfError(r, 'Enrollment approve failed')
+  return r.json as EnrollApproveResult
+}
+
 // ---- Message decryption helper ----
 
 /** Decrypt a message's text with the loaded identity; null if not decryptable. */
