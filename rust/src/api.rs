@@ -1123,6 +1123,9 @@ pub struct ApiState {
     /// keys are held, so box shares are refused at submit even if
     /// a scanner is attached.
     pub dataset_light: bool,
+    /// Relay mode (cloud relay): only encrypted traffic routes
+    /// are served; everything else is refused at the gate.
+    pub relay_mode: bool,
     /// Short-lived replay cache for TWREQUEST-authenticated HTTP.
     pub request_replay_cache: Arc<RequestReplayCache>,
     /// Short-lived replay cache for node-authenticated sync HTTP.
@@ -1155,6 +1158,7 @@ impl ApiState {
             reader_pubkey: None,
             scanner: None,
             dataset_light: false,
+            relay_mode: false,
             request_replay_cache: Arc::new(RequestReplayCache::new()),
             node_auth_replay_cache: Arc::new(crate::sync::NodeAuthReplayCache::new()),
             enroll_begin_throttle: Arc::new(EnrollBeginThrottle::new()),
@@ -1184,6 +1188,7 @@ impl ApiState {
             reader_pubkey: None,
             scanner: None,
             dataset_light: false,
+            relay_mode: false,
             request_replay_cache: Arc::new(RequestReplayCache::new()),
             node_auth_replay_cache: Arc::new(crate::sync::NodeAuthReplayCache::new()),
             enroll_begin_throttle: Arc::new(EnrollBeginThrottle::new()),
@@ -1217,6 +1222,12 @@ impl ApiState {
     /// [`ApiState::new`] with the LIGHT dataset posture.
     pub fn with_dataset_light(mut self, light: bool) -> Self {
         self.dataset_light = light;
+        self
+    }
+
+    /// [`ApiState::new`] with relay mode (cloud relay gate).
+    pub fn with_relay_mode(mut self, relay: bool) -> Self {
+        self.relay_mode = relay;
         self
     }
 
@@ -1684,6 +1695,54 @@ fn handle_router_connection(
 // Route dispatch and endpoint handlers
 // ---------------------------------------------------------------------------
 
+/// Whether the relay carries this envelope content type: only
+/// encrypted traffic (group key shares, blob announcements for
+/// sealed blobs, and call signals) is ever stored or forwarded.
+pub fn relay_allows_content_type(content_type: u32) -> bool {
+    matches!(
+        content_type,
+        crate::sessions::CONTENT_GROUP_KEY_SHARE
+            | crate::blobs::CONTENT_BLOB_ANNOUNCEMENT
+            | crate::calls::CONTENT_CALL_SIGNAL
+    )
+}
+
+/// Whether the relay serves this route at all (relay gate).
+fn relay_allows_route(route: &Route, method: &str) -> bool {
+    match route {
+        Route::Health
+        | Route::NodeInfo
+        | Route::GossipMessage
+        | Route::SubmitMessage
+        | Route::RecentMessages
+        | Route::Conversation
+        | Route::Conversations
+        | Route::Users
+        | Route::GroupShareRecipients { .. }
+        | Route::ContentSubmit
+        | Route::ContentRecent
+        | Route::Blob { .. }
+        | Route::CallSignals
+        | Route::SyncFingerprint
+        | Route::SyncCheckin
+        | Route::SyncDigests
+        | Route::SyncPull
+        | Route::SyncBlobFingerprint
+        | Route::SyncBlobIds
+        | Route::SyncBlob
+        | Route::SyncRoster
+        | Route::SyncStatus
+        | Route::SyncPeers
+        | Route::SyncPairRequest
+        | Route::SyncPairPending
+        | Route::SyncPairStatus => true,
+        // Group definitions live on the family box; the relay
+        // only ever reads the list, never creates.
+        Route::Groups => method == "GET",
+        _ => false,
+    }
+}
+
 /// Dispatch one parsed request, mirroring `gossip_api_handler`:
 /// global OPTIONS first, then the gossipApi routes, then the
 /// messages, user-messages, location and auth modules in order.
@@ -1703,6 +1762,14 @@ pub fn handle_request(state: &ApiState, request: &Request) -> Response {
             ("Access-Control-Max-Age".to_string(), "86400".to_string()),
         ];
         return response;
+    }
+
+    if state.relay_mode && !relay_allows_route(&route(&request.path), &request.method) {
+        eprintln!(
+            "relay: refused route {} {} (relay serves encrypted traffic only)",
+            request.method, request.path
+        );
+        return Response::json_error(403, "relay serves encrypted traffic only");
     }
 
     match route(&request.path) {
@@ -2283,6 +2350,36 @@ fn handle_submit_message(state: &ApiState, request: &Request) -> Response {
     // devices from ever receiving the new session's shares and
     // gets a new member included. Every refusal is logged.
     if !header.group_id.is_empty() {
+        if state.relay_mode {
+            if msg.session_id.is_empty() {
+                eprintln!(
+                    "relay: refused group message without a session from {}",
+                    hex_encode(&sender)
+                );
+                return Response::json_error(400, "relay: group message without a session");
+            }
+            let exists = {
+                let store = state.store.lock().unwrap();
+                store.session_exists(&msg.session_id)
+            };
+            match exists {
+                Ok(true) => {
+                    // The relay holds no group definitions; sender + recipients were already verified registered above.
+                }
+                Ok(false) => {
+                    eprintln!(
+                        "relay: refused group message with unknown session {} from {}",
+                        hex_encode(&msg.session_id),
+                        hex_encode(&sender)
+                    );
+                    return Response::json_error(
+                        403,
+                        "relay: unknown group session (group definitions live on the family box)",
+                    );
+                }
+                Err(_) => return Response::json_error(500, "Store error"),
+            }
+        } else {
         let store = state.store.lock().unwrap();
         let members = match store.conversation_members(&header.group_id) {
             Ok(m) => m,
@@ -2337,6 +2434,7 @@ fn handle_submit_message(state: &ApiState, request: &Request) -> Response {
                 Ok(false) => {}
                 Err(_) => return Response::json_error(500, "Store error"),
             }
+        }
         }
     } else if !msg.session_id.is_empty() {
         eprintln!(
@@ -5221,6 +5319,14 @@ fn handle_content_submit(state: &ApiState, request: &Request) -> Response {
     }
     let header = envelope.header.as_ref().expect("validated envelope has header");
     let content_type = header.content_type;
+    if state.relay_mode && !relay_allows_content_type(content_type) {
+        eprintln!(
+            "relay: refused content type {} ({}) — unencrypted records are not carried by the relay; nothing stored",
+            content_type,
+            crate::gossip::envelope_content_type_name(content_type)
+        );
+        return Response::json_error(403, "relay serves encrypted traffic only");
+    }
     let now = now_epoch();
 
     // Per-type authorization and content verification, under
@@ -20991,5 +21097,202 @@ mod tests {
         assert_eq!(resp.status, 200, "monitoring put: {}", String::from_utf8_lossy(&resp.body));
         let resp = handle_request(&state, &signed_get(&founder, "/family/box-capabilities", ""));
         assert_eq!(resp.status, 200, "box-capabilities get: {}", String::from_utf8_lossy(&resp.body));
+    }
+
+    // -- Relay gate (cloud relay) -------------------------------
+
+    fn relay_state() -> ApiState {
+        empty_state().with_dataset_light(true).with_relay_mode(true)
+    }
+
+    #[test]
+    fn relay_gate_refuses_non_allowlist_routes() {
+        assert!(relay_allows_content_type(crate::sessions::CONTENT_GROUP_KEY_SHARE));
+        assert!(relay_allows_content_type(crate::blobs::CONTENT_BLOB_ANNOUNCEMENT));
+        assert!(relay_allows_content_type(crate::calls::CONTENT_CALL_SIGNAL));
+        assert!(!relay_allows_content_type(crate::events::CONTENT_CALENDAR_EVENT));
+        assert!(!relay_allows_content_type(35));
+        assert!(!relay_allows_content_type(crate::locations::CONTENT_MEMBER_LOCATION));
+
+        let state = relay_state();
+        for (method, path) in [
+            ("GET", "/monitoring/flags"),
+            ("POST", "/enroll/begin"),
+            ("POST", "/groups"),
+            ("POST", "/sync/pair/approve"),
+            ("GET", "/calls/turn-credentials"),
+        ] {
+            let resp = handle_request(&state, &bare_request(method, path));
+            assert_eq!(resp.status, 403, "relay {method} {path}");
+            assert_eq!(
+                String::from_utf8_lossy(&resp.body),
+                "{\"error\":\"relay serves encrypted traffic only\"}",
+                "relay body {method} {path}"
+            );
+        }
+        // Allowed control: health serves without auth, as off-relay.
+        let resp = handle_request(&state, &bare_request("GET", "/health"));
+        assert_eq!(resp.status, 200);
+        // Groups GET passes the gate (then fails member auth, not relay).
+        let resp = handle_request(&state, &bare_request("GET", "/groups"));
+        assert_eq!(resp.status, 401);
+        assert!(!String::from_utf8_lossy(&resp.body).contains("relay serves"));
+
+        // Same routes with relay off are not relay refusals.
+        let off = empty_state();
+        let resp = handle_request(&off, &bare_request("GET", "/monitoring/flags"));
+        assert_ne!(
+            String::from_utf8_lossy(&resp.body),
+            "{\"error\":\"relay serves encrypted traffic only\"}"
+        );
+        let resp = handle_request(&off, &bare_request("POST", "/enroll/begin"));
+        assert_ne!(
+            String::from_utf8_lossy(&resp.body),
+            "{\"error\":\"relay serves encrypted traffic only\"}"
+        );
+        let resp = handle_request(&off, &bare_request("GET", "/health"));
+        assert_eq!(resp.status, 200);
+    }
+
+    #[test]
+    fn relay_content_submit_refuses_unencrypted_accepts_encrypted() {
+        let state = relay_state();
+        let a = group_test_member(&state, "A");
+        let b = group_test_member(&state, "B");
+        let now = now_epoch();
+
+        // Type 162 (calendar event, signed but not encrypted) refused.
+        let event_env = build_event_for(&a, &sample_event(0xE1, "RelayEvt", now as i64, now));
+        let resp = submit_content(&state, &a, &event_env);
+        assert_eq!(resp.status, 403, "event: {}", String::from_utf8_lossy(&resp.body));
+        {
+            let store = state.store.lock().unwrap();
+            assert_eq!(store.gossip_store_envelope_digests().unwrap().len(), 0);
+        }
+
+        // Type 165 (blob announcement) accepted and stored.
+        let record = blob_announcement(&a, b"relay sealed blob", now, false);
+        let blob_env = crate::blobs::build_blob_envelope(&a.ks, "phone", &record).unwrap();
+        let resp = submit_content(&state, &a, &blob_env);
+        assert_eq!(resp.status, 202, "blob: {}", String::from_utf8_lossy(&resp.body));
+
+        // Type 168 (call signal) accepted and stored.
+        let call_env = build_call_for(&a, &sample_call_signal(&b, "invite", "v=0 offer", now));
+        let resp = submit_content(&state, &a, &call_env);
+        assert_eq!(resp.status, 202, "call: {}", String::from_utf8_lossy(&resp.body));
+
+        let store = state.store.lock().unwrap();
+        assert_eq!(store.gossip_store_envelope_digests().unwrap().len(), 2);
+    }
+
+    #[test]
+    fn relay_content_submit_box_share_refused_member_share_accepted() {
+        let (state, _founder, kid, reader_pk, _node_pk) = box_share_state(Some(true));
+        let state = state.with_dataset_light(true).with_relay_mode(true);
+        let group_id = [0x6Au8; 16];
+        let session_id = [0x71u8; 16];
+        let envelope = box_share_for(&state, &kid, &reader_pk, &group_id, &session_id, &[0x42u8; 32]);
+        let resp = submit_content(&state, &kid, &envelope);
+        assert_eq!(resp.status, 403, "box share: {}", String::from_utf8_lossy(&resp.body));
+        {
+            let store = state.store.lock().unwrap();
+            assert!(store.session_get(&session_id, &reader_pk).unwrap().is_none());
+        }
+
+        // Member-to-member share is encrypted traffic: accepted.
+        let m1 = group_test_member(&state, "M1");
+        let m2 = group_test_member(&state, "M2");
+        let share_env = crate::sessions::build_share_envelope(
+            &m1.ks,
+            "phone",
+            &m2.member_pk,
+            &m2.device_pk,
+            &[0x6Bu8; 16],
+            &[0x72u8; 16],
+            &[0x43u8; 32],
+            now_epoch(),
+        )
+        .unwrap();
+        let resp = submit_content(&state, &m1, &share_env);
+        assert_eq!(resp.status, 202, "member share: {}", String::from_utf8_lossy(&resp.body));
+    }
+
+    fn relay_plain_message(
+        sender: &GroupTestMember,
+        recipient: &[u8; PUBKEY_SIZE],
+        group_id: &[u8],
+        session_id: &[u8],
+        text: &str,
+    ) -> Message {
+        let mut msg = Message {
+            header: Some(crate::proto::MessageHeader {
+                version: 1,
+                timestamp: now_epoch(),
+                sender_pubkey: sender.member_pk.to_vec(),
+                recipients_pubkey: vec![recipient.to_vec()],
+                group_id: group_id.to_vec(),
+            }),
+            payload_nonce: vec![9u8; 24],
+            ephemeral_pubkey: vec![8u8; 32],
+            payload_ciphertext: text.as_bytes().to_vec(),
+            keywraps: Vec::new(),
+            signature: Vec::new(),
+            session_id: session_id.to_vec(),
+            message_index: 0,
+        };
+        let digest = validation::compute_message_signing_digest(&msg).unwrap();
+        msg.signature = sender.signing.sign(&digest).to_bytes().to_vec();
+        msg
+    }
+
+    #[test]
+    fn relay_submit_message_1to1_and_group_session_gates() {
+        let state = relay_state();
+        let a = group_test_member(&state, "A");
+        let b = group_test_member(&state, "B");
+
+        // 1:1 message accepted.
+        let msg = relay_plain_message(&a, &b.member_pk, &[], &[], "hello relay");
+        let resp = submit(&state, &a, &msg);
+        assert_eq!(resp.status, 202, "1to1: {}", String::from_utf8_lossy(&resp.body));
+        assert_eq!(fetch_recent(&state, &b).len(), 1);
+
+        // Group message without a session refused 400.
+        let group_id = [0x6Au8; 16];
+        let msg = relay_plain_message(&a, &b.member_pk, &group_id, &[], "no session");
+        let resp = submit(&state, &a, &msg);
+        assert_eq!(resp.status, 400, "no session: {}", String::from_utf8_lossy(&resp.body));
+        assert!(String::from_utf8_lossy(&resp.body).contains("relay: group message without a session"));
+
+        // Group session message with unknown session refused 403.
+        let msg = relay_plain_message(&a, &b.member_pk, &group_id, &[0x77u8; 16], "unknown session");
+        let resp = submit(&state, &a, &msg);
+        assert_eq!(resp.status, 403, "unknown: {}", String::from_utf8_lossy(&resp.body));
+        assert!(String::from_utf8_lossy(&resp.body).contains("relay: unknown group session"));
+
+        // With session state present (share stored first, then
+        // accepted by the recipient) the group message is accepted.
+        let session_id = [0x78u8; 16];
+        let share_env = crate::sessions::build_share_envelope(
+            &a.ks,
+            "phone",
+            &b.member_pk,
+            &b.device_pk,
+            &group_id,
+            &session_id,
+            &[0x44u8; 32],
+            now_epoch(),
+        )
+        .unwrap();
+        let resp = submit_content(&state, &a, &share_env);
+        assert_eq!(resp.status, 202, "share: {}", String::from_utf8_lossy(&resp.body));
+        {
+            let store = state.store.lock().unwrap();
+            crate::sessions::accept_share(&store, &share_env, &b.ks, "phone", now_epoch()).unwrap();
+            assert!(store.session_exists(&session_id).unwrap());
+        }
+        let msg = relay_plain_message(&a, &b.member_pk, &group_id, &session_id, "known session");
+        let resp = submit(&state, &a, &msg);
+        assert_eq!(resp.status, 202, "known: {}", String::from_utf8_lossy(&resp.body));
     }
 }

@@ -5711,6 +5711,18 @@ impl Store {
         }
     }
 
+    /// Whether any device holds ratchet state for this
+    /// session (any row for the session id, any owner).
+    pub fn session_exists(&self, session_id: &[u8]) -> Result<bool> {
+        self.sessions_init()?;
+        let count: i64 = self.conn.query_row(
+            "SELECT COUNT(*) FROM sessions WHERE session_id = ?",
+            params![session_id],
+            |row| row.get(0),
+        )?;
+        Ok(count > 0)
+    }
+
     /// Advance a stored session's ratchet state after a
     /// message was encrypted or decrypted under it. Returns
     /// whether a row was updated.
