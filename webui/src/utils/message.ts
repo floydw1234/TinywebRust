@@ -4,6 +4,7 @@ import sodium from 'libsodium-wrappers'
 import { sha256 } from '@noble/hashes/sha2.js'
 import keyStore from './keystore'
 import { encryptPayloadMulti } from './encryption'
+import { toHex } from './hex'
 import type { MessageHeaderData, TinyMessage } from './protobuf'
 
 /**
@@ -91,9 +92,73 @@ export async function createSignedMessage(
   return message
 }
 
+/**
+ * The thread-item id reactions and replies point at — one
+ * construction for every thread (iPhone `Message.threadItemId`
+ * in TinyWeb/Wire/Messages.swift): the sender-session id hex
+ * (empty for direct messages), the sender member pubkey hex,
+ * the sender-session message index (0 for direct messages)
+ * and the header timestamp, colon-joined. The last component
+ * is the target message's timestamp (the brief's
+ * `replyToTimestamp`); the full string is what reaction
+ * `target_id`s and payload `reply_to`s carry.
+ */
+export function threadItemId(msg: TinyMessage): string {
+  return `${toHex(msg.sessionId)}:${toHex(msg.header.senderPubkey)}:${msg.messageIndex}:${msg.header.timestamp}`
+}
+
+/** The timestamp component of a thread-item id, or 0 when malformed. */
+export function threadItemTimestamp(id: string): number {
+  const parts = id.split(':')
+  const ts = Number(parts[parts.length - 1])
+  return Number.isFinite(ts) ? ts : 0
+}
+
+/**
+ * Message payload versions (iPhone `MessagePayload` in
+ * TinyWeb/Protocol/Reactions.swift). v1 is the plain UTF-8
+ * text itself and must decode forever; v2 is JSON
+ * `{"v":2,"text":...,"reply_to":"<thread item id>"}` and is
+ * only emitted when the send replies to a specific message.
+ * The same payload rides inside group messages (as the
+ * GroupMessage `text` field; GroupMessage.reply_to_timestamp
+ * field 4 stays 0 in both clients).
+ */
+export function encodeMessagePayload(text: string, replyToId?: string | null): string {
+  if (!replyToId) return text
+  return JSON.stringify({ v: 2, text, reply_to: replyToId })
+}
+
+/**
+ * Decode a decrypted payload: returns the display text and
+ * the replied-to thread-item id, if any. Anything that is
+ * not a well-formed v2 object is v1 plain text, verbatim.
+ */
+export function decodeMessagePayload(raw: string): { text: string; replyToId: string | null } {
+  try {
+    const parsed: unknown = JSON.parse(raw)
+    if (
+      parsed !== null &&
+      typeof parsed === 'object' &&
+      (parsed as { v?: unknown }).v === 2 &&
+      typeof (parsed as { text?: unknown }).text === 'string'
+    ) {
+      const replyTo = (parsed as { reply_to?: unknown }).reply_to
+      return {
+        text: (parsed as { text: string }).text,
+        replyToId: typeof replyTo === 'string' && replyTo.length > 0 ? replyTo : null,
+      }
+    }
+  } catch {
+    /* not JSON: v1 plain text */
+  }
+  return { text: raw, replyToId: null }
+}
+
 export async function createDirectMessage(
   recipientPubkey: Uint8Array,
   messageText: string,
+  replyToId?: string | null,
 ): Promise<TinyMessage> {
   const header: MessageHeaderData = {
     version: 1,
@@ -102,5 +167,9 @@ export async function createDirectMessage(
     recipientsPubkey: [recipientPubkey],
     groupId: null,
   }
-  return createSignedMessage(header, new TextEncoder().encode(messageText))
+  // Plain sends stay v1 plain text; a reply sends the v2 JSON
+  // payload whose reply_to is the target's thread-item id
+  // (its last component is the target's header timestamp).
+  const payload = encodeMessagePayload(messageText, replyToId)
+  return createSignedMessage(header, new TextEncoder().encode(payload))
 }
