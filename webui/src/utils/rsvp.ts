@@ -111,16 +111,6 @@ async function enrolledKeys(): Promise<RsvpKeys> {
   }
 }
 
-/** Whether the enrolled member + device keys are available. */
-export async function rsvpIdentityReady(): Promise<boolean> {
-  try {
-    await enrolledKeys()
-    return true
-  } catch {
-    return false
-  }
-}
-
 function nowSeconds(): number {
   return Math.floor(Date.now() / 1000)
 }

@@ -183,16 +183,6 @@ async function enrolledKeys(): Promise<MissedNoteKeys> {
   }
 }
 
-/** Whether the enrolled member + device keys are available. */
-export async function missedNotesIdentityReady(): Promise<boolean> {
-  try {
-    await enrolledKeys()
-    return true
-  } catch {
-    return false
-  }
-}
-
 function nowSeconds(): number {
   return Math.floor(Date.now() / 1000)
 }
