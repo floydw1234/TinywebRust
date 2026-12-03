@@ -1545,6 +1545,7 @@ const CREATE_USER_MESSAGES: &str = "CREATE TABLE IF NOT EXISTS user_messages (id
 const CREATE_MESSAGE_RECIPIENTS: &str = "CREATE TABLE IF NOT EXISTS message_recipients (message_id INTEGER NOT NULL,recipient_pubkey BLOB NOT NULL,key_nonce BLOB NOT NULL,wrapped_key BLOB NOT NULL,ord INTEGER,PRIMARY KEY (message_id, recipient_pubkey),FOREIGN KEY (message_id) REFERENCES user_messages(id) ON DELETE CASCADE);";
 const ADD_MESSAGE_RECIPIENTS_ORD: &str =
     "ALTER TABLE message_recipients ADD COLUMN ord INTEGER;";
+const BACKFILL_MESSAGE_RECIPIENTS_ORD: &str = "UPDATE message_recipients SET ord = (SELECT COUNT(*) FROM message_recipients AS prior WHERE prior.message_id = message_recipients.message_id AND prior.rowid < message_recipients.rowid) WHERE ord IS NULL;";
 const CREATE_IDX_MSG_TIMESTAMP: &str =
     "CREATE INDEX IF NOT EXISTS idx_user_messages_timestamp ON user_messages(timestamp DESC);";
 const CREATE_IDX_MSG_SENDER: &str = "CREATE INDEX IF NOT EXISTS idx_user_messages_sender ON user_messages(sender_pubkey, timestamp DESC);";
@@ -1858,15 +1859,21 @@ impl Store {
     }
 
     /// Ensure `message_recipients.ord` exists (lazy migration,
-    /// duplicate-column tolerant like the other ALTER precedents).
-    /// Legacy rows keep NULL ord and reconstruct in pubkey order.
+    /// duplicate-column tolerant like the other ALTER precedents)
+    /// and backfill NULL ords from rowid order within each
+    /// message: the old save path inserted recipients in header
+    /// order, so rowid order is the signed order. Only NULL rows
+    /// are touched, so re-running never disturbs existing ords
+    /// and a partial backfill heals.
     fn message_recipients_ord_init(&self) -> Result<()> {
         self.conn.execute_batch(CREATE_MESSAGE_RECIPIENTS)?;
         match self.conn.execute_batch(ADD_MESSAGE_RECIPIENTS_ORD) {
-            Ok(()) => Ok(()),
-            Err(e) if e.to_string().contains("duplicate column name") => Ok(()),
-            Err(e) => Err(e.into()),
+            Ok(()) => {}
+            Err(e) if e.to_string().contains("duplicate column name") => {}
+            Err(e) => return Err(e.into()),
         }
+        self.conn.execute_batch(BACKFILL_MESSAGE_RECIPIENTS_ORD)?;
+        Ok(())
     }
 
     /// `location_store_init`.
@@ -2862,8 +2869,9 @@ impl Store {
         {
             return Ok(None);
         }
-        // Signed order first (ord); legacy NULL-ord rows fall
-        // back to the old recipient_pubkey order.
+        // Signed order first (ord, backfilled above from rowid
+        // order for legacy rows); any row still NULL falls back
+        // to the old recipient_pubkey order.
         let _ = self.message_recipients_ord_init();
         let mut stmt = self.conn.prepare(
             "SELECT recipient_pubkey, key_nonce, wrapped_key FROM message_recipients WHERE message_id = ? ORDER BY (ord IS NULL), ord, recipient_pubkey;",
@@ -11463,7 +11471,10 @@ mod tests {
     }
 
     #[test]
-    fn message_recipient_legacy_null_ord_falls_back_to_pubkey_order() {
+    fn message_recipient_legacy_null_ord_healed_to_rowid_order() {
+        // Rows NULLed back to the legacy shape are healed by the
+        // migration that reconstruction runs: their rowid order
+        // is the insertion (signed) order, not pubkey order.
         let mut store = test_store();
         let low = [0x01u8; 32];
         let high = [0xFFu8; 32];
@@ -11477,8 +11488,138 @@ mod tests {
         assert_eq!(all.len(), 1);
         assert_eq!(
             all[0].header.as_ref().unwrap().recipients_pubkey,
-            vec![low.to_vec(), high.to_vec()]
+            vec![high.to_vec(), low.to_vec()]
         );
+        assert_eq!(
+            crate::validation::message_validate_stored(&all[0]),
+            Ok(())
+        );
+    }
+
+    #[test]
+    fn message_recipient_legacy_rows_backfilled_from_rowid_order_on_reopen() {
+        fn ord_snapshot(store: &Store) -> Vec<(Vec<u8>, Option<i64>)> {
+            let mut stmt = store
+                .connection()
+                .prepare(
+                    "SELECT recipient_pubkey, ord FROM message_recipients ORDER BY rowid",
+                )
+                .unwrap();
+            let rows = stmt
+                .query_map([], |row| {
+                    Ok((
+                        row.get::<_, Vec<u8>>(0)?,
+                        row.get::<_, Option<i64>>(1)?,
+                    ))
+                })
+                .unwrap();
+            rows.collect::<std::result::Result<Vec<_>, _>>().unwrap()
+        }
+
+        let path = std::env::temp_dir().join(format!(
+            "tinyweb_store_recipient_backfill_test_{}_{}.db",
+            std::process::id(),
+            now_epoch()
+        ));
+        let _ = std::fs::remove_file(&path);
+        let low = [0x01u8; 32];
+        let high = [0xFFu8; 32];
+        // Signed order [high, low] is NOT pubkey-sorted.
+        let msg = signed_multi_recipient_message(&[high, low]);
+        let header = msg.header.as_ref().unwrap().clone();
+        // Legacy shape: message_recipients without `ord`, rows
+        // inserted in signed header order (the old save path's
+        // rowid order), exactly as a pre-fix store holds them.
+        {
+            let store = Store::open(&path).unwrap();
+            store
+                .connection()
+                .execute_batch(
+                    "CREATE TABLE user_messages (id INTEGER PRIMARY KEY AUTOINCREMENT,version INTEGER NOT NULL,timestamp INTEGER NOT NULL,sender_pubkey BLOB NOT NULL,recipient_pubkey BLOB NOT NULL,group_id BLOB,payload_nonce BLOB NOT NULL,ephemeral_pubkey BLOB NOT NULL,encrypted_payload BLOB NOT NULL,signature BLOB NOT NULL,expires_at INTEGER NOT NULL,created_at INTEGER NOT NULL DEFAULT (strftime('%s','now')));\
+                     CREATE TABLE message_recipients (message_id INTEGER NOT NULL,recipient_pubkey BLOB NOT NULL,key_nonce BLOB NOT NULL,wrapped_key BLOB NOT NULL,PRIMARY KEY (message_id, recipient_pubkey),FOREIGN KEY (message_id) REFERENCES user_messages(id) ON DELETE CASCADE);",
+                )
+                .unwrap();
+            store
+                .connection()
+                .execute(
+                    "INSERT INTO user_messages(version, timestamp, sender_pubkey, recipient_pubkey, group_id, payload_nonce, ephemeral_pubkey, encrypted_payload, signature, expires_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?);",
+                    params![
+                        header.version as i64,
+                        header.timestamp as i64,
+                        &header.sender_pubkey[..],
+                        &header.recipients_pubkey[0][..],
+                        Option::<&[u8]>::None,
+                        &msg.payload_nonce[..],
+                        &msg.ephemeral_pubkey[..],
+                        &msg.payload_ciphertext[..],
+                        &msg.signature[..],
+                        9_999_999_999i64,
+                    ],
+                )
+                .unwrap();
+            let message_id = store.connection().last_insert_rowid();
+            for wrap in &msg.keywraps {
+                store
+                    .connection()
+                    .execute(
+                        "INSERT INTO message_recipients(message_id, recipient_pubkey, key_nonce, wrapped_key) VALUES (?, ?, ?, ?);",
+                        params![
+                            message_id,
+                            &wrap.recipient_pubkey[..],
+                            &wrap.key_nonce[..],
+                            &wrap.wrapped_key[..]
+                        ],
+                    )
+                    .unwrap();
+            }
+        }
+        let expected_ords = vec![(high.to_vec(), Some(0i64)), (low.to_vec(), Some(1i64))];
+        // Store open/migration path heals the legacy rows.
+        {
+            let store = Store::open(&path).unwrap();
+            store.init_schema().unwrap();
+            assert_eq!(ord_snapshot(&store), expected_ords);
+            let all = store.message_store_all_messages().unwrap();
+            assert_eq!(all.len(), 1);
+            assert_eq!(all[0].encode_to_vec(), msg.encode_to_vec());
+            assert_eq!(
+                all[0].header.as_ref().unwrap().recipients_pubkey,
+                vec![high.to_vec(), low.to_vec()]
+            );
+            assert_eq!(
+                crate::validation::message_validate_stored(&all[0]),
+                Ok(())
+            );
+            // A partial backfill heals only the NULL row.
+            store
+                .connection()
+                .execute(
+                    "UPDATE message_recipients SET ord = NULL WHERE recipient_pubkey = ?",
+                    params![&low[..]],
+                )
+                .unwrap();
+            store.message_store_init().unwrap();
+            assert_eq!(ord_snapshot(&store), expected_ords);
+        }
+        // A second open does not disturb ord values.
+        {
+            let store = Store::open(&path).unwrap();
+            store.init_schema().unwrap();
+            assert_eq!(ord_snapshot(&store), expected_ords);
+            let all = store.message_store_all_messages().unwrap();
+            assert_eq!(all.len(), 1);
+            assert_eq!(
+                all[0].header.as_ref().unwrap().recipients_pubkey,
+                vec![high.to_vec(), low.to_vec()]
+            );
+            assert_eq!(
+                crate::validation::message_validate_stored(&all[0]),
+                Ok(())
+            );
+        }
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_file(format!("{}-wal", path.display()));
+        let _ = std::fs::remove_file(format!("{}-shm", path.display()));
     }
 
     #[test]
