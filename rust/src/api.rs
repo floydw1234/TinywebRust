@@ -4784,6 +4784,11 @@ fn handle_household_devices(state: &ApiState, request: &Request) -> Response {
         members.push(json!({
             "member": hex_encode(&member),
             "username": username,
+            // Compat stopgap: the parent-links model is gone and
+            // `parents` is always empty, but shipped app decoders
+            // (iOS HouseholdMember) still require the key - an
+            // absent key makes the whole member list fail to load.
+            "parents": [],
             "devices": devices,
         }));
     }
@@ -14201,7 +14206,7 @@ mod tests {
         );
         let child_view = by_member(&child.member_pk);
         assert_eq!(child_view["username"], "Child");
-        assert!(child_view.get("parents").is_none());
+        assert_eq!(child_view["parents"], json!([]));
         assert_eq!(child_view["devices"].as_array().unwrap().len(), 1);
         assert_eq!(
             child_view["devices"][0]["device_pubkey"],
@@ -14213,7 +14218,31 @@ mod tests {
         assert!(child_view["devices"][0]["revoked_at"].as_u64().is_some());
         let parent_view = by_member(&parent.member_pk);
         assert_eq!(parent_view["devices"][0]["status"], "active");
-        assert!(parent_view.get("parents").is_none());
+        assert_eq!(parent_view["parents"], json!([]));
+    }
+
+    #[test]
+    fn household_devices_rows_carry_empty_parents_for_app_compat() {
+        // Regression: shipped app decoders require a `parents`
+        // key on every member row of GET /household/devices.
+        // The field is always an empty array now (the parent-
+        // links model grants nothing), but it must be present -
+        // without it the app's member list fails to decode.
+        let state = empty_state();
+        let alice = group_test_member(&state, "Alice");
+        let _bob = group_test_member(&state, "Bob");
+        let resp = handle_request(&state, &signed_get(&alice, "/household/devices", ""));
+        assert_eq!(resp.status, 200);
+        let v: serde_json::Value = serde_json::from_slice(&resp.body).unwrap();
+        let members = v["members"].as_array().unwrap();
+        assert_eq!(members.len(), 2);
+        for row in members {
+            let parents = row
+                .get("parents")
+                .expect("every member row must carry a `parents` key");
+            assert!(parents.is_array(), "`parents` must be an array");
+            assert!(parents.as_array().unwrap().is_empty());
+        }
     }
 
     #[test]
