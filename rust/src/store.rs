@@ -1571,7 +1571,6 @@ const CREATE_GROUPS: &str = "CREATE TABLE IF NOT EXISTS groups ( group_id BLOB P
 const ADD_GROUPS_ARCHIVED_AT: &str = "ALTER TABLE groups ADD COLUMN archived_at INTEGER;";
 const CREATE_GROUP_RETIRED_SESSIONS: &str = "CREATE TABLE IF NOT EXISTS group_retired_sessions ( session_id BLOB PRIMARY KEY, group_id BLOB NOT NULL, retired_at INTEGER NOT NULL);";
 const CREATE_MESSAGE_SESSION_RECIPIENTS: &str = "CREATE TABLE IF NOT EXISTS message_session_recipients ( id INTEGER PRIMARY KEY AUTOINCREMENT, message_id INTEGER NOT NULL, recipient_pubkey BLOB NOT NULL, FOREIGN KEY (message_id) REFERENCES user_messages(id) ON DELETE CASCADE);";
-const CREATE_MONITORING_FLAGS: &str = "CREATE TABLE IF NOT EXISTS monitoring_flags ( flag_id BLOB PRIMARY KEY, child_member BLOB NOT NULL, group_id BLOB, message_id BLOB, sender_member BLOB, category TEXT NOT NULL DEFAULT '', score REAL NOT NULL DEFAULT 0, created_at INTEGER NOT NULL DEFAULT 0);";
 const CREATE_EVENTS: &str = "CREATE TABLE IF NOT EXISTS events ( event_id BLOB PRIMARY KEY, title TEXT NOT NULL DEFAULT '', notes TEXT NOT NULL DEFAULT '', location TEXT NOT NULL DEFAULT '', start_unix INTEGER NOT NULL DEFAULT 0, end_unix INTEGER NOT NULL DEFAULT 0, timezone TEXT NOT NULL DEFAULT '', all_day INTEGER NOT NULL DEFAULT 0, rrule TEXT NOT NULL DEFAULT '', created_by BLOB NOT NULL, created_at INTEGER NOT NULL DEFAULT 0, updated_at INTEGER NOT NULL DEFAULT 0, deleted INTEGER NOT NULL DEFAULT 0, envelope_digest BLOB NOT NULL, payload BLOB NOT NULL);";
 const CREATE_EVENTS_META: &str = "CREATE TABLE IF NOT EXISTS events_meta ( key TEXT PRIMARY KEY, value INTEGER NOT NULL);";
 const CREATE_IDX_EVENTS_START: &str = "CREATE INDEX IF NOT EXISTS idx_events_start ON events(start_unix);";
@@ -1794,7 +1793,6 @@ impl Store {
         self.games_init()?;
         self.photo_comments_init()?;
         self.house_announcements_init()?;
-        self.monitoring_flags_init()?;
         self.event_rsvps_init()?;
         self.chores_init()?;
         self.lobby_init()?;
@@ -6463,14 +6461,6 @@ impl Store {
 
     // -- monitoring reads (Brief S4) ------------------------------
 
-    /// Create the `monitoring_flags` table (Brief S3 schema,
-    /// content type 183) if missing. S3 and S4 merge together:
-    /// whichever lands first creates it, the other reads it.
-    pub fn monitoring_flags_init(&self) -> Result<()> {
-        self.conn.execute_batch(CREATE_MONITORING_FLAGS)?;
-        Ok(())
-    }
-
     /// Whether `child` belongs to `group_id` (a membership row,
     /// or participation in a stored message of the group).
     pub fn monitoring_child_in_conversation(
@@ -6697,7 +6687,7 @@ impl Store {
     ) -> Result<()> {
         self.monitoring_flags_init()?;
         self.conn.execute(
-            "INSERT INTO monitoring_flags (flag_id, child_member, group_id, message_id, sender_member, category, score, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+            "INSERT INTO monitoring_flags (flag_id, child_member, group_id, message_id, sender_member, category, score, created_at, envelope_id, envelope_digest, payload) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
             params![
                 flag_id,
                 &child_member[..],
@@ -6706,7 +6696,10 @@ impl Store {
                 sender_member.map(|k| &k[..]),
                 category,
                 score,
-                created_at as i64
+                created_at as i64,
+                0i64,
+                &b""[..],
+                &b""[..]
             ],
         )?;
         Ok(())
