@@ -1,11 +1,15 @@
 import { useCallback, useEffect, useState } from 'react'
 import {
   deleteEvent,
+  getEventRsvps,
   getEvents,
   getUsers,
   submitEvent,
+  submitEventRsvp,
+  type EventRsvp,
   type NodeEvent,
   type NodeUser,
+  type RsvpStatus,
 } from '../api'
 import { fromHex, shortHex } from '../utils/hex'
 import {
@@ -72,6 +76,10 @@ export default function Events({ identity }: Props) {
   const [enrolled, setEnrolled] = useState<boolean | null>(null)
   const [busyId, setBusyId] = useState('')
   const [rowStatus, setRowStatus] = useState<Record<string, string>>({})
+  const [rsvpsByEvent, setRsvpsByEvent] = useState<Record<string, EventRsvp[]>>({})
+  const [rsvpErrByEvent, setRsvpErrByEvent] = useState<Record<string, string>>({})
+  const [rsvpBusyId, setRsvpBusyId] = useState('')
+  const [rsvpStatus, setRsvpStatus] = useState<Record<string, string>>({})
 
   const [title, setTitle] = useState('')
   const [location, setLocation] = useState('')
@@ -84,18 +92,33 @@ export default function Events({ identity }: Props) {
   const [createStatus, setCreateStatus] = useState('')
   const [creating, setCreating] = useState(false)
 
+  const loadRsvps = useCallback(async (eventIdHex: string) => {
+    try {
+      const rsvps = await getEventRsvps(eventIdHex)
+      setRsvpsByEvent((s) => ({ ...s, [eventIdHex]: rsvps }))
+      setRsvpErrByEvent((s) => ({ ...s, [eventIdHex]: '' }))
+    } catch (e) {
+      setRsvpErrByEvent((s) => ({
+        ...s,
+        [eventIdHex]: e instanceof Error ? e.message : String(e),
+      }))
+    }
+  }, [])
+
   const load = useCallback(async () => {
     setListErr('')
     try {
       const now = Math.floor(Date.now() / 1000)
-      setEvents(await getEvents(now - DAY, now + 30 * DAY, showDeleted))
+      const list = await getEvents(now - DAY, now + 30 * DAY, showDeleted)
+      setEvents(list)
+      await Promise.all(list.map((ev) => loadRsvps(ev.event_id)))
     } catch (e) {
       setEvents([])
       setListErr(e instanceof Error ? e.message : String(e))
     } finally {
       setLoaded(true)
     }
-  }, [showDeleted])
+  }, [showDeleted, loadRsvps])
 
   useEffect(() => {
     if (identity) void load()
@@ -169,6 +192,26 @@ export default function Events({ identity }: Props) {
     }
   }
 
+  const doRsvp = async (ev: NodeEvent, response: RsvpStatus) => {
+    setRsvpBusyId(ev.event_id)
+    setRsvpStatus((s) => ({ ...s, [ev.event_id]: 'Signing and submitting RSVP…' }))
+    try {
+      const res = await submitEventRsvp(ev.event_id, response)
+      setRsvpStatus((s) => ({
+        ...s,
+        [ev.event_id]: `RSVP ${response}: ${JSON.stringify(res)}`,
+      }))
+      await loadRsvps(ev.event_id)
+    } catch (e) {
+      setRsvpStatus((s) => ({
+        ...s,
+        [ev.event_id]: `RSVP failed: ${e instanceof Error ? e.message : String(e)}`,
+      }))
+    } finally {
+      setRsvpBusyId('')
+    }
+  }
+
   const doDelete = async (ev: NodeEvent) => {
     setBusyId(ev.event_id)
     setRowStatus((s) => ({ ...s, [ev.event_id]: 'Signing tombstone…' }))
@@ -222,8 +265,8 @@ export default function Events({ identity }: Props) {
         </div>
         {enrolled === false && (
           <p className="status-line status-bad">
-            Listing works with the active identity, but creating or deleting needs the enrolled
-            member + device keys from the Enroll tab.
+            Listing works with the active identity, but creating, deleting or RSVPing needs the
+            enrolled member + device keys from the Enroll tab.
           </p>
         )}
         {listErr && <p className="status-line status-bad">{listErr}</p>}
@@ -245,6 +288,54 @@ export default function Events({ identity }: Props) {
             <div className="meta">
               by {nameOf(ev.created_by)} · id {shortHex(ev.event_id)} · updated{' '}
               {new Date(ev.updated_at * 1000).toLocaleString()}
+            </div>
+            <div>
+              <div className="meta">
+                RSVPs (GET /events/rsvps)
+                {(() => {
+                  const own = (rsvpsByEvent[ev.event_id] || []).find(
+                    (r) => r.member_pubkey.toLowerCase() === identity.toLowerCase(),
+                  )
+                  return own ? ` · your response: ${own.status}` : ' · you have not responded'}
+                )()}
+              </div>
+              {rsvpErrByEvent[ev.event_id] && (
+                <p className="status-line status-bad">{rsvpErrByEvent[ev.event_id]}</p>
+              )}
+              {(rsvpsByEvent[ev.event_id] || []).map((r) => (
+                <div key={r.member_pubkey} className="meta">
+                  {nameOf(r.member_pubkey)}
+                  {r.member_pubkey.toLowerCase() === identity.toLowerCase() ? ' (you)' : ''} —{' '}
+                  {r.status} · {new Date(r.updated_at * 1000).toLocaleString()}
+                </div>
+              ))}
+              {rsvpsByEvent[ev.event_id] && rsvpsByEvent[ev.event_id].length === 0 && (
+                <div className="meta">No RSVPs yet.</div>
+              )}
+              {!ev.deleted && (
+                <div className="row">
+                  <button onClick={() => void doRsvp(ev, 'yes')} disabled={rsvpBusyId === ev.event_id}>
+                    Yes
+                  </button>
+                  <button
+                    className="secondary"
+                    onClick={() => void doRsvp(ev, 'no')}
+                    disabled={rsvpBusyId === ev.event_id}
+                  >
+                    No
+                  </button>
+                  <button
+                    className="secondary"
+                    onClick={() => void loadRsvps(ev.event_id)}
+                    disabled={rsvpBusyId === ev.event_id}
+                  >
+                    Refresh RSVPs
+                  </button>
+                  {rsvpStatus[ev.event_id] && (
+                    <span className="status-line">{rsvpStatus[ev.event_id]}</span>
+                  )}
+                </div>
+              )}
             </div>
             {!ev.deleted && (
               <div className="row">

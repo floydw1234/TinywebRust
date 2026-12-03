@@ -23,6 +23,7 @@ import {
   type TinyMessage,
 } from './utils/protobuf'
 import { buildPhotoCommentEnvelope } from './utils/photoComments'
+import { buildEventRsvpEnvelope, type RsvpStatus } from './utils/rsvp'
 import { buildLibraryBlobEnvelope } from './utils/watch'
 import keyStore from './utils/keystore'
 import {
@@ -234,8 +235,13 @@ export interface NodeUser {
   age?: number
 }
 
+/** Raw GET /users — status + body, never throws on HTTP errors. */
+export async function getUsersRaw(): Promise<ApiResult> {
+  return rawFetch('GET', '/users', { signed: true })
+}
+
 export async function getUsers(): Promise<NodeUser[]> {
-  const r = await rawFetch('GET', '/users', { signed: true })
+  const r = await getUsersRaw()
   throwIfError(r, 'Failed to get users')
   return (r.json?.users || []) as NodeUser[]
 }
@@ -577,6 +583,59 @@ export async function updateEvent(eventIdHex: string, envelopeBytes: Uint8Array)
   return r.json ?? r.text
 }
 
+export type { RsvpStatus }
+
+export interface EventRsvp {
+  event: string // hex, 16 bytes
+  status: RsvpStatus
+  member_pubkey: string // hex member pubkey
+  device_pubkey: string // hex device pubkey
+  updated_at: number
+}
+
+/** Raw GET /events/rsvps?event=... — status + body, never throws on HTTP errors. */
+export async function getEventRsvpsRaw(eventIdHex: string): Promise<ApiResult> {
+  return rawFetch('GET', `/events/rsvps?event=${encodeURIComponent(eventIdHex)}`, {
+    signed: true,
+  })
+}
+
+/**
+ * GET /events/rsvps?event=<hex> — latest RSVP per member for one
+ * event (rust/src/api.rs `handle_event_rsvps`). Any enrolled
+ * member may read; members with no RSVP are omitted. The reply
+ * is `{rsvps: [{event, status, member_pubkey, device_pubkey,
+ * updated_at}], count}`.
+ */
+export async function getEventRsvps(eventIdHex: string): Promise<EventRsvp[]> {
+  const r = await getEventRsvpsRaw(eventIdHex)
+  throwIfError(r, 'Failed to list event RSVPs')
+  return (r.json?.rsvps || []) as EventRsvp[]
+}
+
+/** Raw RSVP submit: build the type-180 envelope (utils/rsvp.ts) and submit it. */
+export async function submitEventRsvpRaw(
+  eventIdHex: string,
+  response: RsvpStatus,
+): Promise<ApiResult> {
+  const envelope = await buildEventRsvpEnvelope(eventIdHex, response)
+  return submitContentRaw(envelope)
+}
+
+/**
+ * Submit an RSVP (type 180 via POST /content/submit,
+ * rust/src/rsvp.rs). Responses are yes/no only. Throws with the
+ * server's reason verbatim.
+ */
+export async function submitEventRsvp(
+  eventIdHex: string,
+  response: RsvpStatus,
+): Promise<unknown> {
+  const r = await submitEventRsvpRaw(eventIdHex, response)
+  throwIfError(r, 'Failed to submit event RSVP')
+  return r.json ?? r.text
+}
+
 /** DELETE /events/:id — the body carries the signed tombstone envelope. */
 export async function deleteEvent(eventIdHex: string, envelopeBytes: Uint8Array): Promise<unknown> {
   const r = await rawFetch('DELETE', `/events/${eventIdHex}`, {
@@ -804,6 +863,124 @@ export async function postHouseholdConfig(enabledApps: string[]): Promise<Househ
   return {
     enabled_apps: Array.isArray(r.json?.enabled_apps) ? (r.json.enabled_apps as string[]) : null,
   }
+}
+
+// ---- Family roles & member removal ----
+
+/**
+ * Flat household roles (rust/src/store.rs `HouseholdMemberRole`,
+ * rust/src/api.rs `handle_family_roles_*`): `founder` |
+ * `super_user` | `user` | `fledgling`. Founder is never
+ * assignable — exactly one founder per household, and the
+ * founder's role is immutable.
+ */
+export type HouseholdRole = 'founder' | 'super_user' | 'user' | 'fledgling'
+
+/** Roles the picker may offer: every role except founder. */
+export type AssignableRole = Exclude<HouseholdRole, 'founder'>
+
+export interface FamilyRoleMember {
+  member_pubkey: string // hex member pubkey
+  role: HouseholdRole
+  /** Only present (hex or null) when role is `fledgling`. */
+  fledgling_sponsor_member_pubkey?: string | null
+}
+
+export interface FamilyRemovalResult {
+  status: 'removed' | 'already_removed'
+  member_pubkey: string
+  removed_at: number
+  removed_by: string
+}
+
+/** Raw GET /family/roles — status + body, never throws on HTTP errors. */
+export async function getFamilyRolesRaw(): Promise<ApiResult> {
+  return rawFetch('GET', '/family/roles', { signed: true })
+}
+
+/**
+ * GET /family/roles — every active member's assigned role
+ * (`{members: [{member_pubkey, role, fledgling_sponsor_member_pubkey?}]}`;
+ * the sponsor field appears only for fledglings). Any enrolled
+ * member may read; removed members disappear from the roster.
+ */
+export async function getFamilyRoles(): Promise<FamilyRoleMember[]> {
+  const r = await getFamilyRolesRaw()
+  throwIfError(r, 'Failed to get family roles')
+  return (r.json?.members || []) as FamilyRoleMember[]
+}
+
+/**
+ * Raw POST /family/roles — status + body, never throws on HTTP
+ * errors. Body is `{member_pubkey, role}`, plus
+ * `fledgling_sponsor_member_pubkey` when (and only when) the
+ * role is `fledgling`; the sponsor must be enrolled.
+ */
+export async function setFamilyRoleRaw(
+  memberHex: string,
+  role: AssignableRole,
+  fledglingSponsorMemberHex?: string,
+): Promise<ApiResult> {
+  const body: Record<string, string> = { member_pubkey: memberHex, role }
+  if (role === 'fledgling' && fledglingSponsorMemberHex) {
+    body.fledgling_sponsor_member_pubkey = fledglingSponsorMemberHex
+  }
+  return rawFetch('POST', '/family/roles', {
+    signed: true,
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(body),
+  })
+}
+
+/**
+ * POST /family/roles — change a member's role (signed
+ * TWREQUEST). Founder may set any assignable role on anyone but
+ * themselves; a super user may set only `user`/`fledgling` and
+ * only on non-admins (never grant `super_user`); `user` and
+ * `fledgling` actors may set none. `founder` is refused 403
+ * "Cannot assign founder role", self-changes 403, and a
+ * fledgling assignment without an enrolled sponsor is refused
+ * by the node — all surfaced verbatim. Returns the node's
+ * `{member_pubkey, role, fledgling_sponsor_member_pubkey?}`.
+ */
+export async function setFamilyRole(
+  memberHex: string,
+  role: AssignableRole,
+  fledglingSponsorMemberHex?: string,
+): Promise<FamilyRoleMember> {
+  const r = await setFamilyRoleRaw(memberHex, role, fledglingSponsorMemberHex)
+  throwIfError(r, 'Failed to set family role')
+  return r.json as FamilyRoleMember
+}
+
+/** Raw POST /family/remove — status + body, never throws on HTTP errors. */
+export async function removeFamilyMemberRaw(memberHex: string): Promise<ApiResult> {
+  return rawFetch('POST', '/family/remove', {
+    signed: true,
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ member_pubkey: memberHex }),
+  })
+}
+
+/**
+ * POST /family/remove — remove a household member; body is
+ * exactly `{member_pubkey}`. The founder removes anyone except
+ * themselves; a super user removes fledglings only; `user` and
+ * `fledgling` remove nobody. Self-removal is refused 403. The
+ * member is tombstoned (is_active = 0, removed_at/removed_by),
+ * their devices are revoked and node trust dropped, they are
+ * deleted from conversation members, groups they created are
+ * archived (and affected group sessions rotated), and they
+ * disappear from /users and /family/roles; records they already
+ * sent stay readable, and removing a fledgling's sponsor does
+ * not remove the fledgling. A repeat removal answers 200
+ * `already_removed`. Returns `{status, member_pubkey,
+ * removed_at, removed_by}`.
+ */
+export async function removeFamilyMember(memberHex: string): Promise<FamilyRemovalResult> {
+  const r = await removeFamilyMemberRaw(memberHex)
+  throwIfError(r, 'Failed to remove family member')
+  return r.json as FamilyRemovalResult
 }
 
 // ---- Watch library (SETUP_API.md) ----
