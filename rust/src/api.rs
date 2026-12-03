@@ -9074,8 +9074,10 @@ fn monitoring_message_json(record: &crate::store::MonitoringMessageRecord) -> se
     let group_id: Vec<u8> = header.map(|h| h.group_id.clone()).unwrap_or_default();
     let timestamp = header.map(|h| h.timestamp).unwrap_or(0);
     let version = header.map(|h| h.version).unwrap_or(0);
+    let message_id = crate::store::message_store_compute_digest(msg);
     json!({
         "id": record.id,
+        "message_id": hex_encode(&message_id),
         "group_id": if group_id.is_empty() { serde_json::Value::Null } else { json!(hex_encode(&group_id)) },
         "sender_member_pubkey": hex_encode(&sender_member),
         "sender_device_pubkey": if msg.session_id.is_empty() { serde_json::Value::Null } else { json!(hex_encode(&msg.ephemeral_pubkey)) },
@@ -18224,6 +18226,104 @@ mod tests {
         assert_eq!(flags[0]["category"], "test_category");
         assert!((flags[0]["score"].as_f64().unwrap() - 0.87).abs() < 1e-9);
         assert_eq!(flags[0]["created_at"], now + 5);
+    }
+
+    /// Brief S4b: the 32-byte digest a flag points at appears as
+    /// `message_id` on the thread/messages record for that message.
+    #[test]
+    fn monitoring_message_id_matches_flag_on_thread_and_messages() {
+        use crate::store::VisibilityLevel;
+        let state = empty_state();
+        let founder = group_test_member(&state, "Founder");
+        let kid = group_test_member(&state, "Kid");
+        let alice = group_test_member(&state, "Alice");
+        let bob = group_test_member(&state, "Bob");
+        let now = now_epoch();
+        let group: [u8; 16] = [0x6A; 16];
+        {
+            let store = state.store.lock().unwrap();
+            store.monitoring_set(true, &founder.member_pk, now).unwrap();
+            store.visibility_set(&kid.member_pk, VisibilityLevel::Full, true, &founder.member_pk, now).unwrap();
+            store.group_create(&group, "friends", &alice.member_pk, now).unwrap();
+            for m in [&alice, &bob, &kid] {
+                store.conversation_member_add(&group, &m.member_pk, now).unwrap();
+            }
+        }
+        let group_session: [u8; 16] = {
+            let store = state.store.lock().unwrap();
+            let started = crate::sessions::start_session(&store, &alice.ks, "phone", &group, now_epoch()).unwrap();
+            assert!(started.distribution.full_parents.contains(&founder.member_pk));
+            for recipient in [&bob, &kid, &founder] {
+                let envelope = started.shares.iter().find(|e| {
+                    e.header.as_ref().unwrap().recipients_pubkey == vec![recipient.device_pk.to_vec()]
+                }).expect("share for recipient");
+                crate::sessions::accept_share(&store, envelope, &recipient.ks, "phone", now_epoch()).unwrap();
+            }
+            started.session_id
+        };
+        let send = |session: &[u8; 16], text: &str| {
+            let msg = encrypt_group_msg(&state, &alice, session, &group, &[&alice, &bob, &kid], text);
+            assert_eq!(submit(&state, &alice, &msg).status, 202, "submit {text}");
+            msg
+        };
+        let sent1 = send(&group_session, "flagged group note");
+        let sent2 = send(&group_session, "other group note");
+        // The flag's 32-byte id, computed the way the scanner does.
+        let expected_digest = crate::store::message_store_compute_digest(&sent1);
+        let expected_hex = hex_encode(&expected_digest);
+        assert_eq!(expected_hex.len(), 64);
+        assert!(expected_hex.chars().all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase()));
+        assert_ne!(expected_hex, hex_encode(&crate::store::message_store_compute_digest(&sent2)));
+        {
+            let store = state.store.lock().unwrap();
+            store.monitoring_flags_init().unwrap();
+            store.connection().execute(
+                "INSERT INTO monitoring_flags (flag_id, child_member, group_id, message_id, sender_member, category, score, created_at, envelope_id, envelope_digest, payload) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 0, ?9, ?10)",
+                rusqlite::params![
+                    crate::scanner::flag_id_for(&expected_digest, &kid.member_pk, "test_category"),
+                    &kid.member_pk[..],
+                    &group[..],
+                    &expected_digest[..],
+                    &alice.member_pk[..],
+                    "test_category",
+                    0.87f64,
+                    (now + 5) as i64,
+                    &b""[..],
+                    &b""[..]
+                ],
+            ).unwrap();
+        }
+        let get_json = |actor: &GroupTestMember, path: &str, query: &str| -> (u16, serde_json::Value) {
+            let r = handle_request(&state, &signed_get(actor, path, query));
+            let v: serde_json::Value = serde_json::from_slice(&r.body).unwrap_or(serde_json::Value::Null);
+            (r.status, v)
+        };
+        let kid_hex = hex_encode(&kid.member_pk);
+        // Read the flag back: its message_id is the hex digest.
+        let (status, v) = get_json(&founder, "/monitoring/flags", &format!("member={kid_hex}"));
+        assert_eq!(status, 200, "{v}");
+        let flags = v["flags"].as_array().unwrap();
+        assert_eq!(flags.len(), 1, "{v}");
+        let flag_message_id = flags[0]["message_id"].as_str().unwrap().to_string();
+        assert_eq!(flag_message_id, expected_hex);
+        // Thread: exactly one record carries the flag's message_id,
+        // and it is the record for the seeded (first) message.
+        let (status, v) = get_json(&founder, "/monitoring/thread", &format!("member={kid_hex}&group={}", hex_encode(&group)));
+        assert_eq!(status, 200, "{v}");
+        let msgs = v["messages"].as_array().unwrap();
+        assert_eq!(msgs.len(), 2, "{v}");
+        let matches: Vec<&serde_json::Value> = msgs.iter().filter(|m| m["message_id"] == flag_message_id).collect();
+        assert_eq!(matches.len(), 1, "{v}");
+        assert_eq!(matches[0]["id"], msgs[0]["id"]);
+        assert_eq!(matches[0]["envelope"]["payload_ciphertext"], hex_encode(&sent1.payload_ciphertext));
+        // Recent messages: the same record carries the same id.
+        let (status, v) = get_json(&founder, "/monitoring/messages", &format!("member={kid_hex}"));
+        assert_eq!(status, 200, "{v}");
+        let recent = v["messages"].as_array().unwrap();
+        assert_eq!(recent.len(), 2, "{v}");
+        let recent_matches: Vec<&serde_json::Value> = recent.iter().filter(|m| m["message_id"] == flag_message_id).collect();
+        assert_eq!(recent_matches.len(), 1, "{v}");
+        assert_eq!(recent_matches[0]["id"], matches[0]["id"]);
     }
 
     #[test]
