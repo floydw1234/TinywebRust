@@ -535,11 +535,6 @@ function messageFromDecoded(m: any): TinyMessage {
   }
 }
 
-export function deserializeMessage(bytes: Uint8Array): TinyMessage {
-  const t = types()
-  return messageFromDecoded(t.Message.decode(bytes))
-}
-
 export function deserializeMessageList(bytes: Uint8Array): TinyMessage[] {
   const t = types()
   const list = t.MessageList.decode(bytes) as unknown as { messages?: unknown[] }
@@ -710,20 +705,6 @@ export function serializeDeviceCertificate(cert: DeviceCertificateData): Uint8Ar
   const err = t.DeviceCertificate.verify(proto)
   if (err) throw new Error(`Invalid DeviceCertificate: ${err}`)
   return new Uint8Array(t.DeviceCertificate.encode(t.DeviceCertificate.create(proto)).finish())
-}
-
-export function deserializeDeviceCertificate(bytes: Uint8Array): DeviceCertificateData {
-  const t = types()
-  // eslint-disable-next-line @typescript-eslint/no-explicit-any
-  const c = t.DeviceCertificate.decode(bytes) as any
-  return {
-    memberPubkey: asBytes(c.member_pubkey),
-    devicePubkey: asBytes(c.device_pubkey),
-    label: c.label || '',
-    issuedAt: Number(c.issued_at || 0),
-    expiresAt: Number(c.expires_at || 0),
-    signature: asBytes(c.signature),
-  }
 }
 
 // ---- GroupMessage (content.proto; group chat plaintext, Phase B4) ----
@@ -969,30 +950,6 @@ export function serializeCalendarEvent(ev: CalendarEventData): Uint8Array {
   const err = t.CalendarEvent.verify(proto)
   if (err) throw new Error(`Invalid CalendarEvent: ${err}`)
   return new Uint8Array(t.CalendarEvent.encode(t.CalendarEvent.create(proto)).finish())
-}
-
-export function deserializeCalendarEvent(bytes: Uint8Array): CalendarEventData {
-  const t = types()
-  // eslint-disable-next-line @typescript-eslint/no-explicit-any
-  const e = t.CalendarEvent.decode(bytes) as any
-  return {
-    eventId: asBytes(e.event_id),
-    title: e.title || '',
-    notes: e.notes || '',
-    location: e.location || '',
-    startUnix: Number(e.start_unix || 0),
-    endUnix: Number(e.end_unix || 0),
-    timezone: e.timezone || '',
-    allDay: !!e.all_day,
-    rrule: e.rrule || '',
-    createdBy: asBytes(e.created_by),
-    actorMemberPubkey: asBytes(e.actor_member_pubkey),
-    actorDevicePubkey: asBytes(e.actor_device_pubkey),
-    createdAt: Number(e.created_at || 0),
-    updatedAt: Number(e.updated_at || 0),
-    deleted: !!e.deleted,
-    signature: asBytes(e.signature),
-  }
 }
 
 // ---- Watch library (content.proto; SETUP_API.md Watch + blobs) ----

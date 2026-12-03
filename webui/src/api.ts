@@ -693,17 +693,6 @@ export async function submitEvent(envelopeBytes: Uint8Array): Promise<unknown> {
   return r.json ?? r.text
 }
 
-/** PUT /events/:id — issue a new version of one event. */
-export async function updateEvent(eventIdHex: string, envelopeBytes: Uint8Array): Promise<unknown> {
-  const r = await rawFetch('PUT', `/events/${eventIdHex}`, {
-    signed: true,
-    headers: { 'Content-Type': 'application/x-protobuf' },
-    body: envelopeBytes as BodyInit,
-  })
-  throwIfError(r, 'Failed to update event')
-  return r.json ?? r.text
-}
-
 export type { RsvpStatus }
 
 export interface EventRsvp {
@@ -1304,22 +1293,9 @@ export async function uploadBlob(
 
 // ---- Backup keys (BK1) ----
 
-export interface BackupKeyResponse {
-  member_pubkey: string
-  backup_pubkey: string | null
-  set_by: string | null
-  updated_at: number | null
-}
-
 /** Raw GET /members/backup-key?member=... — status + body, never throws on HTTP errors. */
 export async function getBackupKeyRaw(memberHex: string): Promise<ApiResult> {
   return rawFetch('GET', `/members/backup-key?member=${encodeURIComponent(memberHex)}`, { signed: true })
-}
-
-export async function getBackupKey(memberHex: string): Promise<BackupKeyResponse> {
-  const r = await getBackupKeyRaw(memberHex)
-  throwIfError(r, 'Failed to get backup key')
-  return r.json as BackupKeyResponse
 }
 
 /** Raw POST /members/backup-key — signed by the member key. */
@@ -1335,16 +1311,6 @@ export async function registerBackupKeyRaw(
   })
 }
 
-export async function registerBackupKey(
-  backupPubkeyHex: string,
-  timestamp: number,
-  signatureHex: string,
-): Promise<BackupKeyResponse> {
-  const r = await registerBackupKeyRaw(backupPubkeyHex, timestamp, signatureHex)
-  throwIfError(r, 'Failed to register backup key')
-  return r.json as BackupKeyResponse
-}
-
 /** Raw DELETE /members/backup-key — self-clear, empty JSON body. */
 export async function deleteBackupKeyRaw(): Promise<ApiResult> {
   return rawFetch('DELETE', '/members/backup-key', {
@@ -1352,12 +1318,6 @@ export async function deleteBackupKeyRaw(): Promise<ApiResult> {
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({}),
   })
-}
-
-export async function deleteBackupKey(): Promise<{ status: string; member_pubkey: string; updated_at: number }> {
-  const r = await deleteBackupKeyRaw()
-  throwIfError(r, 'Failed to delete backup key')
-  return r.json as { status: string; member_pubkey: string; updated_at: number }
 }
 
 export interface BackupApproveBody {
@@ -1376,35 +1336,15 @@ export async function backupApproveRaw(bodyObject: BackupApproveBody): Promise<A
   })
 }
 
-export async function backupApprove(
-  bodyObject: BackupApproveBody,
-): Promise<{ status: string; member_pubkey: string; device_pubkey: string; approver: string }> {
-  const r = await backupApproveRaw(bodyObject)
-  throwIfError(r, 'Backup approve failed')
-  return r.json as { status: string; member_pubkey: string; device_pubkey: string; approver: string }
-}
-
 /** Raw GET /devices?member=... — signed; the member themself may list. */
 export async function getDevicesRaw(memberHex: string): Promise<ApiResult> {
   return rawFetch('GET', `/devices?member=${encodeURIComponent(memberHex)}`, { signed: true })
-}
-
-export async function getDevices(memberHex: string): Promise<{ member: string; devices: unknown[] }> {
-  const r = await getDevicesRaw(memberHex)
-  throwIfError(r, 'Failed to get devices')
-  return r.json as { member: string; devices: unknown[] }
 }
 
 // ---- Monitoring (S4 + S1/S1b) ----
 
 export async function getMonitoringConversationsRaw(memberHex: string): Promise<ApiResult> {
   return rawFetch('GET', `/monitoring/conversations?member=${encodeURIComponent(memberHex)}`, { signed: true })
-}
-
-export async function getMonitoringConversations(memberHex: string): Promise<unknown> {
-  const r = await getMonitoringConversationsRaw(memberHex)
-  throwIfError(r, 'Failed to get monitoring conversations')
-  return r.json ?? r.text
 }
 
 export async function getMonitoringThreadRaw(
@@ -1419,103 +1359,32 @@ export async function getMonitoringThreadRaw(
   return rawFetch('GET', `/monitoring/thread?${params.toString()}`, { signed: true })
 }
 
-export async function getMonitoringThread(
-  memberHex: string,
-  groupHex: string,
-  limit?: number,
-  before?: number | string,
-): Promise<unknown> {
-  const r = await getMonitoringThreadRaw(memberHex, groupHex, limit, before)
-  throwIfError(r, 'Failed to get monitoring thread')
-  return r.json ?? r.text
-}
-
 export async function getMonitoringMessagesRaw(memberHex: string, limit?: number): Promise<ApiResult> {
   const params = new URLSearchParams({ member: memberHex })
   if (limit != null) params.set('limit', String(limit))
   return rawFetch('GET', `/monitoring/messages?${params.toString()}`, { signed: true })
 }
 
-export async function getMonitoringMessages(memberHex: string, limit?: number): Promise<unknown> {
-  const r = await getMonitoringMessagesRaw(memberHex, limit)
-  throwIfError(r, 'Failed to get monitoring messages')
-  return r.json ?? r.text
-}
-
 export async function getMonitoringFlagsRaw(memberHex: string): Promise<ApiResult> {
   return rawFetch('GET', `/monitoring/flags?member=${encodeURIComponent(memberHex)}`, { signed: true })
-}
-
-export async function getMonitoringFlags(memberHex: string): Promise<unknown> {
-  const r = await getMonitoringFlagsRaw(memberHex)
-  throwIfError(r, 'Failed to get monitoring flags')
-  return r.json ?? r.text
-}
-
-export interface BoxCapability {
-  key_holder: boolean
-  reader_pubkey?: string
 }
 
 export async function getBoxCapabilitiesRaw(): Promise<ApiResult> {
   return rawFetch('GET', '/family/box-capabilities', { signed: true })
 }
 
-export async function getBoxCapabilities(): Promise<Record<string, BoxCapability>> {
-  const r = await getBoxCapabilitiesRaw()
-  throwIfError(r, 'Failed to get box capabilities')
-  return r.json as Record<string, BoxCapability>
-}
-
-export interface FamilyMonitoring {
-  enabled: boolean
-  set_by: string | null
-  updated_at: number | null
-}
-
 export async function getFamilyMonitoringRaw(): Promise<ApiResult> {
   return rawFetch('GET', '/family/monitoring', { signed: true })
 }
 
-export async function getFamilyMonitoring(): Promise<FamilyMonitoring> {
-  const r = await getFamilyMonitoringRaw()
-  throwIfError(r, 'Failed to get family monitoring')
-  return r.json as FamilyMonitoring
-}
-
 export type VisibilityLevel = 'none' | 'recipients_and_times' | 'full'
-
-export interface VisibilityRow {
-  member_pubkey: string
-  level: VisibilityLevel | string
-  monitored: boolean
-  effective_level?: string
-  set_by?: string | null
-  updated_at?: number | null
-  monitoring_enabled?: boolean
-}
 
 export async function getVisibilityListRaw(): Promise<ApiResult> {
   return rawFetch('GET', '/family/visibility', { signed: true })
 }
 
-export async function getVisibilityList(): Promise<{
-  visibility: VisibilityRow[]
-  monitoring_enabled: boolean
-}> {
-  const r = await getVisibilityListRaw()
-  throwIfError(r, 'Failed to get visibility list')
-  return r.json as { visibility: VisibilityRow[]; monitoring_enabled: boolean }
-}
-
 export async function getVisibilityForRaw(memberHex: string): Promise<ApiResult> {
   return rawFetch('GET', `/family/visibility?member=${encodeURIComponent(memberHex)}`, { signed: true })
-}
-
-export async function getVisibilityFor(memberHex: string): Promise<VisibilityRow> {
-  const r = await getVisibilityForRaw(memberHex)
-  throwIfError(r, 'Failed to get visibility')
-  return r.json as VisibilityRow
 }
 
 export async function putVisibilityRaw(
@@ -1533,16 +1402,6 @@ export async function putVisibilityRaw(
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify(body),
   })
-}
-
-export async function putVisibility(
-  memberHex: string,
-  level: VisibilityLevel,
-  monitored?: boolean,
-): Promise<{ member_pubkey: string; level: string; monitored: boolean }> {
-  const r = await putVisibilityRaw(memberHex, level, monitored)
-  throwIfError(r, 'Failed to set visibility')
-  return r.json as { member_pubkey: string; level: string; monitored: boolean }
 }
 
 // ---- House: announcements (179) + chores (181/182, W1) ----
