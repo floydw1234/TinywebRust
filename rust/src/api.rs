@@ -1119,6 +1119,10 @@ pub struct ApiState {
     /// Box auto-scanner (Brief S3): freshly stored messages are
     /// scanned for monitored kids; `None` disables scanning.
     pub scanner: Option<Arc<crate::scanner::BoxScanner>>,
+    /// LIGHT posture for this box's dataset: no box-share reading
+    /// keys are held, so box shares are refused at submit even if
+    /// a scanner is attached.
+    pub dataset_light: bool,
     /// Short-lived replay cache for TWREQUEST-authenticated HTTP.
     pub request_replay_cache: Arc<RequestReplayCache>,
     /// Short-lived replay cache for node-authenticated sync HTTP.
@@ -1150,6 +1154,7 @@ impl ApiState {
             node_pubkey: None,
             reader_pubkey: None,
             scanner: None,
+            dataset_light: false,
             request_replay_cache: Arc::new(RequestReplayCache::new()),
             node_auth_replay_cache: Arc::new(crate::sync::NodeAuthReplayCache::new()),
             enroll_begin_throttle: Arc::new(EnrollBeginThrottle::new()),
@@ -1178,6 +1183,7 @@ impl ApiState {
             node_pubkey: None,
             reader_pubkey: None,
             scanner: None,
+            dataset_light: false,
             request_replay_cache: Arc::new(RequestReplayCache::new()),
             node_auth_replay_cache: Arc::new(crate::sync::NodeAuthReplayCache::new()),
             enroll_begin_throttle: Arc::new(EnrollBeginThrottle::new()),
@@ -1205,6 +1211,12 @@ impl ApiState {
         reader_pubkey: Option<[u8; PUBKEY_SIZE]>,
     ) -> Self {
         self.reader_pubkey = reader_pubkey;
+        self
+    }
+
+    /// [`ApiState::new`] with the LIGHT dataset posture.
+    pub fn with_dataset_light(mut self, light: bool) -> Self {
+        self.dataset_light = light;
         self
     }
 
@@ -5164,6 +5176,18 @@ fn handle_content_submit(state: &ApiState, request: &Request) -> Response {
                 };
                 let mut box_verified = false;
                 if is_box_share {
+                    // LIGHT posture refuses box shares outright:
+                    // posture, not scanner presence, is the gate.
+                    if state.dataset_light {
+                        content_reject(
+                            "submit share",
+                            "box share refused: this box runs light for this dataset (no reading keys held)",
+                        );
+                        return Response::json_error(
+                            403,
+                            "Group key share rejected: this box runs light for this dataset and does not accept box shares",
+                        );
+                    }
                     let (rm, _rd) = recipient_keys.unwrap();
                     match state.scanner.as_ref() {
                         None => {
@@ -15269,6 +15293,107 @@ mod tests {
             GroupMessage::decode(plaintext.as_slice()).unwrap().text,
             "box read this"
         );
+    }
+
+    #[test]
+    fn light_refuses_box_share_with_and_without_scanner() {
+        // With the scanner attached (the armed fixture has one):
+        // posture, not scanner presence, is the gate.
+        let (state, _founder, kid, reader_pk, _node_pk) = box_share_state(Some(true));
+        let state = state.with_dataset_light(true);
+        let group_id = [0x6Au8; 16];
+        let session_id = [0x5Bu8; 16];
+        let envelope = box_share_for(&state, &kid, &reader_pk, &group_id, &session_id, &[0x42u8; 32]);
+        let resp = submit_content(&state, &kid, &envelope);
+        assert_eq!(resp.status, 403, "light+scanner: {}", String::from_utf8_lossy(&resp.body));
+        assert!(
+            String::from_utf8_lossy(&resp.body)
+                .contains("this box runs light for this dataset"),
+            "light rejection body: {}",
+            String::from_utf8_lossy(&resp.body)
+        );
+        {
+            let store = state.store.lock().unwrap();
+            assert!(
+                store.session_get(&session_id, &reader_pk).unwrap().is_none(),
+                "light box must hold no reader session state"
+            );
+        }
+        // Without a scanner attached the refusal is the same
+        // light rejection, not the no-scanner one.
+        let (state, _founder, kid, reader_pk, _node_pk) = box_share_state(Some(true));
+        let mut state = state;
+        state.scanner = None;
+        let state = state.with_dataset_light(true);
+        let session_id = [0x5Cu8; 16];
+        let envelope = box_share_for(&state, &kid, &reader_pk, &group_id, &session_id, &[0x42u8; 32]);
+        let resp = submit_content(&state, &kid, &envelope);
+        assert_eq!(resp.status, 403, "light no-scanner: {}", String::from_utf8_lossy(&resp.body));
+        assert!(
+            String::from_utf8_lossy(&resp.body)
+                .contains("this box runs light for this dataset"),
+            "light rejection body: {}",
+            String::from_utf8_lossy(&resp.body)
+        );
+        {
+            let store = state.store.lock().unwrap();
+            assert!(store.session_get(&session_id, &reader_pk).unwrap().is_none());
+        }
+    }
+
+    #[test]
+    fn light_never_scans_but_stores_message() {
+        // Armed monitored kid at Full (box_share_state arms
+        // monitoring + Full and seeds the kid's own session via
+        // box_share_for); the submitted text flags on a full box.
+        let (state, _founder, kid, reader_pk, _node_pk) = box_share_state(Some(true));
+        let group_id = [0x6Au8; 16];
+        let session_id = [0x5Du8; 16];
+        let _share = box_share_for(&state, &kid, &reader_pk, &group_id, &session_id, &[0x42u8; 32]);
+        {
+            let store = state.store.lock().unwrap();
+            store.group_create(&group_id, "friends", &kid.member_pk, now_epoch()).unwrap();
+            store.conversation_member_add(&group_id, &kid.member_pk, now_epoch()).unwrap();
+        }
+        let mut state = state;
+        state.scanner = None;
+        let state = state.with_dataset_light(true);
+        assert!(state.scanner.is_none());
+        assert!(state.dataset_light);
+        let msg = encrypt_group_msg(
+            &state,
+            &kid,
+            &session_id,
+            &group_id,
+            &[&kid],
+            "this is fucking shit, damn it",
+        );
+        let resp = submit(&state, &kid, &msg);
+        assert_eq!(resp.status, 202, "submit: {}", String::from_utf8_lossy(&resp.body));
+        // Stored, and never scanned: no flags.
+        assert_eq!(fetch_recent(&state, &kid).len(), 1);
+        let store = state.store.lock().unwrap();
+        assert!(
+            store
+                .monitoring_flags_list(Some(&kid.member_pk), 10)
+                .unwrap()
+                .is_empty(),
+            "light box must create no monitoring flags"
+        );
+    }
+
+    #[test]
+    fn light_still_rejects_tampered_share() {
+        let (state, _founder, kid, reader_pk, _node_pk) = box_share_state(Some(true));
+        let state = state.with_dataset_light(true);
+        let group_id = [0x6Au8; 16];
+        let envelope = box_share_for(&state, &kid, &reader_pk, &group_id, &[0x5Eu8; 16], &[0x42u8; 32]);
+        // Signature stripped: envelope validation rejects before
+        // any posture handling; posture must not weaken it.
+        let mut tampered = envelope.clone();
+        tampered.signature = vec![0u8; 64];
+        let resp = submit_content(&state, &kid, &tampered);
+        assert_eq!(resp.status, 400, "tampered: {}", String::from_utf8_lossy(&resp.body));
     }
 
     #[test]

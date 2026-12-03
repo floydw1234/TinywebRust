@@ -95,6 +95,10 @@ pub struct NodeConfig {
     /// Box classifier / auto-scan switch (`TINYWEB_CLASSIFIER`);
     /// `false` skips scanner construction entirely (no ONNX init).
     pub classifier_enabled: bool,
+    /// Datasets (founder member pubkeys, lowercase hex) this box
+    /// serves LIGHT (`TINYWEB_LIGHT_DATASETS`): no box-share
+    /// reading keys held and no classification for them.
+    pub light_datasets: Vec<String>,
 }
 
 impl Default for NodeConfig {
@@ -118,6 +122,7 @@ impl Default for NodeConfig {
             wake_url: push::DEFAULT_WAKE_URL.to_string(),
             wake_secret: None,
             classifier_enabled: true,
+            light_datasets: Vec::new(),
         }
     }
 }
@@ -161,6 +166,46 @@ impl NodeConfig {
 /// Pure parse of the `TINYWEB_CLASSIFIER` value: `off`, `0`,
 /// and `false` (ASCII case-insensitive, trimmed) disable the
 /// classifier; unset and every other value leave it enabled.
+/// Pure parse of the `TINYWEB_LIGHT_DATASETS` value:
+/// comma-separated dataset identifiers (founder member pubkeys),
+/// each trimmed and ASCII-lowercased, empties dropped.
+fn parse_light_datasets(value: Option<&str>) -> Vec<String> {
+    match value {
+        None => Vec::new(),
+        Some(v) => v
+            .split(',')
+            .map(|entry| entry.trim().to_ascii_lowercase())
+            .filter(|entry| !entry.is_empty())
+            .collect(),
+    }
+}
+
+/// Per-dataset serving posture: the single decision gating both
+/// classification and box-share acceptance on this box.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum DatasetPosture {
+    Full,
+    Light,
+}
+
+/// Posture for one dataset: `TINYWEB_CLASSIFIER=off` forces the
+/// node's own dataset Light; otherwise a dataset listed in
+/// `TINYWEB_LIGHT_DATASETS` runs Light; everything else is Full.
+fn dataset_posture(
+    config: &NodeConfig,
+    dataset_id: Option<&str>,
+) -> (DatasetPosture, &'static str) {
+    if !config.classifier_enabled {
+        return (DatasetPosture::Light, "TINYWEB_CLASSIFIER=off");
+    }
+    if let Some(id) = dataset_id {
+        if config.light_datasets.iter().any(|d| d == id) {
+            return (DatasetPosture::Light, "TINYWEB_LIGHT_DATASETS");
+        }
+    }
+    (DatasetPosture::Full, "default")
+}
+
 fn classifier_setting_enabled(value: Option<&str>) -> bool {
     match value {
         None => true,
@@ -247,6 +292,9 @@ pub fn apply_env_overrides(config: &mut NodeConfig) {
     }
     if let Ok(v) = std::env::var("TINYWEB_CLASSIFIER") {
         config.classifier_enabled = classifier_setting_enabled(Some(&v));
+    }
+    if let Ok(v) = std::env::var("TINYWEB_LIGHT_DATASETS") {
+        config.light_datasets = parse_light_datasets(Some(&v));
     }
     if let Ok(v) = std::env::var("TINYWEB_LOG_LEVEL") {
         if v.eq_ignore_ascii_case("ERROR") {
@@ -843,15 +891,53 @@ fn run() -> i32 {
             return 1;
         }
     };
+    // Dataset posture: this box's own dataset is identified by
+    // its founder member pubkey (lowercase hex), computed from
+    // the roster copy every serving box holds. No founder row
+    // means no dataset founded yet. The posture is always logged
+    // plainly, never silent.
+    let dataset_id: Option<String> = {
+        let s = store.lock().unwrap();
+        match s.roster_users_list() {
+            Ok(rows) => rows
+                .iter()
+                .find(|r| r.role == crate::store::HouseholdMemberRole::Founder)
+                .map(|r| hex_encode(&r.pubkey)),
+            Err(_) => None,
+        }
+    };
+    let (posture, posture_reason) = dataset_posture(&config, dataset_id.as_deref());
+    match (&dataset_id, posture) {
+        (Some(id), DatasetPosture::Light) => {
+            println!("posture: dataset {id} runs LIGHT on this box ({posture_reason})");
+        }
+        (Some(id), DatasetPosture::Full) => {
+            println!("posture: dataset {id} runs FULL on this box (default)");
+        }
+        (None, DatasetPosture::Light) => {
+            println!(
+                "posture: no dataset founded yet on this box; running LIGHT ({posture_reason})"
+            );
+        }
+        (None, DatasetPosture::Full) => {
+            println!("posture: no dataset founded yet on this box; running FULL by default");
+        }
+    }
+
     // Box auto-scan (Brief S3): with a node signing key loaded,
     // build the scanner (node key signs flag records; the reader
     // keypair opens the box's session shares). Without a node key
     // there is nothing to sign flags with, so scanning stays off
     // and the node says so once, plainly. The classifier path
     // taken (ONNX or wordlist fallback) is named in the log line;
-    // no message content is ever logged.
-    let box_scanner: Option<Arc<scanner::BoxScanner>> = if key_loaded && !config.classifier_enabled {
-        println!("classifier: disabled by config");
+    // no message content is ever logged. A LIGHT posture never
+    // constructs the scanner (no ONNX init).
+    let box_scanner: Option<Arc<scanner::BoxScanner>> = if posture == DatasetPosture::Light {
+        if posture_reason == "TINYWEB_CLASSIFIER=off" {
+            println!("classifier: disabled by config");
+        } else {
+            println!("classifier: disabled for light dataset");
+        }
         None
     } else if key_loaded {
         match keystore::keystore_get_private_key() {
@@ -1099,7 +1185,8 @@ fn run() -> i32 {
         keystore::keystore_get_public_key().ok(),
     )
     .with_tls_cert_sha256(Some(tls_identity.cert_sha256.clone()))
-    .with_scanner(box_scanner.clone());
+    .with_scanner(box_scanner.clone())
+    .with_dataset_light(posture == DatasetPosture::Light);
     let mut api_server =
         match api::ApiServer::start(config.api_port, api_state, tls_identity.server_config()) {
         Ok(s) => s,
@@ -1271,6 +1358,63 @@ mod tests {
         assert!(classifier_setting_enabled(Some("anything-else")));
         // Default config keeps the classifier enabled.
         assert!(NodeConfig::default().classifier_enabled);
+    }
+
+    #[test]
+    fn parse_light_datasets_trims_lowercases_and_drops_empties() {
+        // Unset / empty -> no light datasets.
+        assert_eq!(parse_light_datasets(None), Vec::<String>::new());
+        assert_eq!(parse_light_datasets(Some("")), Vec::<String>::new());
+        assert_eq!(parse_light_datasets(Some(" , ,")), Vec::<String>::new());
+        // Single.
+        assert_eq!(parse_light_datasets(Some("abcdef")), vec!["abcdef".to_string()]);
+        // Multiple with spaces and mixed case -> trimmed/lowercased.
+        assert_eq!(
+            parse_light_datasets(Some(" AB12 , cd34 ,, EF56 ")),
+            vec!["ab12".to_string(), "cd34".to_string(), "ef56".to_string()]
+        );
+        // Default config holds none.
+        assert!(NodeConfig::default().light_datasets.is_empty());
+    }
+
+    #[test]
+    fn dataset_posture_defaults_full_and_honours_light_inputs() {
+        let id = "ab".repeat(32);
+        let other = "cd".repeat(32);
+        // Default -> Full.
+        let cfg = NodeConfig::default();
+        assert_eq!(
+            dataset_posture(&cfg, Some(&id)),
+            (DatasetPosture::Full, "default")
+        );
+        assert_eq!(
+            dataset_posture(&cfg, None),
+            (DatasetPosture::Full, "default")
+        );
+        // Listed id -> Light with the list reason.
+        let mut cfg = NodeConfig::default();
+        cfg.light_datasets = vec![id.clone()];
+        assert_eq!(
+            dataset_posture(&cfg, Some(&id)),
+            (DatasetPosture::Light, "TINYWEB_LIGHT_DATASETS")
+        );
+        // Unlisted id -> Full.
+        assert_eq!(
+            dataset_posture(&cfg, Some(&other)),
+            (DatasetPosture::Full, "default")
+        );
+        // Classifier off -> Light with the flag reason, even
+        // with no dataset founded yet.
+        let mut cfg = NodeConfig::default();
+        cfg.classifier_enabled = false;
+        assert_eq!(
+            dataset_posture(&cfg, Some(&id)),
+            (DatasetPosture::Light, "TINYWEB_CLASSIFIER=off")
+        );
+        assert_eq!(
+            dataset_posture(&cfg, None),
+            (DatasetPosture::Light, "TINYWEB_CLASSIFIER=off")
+        );
     }
 
     #[test]
