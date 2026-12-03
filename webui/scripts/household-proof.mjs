@@ -6,10 +6,9 @@
 //   approval (approve.py). As that member it reads the household
 //   overview (GET /household/devices) and must see all four
 //   members — the three standing household members plus itself —
-//   with its own device active. It then revokes its own device
-//   through the page's revoke path (POST /devices/revoke,
-//   member mode); the overview must show the device revoked,
-//   and a second revoke must answer already_revoked, not error.
+//   with its own device active. (Self-revocation no longer
+//   exists: only the household founder may revoke devices, so
+//   this proof no longer revokes the throwaway's device.)
 // Prints a MANIFEST line (throwaway member/device pubkeys) so
 // the caller can clean the throwaway out of the node database.
 import { rolldown } from 'rolldown'
@@ -84,23 +83,6 @@ expect(
   'own device listed',
 )
 expect(self.devices[0].status === 'active', 'own device starts active')
-
-// 2) Revoke the own device through the page's revoke path.
-const r1 = await mod.revokeOwnDevice(meta.memberPubkey, meta.devicePubkey)
-expect(r1.status === 'revoked', `first revoke -> ${r1.status}`)
-
-// 3) The overview now shows the device revoked, with a time.
-const after = await mod.getHouseholdDevices()
-const selfAfter = after.find((m) => m.member === meta.memberPubkey)
-expect(selfAfter.devices[0].status === 'revoked', 'overview shows own device revoked')
-expect(
-  typeof selfAfter.devices[0].revoked_at === 'number' && selfAfter.devices[0].revoked_at > 0,
-  'revoked_at is set',
-)
-
-// 4) A second revoke answers already_revoked — not an error.
-const r2 = await mod.revokeOwnDevice(meta.memberPubkey, meta.devicePubkey)
-expect(r2.status === 'already_revoked', `second revoke -> ${r2.status}`)
 
 log(`MANIFEST ${JSON.stringify({ member: meta.memberPubkey, device: meta.devicePubkey })}`)
 if (failures) {

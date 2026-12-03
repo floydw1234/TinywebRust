@@ -1,6 +1,6 @@
 import sodium from 'libsodium-wrappers'
 import { signRequest } from './utils/requestAuth'
-import type { DeviceRevocationAuth } from './utils/deviceCert'
+import { buildDeviceRevocationAuth, type DeviceRevocationAuth } from './utils/deviceCert'
 import { decryptPayload } from './utils/encryption'
 import { fromHex, toHex } from './utils/hex'
 import {
@@ -25,7 +25,13 @@ import {
 import { buildPhotoCommentEnvelope } from './utils/photoComments'
 import { buildLibraryBlobEnvelope } from './utils/watch'
 import keyStore from './utils/keystore'
-import { getEnrollmentMeta } from './utils/enrollment'
+import {
+  enrollmentKeysLoaded,
+  getDeviceStore,
+  getEnrollmentMeta,
+  getMemberStore,
+  initEnrollmentStores,
+} from './utils/enrollment'
 
 /**
  * Node API client.
@@ -601,16 +607,40 @@ export interface HouseholdMember {
   devices: NodeDevice[]
 }
 
+export interface HouseholdDevices {
+  /** The household founder's member pubkey (hex), or null when the node reports none. */
+  founder_member_pubkey: string | null
+  members: HouseholdMember[]
+}
+
+/** Raw GET /household/devices — status + body, never throws on HTTP errors. */
+export async function getHouseholdDevicesRaw(): Promise<ApiResult> {
+  return rawFetch('GET', '/household/devices', { signed: true })
+}
+
 /**
  * GET /household/devices — every member with their devices
  * (Phase C4). Answers for any enrolled member: device pubkeys,
- * labels and statuses are household directory data. Revocation
- * stays restricted to the member or a recorded parent (below).
+ * labels and statuses are household directory data. The reply
+ * also carries the founder's member pubkey as a top-level
+ * `founder_member_pubkey` (rust/src/api.rs
+ * `handle_household_devices`) so a client can offer a founder
+ * revoke exactly where the node will allow one.
  */
 export async function getHouseholdDevices(): Promise<HouseholdMember[]> {
-  const r = await rawFetch('GET', '/household/devices', { signed: true })
+  const overview = await getHouseholdOverview()
+  return overview.members
+}
+
+/** GET /household/devices, keeping the top-level founder pubkey. */
+export async function getHouseholdOverview(): Promise<HouseholdDevices> {
+  const r = await getHouseholdDevicesRaw()
   throwIfError(r, 'Failed to load household devices')
-  return (r.json?.members || []) as HouseholdMember[]
+  return {
+    founder_member_pubkey:
+      typeof r.json?.founder_member_pubkey === 'string' ? r.json.founder_member_pubkey : null,
+    members: (r.json?.members || []) as HouseholdMember[],
+  }
 }
 
 export interface RevokeDeviceResult {
@@ -619,57 +649,160 @@ export interface RevokeDeviceResult {
   device_pubkey: string
 }
 
-/**
- * POST /devices/revoke, member mode: the request's TWREQUEST
- * signature is the member key's, so this can only revoke the
- * caller's own devices. A repeat revoke is not an error — the
- * node answers 200 with status "already_revoked".
- */
-export async function revokeOwnDevice(
-  memberPubkey: string,
-  devicePubkey: string,
-): Promise<RevokeDeviceResult> {
-  const r = await rawFetch('POST', '/devices/revoke', {
-    signed: true,
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({
-      member_pubkey: memberPubkey,
-      device_pubkey: devicePubkey,
-      reason: '',
-    }),
-  })
-  throwIfError(r, 'Failed to revoke device')
-  return r.json as RevokeDeviceResult
+async function buildFounderRevocationAuth(
+  targetMemberHex: string,
+  targetDeviceHex: string,
+  reason: string,
+): Promise<DeviceRevocationAuth> {
+  await initEnrollmentStores()
+  if (!enrollmentKeysLoaded()) {
+    throw new Error(
+      'Your device key is not loaded in this browser, so the founder authorization cannot be signed.',
+    )
+  }
+  const memberStore = getMemberStore()
+  const deviceStore = getDeviceStore()
+  const timestamp = Math.floor(Date.now() / 1000)
+  return buildDeviceRevocationAuth(
+    deviceStore._getPrivateKey(),
+    memberStore.getPublicKey(),
+    deviceStore.getPublicKey(),
+    fromHex(targetMemberHex),
+    fromHex(targetDeviceHex),
+    reason,
+    timestamp,
+  )
 }
 
 /**
- * POST /devices/revoke, parent mode: a recorded parent revokes a
- * child's device. The authorization rides in the body — the
- * parent's device key signs the revocation digest (see
- * buildDeviceRevocationAuth in utils/deviceCert.ts); `reason`
- * must be the exact string that was hashed into the digest.
+ * Raw POST /devices/revoke, founder mode — status + body, never
+ * throws on HTTP errors. The household founder is the only
+ * revoker (rust/src/api.rs `handle_revoke_device`): the founder's
+ * device key signs the revocation digest in the body; there is
+ * no self-revocation and no parent mode, and the founder is
+ * never a valid target. A repeat revoke is not an error — the
+ * node answers 200 with status "already_revoked".
  */
-export async function revokeDeviceAsParent(
-  memberPubkey: string,
-  devicePubkey: string,
+export async function revokeDeviceAsFounderRaw(
+  targetMemberHex: string,
+  targetDeviceHex: string,
   reason: string,
-  auth: DeviceRevocationAuth,
-): Promise<RevokeDeviceResult> {
-  const r = await rawFetch('POST', '/devices/revoke', {
-    signed: true,
+): Promise<ApiResult> {
+  const auth = await buildFounderRevocationAuth(targetMemberHex, targetDeviceHex, reason)
+  return rawFetch('POST', '/devices/revoke', {
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({
-      member_pubkey: memberPubkey,
-      device_pubkey: devicePubkey,
+      member_pubkey: targetMemberHex,
+      device_pubkey: targetDeviceHex,
       reason,
-      parent_member_pubkey: auth.parent_member_pubkey,
-      parent_device_pubkey: auth.parent_device_pubkey,
+      founder_member_pubkey: auth.founder_member_pubkey,
+      founder_device_pubkey: auth.founder_device_pubkey,
       timestamp: auth.timestamp,
       signature: auth.signature,
     }),
   })
+}
+
+/** POST /devices/revoke as the household founder; throws with the node's error verbatim. */
+export async function revokeDeviceAsFounder(
+  targetMemberHex: string,
+  targetDeviceHex: string,
+  reason: string,
+): Promise<RevokeDeviceResult> {
+  const r = await revokeDeviceAsFounderRaw(targetMemberHex, targetDeviceHex, reason)
   throwIfError(r, 'Failed to revoke device')
   return r.json as RevokeDeviceResult
+}
+
+// ---- Sync status ----
+
+export interface SyncPeerStatus {
+  hostname: string
+  api_port: number
+  trusted: boolean
+  /** Unix seconds of the last sync round, or null when never attempted. */
+  last_round_unix: number | null
+  /** Whether the peer was in sync after the last round, or null when unknown/failed. */
+  in_sync: boolean | null
+  pulled: number | null
+  refused: number | null
+  blobs: number | null
+  blobs_refused: number | null
+  error: string | null
+}
+
+export interface SyncStatus {
+  own_records: number
+  own_blobs: number
+  peers: SyncPeerStatus[]
+}
+
+/** Raw GET /sync/status — status + body, never throws on HTTP errors. */
+export async function getSyncStatusRaw(): Promise<ApiResult> {
+  return rawFetch('GET', '/sync/status', { signed: true })
+}
+
+/**
+ * GET /sync/status — what this box holds and, per known peer
+ * box, whether it is trusted and what the last sync round did
+ * (rust/src/api.rs `handle_sync_status` +
+ * rust/src/sync.rs `sync_status_response_json`).
+ */
+export async function getSyncStatus(): Promise<SyncStatus> {
+  const r = await getSyncStatusRaw()
+  throwIfError(r, 'Failed to get sync status')
+  return r.json as SyncStatus
+}
+
+// ---- Household config ----
+
+/**
+ * The app-id vocabulary for GET|POST /household/config:
+ * `DEFAULT_ENABLED_APPS` in rust/src/store.rs, enforced by
+ * `handle_household_config_set` in rust/src/api.rs (an unknown
+ * id is refused 400 `Unknown app id: ...`).
+ */
+export const HOUSEHOLD_APP_IDS = ['messages', 'calendar', 'photos', 'location', 'files'] as const
+
+export interface HouseholdConfig {
+  /** Enabled app ids, or null when the reply carries none (unrestricted). */
+  enabled_apps: string[] | null
+}
+
+/** Raw GET /household/config — status + body, never throws on HTTP errors. */
+export async function getHouseholdConfigRaw(): Promise<ApiResult> {
+  return rawFetch('GET', '/household/config', { signed: true })
+}
+
+/** GET /household/config — the family's enabled Apps; any enrolled member may read it. */
+export async function getHouseholdConfig(): Promise<HouseholdConfig> {
+  const r = await getHouseholdConfigRaw()
+  throwIfError(r, 'Failed to get household config')
+  return {
+    enabled_apps: Array.isArray(r.json?.enabled_apps) ? (r.json.enabled_apps as string[]) : null,
+  }
+}
+
+/** Raw POST /household/config — status + body, never throws on HTTP errors. */
+export async function postHouseholdConfigRaw(enabledApps: string[] | null): Promise<ApiResult> {
+  return rawFetch('POST', '/household/config', {
+    signed: true,
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ enabled_apps: enabledApps }),
+  })
+}
+
+/**
+ * POST /household/config — replace the enabled-Apps list
+ * (parent-only on the node). `null` asks for unrestricted; the
+ * node's answer or error is surfaced verbatim by the caller.
+ */
+export async function postHouseholdConfig(enabledApps: string[] | null): Promise<HouseholdConfig> {
+  const r = await postHouseholdConfigRaw(enabledApps)
+  throwIfError(r, 'Failed to update household config')
+  return {
+    enabled_apps: Array.isArray(r.json?.enabled_apps) ? (r.json.enabled_apps as string[]) : null,
+  }
 }
 
 // ---- Watch library (SETUP_API.md) ----
