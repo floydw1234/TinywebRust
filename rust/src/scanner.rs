@@ -919,6 +919,21 @@ impl BoxScanner {
         &self.reader_pubkey
     }
 
+    /// Accept a box share addressed to this box's reader:
+    /// delegates to [`crate::sessions::accept_box_share`] with
+    /// this scanner's reader keystore. Re-verifies both
+    /// signatures, the sender device's enrollment/trust,
+    /// recipient == this box's reader, and recipient being a
+    /// key-holder reader.
+    pub fn accept_box_share(
+        &self,
+        store: &Store,
+        envelope: &Envelope,
+        now: u64,
+    ) -> crate::sessions::Result<[u8; crate::sessions::SESSION_ID_SIZE]> {
+        crate::sessions::accept_box_share(store, envelope, &self.reader, now)
+    }
+
     /// Whether this box is currently founder-flagged as a
     /// key-holder (the S1/S2 gate that entitles it to shares).
     fn is_key_holder(&self, store: &Store) -> Result<bool> {

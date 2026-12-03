@@ -5132,22 +5132,169 @@ fn handle_content_submit(state: &ApiState, request: &Request) -> Response {
                         "Share sender must be the requesting member",
                     );
                 }
-                if let Err(e) = crate::sessions::verify_share_envelope(&store, &envelope, now) {
-                    content_reject("submit share", &format!("share rejected: {e}"));
-                    return Response::json_error(
-                        403,
-                        &format!("Group key share rejected: {e}"),
-                    );
+                // Parse the recipient member/device pubkeys for
+                // box-share detection (the existing audit-tuple
+                // parsing below stays for the non-box path).
+                let recipient_keys: Option<([u8; PUBKEY_SIZE], [u8; PUBKEY_SIZE])> =
+                    if share.recipient_member_pubkey.len() == PUBKEY_SIZE
+                        && share.recipient_device_pubkey.len() == PUBKEY_SIZE
+                    {
+                        let mut rm = [0u8; PUBKEY_SIZE];
+                        rm.copy_from_slice(&share.recipient_member_pubkey);
+                        let mut rd = [0u8; PUBKEY_SIZE];
+                        rd.copy_from_slice(&share.recipient_device_pubkey);
+                        Some((rm, rd))
+                    } else {
+                        None
+                    };
+                let is_box_share = match recipient_keys {
+                    Some((rm, rd)) if rm == rd => store
+                        .household_box_reader_pubkeys()
+                        .map(|readers| readers.contains(&rm))
+                        .unwrap_or(false),
+                    _ => false,
+                };
+                let mut box_verified = false;
+                if is_box_share {
+                    let (rm, _rd) = recipient_keys.unwrap();
+                    match state.scanner.as_ref() {
+                        None => {
+                            content_reject(
+                                "submit share",
+                                "box share rejected: no scanner available to accept box share",
+                            );
+                            return Response::json_error(
+                                403,
+                                "Group key share rejected: no scanner available to accept box share",
+                            );
+                        }
+                        Some(scanner) if *scanner.reader_pubkey() != rm => {
+                            // A share for another box is not ours
+                            // to accept: fall through to the
+                            // existing verify_share_envelope path.
+                        }
+                        Some(scanner) => {
+                            let mut sm_gate = [0u8; PUBKEY_SIZE];
+                            sm_gate.copy_from_slice(&share.sender_member_pubkey);
+                            // Gate (b): session owner must be a kid.
+                            match store.member_role_get(&sm_gate) {
+                                Ok(crate::store::HouseholdMemberRole::User) => {}
+                                Ok(role) => {
+                                    content_reject(
+                                        "submit share",
+                                        &format!(
+                                            "box share rejected: session owner {} has role {} (not user)",
+                                            hex_encode(&sm_gate),
+                                            role.as_str()
+                                        ),
+                                    );
+                                    return Response::json_error(
+                                        403,
+                                        "Group key share rejected: session owner is not a kid (role user)",
+                                    );
+                                }
+                                Err(e) => {
+                                    content_reject(
+                                        "submit share",
+                                        &format!("box share rejected: role lookup failed: {e}"),
+                                    );
+                                    return Response::json_error(
+                                        403,
+                                        &format!("Group key share rejected: {e}"),
+                                    );
+                                }
+                            }
+                            // Gate (c): effective Full.
+                            match store.visibility_effective_get(&sm_gate) {
+                                Ok(crate::store::VisibilityLevel::Full) => {}
+                                Ok(level) => {
+                                    content_reject(
+                                        "submit share",
+                                        &format!(
+                                            "box share rejected: session owner {} effective visibility is {} (not full)",
+                                            hex_encode(&sm_gate),
+                                            level.as_str()
+                                        ),
+                                    );
+                                    return Response::json_error(
+                                        403,
+                                        "Group key share rejected: session owner is not at effective Full visibility",
+                                    );
+                                }
+                                Err(e) => {
+                                    content_reject(
+                                        "submit share",
+                                        &format!(
+                                            "box share rejected: visibility lookup failed: {e}"
+                                        ),
+                                    );
+                                    return Response::json_error(
+                                        403,
+                                        &format!("Group key share rejected: {e}"),
+                                    );
+                                }
+                            }
+                            // Idempotency: do not re-accept when
+                            // the reader already holds state.
+                            let already_held =
+                                match store.session_get(&share.session_id, &rm) {
+                                    Ok(existing) => existing.is_some(),
+                                    Err(e) => {
+                                        content_reject(
+                                            "submit share",
+                                            &format!(
+                                                "box share rejected: session lookup failed: {e}"
+                                            ),
+                                        );
+                                        return Response::json_error(
+                                            403,
+                                            &format!("Group key share rejected: {e}"),
+                                        );
+                                    }
+                                };
+                            if !already_held {
+                                if let Err(e) =
+                                    scanner.accept_box_share(&store, &envelope, now)
+                                {
+                                    content_reject(
+                                        "submit share",
+                                        &format!("box share rejected: {e}"),
+                                    );
+                                    return Response::json_error(
+                                        403,
+                                        &format!("Group key share rejected: {e}"),
+                                    );
+                                }
+                            }
+                            box_verified = true;
+                        }
+                    }
                 }
-                let mut sm = [0u8; PUBKEY_SIZE];
-                sm.copy_from_slice(&share.sender_member_pubkey);
-                let mut sd = [0u8; PUBKEY_SIZE];
-                sd.copy_from_slice(&share.sender_device_pubkey);
-                let mut rm = [0u8; PUBKEY_SIZE];
-                rm.copy_from_slice(&share.recipient_member_pubkey);
-                let mut rd = [0u8; PUBKEY_SIZE];
-                rd.copy_from_slice(&share.recipient_device_pubkey);
-                Some((share, sm, sd, rm, rd))
+                if box_verified {
+                    // accept_box_share wrote the share audit
+                    // record itself on first acceptance; the
+                    // handler must not insert a second one.
+                    None
+                } else {
+                    if let Err(e) =
+                        crate::sessions::verify_share_envelope(&store, &envelope, now)
+                    {
+                        content_reject("submit share", &format!("share rejected: {e}"));
+                        return Response::json_error(
+                            403,
+                            &format!("Group key share rejected: {e}"),
+                        );
+                    }
+                    let mut sm = [0u8; PUBKEY_SIZE];
+                    sm.copy_from_slice(&share.sender_member_pubkey);
+                    let mut sd = [0u8; PUBKEY_SIZE];
+                    sd.copy_from_slice(&share.sender_device_pubkey);
+                    let mut rm = [0u8; PUBKEY_SIZE];
+                    rm.copy_from_slice(&share.recipient_member_pubkey);
+                    let mut rd = [0u8; PUBKEY_SIZE];
+                    rd.copy_from_slice(&share.recipient_device_pubkey);
+                    Some((share, sm, sd, rm, rd))
+                }
             }
             crate::sessions::CONTENT_CONVERSATION_METADATA => {
                 if header.sender_pubkey != requester.as_slice() {
@@ -14930,6 +15077,263 @@ mod tests {
         tampered.signature = vec![0u8; 64];
         let resp = submit_content(&state, &a, &tampered);
         assert_eq!(resp.status, 400);
+    }
+
+    // -- Brief S5: box-share delivery via /content/submit -----
+
+    /// Household for box-share tests: founder + kid (role
+    /// user), master ON, kid monitored at Full, scanner attached
+    /// with a test reader keystore. `key_holder`: `Some(true)` /
+    /// `Some(false)` registers this box's reader in the household
+    /// box capabilities via `household_set_box_capabilities` (the
+    /// store write path the box-capability tests use); `None`
+    /// leaves the entry absent.
+    fn box_share_state(
+        key_holder: Option<bool>,
+    ) -> (ApiState, GroupTestMember, GroupTestMember, [u8; PUBKEY_SIZE], [u8; PUBKEY_SIZE]) {
+        use crate::store::{BoxCapability, HouseholdMemberRole, VisibilityLevel};
+        let mut reader = crate::keystore::Keystore::new();
+        reader.generate_keypair().unwrap();
+        let reader_pk = reader.get_public_key().unwrap();
+        let node_signing = SigningKey::from_bytes(&[0x5Au8; 32]);
+        let node_pk = node_signing.verifying_key().to_bytes();
+        let scanner = crate::scanner::BoxScanner::with_classifier(
+            node_signing,
+            reader,
+            Box::new(crate::scanner::WordlistClassifier),
+        )
+        .unwrap();
+        let state = empty_state().with_scanner(Some(Arc::new(scanner)));
+        let founder = group_test_member(&state, "Founder");
+        let kid = group_test_member(&state, "Kid");
+        let now = now_epoch();
+        {
+            let store = state.store.lock().unwrap();
+            store
+                .member_role_set(&founder.member_pk, HouseholdMemberRole::Founder, None, now)
+                .unwrap();
+            store.monitoring_set(true, &founder.member_pk, now).unwrap();
+            store
+                .visibility_set(&kid.member_pk, VisibilityLevel::Full, true, &founder.member_pk, now)
+                .unwrap();
+            if let Some(holder) = key_holder {
+                let mut caps = std::collections::BTreeMap::new();
+                caps.insert(
+                    hex_encode(&node_pk),
+                    BoxCapability { key_holder: holder, reader_pubkey: Some(reader_pk) },
+                );
+                store
+                    .household_set_box_capabilities(&caps, &founder.member_pk, now)
+                    .unwrap();
+            }
+        }
+        (state, founder, kid, reader_pk, node_pk)
+    }
+
+    /// Record the sender's `own` session state and build the box
+    /// share envelope for it (the client half of the flow).
+    fn box_share_for(
+        state: &ApiState,
+        sender: &GroupTestMember,
+        reader_pk: &[u8; PUBKEY_SIZE],
+        group_id: &[u8; 16],
+        session_id: &[u8; 16],
+        root_key: &[u8; 32],
+    ) -> Envelope {
+        {
+            let store = state.store.lock().unwrap();
+            store
+                .session_save(
+                    session_id,
+                    &sender.device_pk,
+                    group_id,
+                    &sender.member_pk,
+                    &sender.device_pk,
+                    "own",
+                    root_key,
+                    0,
+                    now_epoch(),
+                )
+                .unwrap();
+        }
+        crate::sessions::build_box_share_envelope(
+            &sender.ks,
+            "phone",
+            reader_pk,
+            group_id,
+            session_id,
+            root_key,
+            now_epoch(),
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn box_share_accepted_kid_at_full_decrypts() {
+        let (state, _founder, kid, reader_pk, _node_pk) = box_share_state(Some(true));
+        let group_id = [0x6Au8; 16];
+        let session_id = [0x51u8; 16];
+        let envelope = box_share_for(&state, &kid, &reader_pk, &group_id, &session_id, &[0x42u8; 32]);
+        let resp = submit_content(&state, &kid, &envelope);
+        assert_eq!(resp.status, 202, "submit: {}", String::from_utf8_lossy(&resp.body));
+        // The box holds session state for the reader.
+        {
+            let store = state.store.lock().unwrap();
+            let row = store.session_get(&session_id, &reader_pk).unwrap();
+            assert!(row.is_some(), "box must hold reader session state");
+            assert_eq!(row.unwrap().direction, "received");
+        }
+        // A session message from the kid decrypts under the reader.
+        let msg = encrypt_group_msg(&state, &kid, &session_id, &group_id, &[&kid], "box read this");
+        let plaintext = {
+            let store = state.store.lock().unwrap();
+            crate::sessions::decrypt_session_message(&store, &reader_pk, &msg, now_epoch()).unwrap()
+        };
+        assert_eq!(
+            GroupMessage::decode(plaintext.as_slice()).unwrap().text,
+            "box read this"
+        );
+    }
+
+    #[test]
+    fn box_share_rejected_when_not_key_holder() {
+        // Capabilities entry absent.
+        let (state, founder, kid, reader_pk, node_pk) = box_share_state(None);
+        let group_id = [0x6Au8; 16];
+        let envelope = box_share_for(&state, &kid, &reader_pk, &group_id, &[0x52u8; 16], &[0x42u8; 32]);
+        let resp = submit_content(&state, &kid, &envelope);
+        assert_eq!(resp.status, 403, "absent: {}", String::from_utf8_lossy(&resp.body));
+        // Present with key_holder=false.
+        {
+            let store = state.store.lock().unwrap();
+            let mut caps = std::collections::BTreeMap::new();
+            caps.insert(
+                hex_encode(&node_pk),
+                crate::store::BoxCapability { key_holder: false, reader_pubkey: Some(reader_pk) },
+            );
+            store
+                .household_set_box_capabilities(&caps, &founder.member_pk, now_epoch())
+                .unwrap();
+        }
+        let envelope = box_share_for(&state, &kid, &reader_pk, &group_id, &[0x53u8; 16], &[0x43u8; 32]);
+        let resp = submit_content(&state, &kid, &envelope);
+        assert_eq!(resp.status, 403, "not holder: {}", String::from_utf8_lossy(&resp.body));
+    }
+
+    #[test]
+    fn box_share_rejected_when_kid_not_effective_full() {
+        use crate::store::VisibilityLevel;
+        let (state, founder, kid, reader_pk, _node_pk) = box_share_state(Some(true));
+        let group_id = [0x6Au8; 16];
+        // Monitored OFF (per-kid switch) at stored Full.
+        {
+            let store = state.store.lock().unwrap();
+            store
+                .visibility_set(&kid.member_pk, VisibilityLevel::Full, false, &founder.member_pk, now_epoch())
+                .unwrap();
+        }
+        let envelope = box_share_for(&state, &kid, &reader_pk, &group_id, &[0x54u8; 16], &[0x42u8; 32]);
+        let resp = submit_content(&state, &kid, &envelope);
+        assert_eq!(resp.status, 403, "monitored off: {}", String::from_utf8_lossy(&resp.body));
+        // Level RecipientsAndTimes (monitored ON, master ON).
+        {
+            let store = state.store.lock().unwrap();
+            store
+                .visibility_set(
+                    &kid.member_pk,
+                    VisibilityLevel::RecipientsAndTimes,
+                    true,
+                    &founder.member_pk,
+                    now_epoch(),
+                )
+                .unwrap();
+        }
+        let envelope = box_share_for(&state, &kid, &reader_pk, &group_id, &[0x55u8; 16], &[0x43u8; 32]);
+        let resp = submit_content(&state, &kid, &envelope);
+        assert_eq!(resp.status, 403, "recipients-and-times: {}", String::from_utf8_lossy(&resp.body));
+    }
+
+    #[test]
+    fn box_share_rejected_when_sender_not_kid() {
+        let (state, founder, _kid, reader_pk, _node_pk) = box_share_state(Some(true));
+        let group_id = [0x6Au8; 16];
+        // Founder sender.
+        let envelope = box_share_for(&state, &founder, &reader_pk, &group_id, &[0x56u8; 16], &[0x42u8; 32]);
+        let resp = submit_content(&state, &founder, &envelope);
+        assert_eq!(resp.status, 403, "founder: {}", String::from_utf8_lossy(&resp.body));
+        // Super-user sender.
+        let super_user = group_test_member(&state, "Super");
+        {
+            let store = state.store.lock().unwrap();
+            store
+                .member_role_set(
+                    &super_user.member_pk,
+                    crate::store::HouseholdMemberRole::SuperUser,
+                    None,
+                    now_epoch(),
+                )
+                .unwrap();
+        }
+        let envelope = box_share_for(&state, &super_user, &reader_pk, &group_id, &[0x57u8; 16], &[0x43u8; 32]);
+        let resp = submit_content(&state, &super_user, &envelope);
+        assert_eq!(resp.status, 403, "super-user: {}", String::from_utf8_lossy(&resp.body));
+    }
+
+    #[test]
+    fn box_share_to_random_pubkey_preserves_existing_rejection() {
+        let (state, _founder, kid, _reader_pk, _node_pk) = box_share_state(Some(true));
+        let group_id = [0x6Au8; 16];
+        let mut random_reader = crate::keystore::Keystore::new();
+        random_reader.generate_keypair().unwrap();
+        let random_pk = random_reader.get_public_key().unwrap();
+        let envelope = box_share_for(&state, &kid, &random_pk, &group_id, &[0x58u8; 16], &[0x42u8; 32]);
+        let resp = submit_content(&state, &kid, &envelope);
+        assert_eq!(resp.status, 403, "random: {}", String::from_utf8_lossy(&resp.body));
+        assert!(
+            String::from_utf8_lossy(&resp.body).contains("recipient device not enrolled"),
+            "existing rejection preserved: {}",
+            String::from_utf8_lossy(&resp.body)
+        );
+    }
+
+    #[test]
+    fn box_share_resubmission_does_not_rewind_ratchet() {
+        let (state, _founder, kid, reader_pk, _node_pk) = box_share_state(Some(true));
+        let group_id = [0x6Au8; 16];
+        let session_id = [0x59u8; 16];
+        let envelope = box_share_for(&state, &kid, &reader_pk, &group_id, &session_id, &[0x42u8; 32]);
+        let resp = submit_content(&state, &kid, &envelope);
+        assert_eq!(resp.status, 202, "first: {}", String::from_utf8_lossy(&resp.body));
+        // Decrypt one message in between: reader ratchet advances.
+        let msg = encrypt_group_msg(&state, &kid, &session_id, &group_id, &[&kid], "ratchet check");
+        {
+            let store = state.store.lock().unwrap();
+            let plaintext =
+                crate::sessions::decrypt_session_message(&store, &reader_pk, &msg, now_epoch())
+                    .unwrap();
+            assert_eq!(
+                GroupMessage::decode(plaintext.as_slice()).unwrap().text,
+                "ratchet check"
+            );
+        }
+        let before = {
+            let store = state.store.lock().unwrap();
+            store.session_get(&session_id, &reader_pk).unwrap().unwrap().next_index
+        };
+        assert_eq!(before, 1);
+        // Re-submission is not an error and does not rewind.
+        let resp = submit_content(&state, &kid, &envelope);
+        assert!(
+            resp.status == 200 || resp.status == 202,
+            "second submit must not error: {} {}",
+            resp.status,
+            String::from_utf8_lossy(&resp.body)
+        );
+        let after = {
+            let store = state.store.lock().unwrap();
+            store.session_get(&session_id, &reader_pk).unwrap().unwrap().next_index
+        };
+        assert_eq!(after, before, "reader next_index must not rewind");
     }
 
     #[test]
