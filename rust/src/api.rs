@@ -1654,6 +1654,9 @@ fn decode_chunked(data: &[u8], limit: usize) -> ChunkedDecode {
     }
 }
 
+/// Single-dataset connection handler (tests use it directly;
+/// the server itself goes through [`handle_router_connection`]).
+#[cfg(test)]
 fn handle_io_connection(stream: &mut (impl Read + Write), state: &ApiState) -> std::io::Result<()> {
     let response = match read_request(stream) {
         ReadRequestResult::Ok(request) => handle_request(state, &request),
