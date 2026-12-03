@@ -1473,6 +1473,133 @@ impl DatasetRouter {
     }
 }
 
+/// The cloud relay HTTP server: one TLS listener serving many
+/// household datasets, routed by `/d/<dataset-id>/` prefix.
+pub struct RelayServer {
+    port: u16,
+    running: Arc<AtomicBool>,
+    thread: Option<JoinHandle<()>>,
+}
+
+/// Route one parsed request for the relay listener: root
+/// health/dataset listing, per-dataset dispatch, else 404.
+fn relay_dispatch(datasets: &[(String, ApiState)], request: &Request) -> Response {
+    if request.method == "GET" && request.path == "/health" {
+        return match datasets.first() {
+            Some((_, state)) => Response::json(200, node_info_body(state).to_string()),
+            None => Response::json(
+                200,
+                json!({ "status": "healthy", "service": "tinyweb-relay" }).to_string(),
+            ),
+        };
+    }
+    if request.method == "GET" && request.path == "/datasets" {
+        let list: Vec<serde_json::Value> = datasets
+            .iter()
+            .map(|(id, _)| json!({ "id": id }))
+            .collect();
+        return Response::json(200, json!({ "datasets": list }).to_string());
+    }
+    if let Some(rest) = request.path.strip_prefix("/d/") {
+        let (id, sub) = match rest.split_once('/') {
+            Some((id, tail)) => (id, format!("/{tail}")),
+            None => (rest, "/".to_string()),
+        };
+        if let Some((_, state)) = datasets.iter().find(|(ds_id, _)| ds_id == id) {
+            let routed = Request {
+                method: request.method.clone(),
+                path: sub,
+                query: request.query.clone(),
+                headers: request.headers.clone(),
+                body: request.body.clone(),
+            };
+            return handle_request(state, &routed);
+        }
+        eprintln!("relay: unknown dataset {id}");
+        return Response::json_error(404, "Unknown dataset");
+    }
+    eprintln!(
+        "relay: refused route {} {} (relay serves encrypted traffic only)",
+        request.method, request.path
+    );
+    Response::json_error(404, "Not Found")
+}
+
+impl RelayServer {
+    /// Bind `0.0.0.0:port` and serve HTTPS on a background thread,
+    /// one dataset ApiState per household dataset.
+    pub fn start(
+        port: u16,
+        datasets: Vec<(String, ApiState)>,
+        tls_config: std::sync::Arc<rustls::ServerConfig>,
+    ) -> std::io::Result<Self> {
+        let listener = TcpListener::bind(("0.0.0.0", port))?;
+        listener.set_nonblocking(true)?;
+        let running = Arc::new(AtomicBool::new(true));
+        let thread_running = running.clone();
+        let datasets = Arc::new(datasets);
+        let thread = std::thread::spawn(move || loop {
+            if !thread_running.load(Ordering::SeqCst) {
+                break;
+            }
+            match listener.accept() {
+                Ok((stream, _addr)) => {
+                    let conn_datasets = datasets.clone();
+                    let cfg = std::sync::Arc::clone(&tls_config);
+                    std::thread::spawn(move || {
+                        let _ = stream.set_nonblocking(false);
+                        let Ok(mut tls) = crate::tls::accept_tls_connection(&cfg, stream) else {
+                            return;
+                        };
+                        let response = match read_request(&mut tls) {
+                            ReadRequestResult::Ok(request) => {
+                                relay_dispatch(&conn_datasets, &request)
+                            }
+                            ReadRequestResult::PayloadTooLarge(response) => response,
+                            ReadRequestResult::Malformed => return,
+                        };
+                        let _ = write_response(&mut tls, &response);
+                    });
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    std::thread::sleep(std::time::Duration::from_millis(10));
+                }
+                Err(_) => break,
+            }
+        });
+        println!("Relay HTTPS API listening on https://0.0.0.0:{port}");
+        Ok(RelayServer {
+            port,
+            running,
+            thread: Some(thread),
+        })
+    }
+
+    /// The port the server was started on.
+    pub fn port(&self) -> u16 {
+        self.port
+    }
+
+    /// Whether the accept loop is running.
+    pub fn is_running(&self) -> bool {
+        self.running.load(Ordering::SeqCst)
+    }
+
+    /// Stop accepting and join the accept thread.
+    pub fn stop(&mut self) {
+        self.running.store(false, Ordering::SeqCst);
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+    }
+}
+
+impl Drop for RelayServer {
+    fn drop(&mut self) {
+        self.stop();
+    }
+}
+
 fn reason_phrase(status: u16) -> &'static str {
     match status {
         200 => "OK",
@@ -21369,5 +21496,43 @@ mod tests {
         let msg = relay_plain_message(&a, &b.member_pk, &group_id, &session_id, "known session");
         let resp = submit(&state, &a, &msg);
         assert_eq!(resp.status, 202, "known: {}", String::from_utf8_lossy(&resp.body));
+    }
+
+    #[test]
+    fn relay_dispatch_routes_root_and_datasets() {
+        let id = "ab".repeat(32);
+        let state = relay_state().with_node_identity(
+            String::new(),
+            8003,
+            0,
+            Some([0x42u8; 32]),
+        );
+        let datasets = vec![(id.clone(), state)];
+        // Root health: relay node info, no reader key advertised.
+        let resp = relay_dispatch(&datasets, &bare_request("GET", "/health"));
+        assert_eq!(resp.status, 200);
+        let v: serde_json::Value = serde_json::from_slice(&resp.body).unwrap();
+        assert_eq!(v["status"], "healthy");
+        assert_eq!(v["node_pubkey"], hex_encode(&[0x42u8; 32]));
+        assert!(v.get("reader_pubkey").is_none());
+        // Dataset listing carries ids only.
+        let resp = relay_dispatch(&datasets, &bare_request("GET", "/datasets"));
+        assert_eq!(resp.status, 200);
+        let v: serde_json::Value = serde_json::from_slice(&resp.body).unwrap();
+        assert_eq!(v["datasets"], json!([{ "id": id }]));
+        // Per-dataset prefix dispatches into that dataset.
+        let resp = relay_dispatch(
+            &datasets,
+            &bare_request("GET", &format!("/d/{id}/health")),
+        );
+        assert_eq!(resp.status, 200);
+        // Unknown dataset and unknown root paths are 404.
+        let resp = relay_dispatch(
+            &datasets,
+            &bare_request("GET", "/d/deadbeef/health"),
+        );
+        assert_eq!(resp.status, 404);
+        let resp = relay_dispatch(&datasets, &bare_request("GET", "/nope"));
+        assert_eq!(resp.status, 404);
     }
 }
