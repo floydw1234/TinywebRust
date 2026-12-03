@@ -1542,7 +1542,9 @@ const CREATE_IDX_NODES_ID: &str =
     "CREATE INDEX IF NOT EXISTS idx_nodes_node_id ON nodes(node_id);";
 
 const CREATE_USER_MESSAGES: &str = "CREATE TABLE IF NOT EXISTS user_messages (id INTEGER PRIMARY KEY AUTOINCREMENT,version INTEGER NOT NULL,timestamp INTEGER NOT NULL,sender_pubkey BLOB NOT NULL,recipient_pubkey BLOB NOT NULL,group_id BLOB,payload_nonce BLOB NOT NULL,ephemeral_pubkey BLOB NOT NULL,encrypted_payload BLOB NOT NULL,signature BLOB NOT NULL,expires_at INTEGER NOT NULL,created_at INTEGER NOT NULL DEFAULT (strftime('%s','now')));";
-const CREATE_MESSAGE_RECIPIENTS: &str = "CREATE TABLE IF NOT EXISTS message_recipients (message_id INTEGER NOT NULL,recipient_pubkey BLOB NOT NULL,key_nonce BLOB NOT NULL,wrapped_key BLOB NOT NULL,PRIMARY KEY (message_id, recipient_pubkey),FOREIGN KEY (message_id) REFERENCES user_messages(id) ON DELETE CASCADE);";
+const CREATE_MESSAGE_RECIPIENTS: &str = "CREATE TABLE IF NOT EXISTS message_recipients (message_id INTEGER NOT NULL,recipient_pubkey BLOB NOT NULL,key_nonce BLOB NOT NULL,wrapped_key BLOB NOT NULL,ord INTEGER,PRIMARY KEY (message_id, recipient_pubkey),FOREIGN KEY (message_id) REFERENCES user_messages(id) ON DELETE CASCADE);";
+const ADD_MESSAGE_RECIPIENTS_ORD: &str =
+    "ALTER TABLE message_recipients ADD COLUMN ord INTEGER;";
 const CREATE_IDX_MSG_TIMESTAMP: &str =
     "CREATE INDEX IF NOT EXISTS idx_user_messages_timestamp ON user_messages(timestamp DESC);";
 const CREATE_IDX_MSG_SENDER: &str = "CREATE INDEX IF NOT EXISTS idx_user_messages_sender ON user_messages(sender_pubkey, timestamp DESC);";
@@ -1851,7 +1853,20 @@ impl Store {
 
     /// `message_store_init`.
     pub fn message_store_init(&self) -> Result<()> {
-        self.exec_all(MESSAGE_SCHEMA)
+        self.exec_all(MESSAGE_SCHEMA)?;
+        self.message_recipients_ord_init()
+    }
+
+    /// Ensure `message_recipients.ord` exists (lazy migration,
+    /// duplicate-column tolerant like the other ALTER precedents).
+    /// Legacy rows keep NULL ord and reconstruct in pubkey order.
+    fn message_recipients_ord_init(&self) -> Result<()> {
+        self.conn.execute_batch(CREATE_MESSAGE_RECIPIENTS)?;
+        match self.conn.execute_batch(ADD_MESSAGE_RECIPIENTS_ORD) {
+            Ok(()) => Ok(()),
+            Err(e) if e.to_string().contains("duplicate column name") => Ok(()),
+            Err(e) => Err(e.into()),
+        }
     }
 
     /// `location_store_init`.
@@ -2704,6 +2719,7 @@ impl Store {
     /// individual keywrap insert failures are logged-and-skipped
     /// in C and likewise ignored here.
     pub fn message_store_save(&mut self, message: &Message, expires_at: u64) -> Result<()> {
+        self.message_recipients_ord_init()?;
         self.message_sessions_init()?;
         let header = message
             .header
@@ -2781,13 +2797,22 @@ impl Store {
             if wrap.recipient_pubkey.len() != PUBKEY_SIZE {
                 continue;
             }
+            // Preserve signed header order: ord is the wrap
+            // recipient's index in header.recipients_pubkey
+            // (NULL when absent, keeping legacy fallback).
+            let ord = header
+                .recipients_pubkey
+                .iter()
+                .position(|r| r == &wrap.recipient_pubkey)
+                .map(|i| i as i64);
             let _ = tx.execute(
-                "INSERT INTO message_recipients(message_id, recipient_pubkey, key_nonce, wrapped_key) VALUES (?, ?, ?, ?);",
+                "INSERT INTO message_recipients(message_id, recipient_pubkey, key_nonce, wrapped_key, ord) VALUES (?, ?, ?, ?, ?);",
                 params![
                     message_id,
                     &wrap.recipient_pubkey[..],
                     &wrap.key_nonce[..],
-                    &wrap.wrapped_key[..]
+                    &wrap.wrapped_key[..],
+                    ord
                 ],
             );
         }
@@ -2837,8 +2862,11 @@ impl Store {
         {
             return Ok(None);
         }
+        // Signed order first (ord); legacy NULL-ord rows fall
+        // back to the old recipient_pubkey order.
+        let _ = self.message_recipients_ord_init();
         let mut stmt = self.conn.prepare(
-            "SELECT recipient_pubkey, key_nonce, wrapped_key FROM message_recipients WHERE message_id = ? ORDER BY recipient_pubkey;",
+            "SELECT recipient_pubkey, key_nonce, wrapped_key FROM message_recipients WHERE message_id = ? ORDER BY (ord IS NULL), ord, recipient_pubkey;",
         )?;
         let rows = stmt.query_map(params![raw.id], |row| {
             Ok((
@@ -11354,6 +11382,103 @@ mod tests {
         assert!(store.message_store_save(&no_header, 9_999_999_999).is_err());
         // Failed saves stored nothing new.
         assert_eq!(store.message_store_fetch_recent(&bob, 10).unwrap().len(), 2);
+    }
+
+    fn signed_multi_recipient_message(recipients: &[[u8; 32]]) -> Message {
+        use ed25519_dalek::{Signer, SigningKey};
+        let key = SigningKey::from_bytes(&[7u8; 32]);
+        let sender = key.verifying_key().to_bytes();
+        let mut msg = Message {
+            header: Some(MessageHeader {
+                version: 1,
+                timestamp: now_epoch(),
+                sender_pubkey: sender.to_vec(),
+                recipients_pubkey: recipients.iter().map(|r| r.to_vec()).collect(),
+                group_id: Vec::new(),
+            }),
+            payload_nonce: vec![0x01; 24],
+            ephemeral_pubkey: vec![0x02; 32],
+            payload_ciphertext: vec![0x03; 16],
+            keywraps: recipients
+                .iter()
+                .map(|r| MessageRecipientKeyWrap {
+                    recipient_pubkey: r.to_vec(),
+                    key_nonce: vec![0x04; 24],
+                    wrapped_key: vec![0x05; 32],
+                })
+                .collect(),
+            signature: Vec::new(),
+            session_id: Vec::new(),
+            message_index: 0,
+        };
+        let digest = crate::validation::compute_message_signing_digest(&msg).unwrap();
+        msg.signature = key.sign(&digest).to_bytes().to_vec();
+        msg
+    }
+
+    #[test]
+    fn message_recipient_order_preserved_through_store() {
+        let low = [0x01u8; 32];
+        let high = [0xFFu8; 32];
+        // Signed order [high, low] is NOT pubkey-sorted; sorted
+        // control is [low, high].
+        for recipients in [[high, low], [low, high]] {
+            let mut store = test_store();
+            let msg = signed_multi_recipient_message(&recipients);
+            store.message_store_save(&msg, 9_999_999_999).unwrap();
+            let all = store.message_store_all_messages().unwrap();
+            let reloaded = all
+                .iter()
+                .find(|m| m.encode_to_vec().len() == msg.encode_to_vec().len()
+                    && m.header.as_ref().unwrap().timestamp
+                        == msg.header.as_ref().unwrap().timestamp)
+                .expect("reloaded message");
+            assert_eq!(reloaded.encode_to_vec(), msg.encode_to_vec());
+            assert_eq!(
+                reloaded.header.as_ref().unwrap().recipients_pubkey,
+                recipients.iter().map(|r| r.to_vec()).collect::<Vec<_>>()
+            );
+            assert_eq!(
+                reloaded.keywraps.iter().map(|w| w.recipient_pubkey.clone()).collect::<Vec<_>>(),
+                reloaded.header.as_ref().unwrap().recipients_pubkey
+            );
+            assert_eq!(
+                crate::validation::message_validate_stored(reloaded),
+                Ok(())
+            );
+            // Other reconstruction paths share reconstruct_message.
+            let recent = store
+                .message_store_fetch_recent(&high, 10)
+                .unwrap();
+            assert!(recent.iter().any(|m| m.encode_to_vec() == msg.encode_to_vec()));
+            let conv = store
+                .message_store_fetch_conversation(
+                    &msg.header.as_ref().unwrap().sender_pubkey.clone().try_into().unwrap(),
+                    &high,
+                    10,
+                )
+                .unwrap();
+            assert!(conv.iter().any(|m| m.encode_to_vec() == msg.encode_to_vec()));
+        }
+    }
+
+    #[test]
+    fn message_recipient_legacy_null_ord_falls_back_to_pubkey_order() {
+        let mut store = test_store();
+        let low = [0x01u8; 32];
+        let high = [0xFFu8; 32];
+        let msg = signed_multi_recipient_message(&[high, low]);
+        store.message_store_save(&msg, 9_999_999_999).unwrap();
+        store
+            .connection()
+            .execute("UPDATE message_recipients SET ord = NULL", [])
+            .unwrap();
+        let all = store.message_store_all_messages().unwrap();
+        assert_eq!(all.len(), 1);
+        assert_eq!(
+            all[0].header.as_ref().unwrap().recipients_pubkey,
+            vec![low.to_vec(), high.to_vec()]
+        );
     }
 
     #[test]
