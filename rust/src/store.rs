@@ -3818,11 +3818,12 @@ impl Store {
             ],
         )?;
         self.conn.execute(
-            "INSERT INTO gossip_peers (hostname, gossip_port, api_port, first_seen, last_seen, tags) VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT(hostname) DO UPDATE SET gossip_port=excluded.gossip_port, api_port=CASE WHEN excluded.api_port != 0 THEN excluded.api_port ELSE gossip_peers.api_port END, last_seen=excluded.last_seen, tags=excluded.tags",
+            "INSERT INTO gossip_peers (hostname, gossip_port, api_port, node_pubkey, first_seen, last_seen, tags) VALUES (?, ?, ?, ?, ?, ?, ?) ON CONFLICT(hostname) DO UPDATE SET gossip_port=excluded.gossip_port, api_port=CASE WHEN excluded.api_port != 0 THEN excluded.api_port ELSE gossip_peers.api_port END, node_pubkey=excluded.node_pubkey, last_seen=excluded.last_seen, tags=excluded.tags",
             params![
                 req.address.as_str(),
                 req.gossip_port as i64,
                 req.api_port as i64,
+                &req.node_pubkey[..],
                 now as i64,
                 now as i64,
                 None::<&str>,
@@ -11649,6 +11650,66 @@ mod tests {
             store.box_pair_get_by_id(id3).unwrap().unwrap().status,
             "pending"
         );
+    }
+
+    #[test]
+    fn box_pair_approve_records_node_pubkey_in_gossip_peers() {
+        let store = test_store();
+        let key = [0xabu8; 32];
+        let other = [0xcdu8; 32];
+        let id = store
+            .box_pair_upsert_request(&key, "relay-box", 9001, 8001, None, 100)
+            .unwrap();
+        assert!(store.box_pair_approve(id, 200).unwrap());
+
+        // (a) The raw gossip_peers row carries the request's pubkey.
+        let raw: Option<Vec<u8>> = store
+            .connection()
+            .query_row(
+                "SELECT node_pubkey FROM gossip_peers WHERE hostname = ?1",
+                params!["relay-box"],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(raw.as_deref(), Some(&key[..]));
+
+        // (b) The paired-peer predicate sync uses: pairing-trusted
+        // in node_trust AND a gossip_peers row with that pubkey.
+        let paired = |k: &[u8; 32]| -> bool {
+            store.node_trust_is_pairing_trusted(k).unwrap()
+                && store
+                    .connection()
+                    .query_row(
+                        "SELECT COUNT(*) FROM gossip_peers WHERE node_pubkey = ?1",
+                        params![&k[..]],
+                        |row| row.get::<_, i64>(0),
+                    )
+                    .unwrap()
+                    > 0
+        };
+        assert!(paired(&key));
+        assert!(!paired(&other));
+
+        // ON CONFLICT path: a pre-existing address-book row for the
+        // hostname gets its node_pubkey set on approve.
+        let key2 = [0xefu8; 32];
+        store
+            .gossip_peers_add_or_update("conflict-box", 9002, 8002, None)
+            .unwrap();
+        let id2 = store
+            .box_pair_upsert_request(&key2, "conflict-box", 9002, 8002, None, 101)
+            .unwrap();
+        assert!(store.box_pair_approve(id2, 201).unwrap());
+        let raw2: Option<Vec<u8>> = store
+            .connection()
+            .query_row(
+                "SELECT node_pubkey FROM gossip_peers WHERE hostname = ?1",
+                params!["conflict-box"],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(raw2.as_deref(), Some(&key2[..]));
+        assert!(paired(&key2));
     }
 
     #[test]
