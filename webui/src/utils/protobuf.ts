@@ -325,6 +325,29 @@ const PROTO_DEFINITION = `
     bytes actor_device_pubkey = 7;
     bytes signature = 8;
   }
+
+  message MessageReaction {
+    string target_id = 1;
+    string context = 2;
+    string emoji = 3;
+    bool removed = 4;
+    uint64 updated_at = 5;
+    bytes actor_member_pubkey = 6;
+    bytes actor_device_pubkey = 7;
+    bytes signature = 8;
+  }
+
+  message MissedCallNote {
+    bytes call_id = 1;
+    bytes caller_member_pubkey = 2;
+    bytes caller_device_pubkey = 3;
+    bytes callee_member_pubkey = 4;
+    uint64 created_at = 5;
+    bytes voice_blob_id = 6;
+    uint64 voice_duration_seconds = 7;
+    string voice_format = 8;
+    bytes signature = 9;
+  }
 `
 
 interface Types {
@@ -346,6 +369,8 @@ interface Types {
   TvState: protobuf.Type
   CouchSeat: protobuf.Type
   CouchChat: protobuf.Type
+  MessageReaction: protobuf.Type
+  MissedCallNote: protobuf.Type
 }
 
 let cached: Types | null = null
@@ -372,6 +397,8 @@ function types(): Types {
     TvState: root.lookupType('tinyweb.TvState'),
     CouchSeat: root.lookupType('tinyweb.CouchSeat'),
     CouchChat: root.lookupType('tinyweb.CouchChat'),
+    MessageReaction: root.lookupType('tinyweb.MessageReaction'),
+    MissedCallNote: root.lookupType('tinyweb.MissedCallNote'),
   }
   return cached
 }
@@ -1243,4 +1270,105 @@ export function serializeCouchChat(c: CouchChatData): Uint8Array {
   const err = t.CouchChat.verify(proto)
   if (err) throw new Error(`Invalid CouchChat: ${err}`)
   return new Uint8Array(t.CouchChat.encode(t.CouchChat.create(proto)).finish())
+}
+
+// ---- MessageReaction (content.proto; reactions, type 163) ----
+
+/** CONTENT_MESSAGE_REACTION in envelope.proto (rust/src/reactions.rs). */
+export const CONTENT_MESSAGE_REACTION = 163
+
+export interface MessageReactionData {
+  targetId: string // thread-item id of the message reacted to
+  context: string // DM partner member hex or group id hex
+  emoji: string // '' when removed
+  removed: boolean
+  updatedAt: number // unix seconds; the version clock
+  actorMemberPubkey: Uint8Array // 32 bytes
+  actorDevicePubkey: Uint8Array // 32 bytes
+  signature: Uint8Array // 64 bytes
+}
+
+export function serializeMessageReaction(r: MessageReactionData): Uint8Array {
+  const t = types()
+  const proto = {
+    target_id: r.targetId || '',
+    context: r.context || '',
+    emoji: r.emoji || '',
+    removed: r.removed || false,
+    updated_at: r.updatedAt,
+    actor_member_pubkey: r.actorMemberPubkey,
+    actor_device_pubkey: r.actorDevicePubkey,
+    signature: r.signature,
+  }
+  const err = t.MessageReaction.verify(proto)
+  if (err) throw new Error(`Invalid MessageReaction: ${err}`)
+  return new Uint8Array(t.MessageReaction.encode(t.MessageReaction.create(proto)).finish())
+}
+
+export function deserializeMessageReaction(bytes: Uint8Array): MessageReactionData {
+  const t = types()
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  const r = t.MessageReaction.decode(bytes) as any
+  return {
+    targetId: r.target_id || '',
+    context: r.context || '',
+    emoji: r.emoji || '',
+    removed: !!r.removed,
+    updatedAt: Number(r.updated_at || 0),
+    actorMemberPubkey: asBytes(r.actor_member_pubkey),
+    actorDevicePubkey: asBytes(r.actor_device_pubkey),
+    signature: asBytes(r.signature),
+  }
+}
+
+// ---- MissedCallNote (content.proto; missed-call notes, type 172) ----
+
+/** CONTENT_MISSED_CALL_NOTE in envelope.proto (rust/src/missed.rs). */
+export const CONTENT_MISSED_CALL_NOTE = 172
+
+export interface MissedCallNoteData {
+  callId: Uint8Array // 16 bytes, stable per call
+  callerMemberPubkey: Uint8Array // 32 bytes
+  callerDevicePubkey: Uint8Array // 32 bytes
+  calleeMemberPubkey: Uint8Array // 32 bytes
+  createdAt: number // unix seconds
+  voiceBlobId: Uint8Array // 32 bytes, or empty for a plain note
+  voiceDurationSeconds: number // 0 when no voice note
+  voiceFormat: string // e.g. 'm4a'; '' when no voice note
+  signature: Uint8Array // 64 bytes
+}
+
+export function serializeMissedCallNote(n: MissedCallNoteData): Uint8Array {
+  const t = types()
+  const proto = {
+    call_id: n.callId,
+    caller_member_pubkey: n.callerMemberPubkey,
+    caller_device_pubkey: n.callerDevicePubkey,
+    callee_member_pubkey: n.calleeMemberPubkey,
+    created_at: n.createdAt,
+    voice_blob_id: n.voiceBlobId || new Uint8Array(0),
+    voice_duration_seconds: n.voiceDurationSeconds || 0,
+    voice_format: n.voiceFormat || '',
+    signature: n.signature,
+  }
+  const err = t.MissedCallNote.verify(proto)
+  if (err) throw new Error(`Invalid MissedCallNote: ${err}`)
+  return new Uint8Array(t.MissedCallNote.encode(t.MissedCallNote.create(proto)).finish())
+}
+
+export function deserializeMissedCallNote(bytes: Uint8Array): MissedCallNoteData {
+  const t = types()
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  const n = t.MissedCallNote.decode(bytes) as any
+  return {
+    callId: asBytes(n.call_id),
+    callerMemberPubkey: asBytes(n.caller_member_pubkey),
+    callerDevicePubkey: asBytes(n.caller_device_pubkey),
+    calleeMemberPubkey: asBytes(n.callee_member_pubkey),
+    createdAt: Number(n.created_at || 0),
+    voiceBlobId: asBytes(n.voice_blob_id),
+    voiceDurationSeconds: Number(n.voice_duration_seconds || 0),
+    voiceFormat: n.voice_format || '',
+    signature: asBytes(n.signature),
+  }
 }

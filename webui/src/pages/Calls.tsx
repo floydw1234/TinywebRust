@@ -1,11 +1,15 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
 import sodium from 'libsodium-wrappers'
 import {
+  fetchBlobBytes,
   getCallSignals,
   getHouseholdDevices,
+  getMissedNotes,
   submitContent,
+  submitMissedNote,
   type CallSignalRow,
   type HouseholdMember,
+  type MissedNoteRecord,
 } from '../api'
 import { fromHex, shortHex } from '../utils/hex'
 import {
@@ -420,6 +424,81 @@ export default function Calls({ identity }: Props) {
     void callsIdentityReady().then(setEnrolled)
   }, [])
 
+  // ---- Missed-call notes (172, W3) ----
+
+  const [notes, setNotes] = useState<MissedNoteRecord[]>([])
+  const [notesErr, setNotesErr] = useState('')
+  const [notePick, setNotePick] = useState('')
+  const [noteFile, setNoteFile] = useState<File | null>(null)
+  const [noteStatus, setNoteStatus] = useState('')
+  const [noteBusy, setNoteBusy] = useState(false)
+  const [voiceUrls, setVoiceUrls] = useState<Record<string, string>>({})
+  const [voiceErr, setVoiceErr] = useState('')
+
+  const memberLabel = (hex: string): string => {
+    const m = members.find((x) => x.member === hex)
+    return m?.username || shortHex(hex)
+  }
+
+  const loadNotes = useCallback(async () => {
+    setNotesErr('')
+    try {
+      setNotes(await getMissedNotes(0))
+    } catch (e) {
+      setNotes([])
+      setNotesErr(fail('Failed to load missed-call notes', e))
+    }
+  }, [])
+
+  useEffect(() => {
+    if (identity) void loadNotes()
+  }, [identity, loadNotes])
+
+  /** Fetch a voice blob and hand the <audio> element an object URL for it. */
+  const playVoice = async (note: MissedNoteRecord) => {
+    setVoiceErr('')
+    try {
+      if (voiceUrls[note.call_id]) return
+      const bytes = await fetchBlobBytes(note.voice_blob_id)
+      const url = URL.createObjectURL(new Blob([bytes as BlobPart], { type: 'application/octet-stream' }))
+      setVoiceUrls((prev) => ({ ...prev, [note.call_id]: url }))
+    } catch (e) {
+      setVoiceErr(fail('Failed to fetch voice note', e))
+    }
+  }
+
+  const postNote = async () => {
+    if (!notePick) {
+      setNoteStatus('Pick a member to leave the note for.')
+      return
+    }
+    setNoteBusy(true)
+    setNoteStatus('')
+    try {
+      let voice
+      if (noteFile) {
+        const bytes = new Uint8Array(await noteFile.arrayBuffer())
+        const ext = noteFile.name.split('.').pop()?.toLowerCase() || 'm4a'
+        voice = {
+          bytes,
+          durationSeconds: 0,
+          format: ['m4a', 'mp3', 'wav', 'ogg', 'webm'].includes(ext) ? ext : 'm4a',
+          filename: noteFile.name,
+        }
+      }
+      const res = await submitMissedNote(notePick, voice)
+      setNoteStatus(
+        `Note posted: call ${res.callIdHex}${res.voiceBlobIdHex ? `, voice blob ${res.voiceBlobIdHex}` : ' (plain note)'}`,
+      )
+      setNoteFile(null)
+      await loadNotes()
+    } catch (e) {
+      setNoteStatus(fail('Failed to post missed-call note', e))
+    } finally {
+      setNoteBusy(false)
+    }
+  }
+
   useEffect(() => stopTimers, [stopTimers])
 
   if (!identity) {
@@ -508,6 +587,66 @@ export default function Calls({ identity }: Props) {
         <div className="row" style={{ marginTop: 10 }}>
           <button className="secondary" onClick={() => void loadMembers()}>Refresh</button>
         </div>
+      </div>
+
+      <div className="card">
+        <h2>Missed-call notes</h2>
+        <p className="status-line">
+          Notes left for you when a call was missed (newest first). Only notes addressed to
+          you ever come back from the box.
+        </p>
+        <button className="secondary" onClick={() => void loadNotes()}>
+          Refresh (GET /missed-notes)
+        </button>
+        {notesErr && <p className="status-line status-bad">{notesErr}</p>}
+        {voiceErr && <p className="status-line status-bad">{voiceErr}</p>}
+        {!notesErr && notes.length === 0 && (
+          <p className="status-line">No missed-call notes yet.</p>
+        )}
+        {notes.map((n) => (
+          <div key={n.call_id} className="msg">
+            <div className="meta">
+              From {memberLabel(n.caller_member_pubkey)} → {memberLabel(n.callee_member_pubkey)} ·{' '}
+              {new Date(n.created_at * 1000).toLocaleString()} · call{' '}
+              <span className="mono">{shortHex(n.call_id)}</span>
+            </div>
+            <div className="status-line">
+              {n.voice_blob_id
+                ? `Voice note · ${n.voice_duration_seconds}s · ${n.voice_format || 'audio'} · blob ${shortHex(n.voice_blob_id)}`
+                : 'Plain missed-call note (no voice)'}
+            </div>
+            {n.voice_blob_id && (
+              <div className="row" style={{ marginTop: 4 }}>
+                <button className="secondary" onClick={() => void playVoice(n)}>
+                  Load voice note
+                </button>
+                {voiceUrls[n.call_id] && <audio controls src={voiceUrls[n.call_id]} />}
+              </div>
+            )}
+          </div>
+        ))}
+        <h3>Leave a note</h3>
+        <label className="field">For member</label>
+        <select value={notePick} onChange={(e) => setNotePick(e.target.value)}>
+          <option value="">Pick a member…</option>
+          {members.map((m) => (
+            <option key={m.member} value={m.member}>
+              {m.username || shortHex(m.member)}
+            </option>
+          ))}
+        </select>
+        <label className="field">Voice note audio file (optional)</label>
+        <input
+          type="file"
+          accept="audio/*"
+          onChange={(e) => setNoteFile(e.target.files?.[0] || null)}
+        />
+        <div className="row" style={{ marginTop: 8 }}>
+          <button onClick={() => void postNote()} disabled={noteBusy || !notePick}>
+            Post note
+          </button>
+        </div>
+        {noteStatus && <p className="status-line">{noteStatus}</p>}
       </div>
     </div>
   )

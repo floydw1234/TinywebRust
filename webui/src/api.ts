@@ -24,7 +24,9 @@ import {
 } from './utils/protobuf'
 import { buildPhotoCommentEnvelope } from './utils/photoComments'
 import { buildEventRsvpEnvelope, type RsvpStatus } from './utils/rsvp'
-import { buildLibraryBlobEnvelope } from './utils/watch'
+import { buildReactionEnvelope } from './utils/reactions'
+import { buildMissedNoteEnvelope, CALL_ID_SIZE } from './utils/missedNotes'
+import { buildLibraryBlobEnvelope, sha256Bytes } from './utils/watch'
 import keyStore from './utils/keystore'
 import {
   enrollmentKeysLoaded,
@@ -1706,4 +1708,206 @@ export async function submitPhotoComment(photoIdHex: string, text: string): Prom
   const r = await submitPhotoCommentRaw(photoIdHex, text)
   throwIfError(r, 'Failed to post photo comment')
   return r.json ?? r.text
+}
+
+// ---- Reactions (163) + missed-call notes (172), W3 ----
+
+export interface ReactionRecord {
+  target_id: string // thread-item id of the message reacted to
+  context: string // DM partner member hex or group id hex
+  emoji: string // '' when removed
+  removed: boolean
+  actor_member_pubkey: string // hex member pubkey
+  updated_at: number // unix seconds; the version clock
+}
+
+/** Raw GET /reactions — status + body, never throws on HTTP errors. */
+export async function getReactionsRaw(
+  context: string,
+  targetId?: string,
+  includeRemoved = false,
+): Promise<ApiResult> {
+  let path = `/reactions?context=${encodeURIComponent(context)}`
+  if (targetId) path += `&target_id=${encodeURIComponent(targetId)}`
+  if (includeRemoved) path += '&include_removed=1'
+  return rawFetch('GET', path, { signed: true })
+}
+
+/**
+ * GET /reactions?context=<id>[&target_id=<id>][&include_removed=1]
+ * — the current reactions for one thread: the newest version
+ * per (target_id, reacting member) in `context` (a DM partner
+ * member hex or a group id hex; rust/src/api.rs
+ * `handle_list_reactions`). Removed reactions are hidden
+ * unless `includeRemoved` is set. Any enrolled household
+ * member may read a context's reactions.
+ */
+export async function getReactions(
+  context: string,
+  targetId?: string,
+  includeRemoved = false,
+): Promise<ReactionRecord[]> {
+  const r = await getReactionsRaw(context, targetId, includeRemoved)
+  throwIfError(r, 'Failed to list reactions')
+  return (r.json?.reactions || []) as ReactionRecord[]
+}
+
+/** Raw reaction submit: build the type-163 envelope (utils/reactions.ts) and submit it. */
+export async function submitReactionRaw(
+  targetId: string,
+  context: string,
+  emoji: string,
+  removed: boolean,
+  updatedAt?: number,
+): Promise<ApiResult> {
+  const envelope = await buildReactionEnvelope(targetId, context, emoji, removed, updatedAt)
+  return submitContentRaw(envelope)
+}
+
+/**
+ * Submit a reaction (type 163 via POST /content/submit,
+ * rust/src/reactions.rs). Set/change/remove are the same
+ * record re-issued with a later `updatedAt` version clock;
+ * `removed: true` (emoji ignored) takes the caller's reaction
+ * back. The reacting member is the signed-in member; the
+ * node rejects a stale or same-clock-conflicting version —
+ * surfaced verbatim. Throws with the server's reason.
+ */
+export async function submitReaction(
+  targetId: string,
+  context: string,
+  emoji: string,
+  removed: boolean,
+  updatedAt?: number,
+): Promise<unknown> {
+  const r = await submitReactionRaw(targetId, context, emoji, removed, updatedAt)
+  throwIfError(r, 'Failed to submit reaction')
+  return r.json ?? r.text
+}
+
+export interface MissedNoteRecord {
+  call_id: string // hex, 16 bytes
+  caller_member_pubkey: string // hex
+  caller_device_pubkey: string // hex
+  callee_member_pubkey: string // hex
+  created_at: number // unix seconds
+  voice_blob_id: string // hex, 32 bytes; '' for a plain note
+  voice_duration_seconds: number // 0 when no voice note
+  voice_format: string // e.g. 'm4a'; '' when no voice note
+}
+
+/** Raw GET /missed-notes — status + body, never throws on HTTP errors. */
+export async function getMissedNotesRaw(since = 0): Promise<ApiResult> {
+  return rawFetch('GET', `/missed-notes?since=${Math.max(0, Math.floor(since))}`, {
+    signed: true,
+  })
+}
+
+/**
+ * GET /missed-notes?since=<unix seconds> — missed-call notes
+ * addressed TO the caller (as callee) with created_at > since,
+ * newest first (rust/src/api.rs `handle_missed_notes`). A
+ * member only ever receives their own notes.
+ */
+export async function getMissedNotes(since = 0): Promise<MissedNoteRecord[]> {
+  const r = await getMissedNotesRaw(since)
+  throwIfError(r, 'Failed to list missed-call notes')
+  return (r.json?.notes || []) as MissedNoteRecord[]
+}
+
+export interface MissedNoteVoice {
+  /** Raw audio bytes; their SHA-256 is the voice blob id. */
+  bytes: Uint8Array
+  durationSeconds: number
+  /** Voice format, e.g. 'm4a'. */
+  format: string
+  filename?: string
+}
+
+export interface SubmitMissedNoteResult {
+  callIdHex: string // hex, 16 bytes
+  /** Hex voice blob id, or '' for a plain note. */
+  voiceBlobIdHex: string
+  result: unknown
+}
+
+/**
+ * Raw missed-note submit with an optional voice blob: the
+ * blob is announced (type 165, bench raw-bytes library mode
+ * via utils/watch.ts `buildLibraryBlobEnvelope`, kind 'file'
+ * as in iPhone `Client.uploadBlob`) and uploaded with
+ * `uploadBlob` BEFORE the type-172 envelope is built — the
+ * box refuses PUT /blobs/:id for unannounced blobs and the
+ * note must name the stored blob (iPhone flow:
+ * `sendVoiceNote` uploads, then posts the signed note).
+ * Status + body, never throws on HTTP errors.
+ */
+export async function submitMissedNoteRaw(
+  calleeMemberHex: string,
+  voice?: MissedNoteVoice,
+  callId?: Uint8Array,
+  createdAt?: number,
+): Promise<{ submit: ApiResult; callIdHex: string; voiceBlobIdHex: string }> {
+  let callee: Uint8Array
+  try {
+    callee = fromHex(calleeMemberHex)
+  } catch {
+    throw new Error('callee member pubkey is not 32 bytes of hex')
+  }
+  if (callee.length !== 32) throw new Error('callee member pubkey is not 32 bytes of hex')
+  await sodium.ready
+  const id: Uint8Array =
+    callId && callId.length === CALL_ID_SIZE
+      ? new Uint8Array(callId)
+      : sodium.randombytes_buf(CALL_ID_SIZE)
+  let voiceBlobId: Uint8Array = new Uint8Array(0)
+  if (voice) {
+    voiceBlobId = new Uint8Array(sha256Bytes(voice.bytes))
+    const announce = await buildLibraryBlobEnvelope({
+      blobId: voiceBlobId,
+      size: voice.bytes.length,
+      filename: voice.filename || '',
+      kind: 'file',
+    })
+    const ar = await submitContentRaw(announce)
+    throwIfError(ar, 'Failed to announce voice blob')
+    await uploadBlob(toHex(voiceBlobId), voice.bytes, () => {})
+  }
+  const envelope = await buildMissedNoteEnvelope({
+    callId: id,
+    calleeMemberPubkey: callee,
+    createdAt,
+    voiceBlobId,
+    voiceDurationSeconds: voice ? voice.durationSeconds : 0,
+    voiceFormat: voice ? voice.format : '',
+  })
+  const submit = await submitContentRaw(envelope)
+  return {
+    submit,
+    callIdHex: toHex(id),
+    voiceBlobIdHex: voice ? toHex(voiceBlobId) : '',
+  }
+}
+
+/**
+ * Post a missed-call note (type 172 via POST /content/submit,
+ * rust/src/missed.rs) to `calleeMemberHex`, with an optional
+ * voice blob uploaded first. Every note is a distinct record
+ * (fresh random call id unless one is given); there is no
+ * version rule. Throws with the server's reason verbatim.
+ */
+export async function submitMissedNote(
+  calleeMemberHex: string,
+  voice?: MissedNoteVoice,
+  callId?: Uint8Array,
+  createdAt?: number,
+): Promise<SubmitMissedNoteResult> {
+  const { submit, callIdHex, voiceBlobIdHex } = await submitMissedNoteRaw(
+    calleeMemberHex,
+    voice,
+    callId,
+    createdAt,
+  )
+  throwIfError(submit, 'Failed to post missed-call note')
+  return { callIdHex, voiceBlobIdHex, result: submit.json ?? submit.text }
 }
