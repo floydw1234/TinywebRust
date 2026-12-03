@@ -348,6 +348,29 @@ const PROTO_DEFINITION = `
     string voice_format = 8;
     bytes signature = 9;
   }
+
+  message GameRecord {
+    bytes game_id = 1;
+    uint64 seq = 2;
+    string kind = 3;
+    string game_kind = 4;
+    bytes actor_member_pubkey = 5;
+    bytes actor_device_pubkey = 6;
+    repeated bytes players = 7;
+    bytes payload = 8;
+    uint64 created_at = 9;
+    bytes signature = 10;
+  }
+
+  message GameChat {
+    bytes game_id = 1;
+    bytes chat_id = 2;
+    bytes actor_member_pubkey = 3;
+    bytes actor_device_pubkey = 4;
+    uint64 created_at = 5;
+    string text = 6;
+    bytes signature = 7;
+  }
 `
 
 interface Types {
@@ -371,6 +394,8 @@ interface Types {
   CouchChat: protobuf.Type
   MessageReaction: protobuf.Type
   MissedCallNote: protobuf.Type
+  GameRecord: protobuf.Type
+  GameChat: protobuf.Type
 }
 
 let cached: Types | null = null
@@ -399,6 +424,8 @@ function types(): Types {
     CouchChat: root.lookupType('tinyweb.CouchChat'),
     MessageReaction: root.lookupType('tinyweb.MessageReaction'),
     MissedCallNote: root.lookupType('tinyweb.MissedCallNote'),
+    GameRecord: root.lookupType('tinyweb.GameRecord'),
+    GameChat: root.lookupType('tinyweb.GameChat'),
   }
   return cached
 }
@@ -1354,6 +1381,104 @@ export function serializeMissedCallNote(n: MissedCallNoteData): Uint8Array {
   const err = t.MissedCallNote.verify(proto)
   if (err) throw new Error(`Invalid MissedCallNote: ${err}`)
   return new Uint8Array(t.MissedCallNote.encode(t.MissedCallNote.create(proto)).finish())
+}
+
+// ---- GameRecord / GameChat (games, types 174/175, W7) ----
+
+/** CONTENT_GAME_RECORD in envelope.proto (rust/src/games.rs). */
+export const CONTENT_GAME_RECORD = 174
+/** CONTENT_GAME_CHAT in envelope.proto (rust/src/games.rs). */
+export const CONTENT_GAME_CHAT = 175
+
+export interface GameRecordData {
+  gameId: Uint8Array // 16 bytes, stable per game
+  seq: number // 0 = setout, then 1, 2, 3…
+  kind: string // 'setout' | 'move' | 'resign' | 'finish'
+  gameKind: string // setout only; '' otherwise
+  actorMemberPubkey: Uint8Array // 32 bytes
+  actorDevicePubkey: Uint8Array // 32 bytes
+  players: Uint8Array[] // seat order; setout only
+  payload: Uint8Array // move payload bytes; empty otherwise
+  createdAt: number // unix seconds
+  signature: Uint8Array // 64 bytes
+}
+
+export function serializeGameRecord(r: GameRecordData): Uint8Array {
+  const t = types()
+  const proto = {
+    game_id: r.gameId,
+    seq: r.seq,
+    kind: r.kind || '',
+    game_kind: r.gameKind || '',
+    actor_member_pubkey: r.actorMemberPubkey,
+    actor_device_pubkey: r.actorDevicePubkey,
+    players: r.players || [],
+    payload: r.payload || new Uint8Array(0),
+    created_at: r.createdAt,
+    signature: r.signature,
+  }
+  const err = t.GameRecord.verify(proto)
+  if (err) throw new Error(`Invalid GameRecord: ${err}`)
+  return new Uint8Array(t.GameRecord.encode(t.GameRecord.create(proto)).finish())
+}
+
+export function deserializeGameRecord(bytes: Uint8Array): GameRecordData {
+  const t = types()
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  const r = t.GameRecord.decode(bytes) as any
+  return {
+    gameId: asBytes(r.game_id),
+    seq: Number(r.seq || 0),
+    kind: r.kind || '',
+    gameKind: r.game_kind || '',
+    actorMemberPubkey: asBytes(r.actor_member_pubkey),
+    actorDevicePubkey: asBytes(r.actor_device_pubkey),
+    players: (r.players || []).map((p: unknown) => asBytes(p)),
+    payload: asBytes(r.payload),
+    createdAt: Number(r.created_at || 0),
+    signature: asBytes(r.signature),
+  }
+}
+
+export interface GameChatData {
+  gameId: Uint8Array // 16 bytes
+  chatId: Uint8Array // 16 bytes, random per line
+  actorMemberPubkey: Uint8Array // 32 bytes
+  actorDevicePubkey: Uint8Array // 32 bytes
+  createdAt: number // unix seconds
+  text: string
+  signature: Uint8Array // 64 bytes
+}
+
+export function serializeGameChat(c: GameChatData): Uint8Array {
+  const t = types()
+  const proto = {
+    game_id: c.gameId,
+    chat_id: c.chatId,
+    actor_member_pubkey: c.actorMemberPubkey,
+    actor_device_pubkey: c.actorDevicePubkey,
+    created_at: c.createdAt,
+    text: c.text || '',
+    signature: c.signature,
+  }
+  const err = t.GameChat.verify(proto)
+  if (err) throw new Error(`Invalid GameChat: ${err}`)
+  return new Uint8Array(t.GameChat.encode(t.GameChat.create(proto)).finish())
+}
+
+export function deserializeGameChat(bytes: Uint8Array): GameChatData {
+  const t = types()
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  const c = t.GameChat.decode(bytes) as any
+  return {
+    gameId: asBytes(c.game_id),
+    chatId: asBytes(c.chat_id),
+    actorMemberPubkey: asBytes(c.actor_member_pubkey),
+    actorDevicePubkey: asBytes(c.actor_device_pubkey),
+    createdAt: Number(c.created_at || 0),
+    text: c.text || '',
+    signature: asBytes(c.signature),
+  }
 }
 
 export function deserializeMissedCallNote(bytes: Uint8Array): MissedCallNoteData {
