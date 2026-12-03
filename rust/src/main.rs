@@ -92,6 +92,9 @@ pub struct NodeConfig {
     /// Shared secret for the wake endpoint
     /// (`TINYWEB_WAKE_SECRET`); `None` disables wake-ups.
     pub wake_secret: Option<String>,
+    /// Box classifier / auto-scan switch (`TINYWEB_CLASSIFIER`);
+    /// `false` skips scanner construction entirely (no ONNX init).
+    pub classifier_enabled: bool,
 }
 
 impl Default for NodeConfig {
@@ -114,6 +117,7 @@ impl Default for NodeConfig {
             log_level: "INFO".to_string(),
             wake_url: push::DEFAULT_WAKE_URL.to_string(),
             wake_secret: None,
+            classifier_enabled: true,
         }
     }
 }
@@ -151,6 +155,21 @@ impl NodeConfig {
             return Err("max_payload_bytes must be > 0".to_string());
         }
         Ok(())
+    }
+}
+
+/// Pure parse of the `TINYWEB_CLASSIFIER` value: `off`, `0`,
+/// and `false` (ASCII case-insensitive, trimmed) disable the
+/// classifier; unset and every other value leave it enabled.
+fn classifier_setting_enabled(value: Option<&str>) -> bool {
+    match value {
+        None => true,
+        Some(v) => {
+            let trimmed = v.trim();
+            !(trimmed.eq_ignore_ascii_case("off")
+                || trimmed == "0"
+                || trimmed.eq_ignore_ascii_case("false"))
+        }
     }
 }
 
@@ -225,6 +244,9 @@ pub fn apply_env_overrides(config: &mut NodeConfig) {
         if !v.is_empty() {
             config.wake_secret = Some(v);
         }
+    }
+    if let Ok(v) = std::env::var("TINYWEB_CLASSIFIER") {
+        config.classifier_enabled = classifier_setting_enabled(Some(&v));
     }
     if let Ok(v) = std::env::var("TINYWEB_LOG_LEVEL") {
         if v.eq_ignore_ascii_case("ERROR") {
@@ -828,7 +850,10 @@ fn run() -> i32 {
     // and the node says so once, plainly. The classifier path
     // taken (ONNX or wordlist fallback) is named in the log line;
     // no message content is ever logged.
-    let box_scanner: Option<Arc<scanner::BoxScanner>> = if key_loaded {
+    let box_scanner: Option<Arc<scanner::BoxScanner>> = if key_loaded && !config.classifier_enabled {
+        println!("classifier: disabled by config");
+        None
+    } else if key_loaded {
         match keystore::keystore_get_private_key() {
             Ok(secret) => {
                 let mut seed = [0u8; 32];
@@ -1228,6 +1253,24 @@ mod tests {
             secret: Some("test-secret".to_string()),
         };
         assert!(wake.service().is_some());
+    }
+
+    #[test]
+    fn classifier_setting_enabled_parses_off_values() {
+        // Unset leaves the classifier enabled.
+        assert!(classifier_setting_enabled(None));
+        // Disabling values, ASCII case-insensitive and trimmed.
+        assert!(!classifier_setting_enabled(Some("off")));
+        assert!(!classifier_setting_enabled(Some("OFF")));
+        assert!(!classifier_setting_enabled(Some("0")));
+        assert!(!classifier_setting_enabled(Some("false")));
+        assert!(!classifier_setting_enabled(Some(" False ")));
+        // Any other value leaves it enabled.
+        assert!(classifier_setting_enabled(Some("on")));
+        assert!(classifier_setting_enabled(Some("")));
+        assert!(classifier_setting_enabled(Some("anything-else")));
+        // Default config keeps the classifier enabled.
+        assert!(NodeConfig::default().classifier_enabled);
     }
 
     #[test]
