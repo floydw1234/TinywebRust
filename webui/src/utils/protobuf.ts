@@ -1008,6 +1008,37 @@ export function serializeBlobAnnouncement(a: BlobAnnouncementData): Uint8Array {
   return new Uint8Array(t.BlobAnnouncement.encode(t.BlobAnnouncement.create(proto)).finish())
 }
 
+export function deserializeBlobAnnouncement(bytes: Uint8Array): BlobAnnouncementData {
+  const t = types()
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  const a = t.BlobAnnouncement.decode(bytes) as any
+  return {
+    blobId: asBytes(a.blob_id),
+    size: Number(a.size || 0),
+    kind: a.kind || '',
+    filename: a.filename || '',
+    senderMemberPubkey: asBytes(a.sender_member_pubkey),
+    senderDevicePubkey: asBytes(a.sender_device_pubkey),
+    createdAt: Number(a.created_at || 0),
+    updatedAt: Number(a.updated_at || 0),
+    deleted: !!a.deleted,
+    groupId: asBytes(a.group_id),
+    sessionId: asBytes(a.session_id),
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    keyWraps: (a.key_wraps || []).map((w: any) => ({
+      recipientMemberPubkey: asBytes(w.recipient_member_pubkey),
+      recipientDevicePubkey: asBytes(w.recipient_device_pubkey),
+      ephemeralPubkey: asBytes(w.ephemeral_pubkey),
+      keyNonce: asBytes(w.key_nonce),
+      wrappedKey: asBytes(w.wrapped_key),
+    })),
+    signature: asBytes(a.signature),
+    actorMemberPubkey: asBytes(a.actor_member_pubkey),
+    actorDevicePubkey: asBytes(a.actor_device_pubkey),
+    library: !!a.library,
+  }
+}
+
 export interface WatchLibraryItemData {
   itemId: Uint8Array // 16 bytes
   title: string
