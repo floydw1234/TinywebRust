@@ -10,15 +10,22 @@ import {
   type ChoreRepeat,
 } from './utils/chores'
 import {
+  CONTENT_BLOB_ANNOUNCEMENT,
   decodeLocationUpdate,
+  deserializeBlobAnnouncement,
   deserializeClientRequest,
   deserializeEnvelope,
   deserializeMessageList,
+  deserializeRawEnvelope,
   decodeConversationList,
   type ConversationSummary,
   type LocationUpdateData,
   type TinyMessage,
 } from './utils/protobuf'
+import { buildPhotoCommentEnvelope } from './utils/photoComments'
+import { buildLibraryBlobEnvelope } from './utils/watch'
+import keyStore from './utils/keystore'
+import { getEnrollmentMeta } from './utils/enrollment'
 
 /**
  * Node API client.
@@ -817,6 +824,18 @@ export async function uploadBlob(
   bytes: Uint8Array,
   onProgress: (percent: number) => void,
 ): Promise<unknown> {
+  // Node proof harnesses have no XMLHttpRequest: fall back to a
+  // plain signed fetch PUT (no progress events outside a browser).
+  if (typeof XMLHttpRequest === 'undefined') {
+    const r = await rawFetch('PUT', `/blobs/${blobIdHex}`, {
+      signed: true,
+      headers: { 'Content-Type': 'application/octet-stream' },
+      body: bytes as BodyInit,
+    })
+    throwIfError(r, 'Failed to upload blob')
+    onProgress(100)
+    return r.json ?? r.text
+  }
   const base = getBaseUrl()
   const url = `${base}/blobs/${blobIdHex}`
   const auth = await signRequest('PUT', `/blobs/${blobIdHex}`, '', bytes)
@@ -1213,5 +1232,167 @@ export async function sendBackChoreRaw(choreId: string): Promise<ApiResult> {
 export async function sendBackChore(choreId: string): Promise<unknown> {
   const r = await sendBackChoreRaw(choreId)
   throwIfError(r, 'Failed to send chore back')
+  return r.json ?? r.text
+}
+
+// ---- Photos: photo wall (165) + photo comments (176, W2) ----
+
+export interface PhotoWallPhoto {
+  blob_id: string // hex, 32 bytes (SHA-256 of the blob bytes)
+  size: number
+  kind: string // 'photo' for wall entries
+  filename: string
+  sender_member_pubkey: string // hex author member pubkey
+  sender_device_pubkey: string // hex author device pubkey
+  created_at: number // unix seconds
+  updated_at: number // unix seconds
+  library: boolean
+}
+
+export interface PhotoComment {
+  photo: string // hex blob id
+  text: string
+  comment_id: string // hex, 16 bytes
+  member_pubkey: string // hex author member pubkey (GET /photo-comments field)
+  device_pubkey: string // hex author device pubkey
+  created_at: number // unix seconds
+}
+
+async function photoWallSelfHex(): Promise<string> {
+  await keyStore.init()
+  if (keyStore.isKeypairLoaded()) return keyStore.getPublicKeyHex()
+  const meta = getEnrollmentMeta()
+  if (meta?.memberPubkey) return meta.memberPubkey
+  throw new Error('No identity loaded. Generate or import one on the Dashboard tab first.')
+}
+
+/**
+ * Raw GET /content/recent?content_type=165 — the box has no
+ * dedicated photo-wall projection; the wall is the household
+ * broadcast listing of blob announcements (api.rs
+ * `handle_content_recent` + `is_broadcast_content_type(165)`),
+ * which is also what the iPhone reads. `for` must be the
+ * requester (member key) or one of their device keys.
+ */
+export async function getPhotoWallRaw(limit = 100): Promise<ApiResult> {
+  const self = await photoWallSelfHex()
+  return rawFetch(
+    'GET',
+    `/content/recent?for=${encodeURIComponent(self)}&content_type=${CONTENT_BLOB_ANNOUNCEMENT}&limit=${limit}`,
+    { signed: true },
+  )
+}
+
+/**
+ * GET the photo wall: decode every type-165 envelope payload as
+ * a BlobAnnouncement, keep the newest version per blob id, and
+ * keep live photos (`kind === 'photo'`, not tombstoned), newest
+ * first. Watch-library blobs ride the same content type with
+ * other kinds, so the kind filter is what makes this a wall.
+ */
+export async function getPhotoWall(limit = 100): Promise<PhotoWallPhoto[]> {
+  const r = await getPhotoWallRaw(limit)
+  throwIfError(r, 'Failed to list photo wall')
+  const envelopes = (r.json?.envelopes || []) as FetchedEnvelope[]
+  const byBlob = new Map<string, PhotoWallPhoto>()
+  for (const item of envelopes) {
+    if (item.content_type !== CONTENT_BLOB_ANNOUNCEMENT) continue
+    const env = deserializeRawEnvelope(fromHex(item.envelope))
+    const a = deserializeBlobAnnouncement(env.payloadCiphertext)
+    if (a.kind !== 'photo' || a.deleted) continue
+    const photo: PhotoWallPhoto = {
+      blob_id: toHex(a.blobId),
+      size: a.size,
+      kind: a.kind,
+      filename: a.filename,
+      sender_member_pubkey: toHex(a.senderMemberPubkey),
+      sender_device_pubkey: toHex(a.senderDevicePubkey),
+      created_at: a.createdAt,
+      updated_at: a.updatedAt,
+      library: a.library,
+    }
+    const prev = byBlob.get(photo.blob_id)
+    if (!prev || photo.updated_at >= prev.updated_at) byBlob.set(photo.blob_id, photo)
+  }
+  return [...byBlob.values()].sort((x, y) => y.created_at - x.created_at)
+}
+
+/**
+ * Raw photo announcement: build the type-165 BlobAnnouncement
+ * envelope and POST it via /content/submit. The record has no
+ * caption or mime field (content.proto BlobAnnouncement): it
+ * carries blob_id (SHA-256 of the bytes the caller uploads
+ * with `uploadBlob`), size, kind 'photo', filename, the sender
+ * member/device keys, created/updated clocks, and — because
+ * the bench uploads the file bytes as-is and renders them
+ * directly — library = true with no key wraps and no
+ * group/session (the raw-bytes mode rust/src/blobs.rs allows
+ * for exactly this; a non-library announcement would need
+ * per-device key wraps or a session reference over encrypted
+ * bytes). The announcement must reach the box BEFORE the
+ * bytes: PUT /blobs/:id refuses unannounced blobs.
+ */
+export async function postPhotoRaw(
+  blobIdHex: string,
+  size: number,
+  filename: string,
+): Promise<ApiResult> {
+  const blobId = fromHex(blobIdHex)
+  if (blobId.length !== 32) throw new Error('blob id is not 32 bytes of hex')
+  const envelope = await buildLibraryBlobEnvelope({
+    blobId,
+    size,
+    filename,
+    kind: 'photo',
+  })
+  return submitContentRaw(envelope)
+}
+
+/** Post a photo announcement (type 165 via /content/submit). Throws with the server's reason. */
+export async function postPhoto(
+  blobIdHex: string,
+  size: number,
+  filename: string,
+): Promise<unknown> {
+  const r = await postPhotoRaw(blobIdHex, size, filename)
+  throwIfError(r, 'Failed to post photo')
+  return r.json ?? r.text
+}
+
+/** Raw GET /photo-comments?photo=... — status + body, never throws on HTTP errors. */
+export async function getPhotoCommentsRaw(
+  photoIdHex: string,
+  since = 0,
+): Promise<ApiResult> {
+  return rawFetch(
+    'GET',
+    `/photo-comments?photo=${encodeURIComponent(photoIdHex)}&since=${Math.max(0, Math.floor(since))}`,
+    { signed: true },
+  )
+}
+
+/** GET /photo-comments — comments on one photo blob, posting order. */
+export async function getPhotoComments(
+  photoIdHex: string,
+  since = 0,
+): Promise<PhotoComment[]> {
+  const r = await getPhotoCommentsRaw(photoIdHex, since)
+  throwIfError(r, 'Failed to list photo comments')
+  return (r.json?.comments || []) as PhotoComment[]
+}
+
+/** Raw photo comment: build the type-176 envelope (utils/photoComments.ts) and submit it. */
+export async function submitPhotoCommentRaw(
+  photoIdHex: string,
+  text: string,
+): Promise<ApiResult> {
+  const envelope = await buildPhotoCommentEnvelope(photoIdHex, text)
+  return submitContentRaw(envelope)
+}
+
+/** Submit a photo comment (type 176 via /content/submit). Throws with the server's reason. */
+export async function submitPhotoComment(photoIdHex: string, text: string): Promise<unknown> {
+  const r = await submitPhotoCommentRaw(photoIdHex, text)
+  throwIfError(r, 'Failed to post photo comment')
   return r.json ?? r.text
 }
