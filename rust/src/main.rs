@@ -99,6 +99,13 @@ pub struct NodeConfig {
     /// serves LIGHT (`TINYWEB_LIGHT_DATASETS`): no box-share
     /// reading keys held and no classification for them.
     pub light_datasets: Vec<String>,
+    /// Additional dataset names served by this box under
+    /// `/d/<name>/` (`TINYWEB_DATASETS`); the primary dataset is
+    /// always served and never listed here.
+    pub datasets: Vec<String>,
+    /// `TINYWEB_DATASETS` entries rejected by
+    /// [`parse_datasets`], kept so startup can log each one.
+    pub datasets_rejected: Vec<String>,
 }
 
 impl Default for NodeConfig {
@@ -123,6 +130,8 @@ impl Default for NodeConfig {
             wake_secret: None,
             classifier_enabled: true,
             light_datasets: Vec::new(),
+            datasets: Vec::new(),
+            datasets_rejected: Vec::new(),
         }
     }
 }
@@ -175,6 +184,42 @@ fn parse_light_datasets(value: Option<&str>) -> Vec<String> {
             .filter(|entry| !entry.is_empty())
             .collect(),
     }
+}
+
+/// A dataset name is valid when it matches `[a-z0-9-]{1,32}`
+/// (checked after trim + ASCII lowercase).
+fn dataset_name_valid(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 32
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+}
+
+/// Pure parse of the `TINYWEB_DATASETS` value: comma-separated
+/// names of ADDITIONAL datasets, each trimmed and
+/// ASCII-lowercased, empties dropped. Returns `(valid, rejected)`:
+/// valid names match `[a-z0-9-]{1,32}`, duplicates collapse
+/// (first occurrence wins), and the reserved name `primary` is
+/// rejected; every rejected non-empty entry is returned in order
+/// so startup can log it by name.
+fn parse_datasets(value: Option<&str>) -> (Vec<String>, Vec<String>) {
+    let mut valid: Vec<String> = Vec::new();
+    let mut rejected: Vec<String> = Vec::new();
+    if let Some(v) = value {
+        for entry in v.split(',') {
+            let name = entry.trim().to_ascii_lowercase();
+            if name.is_empty() {
+                continue;
+            }
+            if name == "primary" || !dataset_name_valid(&name) {
+                rejected.push(name);
+            } else if !valid.contains(&name) {
+                valid.push(name);
+            }
+        }
+    }
+    (valid, rejected)
 }
 
 /// Per-dataset serving posture: the single decision gating both
@@ -296,6 +341,11 @@ pub fn apply_env_overrides(config: &mut NodeConfig) {
     if let Ok(v) = std::env::var("TINYWEB_LIGHT_DATASETS") {
         config.light_datasets = parse_light_datasets(Some(&v));
     }
+    if let Ok(v) = std::env::var("TINYWEB_DATASETS") {
+        let (valid, rejected) = parse_datasets(Some(&v));
+        config.datasets = valid;
+        config.datasets_rejected = rejected;
+    }
     if let Ok(v) = std::env::var("TINYWEB_LOG_LEVEL") {
         if v.eq_ignore_ascii_case("ERROR") {
             config.log_level = "ERROR".to_string();
@@ -415,6 +465,42 @@ pub fn reader_key_path() -> PathBuf {
 /// (Phase D1; the node's data dir for out-of-band bytes).
 pub fn blob_dir() -> PathBuf {
     PathBuf::from("state/blobs")
+}
+
+/// Root of an additional dataset: `state/datasets/<name>/`.
+pub fn dataset_root(name: &str) -> PathBuf {
+    PathBuf::from("state/datasets").join(name)
+}
+
+/// `state/datasets/<name>/storage/tinyweb.db` — mirrors the
+/// primary's `state/storage/tinyweb.db` shape.
+pub fn dataset_database_path(name: &str) -> PathBuf {
+    dataset_root(name).join("storage/tinyweb.db")
+}
+
+/// `state/datasets/<name>/blobs/` — mirrors the primary's
+/// `state/blobs/`.
+pub fn dataset_blob_dir(name: &str) -> PathBuf {
+    dataset_root(name).join("blobs")
+}
+
+/// Create an additional dataset's `storage/` and `blobs/` dirs.
+pub fn ensure_dataset_directories(name: &str) -> std::io::Result<()> {
+    std::fs::create_dir_all(dataset_root(name).join("storage"))?;
+    std::fs::create_dir_all(dataset_blob_dir(name))?;
+    Ok(())
+}
+
+/// Founder member pubkey (lowercase hex) of the household in
+/// `store`, or `None` when no founder row exists yet.
+fn founder_pubkey_hex(store: &Store) -> Option<String> {
+    match store.roster_users_list() {
+        Ok(rows) => rows
+            .iter()
+            .find(|r| r.role == crate::store::HouseholdMemberRole::Founder)
+            .map(|r| hex_encode(&r.pubkey)),
+        Err(_) => None,
+    }
 }
 
 /// Create `state/`, `state/storage/` and `state/keys/`
@@ -1375,6 +1461,54 @@ mod tests {
         );
         // Default config holds none.
         assert!(NodeConfig::default().light_datasets.is_empty());
+    }
+
+    #[test]
+    fn parse_datasets_trims_lowercases_drops_empties_and_collapses_dupes() {
+        assert_eq!(parse_datasets(None), (Vec::new(), Vec::new()));
+        assert_eq!(parse_datasets(Some("")), (Vec::new(), Vec::new()));
+        assert_eq!(parse_datasets(Some(" , ,")), (Vec::new(), Vec::new()));
+        assert_eq!(
+            parse_datasets(Some(" Smith ,JONES-2,, smith ,a1")),
+            (vec!["smith".to_string(), "jones-2".to_string(), "a1".to_string()], Vec::new())
+        );
+        assert!(NodeConfig::default().datasets.is_empty());
+    }
+
+    #[test]
+    fn parse_datasets_rejects_invalid_and_reserved_names() {
+        // `primary` is reserved; bad chars and overlong names drop.
+        let long = "a".repeat(33);
+        let (valid, rejected) = parse_datasets(Some(&format!(
+            "primary, bad_name, has space, -ok-, {long}, PRIMARY, ok1"
+        )));
+        assert_eq!(valid, vec!["-ok-".to_string(), "ok1".to_string()]);
+        assert_eq!(
+            rejected,
+            vec![
+                "primary".to_string(),
+                "bad_name".to_string(),
+                "has space".to_string(),
+                long,
+                "primary".to_string(),
+            ]
+        );
+        // Boundary: exactly 32 chars is valid, 1 char is valid.
+        let (valid, rejected) = parse_datasets(Some(&format!("{},x", "b".repeat(32))));
+        assert_eq!(valid.len(), 2);
+        assert!(rejected.is_empty());
+    }
+
+    #[test]
+    fn dataset_layout_mirrors_primary_shape() {
+        assert_eq!(
+            dataset_database_path("smith"),
+            PathBuf::from("state/datasets/smith/storage/tinyweb.db")
+        );
+        assert_eq!(dataset_blob_dir("smith"), PathBuf::from("state/datasets/smith/blobs"));
+        // Primary paths are unchanged.
+        assert_eq!(database_path(), PathBuf::from("state/storage/tinyweb.db"));
+        assert_eq!(blob_dir(), PathBuf::from("state/blobs"));
     }
 
     #[test]
