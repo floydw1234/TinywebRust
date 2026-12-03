@@ -11676,6 +11676,133 @@ mod tests {
         assert_eq!(resp.status, 404);
     }
 
+    fn router_create_group(
+        router: &DatasetRouter,
+        id: &TestIdentity,
+        prefix: Option<&str>,
+        name: &str,
+    ) -> (u16, serde_json::Value) {
+        let bytes = json!({ "name": name, "members": [] }).to_string().into_bytes();
+        let req = signed_request_with_body(
+            &id.member,
+            &id.member_pk,
+            "POST",
+            "/groups",
+            "",
+            now_epoch(),
+            &bytes,
+        );
+        let req = match prefix {
+            Some(p) => prefixed(req, p),
+            None => req,
+        };
+        let resp = router.handle(&req);
+        let value: serde_json::Value =
+            serde_json::from_slice(&resp.body).unwrap_or(serde_json::Value::Null);
+        (resp.status, value)
+    }
+
+    fn router_group_names(
+        router: &DatasetRouter,
+        id: &TestIdentity,
+        prefix: Option<&str>,
+    ) -> Vec<String> {
+        let req = signed_request(&id.member, &id.member_pk, "GET", "/groups", "", now_epoch());
+        let req = match prefix {
+            Some(p) => prefixed(req, p),
+            None => req,
+        };
+        let resp = router.handle(&req);
+        assert_eq!(resp.status, 200, "list: {}", String::from_utf8_lossy(&resp.body));
+        let v: serde_json::Value = serde_json::from_slice(&resp.body).unwrap();
+        v["groups"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|g| g["name"].as_str().unwrap().to_string())
+            .collect()
+    }
+
+    #[test]
+    fn datasets_are_isolated_in_both_directions() {
+        let (router, founder_a, founder_b) = two_dataset_router();
+        // Cross-dataset TWREQUEST auth fails both ways: A's
+        // founder against B (via /d/b/) and B's founder against
+        // A (at the root).
+        let resp = router.handle(&prefixed(signed_users(&founder_a), "/d/b"));
+        assert_eq!(resp.status, 401);
+        let resp = router.handle(&signed_users(&founder_b));
+        assert_eq!(resp.status, 401);
+
+        // A record created in A is visible in A only.
+        let (status, created) = router_create_group(&router, &founder_a, None, "a-only-group");
+        assert_eq!(status, 200, "create in A: {created}");
+        assert!(router_group_names(&router, &founder_a, None)
+            .contains(&"a-only-group".to_string()));
+        assert!(!router_group_names(&router, &founder_b, Some("/d/b"))
+            .contains(&"a-only-group".to_string()));
+
+        // Mirror: a record created in B is visible in B only.
+        let (status, created) =
+            router_create_group(&router, &founder_b, Some("/d/b"), "b-only-group");
+        assert_eq!(status, 200, "create in B: {created}");
+        assert!(router_group_names(&router, &founder_b, Some("/d/b"))
+            .contains(&"b-only-group".to_string()));
+        assert!(!router_group_names(&router, &founder_a, None)
+            .contains(&"b-only-group".to_string()));
+    }
+
+    #[test]
+    fn hosted_dataset_founds_via_prefixed_setup_and_primary_is_untouched() {
+        let router =
+            DatasetRouter::new(empty_state()).with_dataset("hosted", empty_state());
+        let now = now_epoch();
+        let founder = make_identity(51, 52, "phone", now);
+        let recovery_pk = SigningKey::from_bytes(&[99u8; 32])
+            .verifying_key()
+            .to_bytes();
+
+        // The existing setup flow, under the dataset's prefix,
+        // founds the hosted household (no router special-casing).
+        let mut req = bare_request("POST", "/setup/founder");
+        req.body = json!({
+            "display_name": "Hosted Founder",
+            "device_label": "phone",
+            "member_pubkey": hex_encode(&founder.member_pk),
+            "device_pubkey": hex_encode(&founder.device_pk),
+            "device_cert": hex_encode(&founder.cert.encode_to_vec()),
+            "recovery_pubkey": hex_encode(&recovery_pk),
+        })
+        .to_string()
+        .into_bytes();
+        let resp = router.handle(&prefixed(req, "/d/hosted"));
+        assert_eq!(resp.status, 200, "setup: {}", String::from_utf8_lossy(&resp.body));
+
+        // It then serves its roster/status at its prefix.
+        let resp = router.handle(&bare_request("GET", "/d/hosted/setup/status"));
+        assert_eq!(resp.status, 200);
+        let v: serde_json::Value = serde_json::from_slice(&resp.body).unwrap();
+        assert_eq!(v["fresh"], false);
+        assert_eq!(v["member_count"], 1);
+        let resp = router.handle(&prefixed(signed_users(&founder), "/d/hosted"));
+        assert_eq!(resp.status, 200);
+        assert!(String::from_utf8_lossy(&resp.body)
+            .contains(&hex_encode(&founder.member_pk)));
+        let resp = router.handle(&bare_request("GET", "/datasets"));
+        let v: serde_json::Value = serde_json::from_slice(&resp.body).unwrap();
+        assert_eq!(v[1]["id"], "hosted");
+        assert_eq!(v[1]["founder_pubkey"], hex_encode(&founder.member_pk));
+
+        // The primary dataset remains unfounded and does not
+        // accept the hosted founder.
+        let resp = router.handle(&bare_request("GET", "/setup/status"));
+        let v: serde_json::Value = serde_json::from_slice(&resp.body).unwrap();
+        assert_eq!(v["fresh"], true);
+        assert_eq!(v["member_count"], 0);
+        let resp = router.handle(&signed_users(&founder));
+        assert_eq!(resp.status, 401);
+    }
+
     #[test]
     fn router_datasets_listing_null_founder_and_light_posture() {
         let extra = empty_state().with_dataset_light(true);
