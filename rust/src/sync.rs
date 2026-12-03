@@ -974,55 +974,22 @@ fn is_paired_peer_node(store: &Store, node_pubkey: &[u8; 32]) -> bool {
     peers.iter().any(|p| p.node_pubkey == *node_pubkey)
 }
 
-/// Unsigned roster body bytes: splice out the top-level
-/// `signature` field from the raw wire JSON (no re-serialize).
+/// Unsigned roster body bytes: parse the wire JSON, remove the
+/// top-level `signature` field only, and re-serialize. Nested
+/// `signature` fields (e.g. in `backup_keys` entries) are kept.
+/// serde_json's map ordering is deterministic, so this reproduces
+/// the exact bytes the signer signed.
 pub fn roster_unsigned_body_from_wire(wire: &[u8]) -> std::result::Result<Vec<u8>, String> {
-    let s = std::str::from_utf8(wire).map_err(|_| "roster snapshot is not utf-8".to_string())?;
-    let needle = "\"signature\"";
-    let Some(sig_key) = s.find(needle) else {
+    std::str::from_utf8(wire).map_err(|_| "roster snapshot is not utf-8".to_string())?;
+    let mut snapshot: serde_json::Value =
+        serde_json::from_slice(wire).map_err(|e| format!("roster snapshot json: {e}"))?;
+    let object = snapshot
+        .as_object_mut()
+        .ok_or_else(|| "roster snapshot is not an object".to_string())?;
+    if object.remove("signature").is_none() {
         return Err("roster snapshot signature missing".to_string());
-    };
-    let mut out = String::with_capacity(s.len());
-    let bytes = s.as_bytes();
-    let mut i = 0usize;
-    while i < bytes.len() {
-        if i == sig_key {
-            i += needle.len();
-            while i < bytes.len() && bytes[i].is_ascii_whitespace() {
-                i += 1;
-            }
-            if i < bytes.len() && bytes[i] == b':' {
-                i += 1;
-            }
-            while i < bytes.len() && bytes[i].is_ascii_whitespace() {
-                i += 1;
-            }
-            if i < bytes.len() && bytes[i] == b'"' {
-                i += 1;
-                while i < bytes.len() {
-                    if bytes[i] == b'\\' {
-                        i += 2;
-                        continue;
-                    }
-                    if bytes[i] == b'"' {
-                        i += 1;
-                        break;
-                    }
-                    i += 1;
-                }
-            }
-            while i < bytes.len() && bytes[i].is_ascii_whitespace() {
-                i += 1;
-            }
-            if i < bytes.len() && bytes[i] == b',' {
-                i += 1;
-            }
-            continue;
-        }
-        out.push(bytes[i] as char);
-        i += 1;
     }
-    Ok(out.replace(",}", "}").replace("{,", "{").into_bytes())
+    serde_json::to_vec(&snapshot).map_err(|e| format!("roster body encode: {e}"))
 }
 
 fn roster_clamp_updated_at(wire: u64, issued_at: u64, now: u64) -> u64 {
@@ -1035,7 +1002,8 @@ fn roster_clamp_updated_at(wire: u64, issued_at: u64, now: u64) -> u64 {
 
 /// Parse, verify, and merge a peer roster snapshot from the raw
 /// `GET /sync/roster` wire bytes (signature checked over the
-/// unsigned payload spliced from those bytes).
+/// unsigned payload structurally reconstructed from those bytes:
+/// parse, remove the top-level `signature`, re-serialize).
 pub fn apply_peer_roster_snapshot_from_wire(
     store: &Store,
     wire: &[u8],
@@ -2687,6 +2655,73 @@ mod tests {
         let peer = test_store();
         wire_paired_peer(&peer, "box-a", &node_pk);
         assert!(apply_peer_roster_snapshot_from_wire(&peer, &wire).is_ok());
+    }
+
+    /// Source store + node key + signed snapshot for a roster that
+    /// carries one registered backup key (whose nested `signature`
+    /// field poisoned the old raw-string splice).
+    fn roster_source_with_backup_key() -> (SigningKey, [u8; 32], serde_json::Value) {
+        let node = SigningKey::from_bytes(&[0xB1; 32]);
+        let node_pk = node.verifying_key().to_bytes();
+        let source = test_store();
+        let member = SigningKey::from_bytes(&[0xC1; 32]);
+        let member_pk = member.verifying_key().to_bytes();
+        source.user_register(&member_pk, "Alice").unwrap();
+        let backup = SigningKey::from_bytes(&[0xC2; 32]);
+        let backup_pk = backup.verifying_key().to_bytes();
+        let updated_at = now_unix();
+        let digest =
+            crate::identity::backup_registration_digest(&member_pk, &backup_pk, updated_at);
+        let signature = member.sign(&digest).to_bytes();
+        source
+            .backup_key_set(&member_pk, &backup_pk, &member_pk, updated_at, &signature)
+            .unwrap();
+        let snapshot =
+            roster_snapshot_response_json(&source, &node_pk, &node, now_unix()).unwrap();
+        (node, node_pk, snapshot)
+    }
+
+    #[test]
+    fn roster_with_backup_key_verifies_over_wire() {
+        let (_node, node_pk, snapshot) = roster_source_with_backup_key();
+        let backup_keys = snapshot
+            .get("backup_keys")
+            .and_then(|v| v.as_array())
+            .expect("snapshot has backup_keys array");
+        assert!(!backup_keys.is_empty(), "backup_keys must be non-empty");
+        let entry_signature = backup_keys[0]
+            .get("signature")
+            .and_then(|v| v.as_str())
+            .expect("backup key entry has a signature field");
+        assert!(!entry_signature.is_empty());
+        let wire = serde_json::to_vec(&snapshot).unwrap();
+        let peer = test_store();
+        wire_paired_peer(&peer, "box-a", &node_pk);
+        let report = apply_peer_roster_snapshot_from_wire(&peer, &wire)
+            .expect("roster with a backup key must verify over the wire");
+        assert_eq!(report.backup_keys_applied, 1);
+    }
+
+    #[test]
+    fn roster_tampered_still_fails_over_wire() {
+        let (_node, node_pk, snapshot) = roster_source_with_backup_key();
+        let wire = serde_json::to_vec(&snapshot).unwrap();
+
+        // The untampered wire reconstructs bytes that verify.
+        let body = roster_unsigned_body_from_wire(&wire).unwrap();
+        let issued_at = snapshot["issued_at"].as_u64().unwrap();
+        let signature_hex = snapshot["signature"].as_str().unwrap();
+        let signature_bytes = hex_decode(signature_hex).unwrap();
+        let signature: [u8; 64] = signature_bytes.as_slice().try_into().unwrap();
+        assert!(roster_verify(&node_pk, &signature, issued_at, &body));
+
+        // Alter a username without re-signing: must be refused.
+        let mut tampered: serde_json::Value = serde_json::from_slice(&wire).unwrap();
+        tampered["users"][0]["username"] = serde_json::json!("Mallory");
+        let tampered_wire = serde_json::to_vec(&tampered).unwrap();
+        let peer = test_store();
+        wire_paired_peer(&peer, "box-a", &node_pk);
+        assert!(apply_peer_roster_snapshot_from_wire(&peer, &tampered_wire).is_err());
     }
 
     #[test]
