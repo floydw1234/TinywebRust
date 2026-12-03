@@ -475,7 +475,7 @@ pub fn parse_message_pull_response(value: &serde_json::Value) -> Option<Vec<Mess
 /// registered sender and registered header recipients, dedupe,
 /// then store it. Refusals are `Err` (counted, never fatal).
 fn ingest_pulled_message(store: &Mutex<Store>, message: &Message) -> std::result::Result<(), String> {
-    crate::validation::message_validate(message)
+    crate::validation::message_validate_stored(message)
         .map_err(|e| format!("message validation failed: {e:?}"))?;
     let header = message
         .header
@@ -2517,6 +2517,37 @@ mod tests {
         assert_eq!(again.messages_pulled, 0, "again: {again:?}");
         let store = local.lock().unwrap();
         assert_eq!(store.message_store_all_digests().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn ingest_pulled_message_accepts_hour_old_message() {
+        // Regression: catch-up ingest must use the 7-day TTL
+        // window, not the 60 s live window, so a message held
+        // by a peer during an outage still ingests.
+        let local = std::sync::Arc::new(Mutex::new(test_store()));
+        let alice_signing = SigningKey::from_bytes(&[0x41; 32]);
+        let bob_signing = SigningKey::from_bytes(&[0x42; 32]);
+        let alice_pk = alice_signing.verifying_key().to_bytes();
+        let bob_pk = bob_signing.verifying_key().to_bytes();
+        {
+            let store = local.lock().unwrap();
+            store.user_register(&alice_pk, "Alice").unwrap();
+            store.user_register(&bob_pk, "Bob").unwrap();
+        }
+        let held = signed_chat_message(
+            &alice_signing,
+            &alice_pk,
+            &bob_pk,
+            now_unix().saturating_sub(3600),
+            "held during outage",
+        );
+        let digest = crate::store::message_store_compute_digest(&held);
+        assert_eq!(ingest_pulled_message(&local, &held), Ok(()));
+        let store = local.lock().unwrap();
+        assert!(store
+            .message_store_all_digests()
+            .unwrap()
+            .contains(&digest));
     }
 
     #[test]

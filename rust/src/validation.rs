@@ -402,6 +402,36 @@ pub fn message_validate(message: &Message) -> MessageValidationResult {
 /// inclusive), then payload size, then the signing digest, then
 /// signature length, then Ed25519 verification.
 pub fn message_validate_at(message: &Message, now_epoch: u64) -> MessageValidationResult {
+    message_validate_inner(message, now_epoch, CLOCK_SKEW_WINDOW_SECONDS)
+}
+
+/// Validate a stored (catch-up / sync-pulled) message at the
+/// current wall-clock time. Same shape as [`message_validate_stored_at`].
+pub fn message_validate_stored(message: &Message) -> MessageValidationResult {
+    message_validate_stored_at(message, now_epoch_seconds())
+}
+
+/// Validate a stored message as of `now_epoch` seconds.
+///
+/// Identical to [`message_validate_at`] except for the age
+/// check: the future check is unchanged (`FutureTimestamp`
+/// when `ts > now + CLOCK_SKEW_WINDOW_SECONDS`), but `Expired`
+/// is returned only once the message is past its storage TTL
+/// (`ts + MESSAGE_TTL_SECONDS < now`, 7 days), not after the
+/// 60 s live-submission window. This is the validator for
+/// store-and-forward catch-up (sync ingest), where a message
+/// may legitimately have waited on a peer for hours or days.
+/// Payload size, signing digest, signature length, and Ed25519
+/// verification are identical to the live validator.
+pub fn message_validate_stored_at(message: &Message, now_epoch: u64) -> MessageValidationResult {
+    message_validate_inner(message, now_epoch, MESSAGE_TTL_SECONDS)
+}
+
+fn message_validate_inner(
+    message: &Message,
+    now_epoch: u64,
+    age_window_seconds: u64,
+) -> MessageValidationResult {
     let Some(header) = message.header.as_ref() else {
         return Err(MessageValidationError::InvalidFormat);
     };
@@ -410,7 +440,7 @@ pub fn message_validate_at(message: &Message, now_epoch: u64) -> MessageValidati
     if msg_ts > now_epoch.saturating_add(CLOCK_SKEW_WINDOW_SECONDS) {
         return Err(MessageValidationError::FutureTimestamp);
     }
-    if msg_ts.saturating_add(CLOCK_SKEW_WINDOW_SECONDS) < now_epoch {
+    if msg_ts.saturating_add(age_window_seconds) < now_epoch {
         return Err(MessageValidationError::Expired);
     }
 
@@ -781,6 +811,48 @@ mod tests {
         assert_eq!(
             message_validate_at(&signed_message(NOW - 61), NOW),
             Err(MessageValidationError::Expired)
+        );
+    }
+
+    #[test]
+    fn stored_message_validator_uses_ttl_window_not_live_window() {
+        // An hour old: stored passes, live rejects as expired.
+        let hour_old = signed_message(NOW - 3600);
+        assert_eq!(message_validate_stored_at(&hour_old, NOW), Ok(()));
+        assert_eq!(
+            message_validate_at(&hour_old, NOW),
+            Err(MessageValidationError::Expired)
+        );
+        // Exactly at the TTL boundary is still accepted; 8 days is past it.
+        assert_eq!(
+            message_validate_stored_at(&signed_message(NOW - MESSAGE_TTL_SECONDS), NOW),
+            Ok(())
+        );
+        let eight_days_old = signed_message(NOW - 8 * 24 * 60 * 60);
+        assert_eq!(
+            message_validate_stored_at(&eight_days_old, NOW),
+            Err(MessageValidationError::Expired)
+        );
+        // A future timestamp fails both validators.
+        let future = signed_message(NOW + CLOCK_SKEW_WINDOW_SECONDS + 1);
+        assert_eq!(
+            message_validate_stored_at(&future, NOW),
+            Err(MessageValidationError::FutureTimestamp)
+        );
+        assert_eq!(
+            message_validate_at(&future, NOW),
+            Err(MessageValidationError::FutureTimestamp)
+        );
+        // Fresh passes both; wall-clock stored entry point accepts fresh.
+        assert_eq!(message_validate_stored_at(&signed_message(NOW), NOW), Ok(()));
+        let fresh = signed_message(now_epoch_seconds());
+        assert_eq!(message_validate_stored(&fresh), Ok(()));
+        // Crypto is not bypassed for stored messages.
+        let mut tampered = hour_old.clone();
+        tampered.signature[0] ^= 0xFF;
+        assert_eq!(
+            message_validate_stored_at(&tampered, NOW),
+            Err(MessageValidationError::InvalidSignature)
         );
     }
 
