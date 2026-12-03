@@ -11,12 +11,17 @@ import {
   getHouseholdConfig,
   postHouseholdConfig,
   revokeDeviceAsFounder,
+  getFamilyRoles,
+  setFamilyRole,
+  removeFamilyMember,
   HOUSEHOLD_APP_IDS,
   login,
   type NodeUser,
   type HouseholdMember,
   type SyncStatus,
   type RawCall,
+  type AssignableRole,
+  type FamilyRoleMember,
 } from '../api'
 import { shortHex } from '../utils/hex'
 import { getEnrollmentMeta, type EnrollmentMeta } from '../utils/enrollment'
@@ -61,6 +66,16 @@ export default function Dashboard({ identity, onIdentityChanged, rawCalls }: Pro
   const [configSaving, setConfigSaving] = useState(false)
   const [selectedCall, setSelectedCall] = useState<number | null>(null)
   const [enrollMeta, setEnrollMeta] = useState<EnrollmentMeta | null>(null)
+  const [familyRoles, setFamilyRoles] = useState<FamilyRoleMember[] | null>(null)
+  const [rolesErr, setRolesErr] = useState('')
+  const [roleDraft, setRoleDraft] = useState<Record<string, AssignableRole>>({})
+  const [sponsorDraft, setSponsorDraft] = useState<Record<string, string>>({})
+  const [roleStatus, setRoleStatus] = useState<Record<string, string>>({})
+  const [roleBusyMember, setRoleBusyMember] = useState('')
+  const [removeTargetMember, setRemoveTargetMember] = useState<string | null>(null)
+  const [removeMsg, setRemoveMsg] = useState('')
+  const [removeErr, setRemoveErr] = useState('')
+  const [removing, setRemoving] = useState(false)
 
   const refreshHealth = async () => {
     setHealthErr('')
@@ -219,11 +234,55 @@ export default function Dashboard({ identity, onIdentityChanged, rawCalls }: Pro
     }
   }
 
+  const refreshRoles = async () => {
+    setRolesErr('')
+    try {
+      let roles = await getFamilyRoles()
+      if (roles.length === 0) {
+        // Fall back to /users if the roles roster is empty; the
+        // node's default role for a member with no role row is
+        // `user` (store.rs `member_role_get`).
+        const fallbackUsers = await getUsers()
+        setUsers(fallbackUsers)
+        roles = fallbackUsers.map((u) => ({
+          member_pubkey: u.pubkey,
+          role: 'user' as const,
+        }))
+      }
+      setFamilyRoles(roles)
+      setRoleDraft((prev) => {
+        const next = { ...prev }
+        for (const m of roles) {
+          if (m.role !== 'founder') next[m.member_pubkey] = m.role
+        }
+        return next
+      })
+      setSponsorDraft((prev) => {
+        const next = { ...prev }
+        const selfHex = identity?.toLowerCase()
+        for (const m of roles) {
+          next[m.member_pubkey] =
+            m.fledgling_sponsor_member_pubkey ||
+            next[m.member_pubkey] ||
+            (selfHex && roles.some((r) => r.member_pubkey.toLowerCase() === selfHex)
+              ? selfHex
+              : roles[0]?.member_pubkey) ||
+            ''
+        }
+        return next
+      })
+    } catch (e) {
+      setFamilyRoles(null)
+      setRolesErr(e instanceof Error ? e.message : String(e))
+    }
+  }
+
   useEffect(() => {
     if (identity) {
       void refreshHousehold()
       void refreshSync()
       void refreshConfig()
+      void refreshRoles()
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [identity])
@@ -285,6 +344,57 @@ export default function Dashboard({ identity, onIdentityChanged, rawCalls }: Pro
 
   const doEnableAll = () => {
     setConfigChecked([...HOUSEHOLD_APP_IDS])
+  }
+
+  const roleNameOf = (memberHex: string): string => {
+    const fromHousehold = household?.find(
+      (m) => m.member.toLowerCase() === memberHex.toLowerCase(),
+    )
+    if (fromHousehold?.username) return fromHousehold.username
+    const fromUsers = users?.find((u) => u.pubkey.toLowerCase() === memberHex.toLowerCase())
+    return fromUsers ? fromUsers.username : shortHex(memberHex)
+  }
+
+  const doSaveRole = async (m: FamilyRoleMember) => {
+    const role = roleDraft[m.member_pubkey] || (m.role !== 'founder' ? m.role : 'user')
+    const sponsor =
+      role === 'fledgling' ? sponsorDraft[m.member_pubkey] || undefined : undefined
+    setRoleBusyMember(m.member_pubkey)
+    setRoleStatus((s) => ({ ...s, [m.member_pubkey]: 'Saving role…' }))
+    try {
+      const res = await setFamilyRole(m.member_pubkey, role, sponsor)
+      setRoleStatus((s) => ({
+        ...s,
+        [m.member_pubkey]: `Role result: ${JSON.stringify(res)}`,
+      }))
+      await refreshRoles()
+    } catch (e) {
+      setRoleStatus((s) => ({
+        ...s,
+        [m.member_pubkey]: `Save role failed: ${e instanceof Error ? e.message : String(e)}`,
+      }))
+    } finally {
+      setRoleBusyMember('')
+    }
+  }
+
+  const doRemoveMember = async () => {
+    if (!removeTargetMember) return
+    setRemoving(true)
+    setRemoveErr('')
+    setRemoveMsg('')
+    try {
+      const res = await removeFamilyMember(removeTargetMember)
+      setRemoveMsg(`Remove result: ${JSON.stringify(res)}`)
+      setRemoveTargetMember(null)
+      await refreshRoles()
+      await refreshHousehold()
+    } catch (e) {
+      console.error('Remove family member failed:', e)
+      setRemoveErr(`Remove failed: ${e instanceof Error ? e.message : String(e)}`)
+    } finally {
+      setRemoving(false)
+    }
   }
 
   const saveBase = () => {
@@ -606,6 +716,137 @@ export default function Dashboard({ identity, onIdentityChanged, rawCalls }: Pro
               </div>
             )
           })}
+      </div>
+
+      <div className="card">
+        <h2>People &amp; permissions (GET|POST /family/roles, POST /family/remove)</h2>
+        <div className="row">
+          <button onClick={refreshRoles} disabled={!identity}>
+            Refresh people &amp; permissions
+          </button>
+          {familyRoles != null && <span>{familyRoles.length} member(s)</span>}
+        </div>
+        <p className="status-line">
+          Roles: founder (never assignable) / super user / user / fledgling. The founder may set
+          any assignable role; a super user may set only user/fledgling on non-admins; nobody may
+          change their own role or the founder&apos;s. A fledgling needs an enrolled sponsor.
+          Removal: the founder removes anyone but themselves; a super user removes fledglings
+          only. Server results and errors are shown verbatim.
+        </p>
+        {rolesErr && <p className="status-line status-bad">{rolesErr}</p>}
+        {removeErr && <p className="status-line status-bad">{removeErr}</p>}
+        {removeMsg && <p className="status-line status-ok">{removeMsg}</p>}
+        {familyRoles != null && familyRoles.length === 0 && (
+          <p className="status-line">No members returned.</p>
+        )}
+        {familyRoles?.map((m) => {
+          const isSelf = !!myMember && m.member_pubkey.toLowerCase() === myMember
+          const isFounderMember = m.role === 'founder'
+          const draft = roleDraft[m.member_pubkey] || (isFounderMember ? 'user' : m.role)
+          const confirming = removeTargetMember?.toLowerCase() === m.member_pubkey.toLowerCase()
+          return (
+            <div key={m.member_pubkey}>
+              <p className="status-line">
+                <strong>{roleNameOf(m.member_pubkey)}</strong>{' '}
+                <span className="mono" title={m.member_pubkey}>
+                  {shortHex(m.member_pubkey)}
+                </span>
+                {isSelf ? ' (you)' : ''} · role: <strong>{m.role}</strong>
+                {m.role === 'fledgling' &&
+                  ` · sponsor: ${
+                    m.fledgling_sponsor_member_pubkey
+                      ? roleNameOf(m.fledgling_sponsor_member_pubkey)
+                      : 'none'
+                  }`}
+              </p>
+              {isFounderMember ? (
+                <p className="status-line">
+                  Founder — never assignable and the founder&apos;s role cannot be changed; the
+                  founder cannot be removed here.
+                </p>
+              ) : (
+                <div className="row">
+                  <label>
+                    Role{' '}
+                    <select
+                      value={draft}
+                      onChange={(e) =>
+                        setRoleDraft((prev) => ({
+                          ...prev,
+                          [m.member_pubkey]: e.target.value as AssignableRole,
+                        }))
+                      }
+                    >
+                      <option value="super_user">super user</option>
+                      <option value="user">user</option>
+                      <option value="fledgling">fledgling</option>
+                    </select>
+                  </label>
+                  {draft === 'fledgling' && (
+                    <label>
+                      Sponsor{' '}
+                      <select
+                        value={sponsorDraft[m.member_pubkey] || ''}
+                        onChange={(e) =>
+                          setSponsorDraft((prev) => ({
+                            ...prev,
+                            [m.member_pubkey]: e.target.value,
+                          }))
+                        }
+                      >
+                        {(familyRoles || []).map((s) => (
+                          <option key={s.member_pubkey} value={s.member_pubkey}>
+                            {roleNameOf(s.member_pubkey)}
+                          </option>
+                        ))}
+                      </select>
+                    </label>
+                  )}
+                  <button
+                    onClick={() => void doSaveRole(m)}
+                    disabled={!identity || roleBusyMember === m.member_pubkey}
+                  >
+                    {roleBusyMember === m.member_pubkey ? 'Saving…' : 'Save'}
+                  </button>
+                  {!isSelf &&
+                    (confirming ? (
+                      <>
+                        <span className="status-line">
+                          Remove {roleNameOf(m.member_pubkey)}? Their devices are revoked and
+                          they leave the roster; records they already sent stay readable.
+                        </span>
+                        <button className="danger" onClick={doRemoveMember} disabled={removing}>
+                          {removing ? 'Removing…' : 'Confirm remove'}
+                        </button>
+                        <button
+                          className="secondary"
+                          onClick={() => setRemoveTargetMember(null)}
+                          disabled={removing}
+                        >
+                          Cancel
+                        </button>
+                      </>
+                    ) : (
+                      <button
+                        className="danger"
+                        onClick={() => {
+                          setRemoveErr('')
+                          setRemoveMsg('')
+                          setRemoveTargetMember(m.member_pubkey)
+                        }}
+                        disabled={!identity}
+                      >
+                        Remove
+                      </button>
+                    ))}
+                  {roleStatus[m.member_pubkey] && (
+                    <span className="status-line">{roleStatus[m.member_pubkey]}</span>
+                  )}
+                </div>
+              )}
+            </div>
+          )
+        })}
       </div>
 
       <div className="card">
