@@ -11,8 +11,20 @@ import Watch from './pages/Watch'
 import Calls from './pages/Calls'
 import Enroll from './pages/Enroll'
 import Setup from './pages/Setup'
+import Backup from './pages/Backup'
+import Monitoring from './pages/Monitoring'
 
-type Tab = 'dashboard' | 'messages' | 'location' | 'events' | 'watch' | 'calls' | 'enroll' | 'setup'
+type Tab =
+  | 'dashboard'
+  | 'messages'
+  | 'location'
+  | 'events'
+  | 'watch'
+  | 'calls'
+  | 'enroll'
+  | 'setup'
+  | 'backup'
+  | 'monitoring'
 
 export default function App() {
   const [tab, setTab] = useState<Tab>('dashboard')
@@ -129,6 +141,12 @@ export default function App() {
           <button className={tab === 'setup' ? 'active' : ''} onClick={() => setTab('setup')}>
             Setup
           </button>
+          <button className={tab === 'backup' ? 'active' : ''} onClick={() => setTab('backup')}>
+            Backup
+          </button>
+          <button className={tab === 'monitoring' ? 'active' : ''} onClick={() => setTab('monitoring')}>
+            Monitoring
+          </button>
         </nav>
         <span className="identity-chip">
           {identity ? `identity: ${shortHex(identity)}` : 'no identity'}
@@ -146,6 +164,8 @@ export default function App() {
         {tab === 'calls' && <Calls identity={identity} />}
         {tab === 'enroll' && <Enroll onIdentityChanged={refreshIdentity} />}
         {tab === 'setup' && <Setup />}
+        {tab === 'backup' && <Backup identity={identity} />}
+        {tab === 'monitoring' && <Monitoring identity={identity} />}
       </main>
 
       <footer className="last-call">
