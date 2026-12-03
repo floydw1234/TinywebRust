@@ -1518,6 +1518,36 @@ fn relay_dispatch(datasets: &[(String, ApiState)], request: &Request) -> Respons
         eprintln!("relay: unknown dataset {id}");
         return Response::json_error(404, "Unknown dataset");
     }
+    if request.method == "GET" && request.path == "/node/info" {
+        if let Some((_, state)) = datasets.first() {
+            return Response::json(200, node_info_body(state).to_string());
+        }
+    }
+    if request.path.starts_with("/sync/") {
+        let matched = request
+            .header("X-Node-Pubkey")
+            .and_then(hex_decode_32)
+            .and_then(|key| {
+                datasets.iter().find(|(_, state)| {
+                    matches!(
+                        state
+                            .store
+                            .lock()
+                            .unwrap()
+                            .node_trust_is_pairing_trusted(&key),
+                        Ok(true)
+                    )
+                })
+            });
+        if let Some((_, state)) = matched {
+            return handle_request(state, request);
+        }
+        eprintln!(
+            "relay: refused root sync route {} {} — unknown box node",
+            request.method, request.path
+        );
+        return Response::json_error(404, "Not Found");
+    }
     eprintln!(
         "relay: refused route {} {} (relay serves encrypted traffic only)",
         request.method, request.path
@@ -21533,6 +21563,55 @@ mod tests {
         );
         assert_eq!(resp.status, 404);
         let resp = relay_dispatch(&datasets, &bare_request("GET", "/nope"));
+        assert_eq!(resp.status, 404);
+    }
+
+    #[test]
+    fn relay_dispatch_routes_root_sync_by_box_node_key() {
+        let id = "cd".repeat(32);
+        let state = relay_state().with_node_identity(
+            String::new(),
+            8003,
+            0,
+            Some([0x42u8; 32]),
+        );
+        let box_key = [0x5Au8; 32];
+        {
+            let store = state.store.lock().unwrap();
+            store
+                .node_trust_add(&box_key, Some("localhost"), "pairing")
+                .unwrap();
+        }
+        let datasets = vec![(id, state)];
+
+        // Root /node/info serves the first dataset's node info.
+        let resp = relay_dispatch(&datasets, &bare_request("GET", "/node/info"));
+        assert_eq!(resp.status, 200);
+        let v: serde_json::Value = serde_json::from_slice(&resp.body).unwrap();
+        assert_eq!(v["node_pubkey"], hex_encode(&[0x42u8; 32]));
+
+        // Trusted box key at a bare /sync/ path dispatches into
+        // that dataset: the handler's own 401 for the unsigned
+        // request proves dispatch (the refusal here would be 404).
+        let mut req = bare_request("GET", "/sync/status");
+        req.headers
+            .insert("x-node-pubkey".to_string(), hex_encode(&box_key));
+        let resp = relay_dispatch(&datasets, &req);
+        assert_eq!(resp.status, 401, "dispatched: {}", String::from_utf8_lossy(&resp.body));
+        assert_ne!(
+            String::from_utf8_lossy(&resp.body),
+            "{\"error\":\"Not Found\"}"
+        );
+
+        // Unknown box key is refused 404.
+        let mut req = bare_request("GET", "/sync/status");
+        req.headers
+            .insert("x-node-pubkey".to_string(), hex_encode(&[0x6Bu8; 32]));
+        let resp = relay_dispatch(&datasets, &req);
+        assert_eq!(resp.status, 404);
+
+        // No node key header is refused 404.
+        let resp = relay_dispatch(&datasets, &bare_request("GET", "/sync/status"));
         assert_eq!(resp.status, 404);
     }
 }

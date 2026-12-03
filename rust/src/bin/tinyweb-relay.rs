@@ -255,9 +255,12 @@ fn run_sync_round(
         *relay_pubkey,
         signing_key.clone(),
     );
-    // If the box does not trust the relay yet, the roster fetch
-    // is refused 401: ask for pairing and end the round.
-    if let Err(e) = transport.get_bytes("/sync/roster") {
+    // Probe with /sync/status — a node-authenticated route
+    // sync_with_peer never calls, so the probe cannot replay-collide
+    // with the round's own /sync/roster fetch. If the box does not
+    // trust the relay yet, the probe is refused 401: ask for
+    // pairing and end the round.
+    if let Err(e) = transport.get_bytes("/sync/status") {
         if e.contains("401") {
             request_pairing(&transport, dataset_id, relay_api_port, relay_cert);
             return;
