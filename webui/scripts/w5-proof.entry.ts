@@ -65,17 +65,24 @@ export async function runW5Proof(opts: W5ProofOptions = {}) {
         return null
       }
     }
+    const ALL_APPS = ['messages', 'calendar', 'photos', 'location', 'files']
+    const sameApps = (actual: unknown, expected: string[]) =>
+      Array.isArray(actual) &&
+      actual.length === expected.length &&
+      actual.every((v, i) => v === expected[i])
     await phase('get_before', () => getHouseholdConfigRaw())
-    await phase('post_chat', () => postHouseholdConfigRaw(['chat']))
-    await phase('get_after_chat', () => getHouseholdConfigRaw())
-    await phase('post_clear', () => postHouseholdConfigRaw(null))
-    const last = await phase('get_after_clear', () => getHouseholdConfigRaw())
-    const restoredApps = Array.isArray(last?.json?.enabled_apps) ? last.json.enabled_apps : null
+    await phase('post_messages', () => postHouseholdConfigRaw(['messages']))
+    const afterMessages = await phase('get_after_messages', () => getHouseholdConfigRaw())
+    await phase('post_all', () => postHouseholdConfigRaw([...ALL_APPS]))
+    const afterAll = await phase('get_after_all', () => getHouseholdConfigRaw())
+    const appsAfterMessages = Array.isArray(afterMessages?.json?.enabled_apps)
+      ? afterMessages.json.enabled_apps
+      : null
+    const appsAfterAll = Array.isArray(afterAll?.json?.enabled_apps) ? afterAll.json.enabled_apps : null
     steps.push({
       step: 'config-roundtrip',
       phases,
-      enabled_apps_after_clear: restoredApps,
-      unrestricted_restored: restoredApps === null,
+      roundtrip_ok: sameApps(appsAfterMessages, ['messages']) && sameApps(appsAfterAll, ALL_APPS),
     })
   }
 
