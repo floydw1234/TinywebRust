@@ -4,6 +4,12 @@ import type { DeviceRevocationAuth } from './utils/deviceCert'
 import { decryptPayload } from './utils/encryption'
 import { fromHex, toHex } from './utils/hex'
 import {
+  buildAnnouncementEnvelope,
+  buildChoreDefinitionEnvelope,
+  buildChoreUpdateEnvelope,
+  type ChoreRepeat,
+} from './utils/chores'
+import {
   decodeLocationUpdate,
   deserializeClientRequest,
   deserializeEnvelope,
@@ -463,13 +469,18 @@ export async function getGroupShareRecipients(
   return r.json as ShareRecipientSet
 }
 
-/** POST /content/submit — one signed Envelope (share or metadata). */
-export async function submitContent(envelopeBytes: Uint8Array): Promise<unknown> {
-  const r = await rawFetch('POST', '/content/submit', {
+/** Raw POST /content/submit — status + body, never throws on HTTP errors. */
+export async function submitContentRaw(envelopeBytes: Uint8Array): Promise<ApiResult> {
+  return rawFetch('POST', '/content/submit', {
     signed: true,
     headers: { 'Content-Type': 'application/x-protobuf' },
     body: envelopeBytes as BodyInit,
   })
+}
+
+/** POST /content/submit — one signed Envelope (share or metadata). */
+export async function submitContent(envelopeBytes: Uint8Array): Promise<unknown> {
+  const r = await submitContentRaw(envelopeBytes)
   throwIfError(r, 'Failed to submit content')
   return r.json ?? r.text
 }
@@ -1081,4 +1092,126 @@ export async function putVisibility(
   const r = await putVisibilityRaw(memberHex, level, monitored)
   throwIfError(r, 'Failed to set visibility')
   return r.json as { member_pubkey: string; level: string; monitored: boolean }
+}
+
+// ---- House: announcements (179) + chores (181/182, W1) ----
+
+export interface Announcement {
+  text: string
+  created_at: number // unix seconds
+  member_pubkey: string // hex author member pubkey
+  device_pubkey: string // hex author device pubkey
+}
+
+/** Raw GET /announcements — status + body, never throws on HTTP errors. */
+export async function getAnnouncementsRaw(): Promise<ApiResult> {
+  return rawFetch('GET', '/announcements', { signed: true })
+}
+
+/** GET /announcements — house intercom lines, newest first (node cap 20). */
+export async function getAnnouncements(): Promise<Announcement[]> {
+  const r = await getAnnouncementsRaw()
+  throwIfError(r, 'Failed to list announcements')
+  return (r.json?.announcements || []) as Announcement[]
+}
+
+/**
+ * Raw announcement post: build the type-179 envelope (payload
+ * exactly `{"text": text}`, see utils/chores.ts) and POST it via
+ * the content-submit path, signed as the current identity.
+ * Posting is parents-only server-side; a member's refusal comes
+ * back in this result, never hidden.
+ */
+export async function submitAnnouncementRaw(text: string): Promise<ApiResult> {
+  const envelope = await buildAnnouncementEnvelope(text)
+  return submitContentRaw(envelope)
+}
+
+/** POST an announcement (type 179 via /content/submit). Throws with the server's reason. */
+export async function submitAnnouncement(text: string): Promise<unknown> {
+  const r = await submitAnnouncementRaw(text)
+  throwIfError(r, 'Failed to post announcement')
+  return r.json ?? r.text
+}
+
+export interface Chore {
+  chore_id: string // decimal id, as a string (node serializes it so)
+  title: string
+  kid_pubkey: string // hex member pubkey of the assignee
+  repeat: string // 'none' | 'daily' | 'weekly'
+  state: string // 'open' | 'awaiting_confirmation' | 'done'
+  created_at: number // unix seconds
+  creator_pubkey: string // hex member pubkey of the creator
+}
+
+/** Raw GET /chores — status + body, never throws on HTTP errors. */
+export async function getChoresRaw(): Promise<ApiResult> {
+  return rawFetch('GET', '/chores', { signed: true })
+}
+
+/** GET /chores — chore definitions with folded state. */
+export async function getChores(): Promise<Chore[]> {
+  const r = await getChoresRaw()
+  throwIfError(r, 'Failed to list chores')
+  return (r.json?.chores || []) as Chore[]
+}
+
+/** Raw chore-definition create (type 181 via /content/submit; parents only server-side). */
+export async function createChoreRaw(
+  title: string,
+  assigneePubkeyHex: string,
+  repeat: ChoreRepeat = 'none',
+): Promise<ApiResult> {
+  const envelope = await buildChoreDefinitionEnvelope(title, assigneePubkeyHex, repeat)
+  return submitContentRaw(envelope)
+}
+
+/** Create a chore definition (type 181). Throws with the server's reason. */
+export async function createChore(
+  title: string,
+  assigneePubkeyHex: string,
+  repeat: ChoreRepeat = 'none',
+): Promise<unknown> {
+  const r = await createChoreRaw(title, assigneePubkeyHex, repeat)
+  throwIfError(r, 'Failed to create chore')
+  return r.json ?? r.text
+}
+
+/** Raw mark-done update (type 182; only the assigned kid may do this server-side). */
+export async function markChoreDoneRaw(choreId: string): Promise<ApiResult> {
+  const envelope = await buildChoreUpdateEnvelope(choreId, 'mark_done')
+  return submitContentRaw(envelope)
+}
+
+/** Mark a chore done (type 182). Throws with the server's reason. */
+export async function markChoreDone(choreId: string): Promise<unknown> {
+  const r = await markChoreDoneRaw(choreId)
+  throwIfError(r, 'Failed to mark chore done')
+  return r.json ?? r.text
+}
+
+/** Raw confirm update (type 182; parents only server-side). */
+export async function confirmChoreRaw(choreId: string): Promise<ApiResult> {
+  const envelope = await buildChoreUpdateEnvelope(choreId, 'confirm')
+  return submitContentRaw(envelope)
+}
+
+/** Confirm a marked-done chore (type 182). Throws with the server's reason. */
+export async function confirmChore(choreId: string): Promise<unknown> {
+  const r = await confirmChoreRaw(choreId)
+  throwIfError(r, 'Failed to confirm chore')
+  return r.json ?? r.text
+}
+
+/** Raw send-back (reopen) update (type 182; parents only server-side). */
+export async function sendBackChoreRaw(choreId: string): Promise<ApiResult> {
+  const envelope = await buildChoreUpdateEnvelope(choreId, 'reopen')
+  return submitContentRaw(envelope)
+}
+
+/** Send a marked-done chore back to open (type 182). Throws with the server's reason. */
+export async function sendBackChore(choreId: string): Promise<unknown> {
+  const r = await sendBackChoreRaw(choreId)
+  throwIfError(r, 'Failed to send chore back')
+  return r.json ?? r.text
 }

@@ -13,6 +13,7 @@ import Enroll from './pages/Enroll'
 import Setup from './pages/Setup'
 import Backup from './pages/Backup'
 import Monitoring from './pages/Monitoring'
+import House from './pages/House'
 
 type Tab =
   | 'dashboard'
@@ -25,6 +26,7 @@ type Tab =
   | 'setup'
   | 'backup'
   | 'monitoring'
+  | 'house'
 
 export default function App() {
   const [tab, setTab] = useState<Tab>('dashboard')
@@ -147,6 +149,9 @@ export default function App() {
           <button className={tab === 'monitoring' ? 'active' : ''} onClick={() => setTab('monitoring')}>
             Monitoring
           </button>
+          <button className={tab === 'house' ? 'active' : ''} onClick={() => setTab('house')}>
+            House
+          </button>
         </nav>
         <span className="identity-chip">
           {identity ? `identity: ${shortHex(identity)}` : 'no identity'}
@@ -166,6 +171,7 @@ export default function App() {
         {tab === 'setup' && <Setup />}
         {tab === 'backup' && <Backup identity={identity} />}
         {tab === 'monitoring' && <Monitoring identity={identity} />}
+        {tab === 'house' && <House identity={identity} />}
       </main>
 
       <footer className="last-call">
