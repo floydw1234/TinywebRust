@@ -1296,6 +1296,16 @@ impl ApiServer {
         state: ApiState,
         tls_config: std::sync::Arc<rustls::ServerConfig>,
     ) -> std::io::Result<Self> {
+        Self::start_with_router(port, DatasetRouter::new(state), tls_config)
+    }
+
+    /// [`ApiServer::start`] serving every dataset in `router`
+    /// (primary at the root, extras under `/d/<name>/`).
+    pub fn start_with_router(
+        port: u16,
+        router: DatasetRouter,
+        tls_config: std::sync::Arc<rustls::ServerConfig>,
+    ) -> std::io::Result<Self> {
         let listener = TcpListener::bind(("0.0.0.0", port))?;
         listener.set_nonblocking(true)?;
         let running = Arc::new(AtomicBool::new(true));
@@ -1306,14 +1316,14 @@ impl ApiServer {
             }
             match listener.accept() {
                 Ok((stream, _addr)) => {
-                    let conn_state = state.clone();
+                    let conn_router = router.clone();
                     let cfg = std::sync::Arc::clone(&tls_config);
                     std::thread::spawn(move || {
                         let _ = stream.set_nonblocking(false);
                         let Ok(mut tls) = crate::tls::accept_tls_connection(&cfg, stream) else {
                             return;
                         };
-                        let _ = handle_io_connection(&mut tls, &conn_state);
+                        let _ = handle_router_connection(&mut tls, &conn_router);
                     });
                 }
                 Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
@@ -1352,6 +1362,95 @@ impl ApiServer {
 impl Drop for ApiServer {
     fn drop(&mut self) {
         self.stop();
+    }
+}
+
+/// Founder member pubkey (lowercase hex) of the household in
+/// `state`'s store, or `None` when no founder row exists yet.
+fn dataset_founder_pubkey(state: &ApiState) -> Option<String> {
+    let store = state.store.lock().unwrap();
+    match store.roster_users_list() {
+        Ok(rows) => rows
+            .iter()
+            .find(|r| r.role == crate::store::HouseholdMemberRole::Founder)
+            .map(|r| hex_encode(&r.pubkey)),
+        Err(_) => None,
+    }
+}
+
+/// Routes requests across every dataset this box serves: the
+/// primary dataset at the root paths (exactly as a single-dataset
+/// box behaves), plus each additional dataset under `/d/<name>/`.
+/// `GET /datasets` is a node-level route answered before any
+/// dataset dispatch.
+#[derive(Clone)]
+pub struct DatasetRouter {
+    primary: ApiState,
+    extras: Vec<(String, ApiState)>,
+}
+
+impl DatasetRouter {
+    pub fn new(primary: ApiState) -> Self {
+        DatasetRouter {
+            primary,
+            extras: Vec::new(),
+        }
+    }
+
+    /// Add one additional dataset served under `/d/<name>/`.
+    pub fn with_dataset(mut self, name: impl Into<String>, state: ApiState) -> Self {
+        self.extras.push((name.into(), state));
+        self
+    }
+
+    pub fn primary(&self) -> &ApiState {
+        &self.primary
+    }
+
+    /// Dispatch one parsed request to the dataset that owns it.
+    pub fn handle(&self, request: &Request) -> Response {
+        // Node-level listing; non-GET falls through to the
+        // primary dataset's normal routing below.
+        if request.method == "GET" && request.path == "/datasets" {
+            return self.handle_datasets();
+        }
+        if let Some(rest) = request.path.strip_prefix("/d/") {
+            let (name, remainder) = match rest.split_once('/') {
+                Some((name, tail)) => (name, format!("/{tail}")),
+                None => (rest, "/".to_string()),
+            };
+            if name.is_empty() {
+                return Response::json_error(404, "Not Found");
+            }
+            return match self.extras.iter().find(|(n, _)| n == name) {
+                Some((_, state)) => {
+                    // Query lives in its own field (see Request),
+                    // so only the path is rewritten.
+                    let mut routed = request.clone();
+                    routed.path = remainder;
+                    handle_request(state, &routed)
+                }
+                None => Response::json_error(404, "Not Found"),
+            };
+        }
+        handle_request(&self.primary, request)
+    }
+
+    /// `GET /datasets`: one object per dataset, primary first.
+    fn handle_datasets(&self) -> Response {
+        let mut out = vec![Self::dataset_entry("primary", &self.primary)];
+        for (name, state) in &self.extras {
+            out.push(Self::dataset_entry(name, state));
+        }
+        Response::json(200, serde_json::Value::Array(out).to_string())
+    }
+
+    fn dataset_entry(id: &str, state: &ApiState) -> serde_json::Value {
+        json!({
+            "id": id,
+            "founder_pubkey": dataset_founder_pubkey(state),
+            "posture": if state.dataset_light { "light" } else { "full" },
+        })
     }
 }
 
@@ -1555,9 +1654,24 @@ fn decode_chunked(data: &[u8], limit: usize) -> ChunkedDecode {
     }
 }
 
+/// Single-dataset connection handler (tests use it directly;
+/// the server itself goes through [`handle_router_connection`]).
+#[cfg(test)]
 fn handle_io_connection(stream: &mut (impl Read + Write), state: &ApiState) -> std::io::Result<()> {
     let response = match read_request(stream) {
         ReadRequestResult::Ok(request) => handle_request(state, &request),
+        ReadRequestResult::PayloadTooLarge(response) => response,
+        ReadRequestResult::Malformed => return Ok(()),
+    };
+    write_response(stream, &response)
+}
+
+fn handle_router_connection(
+    stream: &mut (impl Read + Write),
+    router: &DatasetRouter,
+) -> std::io::Result<()> {
+    let response = match read_request(stream) {
+        ReadRequestResult::Ok(request) => router.handle(&request),
         ReadRequestResult::PayloadTooLarge(response) => response,
         ReadRequestResult::Malformed => return Ok(()),
     };
@@ -11467,6 +11581,246 @@ mod tests {
             now,
         );
         (state, founder, recovery)
+    }
+
+    // -- multi-dataset routing (Brief P1) ---------------------------
+
+    /// Two founded datasets: primary (founder A) and extra `b`
+    /// (founder B), served by one router.
+    fn two_dataset_router() -> (DatasetRouter, TestIdentity, TestIdentity) {
+        let now = now_epoch();
+        let recovery_pk = SigningKey::from_bytes(&[99u8; 32])
+            .verifying_key()
+            .to_bytes();
+        let primary = empty_state();
+        let founder_a = make_identity(31, 32, "phone", now);
+        seed_founder(&primary, &founder_a, &recovery_pk, now);
+        let extra = empty_state();
+        let founder_b = make_identity(41, 42, "phone", now);
+        seed_founder(&extra, &founder_b, &recovery_pk, now);
+        let router = DatasetRouter::new(primary).with_dataset("b", extra);
+        (router, founder_a, founder_b)
+    }
+
+    /// Re-target a request signed over its stripped path at the
+    /// dataset prefix (the router strips before dispatch, so the
+    /// TWREQUEST digest covers the stripped path).
+    fn prefixed(mut req: Request, prefix: &str) -> Request {
+        req.path = format!("{prefix}{}", req.path);
+        req
+    }
+
+    fn signed_users(id: &TestIdentity) -> Request {
+        signed_request(&id.member, &id.member_pk, "GET", "/users", "", now_epoch())
+    }
+
+    #[test]
+    fn router_dispatches_prefixed_to_extra_and_root_to_primary() {
+        let (router, founder_a, founder_b) = two_dataset_router();
+        // Extra dataset serves its own founder under its prefix.
+        let resp = router.handle(&prefixed(signed_users(&founder_b), "/d/b"));
+        assert_eq!(resp.status, 200, "extra: {}", String::from_utf8_lossy(&resp.body));
+        // The same signer at the root is not a primary member.
+        let resp = router.handle(&signed_users(&founder_b));
+        assert_eq!(resp.status, 401);
+        // Primary serves its founder at the root, not under /d/b/.
+        let resp = router.handle(&signed_users(&founder_a));
+        assert_eq!(resp.status, 200);
+        let resp = router.handle(&prefixed(signed_users(&founder_a), "/d/b"));
+        assert_eq!(resp.status, 401);
+        // Query string survives the prefix strip (auth digest
+        // covers it, so a dropped query would fail with 401).
+        let query = format!("user={}", hex_encode(&founder_b.member_pk));
+        let req = signed_request(
+            &founder_b.member,
+            &founder_b.member_pk,
+            "GET",
+            "/messages/recent",
+            &query,
+            now_epoch(),
+        );
+        let resp = router.handle(&prefixed(req, "/d/b"));
+        assert_eq!(resp.status, 200, "query: {}", String::from_utf8_lossy(&resp.body));
+        // Unknown dataset and the bare dataset prefix are 404.
+        let resp = router.handle(&bare_request("GET", "/d/nope/users"));
+        assert_eq!(resp.status, 404);
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(&resp.body).unwrap()["error"],
+            "Not Found"
+        );
+        let resp = router.handle(&bare_request("GET", "/d/b"));
+        assert_eq!(resp.status, 404);
+        let resp = router.handle(&bare_request("GET", "/d/nope"));
+        assert_eq!(resp.status, 404);
+    }
+
+    #[test]
+    fn router_datasets_listing_reports_each_dataset() {
+        let (router, founder_a, founder_b) = two_dataset_router();
+        let resp = router.handle(&bare_request("GET", "/datasets"));
+        assert_eq!(resp.status, 200);
+        let v: serde_json::Value = serde_json::from_slice(&resp.body).unwrap();
+        let arr = v.as_array().unwrap();
+        assert_eq!(arr.len(), 2);
+        assert_eq!(arr[0]["id"], "primary");
+        assert_eq!(arr[0]["founder_pubkey"], hex_encode(&founder_a.member_pk));
+        assert_eq!(arr[0]["posture"], "full");
+        assert_eq!(arr[1]["id"], "b");
+        assert_eq!(arr[1]["founder_pubkey"], hex_encode(&founder_b.member_pk));
+        assert_eq!(arr[1]["posture"], "full");
+        // Exactly the three contracted fields, nothing else.
+        for entry in arr {
+            let mut keys: Vec<&str> =
+                entry.as_object().unwrap().keys().map(|k| k.as_str()).collect();
+            keys.sort_unstable();
+            assert_eq!(keys, vec!["founder_pubkey", "id", "posture"]);
+        }
+        // Non-GET /datasets falls through to primary routing
+        // (no such route there, so the primary's own 404).
+        let resp = router.handle(&bare_request("POST", "/datasets"));
+        assert_eq!(resp.status, 404);
+    }
+
+    fn router_create_group(
+        router: &DatasetRouter,
+        id: &TestIdentity,
+        prefix: Option<&str>,
+        name: &str,
+    ) -> (u16, serde_json::Value) {
+        let bytes = json!({ "name": name, "members": [] }).to_string().into_bytes();
+        let req = signed_request_with_body(
+            &id.member,
+            &id.member_pk,
+            "POST",
+            "/groups",
+            "",
+            now_epoch(),
+            &bytes,
+        );
+        let req = match prefix {
+            Some(p) => prefixed(req, p),
+            None => req,
+        };
+        let resp = router.handle(&req);
+        let value: serde_json::Value =
+            serde_json::from_slice(&resp.body).unwrap_or(serde_json::Value::Null);
+        (resp.status, value)
+    }
+
+    fn router_group_names(
+        router: &DatasetRouter,
+        id: &TestIdentity,
+        prefix: Option<&str>,
+    ) -> Vec<String> {
+        let req = signed_request(&id.member, &id.member_pk, "GET", "/groups", "", now_epoch());
+        let req = match prefix {
+            Some(p) => prefixed(req, p),
+            None => req,
+        };
+        let resp = router.handle(&req);
+        assert_eq!(resp.status, 200, "list: {}", String::from_utf8_lossy(&resp.body));
+        let v: serde_json::Value = serde_json::from_slice(&resp.body).unwrap();
+        v["groups"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|g| g["name"].as_str().unwrap().to_string())
+            .collect()
+    }
+
+    #[test]
+    fn datasets_are_isolated_in_both_directions() {
+        let (router, founder_a, founder_b) = two_dataset_router();
+        // Cross-dataset TWREQUEST auth fails both ways: A's
+        // founder against B (via /d/b/) and B's founder against
+        // A (at the root).
+        let resp = router.handle(&prefixed(signed_users(&founder_a), "/d/b"));
+        assert_eq!(resp.status, 401);
+        let resp = router.handle(&signed_users(&founder_b));
+        assert_eq!(resp.status, 401);
+
+        // A record created in A is visible in A only.
+        let (status, created) = router_create_group(&router, &founder_a, None, "a-only-group");
+        assert_eq!(status, 200, "create in A: {created}");
+        assert!(router_group_names(&router, &founder_a, None)
+            .contains(&"a-only-group".to_string()));
+        assert!(!router_group_names(&router, &founder_b, Some("/d/b"))
+            .contains(&"a-only-group".to_string()));
+
+        // Mirror: a record created in B is visible in B only.
+        let (status, created) =
+            router_create_group(&router, &founder_b, Some("/d/b"), "b-only-group");
+        assert_eq!(status, 200, "create in B: {created}");
+        assert!(router_group_names(&router, &founder_b, Some("/d/b"))
+            .contains(&"b-only-group".to_string()));
+        assert!(!router_group_names(&router, &founder_a, None)
+            .contains(&"b-only-group".to_string()));
+    }
+
+    #[test]
+    fn hosted_dataset_founds_via_prefixed_setup_and_primary_is_untouched() {
+        let router =
+            DatasetRouter::new(empty_state()).with_dataset("hosted", empty_state());
+        let now = now_epoch();
+        let founder = make_identity(51, 52, "phone", now);
+        let recovery_pk = SigningKey::from_bytes(&[99u8; 32])
+            .verifying_key()
+            .to_bytes();
+
+        // The existing setup flow, under the dataset's prefix,
+        // founds the hosted household (no router special-casing).
+        let mut req = bare_request("POST", "/setup/founder");
+        req.body = json!({
+            "display_name": "Hosted Founder",
+            "device_label": "phone",
+            "member_pubkey": hex_encode(&founder.member_pk),
+            "device_pubkey": hex_encode(&founder.device_pk),
+            "device_cert": hex_encode(&founder.cert.encode_to_vec()),
+            "recovery_pubkey": hex_encode(&recovery_pk),
+        })
+        .to_string()
+        .into_bytes();
+        let resp = router.handle(&prefixed(req, "/d/hosted"));
+        assert_eq!(resp.status, 200, "setup: {}", String::from_utf8_lossy(&resp.body));
+
+        // It then serves its roster/status at its prefix.
+        let resp = router.handle(&bare_request("GET", "/d/hosted/setup/status"));
+        assert_eq!(resp.status, 200);
+        let v: serde_json::Value = serde_json::from_slice(&resp.body).unwrap();
+        assert_eq!(v["fresh"], false);
+        assert_eq!(v["member_count"], 1);
+        let resp = router.handle(&prefixed(signed_users(&founder), "/d/hosted"));
+        assert_eq!(resp.status, 200);
+        assert!(String::from_utf8_lossy(&resp.body)
+            .contains(&hex_encode(&founder.member_pk)));
+        let resp = router.handle(&bare_request("GET", "/datasets"));
+        let v: serde_json::Value = serde_json::from_slice(&resp.body).unwrap();
+        assert_eq!(v[1]["id"], "hosted");
+        assert_eq!(v[1]["founder_pubkey"], hex_encode(&founder.member_pk));
+
+        // The primary dataset remains unfounded and does not
+        // accept the hosted founder.
+        let resp = router.handle(&bare_request("GET", "/setup/status"));
+        let v: serde_json::Value = serde_json::from_slice(&resp.body).unwrap();
+        assert_eq!(v["fresh"], true);
+        assert_eq!(v["member_count"], 0);
+        let resp = router.handle(&signed_users(&founder));
+        assert_eq!(resp.status, 401);
+    }
+
+    #[test]
+    fn router_datasets_listing_null_founder_and_light_posture() {
+        let extra = empty_state().with_dataset_light(true);
+        let router = DatasetRouter::new(empty_state()).with_dataset("b", extra);
+        let resp = router.handle(&bare_request("GET", "/datasets"));
+        assert_eq!(resp.status, 200);
+        let v: serde_json::Value = serde_json::from_slice(&resp.body).unwrap();
+        assert_eq!(v[0]["id"], "primary");
+        assert_eq!(v[0]["founder_pubkey"], serde_json::Value::Null);
+        assert_eq!(v[0]["posture"], "full");
+        assert_eq!(v[1]["id"], "b");
+        assert_eq!(v[1]["founder_pubkey"], serde_json::Value::Null);
+        assert_eq!(v[1]["posture"], "light");
     }
 
     #[test]

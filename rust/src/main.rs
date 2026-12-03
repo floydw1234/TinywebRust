@@ -99,6 +99,13 @@ pub struct NodeConfig {
     /// serves LIGHT (`TINYWEB_LIGHT_DATASETS`): no box-share
     /// reading keys held and no classification for them.
     pub light_datasets: Vec<String>,
+    /// Additional dataset names served by this box under
+    /// `/d/<name>/` (`TINYWEB_DATASETS`); the primary dataset is
+    /// always served and never listed here.
+    pub datasets: Vec<String>,
+    /// `TINYWEB_DATASETS` entries rejected by
+    /// [`parse_datasets`], kept so startup can log each one.
+    pub datasets_rejected: Vec<String>,
 }
 
 impl Default for NodeConfig {
@@ -123,6 +130,8 @@ impl Default for NodeConfig {
             wake_secret: None,
             classifier_enabled: true,
             light_datasets: Vec::new(),
+            datasets: Vec::new(),
+            datasets_rejected: Vec::new(),
         }
     }
 }
@@ -175,6 +184,42 @@ fn parse_light_datasets(value: Option<&str>) -> Vec<String> {
             .filter(|entry| !entry.is_empty())
             .collect(),
     }
+}
+
+/// A dataset name is valid when it matches `[a-z0-9-]{1,32}`
+/// (checked after trim + ASCII lowercase).
+fn dataset_name_valid(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 32
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+}
+
+/// Pure parse of the `TINYWEB_DATASETS` value: comma-separated
+/// names of ADDITIONAL datasets, each trimmed and
+/// ASCII-lowercased, empties dropped. Returns `(valid, rejected)`:
+/// valid names match `[a-z0-9-]{1,32}`, duplicates collapse
+/// (first occurrence wins), and the reserved name `primary` is
+/// rejected; every rejected non-empty entry is returned in order
+/// so startup can log it by name.
+fn parse_datasets(value: Option<&str>) -> (Vec<String>, Vec<String>) {
+    let mut valid: Vec<String> = Vec::new();
+    let mut rejected: Vec<String> = Vec::new();
+    if let Some(v) = value {
+        for entry in v.split(',') {
+            let name = entry.trim().to_ascii_lowercase();
+            if name.is_empty() {
+                continue;
+            }
+            if name == "primary" || !dataset_name_valid(&name) {
+                rejected.push(name);
+            } else if !valid.contains(&name) {
+                valid.push(name);
+            }
+        }
+    }
+    (valid, rejected)
 }
 
 /// Per-dataset serving posture: the single decision gating both
@@ -296,6 +341,11 @@ pub fn apply_env_overrides(config: &mut NodeConfig) {
     if let Ok(v) = std::env::var("TINYWEB_LIGHT_DATASETS") {
         config.light_datasets = parse_light_datasets(Some(&v));
     }
+    if let Ok(v) = std::env::var("TINYWEB_DATASETS") {
+        let (valid, rejected) = parse_datasets(Some(&v));
+        config.datasets = valid;
+        config.datasets_rejected = rejected;
+    }
     if let Ok(v) = std::env::var("TINYWEB_LOG_LEVEL") {
         if v.eq_ignore_ascii_case("ERROR") {
             config.log_level = "ERROR".to_string();
@@ -415,6 +465,42 @@ pub fn reader_key_path() -> PathBuf {
 /// (Phase D1; the node's data dir for out-of-band bytes).
 pub fn blob_dir() -> PathBuf {
     PathBuf::from("state/blobs")
+}
+
+/// Root of an additional dataset: `state/datasets/<name>/`.
+pub fn dataset_root(name: &str) -> PathBuf {
+    PathBuf::from("state/datasets").join(name)
+}
+
+/// `state/datasets/<name>/storage/tinyweb.db` — mirrors the
+/// primary's `state/storage/tinyweb.db` shape.
+pub fn dataset_database_path(name: &str) -> PathBuf {
+    dataset_root(name).join("storage/tinyweb.db")
+}
+
+/// `state/datasets/<name>/blobs/` — mirrors the primary's
+/// `state/blobs/`.
+pub fn dataset_blob_dir(name: &str) -> PathBuf {
+    dataset_root(name).join("blobs")
+}
+
+/// Create an additional dataset's `storage/` and `blobs/` dirs.
+pub fn ensure_dataset_directories(name: &str) -> std::io::Result<()> {
+    std::fs::create_dir_all(dataset_root(name).join("storage"))?;
+    std::fs::create_dir_all(dataset_blob_dir(name))?;
+    Ok(())
+}
+
+/// Founder member pubkey (lowercase hex) of the household in
+/// `store`, or `None` when no founder row exists yet.
+fn founder_pubkey_hex(store: &Store) -> Option<String> {
+    match store.roster_users_list() {
+        Ok(rows) => rows
+            .iter()
+            .find(|r| r.role == crate::store::HouseholdMemberRole::Founder)
+            .map(|r| hex_encode(&r.pubkey)),
+        Err(_) => None,
+    }
 }
 
 /// Create `state/`, `state/storage/` and `state/keys/`
@@ -760,6 +846,72 @@ fn install_signal_handlers() {
 // Startup (`main` in main.c)
 // ---------------------------------------------------------------------------
 
+/// An additional dataset opened at startup, awaiting its
+/// `ApiState` (built once the shared services exist).
+struct ExtraDataset {
+    name: String,
+    store: Arc<Mutex<Store>>,
+    blob_dir: PathBuf,
+    posture: DatasetPosture,
+}
+
+/// Box-global services shared by every dataset's `ApiState`:
+/// wake/TURN Arcs, the box reader pubkey, node identity fields
+/// and the TLS fingerprint (one physical box = one identity).
+struct SharedApiServices {
+    wake_service: Option<Arc<push::WakeService>>,
+    turn_service: Option<Arc<turn::TurnService>>,
+    reader_pubkey: Option<[u8; 32]>,
+    node_address: String,
+    api_port: u16,
+    gossip_port: u16,
+    node_pubkey: Option<[u8; 32]>,
+    tls_cert_sha256: String,
+}
+
+/// Build one dataset's `ApiState` from its own store/blob dir,
+/// the shared box services, and its posture-gated scanner.
+fn build_dataset_api_state(
+    shared: &SharedApiServices,
+    store: Arc<Mutex<Store>>,
+    gossip: Option<Arc<Mutex<GossipService>>>,
+    validation_config: GossipValidationConfig,
+    blob_dir: PathBuf,
+    scanner: Option<Arc<scanner::BoxScanner>>,
+    posture: DatasetPosture,
+) -> api::ApiState {
+    api::ApiState::with_blob_dir(store, gossip, validation_config, blob_dir)
+        .with_wake_service(shared.wake_service.clone())
+        .with_turn_service(shared.turn_service.clone())
+        .with_reader_pubkey(shared.reader_pubkey)
+        .with_node_identity(
+            shared.node_address.clone(),
+            shared.api_port,
+            shared.gossip_port,
+            shared.node_pubkey,
+        )
+        .with_tls_cert_sha256(Some(shared.tls_cert_sha256.clone()))
+        .with_scanner(scanner)
+        .with_dataset_light(posture == DatasetPosture::Light)
+}
+
+fn posture_label(posture: DatasetPosture) -> &'static str {
+    match posture {
+        DatasetPosture::Full => "full",
+        DatasetPosture::Light => "light",
+    }
+}
+
+/// The req-6 startup line for one dataset.
+fn log_dataset_line(name: &str, db_path: &std::path::Path, founder_id: Option<&str>, posture: DatasetPosture, reason: &str) {
+    println!(
+        "dataset \"{name}\": db={} founder={} posture={} ({reason})",
+        db_path.display(),
+        founder_id.unwrap_or("not set up"),
+        posture_label(posture),
+    );
+}
+
 fn run() -> i32 {
     let argv: Vec<String> = std::env::args().collect();
     let program = argv.first().cloned().unwrap_or_else(|| "tinyweb".to_string());
@@ -822,6 +974,57 @@ fn run() -> i32 {
             return 1;
         }
     };
+
+    // Additional datasets (`TINYWEB_DATASETS`): rejected entries
+    // are named, never dropped silently. Each extra dataset gets
+    // its own store under state/datasets/<name>/; a store that
+    // cannot be opened or initialised is fatal — the box must
+    // not serve half-configured.
+    for rejected in &config.datasets_rejected {
+        eprintln!(
+            "warning: ignoring invalid TINYWEB_DATASETS entry \"{rejected}\" (names must match [a-z0-9-]{{1,32}}; \"primary\" is reserved)"
+        );
+    }
+    let mut extra_datasets: Vec<ExtraDataset> = Vec::new();
+    for name in &config.datasets {
+        if let Err(e) = ensure_dataset_directories(name) {
+            eprintln!("error: failed to create directories for dataset \"{name}\": {e}");
+            return 1;
+        }
+        let extra_db_path = dataset_database_path(name);
+        let extra_store = match Store::open(&extra_db_path) {
+            Ok(s) => match s.init_schema() {
+                Ok(()) => Arc::new(Mutex::new(s)),
+                Err(e) => {
+                    eprintln!(
+                        "error: failed to initialise store schema for dataset \"{name}\" at {}: {e}",
+                        extra_db_path.display()
+                    );
+                    return 1;
+                }
+            },
+            Err(e) => {
+                eprintln!(
+                    "error: failed to open database for dataset \"{name}\" at {}: {e}",
+                    extra_db_path.display()
+                );
+                return 1;
+            }
+        };
+        let founder_id = {
+            let s = extra_store.lock().unwrap();
+            founder_pubkey_hex(&s)
+        };
+        let (posture, posture_reason) = dataset_posture(&config, founder_id.as_deref());
+        log_dataset_line(name, &extra_db_path, founder_id.as_deref(), posture, posture_reason);
+        println!("dataset \"{name}\": gossip/sync is disabled for it in P1 (API only)");
+        extra_datasets.push(ExtraDataset {
+            name: name.clone(),
+            store: extra_store,
+            blob_dir: dataset_blob_dir(name),
+            posture,
+        });
+    }
 
     // Keystore + raw node key (`keystore_init` + the key-file
     // load in main.c: a missing key disables announcements but
@@ -898,15 +1101,10 @@ fn run() -> i32 {
     // plainly, never silent.
     let dataset_id: Option<String> = {
         let s = store.lock().unwrap();
-        match s.roster_users_list() {
-            Ok(rows) => rows
-                .iter()
-                .find(|r| r.role == crate::store::HouseholdMemberRole::Founder)
-                .map(|r| hex_encode(&r.pubkey)),
-            Err(_) => None,
-        }
+        founder_pubkey_hex(&s)
     };
     let (posture, posture_reason) = dataset_posture(&config, dataset_id.as_deref());
+    log_dataset_line("primary", &db_path, dataset_id.as_deref(), posture, posture_reason);
     match (&dataset_id, posture) {
         (Some(id), DatasetPosture::Light) => {
             println!("posture: dataset {id} runs LIGHT on this box ({posture_reason})");
@@ -932,7 +1130,15 @@ fn run() -> i32 {
     // taken (ONNX or wordlist fallback) is named in the log line;
     // no message content is ever logged. A LIGHT posture never
     // constructs the scanner (no ONNX init).
-    let box_scanner: Option<Arc<scanner::BoxScanner>> = if posture == DatasetPosture::Light {
+    // One scanner is shared by every Full dataset: BoxScanner
+    // holds no store (it takes `&Store` per call, and callers
+    // pass the handling dataset's store), so a shared Arc scans
+    // each dataset against its own store. It is built only when
+    // at least one dataset runs Full (a Light-only box, e.g.
+    // TINYWEB_CLASSIFIER=off, never pays ONNX init).
+    let any_full = posture == DatasetPosture::Full
+        || extra_datasets.iter().any(|d| d.posture == DatasetPosture::Full);
+    let shared_scanner: Option<Arc<scanner::BoxScanner>> = if !any_full {
         if posture_reason == "TINYWEB_CLASSIFIER=off" {
             println!("classifier: disabled by config");
         } else {
@@ -966,6 +1172,13 @@ fn run() -> i32 {
         }
     } else {
         println!("Box auto-scan disabled (no node keypair loaded)");
+        None
+    };
+    // The primary dataset's scanner slot (gossip pipeline + its
+    // ApiState): the shared scanner, only when primary is Full.
+    let box_scanner: Option<Arc<scanner::BoxScanner>> = if posture == DatasetPosture::Full {
+        shared_scanner.clone()
+    } else {
         None
     };
 
@@ -1162,33 +1375,57 @@ fn run() -> i32 {
         println!("turn: credentials disabled (TINYWEB_WAKE_SECRET not set)");
     }
 
-    // HTTP API (C `start_http_api` / `gossip_api_start`).
-    let api_state = api::ApiState::with_blob_dir(
-        store.clone(),
-        Some(service.clone()),
-        validation_config,
-        blob_dir(),
-    )
-    .with_wake_service(wake_service)
-    .with_turn_service(turn_service)
-    .with_reader_pubkey(reader_pubkey)
-    .with_node_identity(
-        if !config.hostname.is_empty() {
+    // HTTP API (C `start_http_api` / `gossip_api_start`): one
+    // ApiState per dataset over the shared box services. Extras
+    // get no gossip service (P1: API only).
+    let shared_api = SharedApiServices {
+        wake_service,
+        turn_service,
+        reader_pubkey,
+        node_address: if !config.hostname.is_empty() {
             config.hostname.clone()
         } else if !config.node_id.is_empty() {
             config.node_id.clone()
         } else {
             String::new()
         },
+        api_port: config.api_port,
+        gossip_port: config.gossip_port,
+        node_pubkey: keystore::keystore_get_public_key().ok(),
+        tls_cert_sha256: tls_identity.cert_sha256.clone(),
+    };
+    let api_state = build_dataset_api_state(
+        &shared_api,
+        store.clone(),
+        Some(service.clone()),
+        validation_config,
+        blob_dir(),
+        box_scanner.clone(),
+        posture,
+    );
+    let mut router = api::DatasetRouter::new(api_state);
+    for extra in extra_datasets {
+        let extra_scanner = if extra.posture == DatasetPosture::Full {
+            shared_scanner.clone()
+        } else {
+            None
+        };
+        let extra_state = build_dataset_api_state(
+            &shared_api,
+            extra.store,
+            None,
+            validation_config,
+            extra.blob_dir,
+            extra_scanner,
+            extra.posture,
+        );
+        router = router.with_dataset(extra.name, extra_state);
+    }
+    let mut api_server = match api::ApiServer::start_with_router(
         config.api_port,
-        config.gossip_port,
-        keystore::keystore_get_public_key().ok(),
-    )
-    .with_tls_cert_sha256(Some(tls_identity.cert_sha256.clone()))
-    .with_scanner(box_scanner.clone())
-    .with_dataset_light(posture == DatasetPosture::Light);
-    let mut api_server =
-        match api::ApiServer::start(config.api_port, api_state, tls_identity.server_config()) {
+        router,
+        tls_identity.server_config(),
+    ) {
         Ok(s) => s,
         Err(e) => {
             eprintln!("error: failed to start HTTPS API on port {}: {e}", config.api_port);
@@ -1375,6 +1612,54 @@ mod tests {
         );
         // Default config holds none.
         assert!(NodeConfig::default().light_datasets.is_empty());
+    }
+
+    #[test]
+    fn parse_datasets_trims_lowercases_drops_empties_and_collapses_dupes() {
+        assert_eq!(parse_datasets(None), (Vec::new(), Vec::new()));
+        assert_eq!(parse_datasets(Some("")), (Vec::new(), Vec::new()));
+        assert_eq!(parse_datasets(Some(" , ,")), (Vec::new(), Vec::new()));
+        assert_eq!(
+            parse_datasets(Some(" Smith ,JONES-2,, smith ,a1")),
+            (vec!["smith".to_string(), "jones-2".to_string(), "a1".to_string()], Vec::new())
+        );
+        assert!(NodeConfig::default().datasets.is_empty());
+    }
+
+    #[test]
+    fn parse_datasets_rejects_invalid_and_reserved_names() {
+        // `primary` is reserved; bad chars and overlong names drop.
+        let long = "a".repeat(33);
+        let (valid, rejected) = parse_datasets(Some(&format!(
+            "primary, bad_name, has space, -ok-, {long}, PRIMARY, ok1"
+        )));
+        assert_eq!(valid, vec!["-ok-".to_string(), "ok1".to_string()]);
+        assert_eq!(
+            rejected,
+            vec![
+                "primary".to_string(),
+                "bad_name".to_string(),
+                "has space".to_string(),
+                long,
+                "primary".to_string(),
+            ]
+        );
+        // Boundary: exactly 32 chars is valid, 1 char is valid.
+        let (valid, rejected) = parse_datasets(Some(&format!("{},x", "b".repeat(32))));
+        assert_eq!(valid.len(), 2);
+        assert!(rejected.is_empty());
+    }
+
+    #[test]
+    fn dataset_layout_mirrors_primary_shape() {
+        assert_eq!(
+            dataset_database_path("smith"),
+            PathBuf::from("state/datasets/smith/storage/tinyweb.db")
+        );
+        assert_eq!(dataset_blob_dir("smith"), PathBuf::from("state/datasets/smith/blobs"));
+        // Primary paths are unchanged.
+        assert_eq!(database_path(), PathBuf::from("state/storage/tinyweb.db"));
+        assert_eq!(blob_dir(), PathBuf::from("state/blobs"));
     }
 
     #[test]
