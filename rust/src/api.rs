@@ -820,6 +820,8 @@ pub enum Route {
     GameChat,
     /// `GET /photo-comments` — comments on one photo blob.
     PhotoComments,
+    /// `GET /photo-posts` — photo-wall posts (live photo blobs + posts).
+    PhotoPosts,
     /// `GET /events/rsvps` — RSVPs for one calendar event.
     EventRsvps,
     /// `GET /lobby/presence` — who is in a voice lobby room.
@@ -924,6 +926,7 @@ pub fn route(path: &str) -> Route {
         "/games" => Route::Games,
         "/game-chat" => Route::GameChat,
         "/photo-comments" => Route::PhotoComments,
+        "/photo-posts" => Route::PhotoPosts,
         "/events/rsvps" => Route::EventRsvps,
         "/lobby/presence" => Route::LobbyPresence,
         "/lobby/signals" => Route::LobbySignals,
@@ -1040,7 +1043,7 @@ fn allowed_methods_for(path: &str) -> &'static str {
         "/calls/stats" => "POST, OPTIONS",
         "/watch/tv" | "/watch/couch" | "/watch/chat" => "GET, OPTIONS",
         "/missed-notes" => "GET, OPTIONS",
-        "/games" | "/game-chat" | "/photo-comments" | "/events/rsvps" | "/lobby/presence"
+        "/games" | "/game-chat" | "/photo-comments" | "/photo-posts" | "/events/rsvps" | "/lobby/presence"
         | "/lobby/signals" | "/announcements" | "/chores" => {
             "GET, OPTIONS"
         }
@@ -1865,6 +1868,10 @@ pub fn handle_request(state: &ApiState, request: &Request) -> Response {
         },
         Route::PhotoComments => match request.method.as_str() {
             "GET" => handle_photo_comments(state, request),
+            _ => Response::json_error(405, "Method Not Allowed"),
+        },
+        Route::PhotoPosts => match request.method.as_str() {
+            "GET" => handle_photo_posts(state, request),
             _ => Response::json_error(405, "Method Not Allowed"),
         },
         Route::EventRsvps => match request.method.as_str() {
@@ -5101,6 +5108,7 @@ fn handle_content_submit(state: &ApiState, request: &Request) -> Response {
     let mut game_record_submit: Option<crate::proto::GameRecord> = None;
     let mut game_chat_submit: Option<crate::proto::GameChat> = None;
     let mut photo_comment_submit: Option<crate::photocomments::PhotoCommentRecord> = None;
+    let mut photo_post_submit: Option<crate::photoposts::PhotoPostRecord> = None;
     let mut lobby_presence_submit: Option<crate::lobby::LobbyPresenceRecord> = None;
     let mut lobby_signal_submit: Option<crate::lobby::LobbySignalRecord> = None;
     let mut house_announcement_submit: Option<crate::intercom::HouseAnnouncementRecord> = None;
@@ -5680,6 +5688,31 @@ fn handle_content_submit(state: &ApiState, request: &Request) -> Response {
                 photo_comment_submit = Some(comment);
                 None
             }
+            crate::photoposts::CONTENT_PHOTO_POST => {
+                let post =
+                    match crate::photoposts::verify_photo_post_envelope(&store, &envelope, now) {
+                        Ok(p) => p,
+                        Err(e) => {
+                            content_reject(
+                                "submit photo post",
+                                &format!("photo post rejected: {e}"),
+                            );
+                            return Response::json_error(
+                                403,
+                                &format!("Photo post rejected: {e}"),
+                            );
+                        }
+                    };
+                if post.poster_member_pubkey != requester.as_slice() {
+                    content_reject("submit photo post", "post poster is not the requester");
+                    return Response::json_error(
+                        403,
+                        "Photo post poster must be the requesting member",
+                    );
+                }
+                photo_post_submit = Some(post);
+                None
+            }
             crate::lobby::CONTENT_LOBBY_PRESENCE => {
                 let presence =
                     match crate::lobby::verify_lobby_presence_envelope(&store, &envelope, now) {
@@ -5960,6 +5993,11 @@ fn handle_content_submit(state: &ApiState, request: &Request) -> Response {
             photo_comment_submit.is_some(),
             "photo_comments",
             store.photo_comments_project_pending()
+        );
+        project_if!(
+            photo_post_submit.is_some(),
+            "photo_posts",
+            store.photo_posts_project_pending()
         );
         project_if!(
             lobby_presence_submit.is_some(),
@@ -7772,6 +7810,43 @@ fn handle_photo_comments(state: &ApiState, request: &Request) -> Response {
             Response::json(
                 200,
                 json!({ "comments": comments, "count": count }).to_string(),
+            )
+        }
+        Err(_) => Response::json_error(500, "Store error"),
+    }
+}
+
+/// `GET /photo-posts` — every live photo blob left-joined
+/// with its post (if any), newest first. Any enrolled
+/// member may read.
+fn handle_photo_posts(state: &ApiState, request: &Request) -> Response {
+    if let Err(r) = authenticate_enrolled(state, request, "photo posts") {
+        return r;
+    }
+    match state.store.lock().unwrap().photo_wall_posts() {
+        Ok(rows) => {
+            let posts: Vec<serde_json::Value> = rows
+                .iter()
+                .map(|p| {
+                    json!({
+                        "post_id": p.post_id.as_ref().map(|id| hex_encode(id)),
+                        "blob_id": hex_encode(&p.blob_id),
+                        "caption": p.caption,
+                        "poster_member_pubkey": hex_encode(&p.poster_member_pubkey),
+                        "poster_device_pubkey": hex_encode(&p.poster_device_pubkey),
+                        "created_at": p.created_at,
+                        "blob_created_at": p.blob_created_at,
+                        "size": p.size,
+                        "kind": p.kind,
+                        "filename": p.filename,
+                        "comment_count": p.comment_count,
+                    })
+                })
+                .collect();
+            let count = posts.len();
+            Response::json(
+                200,
+                json!({ "posts": posts, "count": count }).to_string(),
             )
         }
         Err(_) => Response::json_error(500, "Store error"),
@@ -9996,6 +10071,7 @@ fn is_broadcast_content_type(content_type: u32) -> bool {
             | crate::games::CONTENT_GAME_RECORD
             | crate::games::CONTENT_GAME_CHAT
             | crate::photocomments::CONTENT_PHOTO_COMMENT
+            | crate::photoposts::CONTENT_PHOTO_POST
             | crate::intercom::CONTENT_HOUSE_ANNOUNCEMENT
             | crate::rsvp::CONTENT_EVENT_RSVP
             | crate::chores::CONTENT_CHORE_DEFINITION

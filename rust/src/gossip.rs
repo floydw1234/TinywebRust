@@ -1177,6 +1177,12 @@ impl IngestPipeline {
                 .map_err(|e| Error::Validation(format!("photo comment rejected: {e}")))?;
         }
 
+        if header.content_type == crate::photoposts::CONTENT_PHOTO_POST {
+            let store = self.store.lock().unwrap();
+            crate::photoposts::verify_photo_post_envelope(&store, envelope, now_epoch())
+                .map_err(|e| Error::Validation(format!("photo post rejected: {e}")))?;
+        }
+
         if header.content_type == crate::lobby::CONTENT_LOBBY_PRESENCE {
             let store = self.store.lock().unwrap();
             crate::lobby::verify_lobby_presence_envelope(&store, envelope, now_epoch())

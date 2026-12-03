@@ -33,6 +33,7 @@ pub mod lobby;
 pub mod intercom;
 pub mod chores;
 pub mod photocomments;
+pub mod photoposts;
 pub mod proto;
 pub mod push;
 pub mod reactions;
