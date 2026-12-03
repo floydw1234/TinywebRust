@@ -23,6 +23,20 @@ import {
   type TinyMessage,
 } from './utils/protobuf'
 import { buildPhotoCommentEnvelope } from './utils/photoComments'
+import {
+  buildLobbyPresenceEnvelope,
+  buildLobbySignalEnvelope,
+  filterFreshPresence,
+  LOBBY_ROOM,
+  type LobbySignalKind,
+  type PresenceAction,
+} from './utils/lobby'
+import {
+  buildGameChatEnvelope,
+  buildGameRecordEnvelope,
+  type GameRecordEntryLike,
+  type GameRecordInput,
+} from './utils/games'
 import { buildEventRsvpEnvelope, type RsvpStatus } from './utils/rsvp'
 import { buildReactionEnvelope } from './utils/reactions'
 import { buildMissedNoteEnvelope, CALL_ID_SIZE } from './utils/missedNotes'
@@ -1992,6 +2006,172 @@ export async function submitMissedNoteRaw(
     callIdHex: toHex(id),
     voiceBlobIdHex: voice ? toHex(voiceBlobId) : '',
   }
+}
+
+// ---- Game room: lobby presence/signals (177/178) + games (174/175), W7 ----
+
+export interface LobbyPresenceEntry {
+  member_pubkey: string // hex member pubkey
+  device_pubkey: string // hex device pubkey
+  action: string // latest presence action
+  ts: number // unix seconds, last-seen clock
+}
+
+export interface LobbySignalEntry {
+  room: string
+  kind: string // 'offer' | 'answer' | 'ice'
+  to: string // hex device pubkey addressed to
+  from_member_pubkey: string // hex
+  from_device_pubkey: string // hex
+  data: string
+  ts: number // unix seconds
+}
+
+/** Raw GET /lobby/presence?room=... — status + body, never throws on HTTP errors. */
+export async function getLobbyPresenceRaw(room: string = LOBBY_ROOM): Promise<ApiResult> {
+  return rawFetch('GET', `/lobby/presence?room=${encodeURIComponent(room)}`, { signed: true })
+}
+
+/**
+ * GET /lobby/presence?room=... — members currently present in
+ * the lobby (rust/src/api.rs `handle_lobby_presence`). The node
+ * already folds to the latest action per member and drops
+ * stale entries; the bench filters again to fresh entries only
+ * (join/heartbeat younger than 60 s, `filterFreshPresence`).
+ */
+export async function getLobbyPresence(room: string = LOBBY_ROOM): Promise<LobbyPresenceEntry[]> {
+  const r = await getLobbyPresenceRaw(room)
+  throwIfError(r, 'Failed to list lobby presence')
+  return filterFreshPresence((r.json?.members || []) as LobbyPresenceEntry[])
+}
+
+/** Raw GET /lobby/signals?since=... — status + body, never throws on HTTP errors. */
+export async function getLobbySignalsRaw(since = 0): Promise<ApiResult> {
+  return rawFetch('GET', `/lobby/signals?since=${Math.max(0, Math.floor(since))}`, {
+    signed: true,
+  })
+}
+
+/** GET /lobby/signals?since=... — pending lobby mesh signals for the caller's devices. */
+export async function getLobbySignals(since = 0): Promise<LobbySignalEntry[]> {
+  const r = await getLobbySignalsRaw(since)
+  throwIfError(r, 'Failed to list lobby signals')
+  return (r.json?.signals || []) as LobbySignalEntry[]
+}
+
+/** Raw lobby presence: build the type-177 envelope (utils/lobby.ts) and submit it. */
+export async function submitLobbyPresenceRaw(
+  action: PresenceAction,
+  room: string = LOBBY_ROOM,
+): Promise<ApiResult> {
+  const envelope = await buildLobbyPresenceEnvelope(action, room)
+  return submitContentRaw(envelope)
+}
+
+/** Submit lobby presence (type 177 via /content/submit). Throws with the server's reason. */
+export async function submitLobbyPresence(
+  action: PresenceAction,
+  room: string = LOBBY_ROOM,
+): Promise<unknown> {
+  const r = await submitLobbyPresenceRaw(action, room)
+  throwIfError(r, 'Failed to submit lobby presence')
+  return r.json ?? r.text
+}
+
+/** Raw lobby signal: build the type-178 envelope (utils/lobby.ts) and submit it. */
+export async function submitLobbySignalRaw(args: {
+  toMemberHex: string
+  toDeviceHex: string
+  kind: LobbySignalKind
+  data: string
+  room?: string
+}): Promise<ApiResult> {
+  const envelope = await buildLobbySignalEnvelope(args)
+  return submitContentRaw(envelope)
+}
+
+/** Submit a lobby signal (type 178 via /content/submit). Throws with the server's reason. */
+export async function submitLobbySignal(args: {
+  toMemberHex: string
+  toDeviceHex: string
+  kind: LobbySignalKind
+  data: string
+  room?: string
+}): Promise<unknown> {
+  const r = await submitLobbySignalRaw(args)
+  throwIfError(r, 'Failed to submit lobby signal')
+  return r.json ?? r.text
+}
+
+/** One game record as GET /games returns it (api.rs `game_record_json`). */
+export type GameRecordEntry = GameRecordEntryLike
+
+export interface GameChatLine {
+  chat_id: string // hex, 16 bytes
+  member_pubkey: string // hex author member pubkey
+  text: string
+  created_at: number // unix seconds
+}
+
+/** Raw GET /games — status + body, never throws on HTTP errors. */
+export async function getGamesRaw(): Promise<ApiResult> {
+  return rawFetch('GET', '/games', { signed: true })
+}
+
+/** GET /games — every game record held, grouped by game client-side, ordered by seq. */
+export async function getGames(): Promise<GameRecordEntry[]> {
+  const r = await getGamesRaw()
+  throwIfError(r, 'Failed to list games')
+  return (r.json?.records || []) as GameRecordEntry[]
+}
+
+/** Raw GET /game-chat?game=...&since=... — status + body, never throws on HTTP errors. */
+export async function getGameChatRaw(gameIdHex: string, since = 0): Promise<ApiResult> {
+  return rawFetch(
+    'GET',
+    `/game-chat?game=${encodeURIComponent(gameIdHex)}&since=${Math.max(0, Math.floor(since))}`,
+    { signed: true },
+  )
+}
+
+/** GET /game-chat?game=... — match-chat lines for one game, oldest first. */
+export async function getGameChat(gameIdHex: string, since = 0): Promise<GameChatLine[]> {
+  const r = await getGameChatRaw(gameIdHex, since)
+  throwIfError(r, 'Failed to list game chat')
+  return (r.json?.lines || []) as GameChatLine[]
+}
+
+export type SubmitGameRecordArgs = GameRecordInput
+
+/** Raw game record: build the type-174 envelope (utils/games.ts) and submit it. */
+export async function submitGameRecordRaw(input: SubmitGameRecordArgs): Promise<ApiResult> {
+  const envelope = await buildGameRecordEnvelope(input)
+  return submitContentRaw(envelope)
+}
+
+/**
+ * Submit a game record (type 174 via /content/submit,
+ * rust/src/games.rs). The chain rule is enforced server-side:
+ * one setout (seq 0) per game, each later record takes exactly
+ * the next seq, players only. Throws with the server's reason.
+ */
+export async function submitGameRecord(input: SubmitGameRecordArgs): Promise<unknown> {
+  const r = await submitGameRecordRaw(input)
+  throwIfError(r, 'Failed to submit game record')
+  return r.json ?? r.text
+}
+
+/** Raw game chat: build the type-175 envelope (utils/games.ts) and submit it. */
+export async function submitGameChatRaw(gameIdHex: string, text: string): Promise<ApiResult> {
+  const envelope = await buildGameChatEnvelope(gameIdHex, text)
+  return submitContentRaw(envelope)
+}
+
+/** Submit a game-chat line (type 175 via /content/submit). Throws with the server's reason. */
+export async function submitGameChat(gameIdHex: string, text: string): Promise<unknown> {
+  const r = await submitGameChatRaw(gameIdHex, text)
+  throwIfError(r, 'Failed to post game chat')
+  return r.json ?? r.text
 }
 
 /**
