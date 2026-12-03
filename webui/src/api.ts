@@ -784,7 +784,7 @@ export async function getHouseholdConfig(): Promise<HouseholdConfig> {
 }
 
 /** Raw POST /household/config — status + body, never throws on HTTP errors. */
-export async function postHouseholdConfigRaw(enabledApps: string[] | null): Promise<ApiResult> {
+export async function postHouseholdConfigRaw(enabledApps: string[]): Promise<ApiResult> {
   return rawFetch('POST', '/household/config', {
     signed: true,
     headers: { 'Content-Type': 'application/json' },
@@ -794,10 +794,11 @@ export async function postHouseholdConfigRaw(enabledApps: string[] | null): Prom
 
 /**
  * POST /household/config — replace the enabled-Apps list
- * (parent-only on the node). `null` asks for unrestricted; the
- * node's answer or error is surfaced verbatim by the caller.
+ * (parent-only on the node). The node requires a non-empty list
+ * and has no clear path; the node's answer or error is surfaced
+ * verbatim by the caller.
  */
-export async function postHouseholdConfig(enabledApps: string[] | null): Promise<HouseholdConfig> {
+export async function postHouseholdConfig(enabledApps: string[]): Promise<HouseholdConfig> {
   const r = await postHouseholdConfigRaw(enabledApps)
   throwIfError(r, 'Failed to update household config')
   return {

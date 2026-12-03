@@ -264,9 +264,13 @@ export default function Dashboard({ identity, onIdentityChanged, rawCalls }: Pro
   }
 
   const doSaveConfig = async () => {
-    setConfigSaving(true)
     setConfigErr('')
     setConfigMsg('')
+    if (configChecked.length === 0) {
+      setConfigErr('Check at least one app before saving — an empty list is not accepted.')
+      return
+    }
+    setConfigSaving(true)
     try {
       const res = await postHouseholdConfig(configChecked)
       setConfigMsg(`Config result: ${JSON.stringify(res)}`)
@@ -279,20 +283,8 @@ export default function Dashboard({ identity, onIdentityChanged, rawCalls }: Pro
     }
   }
 
-  const doClearConfig = async () => {
-    setConfigSaving(true)
-    setConfigErr('')
-    setConfigMsg('')
-    try {
-      const res = await postHouseholdConfig(null)
-      setConfigMsg(`Config result: ${JSON.stringify(res)}`)
-      await refreshConfig()
-    } catch (e) {
-      console.error('Clear household config failed:', e)
-      setConfigErr(`Clear failed: ${e instanceof Error ? e.message : String(e)}`)
-    } finally {
-      setConfigSaving(false)
-    }
+  const doEnableAll = () => {
+    setConfigChecked([...HOUSEHOLD_APP_IDS])
   }
 
   const saveBase = () => {
@@ -650,10 +642,11 @@ export default function Dashboard({ identity, onIdentityChanged, rawCalls }: Pro
           <button onClick={doSaveConfig} disabled={!identity || configSaving}>
             {configSaving ? 'Saving…' : 'Save'}
           </button>
-          <button className="secondary" onClick={doClearConfig} disabled={!identity || configSaving}>
-            Clear (unrestricted)
+          <button className="secondary" onClick={doEnableAll} disabled={!identity || configSaving}>
+            Enable all
           </button>
         </div>
+        <p className="status-line">A published config can be replaced but not cleared through the box API; a household is unrestricted only before a config is first published. Enabling all five is the closest equivalent.</p>
       </div>
 
       <div className="card">
