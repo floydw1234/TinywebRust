@@ -163,9 +163,6 @@ impl NodeConfig {
     }
 }
 
-/// Pure parse of the `TINYWEB_CLASSIFIER` value: `off`, `0`,
-/// and `false` (ASCII case-insensitive, trimmed) disable the
-/// classifier; unset and every other value leave it enabled.
 /// Pure parse of the `TINYWEB_LIGHT_DATASETS` value:
 /// comma-separated dataset identifiers (founder member pubkeys),
 /// each trimmed and ASCII-lowercased, empties dropped.
@@ -206,6 +203,9 @@ fn dataset_posture(
     (DatasetPosture::Full, "default")
 }
 
+/// Pure parse of the `TINYWEB_CLASSIFIER` value: `off`, `0`,
+/// and `false` (ASCII case-insensitive, trimmed) disable the
+/// classifier; unset and every other value leave it enabled.
 fn classifier_setting_enabled(value: Option<&str>) -> bool {
     match value {
         None => true,
