@@ -8,4 +8,4 @@ export {
   checkEnrollment,
   getEnrollmentMeta,
 } from '../src/utils/enrollment'
-export { getHouseholdDevices, revokeOwnDevice } from '../src/api'
+export { getHouseholdDevices } from '../src/api'

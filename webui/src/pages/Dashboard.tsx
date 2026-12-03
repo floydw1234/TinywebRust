@@ -6,24 +6,20 @@ import {
   getHealth,
   getPeers,
   getUsers,
-  getHouseholdDevices,
-  revokeOwnDevice,
-  revokeDeviceAsParent,
+  getHouseholdOverview,
+  getSyncStatus,
+  getHouseholdConfig,
+  postHouseholdConfig,
+  revokeDeviceAsFounder,
+  HOUSEHOLD_APP_IDS,
   login,
   type NodeUser,
   type HouseholdMember,
-  type RevokeDeviceResult,
+  type SyncStatus,
   type RawCall,
 } from '../api'
-import { fromHex, shortHex } from '../utils/hex'
-import {
-  getEnrollmentMeta,
-  initEnrollmentStores,
-  enrollmentKeysLoaded,
-  getDeviceStore,
-  type EnrollmentMeta,
-} from '../utils/enrollment'
-import { buildDeviceRevocationAuth } from '../utils/deviceCert'
+import { shortHex } from '../utils/hex'
+import { getEnrollmentMeta, type EnrollmentMeta } from '../utils/enrollment'
 
 interface Props {
   identity: string | null
@@ -53,6 +49,16 @@ export default function Dashboard({ identity, onIdentityChanged, rawCalls }: Pro
   const [revokeMsg, setRevokeMsg] = useState('')
   const [revokeErr, setRevokeErr] = useState('')
   const [revoking, setRevoking] = useState(false)
+  const [revokeReason, setRevokeReason] = useState('')
+  const [founderMember, setFounderMember] = useState<string | null>(null)
+  const [syncStatus, setSyncStatus] = useState<SyncStatus | null>(null)
+  const [syncErr, setSyncErr] = useState('')
+  const [configApps, setConfigApps] = useState<string[] | null>(null)
+  const [configLoaded, setConfigLoaded] = useState(false)
+  const [configChecked, setConfigChecked] = useState<string[]>([])
+  const [configMsg, setConfigMsg] = useState('')
+  const [configErr, setConfigErr] = useState('')
+  const [configSaving, setConfigSaving] = useState(false)
   const [selectedCall, setSelectedCall] = useState<number | null>(null)
   const [enrollMeta, setEnrollMeta] = useState<EnrollmentMeta | null>(null)
 
@@ -179,42 +185,64 @@ export default function Dashboard({ identity, onIdentityChanged, rawCalls }: Pro
   const refreshHousehold = async () => {
     setHouseholdErr('')
     try {
-      setHousehold(await getHouseholdDevices())
+      const overview = await getHouseholdOverview()
+      setHousehold(overview.members)
+      setFounderMember(overview.founder_member_pubkey?.toLowerCase() ?? null)
     } catch (e) {
       setHousehold(null)
+      setFounderMember(null)
       setHouseholdErr(e instanceof Error ? e.message : String(e))
     }
   }
 
+  const refreshSync = async () => {
+    setSyncErr('')
+    try {
+      setSyncStatus(await getSyncStatus())
+    } catch (e) {
+      setSyncStatus(null)
+      setSyncErr(e instanceof Error ? e.message : String(e))
+    }
+  }
+
+  const refreshConfig = async () => {
+    setConfigErr('')
+    try {
+      const cfg = await getHouseholdConfig()
+      setConfigApps(cfg.enabled_apps)
+      setConfigChecked(cfg.enabled_apps ?? [...HOUSEHOLD_APP_IDS])
+      setConfigLoaded(true)
+    } catch (e) {
+      setConfigApps(null)
+      setConfigLoaded(false)
+      setConfigErr(e instanceof Error ? e.message : String(e))
+    }
+  }
+
   useEffect(() => {
-    if (identity) void refreshHousehold()
+    if (identity) {
+      void refreshHousehold()
+      void refreshSync()
+      void refreshConfig()
+    }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [identity])
 
   const myMember = identity?.toLowerCase() ?? null
-  // This browser's enrollment device key belongs to the active
-  // identity only when the enrollment meta names the same member;
-  // it is what parent-mode revokes are signed with.
-  const myDevicePubkey =
-    enrollMeta && myMember && enrollMeta.memberPubkey.toLowerCase() === myMember
-      ? enrollMeta.devicePubkey.toLowerCase()
-      : null
+  const isFounder = !!myMember && !!founderMember && myMember === founderMember
 
   /**
    * Where may the Revoke button appear? Exactly where the node's
-   * C1 rules allow the call: my own devices (member mode — the
-   * request signature is my member key), and devices of members
-   * who recorded me as a parent, when this browser holds my
-   * enrollment device key to sign the parent authorization.
-   * Anything else gets no button; if a call is still refused,
-   * the node's error is shown, never swallowed.
+   * founder-only rule allows the call: the signed-in member is
+   * the household founder (per the `founder_member_pubkey` the
+   * node reports with the household overview) and the target
+   * member is not the founder — the founder is never a valid
+   * target, including their own devices. There is no
+   * self-revocation and no parent mode. If a call is still
+   * refused, the node's error is shown verbatim, never swallowed.
    */
-  const revokeModeFor = (m: HouseholdMember): 'member' | 'parent' | null => {
-    if (!myMember) return null
-    if (m.member.toLowerCase() === myMember) return 'member'
-    if (myDevicePubkey && m.parents.some((p) => p.toLowerCase() === myMember)) return 'parent'
-    return null
-  }
+  const canRevoke = (m: HouseholdMember): boolean =>
+    isFounder && !!founderMember && m.member.toLowerCase() !== founderMember
 
   const doRevoke = async () => {
     if (!revokeTarget || !myMember) return
@@ -222,43 +250,48 @@ export default function Dashboard({ identity, onIdentityChanged, rawCalls }: Pro
     setRevokeErr('')
     setRevokeMsg('')
     try {
-      const target = household?.find((m) => m.member === revokeTarget.member)
-      const mode = target ? revokeModeFor(target) : null
-      let res: RevokeDeviceResult
-      if (mode === 'parent') {
-        await initEnrollmentStores()
-        if (!enrollmentKeysLoaded()) {
-          throw new Error(
-            'Your device key is not loaded in this browser, so the parent authorization cannot be signed.',
-          )
-        }
-        const deviceStore = getDeviceStore()
-        const timestamp = Math.floor(Date.now() / 1000)
-        const auth = buildDeviceRevocationAuth(
-          deviceStore._getPrivateKey(),
-          fromHex(myMember),
-          deviceStore.getPublicKey(),
-          fromHex(revokeTarget.member),
-          fromHex(revokeTarget.device),
-          '',
-          timestamp,
-        )
-        res = await revokeDeviceAsParent(revokeTarget.member, revokeTarget.device, '', auth)
-      } else {
-        res = await revokeOwnDevice(revokeTarget.member, revokeTarget.device)
-      }
-      setRevokeMsg(
-        res.status === 'revoked'
-          ? `Device ${shortHex(revokeTarget.device)} (${revokeTarget.label}) revoked.`
-          : `Device ${shortHex(revokeTarget.device)} (${revokeTarget.label}) was already revoked.`,
-      )
+      const res = await revokeDeviceAsFounder(revokeTarget.member, revokeTarget.device, revokeReason)
+      setRevokeMsg(`Revoke result: ${JSON.stringify(res)}`)
       setRevokeTarget(null)
+      setRevokeReason('')
       await refreshHousehold()
     } catch (e) {
       console.error('Revoke device failed:', e)
       setRevokeErr(`Revoke failed: ${e instanceof Error ? e.message : String(e)}`)
     } finally {
       setRevoking(false)
+    }
+  }
+
+  const doSaveConfig = async () => {
+    setConfigSaving(true)
+    setConfigErr('')
+    setConfigMsg('')
+    try {
+      const res = await postHouseholdConfig(configChecked)
+      setConfigMsg(`Config result: ${JSON.stringify(res)}`)
+      await refreshConfig()
+    } catch (e) {
+      console.error('Save household config failed:', e)
+      setConfigErr(`Save failed: ${e instanceof Error ? e.message : String(e)}`)
+    } finally {
+      setConfigSaving(false)
+    }
+  }
+
+  const doClearConfig = async () => {
+    setConfigSaving(true)
+    setConfigErr('')
+    setConfigMsg('')
+    try {
+      const res = await postHouseholdConfig(null)
+      setConfigMsg(`Config result: ${JSON.stringify(res)}`)
+      await refreshConfig()
+    } catch (e) {
+      console.error('Clear household config failed:', e)
+      setConfigErr(`Clear failed: ${e instanceof Error ? e.message : String(e)}`)
+    } finally {
+      setConfigSaving(false)
     }
   }
 
@@ -379,6 +412,61 @@ export default function Dashboard({ identity, onIdentityChanged, rawCalls }: Pro
       </div>
 
       <div className="card">
+        <h2>Sync status (GET /sync/status)</h2>
+        <div className="row">
+          <button onClick={refreshSync} disabled={!identity}>
+            Refresh sync status
+          </button>
+          {syncStatus != null && (
+            <span>
+              {syncStatus.own_records} record(s), {syncStatus.own_blobs} blob(s) on this box
+            </span>
+          )}
+        </div>
+        {syncErr && <p className="status-line status-bad">{syncErr}</p>}
+        {syncStatus != null && syncStatus.peers.length === 0 && (
+          <p className="status-line">no sync peers</p>
+        )}
+        {syncStatus != null && syncStatus.peers.length > 0 && (
+          <table className="simple">
+            <thead>
+              <tr>
+                <th>Hostname</th>
+                <th>Port</th>
+                <th>Trusted</th>
+                <th>Last round</th>
+                <th>In sync</th>
+                <th>Pulled</th>
+              </tr>
+            </thead>
+            <tbody>
+              {syncStatus.peers.map((p) => (
+                <tr key={`${p.hostname}:${p.api_port}`}>
+                  <td>{p.hostname}</td>
+                  <td>{p.api_port}</td>
+                  <td>{p.trusted ? 'yes' : 'no'}</td>
+                  <td>
+                    {p.last_round_unix != null
+                      ? new Date(p.last_round_unix * 1000).toLocaleString()
+                      : 'not checked yet'}
+                  </td>
+                  <td>{p.in_sync == null ? 'unknown' : p.in_sync ? 'yes' : 'no'}</td>
+                  <td>{p.pulled ?? '—'}</td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        )}
+        {syncStatus?.peers.map((p) =>
+          p.error ? (
+            <p key={`err:${p.hostname}:${p.api_port}`} className="status-line status-bad">
+              {p.hostname}: {p.error}
+            </p>
+          ) : null,
+        )}
+      </div>
+
+      <div className="card">
         <h2>Registered users (GET /users, signed)</h2>
         <button onClick={doUsers} disabled={!identity}>
           Load users
@@ -430,6 +518,16 @@ export default function Dashboard({ identity, onIdentityChanged, rawCalls }: Pro
               <span className="mono">{shortHex(revokeTarget.member)}</span>? The device stops
               being trusted and no longer receives group keys. This cannot be undone here.
             </p>
+            <label className="field">Reason</label>
+            <div className="row">
+              <input
+                type="text"
+                value={revokeReason}
+                onChange={(e) => setRevokeReason(e.target.value)}
+                style={{ width: 340 }}
+                placeholder="reason (e.g. lost phone)"
+              />
+            </div>
             <div className="row">
               <button className="danger" onClick={doRevoke} disabled={revoking}>
                 {revoking ? 'Revoking…' : 'Confirm revoke'}
@@ -440,9 +538,14 @@ export default function Dashboard({ identity, onIdentityChanged, rawCalls }: Pro
             </div>
           </div>
         )}
+        {household != null && !isFounder && (
+          <p className="status-line">
+            Only the household founder can revoke devices; no revoke controls are shown.
+          </p>
+        )}
         {household &&
           household.map((m) => {
-            const mode = revokeModeFor(m)
+            const showRevoke = canRevoke(m)
             return (
               <div key={m.member}>
                 <p className="status-line">
@@ -451,6 +554,7 @@ export default function Dashboard({ identity, onIdentityChanged, rawCalls }: Pro
                     {shortHex(m.member)}
                   </span>
                   {myMember && m.member.toLowerCase() === myMember ? ' (you)' : ''}
+                  {founderMember && m.member.toLowerCase() === founderMember ? ' (founder)' : ''}
                 </p>
                 <table className="simple">
                   <thead>
@@ -483,7 +587,7 @@ export default function Dashboard({ identity, onIdentityChanged, rawCalls }: Pro
                         </td>
                         <td>{new Date(d.issued_at * 1000).toLocaleDateString()}</td>
                         <td>
-                          {mode && d.status === 'active' && (
+                          {showRevoke && d.status === 'active' && (
                             <button
                               className="danger"
                               onClick={() =>
@@ -510,6 +614,46 @@ export default function Dashboard({ identity, onIdentityChanged, rawCalls }: Pro
               </div>
             )
           })}
+      </div>
+
+      <div className="card">
+        <h2>Household config (GET|POST /household/config)</h2>
+        <div className="row">
+          <button onClick={refreshConfig} disabled={!identity}>
+            Refresh household config
+          </button>
+          {configLoaded && (
+            <span>
+              Current: {configApps == null ? 'unrestricted' : configApps.join(', ') || 'unrestricted'}
+            </span>
+          )}
+        </div>
+        {configErr && <p className="status-line status-bad">{configErr}</p>}
+        {configMsg && <p className="status-line status-ok">{configMsg}</p>}
+        <div className="row">
+          {HOUSEHOLD_APP_IDS.map((app) => (
+            <label key={app} className="field">
+              <input
+                type="checkbox"
+                checked={configChecked.includes(app)}
+                onChange={(e) =>
+                  setConfigChecked((prev) =>
+                    e.target.checked ? [...prev, app] : prev.filter((a) => a !== app),
+                  )
+                }
+              />{' '}
+              {app}
+            </label>
+          ))}
+        </div>
+        <div className="row">
+          <button onClick={doSaveConfig} disabled={!identity || configSaving}>
+            {configSaving ? 'Saving…' : 'Save'}
+          </button>
+          <button className="secondary" onClick={doClearConfig} disabled={!identity || configSaving}>
+            Clear (unrestricted)
+          </button>
+        </div>
       </div>
 
       <div className="card">

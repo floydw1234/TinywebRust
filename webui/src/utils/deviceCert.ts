@@ -77,9 +77,12 @@ const REVOKE_DOMAIN = new Uint8Array([84, 87, 68, 69, 86, 82, 69, 86, 79, 75, 69
  *   digest = SHA256( "TWDEVREVOKE\0" || member_pubkey || device_pubkey
  *                    || revoked_at (LE u64) || SHA256(reason) )
  *
- * In the parent authorization for POST /devices/revoke,
+ * In the founder authorization for POST /devices/revoke,
  * `revoked_at` is the body's `timestamp` field, and the body's
- * `reason` must be the exact string hashed here.
+ * `reason` must be the exact string hashed here. The member and
+ * device named here are the *target* of the revocation, not the
+ * signer (rust/src/api.rs `handle_revoke_device`, which calls
+ * `device_revocation_digest(&member, &device, timestamp, &reason)`).
  */
 export function deviceRevocationDigest(
   memberPubkey: Uint8Array,
@@ -101,32 +104,36 @@ export function deviceRevocationDigest(
 }
 
 export interface DeviceRevocationAuth {
-  parent_member_pubkey: string // hex
-  parent_device_pubkey: string // hex
+  founder_member_pubkey: string // hex
+  founder_device_pubkey: string // hex
   timestamp: number
   signature: string // hex
 }
 
 /**
- * Build the parent authorization for POST /devices/revoke: the
- * recorded parent's *device* key signs the revocation digest for
- * the child's device. `parentDeviceSecretKey` is the 64-byte
- * libsodium secret key of the parent's device keypair.
+ * Build the founder authorization for POST /devices/revoke: the
+ * household founder's *device* key signs the revocation digest
+ * for the target device (rust/src/api.rs `handle_revoke_device`:
+ * the founder is the only revoker — there is no self-revocation
+ * and no parent mode, and the founder is never a valid target).
+ * `founderDeviceSecretKey` is the 64-byte libsodium secret key
+ * of the founder's device keypair; `memberPubkey`/`devicePubkey`
+ * name the target member's device being revoked.
  */
 export function buildDeviceRevocationAuth(
-  parentDeviceSecretKey: Uint8Array,
-  parentMemberPubkey: Uint8Array,
-  parentDevicePubkey: Uint8Array,
+  founderDeviceSecretKey: Uint8Array,
+  founderMemberPubkey: Uint8Array,
+  founderDevicePubkey: Uint8Array,
   memberPubkey: Uint8Array,
   devicePubkey: Uint8Array,
   reason: string,
   timestamp: number,
 ): DeviceRevocationAuth {
   const digest = deviceRevocationDigest(memberPubkey, devicePubkey, timestamp, reason)
-  const signature = sodium.crypto_sign_detached(digest, parentDeviceSecretKey)
+  const signature = sodium.crypto_sign_detached(digest, founderDeviceSecretKey)
   return {
-    parent_member_pubkey: toHex(parentMemberPubkey),
-    parent_device_pubkey: toHex(parentDevicePubkey),
+    founder_member_pubkey: toHex(founderMemberPubkey),
+    founder_device_pubkey: toHex(founderDevicePubkey),
     timestamp,
     signature: toHex(signature),
   }
