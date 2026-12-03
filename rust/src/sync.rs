@@ -31,7 +31,7 @@ use ed25519_dalek::{Signature, Signer, SigningKey, Verifier, VerifyingKey};
 use prost::Message as _;
 use sha2::{Digest, Sha256};
 
-use crate::proto::Envelope;
+use crate::proto::{Envelope, Message};
 use crate::store::{Result, Store};
 
 /// One content type's slice of the household fingerprint.
@@ -407,6 +407,110 @@ pub fn parse_pull_response(value: &serde_json::Value) -> Option<Vec<Envelope>> {
         out.push(Envelope::decode(bytes.as_slice()).ok()?);
     }
     Some(out)
+}
+
+/// The `GET /sync/message-digests` reply body.
+pub fn message_digests_response_json(digests: &[[u8; 32]]) -> serde_json::Value {
+    let out: Vec<serde_json::Value> = digests
+        .iter()
+        .map(|d| serde_json::json!(hex_encode(d)))
+        .collect();
+    let count = out.len();
+    serde_json::json!({ "digests": out, "count": count })
+}
+
+/// Parse a message-digests reply.
+pub fn parse_message_digests_response(
+    value: &serde_json::Value,
+) -> Option<Vec<[u8; 32]>> {
+    let entries = value.get("digests")?.as_array()?;
+    let mut out = Vec::new();
+    for entry in entries {
+        out.push(entry.as_str().and_then(hex_decode_32)?);
+    }
+    Some(out)
+}
+
+/// The `POST /sync/message-pull` reply body: the messages this
+/// box holds for `wanted`, plus the digests it does NOT hold.
+pub fn message_pull_response_json(
+    store: &Store,
+    wanted: &[[u8; 32]],
+) -> Result<serde_json::Value> {
+    let found = store.message_store_fetch_by_digests(wanted)?;
+    let served: std::collections::BTreeSet<[u8; 32]> = found
+        .iter()
+        .map(crate::store::message_store_compute_digest)
+        .collect();
+    let missing: Vec<serde_json::Value> = wanted
+        .iter()
+        .filter(|d| !served.contains(*d))
+        .map(|d| serde_json::json!(hex_encode(d)))
+        .collect();
+    let messages: Vec<serde_json::Value> = found
+        .iter()
+        .map(|m| serde_json::json!(hex_encode(&m.encode_to_vec())))
+        .collect();
+    let count = messages.len();
+    Ok(serde_json::json!({
+        "messages": messages,
+        "count": count,
+        "missing": missing,
+    }))
+}
+
+/// Parse a message-pull reply into messages. Ingest
+/// re-validates every message before storing it.
+pub fn parse_message_pull_response(value: &serde_json::Value) -> Option<Vec<Message>> {
+    let entries = value.get("messages")?.as_array()?;
+    let mut out = Vec::new();
+    for entry in entries {
+        let bytes = entry.as_str().and_then(hex_decode)?;
+        out.push(Message::decode(bytes.as_slice()).ok()?);
+    }
+    Some(out)
+}
+
+/// Ingest one pulled chat message: validate it, require a
+/// registered sender and registered header recipients, dedupe,
+/// then store it. Refusals are `Err` (counted, never fatal).
+fn ingest_pulled_message(store: &Mutex<Store>, message: &Message) -> std::result::Result<(), String> {
+    crate::validation::message_validate(message)
+        .map_err(|e| format!("message validation failed: {e:?}"))?;
+    let header = message
+        .header
+        .as_ref()
+        .ok_or_else(|| "message header missing".to_string())?;
+    let sender: [u8; 32] = header
+        .sender_pubkey
+        .as_slice()
+        .try_into()
+        .map_err(|_| "sender pubkey malformed".to_string())?;
+    let digest = crate::store::message_store_compute_digest(message);
+    let expires_at = crate::validation::message_validation_get_expiration(message);
+    let mut store = lock_store(store);
+    if !store.user_exists(&sender) {
+        return Err(format!("sender {} not registered", hex_encode(&sender)));
+    }
+    for recipient in &header.recipients_pubkey {
+        let key: [u8; 32] = recipient
+            .as_slice()
+            .try_into()
+            .map_err(|_| "recipient pubkey malformed".to_string())?;
+        if !store.user_exists(&key) {
+            return Err(format!("recipient {} not registered", hex_encode(&key)));
+        }
+    }
+    match store.message_store_has_seen(&digest) {
+        Ok(true) => return Ok(()),
+        Ok(false) => {}
+        Err(e) => return Err(format!("store error: {e:?}")),
+    }
+    store
+        .message_store_save(message, expires_at)
+        .map_err(|e| format!("store error: {e:?}"))?;
+    let _ = store.message_store_mark_seen(&digest, expires_at);
+    Ok(())
 }
 
 // ---------------------------------------------------------------------------
@@ -1263,6 +1367,10 @@ pub struct PeerSyncReport {
     pub roster_merged: bool,
     /// When roster merge was refused (untrusted peer, bad sig).
     pub roster_refused: bool,
+    /// Chat messages the message phase stored.
+    pub messages_pulled: usize,
+    /// Chat messages the message phase refused.
+    pub messages_failed: usize,
     /// Whether the two boxes held the same records and the
     /// same blobs afterwards.
     pub in_sync_after: bool,
@@ -1388,6 +1496,46 @@ pub fn sync_with_peer<T: SyncTransport, I: FnMut(&Envelope) -> std::result::Resu
             }
         }
     }
+    // Message phase: chat messages live outside the envelope
+    // sync, so they catch up over their own digest exchange.
+    // Older peers don't serve it — skip silently on error.
+    let mut messages_pulled = 0usize;
+    let mut messages_failed = 0usize;
+    if let Ok(value) = transport.get_json("/sync/message-digests") {
+        if let Some(remote_digests) = parse_message_digests_response(&value) {
+            let local_digests = {
+                let store = lock_store(store);
+                store.message_store_all_digests().unwrap_or_default()
+            };
+            let held: std::collections::BTreeSet<&[u8; 32]> = local_digests.iter().collect();
+            let mut want: Vec<[u8; 32]> = remote_digests
+                .iter()
+                .filter(|d| !held.contains(d))
+                .copied()
+                .collect();
+            want.sort_unstable();
+            want.dedup();
+            for batch in want.chunks(PULL_BATCH) {
+                let body = serde_json::json!({
+                    "digests": batch.iter().map(|d| hex_encode(d)).collect::<Vec<_>>(),
+                });
+                match transport.post_json("/sync/message-pull", &body) {
+                    Ok(reply) => match parse_message_pull_response(&reply) {
+                        Some(messages) => {
+                            for message in &messages {
+                                match ingest_pulled_message(store, message) {
+                                    Ok(()) => messages_pulled += 1,
+                                    Err(_) => messages_failed += 1,
+                                }
+                            }
+                        }
+                        None => messages_failed += batch.len(),
+                    },
+                    Err(_) => messages_failed += batch.len(),
+                }
+            }
+        }
+    }
     let local_after = {
         let store = lock_store(store);
         household_fingerprint(&store).map_err(|e| format!("store error: {e:?}"))?
@@ -1400,6 +1548,8 @@ pub fn sync_with_peer<T: SyncTransport, I: FnMut(&Envelope) -> std::result::Resu
         blobs_failed,
         roster_merged,
         roster_refused,
+        messages_pulled,
+        messages_failed,
         in_sync_after: all_in_sync(&compare(&local_after, &remote_fp))
             && blobs_in_sync(&blobs_after, &remote_blob_fp),
     })
@@ -1541,6 +1691,27 @@ impl HttpSyncTransport {
     }
 }
 
+/// Ask a peer box to pair with this node: POST `/sync/pair/request`
+/// with this transport's node identity. The peer's founder approves
+/// (or denies) the request on the box.
+pub fn send_pair_request(
+    transport: &HttpSyncTransport,
+    address: &str,
+    api_port: u16,
+    gossip_port: u16,
+    tls_cert_sha256: &str,
+) -> std::result::Result<(), String> {
+    let body = serde_json::json!({
+        "node_pubkey": hex_encode(&transport.node_pubkey),
+        "address": address,
+        "api_port": api_port,
+        "gossip_port": gossip_port,
+        "tls_cert_sha256": tls_cert_sha256,
+    });
+    transport.post_json("/sync/pair/request", &body)?;
+    Ok(())
+}
+
 impl SyncTransport for HttpSyncTransport {
     fn get_json(&self, path: &str) -> std::result::Result<serde_json::Value, String> {
         let (pk, sig, ts) = self.auth_headers("GET", path, &[]);
@@ -1602,6 +1773,8 @@ pub struct PeerSyncStatus {
     pub failed: usize,
     pub blobs_pulled: usize,
     pub blobs_failed: usize,
+    pub messages_pulled: usize,
+    pub messages_failed: usize,
     pub in_sync_after: bool,
     /// The round's failure, when it never completed.
     pub error: Option<String>,
@@ -1660,6 +1833,8 @@ pub fn sync_status_response_json(
                 "refused": status.map(|s| s.failed),
                 "blobs": status.map(|s| s.blobs_pulled),
                 "blobs_refused": status.map(|s| s.blobs_failed),
+                "messages": status.map(|s| s.messages_pulled),
+                "messages_refused": status.map(|s| s.messages_failed),
                 "error": status.and_then(|s| s.error.clone()),
             })
         })
@@ -1751,6 +1926,8 @@ pub fn run_sync_rounds(
                             failed: 0,
                             blobs_pulled: 0,
                             blobs_failed: 0,
+                            messages_pulled: 0,
+                            messages_failed: 0,
                             in_sync_after: false,
                             error: Some(format!("{e}")),
                         },
@@ -1782,6 +1959,8 @@ pub fn run_sync_rounds(
                         failed: report.failed,
                         blobs_pulled: report.blobs_pulled,
                         blobs_failed: report.blobs_failed,
+                        messages_pulled: report.messages_pulled,
+                        messages_failed: report.messages_failed,
                         in_sync_after: report.in_sync_after,
                         error: None,
                     },
@@ -1790,15 +1969,19 @@ pub fn run_sync_rounds(
                     || report.failed > 0
                     || report.blobs_pulled > 0
                     || report.blobs_failed > 0
+                    || report.messages_pulled > 0
+                    || report.messages_failed > 0
                     || !report.in_sync_after
                 {
                     println!(
-                        "sync: {} — pulled {}, refused {}, blobs {}, blobs refused {}, in sync afterwards: {}",
+                        "sync: {} — pulled {}, refused {}, blobs {}, blobs refused {}, messages {}, messages refused {}, in sync afterwards: {}",
                         peer.hostname,
                         report.pulled,
                         report.failed,
                         report.blobs_pulled,
                         report.blobs_failed,
+                        report.messages_pulled,
+                        report.messages_failed,
                         report.in_sync_after
                     );
                 }
@@ -1812,6 +1995,8 @@ pub fn run_sync_rounds(
                         failed: 0,
                         blobs_pulled: 0,
                         blobs_failed: 0,
+                        messages_pulled: 0,
+                        messages_failed: 0,
                         in_sync_after: false,
                         error: Some(e.clone()),
                     },
@@ -2114,6 +2299,11 @@ mod tests {
                         .gossip_store_envelope_digests()
                         .map_err(|e| format!("{e:?}"))?,
                 )),
+                "/sync/message-digests" => Ok(message_digests_response_json(
+                    &store
+                        .message_store_all_digests()
+                        .map_err(|e| format!("{e:?}"))?,
+                )),
                 "/sync/blob-fingerprint" => {
                     let ids: Vec<[u8; 32]> = self
                         .peer_blobs
@@ -2140,7 +2330,6 @@ mod tests {
             path: &str,
             body: &serde_json::Value,
         ) -> std::result::Result<serde_json::Value, String> {
-            assert_eq!(path, "/sync/pull");
             let wanted: Vec<[u8; 32]> = body["digests"]
                 .as_array()
                 .unwrap()
@@ -2148,7 +2337,13 @@ mod tests {
                 .map(|v| hex_decode_32(v.as_str().unwrap()).unwrap())
                 .collect();
             let store = self.peer.lock().unwrap();
-            pull_response_json(&store, &wanted).map_err(|e| format!("{e:?}"))
+            match path {
+                "/sync/pull" => pull_response_json(&store, &wanted).map_err(|e| format!("{e:?}")),
+                "/sync/message-pull" => {
+                    message_pull_response_json(&store, &wanted).map_err(|e| format!("{e:?}"))
+                }
+                other => panic!("unexpected POST path {other}"),
+            }
         }
 
         fn get_bytes(&self, path: &str) -> std::result::Result<Vec<u8>, String> {
@@ -2230,6 +2425,100 @@ mod tests {
         assert!(again.in_sync_after);
     }
 
+    fn signed_chat_message(
+        signing: &SigningKey,
+        sender_pk: &[u8; 32],
+        recipient_pk: &[u8; 32],
+        timestamp: u64,
+        text: &str,
+    ) -> Message {
+        use crate::proto::{MessageHeader, MessageRecipientKeyWrap};
+        let mut msg = Message {
+            header: Some(MessageHeader {
+                version: 1,
+                timestamp,
+                sender_pubkey: sender_pk.to_vec(),
+                recipients_pubkey: vec![recipient_pk.to_vec()],
+                group_id: Vec::new(),
+            }),
+            payload_nonce: vec![9u8; 24],
+            ephemeral_pubkey: vec![8u8; 32],
+            payload_ciphertext: text.as_bytes().to_vec(),
+            keywraps: vec![MessageRecipientKeyWrap {
+                recipient_pubkey: recipient_pk.to_vec(),
+                key_nonce: vec![7u8; 24],
+                wrapped_key: vec![6u8; 48],
+            }],
+            signature: Vec::new(),
+            session_id: Vec::new(),
+            message_index: 0,
+        };
+        let digest = crate::validation::compute_message_signing_digest(&msg).unwrap();
+        msg.signature = signing.sign(&digest).to_bytes().to_vec();
+        msg
+    }
+
+    #[test]
+    fn sync_round_pulls_messages_and_refuses_unregistered_sender() {
+        // Peer holds a good message (alice -> bob) and one from a
+        // sender the local box has never registered.
+        let mut peer = test_store();
+        let (alice, _now) = enroll_member(&peer, "Alice");
+        let (bob, _now2) = enroll_member(&peer, "Bob");
+        let alice_pk = alice.member_public_key().unwrap();
+        let bob_pk = bob.member_public_key().unwrap();
+        let alice_secret = alice.member_keystore().get_private_key().unwrap();
+        let alice_signing = SigningKey::from_keypair_bytes(&alice_secret).unwrap();
+        let now = now_unix();
+        let good = signed_chat_message(&alice_signing, &alice_pk, &bob_pk, now, "hello from peer");
+        let good_digest = crate::store::message_store_compute_digest(&good);
+        let stranger = SigningKey::from_bytes(&[0x99; 32]);
+        let stranger_pk = stranger.verifying_key().to_bytes();
+        let bad = signed_chat_message(&stranger, &stranger_pk, &bob_pk, now, "stranger danger");
+        peer.message_store_save(&good, u64::MAX / 2).unwrap();
+        peer.message_store_save(&bad, u64::MAX / 2).unwrap();
+
+        // Local knows alice and bob (same pubkeys), holds nothing.
+        let local = std::sync::Arc::new(Mutex::new(test_store()));
+        {
+            let store = local.lock().unwrap();
+            store.user_register(&alice_pk, "Alice").unwrap();
+            store.user_register(&bob_pk, "Bob").unwrap();
+        }
+        let transport = FakeTransport {
+            peer: Mutex::new(peer),
+            peer_blobs: std::collections::HashMap::new(),
+            peer_node_key: SigningKey::from_bytes(&[0xAB; 32]),
+        };
+        let local_ingest = local.clone();
+        let mut ingest = move |env: &Envelope| {
+            local_ingest
+                .lock()
+                .unwrap()
+                .gossip_store_save_envelope(env, u64::MAX / 2)
+                .map_err(|e| format!("{e:?}"))
+        };
+        let report = sync_with_peer(&local, &transport, &mut ingest, &MemBlobStore::default()).unwrap();
+        assert_eq!(report.messages_pulled, 1, "report: {report:?}");
+        assert_eq!(report.messages_failed, 1, "report: {report:?}");
+        {
+            let store = local.lock().unwrap();
+            assert!(store
+                .message_store_all_digests()
+                .unwrap()
+                .contains(&good_digest));
+            let fetched = store.message_store_fetch_by_digests(&[good_digest]).unwrap();
+            assert_eq!(fetched.len(), 1);
+            assert_eq!(fetched[0].payload_ciphertext, b"hello from peer".to_vec());
+        }
+        // A second round pulls nothing new (the stranger is
+        // refused again, counted, and still not stored).
+        let again = sync_with_peer(&local, &transport, &mut ingest, &MemBlobStore::default()).unwrap();
+        assert_eq!(again.messages_pulled, 0, "again: {again:?}");
+        let store = local.lock().unwrap();
+        assert_eq!(store.message_store_all_digests().unwrap().len(), 1);
+    }
+
     #[test]
     fn sync_round_unions_diverged_boxes_without_losing_records() {
         let a = std::sync::Arc::new(Mutex::new(test_store()));
@@ -2291,6 +2580,8 @@ mod tests {
                 failed: 1,
                 blobs_pulled: 3,
                 blobs_failed: 0,
+                messages_pulled: 0,
+                messages_failed: 0,
                 in_sync_after: true,
                 error: None,
             },

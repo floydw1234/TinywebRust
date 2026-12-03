@@ -862,6 +862,10 @@ pub enum Route {
     SyncPairDeny,
     /// `GET /sync/pair/status` — requesting box polls approval.
     SyncPairStatus,
+    /// `GET /sync/message-digests` — every chat message digest held.
+    SyncMessageDigests,
+    /// `POST /sync/message-pull` — serve chat messages by digest.
+    SyncMessagePull,
     /// No route matched: C replies 404.
     NotFound,
 }
@@ -947,6 +951,8 @@ pub fn route(path: &str) -> Route {
         "/sync/pair/approve" => Route::SyncPairApprove,
         "/sync/pair/deny" => Route::SyncPairDeny,
         "/sync/pair/status" => Route::SyncPairStatus,
+        "/sync/message-digests" => Route::SyncMessageDigests,
+        "/sync/message-pull" => Route::SyncMessagePull,
         _ => {
             if let Some(rest) = path.strip_prefix("/blobs/") {
                 if !rest.is_empty() && !rest.contains('/') {
@@ -1056,6 +1062,8 @@ fn allowed_methods_for(path: &str) -> &'static str {
         "/sync/roster" => "GET, OPTIONS",
         "/sync/pair/request" | "/sync/pair/approve" | "/sync/pair/deny" => "POST, OPTIONS",
         "/sync/pair/pending" | "/sync/pair/status" => "GET, OPTIONS",
+        "/sync/message-digests" => "GET, OPTIONS",
+        "/sync/message-pull" => "POST, OPTIONS",
         _ if path.starts_with("/blobs/") => "GET, PUT, OPTIONS",
         _ if path.starts_with("/events/") => "GET, POST, PUT, DELETE, OPTIONS",
         "/content/recent" => "GET, OPTIONS",
@@ -1735,7 +1743,9 @@ fn relay_allows_route(route: &Route, method: &str) -> bool {
         | Route::SyncPeers
         | Route::SyncPairRequest
         | Route::SyncPairPending
-        | Route::SyncPairStatus => true,
+        | Route::SyncPairStatus
+        | Route::SyncMessageDigests
+        | Route::SyncMessagePull => true,
         // Group definitions live on the family box; the relay
         // only ever reads the list, never creates.
         Route::Groups => method == "GET",
@@ -2145,6 +2155,14 @@ pub fn handle_request(state: &ApiState, request: &Request) -> Response {
         },
         Route::SyncPairStatus => match request.method.as_str() {
             "GET" => handle_sync_pair_status(state, request),
+            _ => Response::json_error(405, "Method Not Allowed"),
+        },
+        Route::SyncMessageDigests => match request.method.as_str() {
+            "GET" => handle_sync_message_digests(state, request),
+            _ => Response::json_error(405, "Method Not Allowed"),
+        },
+        Route::SyncMessagePull => match request.method.as_str() {
+            "POST" => handle_sync_message_pull(state, request),
             _ => Response::json_error(405, "Method Not Allowed"),
         },
         Route::NotFound => Response::json_error(404, "Not Found"),
@@ -7846,6 +7864,63 @@ fn handle_sync_pull(state: &ApiState, request: &Request) -> Response {
     let found = {
         let store = state.store.lock().unwrap();
         crate::sync::pull_response_json(&store, &wanted)
+    };
+    match found {
+        Ok(value) => Response::json(200, value.to_string()),
+        Err(_) => Response::json_error(500, "Store error"),
+    }
+}
+
+/// `GET /sync/message-digests` — every chat message digest
+/// this box holds (the message catch-up exchange).
+fn handle_sync_message_digests(state: &ApiState, request: &Request) -> Response {
+    if let Err(r) = authenticate_sync(state, request) {
+        return r;
+    }
+    let digests = {
+        let store = state.store.lock().unwrap();
+        store.message_store_all_digests()
+    };
+    match digests {
+        Ok(mut digests) => {
+            if digests.len() > crate::sync::SYNC_DIGESTS_MAX {
+                eprintln!(
+                    "sync message digests: capping response at {} (store holds {})",
+                    crate::sync::SYNC_DIGESTS_MAX,
+                    digests.len()
+                );
+                digests.truncate(crate::sync::SYNC_DIGESTS_MAX);
+            }
+            Response::json(
+                200,
+                crate::sync::message_digests_response_json(&digests).to_string(),
+            )
+        }
+        Err(_) => Response::json_error(500, "Store error"),
+    }
+}
+
+/// `POST /sync/message-pull` — serve the chat messages a peer
+/// lacks, by digest (batches capped at PULL_BATCH).
+fn handle_sync_message_pull(state: &ApiState, request: &Request) -> Response {
+    if let Err(r) = authenticate_sync(state, request) {
+        return r;
+    }
+    if request.body.len() > MAX_BODY_BYTES {
+        sync_reject("message pull", "body too large");
+        return Response::json_error(413, "Body too large");
+    }
+    let Some(wanted) = parse_sync_pull_body(&request.body) else {
+        sync_reject("message pull", "body is not a valid digest list");
+        return Response::json_error(400, "Invalid digest list");
+    };
+    if wanted.len() > crate::sync::PULL_BATCH {
+        sync_reject("message pull", "batch too large");
+        return Response::json_error(400, "Batch too large");
+    }
+    let found = {
+        let store = state.store.lock().unwrap();
+        crate::sync::message_pull_response_json(&store, &wanted)
     };
     match found {
         Ok(value) => Response::json(200, value.to_string()),

@@ -3022,6 +3022,40 @@ impl Store {
             total_count,
         })
     }
+    /// Every stored message, oldest first (message sync).
+    fn message_store_all_messages(&self) -> Result<Vec<Message>> {
+        self.message_sessions_init()?;
+        let raw = self.query_message_rows(
+            "SELECT id, version, timestamp, sender_pubkey, recipient_pubkey, group_id, payload_nonce, ephemeral_pubkey, encrypted_payload, signature FROM user_messages ORDER BY id ASC LIMIT ?;",
+            &[],
+            u32::MAX,
+        )?;
+        self.messages_from_rows(&raw)
+    }
+
+    /// Every stored message's digest (`message_store_compute_digest`
+    /// over the reconstructed message), oldest first.
+    pub fn message_store_all_digests(&self) -> Result<Vec<[u8; 32]>> {
+        Ok(self
+            .message_store_all_messages()?
+            .iter()
+            .map(message_store_compute_digest)
+            .collect())
+    }
+
+    /// The stored messages whose digest is in `wanted`, oldest first.
+    pub fn message_store_fetch_by_digests(
+        &self,
+        wanted: &[[u8; 32]],
+    ) -> Result<Vec<Message>> {
+        let wanted: std::collections::BTreeSet<&[u8; 32]> = wanted.iter().collect();
+        Ok(self
+            .message_store_all_messages()?
+            .into_iter()
+            .filter(|m| wanted.contains(&message_store_compute_digest(m)))
+            .collect())
+    }
+
     // -- location_store.c ---------------------------------------------
 
     /// `location_store_save` (HTTP API path, `is_envelope = 0`).
@@ -13004,6 +13038,65 @@ mod tests {
         let session_back = by_ts[&1_700_000_100];
         assert_eq!(session_back.session_id, vec![0x53; 16]);
         assert_eq!(session_back.message_index, 42);
+    }
+
+    #[test]
+    fn message_digests_are_stable_and_fetchable_by_digest() {
+        let mut store = test_store();
+        let alice = [0x31u8; 32];
+        let bob = [0x32u8; 32];
+
+        // Plain 1:1 message with a keywrap.
+        let plain = make_message(&alice, &bob, 1_700_000_000);
+        // Session message with two recipients and keywraps for both
+        // (wraps listed in ascending recipient order, the order the
+        // store reconstructs them in).
+        let mut session_msg = make_message(&alice, &bob, 1_700_000_100);
+        session_msg.header.as_mut().unwrap().recipients_pubkey =
+            vec![alice.to_vec(), bob.to_vec()];
+        session_msg.header.as_mut().unwrap().group_id = vec![0x6A; 16];
+        session_msg.keywraps = vec![
+            MessageRecipientKeyWrap {
+                recipient_pubkey: alice.to_vec(),
+                key_nonce: vec![0x04; 24],
+                wrapped_key: vec![0x05; 32],
+            },
+            MessageRecipientKeyWrap {
+                recipient_pubkey: bob.to_vec(),
+                key_nonce: vec![0x04; 24],
+                wrapped_key: vec![0x05; 32],
+            },
+        ];
+        session_msg.session_id = vec![0x53; 16];
+        session_msg.message_index = 7;
+
+        // Digests computed at save time.
+        let plain_digest = message_store_compute_digest(&plain);
+        let session_digest = message_store_compute_digest(&session_msg);
+        assert_ne!(plain_digest, session_digest);
+        store.message_store_save(&plain, 1_700_100_000).unwrap();
+        store.message_store_save(&session_msg, 1_700_100_000).unwrap();
+
+        // Listed digests equal the save-time digests, oldest first.
+        let listed = store.message_store_all_digests().unwrap();
+        assert_eq!(listed, vec![plain_digest, session_digest]);
+
+        // Fetch by digest round-trips the exact messages.
+        let fetched = store.message_store_fetch_by_digests(&[session_digest]).unwrap();
+        assert_eq!(fetched.len(), 1);
+        assert_eq!(fetched[0].encode_to_vec(), session_msg.encode_to_vec());
+        assert_eq!(fetched[0].session_id, vec![0x53; 16]);
+        assert_eq!(fetched[0].message_index, 7);
+        let both = store
+            .message_store_fetch_by_digests(&[plain_digest, session_digest])
+            .unwrap();
+        assert_eq!(both.len(), 2);
+        assert_eq!(both[0].encode_to_vec(), plain.encode_to_vec());
+        // Unknown digest fetches nothing.
+        assert!(store
+            .message_store_fetch_by_digests(&[[0xEE; 32]])
+            .unwrap()
+            .is_empty());
     }
 
     // -- calendar events (Phase C3) ------------------------------
