@@ -615,6 +615,71 @@ pub struct ReactionRecord {
     pub payload: Vec<u8>,
 }
 
+/// One row of the `monitoring_flags` table (Brief S3): one flag
+/// minted by a key-holder box's auto-scan. Derived from
+/// `CONTENT_MONITORING_FLAG` envelopes in `gossip_envelopes`
+/// (the source of truth) and rebuildable at any time via
+/// [`Store::monitoring_flags_project_pending`]. Carries no
+/// message content — only the flag record fields.
+#[derive(Debug, Clone, PartialEq)]
+pub struct MonitoringFlagRow {
+    /// Deterministic flag id (hex).
+    pub flag_id: String,
+    /// The monitored kid the flag is about.
+    pub child_member: [u8; PUBKEY_SIZE],
+    /// Conversation id (empty for a direct message).
+    pub group_id: Vec<u8>,
+    /// Stored message record id (message digest).
+    pub message_id: [u8; 32],
+    /// The member who sent the flagged message.
+    pub sender_member: [u8; PUBKEY_SIZE],
+    /// Safety category (see `crate::scanner::SAFETY_CATEGORIES`).
+    pub category: String,
+    /// Classifier score for the category.
+    pub score: f64,
+    /// Flag creation time (epoch seconds).
+    pub created_at: u64,
+    /// Digest of the envelope that carried the flag.
+    pub envelope_digest: [u8; GOSSIP_SEEN_DIGEST_SIZE],
+    /// The flag's serialized JSON body.
+    pub payload: Vec<u8>,
+}
+
+fn monitoring_flag_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<MonitoringFlagRow> {
+    let child: Vec<u8> = row.get(1)?;
+    let message: Vec<u8> = row.get(3)?;
+    let sender: Vec<u8> = row.get(4)?;
+    let digest_blob: Vec<u8> = row.get(8)?;
+    let mut child_member = [0u8; PUBKEY_SIZE];
+    if child.len() == PUBKEY_SIZE {
+        child_member.copy_from_slice(&child);
+    }
+    let mut message_id = [0u8; 32];
+    if message.len() == 32 {
+        message_id.copy_from_slice(&message);
+    }
+    let mut sender_member = [0u8; PUBKEY_SIZE];
+    if sender.len() == PUBKEY_SIZE {
+        sender_member.copy_from_slice(&sender);
+    }
+    let mut envelope_digest = [0u8; GOSSIP_SEEN_DIGEST_SIZE];
+    if digest_blob.len() == GOSSIP_SEEN_DIGEST_SIZE {
+        envelope_digest.copy_from_slice(&digest_blob);
+    }
+    Ok(MonitoringFlagRow {
+        flag_id: row.get(0)?,
+        child_member,
+        group_id: row.get(2)?,
+        message_id,
+        sender_member,
+        category: row.get(5)?,
+        score: row.get(6)?,
+        created_at: row.get::<_, i64>(7)? as u64,
+        envelope_digest,
+        payload: row.get(9)?,
+    })
+}
+
 /// One row of the `member_locations` projection: the newest
 /// held version of one member's location. Derived from
 /// `CONTENT_MEMBER_LOCATION` envelopes in `gossip_envelopes`
@@ -1505,6 +1570,9 @@ const CREATE_IDX_LOBBY_SIGNALS_TO: &str = "CREATE INDEX IF NOT EXISTS idx_lobby_
 const CREATE_HOUSE_ANNOUNCEMENTS: &str = "CREATE TABLE IF NOT EXISTS house_announcements ( id INTEGER PRIMARY KEY AUTOINCREMENT, text TEXT NOT NULL DEFAULT '', created_at INTEGER NOT NULL DEFAULT 0, actor_member_pubkey BLOB NOT NULL, actor_device_pubkey BLOB NOT NULL, envelope_id INTEGER NOT NULL DEFAULT 0, envelope_digest BLOB NOT NULL, payload BLOB NOT NULL);";
 const CREATE_HOUSE_ANNOUNCEMENTS_META: &str = "CREATE TABLE IF NOT EXISTS house_announcements_meta ( key TEXT PRIMARY KEY, value INTEGER NOT NULL);";
 const CREATE_IDX_HOUSE_ANNOUNCEMENTS: &str = "CREATE INDEX IF NOT EXISTS idx_house_announcements_created ON house_announcements(envelope_id);";
+const CREATE_MONITORING_FLAGS: &str = "CREATE TABLE IF NOT EXISTS monitoring_flags ( flag_id TEXT PRIMARY KEY, child_member BLOB NOT NULL, group_id BLOB NOT NULL, message_id BLOB NOT NULL, sender_member BLOB NOT NULL, category TEXT NOT NULL, score REAL NOT NULL, created_at INTEGER NOT NULL DEFAULT 0, envelope_id INTEGER NOT NULL DEFAULT 0, envelope_digest BLOB NOT NULL, payload BLOB NOT NULL, UNIQUE (message_id, category, child_member));";
+const CREATE_MONITORING_FLAGS_META: &str = "CREATE TABLE IF NOT EXISTS monitoring_flags_meta ( key TEXT PRIMARY KEY, value INTEGER NOT NULL);";
+const CREATE_IDX_MONITORING_FLAGS_CHILD: &str = "CREATE INDEX IF NOT EXISTS idx_monitoring_flags_child ON monitoring_flags(child_member, created_at);";
 const CREATE_EVENT_RSVPS: &str = "CREATE TABLE IF NOT EXISTS event_rsvps ( event_id BLOB NOT NULL, actor_member_pubkey BLOB NOT NULL, status TEXT NOT NULL DEFAULT '', updated_at INTEGER NOT NULL DEFAULT 0, actor_device_pubkey BLOB NOT NULL, envelope_digest BLOB NOT NULL, payload BLOB NOT NULL, PRIMARY KEY (event_id, actor_member_pubkey));";
 const CREATE_EVENT_RSVPS_META: &str = "CREATE TABLE IF NOT EXISTS event_rsvps_meta ( key TEXT PRIMARY KEY, value INTEGER NOT NULL);";
 const CREATE_IDX_EVENT_RSVPS: &str = "CREATE INDEX IF NOT EXISTS idx_event_rsvps_event ON event_rsvps(event_id, actor_member_pubkey);";
@@ -1678,6 +1746,7 @@ impl Store {
         self.games_init()?;
         self.photo_comments_init()?;
         self.house_announcements_init()?;
+        self.monitoring_flags_init()?;
         self.event_rsvps_init()?;
         self.chores_init()?;
         self.lobby_init()?;
@@ -2249,6 +2318,9 @@ impl Store {
             }
             crate::intercom::CONTENT_HOUSE_ANNOUNCEMENT => {
                 self.house_announcements_project_pending()?;
+            }
+            crate::scanner::CONTENT_MONITORING_FLAG => {
+                self.monitoring_flags_project_pending()?;
             }
             crate::rsvp::CONTENT_EVENT_RSVP => {
                 self.event_rsvps_project_pending()?;
@@ -8156,6 +8228,189 @@ impl Store {
         let mut out = Vec::new();
         for r in rows {
             out.push(r?);
+        }
+        Ok(out)
+    }
+
+    // -- monitoring flags (Brief S3) ------------------------------
+
+    pub fn monitoring_flags_init(&self) -> Result<()> {
+        self.conn.execute_batch(CREATE_MONITORING_FLAGS)?;
+        self.conn.execute_batch(CREATE_MONITORING_FLAGS_META)?;
+        self.conn.execute_batch(CREATE_IDX_MONITORING_FLAGS_CHILD)?;
+        Ok(())
+    }
+
+    /// Fold every `CONTENT_MONITORING_FLAG` envelope stored since
+    /// the last projection pass into the `monitoring_flags` table,
+    /// in envelope order. Dedupe is by (message, category, child):
+    /// the same message scanned on two boxes mints the identical
+    /// deterministic record, so it lands once. Returns how many
+    /// flags actually landed.
+    pub fn monitoring_flags_project_pending(&self) -> Result<usize> {
+        self.monitoring_flags_init()?;
+        let watermark: i64 = {
+            let mut stmt = self
+                .conn
+                .prepare("SELECT value FROM monitoring_flags_meta WHERE key = 'last_envelope_id'")?;
+            let mut rows = stmt.query(params![])?;
+            match rows.next()? {
+                Some(row) => row.get(0)?,
+                None => 0,
+            }
+        };
+        let mut stmt = self.conn.prepare(
+            "SELECT id, version, content_type, schema_version, timestamp, sender, group_id, payload_nonce, ephemeral_pubkey, encrypted_payload, signature FROM gossip_envelopes WHERE content_type = ? AND id > ? ORDER BY id ASC",
+        )?;
+        let rows = stmt.query_map(
+            params![crate::scanner::CONTENT_MONITORING_FLAG as i64, watermark],
+            |row| {
+                Ok((
+                    row.get::<_, i64>(0)?,
+                    row.get::<_, i64>(1)?,
+                    row.get::<_, i64>(2)?,
+                    row.get::<_, i64>(3)?,
+                    row.get::<_, i64>(4)?,
+                    row.get::<_, Vec<u8>>(5)?,
+                    row.get::<_, Option<Vec<u8>>>(6)?,
+                    row.get::<_, Vec<u8>>(7)?,
+                    row.get::<_, Vec<u8>>(8)?,
+                    row.get::<_, Vec<u8>>(9)?,
+                    row.get::<_, Vec<u8>>(10)?,
+                ))
+            },
+        )?;
+        let mut raw = Vec::new();
+        for r in rows {
+            raw.push(r?);
+        }
+        drop(stmt);
+        let mut max_id = watermark;
+        let mut applied = 0usize;
+        for (id, v, ct, sv, ts, sender, gid, nonce, eph, payload, sig) in &raw {
+            max_id = max_id.max(*id);
+            let envelope = self.reconstruct_envelope(
+                *id, *v as u32, *ct as u32, *sv as u32, *ts as u64, sender, gid.as_deref(), nonce,
+                eph, payload, sig,
+            )?;
+            let Some(envelope) = envelope else {
+                eprintln!(
+                    "monitoring_flags: projection skipped envelope {id}: cannot reconstruct"
+                );
+                continue;
+            };
+            let flag = match crate::scanner::verify_flag_envelope(&envelope) {
+                Ok(f) => f,
+                Err(e) => {
+                    eprintln!("monitoring_flags: projection skipped envelope {id}: {e}");
+                    continue;
+                }
+            };
+            let digest = location_store_compute_digest_envelope(&envelope);
+            if self.monitoring_flag_apply(&flag, *id, &digest, &envelope.payload_ciphertext)? {
+                applied += 1;
+            }
+        }
+        if max_id > watermark {
+            self.conn.execute(
+                "INSERT INTO monitoring_flags_meta (key, value) VALUES ('last_envelope_id', ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                params![max_id],
+            )?;
+        }
+        Ok(applied)
+    }
+
+    fn monitoring_flag_apply(
+        &self,
+        flag: &crate::scanner::FlagRecord,
+        envelope_id: i64,
+        envelope_digest: &[u8; GOSSIP_SEEN_DIGEST_SIZE],
+        payload: &[u8],
+    ) -> Result<bool> {
+        self.monitoring_flags_init()?;
+        {
+            let mut stmt = self.conn.prepare(
+                "SELECT 1 FROM monitoring_flags WHERE message_id = ? AND category = ? AND child_member = ? LIMIT 1",
+            )?;
+            let mut rows = stmt.query(params![
+                &flag.message_id[..],
+                flag.category,
+                &flag.child_member[..]
+            ])?;
+            if rows.next()?.is_some() {
+                return Ok(false);
+            }
+        }
+        self.conn.execute(
+            "INSERT INTO monitoring_flags (flag_id, child_member, group_id, message_id, sender_member, category, score, created_at, envelope_id, envelope_digest, payload) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            params![
+                flag.flag_id,
+                &flag.child_member[..],
+                &flag.group_id[..],
+                &flag.message_id[..],
+                &flag.sender_member[..],
+                flag.category,
+                flag.score,
+                flag.created_at as i64,
+                envelope_id,
+                &envelope_digest[..],
+                payload,
+            ],
+        )?;
+        Ok(true)
+    }
+
+    /// Flags currently held for one stored message (projection
+    /// brought current first).
+    pub fn monitoring_flags_for_message(
+        &self,
+        message_id: &[u8; 32],
+    ) -> Result<Vec<MonitoringFlagRow>> {
+        self.monitoring_flags_project_pending()?;
+        let mut stmt = self.conn.prepare(
+            "SELECT flag_id, child_member, group_id, message_id, sender_member, category, score, created_at, envelope_digest, payload FROM monitoring_flags WHERE message_id = ? ORDER BY category ASC, child_member ASC",
+        )?;
+        let rows = stmt.query_map(params![&message_id[..]], monitoring_flag_from_row)?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r?);
+        }
+        Ok(out)
+    }
+
+    /// Flags in the flagged inbox: for one kid, or for every kid
+    /// when `child` is `None`, newest first. This is the read the
+    /// S4 inbox serves; it carries no message content, only the
+    /// flag records.
+    pub fn monitoring_flags_list(
+        &self,
+        child: Option<&[u8; PUBKEY_SIZE]>,
+        limit: usize,
+    ) -> Result<Vec<MonitoringFlagRow>> {
+        self.monitoring_flags_project_pending()?;
+        let mut out = Vec::new();
+        match child {
+            Some(child) => {
+                let mut stmt = self.conn.prepare(
+                    "SELECT flag_id, child_member, group_id, message_id, sender_member, category, score, created_at, envelope_digest, payload FROM monitoring_flags WHERE child_member = ? ORDER BY created_at DESC, flag_id ASC LIMIT ?",
+                )?;
+                let rows = stmt.query_map(
+                    params![&child[..], limit as i64],
+                    monitoring_flag_from_row,
+                )?;
+                for r in rows {
+                    out.push(r?);
+                }
+            }
+            None => {
+                let mut stmt = self.conn.prepare(
+                    "SELECT flag_id, child_member, group_id, message_id, sender_member, category, score, created_at, envelope_digest, payload FROM monitoring_flags ORDER BY created_at DESC, flag_id ASC LIMIT ?",
+                )?;
+                let rows = stmt.query_map(params![limit as i64], monitoring_flag_from_row)?;
+                for r in rows {
+                    out.push(r?);
+                }
+            }
         }
         Ok(out)
     }

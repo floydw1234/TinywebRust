@@ -145,6 +145,18 @@ enum ContentType {
 
   // House intercom: parent-only household announcement (signed JSON).
   CONTENT_HOUSE_ANNOUNCEMENT = 179;
+
+  // Event RSVP (180), chore definition (181) and chore update
+  // (182) are allocated in the Rust node (rust/src/rsvp.rs,
+  // rust/src/chores.rs); the values are taken there.
+
+  // Monitoring flag (Brief S3): a signed JSON record created by
+  // a key-holder box when its auto-scan flags a monitored kid's
+  // message (rust/src/scanner.rs). Signed by the box's node key,
+  // carried in the clear like the other signed records; the JSON
+  // body fields are flag_id, child_member, group_id, message_id,
+  // sender_member, category, score, created_at (all ids hex).
+  CONTENT_MONITORING_FLAG = 183;
 }
 
 message EnvelopeHeader {

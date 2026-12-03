@@ -339,6 +339,7 @@ pub fn envelope_content_type_name(content_type: u32) -> &'static str {
         161 => "CollaborativeProjectCreate",
         181 => "ChoreDefinition",
         182 => "ChoreUpdate",
+        183 => "MonitoringFlag",
         _ => "Unknown",
     }
 }
@@ -931,6 +932,9 @@ pub struct IngestPipeline {
     config: GossipValidationConfig,
     dispatcher: Arc<EnvelopeDispatcher>,
     decryptor: Option<EnvelopeDecryptor>,
+    /// Box auto-scanner (Brief S3), attached at startup when the
+    /// node has a signing key; `None` disables scanning.
+    scanner: Mutex<Option<Arc<crate::scanner::BoxScanner>>>,
 }
 
 impl IngestPipeline {
@@ -950,7 +954,19 @@ impl IngestPipeline {
             config,
             dispatcher,
             decryptor,
+            scanner: Mutex::new(None),
         }
+    }
+
+    /// Attach the box auto-scanner (Brief S3): freshly stored
+    /// messages are scanned for monitored kids, and flag
+    /// envelopes are verified at ingest.
+    pub fn set_scanner(&self, scanner: Arc<crate::scanner::BoxScanner>) {
+        *self.scanner.lock().unwrap() = Some(scanner);
+    }
+
+    fn scanner_snapshot(&self) -> Option<Arc<crate::scanner::BoxScanner>> {
+        self.scanner.lock().unwrap().clone()
     }
 
     /// The dispatcher this pipeline routes stored envelopes to.
@@ -1197,6 +1213,16 @@ impl IngestPipeline {
                 .map_err(|e| Error::Validation(format!("chore update rejected: {e}")))?;
         }
 
+        // Monitoring flags (Brief S3): the signed JSON record
+        // must verify (exact contract fields, deterministic flag
+        // id, node-key envelope signature) before storage. The
+        // step-2 whitelist check above has already authorized
+        // the sending box.
+        if header.content_type == crate::scanner::CONTENT_MONITORING_FLAG {
+            crate::scanner::verify_flag_envelope(envelope)
+                .map_err(|e| Error::Validation(format!("monitoring flag rejected: {e}")))?;
+        }
+
         // 3. Deduplication: SHA-256 of the serialized envelope.
         let digest = store::location_store_compute_digest_envelope(envelope);
         let expires_at = validation::gossip_validation_expiration(envelope, &self.config);
@@ -1312,6 +1338,27 @@ impl IngestPipeline {
             // 4. Store, then mark seen.
             store.message_store_save(message, expires_at)?;
             store.message_store_mark_seen(&digest, expires_at)?;
+        }
+
+        // 4b. Box auto-scan (Brief S3): scan the just-stored
+        // message for monitored kids and gossip any flags it
+        // mints. Scan failures are logged (ids only, never
+        // content) and never fail ingest.
+        if let Some(scanner) = self.scanner_snapshot() {
+            let store = self.store.lock().unwrap();
+            match scanner.scan_message(&store, message, now_epoch()) {
+                Ok(created) => {
+                    for (_, flag_envelope) in &created {
+                        let _ = shared_send_envelope(&self.shared, flag_envelope, source);
+                    }
+                }
+                Err(e) => {
+                    eprintln!(
+                        "gossip ingest: box scan failed for message sender={}: {e}",
+                        hex(&header.sender_pubkey)
+                    );
+                }
+            }
         }
 
         // 5. Dynamic peer discovery.

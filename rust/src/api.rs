@@ -1099,6 +1099,9 @@ pub struct ApiState {
     /// advertises it as `reader_pubkey` so peers can seal wrapped
     /// keys to this box.
     pub reader_pubkey: Option<[u8; PUBKEY_SIZE]>,
+    /// Box auto-scanner (Brief S3): freshly stored messages are
+    /// scanned for monitored kids; `None` disables scanning.
+    pub scanner: Option<Arc<crate::scanner::BoxScanner>>,
     /// Short-lived replay cache for TWREQUEST-authenticated HTTP.
     pub request_replay_cache: Arc<RequestReplayCache>,
     /// Short-lived replay cache for node-authenticated sync HTTP.
@@ -1129,6 +1132,7 @@ impl ApiState {
             node_gossip_port: 0,
             node_pubkey: None,
             reader_pubkey: None,
+            scanner: None,
             request_replay_cache: Arc::new(RequestReplayCache::new()),
             node_auth_replay_cache: Arc::new(crate::sync::NodeAuthReplayCache::new()),
             enroll_begin_throttle: Arc::new(EnrollBeginThrottle::new()),
@@ -1156,6 +1160,7 @@ impl ApiState {
             node_gossip_port: 0,
             node_pubkey: None,
             reader_pubkey: None,
+            scanner: None,
             request_replay_cache: Arc::new(RequestReplayCache::new()),
             node_auth_replay_cache: Arc::new(crate::sync::NodeAuthReplayCache::new()),
             enroll_begin_throttle: Arc::new(EnrollBeginThrottle::new()),
@@ -1183,6 +1188,15 @@ impl ApiState {
         reader_pubkey: Option<[u8; PUBKEY_SIZE]>,
     ) -> Self {
         self.reader_pubkey = reader_pubkey;
+        self
+    }
+
+    /// [`ApiState::new`] with the box auto-scanner (Brief S3).
+    pub fn with_scanner(
+        mut self,
+        scanner: Option<Arc<crate::scanner::BoxScanner>>,
+    ) -> Self {
+        self.scanner = scanner;
         self
     }
 
@@ -1979,6 +1993,33 @@ fn handle_sync_peers(state: &ApiState, request: &Request) -> Response {
     gossip_peers_json_response(state)
 }
 
+/// Box auto-scan (Brief S3) for one just-stored message: mint
+/// flags for monitored kids and gossip them. Best-effort — a
+/// scan failure is logged (ids only, never content) and never
+/// fails the message request that stored it.
+fn scan_stored_message(state: &ApiState, msg: &Message) {
+    let Some(scanner) = &state.scanner else {
+        return;
+    };
+    let created = {
+        let store = state.store.lock().unwrap();
+        scanner.scan_message(&store, msg, now_epoch())
+    };
+    match created {
+        Ok(flags) => {
+            if let Some(gossip) = &state.gossip {
+                let service = gossip.lock().unwrap();
+                for (_, flag_envelope) in &flags {
+                    let _ = service.broadcast_envelope(flag_envelope);
+                }
+            }
+        }
+        Err(e) => {
+            eprintln!("api: box scan failed for stored message: {e}");
+        }
+    }
+}
+
 /// `POST /gossip/message` (gossipApi.c `handle_gossip_message`):
 /// validate (422 on failure), dedup, store, rebroadcast.
 fn handle_gossip_message(state: &ApiState, request: &Request) -> Response {
@@ -2010,6 +2051,7 @@ fn handle_gossip_message(state: &ApiState, request: &Request) -> Response {
         }
         let _ = store.message_store_mark_seen(&digest, expires_at);
     }
+    scan_stored_message(state, &msg);
     if let Some(gossip) = &state.gossip {
         let service = gossip.lock().unwrap();
         let _ = service.rebroadcast_message(&msg, None);
@@ -2156,6 +2198,7 @@ fn handle_submit_message(state: &ApiState, request: &Request) -> Response {
         }
         let _ = store.message_store_mark_seen(&digest, expires_at);
     }
+    scan_stored_message(state, &msg);
     // Broadcast after the accept decision, as in C (which replies
     // first); the outcome is identical from the client's view.
     if let Some(gossip) = &state.gossip {
