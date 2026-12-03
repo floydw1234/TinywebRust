@@ -2072,4 +2072,51 @@ mod tests {
         assert_eq!(chats.len(), 1);
         assert_eq!(chats[0].text, "synced line");
     }
+
+    /// Scanner-absent ingest (TINYWEB_CLASSIFIER=off path): with
+    /// NO scanner set on the pipeline, a valid message that would
+    /// otherwise be scanned is stored without panicking and
+    /// produces no monitoring flag.
+    #[test]
+    fn ingest_message_without_scanner_stores_without_flag() {
+        use crate::proto::MessageHeader;
+
+        let store = test_store();
+        let signing = SigningKey::from_bytes(&[0x51; 32]);
+        let pubkey = signing.verifying_key().to_bytes();
+        trust_sender(&store, &pubkey);
+
+        let mut message = Message {
+            header: Some(MessageHeader {
+                version: 1,
+                timestamp: now_epoch(),
+                sender_pubkey: pubkey.to_vec(),
+                recipients_pubkey: vec![pubkey.to_vec()],
+                group_id: Vec::new(),
+            }),
+            payload_nonce: vec![7u8; 24],
+            ephemeral_pubkey: pubkey.to_vec(),
+            payload_ciphertext: vec![0xAB; 16],
+            ..Default::default()
+        };
+        let digest = validation::compute_message_signing_digest(&message).unwrap();
+        message.signature = signing.sign(&digest).to_bytes().to_vec();
+
+        // No set_scanner call: the pipeline has no scanner.
+        let mut service = GossipService::new(0, None, None);
+        let pipeline = service.attach_ingest(store.clone(), test_config(), None);
+        let source: SocketAddr = "127.0.0.1:59984".parse().unwrap();
+        pipeline.ingest_message(&message, Some(source)).unwrap();
+
+        let guard = store.lock().unwrap();
+        assert_eq!(
+            guard.message_store_fetch_recent(&pubkey, 10).unwrap().len(),
+            1,
+            "message should be stored even with no scanner"
+        );
+        assert!(
+            guard.monitoring_flags_list(None, 10).unwrap().is_empty(),
+            "no scanner must produce no monitoring flag"
+        );
+    }
 }
