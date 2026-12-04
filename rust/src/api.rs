@@ -1339,6 +1339,10 @@ impl ApiServer {
                     let cfg = std::sync::Arc::clone(&tls_config);
                     std::thread::spawn(move || {
                         let _ = stream.set_nonblocking(false);
+                        let _ = stream
+                            .set_read_timeout(Some(std::time::Duration::from_secs(30)));
+                        let _ = stream
+                            .set_write_timeout(Some(std::time::Duration::from_secs(30)));
                         let Ok(mut tls) = crate::tls::accept_tls_connection(&cfg, stream) else {
                             return;
                         };
@@ -1578,6 +1582,10 @@ impl RelayServer {
                     let cfg = std::sync::Arc::clone(&tls_config);
                     std::thread::spawn(move || {
                         let _ = stream.set_nonblocking(false);
+                        let _ = stream
+                            .set_read_timeout(Some(std::time::Duration::from_secs(30)));
+                        let _ = stream
+                            .set_write_timeout(Some(std::time::Duration::from_secs(30)));
                         let Ok(mut tls) = crate::tls::accept_tls_connection(&cfg, stream) else {
                             return;
                         };
@@ -1588,7 +1596,7 @@ impl RelayServer {
                             ReadRequestResult::PayloadTooLarge(response) => response,
                             ReadRequestResult::Malformed => return,
                         };
-                        let _ = write_response(&mut tls, &response);
+                        let _ = write_response(&mut tls, &response, true);
                     });
                 }
                 Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
@@ -1650,12 +1658,18 @@ fn reason_phrase(status: u16) -> &'static str {
     }
 }
 
-fn write_response(stream: &mut impl Write, response: &Response) -> std::io::Result<()> {
+fn write_response(
+    stream: &mut impl Write,
+    response: &Response,
+    close: bool,
+) -> std::io::Result<()> {
+    let connection = if close { "close" } else { "keep-alive" };
     let mut head = format!(
-        "HTTP/1.1 {} {}\r\nAccess-Control-Allow-Origin: *\r\nContent-Length: {}\r\nConnection: close\r\n",
+        "HTTP/1.1 {} {}\r\nAccess-Control-Allow-Origin: *\r\nContent-Length: {}\r\nConnection: {}\r\n",
         response.status,
         reason_phrase(response.status),
-        response.body.len()
+        response.body.len(),
+        connection
     );
     if let Some(content_type) = &response.content_type {
         head.push_str(&format!("Content-Type: {content_type}\r\n"));
@@ -1830,28 +1844,54 @@ fn decode_chunked(data: &[u8], limit: usize) -> ChunkedDecode {
     }
 }
 
+/// Whether the request asked to close the connection after its
+/// response (header name is lowercased by [`read_request`]).
+fn request_wants_close(request: &Request) -> bool {
+    request
+        .header("connection")
+        .is_some_and(|value| value.trim().eq_ignore_ascii_case("close"))
+}
+
 /// Single-dataset connection handler (tests use it directly;
 /// the server itself goes through [`handle_router_connection`]).
 #[cfg(test)]
 fn handle_io_connection(stream: &mut (impl Read + Write), state: &ApiState) -> std::io::Result<()> {
-    let response = match read_request(stream) {
-        ReadRequestResult::Ok(request) => handle_request(state, &request),
-        ReadRequestResult::PayloadTooLarge(response) => response,
-        ReadRequestResult::Malformed => return Ok(()),
-    };
-    write_response(stream, &response)
+    for served in 0..100 {
+        let (response, close) = match read_request(stream) {
+            ReadRequestResult::Ok(request) => {
+                let close = request_wants_close(&request) || served == 99;
+                (handle_request(state, &request), close)
+            }
+            ReadRequestResult::PayloadTooLarge(response) => (response, true),
+            ReadRequestResult::Malformed => return Ok(()),
+        };
+        write_response(stream, &response, close)?;
+        if close {
+            break;
+        }
+    }
+    Ok(())
 }
 
 fn handle_router_connection(
     stream: &mut (impl Read + Write),
     router: &DatasetRouter,
 ) -> std::io::Result<()> {
-    let response = match read_request(stream) {
-        ReadRequestResult::Ok(request) => router.handle(&request),
-        ReadRequestResult::PayloadTooLarge(response) => response,
-        ReadRequestResult::Malformed => return Ok(()),
-    };
-    write_response(stream, &response)
+    for served in 0..100 {
+        let (response, close) = match read_request(stream) {
+            ReadRequestResult::Ok(request) => {
+                let close = request_wants_close(&request) || served == 99;
+                (router.handle(&request), close)
+            }
+            ReadRequestResult::PayloadTooLarge(response) => (response, true),
+            ReadRequestResult::Malformed => return Ok(()),
+        };
+        write_response(stream, &response, close)?;
+        if close {
+            break;
+        }
+    }
+    Ok(())
 }
 
 
@@ -16800,6 +16840,113 @@ mod tests {
         assert_eq!(inbound_body_byte_limit("POST", "/content/submit"), MAX_BODY_BYTES);
         assert_eq!(inbound_body_byte_limit("POST", "/sync/pull"), MAX_BODY_BYTES);
         assert_eq!(inbound_body_byte_limit("GET", "/health"), MAX_BODY_BYTES);
+    }
+
+    /// Read exactly one HTTP response (head + Content-Length body)
+    /// without waiting for the socket to close, so keep-alive
+    /// responses can be asserted mid-connection.
+    fn read_one_http_response(client: &mut TcpStream) -> (u16, String, Vec<u8>) {
+        use std::io::Read;
+        client
+            .set_read_timeout(Some(std::time::Duration::from_secs(5)))
+            .unwrap();
+        let mut raw = Vec::new();
+        let mut chunk = [0u8; 4096];
+        let (header_end, content_length) = loop {
+            if let Some(pos) = find_subslice(&raw, b"\r\n\r\n") {
+                let head = String::from_utf8_lossy(&raw[..pos]).into_owned();
+                let len = head
+                    .lines()
+                    .find_map(|line| {
+                        let (name, value) = line.split_once(':')?;
+                        if name.trim().eq_ignore_ascii_case("content-length") {
+                            value.trim().parse::<usize>().ok()
+                        } else {
+                            None
+                        }
+                    })
+                    .expect("Content-Length header");
+                break (pos + 4, len);
+            }
+            let n = client.read(&mut chunk).expect("read response head");
+            assert!(n > 0, "socket closed before response head completed");
+            raw.extend_from_slice(&chunk[..n]);
+        };
+        while raw.len() < header_end + content_length {
+            let n = client.read(&mut chunk).expect("read response body");
+            assert!(n > 0, "socket closed before response body completed");
+            raw.extend_from_slice(&chunk[..n]);
+        }
+        let head = String::from_utf8_lossy(&raw[..header_end]).into_owned();
+        let status: u16 = head
+            .split_whitespace()
+            .nth(1)
+            .expect("status line")
+            .parse()
+            .expect("status code");
+        (status, head, raw[header_end..header_end + content_length].to_vec())
+    }
+
+    fn spawn_io_server(
+        state: &ApiState,
+    ) -> (std::net::SocketAddr, std::thread::JoinHandle<()>) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let conn_state = state.clone();
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().expect("accept");
+            let _ = handle_io_connection(&mut stream, &conn_state);
+        });
+        (addr, server)
+    }
+
+    #[test]
+    fn keep_alive_two_sequential_requests_on_one_connection() {
+        use std::io::Write;
+        let state = empty_state();
+        let (addr, server) = spawn_io_server(&state);
+        let mut client = TcpStream::connect(addr).expect("connect");
+        client
+            .write_all(b"GET /health HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n")
+            .unwrap();
+        let (status, head, _body) = read_one_http_response(&mut client);
+        assert_eq!(status, 200, "first response: {head}");
+        assert!(
+            head.to_ascii_lowercase().contains("connection: keep-alive"),
+            "first response must carry Connection: keep-alive: {head}"
+        );
+        client
+            .write_all(b"GET /health HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n")
+            .unwrap();
+        let (status, head, _body) = read_one_http_response(&mut client);
+        assert_eq!(status, 200, "second response: {head}");
+        drop(client);
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn keep_alive_connection_close_request_closes_socket() {
+        use std::io::{Read, Write};
+        let state = empty_state();
+        let (addr, server) = spawn_io_server(&state);
+        let mut client = TcpStream::connect(addr).expect("connect");
+        client
+            .write_all(
+                b"GET /health HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n",
+            )
+            .unwrap();
+        let (status, head, _body) = read_one_http_response(&mut client);
+        assert_eq!(status, 200, "response: {head}");
+        assert!(
+            head.to_ascii_lowercase().contains("connection: close"),
+            "response must carry Connection: close: {head}"
+        );
+        // Server must close the socket after that response.
+        let mut byte = [0u8; 1];
+        let n = client.read(&mut byte).expect("read after close response");
+        assert_eq!(n, 0, "server must close socket after Connection: close response");
+        drop(client);
+        server.join().unwrap();
     }
 
     fn read_http_status(mut client: TcpStream) -> (u16, Vec<u8>) {
