@@ -15,6 +15,7 @@ import {
 import { shortHex, toHex } from '../utils/hex'
 import { sha256Bytes } from '../utils/watch'
 import { photoCommentsIdentityReady } from '../utils/photoComments'
+import PhotoWall from './PhotoWall'
 
 interface Props {
   identity: string | null
@@ -55,6 +56,7 @@ export default function Photos({ identity }: Props) {
   const [drafts, setDrafts] = useState<Record<string, string>>({})
   const [commentStatus, setCommentStatus] = useState<Record<string, string>>({})
   const [commenting, setCommenting] = useState('')
+  const [wallOpen, setWallOpen] = useState(false)
 
   const loadWall = useCallback(async () => {
     setWallErr('')
@@ -262,6 +264,7 @@ export default function Photos({ identity }: Props) {
         <h2>Photo wall (GET /photo-posts)</h2>
         <div className="row">
           <button onClick={() => void loadWall()}>Refresh</button>
+          {photos.length > 0 && <button onClick={() => setWallOpen(true)}>Photo Wall</button>}
           <span className="status-line">
             {!loaded ? 'Loading…' : `${photos.length} photo${photos.length === 1 ? '' : 's'}`}
           </span>
@@ -344,6 +347,7 @@ export default function Photos({ identity }: Props) {
           ))}
         </div>
       </div>
+      {wallOpen && <PhotoWall posts={photos} onClose={() => setWallOpen(false)} />}
     </div>
   )
 }
