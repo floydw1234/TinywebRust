@@ -23,6 +23,7 @@ import {
   type TinyMessage,
 } from './utils/protobuf'
 import { buildPhotoCommentEnvelope } from './utils/photoComments'
+import { buildPhotoPostEnvelope } from './utils/photoPosts'
 import {
   buildLobbyPresenceEnvelope,
   buildLobbySignalEnvelope,
@@ -1526,7 +1527,7 @@ export async function sendBackChore(choreId: string): Promise<unknown> {
   return r.json ?? r.text
 }
 
-// ---- Photos: photo wall (165) + photo comments (176, W2) ----
+// ---- Photos: photo wall (165) + photo comments (176, W2) + photo posts (184, W9) ----
 
 export interface PhotoWallPhoto {
   blob_id: string // hex, 32 bytes (SHA-256 of the blob bytes)
@@ -1685,6 +1686,53 @@ export async function submitPhotoCommentRaw(
 export async function submitPhotoComment(photoIdHex: string, text: string): Promise<unknown> {
   const r = await submitPhotoCommentRaw(photoIdHex, text)
   throwIfError(r, 'Failed to post photo comment')
+  return r.json ?? r.text
+}
+
+export interface PhotoPost {
+  post_id: string | null // hex, 16 bytes; null for legacy photos with no post
+  blob_id: string // hex, 32 bytes (SHA-256 of the blob bytes)
+  caption: string // '' for legacy photos
+  poster_member_pubkey: string // hex author member pubkey
+  poster_device_pubkey: string // hex author device pubkey
+  created_at: number // unix seconds (post clock, or blob clock for legacy)
+  blob_created_at: number // unix seconds
+  size: number
+  kind: string // 'photo' for wall entries
+  filename: string
+  comment_count: number
+}
+
+/** Raw GET /photo-posts — status + body, never throws on HTTP errors. */
+export async function getPhotoPostsRaw(): Promise<ApiResult> {
+  return rawFetch('GET', '/photo-posts', { signed: true })
+}
+
+/**
+ * GET /photo-posts — every live photo blob left-joined with its
+ * post (if any), newest first (rust/src/api.rs
+ * `handle_photo_posts`). Legacy photos have post_id null and
+ * caption ''.
+ */
+export async function getPhotoPosts(): Promise<PhotoPost[]> {
+  const r = await getPhotoPostsRaw()
+  throwIfError(r, 'Failed to list photo posts')
+  return (r.json?.posts || []) as PhotoPost[]
+}
+
+/** Raw photo post: build the type-184 envelope (utils/photoPosts.ts) and submit it. */
+export async function submitPhotoPostRaw(
+  blobIdHex: string,
+  caption: string,
+): Promise<ApiResult> {
+  const envelope = await buildPhotoPostEnvelope(blobIdHex, caption)
+  return submitContentRaw(envelope)
+}
+
+/** Submit a photo post (type 184 via /content/submit). Throws with the server's reason. */
+export async function submitPhotoPost(blobIdHex: string, caption: string): Promise<unknown> {
+  const r = await submitPhotoPostRaw(blobIdHex, caption)
+  throwIfError(r, 'Failed to post photo post')
   return r.json ?? r.text
 }
 

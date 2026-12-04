@@ -13,6 +13,7 @@ import Enroll from './pages/Enroll'
 import Setup from './pages/Setup'
 import Backup from './pages/Backup'
 import Monitoring from './pages/Monitoring'
+import FamilySwitcher from './FamilySwitcher'
 import House from './pages/House'
 import Photos from './pages/Photos'
 import GameRoom from './pages/GameRoom'
@@ -163,6 +164,7 @@ export default function App() {
             Game Room
           </button>
         </nav>
+        <FamilySwitcher />
         <span className="identity-chip">
           {identity ? `identity: ${shortHex(identity)}` : 'no identity'}
         </span>

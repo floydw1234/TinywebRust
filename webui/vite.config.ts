@@ -1,4 +1,5 @@
 import { defineConfig, loadEnv } from 'vite'
+import https from 'node:https'
 import type { Plugin } from 'vite'
 import react from '@vitejs/plugin-react'
 
@@ -83,6 +84,12 @@ export default defineConfig(({ mode }) => {
           secure: false,
           changeOrigin: true,
           rewrite: (path) => path.replace(/^\/api/, ''),
+          // Keep-alive agent (Dec 3, 2026 robustness pass): without it
+          // http-proxy opens a fresh TCP+TLS connection to the node for
+          // every API call. Pairs with the node's HTTP keep-alive.
+          agent: new https.Agent({ keepAlive: true, maxSockets: 32 }),
+          timeout: 30000,
+          proxyTimeout: 30000,
         },
       },
     },
