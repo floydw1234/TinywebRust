@@ -2,14 +2,15 @@ import { useCallback, useEffect, useState } from 'react'
 import {
   fetchBlobBytes,
   getPhotoComments,
-  getPhotoWall,
+  getPhotoPosts,
   getUsers,
   postPhoto,
   submitPhotoComment,
+  submitPhotoPost,
   uploadBlob,
   type NodeUser,
   type PhotoComment,
-  type PhotoWallPhoto,
+  type PhotoPost,
 } from '../api'
 import { shortHex, toHex } from '../utils/hex'
 import { sha256Bytes } from '../utils/watch'
@@ -28,13 +29,14 @@ function errText(e: unknown): string {
 }
 
 /**
- * Photos tab (W2): the family photo wall (type-165 blob
- * announcements, read via GET /content/recent) plus photo
- * comments (type 176, GET /photo-comments). Posting shows every
- * step's result or error verbatim — nothing fails silently.
+ * Photos tab: the family photo wall feed (GET /photo-posts:
+ * live type-165 photo blobs left-joined with type-184 posts)
+ * plus photo comments (type 176, GET /photo-comments). Posting
+ * shows every step's result or error verbatim — nothing fails
+ * silently.
  */
 export default function Photos({ identity }: Props) {
-  const [photos, setPhotos] = useState<PhotoWallPhoto[]>([])
+  const [photos, setPhotos] = useState<PhotoPost[]>([])
   const [loaded, setLoaded] = useState(false)
   const [wallErr, setWallErr] = useState('')
   const [users, setUsers] = useState<NodeUser[]>([])
@@ -43,6 +45,7 @@ export default function Photos({ identity }: Props) {
   const [imageErr, setImageErr] = useState<Record<string, string>>({})
 
   const [file, setFile] = useState<File | null>(null)
+  const [caption, setCaption] = useState('')
   const [postSteps, setPostSteps] = useState<string[]>([])
   const [posting, setPosting] = useState(false)
   const [uploadPct, setUploadPct] = useState<number | null>(null)
@@ -56,7 +59,7 @@ export default function Photos({ identity }: Props) {
   const loadWall = useCallback(async () => {
     setWallErr('')
     try {
-      setPhotos(await getPhotoWall())
+      setPhotos(await getPhotoPosts())
     } catch (e) {
       setPhotos([])
       setWallErr(errText(e))
@@ -159,6 +162,14 @@ export default function Photos({ identity }: Props) {
         note(`upload failed: ${errText(e)}`)
         return
       }
+      try {
+        const res = await submitPhotoPost(blobIdHex, caption)
+        note(`post (type 184): ${JSON.stringify(res)}`)
+      } catch (e) {
+        note(`post (type 184) failed: ${errText(e)}`)
+        note('photo remains as a legacy caption-less entry (no post record)')
+        return
+      }
       note('posted — refreshing the wall')
     } catch (e) {
       note(`post failed: ${errText(e)}`)
@@ -169,7 +180,7 @@ export default function Photos({ identity }: Props) {
     }
   }
 
-  const doComment = async (photo: PhotoWallPhoto) => {
+  const doComment = async (photo: PhotoPost) => {
     const text = (drafts[photo.blob_id] || '').trim()
     if (!text) {
       setCommentStatus((s) => ({ ...s, [photo.blob_id]: 'Enter a comment.' }))
@@ -222,6 +233,14 @@ export default function Photos({ identity }: Props) {
           accept="image/*"
           onChange={(e) => setFile(e.target.files?.[0] || null)}
         />
+        <label className="field">Caption (optional)</label>
+        <input
+          type="text"
+          value={caption}
+          onChange={(e) => setCaption(e.target.value)}
+          style={{ width: '100%', boxSizing: 'border-box' }}
+          placeholder="Add a caption…"
+        />
         <div className="row">
           <button onClick={() => void doPost()} disabled={posting}>
             {posting ? 'Posting…' : 'Post photo'}
@@ -240,7 +259,7 @@ export default function Photos({ identity }: Props) {
       </div>
 
       <div className="card">
-        <h2>Photo wall (type 165 via GET /content/recent)</h2>
+        <h2>Photo wall (GET /photo-posts)</h2>
         <div className="row">
           <button onClick={() => void loadWall()}>Refresh</button>
           <span className="status-line">
@@ -266,10 +285,16 @@ export default function Photos({ identity }: Props) {
                 <p className="status-line status-bad">{imageErr[photo.blob_id]}</p>
               )}
               <div className="watch-tile-meta">
-                by {nameOf(photo.sender_member_pubkey)} ·{' '}
+                by {nameOf(photo.poster_member_pubkey)} ·{' '}
                 {new Date(photo.created_at * 1000).toLocaleString()}
-                {photo.filename ? ` · ${photo.filename}` : ''} · {photo.size} bytes
+                {photo.filename ? ` · ${photo.filename}` : ''} · {photo.size} bytes ·{' '}
+                {photo.comment_count} comment{photo.comment_count === 1 ? '' : 's'}
               </div>
+              {photo.caption ? (
+                <div className="watch-tile-meta">
+                  {nameOf(photo.poster_member_pubkey)}: {photo.caption}
+                </div>
+              ) : null}
               <div>
                 {(comments[photo.blob_id] || []).map((c) => (
                   <div className="msg" key={c.comment_id}>

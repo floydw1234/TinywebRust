@@ -536,7 +536,25 @@ export async function startGroupSession(
       )
     }
   }
-  if (recipients.devices.length > 0 && warnings.length === recipients.devices.length) {
+  for (const readerPubkey of recipients.box_reader_pubkeys ?? []) {
+    try {
+      const envelopeBytes = await buildShareEnvelope({
+        recipientMember: fromHex(readerPubkey),
+        recipientDevice: fromHex(readerPubkey),
+        groupId: fromHex(groupIdHex),
+        sessionId,
+        rootKey,
+        createdAt: now,
+      })
+      await submitContent(envelopeBytes)
+    } catch (e) {
+      warnings.push(
+        `share to box reader ${shortHex(readerPubkey)} failed: ${e instanceof Error ? e.message : String(e)}`,
+      )
+    }
+  }
+  const attemptedShares = recipients.devices.length + (recipients.box_reader_pubkeys ?? []).length
+  if (attemptedShares > 0 && warnings.length === attemptedShares) {
     throw new Error(`Could not hand out the group key to any device: ${warnings.join('; ')}`)
   }
   return { sessionId: sessionIdHex, warnings }
