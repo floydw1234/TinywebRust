@@ -219,6 +219,21 @@ fn gossip_ingest_record_id_hint(envelope: &Envelope) -> String {
     }
 }
 
+/// Step-7 legacy-dispatch decision: the error to log, if any.
+/// `Error::NoHandler` for a type already folded by
+/// `gossip_ingest_fold_projections` is expected (the legacy
+/// registry serves only its two default types) and is suppressed;
+/// every other error — a registered handler failing, or
+/// `NoHandler` for a type neither folded nor handled — is kept so
+/// it is logged, never silent.
+fn legacy_dispatch_error_to_log(dispatch_result: Result<()>, was_folded: bool) -> Option<Error> {
+    match dispatch_result {
+        Ok(()) => None,
+        Err(Error::NoHandler(_)) if was_folded => None,
+        Err(e) => Some(e),
+    }
+}
+
 /// One peer-list entry (C `GossipPeer`). Times are epoch seconds
 /// (C `time_t`).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1260,18 +1275,27 @@ impl IngestPipeline {
         // 7. Fold into read-table projections (the API submit
         // path does the same after storage) and run the C
         // content dispatcher; failures are logged, never silent.
-        {
+        let was_folded = {
             let store = self.store.lock().unwrap();
-            if let Err(e) = store.gossip_ingest_fold_projections(header.content_type) {
-                eprintln!(
-                    "gossip ingest: projection dispatch failed content_type={} ({}) record_id={}: {e}",
-                    header.content_type,
-                    envelope_content_type_name(header.content_type),
-                    gossip_ingest_record_id_hint(envelope),
-                );
+            match store.gossip_ingest_fold_projections_reporting(header.content_type) {
+                Ok(folded) => folded,
+                Err(e) => {
+                    // Only a folded type can fail here (unfolded
+                    // types make no projection call), so the legacy
+                    // NoHandler below is still expected noise.
+                    eprintln!(
+                        "gossip ingest: projection dispatch failed content_type={} ({}) record_id={}: {e}",
+                        header.content_type,
+                        envelope_content_type_name(header.content_type),
+                        gossip_ingest_record_id_hint(envelope),
+                    );
+                    true
+                }
             }
-        }
-        if let Err(e) = self.dispatcher.dispatch(envelope) {
+        };
+        if let Some(e) =
+            legacy_dispatch_error_to_log(self.dispatcher.dispatch(envelope), was_folded)
+        {
             eprintln!(
                 "gossip ingest: handler dispatch failed content_type={} ({}) record_id={}: {e}",
                 header.content_type,
@@ -1560,6 +1584,37 @@ mod tests {
         envelope
     }
 
+    fn member_location_envelope(
+        store: &Arc<Mutex<Store>>,
+        name: &str,
+    ) -> (Envelope, [u8; 32]) {
+        use crate::keystore::MemberKeystore;
+        let mut ks = MemberKeystore::new();
+        ks.generate_member_key().unwrap();
+        ks.add_device_key("phone").unwrap();
+        let member_pk = ks.member_public_key().unwrap();
+        let now = now_epoch();
+        let cert = crate::identity::issue_device_certificate(&ks, "phone", now, 0).unwrap();
+        {
+            let guard = store.lock().unwrap();
+            guard.user_register(&member_pk, name).unwrap();
+            guard.device_add(&cert, now).unwrap();
+        }
+        let location = crate::proto::MemberLocation {
+            latitude: 39.7392,
+            longitude: -104.9903,
+            accuracy: 12.5,
+            updated_at: now,
+            actor_member_pubkey: Vec::new(),
+            actor_device_pubkey: Vec::new(),
+            signature: Vec::new(),
+            sharing_off: false,
+        };
+        let envelope =
+            crate::locations::build_location_envelope(&ks, "phone", &location).unwrap();
+        (envelope, member_pk)
+    }
+
     fn stored_envelope_count(store: &Arc<Mutex<Store>>) -> usize {
         store
             .lock()
@@ -1652,6 +1707,120 @@ mod tests {
         assert_eq!(*seen.lock().unwrap(), vec![(1234, true)]);
         dispatcher.unregister_handler(1234);
         assert_eq!(dispatcher.handler_count(), 0);
+    }
+
+    #[test]
+    fn legacy_dispatch_error_to_log_decision() {
+        // Folded type + NoHandler: suppressed (expected noise).
+        assert!(
+            legacy_dispatch_error_to_log(
+                Err(Error::NoHandler(crate::locations::CONTENT_MEMBER_LOCATION)),
+                true
+            )
+            .is_none()
+        );
+        // Neither folded nor handled: still logged, never silent.
+        assert!(matches!(
+            legacy_dispatch_error_to_log(Err(Error::NoHandler(999)), false),
+            Some(Error::NoHandler(999))
+        ));
+        // A registered handler's real error: still logged, even
+        // for a folded type.
+        assert!(matches!(
+            legacy_dispatch_error_to_log(Err(Error::Handler("boom".into())), true),
+            Some(Error::Handler(_))
+        ));
+        assert!(legacy_dispatch_error_to_log(Ok(()), false).is_none());
+    }
+
+    /// Brief (gossip log noise): a type-164 envelope is stored and
+    /// folded, and the legacy dispatcher's `NoHandler` for it is
+    /// not surfaced as a handler-dispatch failure.
+    #[test]
+    fn ingest_member_location_is_stored_folded_without_nohandler_failure() {
+        let store = test_store();
+        let (envelope, member_pk) = member_location_envelope(&store, "Alice");
+        assert_eq!(
+            envelope.header.as_ref().unwrap().content_type,
+            crate::locations::CONTENT_MEMBER_LOCATION
+        );
+        assert_eq!(crate::locations::CONTENT_MEMBER_LOCATION, 164);
+
+        let mut service = GossipService::new(0, None, None);
+        let pipeline = service.attach_ingest(store.clone(), test_config(), None);
+        let source: SocketAddr = "127.0.0.1:59985".parse().unwrap();
+        pipeline.ingest_envelope(&envelope, Some(source)).unwrap();
+
+        // Stored.
+        assert_eq!(stored_envelope_count(&store), 1);
+        // Folded into the locations projection.
+        let guard = store.lock().unwrap();
+        assert!(guard
+            .gossip_ingest_fold_projections_reporting(
+                crate::locations::CONTENT_MEMBER_LOCATION
+            )
+            .unwrap());
+        let locations = guard.locations_list().unwrap();
+        assert_eq!(locations.len(), 1);
+        assert_eq!(locations[0].actor_member_pubkey, member_pk);
+        assert_eq!(locations[0].latitude, 39.7392);
+        drop(guard);
+
+        // The legacy dispatcher indeed has no handler for 164, but
+        // step 7 must not log it as a failure for this folded type.
+        assert!(matches!(
+            pipeline.dispatcher().dispatch(&envelope),
+            Err(Error::NoHandler(164))
+        ));
+        assert!(
+            legacy_dispatch_error_to_log(Err(Error::NoHandler(164)), true).is_none()
+        );
+    }
+
+    /// Brief (gossip log noise): a registered handler that errors
+    /// is still invoked at ingest and its error is still kept for
+    /// logging (ingest itself stays `Ok`, as before).
+    #[test]
+    fn ingest_registered_handler_error_is_still_logged() {
+        let store = test_store();
+        let (envelope, pubkey) = signed_envelope(31, 999);
+        trust_sender(&store, &pubkey);
+
+        let mut service = GossipService::new(0, None, None);
+        let pipeline = service.attach_ingest(store.clone(), test_config(), None);
+
+        let calls = Arc::new(Mutex::new(0usize));
+        let calls2 = calls.clone();
+        pipeline
+            .dispatcher()
+            .register_handler(
+                999,
+                Arc::new(move |_env, _payload| {
+                    *calls2.lock().unwrap() += 1;
+                    Err(Error::Handler("boom".into()))
+                }),
+            )
+            .unwrap();
+
+        let source: SocketAddr = "127.0.0.1:59984".parse().unwrap();
+        pipeline.ingest_envelope(&envelope, Some(source)).unwrap();
+        assert_eq!(stored_envelope_count(&store), 1);
+        assert_eq!(*calls.lock().unwrap(), 1);
+        // The error the handler produced is exactly the kind step 7
+        // keeps for its "handler dispatch failed" log line.
+        assert!(matches!(
+            legacy_dispatch_error_to_log(Err(Error::Handler("boom".into())), false),
+            Some(Error::Handler(_))
+        ));
+        // Type 999 is neither folded nor (without this test's
+        // registration) handled, so its NoHandler would also log.
+        let guard = store.lock().unwrap();
+        assert!(!guard.gossip_ingest_fold_projections_reporting(999).unwrap());
+        drop(guard);
+        assert!(matches!(
+            legacy_dispatch_error_to_log(Err(Error::NoHandler(999)), false),
+            Some(Error::NoHandler(999))
+        ));
     }
 
     #[test]
