@@ -21281,6 +21281,115 @@ mod tests {
     }
 
     #[test]
+    fn backup_approved_device_cert_verifies_after_sync_round_trip() {
+        let state = empty_state();
+        let _founder = group_test_member(&state, "Founder");
+        let member = group_test_member(&state, "Member");
+        let backup = SigningKey::from_bytes(&[0xB2; 32]);
+        let backup_pk = backup.verifying_key().to_bytes();
+        assert_eq!(backup_register(&state, &member, &backup).status, 200);
+        let new_device_pk = SigningKey::from_bytes(&[0xD1; 32]).verifying_key().to_bytes();
+        let resp = backup_bless(&state, &member.member_pk, &new_device_pk, "backup-proof", &backup, now_epoch());
+        assert_eq!(resp.status, 200, "bless: {}", String::from_utf8_lossy(&resp.body));
+        // Round-trip through the actual sync wire serialization,
+        // as a receiving box does (not the parsed-Value shortcut).
+        let node = SigningKey::from_bytes(&[0xE5; 32]);
+        let node_pk = node.verifying_key().to_bytes();
+        let wire = {
+            let s = state.store.lock().unwrap();
+            let snapshot = crate::sync::roster_snapshot_response_json(&s, &node_pk, &node, now_epoch()).unwrap();
+            serde_json::to_vec(&snapshot).unwrap()
+        };
+        let peer = Store::open_in_memory().unwrap();
+        peer.init_schema().unwrap();
+        peer.gossip_peers_add_or_update("peer-a", 9000, 9443, None).unwrap();
+        peer.node_trust_add(&node_pk, Some("peer-a"), "seed").unwrap();
+        let report = crate::sync::apply_peer_roster_snapshot_from_wire(&peer, &wire).unwrap();
+        assert_eq!(report.devices_skipped, 0, "report: {report:?}");
+        // The receiving box holds the device active and trusted.
+        let entry = peer.device_get(&member.member_pk, &new_device_pk).unwrap()
+            .expect("backup-approved device must reach the peer");
+        assert_eq!(entry.status, crate::store::DeviceStatus::Active);
+        assert_eq!(entry.backup_pubkey, Some(backup_pk));
+        assert!(peer.device_is_trusted(&member.member_pk, &new_device_pk, now_epoch()).unwrap());
+        // The reconstructed cert itself verifies as the blessing
+        // it carries (recorded backup key, cert label/timestamps).
+        let cert = DeviceCertificate::decode(entry.cert.as_slice()).unwrap();
+        assert_eq!(cert.label, "backup-proof");
+        assert_eq!(cert.member_pubkey, member.member_pk.to_vec());
+        assert_eq!(cert.device_pubkey, new_device_pk.to_vec());
+        crate::identity::verify_backup_blessing(
+            &backup_pk, &member.member_pk, &new_device_pk,
+            &cert.label, cert.issued_at, &cert.signature,
+        ).unwrap();
+    }
+
+    #[test]
+    fn backup_approved_device_tampered_cert_still_fails_after_round_trip() {
+        let state = empty_state();
+        let _founder = group_test_member(&state, "Founder");
+        let member = group_test_member(&state, "Member");
+        let backup = SigningKey::from_bytes(&[0xB2; 32]);
+        assert_eq!(backup_register(&state, &member, &backup).status, 200);
+        let new_device_pk = SigningKey::from_bytes(&[0xD1; 32]).verifying_key().to_bytes();
+        assert_eq!(backup_bless(&state, &member.member_pk, &new_device_pk, "backup-proof", &backup, now_epoch()).status, 200);
+        let entry = {
+            let s = state.store.lock().unwrap();
+            s.device_get(&member.member_pk, &new_device_pk).unwrap().unwrap()
+        };
+        let peer = Store::open_in_memory().unwrap();
+        peer.init_schema().unwrap();
+        // Relabelled cert (label is digest-bound by the blessing).
+        let mut relabelled = entry.clone();
+        let mut cert = DeviceCertificate::decode(entry.cert.as_slice()).unwrap();
+        cert.label = "attacker phone".to_string();
+        relabelled.cert = cert.encode_to_vec();
+        assert!(peer.roster_merge_device(&relabelled, now_epoch()).is_err());
+        // Cert with a flipped signature byte.
+        let mut forged = entry.clone();
+        let mut cert = DeviceCertificate::decode(entry.cert.as_slice()).unwrap();
+        cert.signature[0] ^= 0xFF;
+        forged.cert = cert.encode_to_vec();
+        assert!(peer.roster_merge_device(&forged, now_epoch()).is_err());
+        // Blessing claimed under a different (unrecorded) backup key.
+        let mut wrong_key = entry.clone();
+        wrong_key.backup_pubkey = Some(SigningKey::from_bytes(&[0xEE; 32]).verifying_key().to_bytes());
+        assert!(peer.roster_merge_device(&wrong_key, now_epoch()).is_err());
+        // None of the tampered rows landed or became trusted.
+        assert!(peer.device_get(&member.member_pk, &new_device_pk).unwrap().is_none());
+        assert!(!peer.device_is_trusted(&member.member_pk, &new_device_pk, now_epoch()).unwrap());
+    }
+
+    #[test]
+    fn backup_approved_device_verifies_after_backup_key_rotation_and_sync() {
+        let state = empty_state();
+        let _founder = group_test_member(&state, "Founder");
+        let member = group_test_member(&state, "Member");
+        let backup1 = SigningKey::from_bytes(&[0xB2; 32]);
+        assert_eq!(backup_register(&state, &member, &backup1).status, 200);
+        let new_device_pk = SigningKey::from_bytes(&[0xD1; 32]).verifying_key().to_bytes();
+        assert_eq!(backup_bless(&state, &member.member_pk, &new_device_pk, "backup-proof", &backup1, now_epoch()).status, 200);
+        // Rotate the backup key after the blessing (member-signed).
+        let backup2 = SigningKey::from_bytes(&[0xB6; 32]);
+        assert_eq!(backup_register(&state, &member, &backup2).status, 200);
+        // Fresh peer sync.
+        let node = SigningKey::from_bytes(&[0xE5; 32]);
+        let node_pk = node.verifying_key().to_bytes();
+        let wire = {
+            let s = state.store.lock().unwrap();
+            serde_json::to_vec(&crate::sync::roster_snapshot_response_json(&s, &node_pk, &node, now_epoch()).unwrap()).unwrap()
+        };
+        let peer = Store::open_in_memory().unwrap();
+        peer.init_schema().unwrap();
+        peer.gossip_peers_add_or_update("peer-a", 9000, 9443, None).unwrap();
+        peer.node_trust_add(&node_pk, Some("peer-a"), "seed").unwrap();
+        let report = crate::sync::apply_peer_roster_snapshot_from_wire(&peer, &wire).unwrap();
+        assert_eq!(report.devices_skipped, 0, "report: {report:?}");
+        assert!(peer.device_get(&member.member_pk, &new_device_pk).unwrap().is_some(), "device missing on peer after rotation sync");
+        assert!(peer.device_is_trusted(&member.member_pk, &new_device_pk, now_epoch()).unwrap());
+    }
+
+    #[test]
     fn backup_blessing_wrong_key_unregistered_and_stale_refused() {
         let state = empty_state();
         let _founder = group_test_member(&state, "Founder");
