@@ -2372,6 +2372,17 @@ impl Store {
     /// same pass [`crate::api::handle_content_submit`] runs after
     /// storage (gossip ingest and box sync ingest included).
     pub fn gossip_ingest_fold_projections(&self, content_type: u32) -> Result<()> {
+        self.gossip_ingest_fold_projections_reporting(content_type)
+            .map(|_| ())
+    }
+
+    /// [`Store::gossip_ingest_fold_projections`], reporting whether
+    /// `content_type` is one of the folded types (`Ok(true)`) or has
+    /// no projection here (`Ok(false)`).
+    pub(crate) fn gossip_ingest_fold_projections_reporting(
+        &self,
+        content_type: u32,
+    ) -> Result<bool> {
         match content_type {
             crate::events::CONTENT_CALENDAR_EVENT => {
                 self.events_project_pending()?;
@@ -2439,9 +2450,9 @@ impl Store {
             crate::chores::CONTENT_CHORE_UPDATE => {
                 self.chores_updates_project_pending()?;
             }
-            _ => {}
+            _ => return Ok(false),
         }
-        Ok(())
+        Ok(true)
     }
 
     /// Every stored envelope's signing digest, paired with
