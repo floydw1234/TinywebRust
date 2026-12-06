@@ -45,6 +45,9 @@ pub struct DatasetConfig {
 pub struct RelayConfig {
     pub api_port: u16,
     pub sync_interval_seconds: u64,
+    /// Address the relay advertises in pair requests for the box to
+    /// reach it at afterwards; defaults to `"localhost"`.
+    pub advertise_address: String,
     pub datasets: Vec<DatasetConfig>,
 }
 
@@ -83,6 +86,14 @@ pub fn parse_relay_config(text: &str) -> Result<RelayConfig, String> {
             .as_u64()
             .ok_or_else(|| "relay config sync_interval_seconds is invalid".to_string())?,
     };
+    let advertise_address = match value.get("advertise_address") {
+        None => "localhost".to_string(),
+        Some(v) => v
+            .as_str()
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| "relay config advertise_address is invalid".to_string())?
+            .to_string(),
+    };
     let datasets = value
         .get("datasets")
         .and_then(|v| v.as_array())
@@ -114,6 +125,7 @@ pub fn parse_relay_config(text: &str) -> Result<RelayConfig, String> {
     Ok(RelayConfig {
         api_port,
         sync_interval_seconds,
+        advertise_address,
         datasets: out,
     })
 }
@@ -211,14 +223,20 @@ fn load_or_generate_node_key(keys_dir: &Path) -> Result<([u8; 32], SigningKey), 
 fn request_pairing(
     transport: &HttpSyncTransport,
     dataset_id: &str,
+    advertise_address: &str,
     relay_api_port: u16,
     relay_cert: &str,
 ) {
     // The relay has no gossip listener; the gossip port field is
     // required by the pair endpoint, so the API port's household
     // default stands in (box sync contacts the relay over HTTPS).
-    match tinyweb::sync::send_pair_request(transport, "localhost", relay_api_port, 9000, relay_cert)
-    {
+    match tinyweb::sync::send_pair_request(
+        transport,
+        advertise_address,
+        relay_api_port,
+        9000,
+        relay_cert,
+    ) {
         Ok(()) => println!(
             "relay: pairing requested for dataset {dataset_id} — waiting for the family box founder to approve"
         ),
@@ -240,6 +258,7 @@ fn run_sync_round(
     blob_dir: &Path,
     relay_pubkey: &[u8; 32],
     signing_key: &SigningKey,
+    advertise_address: &str,
     relay_api_port: u16,
     relay_cert: &str,
 ) {
@@ -270,7 +289,13 @@ fn run_sync_round(
     match transport.get_json("/sync/pair/status") {
         Ok(v) if pair_status_approved(&v) => {}
         _ => {
-            request_pairing(&transport, dataset_id, relay_api_port, relay_cert);
+            request_pairing(
+                &transport,
+                dataset_id,
+                advertise_address,
+                relay_api_port,
+                relay_cert,
+            );
             return;
         }
     }
@@ -336,7 +361,13 @@ fn run_sync_round(
         }
         Err(e) => {
             if e.contains("401") {
-                request_pairing(&transport, dataset_id, relay_api_port, relay_cert);
+                request_pairing(
+                    &transport,
+                    dataset_id,
+                    advertise_address,
+                    relay_api_port,
+                    relay_cert,
+                );
             } else {
                 eprintln!("relay: dataset {dataset_id} sync round failed: {e}");
             }
@@ -495,6 +526,7 @@ fn run() -> i32 {
     for (dataset, store, pipeline, blobs_dir) in sync_jobs {
         let signing_key = signing_key.clone();
         let relay_cert = tls_identity.cert_sha256.clone();
+        let advertise_address = config.advertise_address.clone();
         threads.push(std::thread::spawn(move || {
             let mut waited = 0u64;
             while RUNNING.load(Ordering::SeqCst) {
@@ -510,6 +542,7 @@ fn run() -> i32 {
                         &blobs_dir,
                         &relay_pubkey,
                         &signing_key,
+                        &advertise_address,
                         config.api_port,
                         &relay_cert,
                     );
@@ -563,6 +596,45 @@ mod tests {
             config.datasets[0].box_config.node_pubkey,
             [0xCDu8; 32]
         );
+    }
+
+    #[test]
+    fn relay_config_advertise_address_defaults_to_localhost() {
+        let config = parse_relay_config(&valid_config_text()).unwrap();
+        assert_eq!(config.advertise_address, "localhost");
+    }
+
+    #[test]
+    fn relay_config_advertise_address_configured() {
+        let id = "ab".repeat(32);
+        let node = "cd".repeat(32);
+        let text = format!(
+            r#"{{"api_port": 8003, "advertise_address": "relay.example.com", "datasets": [{{"id": "{id}", "box": {{"address": "localhost", "api_port": 8001, "gossip_port": 9001, "node_pubkey": "{node}"}}}}]}}"#
+        );
+        let config = parse_relay_config(&text).unwrap();
+        assert_eq!(config.advertise_address, "relay.example.com");
+    }
+
+    #[test]
+    fn relay_config_advertise_address_empty_is_error() {
+        let id = "ab".repeat(32);
+        let node = "cd".repeat(32);
+        let text = format!(
+            r#"{{"api_port": 8003, "advertise_address": "", "datasets": [{{"id": "{id}", "box": {{"address": "localhost", "api_port": 8001, "gossip_port": 9001, "node_pubkey": "{node}"}}}}]}}"#
+        );
+        let err = parse_relay_config(&text).unwrap_err();
+        assert!(err.contains("advertise_address"), "err: {err}");
+    }
+
+    #[test]
+    fn relay_config_advertise_address_non_string_is_error() {
+        let id = "ab".repeat(32);
+        let node = "cd".repeat(32);
+        let text = format!(
+            r#"{{"api_port": 8003, "advertise_address": 123, "datasets": [{{"id": "{id}", "box": {{"address": "localhost", "api_port": 8001, "gossip_port": 9001, "node_pubkey": "{node}"}}}}]}}"#
+        );
+        let err = parse_relay_config(&text).unwrap_err();
+        assert!(err.contains("advertise_address"), "err: {err}");
     }
 
     #[test]
