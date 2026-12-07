@@ -15,6 +15,15 @@ import {
 import TvPanel from './TvPanel'
 import { fromHex, toHex } from '../utils/hex'
 import {
+  bufferedFraction,
+  clampSeekTime,
+  formatClock,
+  formatRemaining,
+  playedFraction,
+  PLAYBACK_RATES,
+  type TimeRange,
+} from '../utils/player'
+import {
   buildLibraryBlobEnvelope,
   buildWatchItemEnvelope,
   buildWatchProgressEnvelope,
@@ -55,7 +64,15 @@ export default function Watch({ identity }: Props) {
 
   const [playing, setPlaying] = useState<WatchItem | null>(null)
   const [streamUrl, setStreamUrl] = useState('')
+  const [isPaused, setIsPaused] = useState(true)
+  const [currentTime, setCurrentTime] = useState(0)
+  const [duration, setDuration] = useState(0)
+  const [bufferedRanges, setBufferedRanges] = useState<TimeRange[]>([])
+  const [playbackRate, setPlaybackRate] = useState(1)
+  const [chromeVisible, setChromeVisible] = useState(true)
   const videoRef = useRef<HTMLVideoElement | null>(null)
+  const playerRef = useRef<HTMLDivElement | null>(null)
+  const hideTimer = useRef<number | null>(null)
   const playingRef = useRef<WatchItem | null>(null)
   const resumeRef = useRef(0)
   const progressTimer = useRef<number | null>(null)
@@ -159,6 +176,25 @@ export default function Watch({ identity }: Props) {
 
   useEffect(() => stopProgressTimer, [stopProgressTimer])
 
+  const clearHideTimer = useCallback(() => {
+    if (hideTimer.current !== null) {
+      window.clearTimeout(hideTimer.current)
+      hideTimer.current = null
+    }
+  }, [])
+
+  // Show chrome; re-arm the ~3s auto-hide only while actually playing.
+  const pokeChrome = useCallback(() => {
+    setChromeVisible(true)
+    clearHideTimer()
+    hideTimer.current = window.setTimeout(() => {
+      const v = videoRef.current
+      if (v && !v.paused && !v.ended) setChromeVisible(false)
+    }, 3000)
+  }, [clearHideTimer])
+
+  useEffect(() => clearHideTimer, [clearHideTimer])
+
   const play = async (item: WatchItem) => {
     setPlayErr('')
     setProgressErr('')
@@ -168,6 +204,12 @@ export default function Watch({ identity }: Props) {
       resumeRef.current = saved && !saved.watched ? saved.position_seconds : 0
       playingRef.current = item
       setPlaying(item)
+      setIsPaused(true)
+      setCurrentTime(0)
+      setDuration(0)
+      setBufferedRanges([])
+      setPlaybackRate(1)
+      setChromeVisible(true)
       setStreamUrl(blobStreamUrl(item.media_blob_id, stream_token))
     } catch (e) {
       setPlayErr(fail('Failed to start playback', e))
@@ -181,6 +223,9 @@ export default function Watch({ identity }: Props) {
     if (resumeRef.current > 0 && resumeRef.current < (video.duration || Infinity)) {
       video.currentTime = resumeRef.current
     }
+    video.playbackRate = playbackRate
+    setDuration(video.duration || 0)
+    setCurrentTime(video.currentTime || 0)
     stopProgressTimer()
     progressTimer.current = window.setInterval(() => {
       const v = videoRef.current
@@ -192,15 +237,87 @@ export default function Watch({ identity }: Props) {
   const onPauseOrEnded = () => {
     const video = videoRef.current
     const item = playingRef.current
+    setIsPaused(true)
+    setChromeVisible(true)
+    clearHideTimer()
+    if (video) {
+      setCurrentTime(video.currentTime || 0)
+      setDuration(video.duration || 0)
+    }
     if (video && item) void submitProgress(item, video.currentTime, video.duration)
     if (video?.ended) stopProgressTimer()
   }
 
   const closePlayer = () => {
     stopProgressTimer()
+    clearHideTimer()
     playingRef.current = null
     setPlaying(null)
     setStreamUrl('')
+    setIsPaused(true)
+    setCurrentTime(0)
+    setDuration(0)
+    setBufferedRanges([])
+    setPlaybackRate(1)
+    setChromeVisible(true)
+  }
+
+  const syncFromVideo = () => {
+    const video = videoRef.current
+    if (!video) return
+    setCurrentTime(video.currentTime || 0)
+    setDuration(video.duration || 0)
+    const ranges: TimeRange[] = []
+    for (let i = 0; i < video.buffered.length; i++) {
+      ranges.push({ start: video.buffered.start(i), end: video.buffered.end(i) })
+    }
+    setBufferedRanges(ranges)
+  }
+
+  const togglePlay = () => {
+    const video = videoRef.current
+    if (!video) return
+    if (video.paused || video.ended) void video.play()
+    else video.pause()
+  }
+
+  const skipBy = (delta: number) => {
+    const video = videoRef.current
+    if (!video) return
+    video.currentTime = clampSeekTime(video.currentTime || 0, delta, video.duration || 0)
+    setCurrentTime(video.currentTime)
+    pokeChrome()
+  }
+
+  const onSeek = (value: number) => {
+    const video = videoRef.current
+    if (!video) return
+    video.currentTime = value
+    setCurrentTime(value)
+    pokeChrome()
+  }
+
+  const onRateChange = (rate: number) => {
+    setPlaybackRate(rate)
+    if (videoRef.current) videoRef.current.playbackRate = rate
+    pokeChrome()
+  }
+
+  const toggleFullscreen = () => {
+    const wrapper = playerRef.current
+    if (!wrapper) return
+    if (document.fullscreenElement) void document.exitFullscreen()
+    else void wrapper.requestFullscreen()
+    pokeChrome()
+  }
+
+  // Space toggles only when the wrapper itself (or the video) has focus,
+  // so it never fights page inputs, buttons, or the speed select.
+  const onPlayerKeyDown = (e: React.KeyboardEvent<HTMLDivElement>) => {
+    if (e.key !== ' ' && e.code !== 'Space') return
+    if (e.target !== e.currentTarget && e.target !== videoRef.current) return
+    e.preventDefault()
+    togglePlay()
   }
 
   const removeMovie = async (item: WatchItem) => {
@@ -362,19 +479,91 @@ export default function Watch({ identity }: Props) {
       )}
       {playing && (
         <div className="card">
-          <h2>{playing.title}</h2>
-          <video
-            ref={videoRef}
-            className="watch-video"
-            controls
-            autoPlay
-            src={streamUrl}
-            onLoadedMetadata={onLoadedMetadata}
-            onPause={onPauseOrEnded}
-            onEnded={onPauseOrEnded}
-          />
-          <div className="row" style={{ marginTop: 8 }}>
-            <button className="secondary" onClick={closePlayer}>Close player</button>
+          <div
+            ref={playerRef}
+            className={`watch-player${chromeVisible || isPaused ? '' : ' watch-player-chrome-hidden'}`}
+            tabIndex={0}
+            onMouseMove={pokeChrome}
+            onKeyDown={onPlayerKeyDown}
+          >
+            <video
+              ref={videoRef}
+              className="watch-video"
+              autoPlay
+              src={streamUrl}
+              onLoadedMetadata={onLoadedMetadata}
+              onPause={onPauseOrEnded}
+              onEnded={onPauseOrEnded}
+              onPlay={() => { setIsPaused(false); pokeChrome() }}
+              onTimeUpdate={syncFromVideo}
+              onProgress={syncFromVideo}
+              onDurationChange={syncFromVideo}
+              onClick={togglePlay}
+            />
+            <div className="watch-player-top">
+              <span className="watch-player-title">{playing.title}</span>
+              <button
+                type="button"
+                className="watch-player-btn"
+                aria-label="Close player"
+                onClick={closePlayer}
+              >
+                ✕
+              </button>
+            </div>
+            <div className="watch-player-bottom">
+              <div className="watch-player-seekrow">
+                <span className="watch-player-time">{formatClock(currentTime)}</span>
+                <div className="watch-player-track">
+                  <div
+                    className="watch-player-buffered"
+                    style={{ width: `${bufferedFraction(bufferedRanges, currentTime, duration) * 100}%` }}
+                  />
+                  <div
+                    className="watch-player-fill"
+                    style={{ width: `${playedFraction(currentTime, duration) * 100}%` }}
+                  />
+                  <input
+                    type="range"
+                    className="watch-player-seek"
+                    aria-label="Seek"
+                    min={0}
+                    max={duration || 0}
+                    step={0.1}
+                    value={Math.min(currentTime, duration || 0)}
+                    onChange={(e) => onSeek(Number(e.target.value))}
+                  />
+                </div>
+                <span className="watch-player-time">{formatRemaining(Math.max(0, (duration || 0) - currentTime))}</span>
+              </div>
+              <div className="watch-player-transport">
+                <button type="button" className="watch-player-btn" aria-label="Skip back 10 seconds" onClick={() => skipBy(-10)}>
+                  ↺ 10
+                </button>
+                <button type="button" className="watch-player-btn" aria-label={isPaused ? 'Play' : 'Pause'} onClick={togglePlay}>
+                  {isPaused ? '▶' : '❚❚'}
+                </button>
+                <button type="button" className="watch-player-btn" aria-label="Skip forward 30 seconds" onClick={() => skipBy(30)}>
+                  30 ↻
+                </button>
+                <span className="watch-player-spacer" />
+                <label className="watch-player-speed">
+                  Speed
+                  <select
+                    aria-label="Playback speed"
+                    value={playbackRate}
+                    onChange={(e) => onRateChange(Number(e.target.value))}
+                  >
+                    {PLAYBACK_RATES.map((rate) => (
+                      <option key={rate} value={rate}>{rate}×</option>
+                    ))}
+                  </select>
+                </label>
+                <button type="button" className="watch-player-btn" aria-label="Fullscreen" onClick={toggleFullscreen}>
+                  ⛶
+                </button>
+              </div>
+            </div>
           </div>
           {progressErr && <p className="status-line status-bad">{progressErr}</p>}
         </div>
