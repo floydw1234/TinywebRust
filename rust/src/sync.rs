@@ -721,6 +721,10 @@ fn roster_user_json(u: &crate::store::RosterUserRow) -> serde_json::Value {
         obj["fledgling_sponsor_member_pubkey"] = serde_json::json!(hex_encode(&sponsor));
     }
     obj["role"] = serde_json::json!(u.role.as_str());
+    // P2 seam: neighborhood projection must include only
+    // `resident` rows; `helper` rows replicate inside the
+    // household roster but never create a neighborhood presence.
+    obj["membership_kind"] = serde_json::json!(u.membership_kind.as_str());
     obj
 }
 
@@ -938,6 +942,12 @@ fn parse_roster_users(value: &serde_json::Value) -> Option<Vec<crate::store::Ros
             .get("removed_by")
             .and_then(|v| v.as_str())
             .and_then(hex_decode_32);
+        // Absent on pre-P3 peers: fails to resident (never helper).
+        let membership_kind = entry
+            .get("membership_kind")
+            .and_then(|v| v.as_str())
+            .and_then(crate::store::MembershipKind::from_db)
+            .unwrap_or_default();
         out.push(crate::store::RosterUserRow {
             pubkey: entry.get("pubkey")?.as_str().and_then(hex_decode_32)?,
             username: entry.get("username")?.as_str()?.to_string(),
@@ -947,6 +957,7 @@ fn parse_roster_users(value: &serde_json::Value) -> Option<Vec<crate::store::Ros
             is_fledgling,
             fledgling_sponsor_member_pubkey: fledgling_sponsor,
             role,
+            membership_kind,
             removed_at,
             removed_by,
         });
@@ -2958,6 +2969,45 @@ mod tests {
         let snapshot = roster_snapshot_response_json(&store, &rogue_pk, &rogue, 1_700_000_000)
             .unwrap();
         assert!(apply_peer_roster_snapshot(&store, &snapshot).is_err());
+    }
+
+    #[test]
+    fn roster_snapshot_carries_helper_membership_kind() {
+        let node = SigningKey::from_bytes(&[0xC3; 32]);
+        let node_pk = node.verifying_key().to_bytes();
+        let source = test_store();
+        let (helper, now) = enroll_member(&source, "Helper");
+        let helper_pk = helper.member_public_key().unwrap();
+        source
+            .member_membership_kind_set(&helper_pk, crate::store::MembershipKind::Helper, now)
+            .unwrap();
+        let snapshot = roster_snapshot_response_json(&source, &node_pk, &node, now_unix()).unwrap();
+        let user = snapshot["users"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|u| u["pubkey"] == hex_encode(&helper_pk))
+            .expect("helper in roster");
+        assert_eq!(user["membership_kind"], "helper");
+        // A fresh peer applying the snapshot learns the helper kind
+        // (household replication; neighborhood stays resident-only).
+        let peer = test_store();
+        wire_paired_peer(&peer, "box-a", &node_pk);
+        apply_peer_roster_snapshot(&peer, &snapshot).unwrap();
+        assert_eq!(
+            peer.member_kind_get(&helper_pk).unwrap(),
+            crate::store::MembershipKind::Helper
+        );
+        assert!(peer.member_is_admin(&helper_pk).unwrap());
+        // A pre-P3 snapshot without the field parses as resident.
+        let mut legacy = snapshot.clone();
+        for u in legacy["users"].as_array_mut().unwrap() {
+            u.as_object_mut().unwrap().remove("membership_kind");
+        }
+        let parsed = parse_roster_users(legacy.get("users").unwrap()).unwrap();
+        assert!(parsed
+            .iter()
+            .all(|u| u.membership_kind == crate::store::MembershipKind::Resident));
     }
 
     #[test]

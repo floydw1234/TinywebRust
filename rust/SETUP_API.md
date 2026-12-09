@@ -661,6 +661,66 @@ The approval digest is versioned by the optional
   `POST /family/roles`. Any other `approval_version` value is
   HTTP 400 `invalid approval_version`.
 
+- **v3** (`"approval_version": 3`): helper membership (P3). The body
+  carries `role` as in v2 plus `membership_kind` (`"resident"` or
+  `"helper"`; absent means `"resident"`). A `helper` has admin
+  powers in the house (setup, utility room, letting people in)
+  but no bedroom or room, is not listed as living there, and is
+  excluded from resident rosters, room and location listings, and
+  monitoring targets. `membership_kind: "helper"` with
+  `role: "fledgling"` is HTTP 400 (`helper members cannot be
+  fledglings`). Helper standing requires v3: the same request at
+  v1/v2 is HTTP 400 `Helper enrollment requires approval_version 3`,
+  never a silent downgrade to resident. Invalid kind values are
+  HTTP 400 `invalid membership_kind`. The signature is over:
+
+  ```
+  SHA256(
+    "TWENROLLAPPROVE3\0"        (17 bytes: ASCII TWENROLLAPPROVE3 + 0x00)
+    || member_pubkey             (32 bytes)
+    || device_pubkey             (32 bytes)
+    || cert_hash                 (32 bytes)
+    || timestamp                 (8 bytes, u64 little-endian)
+    || role_byte                 (1 byte, as v2)
+    || sponsor_or_zero           (32 bytes, as v2)
+    || kind_byte                 (1 byte: 0 = resident, 1 = helper)
+  )
+  ```
+
+  On success the response adds `"role"` and `"membership_kind"` to
+  the usual approval fields. Helpers can themselves approve
+  enrollments and change roles, exactly as a `super_user` can. One
+  person has one household presence: a helper in a second house is
+  not a resident in the first house by virtue of that helper
+  membership.
+
+Wire and record shapes that carry the kind (for app display, P4):
+
+- `users.membership_kind` (`TEXT NOT NULL DEFAULT 'resident'`,
+  values `resident` or `helper`) on the membership record, next to
+  `users.role`.
+- `POST /enroll/approve` v3 body and success response carry
+  `membership_kind`, as above.
+- `GET /family/roles` returns `members[]` with
+  `{member_pubkey, role, membership_kind}` for every active
+  member (helpers included and marked), and `residents[]` with the
+  same shape but helpers excluded.
+- `POST /family/roles` accepts an optional `membership_kind` in
+  the same body as `role`; only the founder may change it.
+- `GET /users` (the resident list) excludes helpers.
+- Household roster sync (`GET /sync/roster`, `users[]`) carries
+  `membership_kind` on each user row; pre-P3 snapshots without the
+  field parse as `resident`. Helpers replicate inside the
+  household roster so every box agrees on their admin standing,
+  but a neighborhood projection must include only `resident` rows:
+  helper memberships never propagate to a neighborhood and never
+  create a second presence of the same person (P2 seam).
+- `PUT /family/visibility` and every `GET /monitoring/*` endpoint
+  refuse a helper target with HTTP 403 (`Helper members cannot be
+  monitoring targets`), logged on the node. Helpers are never
+  scanned as monitored kids.
+- `GET /locations` never returns a helper's location.
+
 where `member_pubkey`/`device_pubkey` are the **joining** member and
 device keys, and `cert_hash` is the SHA-256 of the joining device's
 serialized certificate as defined above. The server takes all three
@@ -751,7 +811,9 @@ Errors (all `{"error": ...}`):
 | 403 | `Approver device revoked` | Approver device revoked. |
 | 403 | `Approver device not trusted` | Approver device not currently trusted. |
 | 403 | `Only the founder may enroll a super_user` | A v2 approval signing `role: "super_user"` by an approver who is an admin but not the founder. |
-| 400 | `invalid approval_version` | `approval_version` is present but not `1` or `2`. |
+| 400 | `invalid approval_version` | `approval_version` is present but not `1`, `2`, or `3`. |
+| 400 | `Helper enrollment requires approval_version 3` | `membership_kind: "helper"` at v1/v2. |
+| 400 | `invalid membership_kind` | Unknown `membership_kind` value. |
 | 400 | `invalid role` | A v2 approval carries an unknown `role` value. |
 | 401 | `Invalid approval signature` | Signature does not verify (for v2, including a body `role`/sponsor that differs from what was signed). |
 | 400 | `Missing presence proof` | Neither `presence_nonce` nor `presence_signature` is present. |

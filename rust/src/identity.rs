@@ -381,6 +381,74 @@ pub fn enrollment_approval_digest_v2(
     hasher.finalize().into()
 }
 
+/// Domain separator for the v3 enrollment-approval signing digest.
+pub const ENROLL_APPROVAL_DOMAIN_V3: &[u8] = b"TWENROLLAPPROVE3\0";
+/// Membership-kind byte for `resident` in the v3 approval digest.
+pub const ENROLL_KIND_BYTE_RESIDENT: u8 = 0;
+/// Membership-kind byte for `helper` in the v3 approval digest.
+pub const ENROLL_KIND_BYTE_HELPER: u8 = 1;
+
+/// Signing digest for a v3 enrollment approval: the v2 layout
+/// plus `kind_byte (1)` after `sponsor_or_zero`. Binds the helper
+/// grant so a relay cannot flip residency after signing.
+#[allow(clippy::too_many_arguments)]
+pub fn enrollment_approval_digest_v3(
+    member_pubkey: &[u8; SIGN_PUBKEY_SIZE],
+    device_pubkey: &[u8; SIGN_PUBKEY_SIZE],
+    cert_hash: &[u8; 32],
+    timestamp: u64,
+    role_byte: u8,
+    sponsor_or_zero: &[u8; 32],
+    kind_byte: u8,
+) -> [u8; 32] {
+    let mut hasher = Sha256::new();
+    hasher.update(ENROLL_APPROVAL_DOMAIN_V3);
+    hasher.update(member_pubkey);
+    hasher.update(device_pubkey);
+    hasher.update(cert_hash);
+    hasher.update(timestamp.to_le_bytes());
+    hasher.update([role_byte]);
+    hasher.update(sponsor_or_zero);
+    hasher.update([kind_byte]);
+    hasher.finalize().into()
+}
+
+/// Verify a v3 enrollment approval. Every rejection is logged.
+#[allow(clippy::too_many_arguments)]
+pub fn verify_enrollment_approval_v3(
+    signer_pubkey: &[u8; SIGN_PUBKEY_SIZE],
+    member_pubkey: &[u8; SIGN_PUBKEY_SIZE],
+    device_pubkey: &[u8; SIGN_PUBKEY_SIZE],
+    cert_hash: &[u8; 32],
+    timestamp: u64,
+    role_byte: u8,
+    sponsor_or_zero: &[u8; 32],
+    kind_byte: u8,
+    signature: &[u8],
+) -> Result<()> {
+    let digest = enrollment_approval_digest_v3(
+        member_pubkey,
+        device_pubkey,
+        cert_hash,
+        timestamp,
+        role_byte,
+        sponsor_or_zero,
+        kind_byte,
+    );
+    match verify_signature(signer_pubkey, &digest, signature) {
+        Ok(()) => Ok(()),
+        Err(e) => {
+            eprintln!(
+                "identity: rejected v3 enrollment approval signer={} member={} device={} role_byte={role_byte} kind_byte={kind_byte}: {e}",
+                hex(signer_pubkey),
+                hex(member_pubkey),
+                hex(device_pubkey)
+            );
+            Err(e)
+        }
+    }
+}
+
 /// Domain separator for the backup-key registration digest.
 pub const BACKUP_REGISTRATION_DOMAIN: &[u8] = b"TWBACKUPREG\0";
 /// Domain separator for the backup device-blessing digest.
@@ -1006,6 +1074,63 @@ mod tests {
             NOW,
             ENROLL_ROLE_BYTE_SUPER_USER,
             &zero,
+            &signature,
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn enrollment_approval_v3_binds_membership_kind() {
+        use ed25519_dalek::Signer;
+        let signing = SigningKey::from_bytes(&[7u8; 32]);
+        let signer_pk = signing.verifying_key().to_bytes();
+        let member_pk = [0x11u8; 32];
+        let device_pk = [0x22u8; 32];
+        let cert_hash = [0x33u8; 32];
+        let digest = enrollment_approval_digest_v3(
+            &member_pk,
+            &device_pk,
+            &cert_hash,
+            NOW,
+            ENROLL_ROLE_BYTE_USER,
+            &[0u8; 32],
+            ENROLL_KIND_BYTE_HELPER,
+        );
+        // Known answer from the documented layout.
+        let mut hasher = Sha256::new();
+        hasher.update(b"TWENROLLAPPROVE3\0");
+        hasher.update(member_pk);
+        hasher.update(device_pk);
+        hasher.update(cert_hash);
+        hasher.update(NOW.to_le_bytes());
+        hasher.update([ENROLL_ROLE_BYTE_USER]);
+        hasher.update([0u8; 32]);
+        hasher.update([ENROLL_KIND_BYTE_HELPER]);
+        let expected: [u8; 32] = hasher.finalize().into();
+        assert_eq!(digest, expected);
+        let signature = signing.sign(&digest).to_bytes();
+        verify_enrollment_approval_v3(
+            &signer_pk,
+            &member_pk,
+            &device_pk,
+            &cert_hash,
+            NOW,
+            ENROLL_ROLE_BYTE_USER,
+            &[0u8; 32],
+            ENROLL_KIND_BYTE_HELPER,
+            &signature,
+        )
+        .expect("v3 helper approval verifies");
+        // Same signature presented as resident fails: kind is bound.
+        assert!(verify_enrollment_approval_v3(
+            &signer_pk,
+            &member_pk,
+            &device_pk,
+            &cert_hash,
+            NOW,
+            ENROLL_ROLE_BYTE_USER,
+            &[0u8; 32],
+            ENROLL_KIND_BYTE_RESIDENT,
             &signature,
         )
         .is_err());
