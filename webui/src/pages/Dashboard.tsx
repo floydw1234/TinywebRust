@@ -780,6 +780,8 @@ export default function Dashboard({ identity, onIdentityChanged, rawCalls }: Pro
                   {shortHex(m.member_pubkey)}
                 </span>
                 {isSelf ? ' (you)' : ''} · role: <strong>{m.role}</strong>
+                {m.remote_added ? ' · remote-added (until an in-person presence handshake)' : ''}
+                {!m.remote_added && m.remote_cleared_at ? ` · remote mark cleared ${new Date(m.remote_cleared_at * 1000).toLocaleString()}` : ''}
                 {m.role === 'fledgling' &&
                   ` · sponsor: ${
                     m.fledgling_sponsor_member_pubkey

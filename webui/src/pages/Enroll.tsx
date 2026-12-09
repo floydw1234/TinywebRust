@@ -4,9 +4,14 @@ import {
   getBaseUrl,
   getEnrollPending,
   getFamilyRoles,
+  getRemoteAdd,
+  getRemoteInvite,
+  putRemoteAdd,
   type EnrollPendingEntry,
   type FamilyRoleMember,
+  type RemoteInvite,
 } from '../api'
+import { parseRemoteInvitePayload, type RemoteRole } from '../utils/remote'
 import { getActiveFamilyId, recordFamilyBase } from '../utils/families'
 import {
   approverMemberPubkey,
@@ -15,7 +20,9 @@ import {
   createEnrollmentIdentity,
   getEnrollmentMeta,
   resetEnrollment,
+  issueRemoteInviteFor,
   submitEnrollmentApproval,
+  submitRemoteEnrollmentApproval,
   type EnrollApprovalRole,
   type EnrollmentMeta,
 } from '../utils/enrollment'
@@ -64,6 +71,109 @@ function defaultEntryState(sponsor: string): ApproverEntryState {
     error: '',
     note: '',
   }
+}
+
+/**
+ * Founder view for remote introduction: the remote-add switch, issuing
+ * a single-use founder-signed invite (the payload below is handed to
+ * the joiner out of band), the outstanding invite, and the daily cap.
+ * Every node refusal is shown verbatim.
+ */
+function FounderRemotePanel() {
+  const [enabled, setEnabled] = useState<boolean | null>(null)
+  const [outstanding, setOutstanding] = useState<RemoteInvite | null>(null)
+  const [usedToday, setUsedToday] = useState(0)
+  const [joiner, setJoiner] = useState('')
+  const [role, setRole] = useState<RemoteRole>('user')
+  const [payload, setPayload] = useState('')
+  const [busy, setBusy] = useState(false)
+  const [error, setError] = useState('')
+  const [note, setNote] = useState('')
+
+  const load = async () => {
+    try {
+      const [sw, inv] = await Promise.all([getRemoteAdd(), getRemoteInvite()])
+      setEnabled(sw.enabled)
+      setOutstanding(inv.invite)
+      setUsedToday(inv.remote_used_last_24h)
+    } catch (e) {
+      setError(errText(e))
+    }
+  }
+  useEffect(() => { void load() }, [])
+
+  const toggle = async () => {
+    setBusy(true); setError(''); setNote('')
+    try {
+      const next = !(enabled ?? false)
+      const sw = await putRemoteAdd(next)
+      setEnabled(sw.enabled)
+      setNote(`Remote add is now ${sw.enabled ? 'ON' : 'OFF'} (set by ${shortHex(sw.set_by || '')}).`)
+      await load()
+    } catch (e) { setError(errText(e)) } finally { setBusy(false) }
+  }
+
+  const issue = async () => {
+    setBusy(true); setError(''); setNote('')
+    try {
+      const invite = await issueRemoteInviteFor({
+        joinerMemberPubkey: joiner.trim().toLowerCase(),
+        role,
+        membershipKind: 'resident',
+      })
+      setPayload(JSON.stringify(invite, null, 2))
+      setNote('Invite issued — hand this payload to the joiner. It is single-use and expires in about 15 minutes.')
+      await load()
+    } catch (e) { setError(errText(e)) } finally { setBusy(false) }
+  }
+
+  return (
+    <div className="card">
+      <h2>Remote introduction (founder)</h2>
+      <p className="status-line">
+        Remote enrollment is refused while the switch is OFF. An invite is founder-signed,
+        single-use, bound to one joiner key, role, sponsor and household, and expires in
+        about 15 minutes. At most 1 outstanding invite and 3 remote enrollments per day.
+      </p>
+      <p className="status-line">
+        Switch: <strong>{enabled === null ? '…' : enabled ? 'ON' : 'OFF'}</strong>
+        {' · '}Remote enrollments in the last 24h: {usedToday}/3
+        <button className="secondary" onClick={() => void toggle()} disabled={busy || enabled === null} style={{ marginLeft: 8 }}>
+          {enabled ? 'Turn OFF' : 'Turn ON'}
+        </button>
+        <button className="secondary" onClick={() => void load()} disabled={busy} style={{ marginLeft: 8 }}>Refresh</button>
+      </p>
+      {outstanding ? (
+        <p className="status-line">
+          Outstanding invite: <span className="mono">{outstanding.invite_id}</span> for joiner{' '}
+          <span className="mono" title={outstanding.joiner_member_pubkey}>{shortHex(outstanding.joiner_member_pubkey)}</span>
+          {' · '}role {outstanding.role}{' · '}expires {new Date(outstanding.expires_at * 1000).toLocaleString()}
+        </p>
+      ) : (
+        <p className="status-line">No outstanding invite.</p>
+      )}
+      <label className="field">Joiner member pubkey (hex, from the joiner)</label>
+      <div className="row">
+        <input type="text" value={joiner} onChange={(e) => setJoiner(e.target.value)} style={{ width: 420 }} placeholder="64 hex chars" />
+        <select value={role} onChange={(e) => setRole(e.target.value as RemoteRole)}>
+          <option value="user">user</option>
+          <option value="super_user">super user</option>
+          <option value="fledgling">fledgling</option>
+        </select>
+        <button onClick={() => void issue()} disabled={busy || !/^[0-9a-f]{64}$/.test(joiner.trim().toLowerCase())}>
+          Issue invite
+        </button>
+      </div>
+      {payload && (
+        <div>
+          <label className="field">Invite payload — hand this to the joiner</label>
+          <textarea readOnly value={payload} rows={10} style={{ width: '100%' }} />
+        </div>
+      )}
+      {error && <p className="status-line status-bad">{error}</p>}
+      {note && <p className="status-line status-ok">{note}</p>}
+    </div>
+  )
 }
 
 /**
@@ -154,6 +264,25 @@ function ApproverPanel() {
           'Show the nonce to the joiner — their device key signs TWPRESENCE(nonce, code_hash, your device pubkey). Paste the signature below, then Approve.',
         ],
       })
+    } catch (e) {
+      patchEntry(entry.code_hash, { busy: false, error: errText(e) })
+    }
+  }
+
+  const doRemoteApprove = async (entry: EnrollPendingEntry) => {
+    const state = entries[entry.code_hash] || defaultEntryState(selfPubkey)
+    patchEntry(entry.code_hash, { busy: true, error: '', note: '' })
+    try {
+      const result = await submitRemoteEnrollmentApproval({
+        pending: entry,
+        role: state.role,
+        sponsorMemberPubkey: state.sponsor || selfPubkey || undefined,
+      })
+      patchEntry(entry.code_hash, {
+        busy: false,
+        note: `Remote-approved — ${entry.display_name} is now enrolled (remote-added) as ${result.role || state.role}.`,
+      })
+      await loadPending()
     } catch (e) {
       patchEntry(entry.code_hash, { busy: false, error: errText(e) })
     }
@@ -253,7 +382,16 @@ function ApproverPanel() {
                 ? 'Expired'
                 : `Expires ${new Date(entry.expires_at * 1000).toLocaleString()}`}
               {entry.is_fledgling ? ' · joiner asked for fledgling' : ''}
+              {entry.remote ? ` · remote invite ${entry.remote_invite_id || ''}` : ''}
             </p>
+            {entry.remote && (
+              <div className="row" style={{ marginTop: 8 }}>
+                <span className="status-line">Remote-added enrollment — no presence proof needed:</span>
+                <button onClick={() => void doRemoteApprove(entry)} disabled={state.busy}>
+                  {state.busy ? 'Working…' : 'Approve remotely'}
+                </button>
+              </div>
+            )}
             <label className="field">Role</label>
             <div className="row">
               <select
@@ -349,6 +487,7 @@ export default function Enroll({ onIdentityChanged }: Props) {
   const [error, setError] = useState('')
   const [note, setNote] = useState('')
   const [nowSec, setNowSec] = useState(() => Math.floor(Date.now() / 1000))
+  const [inviteText, setInviteText] = useState('')
 
   const refresh = () => setMeta(getEnrollmentMeta())
   const pending = meta?.phase === 'pending' && !!meta.code
@@ -414,6 +553,35 @@ export default function Enroll({ onIdentityChanged }: Props) {
     } catch (e) {
       console.error('Create/begin enrollment failed:', e)
       setError(`Could not start enrollment: ${errText(e)}`)
+      refresh()
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  const doRedeemInvite = async () => {
+    setBusy(true)
+    setError('')
+    setNote('')
+    try {
+      const invite = parseRemoteInvitePayload(inviteText)
+      const current = getEnrollmentMeta()
+      if (!current) {
+        setError('Create an identity first, share its member pubkey with the founder, then redeem the invite they issue for that key.')
+        return
+      }
+      if (invite.joiner_member_pubkey.toLowerCase() !== current.memberPubkey.toLowerCase()) {
+        setError('This invite is for a different joiner key than this browser’s enrollment identity.')
+        return
+      }
+      const res = await beginEnrollment(invite.invite_id)
+      setNote(
+        `Remote invite redeemed — pairing opened until ${new Date(res.expires_at * 1000).toLocaleTimeString()}. The founder approves remotely; this page waits below.`,
+      )
+      refresh()
+    } catch (e) {
+      console.error('Redeem invite failed:', e)
+      setError(`Could not redeem invite: ${errText(e)}`)
       refresh()
     } finally {
       setBusy(false)
@@ -569,9 +737,31 @@ export default function Enroll({ onIdentityChanged }: Props) {
           </div>
         )}
 
+        <div style={{ borderTop: '1px solid #ddd', paddingTop: 10, marginTop: 10 }}>
+          <label className="field">Remote invite payload (from the founder)</label>
+          <textarea
+            value={inviteText}
+            onChange={(e) => setInviteText(e.target.value)}
+            rows={6}
+            style={{ width: '100%' }}
+            placeholder="Paste the founder's invite JSON here"
+          />
+          <div className="row" style={{ marginTop: 8 }}>
+            <button onClick={doRedeemInvite} disabled={busy || !inviteText.trim()}>
+              {busy ? 'Working…' : 'Redeem invite & begin enrollment'}
+            </button>
+          </div>
+          <p className="status-line">
+            Redeeming completes the normal enrollment with the invite instead of a Bluetooth
+            presence proof; the founder then approves remotely and this page lands on the
+            waiting screen above.
+          </p>
+        </div>
+
         {error && <p className="status-line status-bad">{error}</p>}
         {note && <p className="status-line">{note}</p>}
       </div>
+      <FounderRemotePanel />
       <ApproverPanel />
     </div>
   )

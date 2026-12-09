@@ -371,6 +371,8 @@ export interface EnrollBeginRequest {
   device_pubkey: string
   display_name: string
   device_cert: string // hex of the serialized DeviceCertificate protobuf
+  /** Founder-signed remote invite id (32 hex) for a remote join. */
+  remote_invite_id?: string
 }
 
 export interface EnrollBeginResult {
@@ -420,6 +422,8 @@ export interface EnrollPendingEntry {
   code_hash: string // hex, stored pairing-code hash (the enrollment's canonical id)
   expires_at: number // unix seconds
   invite_id?: string
+  remote_invite_id?: string
+  remote?: boolean
   is_fledgling?: boolean
   fledgling_sponsor_member_pubkey?: string // hex
 }
@@ -488,9 +492,11 @@ export interface EnrollApproveRequest {
   role: AssignableRole
   /** Required when role is `fledgling`; omitted otherwise. */
   fledgling_sponsor_member_pubkey?: string
-  presence_nonce: string // hex, 32 bytes, from POST /enroll/presence-challenge
+  presence_nonce?: string // hex, 32 bytes, from POST /enroll/presence-challenge
   /** Hex Ed25519 signature by the joiner's device key over the TWPRESENCE digest. */
-  presence_signature: string
+  presence_signature?: string
+  /** Founder-signed remote invite id; replaces the presence proof. */
+  remote_invite_id?: string
 }
 
 export interface EnrollApproveResult {
@@ -498,6 +504,10 @@ export interface EnrollApproveResult {
   member_pubkey: string
   device_pubkey: string
   approver: string
+  role?: string
+  membership_kind?: string
+  remote?: boolean
+  remote_added?: boolean
 }
 
 /** Raw POST /enroll/approve — status + body, never throws on HTTP errors. UNSIGNED at the transport layer: the approver's device-key signature and the joiner's presence signature in the body are the authorization (rust/src/api.rs `handle_enroll_approve`). */
@@ -513,6 +523,76 @@ export async function enrollApprove(body: EnrollApproveRequest): Promise<EnrollA
   const r = await enrollApproveRaw(body)
   throwIfError(r, 'Enrollment approve failed')
   return r.json as EnrollApproveResult
+}
+
+// ---- Remote introduction (founder-signed invites) ----
+
+export interface RemoteAddSetting {
+  enabled: boolean
+  set_by: string | null
+  updated_at: number
+}
+
+export async function getRemoteAdd(): Promise<RemoteAddSetting> {
+  const r = await rawFetch('GET', '/family/remote-add', { signed: true })
+  throwIfError(r, 'Failed to get remote-add switch')
+  return r.json as RemoteAddSetting
+}
+
+export async function putRemoteAdd(enabled: boolean): Promise<RemoteAddSetting> {
+  const r = await rawFetch('PUT', '/family/remote-add', {
+    signed: true,
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ enabled }),
+  })
+  throwIfError(r, 'Failed to set remote-add switch')
+  return r.json as RemoteAddSetting
+}
+
+export interface RemoteInvite {
+  invite_id: string
+  joiner_member_pubkey: string
+  role: string
+  sponsor: string
+  membership_kind: string
+  household_id: string
+  expires_at: number
+  created_at: number
+  signature: string
+  status: string
+  used_at: number | null
+}
+
+export interface RemoteInviteState {
+  invite: RemoteInvite | null
+  remote_add_enabled: boolean
+  remote_used_last_24h: number
+  remote_per_day_max: number
+  household_id: string
+}
+
+export async function getRemoteInvite(): Promise<RemoteInviteState> {
+  const r = await rawFetch('GET', '/enroll/remote-invite', { signed: true })
+  throwIfError(r, 'Failed to get remote invite')
+  return r.json as RemoteInviteState
+}
+
+export async function issueRemoteInvite(body: {
+  invite_id: string
+  joiner_member_pubkey: string
+  role: string
+  membership_kind: string
+  expires_at: number
+  signature: string
+  household_id: string
+}): Promise<RemoteInvite> {
+  const r = await rawFetch('POST', '/enroll/remote-invite', {
+    signed: true,
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(body),
+  })
+  throwIfError(r, 'Failed to issue remote invite')
+  return r.json as RemoteInvite
 }
 
 // ---- Message decryption helper ----
@@ -1024,6 +1104,9 @@ export interface FamilyRoleMember {
   membership_kind?: 'resident' | 'helper'
   /** Only present (hex or null) when role is `fledgling`. */
   fledgling_sponsor_member_pubkey?: string | null
+  /** True until an in-person presence handshake clears the mark. */
+  remote_added?: boolean
+  remote_cleared_at?: number | null
 }
 
 export interface FamilyRemovalResult {

@@ -120,7 +120,7 @@ export async function createEnrollmentIdentity(
  * same member/device on the node, so this is also the retry path
  * after an expiry.
  */
-export async function beginEnrollment(): Promise<EnrollBeginResult> {
+export async function beginEnrollment(remoteInviteId?: string): Promise<EnrollBeginResult> {
   const meta = getEnrollmentMeta()
   if (!meta) throw new Error('No enrollment identity yet — create one first.')
   await initEnrollmentStores()
@@ -144,6 +144,7 @@ export async function beginEnrollment(): Promise<EnrollBeginResult> {
     device_pubkey: meta.devicePubkey,
     display_name: meta.displayName,
     device_cert: toHex(built.bytes),
+    ...(remoteInviteId ? { remote_invite_id: remoteInviteId } : {}),
   })
   saveMeta({ ...meta, phase: 'pending', code: res.code, expiresAt: res.expires_at })
   return res
@@ -423,5 +424,102 @@ export async function submitEnrollmentApproval(
     ...(role === 'fledgling' ? { fledgling_sponsor_member_pubkey: args.sponsorMemberPubkey } : {}),
     presence_nonce: args.presenceNonce,
     presence_signature: args.presenceSignature,
+  })
+}
+
+// ---- Remote introduction ----
+
+import { getRemoteInvite, issueRemoteInvite, type RemoteInvite } from '../api'
+import {
+  newInviteId,
+  remoteInviteDigest,
+  REMOTE_INVITE_TTL_SECONDS,
+  type RemoteRole,
+} from './remote'
+
+/**
+ * Founder side: build, sign (founder member key) and issue a
+ * single-use remote invite for `joinerMemberPubkey`. Returns the
+ * stored invite; hand its JSON to the joiner out of band.
+ */
+export async function issueRemoteInviteFor(args: {
+  joinerMemberPubkey: string
+  role: RemoteRole
+  membershipKind?: 'resident' | 'helper'
+}): Promise<RemoteInvite> {
+  await sodium.ready
+  await initEnrollmentStores()
+  if (!enrollmentKeysLoaded()) {
+    throw new Error('Enrollment keys are not loaded in this browser, so the invite cannot be signed.')
+  }
+  const founderPubkey = memberStore.getPublicKeyHex()
+  const state = await getRemoteInvite()
+  const householdId = state.household_id
+  const inviteId = newInviteId()
+  const expiresAt = Math.floor(Date.now() / 1000) + REMOTE_INVITE_TTL_SECONDS
+  const kind = args.membershipKind || 'resident'
+  const digest = remoteInviteDigest({
+    inviteId,
+    joinerMemberPubkey: args.joinerMemberPubkey.toLowerCase(),
+    role: args.role,
+    sponsor: founderPubkey,
+    membershipKind: kind,
+    householdId,
+    expiresAt,
+  })
+  const signature = toHex(sodium.crypto_sign_detached(digest, memberStore._getPrivateKey()))
+  return issueRemoteInvite({
+    invite_id: inviteId,
+    joiner_member_pubkey: args.joinerMemberPubkey.toLowerCase(),
+    role: args.role,
+    membership_kind: kind,
+    expires_at: expiresAt,
+    signature,
+    household_id: householdId,
+  })
+}
+
+export interface SubmitRemoteApprovalArgs {
+  pending: Pick<EnrollPendingEntry, 'code_hash' | 'member_pubkey' | 'device_pubkey' | 'cert_hash' | 'remote_invite_id'>
+  role: EnrollApprovalRole
+  sponsorMemberPubkey?: string
+}
+
+/**
+ * Remote approval: the founder approves without a presence proof;
+ * the founder-signed invite attached to the pending enrollment is
+ * the authorization instead. The approver device key still signs
+ * the v2 approval digest.
+ */
+export async function submitRemoteEnrollmentApproval(
+  args: SubmitRemoteApprovalArgs,
+): Promise<EnrollApproveResult> {
+  await sodium.ready
+  const { pending, role } = args
+  if (!pending.remote_invite_id) throw new Error('This pending enrollment carries no remote invite.')
+  if (role === 'fledgling' && !args.sponsorMemberPubkey) {
+    throw new Error('fledgling approval requires a sponsor member')
+  }
+  const approver = await approverIdentity()
+  const timestamp = Math.floor(Date.now() / 1000)
+  const signature = signEnrollmentApprovalV2(
+    approver.deviceSecret,
+    fromHex(pending.member_pubkey),
+    fromHex(pending.device_pubkey),
+    fromHex(pending.cert_hash),
+    timestamp,
+    role,
+    args.sponsorMemberPubkey ? fromHex(args.sponsorMemberPubkey) : undefined,
+  )
+  return enrollApprove({
+    code_hash: pending.code_hash,
+    timestamp,
+    signature,
+    approver_member_pubkey: toHex(approver.memberPubkey),
+    approver_device_pubkey: toHex(approver.devicePubkey),
+    approval_version: 2,
+    role,
+    ...(role === 'fledgling' ? { fledgling_sponsor_member_pubkey: args.sponsorMemberPubkey } : {}),
+    remote_invite_id: pending.remote_invite_id,
   })
 }
