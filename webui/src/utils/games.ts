@@ -618,3 +618,454 @@ export function gamesForMember(
 export function isPlayersTurn(state: ConnectFourState, memberHex: string): boolean {
   return state.nextPlayer !== null && sameHex(state.nextPlayer, memberHex)
 }
+
+// ---- Yahtzee (game_kind "yahtzee") ----
+//
+// Wire encoding (version 1), documented here as the phone apps mirror it:
+// every move record payload starts with a version byte 0x01, then an
+// action byte. Payload sizes: roll = 8 bytes, score = 3 bytes, both far
+// under MAX_GAME_PAYLOAD_BYTES (262144); the server (rust/src/games.rs
+// in repo history) checks only the payload length, never its shape.
+//
+//   action 1 (roll):  [0x01, 1, holdMask, d1, d2, d3, d4, d5]
+//     holdMask bits 0..4 mark dice kept from the previous roll of this
+//     turn; the first roll of a turn must carry holdMask 0. Dice are the
+//     five values AFTER this roll, each 1..6; held positions must repeat
+//     the previous roll's values (the engine verifies, never generates).
+//   action 2 (score): [0x01, 2, categoryId]  (categoryId 0..12)
+//     Only the category is claimed; the score itself is always
+//     recomputed from the turn's final dice and the player's card.
+//
+// The engine is pure and deterministic: no Date.now()/Math.random().
+// Dice arrive in the records; replay validates each action and derives
+// turn, dice, scorecards, bonus chips and winner from the chain alone.
+
+export const YAHTZEE_GAME_KIND = 'yahtzee'
+export const YAHTZEE_VERSION = 1
+export const YAHTZEE_ACTION_ROLL = 1
+export const YAHTZEE_ACTION_SCORE = 2
+export const YAHTZEE_DICE = 5
+export const YAHTZEE_ROLLS_PER_TURN = 3
+export const YAHTZEE_CATEGORIES_PER_PLAYER = 13
+export const YAHTZEE_UPPER_BONUS_THRESHOLD = 63
+export const YAHTZEE_UPPER_BONUS_POINTS = 35
+export const YAHTZEE_BONUS_CHIP_POINTS = 100
+
+/** Category ids 0..12; upper ids 0..5 score the face id+1. */
+export const YAHTZEE_CATEGORY = {
+  Ones: 0,
+  Twos: 1,
+  Threes: 2,
+  Fours: 3,
+  Fives: 4,
+  Sixes: 5,
+  ThreeOfAKind: 6,
+  FourOfAKind: 7,
+  FullHouse: 8,
+  SmallStraight: 9,
+  LargeStraight: 10,
+  Yahtzee: 11,
+  Chance: 12,
+} as const
+
+export const YAHTZEE_CATEGORY_NAMES = [
+  'Ones',
+  'Twos',
+  'Threes',
+  'Fours',
+  'Fives',
+  'Sixes',
+  'Three of a Kind',
+  'Four of a Kind',
+  'Full House',
+  'Small Straight',
+  'Large Straight',
+  'Yahtzee',
+  'Chance',
+] as const
+
+const LOWER_CATEGORIES = [6, 7, 8, 9, 10, 12] // lower section minus Yahtzee itself
+
+export type YahtzeeScorecard = (number | null)[] // 13 slots, null = unused
+
+export function emptyYahtzeeScorecard(): YahtzeeScorecard {
+  return new Array(YAHTZEE_CATEGORIES_PER_PLAYER).fill(null)
+}
+
+function diceCounts(dice: number[]): number[] {
+  const counts = new Array(7).fill(0)
+  for (const d of dice) counts[d]++
+  return counts
+}
+
+export function isYahtzeeDice(dice: number[]): boolean {
+  return dice.length === YAHTZEE_DICE && dice.every((d) => d === dice[0])
+}
+
+function diceSum(dice: number[]): number {
+  return dice.reduce((a, b) => a + b, 0)
+}
+
+/** Normal (non-joker) score of `dice` in `category`. */
+function normalScore(dice: number[], category: number): number {
+  const counts = diceCounts(dice)
+  const sum = diceSum(dice)
+  if (category >= 0 && category <= 5) return counts[category + 1] * (category + 1)
+  switch (category) {
+    case YAHTZEE_CATEGORY.ThreeOfAKind:
+      return counts.some((c) => c >= 3) ? sum : 0
+    case YAHTZEE_CATEGORY.FourOfAKind:
+      return counts.some((c) => c >= 4) ? sum : 0
+    case YAHTZEE_CATEGORY.FullHouse: {
+      // Five of a kind is NOT a full house here; it counts only via joker.
+      const sorted = counts.filter((c) => c > 0).sort((a, b) => a - b)
+      return sorted.length === 2 && sorted[0] === 2 && sorted[1] === 3 ? 25 : 0
+    }
+    case YAHTZEE_CATEGORY.SmallStraight: {
+      const faces = new Set(dice)
+      const runs = [
+        [1, 2, 3, 4],
+        [2, 3, 4, 5],
+        [3, 4, 5, 6],
+      ]
+      return runs.some((run) => run.every((f) => faces.has(f))) ? 30 : 0
+    }
+    case YAHTZEE_CATEGORY.LargeStraight: {
+      const faces = [...new Set(dice)].sort((a, b) => a - b)
+      if (faces.length !== 5) return 0
+      return faces.every((f, i) => f === faces[0] + i) ? 40 : 0
+    }
+    case YAHTZEE_CATEGORY.Yahtzee:
+      return isYahtzeeDice(dice) ? 50 : 0
+    case YAHTZEE_CATEGORY.Chance:
+      return sum
+    default:
+      return 0
+  }
+}
+
+/**
+ * Categories a Yahtzee (five equal dice) may legally score into when the
+ * Yahtzee box already holds 50 (joker rule), or null when no joker
+ * constraint applies (not a Yahtzee, or Yahtzee box open / scratched).
+ */
+export function jokerAllowedCategories(dice: number[], card: YahtzeeScorecard): number[] | null {
+  if (!isYahtzeeDice(dice)) return null
+  if (card[YAHTZEE_CATEGORY.Yahtzee] !== 50) return null
+  const matchingUpper = dice[0] - 1
+  if (card[matchingUpper] === null) return [matchingUpper]
+  const openLower = LOWER_CATEGORIES.filter((c) => card[c] === null)
+  if (openLower.length > 0) return openLower
+  return [0, 1, 2, 3, 4, 5].filter((c) => card[c] === null)
+}
+
+/** Score `dice` in `category` against `card`, applying the joker rule. */
+export function scoreCategory(
+  dice: number[],
+  category: number,
+  card: YahtzeeScorecard = emptyYahtzeeScorecard(),
+): number {
+  if (isYahtzeeDice(dice) && card[YAHTZEE_CATEGORY.Yahtzee] === 50) {
+    const allowed = jokerAllowedCategories(dice, card) ?? []
+    if (category === dice[0] - 1) return 5 * dice[0]
+    if (LOWER_CATEGORIES.includes(category)) {
+      if (category === YAHTZEE_CATEGORY.FullHouse) return 25
+      if (category === YAHTZEE_CATEGORY.SmallStraight) return 30
+      if (category === YAHTZEE_CATEGORY.LargeStraight) return 40
+      return diceSum(dice)
+    }
+    // Remaining legal joker case: scratch 0 in an unused upper box when
+    // the matching upper and every lower box are already filled.
+    if (category >= 0 && category <= 5 && allowed.includes(category)) return 0
+  }
+  return normalScore(dice, category)
+}
+
+/** Whether scoring `dice` into `category` violates the joker MUST rule. */
+export function violatesJokerRule(
+  dice: number[],
+  category: number,
+  card: YahtzeeScorecard,
+): boolean {
+  const allowed = jokerAllowedCategories(dice, card)
+  return allowed !== null && !allowed.includes(category)
+}
+
+/** True when this score also earns a +100 bonus chip. */
+export function earnsBonusChip(dice: number[], card: YahtzeeScorecard): boolean {
+  return isYahtzeeDice(dice) && card[YAHTZEE_CATEGORY.Yahtzee] === 50
+}
+
+export function upperSubtotal(card: YahtzeeScorecard): number {
+  let total = 0
+  for (let c = 0; c <= 5; c++) total += card[c] ?? 0
+  return total
+}
+
+export function upperBonus(card: YahtzeeScorecard): number {
+  const filled = [0, 1, 2, 3, 4, 5].every((c) => card[c] !== null)
+  return filled && upperSubtotal(card) >= YAHTZEE_UPPER_BONUS_THRESHOLD
+    ? YAHTZEE_UPPER_BONUS_POINTS
+    : 0
+}
+
+export function lowerSubtotal(card: YahtzeeScorecard): number {
+  let total = 0
+  for (let c = 6; c <= 12; c++) total += card[c] ?? 0
+  return total
+}
+
+export interface YahtzeeTotals {
+  upper: number
+  upperBonus: number
+  lower: number
+  bonusChips: number
+  bonusPoints: number
+  grand: number
+}
+
+export function yahtzeeTotals(card: YahtzeeScorecard, bonusChips: number): YahtzeeTotals {
+  const upper = upperSubtotal(card)
+  const bonus = upperBonus(card)
+  const lower = lowerSubtotal(card)
+  const bonusPoints = bonusChips * YAHTZEE_BONUS_CHIP_POINTS
+  return {
+    upper,
+    upperBonus: bonus,
+    lower,
+    bonusChips,
+    bonusPoints,
+    grand: upper + bonus + lower + bonusPoints,
+  }
+}
+
+// ---- Yahtzee wire encoding ----
+
+export type YahtzeeMove =
+  | { action: 'roll'; dice: number[]; holdMask: number }
+  | { action: 'score'; category: number }
+
+export function encodeYahtzeeRoll(dice: number[], holdMask = 0): Uint8Array {
+  if (dice.length !== YAHTZEE_DICE || dice.some((d) => !Number.isInteger(d) || d < 1 || d > 6)) {
+    throw new Error(`invalid Yahtzee dice ${dice}`)
+  }
+  if (!Number.isInteger(holdMask) || holdMask < 0 || holdMask > 0b11111) {
+    throw new Error(`invalid Yahtzee hold mask ${holdMask}`)
+  }
+  return new Uint8Array([YAHTZEE_VERSION, YAHTZEE_ACTION_ROLL, holdMask, ...dice])
+}
+
+export function encodeYahtzeeScore(category: number): Uint8Array {
+  if (!Number.isInteger(category) || category < 0 || category > 12) {
+    throw new Error(`invalid Yahtzee category ${category}`)
+  }
+  return new Uint8Array([YAHTZEE_VERSION, YAHTZEE_ACTION_SCORE, category])
+}
+
+export function decodeYahtzeeMove(bytes: Uint8Array): YahtzeeMove | null {
+  if (bytes.length < 2 || bytes[0] !== YAHTZEE_VERSION) return null
+  if (bytes[1] === YAHTZEE_ACTION_ROLL) {
+    if (bytes.length !== 8) return null
+    const holdMask = bytes[2]
+    if (holdMask > 0b11111) return null
+    const dice = [...bytes.slice(3, 8)]
+    if (dice.some((d) => d < 1 || d > 6)) return null
+    return { action: 'roll', dice, holdMask }
+  }
+  if (bytes[1] === YAHTZEE_ACTION_SCORE) {
+    if (bytes.length !== 3) return null
+    const category = bytes[2]
+    return category <= 12 ? { action: 'score', category } : null
+  }
+  return null
+}
+
+// ---- Yahtzee fold: derive the full table state from a record chain ----
+
+export type YahtzeeStatus = 'no-setout' | 'playing' | 'finished' | 'resigned'
+
+export interface YahtzeeState {
+  gameId: string
+  gameKind: string
+  players: string[] // hex member pubkeys, seat order
+  records: GameRecordEntryLike[] // sorted by seq
+  chainLength: number
+  nextSeq: number
+  scorecards: YahtzeeScorecard[] // per seat
+  bonusChips: number[] // per seat
+  totals: YahtzeeTotals[] // per seat
+  scoresCompleted: number // score actions applied, all seats
+  currentSeat: number | null // seat to act; null when over
+  currentPlayer: string | null
+  rollsUsed: number // rolls taken in the current turn (0..3)
+  currentDice: number[] | null // dice after the latest roll this turn
+  status: YahtzeeStatus
+  resignedBy: string | null
+  winnerSeats: number[] // all tied seats on a finish
+  winnerPlayers: string[]
+  invalidReasons: string[] // why each rejected action was rejected
+}
+
+export function foldYahtzee(records: GameRecordEntryLike[]): YahtzeeState {
+  const sorted = [...records].sort((a, b) => a.seq - b.seq)
+  const gameId = sorted[0]?.game_id ?? ''
+  const setout = sorted.find((r) => r.kind === 'setout' && r.seq === 0)
+  const players = setout ? setout.players.map((p) => p.toLowerCase()) : []
+  const scorecards = players.map(() => emptyYahtzeeScorecard())
+  const bonusChips = players.map(() => 0)
+  const invalidReasons: string[] = []
+  let scoresCompleted = 0
+  let rollsUsed = 0
+  let currentDice: number[] | null = null
+  let resignedBy: string | null = null
+  let finishRecordSeen = false
+
+  const totalTurns = players.length * YAHTZEE_CATEGORIES_PER_PLAYER
+  const allCardsFull = () => players.length > 0 && scoresCompleted >= totalTurns
+  const over = () => resignedBy !== null || finishRecordSeen || allCardsFull()
+
+  for (const r of sorted) {
+    if (r === setout) continue
+    if (over()) {
+      if (r.kind === 'move') invalidReasons.push(`seq ${r.seq}: action after the game is finished`)
+      continue
+    }
+    if (r.kind === 'resign') {
+      resignedBy = r.actor_member_pubkey.toLowerCase()
+      continue
+    }
+    if (r.kind === 'finish') {
+      finishRecordSeen = true
+      continue
+    }
+    if (r.kind !== 'move') continue
+    const seat = players.findIndex((p) => sameHex(p, r.actor_member_pubkey))
+    if (seat < 0) {
+      invalidReasons.push(`seq ${r.seq}: actor is not a player`)
+      continue
+    }
+    const expectedSeat = players.length === 0 ? -1 : scoresCompleted % players.length
+    if (seat !== expectedSeat) {
+      invalidReasons.push(`seq ${r.seq}: action out of turn`)
+      continue
+    }
+    const move = decodeYahtzeeMove(payloadBytes(r.payload))
+    if (move === null) {
+      invalidReasons.push(`seq ${r.seq}: malformed Yahtzee payload`)
+      continue
+    }
+    const card = scorecards[seat]
+    if (move.action === 'roll') {
+      if (rollsUsed >= YAHTZEE_ROLLS_PER_TURN) {
+        invalidReasons.push(`seq ${r.seq}: roll when the player already used 3 rolls`)
+        continue
+      }
+      if (rollsUsed === 0 && move.holdMask !== 0) {
+        invalidReasons.push(`seq ${r.seq}: first roll of a turn must have hold mask 0`)
+        continue
+      }
+      if (rollsUsed > 0 && currentDice !== null) {
+        let heldDiffer = false
+        for (let i = 0; i < YAHTZEE_DICE; i++) {
+          if (move.holdMask & (1 << i)) {
+            if (move.dice[i] !== currentDice[i]) heldDiffer = true
+          }
+        }
+        if (heldDiffer) {
+          invalidReasons.push(`seq ${r.seq}: held dice differ from the previous roll`)
+          continue
+        }
+      }
+      currentDice = [...move.dice]
+      rollsUsed++
+    } else {
+      if (rollsUsed === 0 || currentDice === null) {
+        invalidReasons.push(`seq ${r.seq}: score before any roll`)
+        continue
+      }
+      if (card[move.category] !== null) {
+        invalidReasons.push(`seq ${r.seq}: score into a used category`)
+        continue
+      }
+      if (violatesJokerRule(currentDice, move.category, card)) {
+        invalidReasons.push(`seq ${r.seq}: score violates the joker MUST-score-upper rule`)
+        continue
+      }
+      if (earnsBonusChip(currentDice, card)) bonusChips[seat]++
+      card[move.category] = scoreCategory(currentDice, move.category, card)
+      scoresCompleted++
+      rollsUsed = 0
+      currentDice = null
+    }
+  }
+
+  const totals = scorecards.map((card, i) => yahtzeeTotals(card, bonusChips[i]))
+  let status: YahtzeeStatus
+  if (!setout) status = 'no-setout'
+  else if (resignedBy) status = 'resigned'
+  else if (allCardsFull() || finishRecordSeen) status = 'finished'
+  else status = 'playing'
+
+  const currentSeat =
+    status !== 'playing' || players.length === 0 ? null : scoresCompleted % players.length
+
+  let winnerSeats: number[] = []
+  if (status === 'finished' && players.length > 0) {
+    const best = Math.max(...totals.map((t) => t.grand))
+    winnerSeats = totals.map((t, i) => (t.grand === best ? i : -1)).filter((i) => i >= 0)
+  }
+
+  return {
+    gameId,
+    gameKind: setout?.game_kind ?? '',
+    players,
+    records: sorted,
+    chainLength: sorted.length,
+    nextSeq: sorted.length,
+    scorecards,
+    bonusChips,
+    totals,
+    scoresCompleted,
+    currentSeat,
+    currentPlayer: currentSeat === null ? null : (players[currentSeat] ?? null),
+    rollsUsed,
+    currentDice: status === 'playing' ? currentDice : null,
+    status,
+    resignedBy,
+    winnerSeats,
+    winnerPlayers: winnerSeats.map((s) => players[s]),
+    invalidReasons,
+  }
+}
+
+/** Fold only the Yahtzee games in a GET /games record list. */
+export function foldYahtzeeGames(records: GameRecordEntryLike[]): YahtzeeState[] {
+  const byGame = new Map<string, GameRecordEntryLike[]>()
+  for (const r of records) {
+    const key = r.game_id.toLowerCase()
+    const list = byGame.get(key)
+    if (list) list.push(r)
+    else byGame.set(key, [r])
+  }
+  const out: YahtzeeState[] = []
+  for (const list of byGame.values()) {
+    const setout = list.find((r) => r.kind === 'setout' && r.seq === 0)
+    if (setout && setout.game_kind === YAHTZEE_GAME_KIND) out.push(foldYahtzee(list))
+  }
+  return out
+}
+
+/** Folded Yahtzee games that seat `memberHex` as a player. */
+export function yahtzeeGamesForMember(
+  records: GameRecordEntryLike[],
+  memberHex: string,
+): YahtzeeState[] {
+  return foldYahtzeeGames(records).filter((g) =>
+    g.players.some((p) => sameHex(p, memberHex)),
+  )
+}
+
+/** Whether it is `memberHex`'s turn in a folded Yahtzee game. */
+export function isYahtzeePlayersTurn(state: YahtzeeState, memberHex: string): boolean {
+  return state.currentPlayer !== null && sameHex(state.currentPlayer, memberHex)
+}
