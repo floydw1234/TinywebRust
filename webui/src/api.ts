@@ -937,6 +937,8 @@ export const HOUSEHOLD_APP_IDS = ['messages', 'calendar', 'photos', 'location', 
 export interface HouseholdConfig {
   /** Enabled app ids, or null when the reply carries none (unrestricted). */
   enabled_apps: string[] | null
+  /** Box-served household display name (P4); '' until an admin sets one. */
+  household_name: string
 }
 
 /** Raw GET /household/config — status + body, never throws on HTTP errors. */
@@ -944,12 +946,13 @@ export async function getHouseholdConfigRaw(): Promise<ApiResult> {
   return rawFetch('GET', '/household/config', { signed: true })
 }
 
-/** GET /household/config — the family's enabled Apps; any enrolled member may read it. */
+/** GET /household/config — enabled Apps + household name; any enrolled member may read it. */
 export async function getHouseholdConfig(): Promise<HouseholdConfig> {
   const r = await getHouseholdConfigRaw()
   throwIfError(r, 'Failed to get household config')
   return {
     enabled_apps: Array.isArray(r.json?.enabled_apps) ? (r.json.enabled_apps as string[]) : null,
+    household_name: typeof r.json?.household_name === 'string' ? r.json.household_name : '',
   }
 }
 
@@ -973,6 +976,30 @@ export async function postHouseholdConfig(enabledApps: string[]): Promise<Househ
   throwIfError(r, 'Failed to update household config')
   return {
     enabled_apps: Array.isArray(r.json?.enabled_apps) ? (r.json.enabled_apps as string[]) : null,
+    household_name: typeof r.json?.household_name === 'string' ? r.json.household_name : '',
+  }
+}
+
+/** Raw POST /household/config with only the household name — never throws on HTTP errors. */
+export async function postHouseholdNameRaw(name: string): Promise<ApiResult> {
+  return rawFetch('POST', '/household/config', {
+    signed: true,
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ household_name: name }),
+  })
+}
+
+/**
+ * POST /household/config — set the household display name
+ * (admin-only on the node: founder/super_user/helper). A
+ * refusal is thrown with the node's message verbatim.
+ */
+export async function postHouseholdName(name: string): Promise<HouseholdConfig> {
+  const r = await postHouseholdNameRaw(name)
+  throwIfError(r, 'Failed to set household name')
+  return {
+    enabled_apps: Array.isArray(r.json?.enabled_apps) ? (r.json.enabled_apps as string[]) : null,
+    household_name: typeof r.json?.household_name === 'string' ? r.json.household_name : '',
   }
 }
 
@@ -993,6 +1020,8 @@ export type AssignableRole = Exclude<HouseholdRole, 'founder'>
 export interface FamilyRoleMember {
   member_pubkey: string // hex member pubkey
   role: HouseholdRole
+  /** P3 membership kind; helpers display as helpers with no room entry. */
+  membership_kind?: 'resident' | 'helper'
   /** Only present (hex or null) when role is `fledgling`. */
   fledgling_sponsor_member_pubkey?: string | null
 }

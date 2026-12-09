@@ -11,18 +11,60 @@ import { setBaseUrl } from '../api'
  * from the restored keys.
  */
 
+/** Record kind (P4): home box, hosted `/d/<name>` base, or clan (P5, display only). */
+export type FamilyKind = 'home' | 'hosted' | 'clan'
+
+export const FAMILY_KINDS: readonly FamilyKind[] = ['home', 'hosted', 'clan']
+
+export type MembershipKind = 'resident' | 'helper'
+
+export interface FamilyMeta {
+  kind?: FamilyKind
+  /** Box-served household name from GET /household/config, cached per family. */
+  householdName?: string
+  membershipKind?: MembershipKind | null
+  nodeBase?: string
+}
+
 // Standing lab fixture bases (cross-family test net): A is the lab
 // box's primary dataset, B its hosted `parents` dataset. Defined in
 // ONE place so the fixture can be re-pointed without touching callers.
 export const FAMILY_PROFILES: Record<
   FamilyId,
-  { id: FamilyId; label: string; nodeBase: string }
+  { id: FamilyId; label: string; nodeBase: string; kind: FamilyKind }
 > = {
-  A: { id: 'A', label: 'Family A', nodeBase: 'https://localhost:8001' },
-  B: { id: 'B', label: 'Family B', nodeBase: 'https://localhost:8001/d/parents' },
+  A: { id: 'A', label: 'Family A', nodeBase: 'https://localhost:8001', kind: 'home' },
+  B: {
+    id: 'B',
+    label: 'Family B',
+    nodeBase: 'https://localhost:8001/d/parents',
+    kind: 'hosted',
+  },
 }
 
 export type FamilyId = 'A' | 'B'
+
+/** True when a node base is a hosted base (host URL + `/d/<name>`). */
+export function isHostedBase(base: string): boolean {
+  return /\/d\/[^/]+\/?$/.test(base.trim()) || base.includes('/d/')
+}
+
+/** Kind implied by a node base: hosted when it carries `/d/<name>`. */
+export function kindForBase(base: string): FamilyKind {
+  return isHostedBase(base) ? 'hosted' : 'home'
+}
+
+/**
+ * Validate a stored kind. An unknown kind is a real error: it is
+ * logged and reported (never silently coerced), and callers fall
+ * back to the profile kind only for display continuity.
+ */
+export function normalizeFamilyKind(v: unknown): FamilyKind | null {
+  if (v == null || v === '') return null
+  if (v === 'home' || v === 'hosted' || v === 'clan') return v
+  console.error(`families: unknown family record kind ${JSON.stringify(v)}`)
+  return null
+}
 
 export const FAMILY_PROFILES_KEY = 'tinyweb_family_profiles_v1'
 
@@ -32,6 +74,7 @@ const IDENTITY_PREFIX = 'tinyweb_'
 export interface FamilyProfilesBlob {
   active: FamilyId
   snapshots: Partial<Record<FamilyId, Record<string, string>>>
+  meta?: Partial<Record<FamilyId, FamilyMeta>>
 }
 
 /** Minimal storage surface so the core logic is testable with a fake. */
@@ -93,10 +136,75 @@ function readBlob(storage: StorageLike): FamilyProfilesBlob {
         snapshots[id] = clean
       }
     }
-    return { active: parsed.active, snapshots }
+    const meta: Partial<Record<FamilyId, FamilyMeta>> = {}
+    if (isRecord(parsed.meta)) {
+      for (const id of ['A', 'B'] as const) {
+        const m = parsed.meta[id]
+        if (!isRecord(m)) continue
+        const clean: FamilyMeta = {}
+        const kind = normalizeFamilyKind(m.kind)
+        if (kind) clean.kind = kind
+        else if (m.kind != null && m.kind !== '') clean.kind = undefined
+        if (typeof m.householdName === 'string') clean.householdName = m.householdName
+        if (m.membershipKind === 'resident' || m.membershipKind === 'helper') {
+          clean.membershipKind = m.membershipKind
+        } else if (m.membershipKind === null) clean.membershipKind = null
+        if (typeof m.nodeBase === 'string' && m.nodeBase) clean.nodeBase = m.nodeBase
+        meta[id] = clean
+      }
+    }
+    return { active: parsed.active, snapshots, meta }
   } catch {
     return { active: 'A', snapshots: {} }
   }
+}
+
+function writeBlob(storage: StorageLike, blob: FamilyProfilesBlob): void {
+  storage.setItem(FAMILY_PROFILES_KEY, JSON.stringify(blob))
+}
+
+export function getFamilyMeta(storage: StorageLike, id: FamilyId): FamilyMeta {
+  return readBlob(storage).meta?.[id] ?? {}
+}
+
+/** Effective kind: stored meta kind, else the profile kind for the id. */
+export function getFamilyKind(storage: StorageLike, id: FamilyId): FamilyKind {
+  return getFamilyMeta(storage, id).kind ?? FAMILY_PROFILES[id].kind
+}
+
+/** Display name: the box-served household name when known, else the profile label. */
+export function getFamilyDisplayName(storage: StorageLike, id: FamilyId): string {
+  const name = getFamilyMeta(storage, id).householdName?.trim()
+  return name || FAMILY_PROFILES[id].label
+}
+
+export function setFamilyMeta(
+  storage: StorageLike,
+  id: FamilyId,
+  patch: FamilyMeta,
+): void {
+  const blob = readBlob(storage)
+  const meta: Partial<Record<FamilyId, FamilyMeta>> = {
+    ...(blob.meta ?? {}),
+    [id]: { ...(blob.meta?.[id] ?? {}), ...patch },
+  }
+  writeBlob(storage, { active: blob.active, snapshots: blob.snapshots, meta })
+}
+
+/**
+ * Record the family implied by a node base (join/setup flows):
+ * stores the base unchanged and the kind it implies, so every
+ * later call for that family uses the same hosted base.
+ */
+export function recordFamilyBase(
+  storage: StorageLike,
+  id: FamilyId,
+  nodeBase: string,
+): FamilyMeta {
+  const base = nodeBase.trim().replace(/\/$/, '')
+  const patch: FamilyMeta = { nodeBase: base, kind: kindForBase(base) }
+  setFamilyMeta(storage, id, patch)
+  return patch
 }
 
 function defaultStorage(): StorageLike | undefined {
@@ -146,20 +254,20 @@ export function switchFamily(
   applySnapshot(storage, snapshots[id] ?? {})
 
   const profile = FAMILY_PROFILES[id]
+  // The recorded base wins (a hosted base is carried unchanged);
+  // the standing profile is the fallback for a fresh family.
+  const targetBase = blob.meta?.[id]?.nodeBase?.trim() || profile.nodeBase
   if (
     typeof localStorage !== 'undefined' &&
     (storage as unknown) === (localStorage as unknown)
   ) {
-    setBaseUrl(profile.nodeBase)
+    setBaseUrl(targetBase)
   } else {
-    const v = profile.nodeBase.trim()
+    const v = targetBase.trim()
     if (!v || v === '/api') storage.removeItem(NODE_BASE_KEY)
     else storage.setItem(NODE_BASE_KEY, v.replace(/\/$/, ''))
   }
 
-  storage.setItem(
-    FAMILY_PROFILES_KEY,
-    JSON.stringify({ active: id, snapshots } satisfies FamilyProfilesBlob),
-  )
+  writeBlob(storage, { active: id, snapshots, meta: blob.meta })
   return true
 }

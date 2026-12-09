@@ -14,6 +14,7 @@ import Setup from './pages/Setup'
 import Backup from './pages/Backup'
 import Monitoring from './pages/Monitoring'
 import FamilySwitcher from './FamilySwitcher'
+import { getActiveFamilyId, getFamilyMeta } from './utils/families'
 import House from './pages/House'
 import Photos from './pages/Photos'
 import GameRoom from './pages/GameRoom'
@@ -36,6 +37,11 @@ type Tab =
 export default function App() {
   const [tab, setTab] = useState<Tab>('dashboard')
   const [identity, setIdentity] = useState<string | null>(null)
+  const [, setFamilyMetaTick] = useState(0)
+  // Helper display (P4): a P3 helper in the active family helps
+  // run the house and has no room (House tab) entry there.
+  const isHelper =
+    getFamilyMeta(localStorage, getActiveFamilyId()).membershipKind === 'helper'
   const [rawCalls, setRawCalls] = useState<RawCall[]>(getRawCalls())
 
   const refreshIdentity = useCallback(() => {
@@ -154,9 +160,11 @@ export default function App() {
           <button className={tab === 'monitoring' ? 'active' : ''} onClick={() => setTab('monitoring')}>
             Monitoring
           </button>
-          <button className={tab === 'house' ? 'active' : ''} onClick={() => setTab('house')}>
-            House
-          </button>
+          {!isHelper && (
+            <button className={tab === 'house' ? 'active' : ''} onClick={() => setTab('house')}>
+              House
+            </button>
+          )}
           <button className={tab === 'photos' ? 'active' : ''} onClick={() => setTab('photos')}>
             Photos
           </button>
@@ -164,13 +172,21 @@ export default function App() {
             Game Room
           </button>
         </nav>
-        <FamilySwitcher />
+        <FamilySwitcher
+          identity={identity}
+          onFamilyMeta={() => setFamilyMetaTick((t) => t + 1)}
+        />
         <span className="identity-chip">
           {identity ? `identity: ${shortHex(identity)}` : 'no identity'}
         </span>
       </header>
 
       <main>
+        {isHelper && (
+          <p className="helper-banner">
+            You help run this house — helper view. You have no room entry in this family.
+          </p>
+        )}
         {tab === 'dashboard' && (
           <Dashboard identity={identity} onIdentityChanged={refreshIdentity} rawCalls={rawCalls} />
         )}
@@ -183,7 +199,7 @@ export default function App() {
         {tab === 'setup' && <Setup />}
         {tab === 'backup' && <Backup identity={identity} />}
         {tab === 'monitoring' && <Monitoring identity={identity} />}
-        {tab === 'house' && <House identity={identity} />}
+        {tab === 'house' && !isHelper && <House identity={identity} />}
         {tab === 'photos' && <Photos identity={identity} />}
         {tab === 'gameroom' && <GameRoom identity={identity} />}
       </main>

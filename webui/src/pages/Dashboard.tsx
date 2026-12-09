@@ -10,6 +10,7 @@ import {
   getSyncStatus,
   getHouseholdConfig,
   postHouseholdConfig,
+  postHouseholdName,
   revokeDeviceAsFounder,
   getFamilyRoles,
   setFamilyRole,
@@ -64,6 +65,9 @@ export default function Dashboard({ identity, onIdentityChanged, rawCalls }: Pro
   const [configMsg, setConfigMsg] = useState('')
   const [configErr, setConfigErr] = useState('')
   const [configSaving, setConfigSaving] = useState(false)
+  const [householdName, setHouseholdName] = useState('')
+  const [nameDraft, setNameDraft] = useState('')
+  const [nameSaving, setNameSaving] = useState(false)
   const [selectedCall, setSelectedCall] = useState<number | null>(null)
   const [enrollMeta, setEnrollMeta] = useState<EnrollmentMeta | null>(null)
   const [familyRoles, setFamilyRoles] = useState<FamilyRoleMember[] | null>(null)
@@ -226,6 +230,8 @@ export default function Dashboard({ identity, onIdentityChanged, rawCalls }: Pro
       const cfg = await getHouseholdConfig()
       setConfigApps(cfg.enabled_apps)
       setConfigChecked(cfg.enabled_apps ?? [...HOUSEHOLD_APP_IDS])
+      setHouseholdName(cfg.household_name)
+      setNameDraft(cfg.household_name)
       setConfigLoaded(true)
     } catch (e) {
       setConfigApps(null)
@@ -344,6 +350,28 @@ export default function Dashboard({ identity, onIdentityChanged, rawCalls }: Pro
 
   const doEnableAll = () => {
     setConfigChecked([...HOUSEHOLD_APP_IDS])
+  }
+
+  const doSaveName = async () => {
+    setConfigErr('')
+    setConfigMsg('')
+    const name = nameDraft.trim()
+    if (!name) {
+      setConfigErr('Enter a household name before saving — an empty name is not accepted.')
+      return
+    }
+    setNameSaving(true)
+    try {
+      const res = await postHouseholdName(name)
+      setHouseholdName(res.household_name)
+      setNameDraft(res.household_name)
+      setConfigMsg(`Household name saved: ${res.household_name}`)
+    } catch (e) {
+      console.error('Save household name failed:', e)
+      setConfigErr(`Save household name failed: ${e instanceof Error ? e.message : String(e)}`)
+    } finally {
+      setNameSaving(false)
+    }
   }
 
   const roleNameOf = (memberHex: string): string => {
@@ -863,6 +891,22 @@ export default function Dashboard({ identity, onIdentityChanged, rawCalls }: Pro
         </div>
         {configErr && <p className="status-line status-bad">{configErr}</p>}
         {configMsg && <p className="status-line status-ok">{configMsg}</p>}
+        <div className="row">
+          <label className="field">
+            Household name{' '}
+            <input
+              value={nameDraft}
+              onChange={(e) => setNameDraft(e.target.value)}
+              placeholder={householdName || 'Not set'}
+            />
+          </label>
+          <button onClick={doSaveName} disabled={!identity || nameSaving}>
+            {nameSaving ? 'Saving…' : 'Save household name'}
+          </button>
+          {configLoaded && (
+            <span>Current name: {householdName || '(not set)'}</span>
+          )}
+        </div>
         <div className="row">
           {HOUSEHOLD_APP_IDS.map((app) => (
             <label key={app} className="field">

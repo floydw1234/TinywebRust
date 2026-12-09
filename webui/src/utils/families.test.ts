@@ -1,8 +1,17 @@
-import { describe, expect, it } from 'vitest'
+import { describe, expect, it, vi } from 'vitest'
 import {
+  FAMILY_PROFILES,
   FAMILY_PROFILES_KEY,
   applySnapshot,
   getActiveFamilyId,
+  getFamilyDisplayName,
+  getFamilyKind,
+  getFamilyMeta,
+  isHostedBase,
+  kindForBase,
+  normalizeFamilyKind,
+  recordFamilyBase,
+  setFamilyMeta,
   snapshotIdentity,
   switchFamily,
   type StorageLike,
@@ -174,6 +183,70 @@ describe('families', () => {
 
     expect(switchFamily('A', storage)).toBe(false)
     expect(storage.dump()).toEqual(before)
+  })
+
+  it('profiles carry kind: A is home, B is hosted (P4)', () => {
+    expect(FAMILY_PROFILES.A.kind).toBe('home')
+    expect(FAMILY_PROFILES.B.kind).toBe('hosted')
+    expect(FAMILY_PROFILES.B.nodeBase).toContain('/d/parents')
+  })
+
+  it('hosted-base detection and kind follow the /d/<name> base', () => {
+    expect(isHostedBase('https://localhost:8001/d/parents')).toBe(true)
+    expect(isHostedBase('https://localhost:8001')).toBe(false)
+    expect(kindForBase('https://box.example/d/clan-x')).toBe('hosted')
+    expect(kindForBase('https://box.example')).toBe('home')
+  })
+
+  it('recordFamilyBase stores a hosted base unchanged and switching uses it', () => {
+    const storage = new FakeStorage()
+    storage.setItem('tinyweb_keypair', 'A-keypair')
+    seedBlob(storage, 'A', {})
+    recordFamilyBase(storage, 'B', 'https://localhost:8001/d/parents')
+    expect(getFamilyMeta(storage, 'B')).toEqual({
+      kind: 'hosted',
+      nodeBase: 'https://localhost:8001/d/parents',
+    })
+    expect(getFamilyKind(storage, 'B')).toBe('hosted')
+    expect(switchFamily('B', storage)).toBe(true)
+    expect(storage.getItem('tinyweb_node_base')).toBe('https://localhost:8001/d/parents')
+  })
+
+  it('display name prefers the box-served household name, then the label', () => {
+    const storage = new FakeStorage()
+    seedBlob(storage, 'A', {})
+    expect(getFamilyDisplayName(storage, 'A')).toBe('Family A')
+    setFamilyMeta(storage, 'A', { householdName: 'Lab House A' })
+    expect(getFamilyDisplayName(storage, 'A')).toBe('Lab House A')
+    // Kind and meta survive a switch round-trip.
+    storage.setItem('tinyweb_keypair', 'k')
+    expect(switchFamily('B', storage)).toBe(true)
+    expect(getFamilyDisplayName(storage, 'A')).toBe('Lab House A')
+    expect(getFamilyKind(storage, 'A')).toBe('home')
+  })
+
+  it('helper membership kind round-trips in family meta', () => {
+    const storage = new FakeStorage()
+    seedBlob(storage, 'A', {})
+    setFamilyMeta(storage, 'B', { membershipKind: 'helper' })
+    expect(getFamilyMeta(storage, 'B').membershipKind).toBe('helper')
+    setFamilyMeta(storage, 'B', { membershipKind: 'resident' })
+    expect(getFamilyMeta(storage, 'B').membershipKind).toBe('resident')
+  })
+
+  it('unknown record kind logs a real error and is not silently kept', () => {
+    const err = vi.spyOn(console, 'error').mockImplementation(() => {})
+    expect(normalizeFamilyKind('spaceship')).toBeNull()
+    expect(err).toHaveBeenCalled()
+    const storage = new FakeStorage()
+    storage.setItem(
+      FAMILY_PROFILES_KEY,
+      JSON.stringify({ active: 'A', snapshots: {}, meta: { A: { kind: 'spaceship' } } }),
+    )
+    // Falls back to the profile kind for display; the bad value is dropped.
+    expect(getFamilyKind(storage, 'A')).toBe('home')
+    expect(getFamilyMeta(storage, 'A').kind).toBeUndefined()
+    err.mockRestore()
   })
 
   it('applySnapshot removes current identity keys then writes the snapshot', () => {

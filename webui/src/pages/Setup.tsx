@@ -1,6 +1,7 @@
 import { useEffect, useState } from 'react'
 import QRCode from 'qrcode'
-import { getSetupStatus, type SetupStatus } from '../api'
+import { getBaseUrl, getSetupStatus, type SetupStatus } from '../api'
+import { getActiveFamilyId, recordFamilyBase } from '../utils/families'
 
 /** Payload the phone scans to find this dev node for first-run setup. */
 const SETUP_PAYLOAD = 'tinyweb://v1/setup?node=https://dev.tinyweb.win/api'
@@ -12,6 +13,9 @@ export default function Setup() {
   const [qrError, setQrError] = useState('')
 
   useEffect(() => {
+    // Setup flow: record the active family's base/kind unchanged.
+    const base = getBaseUrl()
+    if (base !== '/api') recordFamilyBase(localStorage, getActiveFamilyId(), base)
     let cancelled = false
     getSetupStatus()
       .then((s) => {

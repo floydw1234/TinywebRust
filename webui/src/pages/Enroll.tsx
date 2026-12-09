@@ -1,11 +1,13 @@
 import { useEffect, useState } from 'react'
 import {
   enrollPresenceChallenge,
+  getBaseUrl,
   getEnrollPending,
   getFamilyRoles,
   type EnrollPendingEntry,
   type FamilyRoleMember,
 } from '../api'
+import { getActiveFamilyId, recordFamilyBase } from '../utils/families'
 import {
   approverMemberPubkey,
   beginEnrollment,
@@ -110,6 +112,10 @@ function ApproverPanel() {
   }
 
   useEffect(() => {
+    // Join flow: record the active family's base/kind unchanged
+    // (a hosted `/d/<name>` base stays hosted for every later call).
+    const base = getBaseUrl()
+    if (base !== '/api') recordFamilyBase(localStorage, getActiveFamilyId(), base)
     void loadPending()
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [])
