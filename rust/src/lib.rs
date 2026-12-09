@@ -1242,6 +1242,24 @@ pub fn run() -> i32 {
             ) {
                 eprintln!("error: failed to record own reader pubkey: {e}");
             }
+            drop(s);
+            // Extra datasets hold their own box_capabilities rows:
+            // without the same self-assert, a neighborhood box share
+            // addressed to this box is never recognised as a box share
+            // on the dataset that would receive it.
+            for extra in &extra_datasets {
+                let s = extra.store.lock().unwrap();
+                if let Err(e) = s.household_record_own_reader_pubkey(
+                    &node_pubkey,
+                    &reader_pk,
+                    now_epoch(),
+                ) {
+                    eprintln!(
+                        "error: failed to record own reader pubkey for dataset \"{}\": {e}",
+                        extra.name
+                    );
+                }
+            }
         }
     }
 
