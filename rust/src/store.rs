@@ -10599,6 +10599,39 @@ impl Store {
         Ok(())
     }
 
+    /// The household display name (P4): the admin-set name
+    /// stored under `household_config` key `household_name`,
+    /// or empty when no admin has set one. Clients show the
+    /// empty value as "unnamed" and must surface it as unset,
+    /// never invent a name.
+    pub fn household_name(&self) -> Result<String> {
+        self.household_config_init()?;
+        let mut stmt = self
+            .conn
+            .prepare("SELECT value FROM household_config WHERE key = 'household_name'")?;
+        let mut rows = stmt.query(params![])?;
+        match rows.next()? {
+            Some(row) => Ok(row.get(0)?),
+            None => Ok(String::new()),
+        }
+    }
+
+    /// Replace the household display name (admin-only at the
+    /// API layer; `updated_by`/`now` are the audit fact).
+    pub fn household_set_name(
+        &self,
+        name: &str,
+        updated_by: &[u8; PUBKEY_SIZE],
+        now: u64,
+    ) -> Result<()> {
+        self.household_config_init()?;
+        self.conn.execute(
+            "INSERT INTO household_config (key, value, updated_by, updated_at) VALUES ('household_name', ?, ?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_by = excluded.updated_by, updated_at = excluded.updated_at",
+            params![name, &updated_by[..], now as i64],
+        )?;
+        Ok(())
+    }
+
     /// Whether `member` may run household-admin actions
     /// (`founder` or `super_user`). Parent links are ignored.
     pub fn is_household_parent(&self, member: &[u8; PUBKEY_SIZE]) -> Result<bool> {

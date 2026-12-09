@@ -10350,28 +10350,40 @@ fn handle_monitoring_flags(state: &ApiState, request: &Request) -> Response {
     )
 }
 
-/// `GET /household/config` — `{"enabled_apps": [...]}`:
-/// the family's enabled Apps. Any enrolled member may read
-/// it. The phone apps treat a failure/404 as "show all Apps
-/// with a visible warning", so this must be a correct 200.
+/// Maximum household display-name length (P4), in chars.
+const HOUSEHOLD_NAME_MAX_LEN: usize = 80;
+
+/// `GET /household/config` — `{"enabled_apps": [...],
+/// "household_name": "..."}`: the family's enabled Apps and
+/// its display name (P4; empty string until an admin sets
+/// one). Any enrolled member may read it. The phone apps
+/// treat a failure/404 as "show all Apps with a visible
+/// warning", so this must be a correct 200.
 fn handle_household_config_get(state: &ApiState, request: &Request) -> Response {
     if let Err(r) = authenticate_enrolled(state, request, "config get") {
         return r;
     }
-    let apps = {
+    let (apps, name) = {
         let store = state.store.lock().unwrap();
-        store.household_enabled_apps()
+        (store.household_enabled_apps(), store.household_name())
     };
-    match apps {
-        Ok(apps) => Response::json(200, json!({ "enabled_apps": apps }).to_string()),
-        Err(_) => Response::json_error(500, "Store error"),
+    match (apps, name) {
+        (Ok(apps), Ok(name)) => {
+            Response::json(200, json!({ "enabled_apps": apps, "household_name": name }).to_string())
+        }
+        _ => Response::json_error(500, "Store error"),
     }
 }
 
 /// `POST /household/config` — replace the enabled-Apps
-/// list. Parent-only: the requester must be a recorded
-/// parent of a household member or the founding member.
-/// Body (JSON): `{"enabled_apps": ["messages", ...]}`.
+/// list and/or set the household display name (P4).
+/// Admin-only: the requester must be a household admin —
+/// founder or super_user role, or a P3 helper
+/// (`member_is_admin` covers all three). A non-admin
+/// attempt is logged and refused 403, never silent.
+/// Body (JSON): `{"enabled_apps": ["messages", ...]}` and/or
+/// `{"household_name": "..."}`; at least one field is
+/// required. The answer carries both current values.
 fn handle_household_config_set(state: &ApiState, request: &Request) -> Response {
     let requester = match authenticate_enrolled(state, request, "config set") {
         Ok(k) => k,
@@ -10384,14 +10396,56 @@ fn handle_household_config_set(state: &ApiState, request: &Request) -> Response 
     if !is_parent {
         household_reject(
             "config set",
-            &format!("{} is not a household parent", hex_encode(&requester)),
+            &format!("{} is not a household admin", hex_encode(&requester)),
         );
-        return Response::json_error(403, "Only a parent may update the household config");
+        return Response::json_error(403, "Only a household admin may update the household config");
     }
     let Some(body) = json_body(request) else {
         household_reject("config set", "body is not valid JSON");
         return Response::json_error(400, "Invalid JSON body");
     };
+    let has_name = body.get("household_name").is_some();
+    let new_name: Option<String> = if has_name {
+        let Some(name) = body
+            .get("household_name")
+            .and_then(|v| v.as_str())
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+        else {
+            household_reject("config set", "missing or invalid household_name");
+            return Response::json_error(400, "Missing or invalid household_name");
+        };
+        if name.chars().count() > HOUSEHOLD_NAME_MAX_LEN {
+            household_reject("config set", "household_name is too long");
+            return Response::json_error(400, "household_name is too long");
+        }
+        Some(name)
+    } else {
+        None
+    };
+    if !has_name && body.get("enabled_apps").is_none() {
+        household_reject("config set", "no household_name or enabled_apps field");
+        return Response::json_error(400, "Missing household_name or enabled_apps");
+    }
+    if body.get("enabled_apps").is_none() {
+        // Name-only update: store the name, echo both values.
+        let now = now_epoch();
+        let result = {
+            let store = state.store.lock().unwrap();
+            match new_name.as_deref() {
+                Some(name) => store.household_set_name(name, &requester, now).and_then(|()| {
+                    Ok((store.household_enabled_apps()?, store.household_name()?))
+                }),
+                None => Err(crate::store::Error::InvalidArgument("no update".into())),
+            }
+        };
+        return match result {
+            Ok((apps, name)) => {
+                Response::json(200, json!({ "enabled_apps": apps, "household_name": name }).to_string())
+            }
+            Err(_) => Response::json_error(500, "Store error"),
+        };
+    }
     let Some(apps_value) = body.get("enabled_apps").and_then(|v| v.as_array()) else {
         household_reject("config set", "missing or invalid enabled_apps");
         return Response::json_error(400, "Missing or invalid enabled_apps");
@@ -10421,10 +10475,17 @@ fn handle_household_config_set(state: &ApiState, request: &Request) -> Response 
     let now = now_epoch();
     let result = {
         let store = state.store.lock().unwrap();
-        store.household_set_enabled_apps(&apps, &requester, now)
+        store.household_set_enabled_apps(&apps, &requester, now).and_then(|()| {
+            if let Some(name) = new_name.as_deref() {
+                store.household_set_name(name, &requester, now)?;
+            }
+            Ok((store.household_enabled_apps()?, store.household_name()?))
+        })
     };
     match result {
-        Ok(()) => Response::json(200, json!({ "enabled_apps": apps }).to_string()),
+        Ok((apps, name)) => {
+            Response::json(200, json!({ "enabled_apps": apps, "household_name": name }).to_string())
+        }
         Err(_) => Response::json_error(500, "Store error"),
     }
 }
@@ -21137,6 +21198,56 @@ mod tests {
             handle_request(&state, &bare_request("GET", "/household/config")).status,
             401
         );
+        let _ = std::fs::remove_dir_all(&state.blob_dir);
+    }
+
+    #[test]
+    fn household_config_name_admin_set_nonadmin_refused() {
+        let (state, parent, child) = blob_state("configname");
+        // Unset name reads back as empty string, same route shape.
+        let resp = handle_request(&state, &signed_get(&child, "/household/config", ""));
+        assert_eq!(resp.status, 200);
+        let v: serde_json::Value = serde_json::from_slice(&resp.body).unwrap();
+        assert_eq!(v["household_name"], json!(""));
+        // Non-admin set attempt is refused 403 (and logged server-side).
+        let resp = handle_request(
+            &state,
+            &signed_json(
+                &child,
+                "POST",
+                "/household/config",
+                json!({ "household_name": "Nope House" }),
+            ),
+        );
+        assert_eq!(resp.status, 403, "non-admin name set: {}", String::from_utf8_lossy(&resp.body));
+        // Admin sets the name alone; it serves back on the same route.
+        let resp = handle_request(
+            &state,
+            &signed_json(
+                &parent,
+                "POST",
+                "/household/config",
+                json!({ "household_name": "  Lab House A  " }),
+            ),
+        );
+        assert_eq!(resp.status, 200, "admin name set: {}", String::from_utf8_lossy(&resp.body));
+        let v: serde_json::Value = serde_json::from_slice(&resp.body).unwrap();
+        assert_eq!(v["household_name"], json!("Lab House A"));
+        assert_eq!(
+            v["enabled_apps"],
+            json!(["messages", "calendar", "photos", "location", "files"])
+        );
+        let resp = handle_request(&state, &signed_get(&child, "/household/config", ""));
+        let v: serde_json::Value = serde_json::from_slice(&resp.body).unwrap();
+        assert_eq!(v["household_name"], json!("Lab House A"));
+        // Empty name and empty body are real 400s, never silent.
+        for body in [json!({ "household_name": "   " }), json!({})] {
+            let resp = handle_request(
+                &state,
+                &signed_json(&parent, "POST", "/household/config", body),
+            );
+            assert_eq!(resp.status, 400, "{}", String::from_utf8_lossy(&resp.body));
+        }
         let _ = std::fs::remove_dir_all(&state.blob_dir);
     }
 
