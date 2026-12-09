@@ -1376,46 +1376,67 @@ pub struct NeighborhoodMember {
     pub accept_signature: Vec<u8>,
 }
 
-/// One founder-signed remote enrollment invite (remote-intro
-/// slice): single-use, ~15 minute expiry, bound to one joiner
-/// member key, one enrolled role/kind, its sponsor (the issuing
-/// founder member key) and one household id. The founder member
+/// One founder-signed remote enrollment invite (remote-intro,
+/// UX revision 2): single-use, 24 hour expiry, no joiner key bound
+/// (the joiner's key is bound at redemption), one enrolled
+/// role/kind, its sponsor and one household id. The founder member
 /// signature over `identity::remote_invite_digest` is stored as
-/// the visible signed record of the remote add.
+/// the visible signed record of the remote add. The box stores
+/// only `verifier_hash` (`SHA256` of the word key for the 3 invite
+/// words) and the sealed link payload (ciphertext) — never the
+/// words or the word key in plaintext.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RemoteInvite {
     pub invite_id: String,
-    pub joiner_member_pubkey: [u8; PUBKEY_SIZE],
+    /// Issuing founder member key (the signature key).
+    pub issuer: [u8; PUBKEY_SIZE],
     pub role: HouseholdMemberRole,
+    /// Enrollment sponsor: the fledgling sponsor the founder
+    /// picked, or the issuing founder for other roles.
     pub sponsor: [u8; PUBKEY_SIZE],
     pub membership_kind: MembershipKind,
     pub household_id: String,
     pub expires_at: u64,
     pub created_at: u64,
     pub signature: Vec<u8>,
-    /// `pending`, `used`, or `expired`.
+    /// `SHA256` of the word key; never the words themselves.
+    pub verifier_hash: [u8; 32],
+    /// Sealed (AES-GCM ciphertext) invite payload carried in the
+    /// link; undecryptable without the 3 words.
+    pub sealed_payload: String,
+    /// Wrong-words redemption attempts counted by the box.
+    pub failed_attempts: u32,
+    /// `pending`, `used`, `expired`, `cancelled`, or `burned`.
     pub status: String,
     pub used_at: Option<u64>,
 }
 
 fn remote_invite_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<RemoteInvite> {
-    let joiner: Vec<u8> = row.get(1)?;
     let sponsor: Vec<u8> = row.get(3)?;
+    let issuer: Option<Vec<u8>> = row.get(11)?;
+    let verifier: Option<Vec<u8>> = row.get(12)?;
     let role_text: String = row.get(2)?;
     let kind_text: String = row.get(4)?;
     let used_at: Option<i64> = row.get(10)?;
+    let sponsor_key = <[u8; PUBKEY_SIZE]>::try_from(sponsor.as_slice())
+        .map_err(|_| rusqlite::Error::InvalidColumnType(3, "sponsor".into(), rusqlite::types::Type::Blob))?;
     Ok(RemoteInvite {
         invite_id: row.get(0)?,
-        joiner_member_pubkey: <[u8; PUBKEY_SIZE]>::try_from(joiner.as_slice())
-            .map_err(|_| rusqlite::Error::InvalidColumnType(1, "joiner".into(), rusqlite::types::Type::Blob))?,
+        issuer: issuer
+            .and_then(|b| <[u8; PUBKEY_SIZE]>::try_from(b.as_slice()).ok())
+            .unwrap_or(sponsor_key),
         role: HouseholdMemberRole::from_db(&role_text).unwrap_or(HouseholdMemberRole::User),
-        sponsor: <[u8; PUBKEY_SIZE]>::try_from(sponsor.as_slice())
-            .map_err(|_| rusqlite::Error::InvalidColumnType(3, "sponsor".into(), rusqlite::types::Type::Blob))?,
+        sponsor: sponsor_key,
         membership_kind: MembershipKind::from_db(&kind_text).unwrap_or_default(),
         household_id: row.get(5)?,
         expires_at: row.get::<_, i64>(6)? as u64,
         created_at: row.get::<_, i64>(7)? as u64,
         signature: row.get(8)?,
+        verifier_hash: verifier
+            .and_then(|b| <[u8; 32]>::try_from(b.as_slice()).ok())
+            .unwrap_or([0u8; 32]),
+        sealed_payload: row.get::<_, Option<String>>(13)?.unwrap_or_default(),
+        failed_attempts: row.get::<_, Option<i64>>(14)?.unwrap_or(0).max(0) as u32,
         status: row.get(9)?,
         used_at: used_at.map(|v| v as u64),
     })
@@ -1700,7 +1721,11 @@ const ADD_PAIRING_FLEDGLING_SPONSOR: &str =
     "ALTER TABLE pairing_codes ADD COLUMN fledgling_sponsor_member_pubkey BLOB;";
 const CREATE_BOX_PAIR_REQUESTS: &str = "CREATE TABLE IF NOT EXISTS box_pair_requests ( id INTEGER PRIMARY KEY AUTOINCREMENT, node_pubkey BLOB NOT NULL UNIQUE, address TEXT NOT NULL, gossip_port INTEGER NOT NULL, api_port INTEGER NOT NULL, status TEXT NOT NULL DEFAULT 'pending', requested_at INTEGER NOT NULL, resolved_at INTEGER);";
 const CREATE_PRESENCE_CHALLENGES: &str = "CREATE TABLE IF NOT EXISTS presence_challenges ( code_hash BLOB PRIMARY KEY, nonce_hash BLOB NOT NULL, status TEXT NOT NULL DEFAULT 'pending', created_at INTEGER NOT NULL, expires_at INTEGER NOT NULL, used_at INTEGER);";
-const CREATE_REMOTE_INVITES: &str = "CREATE TABLE IF NOT EXISTS remote_invites ( invite_id TEXT PRIMARY KEY, joiner_member_pubkey BLOB NOT NULL, role TEXT NOT NULL DEFAULT 'user', sponsor BLOB NOT NULL, membership_kind TEXT NOT NULL DEFAULT 'resident', household_id TEXT NOT NULL DEFAULT '', expires_at INTEGER NOT NULL, created_at INTEGER NOT NULL, signature BLOB NOT NULL DEFAULT X'', status TEXT NOT NULL DEFAULT 'pending', used_at INTEGER);";
+const CREATE_REMOTE_INVITES: &str = "CREATE TABLE IF NOT EXISTS remote_invites ( invite_id TEXT PRIMARY KEY, joiner_member_pubkey BLOB, role TEXT NOT NULL DEFAULT 'user', sponsor BLOB NOT NULL, membership_kind TEXT NOT NULL DEFAULT 'resident', household_id TEXT NOT NULL DEFAULT '', expires_at INTEGER NOT NULL, created_at INTEGER NOT NULL, signature BLOB NOT NULL DEFAULT X'', status TEXT NOT NULL DEFAULT 'pending', used_at INTEGER, issuer BLOB, verifier_hash BLOB, sealed_payload TEXT NOT NULL DEFAULT '', failed_attempts INTEGER NOT NULL DEFAULT 0);";
+const ADD_REMOTE_INVITE_ISSUER: &str = "ALTER TABLE remote_invites ADD COLUMN issuer BLOB;";
+const ADD_REMOTE_INVITE_VERIFIER_HASH: &str = "ALTER TABLE remote_invites ADD COLUMN verifier_hash BLOB;";
+const ADD_REMOTE_INVITE_SEALED_PAYLOAD: &str = "ALTER TABLE remote_invites ADD COLUMN sealed_payload TEXT NOT NULL DEFAULT '';";
+const ADD_REMOTE_INVITE_FAILED_ATTEMPTS: &str = "ALTER TABLE remote_invites ADD COLUMN failed_attempts INTEGER NOT NULL DEFAULT 0;";
 const ADD_PAIRING_REMOTE_INVITE_ID: &str =
     "ALTER TABLE pairing_codes ADD COLUMN remote_invite_id TEXT;";
 const ADD_USERS_REMOTE_ADDED: &str =
@@ -5596,24 +5621,26 @@ impl Store {
 
     pub fn remote_invites_init(&self) -> Result<()> {
         self.conn.execute_batch(CREATE_REMOTE_INVITES)?;
-        Ok(())
-    }
-
-    /// Attach a remote invite id to a pending pairing (begin).
-    pub fn pairing_set_remote_invite(&self, code_hash: &[u8; 32], invite_id: &str) -> Result<()> {
-        self.pairings_init()?;
-        self.conn.execute(
-            "UPDATE pairing_codes SET remote_invite_id = ? WHERE code_hash = ?",
-            params![invite_id, &code_hash[..]],
-        )?;
+        for ddl in [
+            ADD_REMOTE_INVITE_ISSUER,
+            ADD_REMOTE_INVITE_VERIFIER_HASH,
+            ADD_REMOTE_INVITE_SEALED_PAYLOAD,
+            ADD_REMOTE_INVITE_FAILED_ATTEMPTS,
+        ] {
+            match self.conn.execute_batch(ddl) {
+                Ok(()) => {}
+                Err(e) if e.to_string().contains("duplicate column name") => {}
+                Err(e) => return Err(e.into()),
+            }
+        }
         Ok(())
     }
 
     pub fn remote_invite_create(&self, invite: &RemoteInvite) -> Result<()> {
         self.remote_invites_init()?;
         self.conn.execute(
-            "INSERT INTO remote_invites (invite_id, joiner_member_pubkey, role, sponsor, membership_kind, household_id, expires_at, created_at, signature, status, used_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', NULL)",
-            params![invite.invite_id, &invite.joiner_member_pubkey[..], invite.role.as_str(), &invite.sponsor[..], invite.membership_kind.as_str(), invite.household_id, invite.expires_at as i64, invite.created_at as i64, &invite.signature[..]],
+            "INSERT INTO remote_invites (invite_id, joiner_member_pubkey, role, sponsor, membership_kind, household_id, expires_at, created_at, signature, status, used_at, issuer, verifier_hash, sealed_payload, failed_attempts) VALUES (?, NULL, ?, ?, ?, ?, ?, ?, ?, 'pending', NULL, ?, ?, ?, 0)",
+            params![invite.invite_id, invite.role.as_str(), &invite.sponsor[..], invite.membership_kind.as_str(), invite.household_id, invite.expires_at as i64, invite.created_at as i64, &invite.signature[..], &invite.issuer[..], &invite.verifier_hash[..], invite.sealed_payload],
         )?;
         Ok(())
     }
@@ -5621,7 +5648,7 @@ impl Store {
     pub fn remote_invite_get(&self, invite_id: &str) -> Result<Option<RemoteInvite>> {
         self.remote_invites_init()?;
         let mut stmt = self.conn.prepare(
-            "SELECT invite_id, joiner_member_pubkey, role, sponsor, membership_kind, household_id, expires_at, created_at, signature, status, used_at FROM remote_invites WHERE invite_id = ?",
+            "SELECT invite_id, joiner_member_pubkey, role, sponsor, membership_kind, household_id, expires_at, created_at, signature, status, used_at, issuer, verifier_hash, sealed_payload, failed_attempts FROM remote_invites WHERE invite_id = ?",
         )?;
         let mut rows = stmt.query(params![invite_id])?;
         match rows.next()? {
@@ -5634,13 +5661,53 @@ impl Store {
     pub fn remote_invite_outstanding(&self, now: u64) -> Result<Option<RemoteInvite>> {
         self.remote_invites_init()?;
         let mut stmt = self.conn.prepare(
-            "SELECT invite_id, joiner_member_pubkey, role, sponsor, membership_kind, household_id, expires_at, created_at, signature, status, used_at FROM remote_invites WHERE status = 'pending' AND expires_at > ? ORDER BY created_at DESC LIMIT 1",
+            "SELECT invite_id, joiner_member_pubkey, role, sponsor, membership_kind, household_id, expires_at, created_at, signature, status, used_at, issuer, verifier_hash, sealed_payload, failed_attempts FROM remote_invites WHERE status = 'pending' AND expires_at > ? ORDER BY created_at DESC LIMIT 1",
         )?;
         let mut rows = stmt.query(params![now as i64])?;
         match rows.next()? {
             Some(row) => Ok(Some(remote_invite_from_row(row)?)),
             None => Ok(None),
         }
+    }
+
+    /// Founder cancels the outstanding invite. Only a pending
+    /// invite can be cancelled; returns whether a row changed.
+    pub fn remote_invite_cancel(&self, invite_id: &str) -> Result<bool> {
+        self.remote_invites_init()?;
+        let changed = self.conn.execute(
+            "UPDATE remote_invites SET status='cancelled' WHERE invite_id = ? AND status = 'pending'",
+            params![invite_id],
+        )?;
+        Ok(changed > 0)
+    }
+
+    /// Count one wrong-words redemption attempt. At `max_failures`
+    /// the invite is burned (status `burned`) in the same update.
+    /// Returns `(failed_attempts, burned)`.
+    pub fn remote_invite_record_failed_attempt(
+        &self,
+        invite_id: &str,
+        max_failures: u32,
+    ) -> Result<(u32, bool)> {
+        self.remote_invites_init()?;
+        self.conn.execute(
+            "UPDATE remote_invites SET failed_attempts = failed_attempts + 1 WHERE invite_id = ? AND status = 'pending'",
+            params![invite_id],
+        )?;
+        let count: i64 = self.conn.query_row(
+            "SELECT failed_attempts FROM remote_invites WHERE invite_id = ?",
+            params![invite_id],
+            |row| row.get(0),
+        )?;
+        let count = count.max(0) as u32;
+        let burned = count >= max_failures;
+        if burned {
+            self.conn.execute(
+                "UPDATE remote_invites SET status='burned' WHERE invite_id = ? AND status = 'pending'",
+                params![invite_id],
+            )?;
+        }
+        Ok((count, burned))
     }
 
     pub fn remote_invite_mark_expired(&self, invite_id: &str) -> Result<bool> {

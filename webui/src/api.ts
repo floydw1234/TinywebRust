@@ -371,8 +371,6 @@ export interface EnrollBeginRequest {
   device_pubkey: string
   display_name: string
   device_cert: string // hex of the serialized DeviceCertificate protobuf
-  /** Founder-signed remote invite id (32 hex) for a remote join. */
-  remote_invite_id?: string
 }
 
 export interface EnrollBeginResult {
@@ -422,8 +420,6 @@ export interface EnrollPendingEntry {
   code_hash: string // hex, stored pairing-code hash (the enrollment's canonical id)
   expires_at: number // unix seconds
   invite_id?: string
-  remote_invite_id?: string
-  remote?: boolean
   is_fledgling?: boolean
   fledgling_sponsor_member_pubkey?: string // hex
 }
@@ -495,8 +491,6 @@ export interface EnrollApproveRequest {
   presence_nonce?: string // hex, 32 bytes, from POST /enroll/presence-challenge
   /** Hex Ed25519 signature by the joiner's device key over the TWPRESENCE digest. */
   presence_signature?: string
-  /** Founder-signed remote invite id; replaces the presence proof. */
-  remote_invite_id?: string
 }
 
 export interface EnrollApproveResult {
@@ -551,7 +545,7 @@ export async function putRemoteAdd(enabled: boolean): Promise<RemoteAddSetting> 
 
 export interface RemoteInvite {
   invite_id: string
-  joiner_member_pubkey: string
+  issuer: string
   role: string
   sponsor: string
   membership_kind: string
@@ -559,6 +553,10 @@ export interface RemoteInvite {
   expires_at: number
   created_at: number
   signature: string
+  /** Sealed link payload (ciphertext); the words are never stored. */
+  sealed_payload: string
+  failed_attempts: number
+  failed_attempts_max: number
   status: string
   used_at: number | null
 }
@@ -579,12 +577,14 @@ export async function getRemoteInvite(): Promise<RemoteInviteState> {
 
 export async function issueRemoteInvite(body: {
   invite_id: string
-  joiner_member_pubkey: string
   role: string
   membership_kind: string
+  fledgling_sponsor_member_pubkey?: string
   expires_at: number
   signature: string
   household_id: string
+  verifier_hash: string
+  sealed_payload: string
 }): Promise<RemoteInvite> {
   const r = await rawFetch('POST', '/enroll/remote-invite', {
     signed: true,
@@ -593,6 +593,51 @@ export async function issueRemoteInvite(body: {
   })
   throwIfError(r, 'Failed to issue remote invite')
   return r.json as RemoteInvite
+}
+
+/** POST /enroll/remote-invite/cancel — founder cancels the outstanding invite. */
+export async function cancelRemoteInvite(inviteId: string): Promise<{ status: string; invite_id: string }> {
+  const r = await rawFetch('POST', '/enroll/remote-invite/cancel', {
+    signed: true,
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ invite_id: inviteId }),
+  })
+  throwIfError(r, 'Failed to cancel remote invite')
+  return r.json as { status: string; invite_id: string }
+}
+
+export interface RemoteRedeemResult {
+  status: string // enrolled
+  member_pubkey: string
+  device_pubkey: string
+  role: string
+  membership_kind: string
+  sponsor: string
+  household_id: string
+  remote: boolean
+  remote_added: boolean
+}
+
+/**
+ * POST /enroll/remote-redeem — joiner redeems with the word key and
+ * is enrolled automatically (no approval step). Unauthenticated:
+ * the word key plus the member-signed device certificate are the
+ * authorization.
+ */
+export async function redeemRemoteInvite(body: {
+  invite_id: string
+  word_key: string
+  member_pubkey: string
+  device_pubkey: string
+  display_name: string
+  device_cert: string
+}): Promise<RemoteRedeemResult> {
+  const r = await rawFetch('POST', '/enroll/remote-redeem', {
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(body),
+  })
+  throwIfError(r, 'Remote redemption failed')
+  return r.json as RemoteRedeemResult
 }
 
 // ---- Message decryption helper ----

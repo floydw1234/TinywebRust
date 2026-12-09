@@ -619,34 +619,36 @@ pub fn verify_neighborhood_accept(
     }
 }
 
-/// Domain separator for the founder-signed remote-invite digest.
-pub const REMOTE_INVITE_DOMAIN: &[u8] = b"TWREMOTEINVITE\0";
+/// Domain separator for the founder-signed remote-invite digest (v2).
+pub const REMOTE_INVITE_DOMAIN: &[u8] = b"TWREMOTEINVITE2\0";
 
-/// Signing digest for a founder-signed remote enrollment invite:
-/// `SHA256("TWREMOTEINVITE\0" || invite_id (16 raw bytes) ||
-/// joiner_member_pubkey (32) || role_byte (1) || sponsor (32,
-/// the issuing founder member key) || kind_byte (1) ||
-/// SHA256(household_id) || expires_at (u64 LE))`.
+/// Signing digest for a founder-signed remote enrollment invite (v2,
+/// UX revision 2): `SHA256("TWREMOTEINVITE2\0" || invite_id (16 raw
+/// bytes) || role_byte (1) || sponsor (32) || kind_byte (1) ||
+/// SHA256(household_id) || expires_at (u64 LE) || verifier_hash (32))`.
+/// No joiner key is bound: the joiner's key is bound at redemption.
+/// `verifier_hash` is `SHA256(word_key)` for the 3 invite words; the
+/// box stores only that hash, never the words or the word key.
 /// `role_byte`/`kind_byte` use the enrollment-approval bytes.
 #[allow(clippy::too_many_arguments)]
 pub fn remote_invite_digest(
     invite_id: &[u8; 16],
-    joiner_member_pubkey: &[u8; SIGN_PUBKEY_SIZE],
     role_byte: u8,
     sponsor: &[u8; SIGN_PUBKEY_SIZE],
     kind_byte: u8,
     household_id: &str,
     expires_at: u64,
+    verifier_hash: &[u8; 32],
 ) -> [u8; 32] {
     let mut hasher = Sha256::new();
     hasher.update(REMOTE_INVITE_DOMAIN);
     hasher.update(invite_id);
-    hasher.update(joiner_member_pubkey);
     hasher.update([role_byte]);
     hasher.update(sponsor);
     hasher.update([kind_byte]);
     hasher.update(sha256(household_id.as_bytes()));
     hasher.update(expires_at.to_le_bytes());
+    hasher.update(verifier_hash);
     hasher.finalize().into()
 }
 
@@ -656,34 +658,56 @@ pub fn remote_invite_digest(
 pub fn verify_remote_invite(
     founder_member_pubkey: &[u8; SIGN_PUBKEY_SIZE],
     invite_id: &[u8; 16],
-    joiner_member_pubkey: &[u8; SIGN_PUBKEY_SIZE],
     role_byte: u8,
     sponsor: &[u8; SIGN_PUBKEY_SIZE],
     kind_byte: u8,
     household_id: &str,
     expires_at: u64,
+    verifier_hash: &[u8; 32],
     signature: &[u8],
 ) -> Result<()> {
     let digest = remote_invite_digest(
         invite_id,
-        joiner_member_pubkey,
         role_byte,
         sponsor,
         kind_byte,
         household_id,
         expires_at,
+        verifier_hash,
     );
     match verify_signature(founder_member_pubkey, &digest, signature) {
         Ok(()) => Ok(()),
         Err(e) => {
             eprintln!(
-                "identity: rejected remote invite founder={} joiner={}: {e}",
-                hex(founder_member_pubkey),
-                hex(joiner_member_pubkey)
+                "identity: rejected remote invite founder={}: {e}",
+                hex(founder_member_pubkey)
             );
             Err(e)
         }
     }
+}
+
+/// Word key for a remote invite (UX revision 2):
+/// `SHA256("TWREMOTEWORDS1\0" || invite_id (16 raw) || words)` where
+/// `words` is the 3 words lowercased, trimmed, joined by one space.
+/// The same key seals the invite link payload (client side) and is
+/// presented at redemption; the box stores only
+/// [`remote_invite_verifier_hash`] of it.
+pub fn remote_invite_word_key(invite_id: &[u8; 16], words_normalized: &str) -> [u8; 32] {
+    let mut hasher = Sha256::new();
+    hasher.update(b"TWREMOTEWORDS1\0");
+    hasher.update(invite_id);
+    hasher.update(words_normalized.as_bytes());
+    hasher.finalize().into()
+}
+
+/// Verifier the box stores for a remote invite:
+/// `SHA256("TWREMOTEVERIFIER\0" || word_key (32))`.
+pub fn remote_invite_verifier_hash(word_key: &[u8; 32]) -> [u8; 32] {
+    let mut hasher = Sha256::new();
+    hasher.update(b"TWREMOTEVERIFIER\0");
+    hasher.update(word_key);
+    hasher.finalize().into()
 }
 
 /// Domain separator for the presence-proof signing digest.

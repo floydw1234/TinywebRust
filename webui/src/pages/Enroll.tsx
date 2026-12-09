@@ -1,5 +1,6 @@
 import { useEffect, useState } from 'react'
 import {
+  cancelRemoteInvite,
   enrollPresenceChallenge,
   getBaseUrl,
   getEnrollPending,
@@ -11,7 +12,14 @@ import {
   type FamilyRoleMember,
   type RemoteInvite,
 } from '../api'
-import { parseRemoteInvitePayload, type RemoteRole } from '../utils/remote'
+import {
+  buildRemoteInviteLink,
+  parseRemoteInviteLink,
+  remoteInviteFromLocation,
+  unsealInvitePayload,
+  wordKeyFor,
+  type RemoteRole,
+} from '../utils/remote'
 import { getActiveFamilyId, recordFamilyBase } from '../utils/families'
 import {
   approverMemberPubkey,
@@ -20,9 +28,9 @@ import {
   createEnrollmentIdentity,
   getEnrollmentMeta,
   resetEnrollment,
-  issueRemoteInviteFor,
+  createRemoteInviteFor,
+  redeemRemoteInviteFor,
   submitEnrollmentApproval,
-  submitRemoteEnrollmentApproval,
   type EnrollApprovalRole,
   type EnrollmentMeta,
 } from '../utils/enrollment'
@@ -74,33 +82,51 @@ function defaultEntryState(sponsor: string): ApproverEntryState {
 }
 
 /**
- * Founder view for remote introduction: the remote-add switch, issuing
- * a single-use founder-signed invite (the payload below is handed to
- * the joiner out of band), the outstanding invite, and the daily cap.
- * Every node refusal is shown verbatim.
+ * Founder view for remote introduction (UX revision 2): the
+ * remote-add switch, creating an invite (role/sponsor pickers),
+ * the link plus 3 words, and the waiting card (expiry countdown,
+ * cancel, re-send). The words are shown only here, only at
+ * creation; the box stores only a hash of the word key. Every
+ * node refusal is shown verbatim.
  */
 function FounderRemotePanel() {
   const [enabled, setEnabled] = useState<boolean | null>(null)
   const [outstanding, setOutstanding] = useState<RemoteInvite | null>(null)
   const [usedToday, setUsedToday] = useState(0)
-  const [joiner, setJoiner] = useState('')
+  const [roles, setRoles] = useState<FamilyRoleMember[]>([])
   const [role, setRole] = useState<RemoteRole>('user')
-  const [payload, setPayload] = useState('')
+  const [kind, setKind] = useState<'resident' | 'helper'>('resident')
+  const [sponsor, setSponsor] = useState('')
+  const [link, setLink] = useState('')
+  const [words, setWords] = useState<string[]>([])
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState('')
   const [note, setNote] = useState('')
+  const [nowSec, setNowSec] = useState(() => Math.floor(Date.now() / 1000))
 
   const load = async () => {
     try {
-      const [sw, inv] = await Promise.all([getRemoteAdd(), getRemoteInvite()])
+      const [sw, inv, roleList] = await Promise.all([
+        getRemoteAdd(),
+        getRemoteInvite(),
+        getFamilyRoles().catch(() => [] as FamilyRoleMember[]),
+      ])
       setEnabled(sw.enabled)
       setOutstanding(inv.invite)
       setUsedToday(inv.remote_used_last_24h)
+      setRoles(roleList)
+      if (!sponsor && roleList.length) setSponsor(roleList[0].member_pubkey)
     } catch (e) {
       setError(errText(e))
     }
   }
-  useEffect(() => { void load() }, [])
+  useEffect(() => { void load() }, []) // eslint-disable-line react-hooks/exhaustive-deps
+
+  useEffect(() => {
+    if (!outstanding) return
+    const t = window.setInterval(() => setNowSec(Math.floor(Date.now() / 1000)), 1000)
+    return () => window.clearInterval(t)
+  }, [outstanding])
 
   const toggle = async () => {
     setBusy(true); setError(''); setNote('')
@@ -113,27 +139,52 @@ function FounderRemotePanel() {
     } catch (e) { setError(errText(e)) } finally { setBusy(false) }
   }
 
-  const issue = async () => {
+  const create = async () => {
     setBusy(true); setError(''); setNote('')
     try {
-      const invite = await issueRemoteInviteFor({
-        joinerMemberPubkey: joiner.trim().toLowerCase(),
+      const created = await createRemoteInviteFor({
         role,
-        membershipKind: 'resident',
+        membershipKind: kind,
+        sponsorMemberPubkey: role === 'fledgling' ? sponsor : undefined,
       })
-      setPayload(JSON.stringify(invite, null, 2))
-      setNote('Invite issued — hand this payload to the joiner. It is single-use and expires in about 15 minutes.')
+      setLink(created.link)
+      setWords(created.words)
+      setNote('Invite created. Send the link to the joiner, and tell them the 3 words by voice — never send the words with the link.')
       await load()
     } catch (e) { setError(errText(e)) } finally { setBusy(false) }
   }
+
+  const cancel = async () => {
+    if (!outstanding) return
+    setBusy(true); setError(''); setNote('')
+    try {
+      await cancelRemoteInvite(outstanding.invite_id)
+      setLink(''); setWords([])
+      setNote('Invite cancelled. You can create a new one.')
+      await load()
+    } catch (e) { setError(errText(e)) } finally { setBusy(false) }
+  }
+
+  const copy = async (text: string, what: string) => {
+    try {
+      await navigator.clipboard.writeText(text)
+      setNote(`${what} copied.`)
+    } catch { setError(`Could not copy the ${what.toLowerCase()} — copy it by hand.`) }
+  }
+
+  const remaining = outstanding ? Math.max(0, outstanding.expires_at - nowSec) : 0
+  const waitingLink = outstanding ? buildRemoteInviteLink(outstanding.invite_id, outstanding.sealed_payload) : ''
 
   return (
     <div className="card">
       <h2>Remote introduction (founder)</h2>
       <p className="status-line">
-        Remote enrollment is refused while the switch is OFF. An invite is founder-signed,
-        single-use, bound to one joiner key, role, sponsor and household, and expires in
-        about 15 minutes. At most 1 outstanding invite and 3 remote enrollments per day.
+        Remote enrollment is refused while the switch is OFF. An invite is a link plus 3
+        words: the link is sealed with a key from the words, the box stores only a hash of
+        that key, and the joiner is enrolled automatically when they open the link and type
+        the words — there is no approval step. Single-use, expires in 24 hours, at most 1
+        outstanding invite and 3 remote enrollments per day. Five wrong-words attempts burn
+        the invite.
       </p>
       <p className="status-line">
         Switch: <strong>{enabled === null ? '…' : enabled ? 'ON' : 'OFF'}</strong>
@@ -143,35 +194,177 @@ function FounderRemotePanel() {
         </button>
         <button className="secondary" onClick={() => void load()} disabled={busy} style={{ marginLeft: 8 }}>Refresh</button>
       </p>
-      {outstanding ? (
-        <p className="status-line">
-          Outstanding invite: <span className="mono">{outstanding.invite_id}</span> for joiner{' '}
-          <span className="mono" title={outstanding.joiner_member_pubkey}>{shortHex(outstanding.joiner_member_pubkey)}</span>
-          {' · '}role {outstanding.role}{' · '}expires {new Date(outstanding.expires_at * 1000).toLocaleString()}
-        </p>
-      ) : (
-        <p className="status-line">No outstanding invite.</p>
-      )}
-      <label className="field">Joiner member pubkey (hex, from the joiner)</label>
+      <label className="field">Role for the joiner</label>
       <div className="row">
-        <input type="text" value={joiner} onChange={(e) => setJoiner(e.target.value)} style={{ width: 420 }} placeholder="64 hex chars" />
         <select value={role} onChange={(e) => setRole(e.target.value as RemoteRole)}>
           <option value="user">user</option>
           <option value="super_user">super user</option>
           <option value="fledgling">fledgling</option>
         </select>
-        <button onClick={() => void issue()} disabled={busy || !/^[0-9a-f]{64}$/.test(joiner.trim().toLowerCase())}>
-          Issue invite
-        </button>
+        <select value={kind} onChange={(e) => setKind(e.target.value as 'resident' | 'helper')}>
+          <option value="resident">resident</option>
+          <option value="helper">helper</option>
+        </select>
       </div>
-      {payload && (
+      {role === 'fledgling' && (
         <div>
-          <label className="field">Invite payload — hand this to the joiner</label>
-          <textarea readOnly value={payload} rows={10} style={{ width: '100%' }} />
+          <label className="field">Sponsor for the fledgling</label>
+          <div className="row">
+            <select value={sponsor} onChange={(e) => setSponsor(e.target.value)} style={{ maxWidth: 420 }}>
+              <option value="">— choose sponsor —</option>
+              {roles.map((m) => (
+                <option key={m.member_pubkey} value={m.member_pubkey.toLowerCase()}>
+                  {shortHex(m.member_pubkey)} ({m.role})
+                </option>
+              ))}
+            </select>
+          </div>
         </div>
       )}
+      <div className="row" style={{ marginTop: 8 }}>
+        <button onClick={() => void create()} disabled={busy || !!outstanding || (role === 'fledgling' && !sponsor)}>
+          {busy ? 'Working…' : 'Create invite'}
+        </button>
+        {outstanding && <span className="status-line">Cancel the waiting invite below before creating another.</span>}
+      </div>
+      {link && words.length === 3 && (
+        <div style={{ borderTop: '1px solid #ddd', paddingTop: 10, marginTop: 10 }}>
+          <label className="field">Invite link — send this to the joiner</label>
+          <textarea readOnly value={link} rows={3} style={{ width: '100%' }} />
+          <div className="row">
+            <button className="secondary" onClick={() => void copy(link, 'Link')}>Copy link</button>
+          </div>
+          <label className="field">The 3 words — tell the joiner by voice only. Never send them with the link.</label>
+          <div className="pairing-code">{words.join('  ')}</div>
+        </div>
+      )}
+      {outstanding && (
+        <div style={{ borderTop: '1px solid #ddd', paddingTop: 10, marginTop: 10 }}>
+          <p className="status-line">
+            <strong>Waiting for the joiner…</strong>{' '}
+            Invite <span className="mono">{outstanding.invite_id}</span>
+            {' · '}role {outstanding.role}{' · '}{outstanding.membership_kind}
+            {' · '}sponsor <span className="mono" title={outstanding.sponsor}>{shortHex(outstanding.sponsor)}</span>
+          </p>
+          <p className="status-line">
+            {remaining > 0
+              ? <>Expires in <strong>{formatCountdown(remaining)}</strong> ({new Date(outstanding.expires_at * 1000).toLocaleString()})</>
+              : <>Expired — cancel and create a new invite.</>}
+            {' · '}Wrong-words attempts: {outstanding.failed_attempts}/{outstanding.failed_attempts_max}
+          </p>
+          <div className="row">
+            <button className="secondary" onClick={() => void copy(waitingLink, 'Link')}>Re-send link (copy)</button>
+            <button className="secondary" onClick={() => void cancel()} disabled={busy}>Cancel invite</button>
+          </div>
+          <p className="status-line">
+            The words are not stored anywhere — if you lose them, cancel this invite and create a new one.
+          </p>
+        </div>
+      )}
+      {!outstanding && <p className="status-line">No outstanding invite.</p>}
       {error && <p className="status-line status-bad">{error}</p>}
       {note && <p className="status-line status-ok">{note}</p>}
+    </div>
+  )
+}
+
+/**
+ * Joiner view for remote introduction (UX revision 2): open the
+ * link, one prompt for the 3 words, then in. The display-name
+ * step is the normal first-run step, after the words open the
+ * link. Enrolled automatically — no founder approval.
+ */
+function JoinerRemotePanel({ onJoined }: { onJoined: () => void }) {
+  const [linkText, setLinkText] = useState(() => {
+    const fromUrl = remoteInviteFromLocation()
+    return fromUrl ? buildRemoteInviteLink(fromUrl.inviteId, fromUrl.sealed) : ''
+  })
+  const [words, setWords] = useState<string[]>(['', '', ''])
+  const [stage, setStage] = useState<'words' | 'name' | 'done'>('words')
+  const [displayName, setDisplayName] = useState('')
+  const [result, setResult] = useState('')
+  const [busy, setBusy] = useState(false)
+  const [error, setError] = useState('')
+  const [note, setNote] = useState('')
+
+  const parsed = (() => {
+    try { return linkText.trim() ? parseRemoteInviteLink(linkText) : null } catch { return null }
+  })()
+
+  const submitWords = async () => {
+    setBusy(true); setError(''); setNote('')
+    try {
+      if (!parsed) throw new Error('Paste the whole invite link the founder sent you first.')
+      const key = wordKeyFor(parsed.inviteId, words)
+      await unsealInvitePayload(parsed.sealed, key)
+      setStage('name')
+      setNote('Words accepted. Now the normal first-run step: choose how the family sees you.')
+    } catch (e) {
+      // Wrong words: redeem with the wrong key so the box counts
+      // the attempt (it burns the invite after 5), then show its answer.
+      if (parsed) {
+        try {
+          await redeemRemoteInviteFor({ inviteId: parsed.inviteId, sealed: parsed.sealed, words, displayName: 'Member' })
+        } catch (serverError) {
+          setError(errText(serverError))
+          setBusy(false)
+          return
+        }
+      }
+      setError(errText(e))
+    } finally { setBusy(false) }
+  }
+
+  const join = async () => {
+    setBusy(true); setError(''); setNote('')
+    try {
+      if (!parsed) throw new Error('Paste the whole invite link the founder sent you first.')
+      const name = displayName.trim() || 'Member'
+      const res = await redeemRemoteInviteFor({ inviteId: parsed.inviteId, sealed: parsed.sealed, words, displayName: name })
+      setResult(`Enrolled as ${name} — role ${res.role}, remote-added. This browser now signs as you.`)
+      setStage('done')
+      onJoined()
+    } catch (e) { setError(errText(e)) } finally { setBusy(false) }
+  }
+
+  return (
+    <div className="card">
+      <h2>Join with an invite link</h2>
+      <p className="status-line">
+        Open the link the founder sent you, type the 3 words they told you by voice, and you
+        are in — enrolled automatically, with no approval step.
+      </p>
+      <label className="field">Invite link (from the founder)</label>
+      <textarea value={linkText} onChange={(e) => setLinkText(e.target.value)} rows={3} style={{ width: '100%' }} placeholder="Paste the founder's invite link here" />
+      {stage === 'words' && (
+        <div>
+          <label className="field">The 3 words (the founder told you these by voice)</label>
+          <div className="row">
+            {words.map((w, i) => (
+              <input key={i} type="text" value={w} onChange={(e) => {
+                const next = [...words]; next[i] = e.target.value; setWords(next)
+              }} style={{ width: 140 }} placeholder={`word ${i + 1}`} autoComplete="off" />
+            ))}
+            <button onClick={() => void submitWords()} disabled={busy || !parsed || words.some((w) => !w.trim())}>
+              {busy ? 'Working…' : 'Continue'}
+            </button>
+          </div>
+        </div>
+      )}
+      {stage === 'name' && (
+        <div>
+          <label className="field">Display name (how the family sees this member)</label>
+          <div className="row">
+            <input type="text" value={displayName} onChange={(e) => setDisplayName(e.target.value)} style={{ width: 260 }} placeholder="e.g. Web Tester" />
+            <button onClick={() => void join()} disabled={busy}>
+              {busy ? 'Working…' : 'Join the household'}
+            </button>
+          </div>
+        </div>
+      )}
+      {stage === 'done' && <p className="status-line status-ok">{result}</p>}
+      {error && <p className="status-line status-bad">{error}</p>}
+      {note && <p className="status-line">{note}</p>}
     </div>
   )
 }
@@ -264,25 +457,6 @@ function ApproverPanel() {
           'Show the nonce to the joiner — their device key signs TWPRESENCE(nonce, code_hash, your device pubkey). Paste the signature below, then Approve.',
         ],
       })
-    } catch (e) {
-      patchEntry(entry.code_hash, { busy: false, error: errText(e) })
-    }
-  }
-
-  const doRemoteApprove = async (entry: EnrollPendingEntry) => {
-    const state = entries[entry.code_hash] || defaultEntryState(selfPubkey)
-    patchEntry(entry.code_hash, { busy: true, error: '', note: '' })
-    try {
-      const result = await submitRemoteEnrollmentApproval({
-        pending: entry,
-        role: state.role,
-        sponsorMemberPubkey: state.sponsor || selfPubkey || undefined,
-      })
-      patchEntry(entry.code_hash, {
-        busy: false,
-        note: `Remote-approved — ${entry.display_name} is now enrolled (remote-added) as ${result.role || state.role}.`,
-      })
-      await loadPending()
     } catch (e) {
       patchEntry(entry.code_hash, { busy: false, error: errText(e) })
     }
@@ -382,16 +556,7 @@ function ApproverPanel() {
                 ? 'Expired'
                 : `Expires ${new Date(entry.expires_at * 1000).toLocaleString()}`}
               {entry.is_fledgling ? ' · joiner asked for fledgling' : ''}
-              {entry.remote ? ` · remote invite ${entry.remote_invite_id || ''}` : ''}
             </p>
-            {entry.remote && (
-              <div className="row" style={{ marginTop: 8 }}>
-                <span className="status-line">Remote-added enrollment — no presence proof needed:</span>
-                <button onClick={() => void doRemoteApprove(entry)} disabled={state.busy}>
-                  {state.busy ? 'Working…' : 'Approve remotely'}
-                </button>
-              </div>
-            )}
             <label className="field">Role</label>
             <div className="row">
               <select
@@ -487,7 +652,6 @@ export default function Enroll({ onIdentityChanged }: Props) {
   const [error, setError] = useState('')
   const [note, setNote] = useState('')
   const [nowSec, setNowSec] = useState(() => Math.floor(Date.now() / 1000))
-  const [inviteText, setInviteText] = useState('')
 
   const refresh = () => setMeta(getEnrollmentMeta())
   const pending = meta?.phase === 'pending' && !!meta.code
@@ -553,35 +717,6 @@ export default function Enroll({ onIdentityChanged }: Props) {
     } catch (e) {
       console.error('Create/begin enrollment failed:', e)
       setError(`Could not start enrollment: ${errText(e)}`)
-      refresh()
-    } finally {
-      setBusy(false)
-    }
-  }
-
-  const doRedeemInvite = async () => {
-    setBusy(true)
-    setError('')
-    setNote('')
-    try {
-      const invite = parseRemoteInvitePayload(inviteText)
-      const current = getEnrollmentMeta()
-      if (!current) {
-        setError('Create an identity first, share its member pubkey with the founder, then redeem the invite they issue for that key.')
-        return
-      }
-      if (invite.joiner_member_pubkey.toLowerCase() !== current.memberPubkey.toLowerCase()) {
-        setError('This invite is for a different joiner key than this browser’s enrollment identity.')
-        return
-      }
-      const res = await beginEnrollment(invite.invite_id)
-      setNote(
-        `Remote invite redeemed — pairing opened until ${new Date(res.expires_at * 1000).toLocaleTimeString()}. The founder approves remotely; this page waits below.`,
-      )
-      refresh()
-    } catch (e) {
-      console.error('Redeem invite failed:', e)
-      setError(`Could not redeem invite: ${errText(e)}`)
       refresh()
     } finally {
       setBusy(false)
@@ -737,30 +872,10 @@ export default function Enroll({ onIdentityChanged }: Props) {
           </div>
         )}
 
-        <div style={{ borderTop: '1px solid #ddd', paddingTop: 10, marginTop: 10 }}>
-          <label className="field">Remote invite payload (from the founder)</label>
-          <textarea
-            value={inviteText}
-            onChange={(e) => setInviteText(e.target.value)}
-            rows={6}
-            style={{ width: '100%' }}
-            placeholder="Paste the founder's invite JSON here"
-          />
-          <div className="row" style={{ marginTop: 8 }}>
-            <button onClick={doRedeemInvite} disabled={busy || !inviteText.trim()}>
-              {busy ? 'Working…' : 'Redeem invite & begin enrollment'}
-            </button>
-          </div>
-          <p className="status-line">
-            Redeeming completes the normal enrollment with the invite instead of a Bluetooth
-            presence proof; the founder then approves remotely and this page lands on the
-            waiting screen above.
-          </p>
-        </div>
-
         {error && <p className="status-line status-bad">{error}</p>}
         {note && <p className="status-line">{note}</p>}
       </div>
+      <JoinerRemotePanel onJoined={() => { onIdentityChanged(); refresh() }} />
       <FounderRemotePanel />
       <ApproverPanel />
     </div>
