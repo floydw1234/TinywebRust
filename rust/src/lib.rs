@@ -99,6 +99,11 @@ pub struct NodeConfig {
     /// serves LIGHT (`TINYWEB_LIGHT_DATASETS`): no box-share
     /// reading keys held and no classification for them.
     pub light_datasets: Vec<String>,
+    /// Datasets (founder member pubkeys, lowercase hex) granted
+    /// FULL on this box even when foreign-founded
+    /// (`TINYWEB_FULL_DATASETS`); the opt-in counterpart to the
+    /// neighborhood LIGHT default.
+    pub full_datasets: Vec<String>,
     /// Additional dataset names served by this box under
     /// `/d/<name>/` (`TINYWEB_DATASETS`); the primary dataset is
     /// always served and never listed here.
@@ -130,6 +135,7 @@ impl Default for NodeConfig {
             wake_secret: None,
             classifier_enabled: true,
             light_datasets: Vec::new(),
+            full_datasets: Vec::new(),
             datasets: Vec::new(),
             datasets_rejected: Vec::new(),
         }
@@ -233,6 +239,38 @@ enum DatasetPosture {
 /// Posture for one dataset: `TINYWEB_CLASSIFIER=off` forces the
 /// node's own dataset Light; otherwise a dataset listed in
 /// `TINYWEB_LIGHT_DATASETS` runs Light; everything else is Full.
+/// Posture for an ADDITIONAL dataset (P2): like
+/// [`dataset_posture`], plus the neighborhood default — a
+/// dataset founded by a different household than this box's
+/// primary (a joined neighborhood, replicated here) runs LIGHT
+/// unless this box was granted FULL for it via
+/// `TINYWEB_FULL_DATASETS` (the neighborhood key-holding grant,
+/// off by default). A dataset founded by the primary household
+/// (hosted home) keeps the default FULL posture.
+fn extra_dataset_posture(
+    config: &NodeConfig,
+    dataset_id: Option<&str>,
+    primary_id: Option<&str>,
+) -> (DatasetPosture, &'static str) {
+    if !config.classifier_enabled {
+        return (DatasetPosture::Light, "TINYWEB_CLASSIFIER=off");
+    }
+    if let Some(id) = dataset_id {
+        if config.light_datasets.iter().any(|d| d == id) {
+            return (DatasetPosture::Light, "TINYWEB_LIGHT_DATASETS");
+        }
+        if config.full_datasets.iter().any(|d| d == id) {
+            return (DatasetPosture::Full, "TINYWEB_FULL_DATASETS");
+        }
+        if let Some(primary) = primary_id {
+            if id != primary {
+                return (DatasetPosture::Light, "neighborhood default (foreign-founded)");
+            }
+        }
+    }
+    (DatasetPosture::Full, "default")
+}
+
 fn dataset_posture(
     config: &NodeConfig,
     dataset_id: Option<&str>,
@@ -340,6 +378,9 @@ pub fn apply_env_overrides(config: &mut NodeConfig) {
     }
     if let Ok(v) = std::env::var("TINYWEB_LIGHT_DATASETS") {
         config.light_datasets = parse_light_datasets(Some(&v));
+    }
+    if let Ok(v) = std::env::var("TINYWEB_FULL_DATASETS") {
+        config.full_datasets = parse_light_datasets(Some(&v));
     }
     if let Ok(v) = std::env::var("TINYWEB_DATASETS") {
         let (valid, rejected) = parse_datasets(Some(&v));
@@ -985,6 +1026,10 @@ pub fn run() -> i32 {
             "warning: ignoring invalid TINYWEB_DATASETS entry \"{rejected}\" (names must match [a-z0-9-]{{1,32}}; \"primary\" is reserved)"
         );
     }
+    let primary_founder_id: Option<String> = {
+        let s = store.lock().unwrap();
+        founder_pubkey_hex(&s)
+    };
     let mut extra_datasets: Vec<ExtraDataset> = Vec::new();
     for name in &config.datasets {
         if let Err(e) = ensure_dataset_directories(name) {
@@ -1015,9 +1060,10 @@ pub fn run() -> i32 {
             let s = extra_store.lock().unwrap();
             founder_pubkey_hex(&s)
         };
-        let (posture, posture_reason) = dataset_posture(&config, founder_id.as_deref());
+        let (posture, posture_reason) =
+            extra_dataset_posture(&config, founder_id.as_deref(), primary_founder_id.as_deref());
         log_dataset_line(name, &extra_db_path, founder_id.as_deref(), posture, posture_reason);
-        println!("dataset \"{name}\": gossip/sync is disabled for it in P1 (API only)");
+        println!("dataset \"{name}\": per-dataset box sync enabled (P2) under /d/{name}/");
         extra_datasets.push(ExtraDataset {
             name: name.clone(),
             store: extra_store,
@@ -1210,7 +1256,7 @@ pub fn run() -> i32 {
     let _pipeline = service.attach_ingest(
         store.clone(),
         validation_config,
-        Some(decryptor),
+        Some(decryptor.clone()),
     );
     if let Some(scanner) = &box_scanner {
         _pipeline.set_scanner(scanner.clone());
@@ -1353,6 +1399,52 @@ pub fn run() -> i32 {
             }
         });
         println!("sync: box-to-box sync loop started");
+        // Per-dataset sync loops (P2): each additional dataset
+        // gets its own ingest pipeline (no UDP gossip) and sync
+        // loop over its own store/blob dir under its `/d/<name>`
+        // prefix. LIGHT datasets sync without a scanner.
+        for extra in &extra_datasets {
+            let mut ds_service = GossipService::new(0, None, None);
+            let ds_pipeline = ds_service.attach_ingest(
+                extra.store.clone(),
+                validation_config,
+                Some(decryptor.clone()),
+            );
+            if extra.posture == DatasetPosture::Full {
+                if let Some(scanner) = &shared_scanner {
+                    ds_pipeline.set_scanner(scanner.clone());
+                }
+            }
+            let ds_store = extra.store.clone();
+            let ds_running = cleanup_running.clone();
+            let ds_hostname = config.hostname.clone();
+            let ds_blob_dir = extra.blob_dir.clone();
+            let ds_prefix = format!("/d/{}", extra.name);
+            let ds_name = extra.name.clone();
+            std::thread::spawn(move || {
+                let interval = std::env::var("TINYWEB_SYNC_INTERVAL_SECONDS")
+                    .ok()
+                    .and_then(|v| v.parse::<u64>().ok())
+                    .filter(|n| *n >= 30)
+                    .unwrap_or(300);
+                let mut waited = 0u64;
+                while ds_running.load(Ordering::SeqCst) {
+                    std::thread::sleep(std::time::Duration::from_secs(1));
+                    waited += 1;
+                    if waited >= interval {
+                        waited = 0;
+                        crate::sync::run_dataset_sync_rounds(
+                            &ds_store,
+                            &ds_pipeline,
+                            &ds_hostname,
+                            ds_blob_dir.clone(),
+                            &ds_prefix,
+                        );
+                    }
+                }
+            });
+            println!("sync: dataset \"{ds_name}\" sync loop started (/d/{ds_name})");
+        }
     }
 
     // Push wake-ups: without a wake secret they are disabled
@@ -1696,6 +1788,42 @@ mod tests {
         assert_eq!(
             dataset_posture(&cfg, None),
             (DatasetPosture::Light, "TINYWEB_CLASSIFIER=off")
+        );
+    }
+
+    #[test]
+    fn extra_dataset_posture_defaults_light_for_foreign_founder() {
+        let primary = "ab".repeat(32);
+        let foreign = "cd".repeat(32);
+        let cfg = NodeConfig::default();
+        // Foreign-founded (joined neighborhood) -> Light by default.
+        assert_eq!(
+            extra_dataset_posture(&cfg, Some(&foreign), Some(&primary)),
+            (DatasetPosture::Light, "neighborhood default (foreign-founded)")
+        );
+        // Same founder as primary (hosted home) -> Full.
+        assert_eq!(
+            extra_dataset_posture(&cfg, Some(&primary), Some(&primary)),
+            (DatasetPosture::Full, "default")
+        );
+        // No primary yet -> Full default.
+        assert_eq!(
+            extra_dataset_posture(&cfg, Some(&foreign), None),
+            (DatasetPosture::Full, "default")
+        );
+        // FULL grant overrides the neighborhood default.
+        let mut cfg = NodeConfig::default();
+        cfg.full_datasets = vec![foreign.clone()];
+        assert_eq!(
+            extra_dataset_posture(&cfg, Some(&foreign), Some(&primary)),
+            (DatasetPosture::Full, "TINYWEB_FULL_DATASETS")
+        );
+        // LIGHT list still forces Light even for the primary founder.
+        let mut cfg = NodeConfig::default();
+        cfg.light_datasets = vec![primary.clone()];
+        assert_eq!(
+            extra_dataset_posture(&cfg, Some(&primary), Some(&primary)),
+            (DatasetPosture::Light, "TINYWEB_LIGHT_DATASETS")
         );
     }
 

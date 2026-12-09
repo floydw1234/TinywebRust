@@ -1309,6 +1309,24 @@ pub struct BoxPairRequest {
     pub resolved_at: Option<u64>,
 }
 
+/// One member household of a neighborhood dataset (P2): the
+/// household founder's member pubkey, with the two signed
+/// approvals that admitted it — the neighborhood founder's
+/// admit signature and the household founder's accept
+/// signature. `status` is `pending` (admitted, not yet
+/// accepted) or `active` (both approvals recorded).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NeighborhoodMember {
+    pub household_founder_pubkey: [u8; PUBKEY_SIZE],
+    pub household_name: String,
+    pub neighborhood_founder_pubkey: [u8; PUBKEY_SIZE],
+    pub status: String,
+    pub admitted_at: u64,
+    pub admit_signature: Vec<u8>,
+    pub accepted_at: Option<u64>,
+    pub accept_signature: Vec<u8>,
+}
+
 /// One row of the `presence_challenges` table: a single-use
 /// Bluetooth presence challenge bound to one pending enrollment.
 /// The enrollment is identified by its canonical id — the pairing
@@ -1586,6 +1604,7 @@ const ADD_PAIRING_FLEDGLING_SPONSOR: &str =
     "ALTER TABLE pairing_codes ADD COLUMN fledgling_sponsor_member_pubkey BLOB;";
 const CREATE_BOX_PAIR_REQUESTS: &str = "CREATE TABLE IF NOT EXISTS box_pair_requests ( id INTEGER PRIMARY KEY AUTOINCREMENT, node_pubkey BLOB NOT NULL UNIQUE, address TEXT NOT NULL, gossip_port INTEGER NOT NULL, api_port INTEGER NOT NULL, status TEXT NOT NULL DEFAULT 'pending', requested_at INTEGER NOT NULL, resolved_at INTEGER);";
 const CREATE_PRESENCE_CHALLENGES: &str = "CREATE TABLE IF NOT EXISTS presence_challenges ( code_hash BLOB PRIMARY KEY, nonce_hash BLOB NOT NULL, status TEXT NOT NULL DEFAULT 'pending', created_at INTEGER NOT NULL, expires_at INTEGER NOT NULL, used_at INTEGER);";
+const CREATE_NEIGHBORHOOD_MEMBERS: &str = "CREATE TABLE IF NOT EXISTS neighborhood_members ( household_founder_pubkey BLOB PRIMARY KEY, household_name TEXT NOT NULL DEFAULT '', neighborhood_founder_pubkey BLOB NOT NULL, status TEXT NOT NULL DEFAULT 'pending', admitted_at INTEGER NOT NULL DEFAULT 0, admit_signature BLOB NOT NULL DEFAULT X'', accepted_at INTEGER, accept_signature BLOB NOT NULL DEFAULT X'');";
 const CREATE_STREAM_TOKENS: &str = "CREATE TABLE IF NOT EXISTS stream_tokens ( token_hash BLOB PRIMARY KEY, member_pubkey BLOB NOT NULL, blob_id BLOB NOT NULL, created_at INTEGER NOT NULL, expires_at INTEGER NOT NULL);";
 const CREATE_PUSH_TOKENS: &str = "CREATE TABLE IF NOT EXISTS push_tokens ( member_pubkey BLOB NOT NULL, device_pubkey BLOB NOT NULL, platform TEXT NOT NULL, token TEXT NOT NULL, environment TEXT NOT NULL DEFAULT 'sandbox', updated_at INTEGER NOT NULL DEFAULT 0, PRIMARY KEY (device_pubkey, platform));";
 const CREATE_CALL_STATS: &str = "CREATE TABLE IF NOT EXISTS call_stats ( id INTEGER PRIMARY KEY AUTOINCREMENT, call_id TEXT NOT NULL, role TEXT NOT NULL, duration_seconds REAL NOT NULL, path TEXT NOT NULL, packets_lost_pct REAL NOT NULL, jitter_ms REAL NOT NULL, rtt_ms REAL NOT NULL, ended_reason TEXT NOT NULL DEFAULT '', member_pubkey BLOB NOT NULL, device_pubkey BLOB NOT NULL, received_at INTEGER NOT NULL DEFAULT 0);";
@@ -1805,6 +1824,7 @@ impl Store {
         self.gossip_peers_init()?;
         self.node_trust_init()?;
         self.box_pair_init()?;
+        self.neighborhood_members_init()?;
         self.devices_init()?;
         self.pairings_init()?;
         self.household_settings_init()?;
@@ -3895,6 +3915,94 @@ impl Store {
             params![now as i64, id],
         )?;
         Ok(changed > 0)
+    }
+
+    // -- neighborhood member households (P2) ----------------------
+
+    pub fn neighborhood_members_init(&self) -> Result<()> {
+        self.conn.execute_batch(CREATE_NEIGHBORHOOD_MEMBERS)?;
+        Ok(())
+    }
+
+    /// Record (or refresh a still-pending) admission. An already
+    /// `active` row is never downgraded.
+    pub fn neighborhood_member_admit(
+        &self,
+        household_founder: &[u8; PUBKEY_SIZE],
+        household_name: &str,
+        neighborhood_founder: &[u8; PUBKEY_SIZE],
+        admitted_at: u64,
+        admit_signature: &[u8],
+    ) -> Result<()> {
+        self.neighborhood_members_init()?;
+        self.conn.execute(
+            "INSERT INTO neighborhood_members (household_founder_pubkey, household_name, neighborhood_founder_pubkey, status, admitted_at, admit_signature) VALUES (?, ?, ?, 'pending', ?, ?) ON CONFLICT(household_founder_pubkey) DO UPDATE SET household_name=excluded.household_name, neighborhood_founder_pubkey=excluded.neighborhood_founder_pubkey, admitted_at=excluded.admitted_at, admit_signature=excluded.admit_signature WHERE neighborhood_members.status != 'active'",
+            params![&household_founder[..], household_name, &neighborhood_founder[..], admitted_at as i64, admit_signature],
+        )?;
+        Ok(())
+    }
+
+    /// Record the household founder's acceptance, activating a
+    /// pending admission. Returns `false` when no pending row exists.
+    pub fn neighborhood_member_accept(
+        &self,
+        household_founder: &[u8; PUBKEY_SIZE],
+        accepted_at: u64,
+        accept_signature: &[u8],
+    ) -> Result<bool> {
+        self.neighborhood_members_init()?;
+        let changed = self.conn.execute(
+            "UPDATE neighborhood_members SET status='active', accepted_at=?, accept_signature=? WHERE household_founder_pubkey=? AND status='pending'",
+            params![accepted_at as i64, accept_signature, &household_founder[..]],
+        )?;
+        Ok(changed > 0)
+    }
+
+    /// Merge one replicated member row: active beats pending,
+    /// otherwise the newest admission wins. Used by roster sync.
+    pub fn neighborhood_member_merge(&self, m: &NeighborhoodMember) -> Result<()> {
+        self.neighborhood_members_init()?;
+        if let Some(local) = self.neighborhood_member_get(&m.household_founder_pubkey)? {
+            if local.status == "active" {
+                return Ok(());
+            }
+            if m.status != "active" && m.admitted_at <= local.admitted_at {
+                return Ok(());
+            }
+        }
+        self.conn.execute(
+            "INSERT OR REPLACE INTO neighborhood_members (household_founder_pubkey, household_name, neighborhood_founder_pubkey, status, admitted_at, admit_signature, accepted_at, accept_signature) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+            params![&m.household_founder_pubkey[..], m.household_name, &m.neighborhood_founder_pubkey[..], m.status, m.admitted_at as i64, &m.admit_signature[..], m.accepted_at.map(|v| v as i64), &m.accept_signature[..]],
+        )?;
+        Ok(())
+    }
+
+    pub fn neighborhood_member_get(
+        &self,
+        household_founder: &[u8; PUBKEY_SIZE],
+    ) -> Result<Option<NeighborhoodMember>> {
+        self.neighborhood_members_init()?;
+        let mut stmt = self.conn.prepare(
+            "SELECT household_founder_pubkey, household_name, neighborhood_founder_pubkey, status, admitted_at, admit_signature, accepted_at, accept_signature FROM neighborhood_members WHERE household_founder_pubkey = ?",
+        )?;
+        let mut rows = stmt.query(params![&household_founder[..]])?;
+        match rows.next()? {
+            Some(row) => Ok(Some(neighborhood_member_from_row(row)?)),
+            None => Ok(None),
+        }
+    }
+
+    pub fn neighborhood_members_list(&self) -> Result<Vec<NeighborhoodMember>> {
+        self.neighborhood_members_init()?;
+        let mut stmt = self.conn.prepare(
+            "SELECT household_founder_pubkey, household_name, neighborhood_founder_pubkey, status, admitted_at, admit_signature, accepted_at, accept_signature FROM neighborhood_members ORDER BY household_founder_pubkey ASC",
+        )?;
+        let rows = stmt.query_map([], neighborhood_member_from_row)?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row?);
+        }
+        Ok(out)
     }
 
     /// Every user row for a roster snapshot export.
@@ -10651,6 +10759,22 @@ fn box_pair_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<BoxPairRequest
         status: row.get(6)?,
         requested_at: row.get::<_, i64>(7)? as u64,
         resolved_at: resolved.map(|v| v as u64),
+    })
+}
+
+fn neighborhood_member_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<NeighborhoodMember> {
+    let household_blob: Vec<u8> = row.get(0)?;
+    let neighborhood_blob: Vec<u8> = row.get(2)?;
+    let accepted: Option<i64> = row.get(6)?;
+    Ok(NeighborhoodMember {
+        household_founder_pubkey: blob_to_array(&household_blob),
+        household_name: row.get(1)?,
+        neighborhood_founder_pubkey: blob_to_array(&neighborhood_blob),
+        status: row.get(3)?,
+        admitted_at: row.get::<_, i64>(4)? as u64,
+        admit_signature: row.get(5)?,
+        accepted_at: accepted.map(|v| v as u64),
+        accept_signature: row.get(7)?,
     })
 }
 

@@ -470,6 +470,87 @@ pub fn verify_backup_blessing(
     }
 }
 
+/// Domain separator for the neighborhood-admit signing digest.
+pub const NEIGHBORHOOD_ADMIT_DOMAIN: &[u8] = b"TWNBHADMIT\0";
+/// Domain separator for the neighborhood-accept signing digest.
+pub const NEIGHBORHOOD_ACCEPT_DOMAIN: &[u8] = b"TWNBHACCEPT\0";
+
+/// Signing digest for a neighborhood admission:
+/// `SHA256("TWNBHADMIT\0" || neighborhood_founder (32) ||
+/// household_founder (32) || admitted_at (u64 LE) ||
+/// SHA256(household_name))`. Signed by the neighborhood
+/// founder's member key.
+pub fn neighborhood_admit_digest(
+    neighborhood_founder: &[u8; SIGN_PUBKEY_SIZE],
+    household_founder: &[u8; SIGN_PUBKEY_SIZE],
+    household_name: &str,
+    admitted_at: u64,
+) -> [u8; 32] {
+    let mut hasher = Sha256::new();
+    hasher.update(NEIGHBORHOOD_ADMIT_DOMAIN);
+    hasher.update(neighborhood_founder);
+    hasher.update(household_founder);
+    hasher.update(admitted_at.to_le_bytes());
+    hasher.update(sha256(household_name.as_bytes()));
+    hasher.finalize().into()
+}
+
+/// Signing digest for a household's neighborhood acceptance:
+/// `SHA256("TWNBHACCEPT\0" || neighborhood_founder (32) ||
+/// household_founder (32) || accepted_at (u64 LE) ||
+/// SHA256(household_name))`. Signed by the household founder's
+/// member key.
+pub fn neighborhood_accept_digest(
+    neighborhood_founder: &[u8; SIGN_PUBKEY_SIZE],
+    household_founder: &[u8; SIGN_PUBKEY_SIZE],
+    household_name: &str,
+    accepted_at: u64,
+) -> [u8; 32] {
+    let mut hasher = Sha256::new();
+    hasher.update(NEIGHBORHOOD_ACCEPT_DOMAIN);
+    hasher.update(neighborhood_founder);
+    hasher.update(household_founder);
+    hasher.update(accepted_at.to_le_bytes());
+    hasher.update(sha256(household_name.as_bytes()));
+    hasher.finalize().into()
+}
+
+/// Verify a neighborhood admission signature (neighborhood founder).
+pub fn verify_neighborhood_admit(
+    neighborhood_founder: &[u8; SIGN_PUBKEY_SIZE],
+    household_founder: &[u8; SIGN_PUBKEY_SIZE],
+    household_name: &str,
+    admitted_at: u64,
+    signature: &[u8],
+) -> Result<()> {
+    let digest = neighborhood_admit_digest(neighborhood_founder, household_founder, household_name, admitted_at);
+    match verify_signature(neighborhood_founder, &digest, signature) {
+        Ok(()) => Ok(()),
+        Err(e) => {
+            eprintln!("identity: rejected neighborhood admit household={}: {e}", hex(household_founder));
+            Err(e)
+        }
+    }
+}
+
+/// Verify a neighborhood acceptance signature (household founder).
+pub fn verify_neighborhood_accept(
+    neighborhood_founder: &[u8; SIGN_PUBKEY_SIZE],
+    household_founder: &[u8; SIGN_PUBKEY_SIZE],
+    household_name: &str,
+    accepted_at: u64,
+    signature: &[u8],
+) -> Result<()> {
+    let digest = neighborhood_accept_digest(neighborhood_founder, household_founder, household_name, accepted_at);
+    match verify_signature(household_founder, &digest, signature) {
+        Ok(()) => Ok(()),
+        Err(e) => {
+            eprintln!("identity: rejected neighborhood accept household={}: {e}", hex(household_founder));
+            Err(e)
+        }
+    }
+}
+
 /// Domain separator for the presence-proof signing digest.
 pub const PRESENCE_DOMAIN: &[u8] = b"TWPRESENCE\0";
 
