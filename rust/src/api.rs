@@ -866,6 +866,12 @@ pub enum Route {
     SyncMessageDigests,
     /// `POST /sync/message-pull` — serve chat messages by digest.
     SyncMessagePull,
+    /// `GET /neighborhood/members` — member households of this dataset.
+    NeighborhoodMembers,
+    /// `POST /neighborhood/admit` — neighborhood founder admits a household.
+    NeighborhoodAdmit,
+    /// `POST /neighborhood/accept` — household founder accepts admission.
+    NeighborhoodAccept,
     /// No route matched: C replies 404.
     NotFound,
 }
@@ -953,6 +959,9 @@ pub fn route(path: &str) -> Route {
         "/sync/pair/status" => Route::SyncPairStatus,
         "/sync/message-digests" => Route::SyncMessageDigests,
         "/sync/message-pull" => Route::SyncMessagePull,
+        "/neighborhood/members" => Route::NeighborhoodMembers,
+        "/neighborhood/admit" => Route::NeighborhoodAdmit,
+        "/neighborhood/accept" => Route::NeighborhoodAccept,
         _ => {
             if let Some(rest) = path.strip_prefix("/blobs/") {
                 if !rest.is_empty() && !rest.contains('/') {
@@ -1064,6 +1073,8 @@ fn allowed_methods_for(path: &str) -> &'static str {
         "/sync/pair/pending" | "/sync/pair/status" => "GET, OPTIONS",
         "/sync/message-digests" => "GET, OPTIONS",
         "/sync/message-pull" => "POST, OPTIONS",
+        "/neighborhood/members" => "GET, OPTIONS",
+        "/neighborhood/admit" | "/neighborhood/accept" => "POST, OPTIONS",
         _ if path.starts_with("/blobs/") => "GET, PUT, OPTIONS",
         _ if path.starts_with("/events/") => "GET, POST, PUT, DELETE, OPTIONS",
         "/content/recent" => "GET, OPTIONS",
@@ -2360,6 +2371,18 @@ pub fn handle_request(state: &ApiState, request: &Request) -> Response {
         },
         Route::SyncMessagePull => match request.method.as_str() {
             "POST" => handle_sync_message_pull(state, request),
+            _ => Response::json_error(405, "Method Not Allowed"),
+        },
+        Route::NeighborhoodMembers => match request.method.as_str() {
+            "GET" => handle_neighborhood_members(state, request),
+            _ => Response::json_error(405, "Method Not Allowed"),
+        },
+        Route::NeighborhoodAdmit => match request.method.as_str() {
+            "POST" => handle_neighborhood_admit(state, request),
+            _ => Response::json_error(405, "Method Not Allowed"),
+        },
+        Route::NeighborhoodAccept => match request.method.as_str() {
+            "POST" => handle_neighborhood_accept(state, request),
             _ => Response::json_error(405, "Method Not Allowed"),
         },
         Route::NotFound => Response::json_error(404, "Not Found"),
@@ -7782,6 +7805,177 @@ fn handle_sync_pair_status(state: &ApiState, request: &Request) -> Response {
 }
 
 
+fn neighborhood_reject(reason: &str) {
+    eprintln!("api neighborhood: rejected: {reason}");
+}
+
+fn neighborhood_member_json(m: &crate::store::NeighborhoodMember) -> serde_json::Value {
+    json!({
+        "household_founder_pubkey": hex_encode(&m.household_founder_pubkey),
+        "household_name": m.household_name,
+        "neighborhood_founder_pubkey": hex_encode(&m.neighborhood_founder_pubkey),
+        "status": m.status,
+        "admitted_at": m.admitted_at,
+        "admit_signature": hex_encode(&m.admit_signature),
+        "accepted_at": m.accepted_at,
+        "accept_signature": hex_encode(&m.accept_signature),
+    })
+}
+
+/// `GET /neighborhood/members` — enrolled members list this
+/// dataset's member households (both approvals per row).
+fn handle_neighborhood_members(state: &ApiState, request: &Request) -> Response {
+    if let Err(r) = authenticate_enrolled(state, request, "neighborhood members") {
+        return r;
+    }
+    let store = state.store.lock().unwrap();
+    match store.neighborhood_members_list() {
+        Ok(rows) => {
+            let members: Vec<serde_json::Value> = rows.iter().map(neighborhood_member_json).collect();
+            let count = members.len();
+            Response::json(200, json!({ "members": members, "count": count }).to_string())
+        }
+        Err(e) => {
+            neighborhood_reject(&format!("store error listing members: {e}"));
+            Response::json_error(500, "Internal error")
+        }
+    }
+}
+
+/// `POST /neighborhood/admit` — the neighborhood founder admits
+/// a household. Body: `neighborhood_founder_pubkey`,
+/// `household_founder_pubkey`, `household_name`, `admitted_at`,
+/// `admit_signature` (all pubkeys/signatures hex). The signature
+/// is the neighborhood founder member key over
+/// `identity::neighborhood_admit_digest`; the signer must be
+/// this dataset's founder. No TWREQUEST auth: the household
+/// founder is not yet a member of this dataset, so both join
+/// approvals travel as self-verifying member signatures.
+fn handle_neighborhood_admit(state: &ApiState, request: &Request) -> Response {
+    let Some(body) = json_body(request) else {
+        neighborhood_reject("admit body is not valid JSON");
+        return Response::json_error(400, "Invalid JSON body");
+    };
+    let Some(neighborhood_founder) = json_hex_32(&body, "neighborhood_founder_pubkey") else {
+        neighborhood_reject("admit missing neighborhood_founder_pubkey");
+        return Response::json_error(400, "Missing or invalid neighborhood_founder_pubkey");
+    };
+    let Some(household_founder) = json_hex_32(&body, "household_founder_pubkey") else {
+        neighborhood_reject("admit missing household_founder_pubkey");
+        return Response::json_error(400, "Missing or invalid household_founder_pubkey");
+    };
+    let Some(household_name) = body.get("household_name").and_then(|v| v.as_str()).map(|s| s.trim().to_string()).filter(|s| !s.is_empty()) else {
+        neighborhood_reject("admit missing household_name");
+        return Response::json_error(400, "Missing or invalid household_name");
+    };
+    let Some(admitted_at) = body.get("admitted_at").and_then(|v| v.as_u64()) else {
+        neighborhood_reject("admit missing admitted_at");
+        return Response::json_error(400, "Missing or invalid admitted_at");
+    };
+    let Some(admit_signature) = body.get("admit_signature").and_then(|v| v.as_str()).and_then(hex_decode).filter(|b| b.len() == 64) else {
+        neighborhood_reject("admit missing admit_signature");
+        return Response::json_error(400, "Missing or invalid admit_signature");
+    };
+    let Some(founder_hex) = dataset_founder_pubkey(state) else {
+        neighborhood_reject("admit on unfounded dataset");
+        return Response::json_error(409, "Dataset has no founder yet");
+    };
+    let Some(dataset_founder) = hex_decode_32(&founder_hex) else {
+        neighborhood_reject("admit dataset founder malformed");
+        return Response::json_error(500, "Internal error");
+    };
+    if neighborhood_founder != dataset_founder {
+        neighborhood_reject("admit signer is not the dataset founder");
+        return Response::json_error(403, "Admit signature must be by the neighborhood founder");
+    }
+    if let Err(e) = crate::identity::verify_neighborhood_admit(&neighborhood_founder, &household_founder, &household_name, admitted_at, &admit_signature) {
+        neighborhood_reject(&format!("admit signature rejected: {e}"));
+        return Response::json_error(401, "Invalid admit signature");
+    }
+    let store = state.store.lock().unwrap();
+    match store.neighborhood_member_admit(&household_founder, &household_name, &neighborhood_founder, admitted_at, &admit_signature) {
+        Ok(()) => match store.neighborhood_member_get(&household_founder) {
+            Ok(Some(row)) => Response::json(200, neighborhood_member_json(&row).to_string()),
+            other => {
+                neighborhood_reject(&format!("admit read-back failed: {other:?}"));
+                Response::json_error(500, "Internal error")
+            }
+        },
+        Err(e) => {
+            neighborhood_reject(&format!("admit store error: {e}"));
+            Response::json_error(500, "Internal error")
+        }
+    }
+}
+
+/// `POST /neighborhood/accept` — the household founder accepts
+/// a pending admission. Body: `neighborhood_founder_pubkey`,
+/// `household_founder_pubkey`, `household_name`, `accepted_at`,
+/// `accept_signature` (hex). The signature is the household
+/// founder member key over `identity::neighborhood_accept_digest`
+/// and must match the pending admission's name and founder.
+fn handle_neighborhood_accept(state: &ApiState, request: &Request) -> Response {
+    let Some(body) = json_body(request) else {
+        neighborhood_reject("accept body is not valid JSON");
+        return Response::json_error(400, "Invalid JSON body");
+    };
+    let Some(neighborhood_founder) = json_hex_32(&body, "neighborhood_founder_pubkey") else {
+        neighborhood_reject("accept missing neighborhood_founder_pubkey");
+        return Response::json_error(400, "Missing or invalid neighborhood_founder_pubkey");
+    };
+    let Some(household_founder) = json_hex_32(&body, "household_founder_pubkey") else {
+        neighborhood_reject("accept missing household_founder_pubkey");
+        return Response::json_error(400, "Missing or invalid household_founder_pubkey");
+    };
+    let Some(household_name) = body.get("household_name").and_then(|v| v.as_str()).map(|s| s.trim().to_string()).filter(|s| !s.is_empty()) else {
+        neighborhood_reject("accept missing household_name");
+        return Response::json_error(400, "Missing or invalid household_name");
+    };
+    let Some(accepted_at) = body.get("accepted_at").and_then(|v| v.as_u64()) else {
+        neighborhood_reject("accept missing accepted_at");
+        return Response::json_error(400, "Missing or invalid accepted_at");
+    };
+    let Some(accept_signature) = body.get("accept_signature").and_then(|v| v.as_str()).and_then(hex_decode).filter(|b| b.len() == 64) else {
+        neighborhood_reject("accept missing accept_signature");
+        return Response::json_error(400, "Missing or invalid accept_signature");
+    };
+    if let Err(e) = crate::identity::verify_neighborhood_accept(&neighborhood_founder, &household_founder, &household_name, accepted_at, &accept_signature) {
+        neighborhood_reject(&format!("accept signature rejected: {e}"));
+        return Response::json_error(401, "Invalid accept signature");
+    }
+    let store = state.store.lock().unwrap();
+    let pending = match store.neighborhood_member_get(&household_founder) {
+        Ok(Some(row)) if row.status == "pending" => row,
+        Ok(Some(_)) => {
+            neighborhood_reject("accept on non-pending admission");
+            return Response::json_error(409, "Household admission is not pending");
+        }
+        Ok(None) => {
+            neighborhood_reject("accept without prior admission");
+            return Response::json_error(404, "No pending admission for this household");
+        }
+        Err(e) => {
+            neighborhood_reject(&format!("accept store error: {e}"));
+            return Response::json_error(500, "Internal error");
+        }
+    };
+    if pending.neighborhood_founder_pubkey != neighborhood_founder || pending.household_name != household_name {
+        neighborhood_reject("accept does not match the pending admission");
+        return Response::json_error(400, "Accept does not match the pending admission");
+    }
+    match store.neighborhood_member_accept(&household_founder, accepted_at, &accept_signature) {
+        Ok(true) => match store.neighborhood_member_get(&household_founder) {
+            Ok(Some(row)) => Response::json(200, neighborhood_member_json(&row).to_string()),
+            _ => Response::json_error(500, "Internal error"),
+        },
+        Ok(false) => Response::json_error(409, "Household admission is not pending"),
+        Err(e) => {
+            neighborhood_reject(&format!("accept store error: {e}"));
+            Response::json_error(500, "Internal error")
+        }
+    }
+}
+
 /// `GET /sync/fingerprint` — this box's household fingerprint:
 /// per content type, how many signed records the box holds
 /// and a hash of their signing digests. A peer box compares
@@ -12183,6 +12377,79 @@ mod tests {
         assert_eq!(v["fresh"], true);
         assert_eq!(v["member_count"], 0);
         let resp = router.handle(&signed_users(&founder));
+        assert_eq!(resp.status, 401);
+    }
+
+    #[test]
+    fn neighborhood_join_needs_both_signed_approvals() {
+        use ed25519_dalek::Signer as _;
+        let router = DatasetRouter::new(empty_state()).with_dataset("hood", empty_state());
+        let now = now_epoch();
+        let nf = make_identity(61, 62, "phone", now);
+        let hf = make_identity(71, 72, "phone", now);
+        let recovery_pk = SigningKey::from_bytes(&[99u8; 32]).verifying_key().to_bytes();
+        // Found the neighborhood on the extra dataset.
+        let mut req = bare_request("POST", "/setup/founder");
+        req.body = json!({
+            "display_name": "Neighborhood Founder", "device_label": "phone",
+            "member_pubkey": hex_encode(&nf.member_pk), "device_pubkey": hex_encode(&nf.device_pk),
+            "device_cert": hex_encode(&nf.cert.encode_to_vec()), "recovery_pubkey": hex_encode(&recovery_pk),
+        }).to_string().into_bytes();
+        let resp = router.handle(&prefixed(req, "/d/hood"));
+        assert_eq!(resp.status, 200, "found hood: {}", String::from_utf8_lossy(&resp.body));
+
+        let admit_at = now;
+        let admit_sig = nf.member.sign(&crate::identity::neighborhood_admit_digest(&nf.member_pk, &hf.member_pk, "Household A", admit_at)).to_bytes();
+        let mut req = bare_request("POST", "/neighborhood/admit");
+        req.body = json!({
+            "neighborhood_founder_pubkey": hex_encode(&nf.member_pk),
+            "household_founder_pubkey": hex_encode(&hf.member_pk),
+            "household_name": "Household A", "admitted_at": admit_at,
+            "admit_signature": hex_encode(&admit_sig),
+        }).to_string().into_bytes();
+        // Accept before admit is refused.
+        let accept_at = now + 1;
+        let accept_sig = hf.member.sign(&crate::identity::neighborhood_accept_digest(&nf.member_pk, &hf.member_pk, "Household A", accept_at)).to_bytes();
+        let mut areq = bare_request("POST", "/neighborhood/accept");
+        areq.body = json!({
+            "neighborhood_founder_pubkey": hex_encode(&nf.member_pk),
+            "household_founder_pubkey": hex_encode(&hf.member_pk),
+            "household_name": "Household A", "accepted_at": accept_at,
+            "accept_signature": hex_encode(&accept_sig),
+        }).to_string().into_bytes();
+        let resp = router.handle(&prefixed(areq.clone(), "/d/hood"));
+        assert_eq!(resp.status, 404, "accept before admit: {}", String::from_utf8_lossy(&resp.body));
+        // Bad admit signature is refused.
+        let mut bad = req.clone();
+        bad.body = json!({
+            "neighborhood_founder_pubkey": hex_encode(&nf.member_pk),
+            "household_founder_pubkey": hex_encode(&hf.member_pk),
+            "household_name": "Household A", "admitted_at": admit_at,
+            "admit_signature": hex_encode(&[0u8; 64]),
+        }).to_string().into_bytes();
+        let resp = router.handle(&prefixed(bad, "/d/hood"));
+        assert_eq!(resp.status, 401);
+        // Admit records a pending household.
+        let resp = router.handle(&prefixed(req, "/d/hood"));
+        assert_eq!(resp.status, 200, "admit: {}", String::from_utf8_lossy(&resp.body));
+        let v: serde_json::Value = serde_json::from_slice(&resp.body).unwrap();
+        assert_eq!(v["status"], "pending");
+        assert_eq!(v["admit_signature"], hex_encode(&admit_sig));
+        // Accept activates it with both approvals recorded.
+        let resp = router.handle(&prefixed(areq, "/d/hood"));
+        assert_eq!(resp.status, 200, "accept: {}", String::from_utf8_lossy(&resp.body));
+        let v: serde_json::Value = serde_json::from_slice(&resp.body).unwrap();
+        assert_eq!(v["status"], "active");
+        assert_eq!(v["accept_signature"], hex_encode(&accept_sig));
+        assert_eq!(v["accepted_at"], accept_at);
+        // The roster lists the active household for enrolled readers.
+        let resp = router.handle(&prefixed(signed_request(&nf.member, &nf.member_pk, "GET", "/neighborhood/members", "", now_epoch()), "/d/hood"));
+        assert_eq!(resp.status, 200, "members: {}", String::from_utf8_lossy(&resp.body));
+        let v: serde_json::Value = serde_json::from_slice(&resp.body).unwrap();
+        assert_eq!(v["count"], 1);
+        assert_eq!(v["members"][0]["household_founder_pubkey"], hex_encode(&hf.member_pk));
+        // The primary dataset has no such household (isolation).
+        let resp = router.handle(&bare_request("GET", "/neighborhood/members"));
         assert_eq!(resp.status, 401);
     }
 

@@ -851,6 +851,23 @@ pub fn roster_body_json(
     let visibility: Vec<serde_json::Value> = visibility.iter().map(roster_visibility_json).collect();
     let monitoring = store.monitoring_get()?;
     let box_capabilities = store.household_box_capabilities_setting()?;
+    let neighborhood_members: Vec<serde_json::Value> = store
+        .neighborhood_members_list()
+        .unwrap_or_default()
+        .iter()
+        .map(|m| {
+            serde_json::json!({
+                "household_founder_pubkey": hex_encode(&m.household_founder_pubkey),
+                "household_name": m.household_name,
+                "neighborhood_founder_pubkey": hex_encode(&m.neighborhood_founder_pubkey),
+                "status": m.status,
+                "admitted_at": m.admitted_at,
+                "admit_signature": hex_encode(&m.admit_signature),
+                "accepted_at": m.accepted_at,
+                "accept_signature": hex_encode(&m.accept_signature),
+            })
+        })
+        .collect();
     Ok(serde_json::json!({
         "version": ROSTER_SNAPSHOT_VERSION,
         "issued_at": issued_at,
@@ -861,6 +878,7 @@ pub fn roster_body_json(
         "parent_links": parent_links,
         "visibility_settings": visibility,
         "backup_keys": backup_keys,
+        "neighborhood_members": neighborhood_members,
         "monitoring": {
             "enabled": monitoring.enabled,
             "set_by": monitoring.set_by.map(|k| hex_encode(&k)),
@@ -1096,6 +1114,51 @@ pub fn roster_unsigned_body_from_wire(wire: &[u8]) -> std::result::Result<Vec<u8
     serde_json::to_vec(&snapshot).map_err(|e| format!("roster body encode: {e}"))
 }
 
+fn parse_roster_neighborhood_members(
+    value: &serde_json::Value,
+) -> Vec<crate::store::NeighborhoodMember> {
+    let Some(entries) = value.as_array() else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for e in entries {
+        let (Some(household), Some(neighborhood)) = (
+            e.get("household_founder_pubkey").and_then(|v| v.as_str()).and_then(hex_decode_32),
+            e.get("neighborhood_founder_pubkey").and_then(|v| v.as_str()).and_then(hex_decode_32),
+        ) else {
+            continue;
+        };
+        let name = e.get("household_name").and_then(|v| v.as_str()).unwrap_or("").to_string();
+        let admitted_at = e.get("admitted_at").and_then(|v| v.as_u64()).unwrap_or(0);
+        let admit_sig = e.get("admit_signature").and_then(|v| v.as_str()).and_then(hex_decode).unwrap_or_default();
+        if crate::identity::verify_neighborhood_admit(&neighborhood, &household, &name, admitted_at, &admit_sig).is_err() {
+            eprintln!("sync roster: refused neighborhood member {}: admit signature invalid", hex_encode(&household));
+            continue;
+        }
+        let status = e.get("status").and_then(|v| v.as_str()).unwrap_or("pending").to_string();
+        let accepted_at = e.get("accepted_at").and_then(|v| v.as_u64());
+        let accept_sig = e.get("accept_signature").and_then(|v| v.as_str()).and_then(hex_decode).unwrap_or_default();
+        if status == "active" {
+            let Some(at) = accepted_at else { continue };
+            if crate::identity::verify_neighborhood_accept(&neighborhood, &household, &name, at, &accept_sig).is_err() {
+                eprintln!("sync roster: refused neighborhood member {}: accept signature invalid", hex_encode(&household));
+                continue;
+            }
+        }
+        out.push(crate::store::NeighborhoodMember {
+            household_founder_pubkey: household,
+            household_name: name,
+            neighborhood_founder_pubkey: neighborhood,
+            status,
+            admitted_at,
+            admit_signature: admit_sig,
+            accepted_at,
+            accept_signature: accept_sig,
+        });
+    }
+    out
+}
+
 fn roster_clamp_updated_at(wire: u64, issued_at: u64, now: u64) -> u64 {
     let ceiling = now
         .saturating_add(ROSTER_UPDATED_AT_MAX_SKEW_SECONDS)
@@ -1240,6 +1303,13 @@ fn apply_peer_roster_snapshot_verified(
     if let Some(caps) = box_capabilities.as_ref() {
         report.box_capabilities_applied = store
             .roster_merge_box_capabilities(caps)
+            .map_err(|e| format!("roster merge store error: {e:?}"))?;
+    }
+    for member in parse_roster_neighborhood_members(
+        snapshot.get("neighborhood_members").unwrap_or(&serde_json::Value::Null),
+    ) {
+        store
+            .neighborhood_member_merge(&member)
             .map_err(|e| format!("roster merge store error: {e:?}"))?;
     }
     Ok(report)
@@ -1633,6 +1703,11 @@ pub fn resolve_peer_tls_pin(
 /// peer certificate; every request signed with this box's node key.
 pub struct HttpSyncTransport {
     base_url: String,
+    /// Dataset prefix (e.g. `/d/hood`) prepended to request URLs
+    /// but NOT to the signed path: the peer's router strips the
+    /// prefix before dispatch, so node auth signs the stripped
+    /// path the handler will see. Empty for the primary dataset.
+    path_prefix: String,
     node_pubkey: [u8; 32],
     signing_key: SigningKey,
     agent: ureq::Agent,
@@ -1651,10 +1726,19 @@ impl HttpSyncTransport {
             .build();
         Self {
             base_url,
+            path_prefix: String::new(),
             node_pubkey,
             signing_key,
             agent,
         }
+    }
+
+    /// Serve a non-primary dataset: requests go to
+    /// `<base><prefix>/sync/...` while signatures still cover
+    /// the stripped `/sync/...` path (see `path_prefix`).
+    pub fn with_path_prefix(mut self, prefix: impl Into<String>) -> Self {
+        self.path_prefix = prefix.into();
+        self
     }
 
     pub fn for_peer(
@@ -1716,7 +1800,7 @@ impl SyncTransport for HttpSyncTransport {
     fn get_json(&self, path: &str) -> std::result::Result<serde_json::Value, String> {
         let (pk, sig, ts) = self.auth_headers("GET", path, &[]);
         self.agent
-            .get(&format!("{}{}", self.base_url, path))
+            .get(&format!("{}{}{}", self.base_url, self.path_prefix, path))
             .set("X-Node-Pubkey", &pk)
             .set("X-Node-Signature", &sig)
             .set("X-Node-Timestamp", &ts)
@@ -1734,7 +1818,7 @@ impl SyncTransport for HttpSyncTransport {
         let body_bytes = serde_json::to_vec(body).map_err(|e| format!("{e}"))?;
         let (pk, sig, ts) = self.auth_headers("POST", path, &body_bytes);
         self.agent
-            .post(&format!("{}{}", self.base_url, path))
+            .post(&format!("{}{}{}", self.base_url, self.path_prefix, path))
             .set("X-Node-Pubkey", &pk)
             .set("X-Node-Signature", &sig)
             .set("X-Node-Timestamp", &ts)
@@ -1748,7 +1832,7 @@ impl SyncTransport for HttpSyncTransport {
         let (pk, sig, ts) = self.auth_headers("GET", path, &[]);
         let mut reader = self
             .agent
-            .get(&format!("{}{}", self.base_url, path))
+            .get(&format!("{}{}{}", self.base_url, self.path_prefix, path))
             .set("X-Node-Pubkey", &pk)
             .set("X-Node-Signature", &sig)
             .set("X-Node-Timestamp", &ts)
@@ -1859,6 +1943,22 @@ pub fn run_sync_rounds(
     own_hostname: &str,
     blob_dir: std::path::PathBuf,
 ) {
+    run_dataset_sync_rounds(store, pipeline, own_hostname, blob_dir, "");
+}
+
+/// One round against every trusted peer box in ONE dataset's
+/// mesh (P2): peers, trust, pins and records all come from that
+/// dataset's own store, and requests go under `path_prefix`
+/// (`/d/<name>` for a neighborhood, empty for the primary).
+/// Home datasets never enter another dataset's mesh because
+/// each mesh reads only its own store's peer/trust tables.
+pub fn run_dataset_sync_rounds(
+    store: &std::sync::Arc<Mutex<Store>>,
+    pipeline: &std::sync::Arc<crate::gossip::IngestPipeline>,
+    own_hostname: &str,
+    blob_dir: std::path::PathBuf,
+    path_prefix: &str,
+) {
     let peers = {
         let store = lock_store(store);
         match store.gossip_peers_fetch_all() {
@@ -1942,7 +2042,8 @@ pub fn run_sync_rounds(
             &pin,
             node_pubkey,
             signing_key.clone(),
-        );
+        )
+        .with_path_prefix(path_prefix);
         let pipeline = pipeline.clone();
         let mut ingest = |env: &Envelope| {
             pipeline
@@ -2927,6 +3028,76 @@ mod tests {
             .any(|d| d.status == crate::store::DeviceStatus::Active));
         let device_pk = alice.device_public_key("phone").unwrap();
         assert!(store.node_trust_is_trusted(&device_pk).unwrap());
+    }
+
+    #[test]
+    fn dataset_sync_replicates_neighborhood_and_never_touches_home() {
+        // Two neighborhood (hood) stores sync; two home stores
+        // held alongside must stay untouched — the mesh reads
+        // only its own dataset's store.
+        let hood_a = std::sync::Arc::new(Mutex::new(test_store()));
+        let hood_b_store = test_store();
+        save(&hood_b_store, &envelope(TEST_NOTE, 1_700_000_000, b"hood record"));
+        let home_a = test_store();
+        save(&home_a, &envelope(TEST_NOTE, 1_700_000_000, b"home record"));
+        let node_b = SigningKey::from_bytes(&[0xB3; 32]);
+        let transport = FakeTransport {
+            peer: Mutex::new(hood_b_store),
+            peer_blobs: std::collections::HashMap::new(),
+            peer_node_key: node_b,
+        };
+        let target = hood_a.clone();
+        let mut ingest = move |env: &Envelope| {
+            let store = target.lock().unwrap();
+            save(&store, env);
+            Ok(())
+        };
+        let report = sync_with_peer(&hood_a, &transport, &mut ingest, &MemBlobStore::default()).unwrap();
+        assert_eq!(report.pulled, 1);
+        assert_eq!(report.failed, 0);
+        assert!(report.in_sync_after);
+        // Home stores never entered the neighborhood mesh.
+        assert_eq!(household_fingerprint(&home_a).unwrap()[0].count, 1);
+        let home_b = test_store();
+        assert!(household_fingerprint(&home_b).unwrap().is_empty());
+    }
+
+    #[test]
+    fn roster_snapshot_carries_neighborhood_members() {
+        use ed25519_dalek::Signer as _;
+        let node = SigningKey::from_bytes(&[0xAD; 32]);
+        let node_pk = node.verifying_key().to_bytes();
+        let nf = SigningKey::from_bytes(&[0x61; 32]);
+        let nf_pk = nf.verifying_key().to_bytes();
+        let hf = SigningKey::from_bytes(&[0x71; 32]);
+        let hf_pk = hf.verifying_key().to_bytes();
+        let source = test_store();
+        let now = now_unix();
+        let admit_sig = nf.sign(&crate::identity::neighborhood_admit_digest(&nf_pk, &hf_pk, "Household A", now)).to_bytes().to_vec();
+        let accept_sig = hf.sign(&crate::identity::neighborhood_accept_digest(&nf_pk, &hf_pk, "Household A", now + 1)).to_bytes().to_vec();
+        source.neighborhood_member_admit(&hf_pk, "Household A", &nf_pk, now, &admit_sig).unwrap();
+        assert!(source.neighborhood_member_accept(&hf_pk, now + 1, &accept_sig).unwrap());
+        let snapshot = roster_snapshot_response_json(&source, &node_pk, &node, now).unwrap();
+        let peer = test_store();
+        wire_paired_peer(&peer, "box-a", &node_pk);
+        apply_peer_roster_snapshot(&peer, &snapshot).unwrap();
+        let rows = peer.neighborhood_members_list().unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].status, "active");
+        assert_eq!(rows[0].household_founder_pubkey, hf_pk);
+        assert_eq!(rows[0].admit_signature, admit_sig);
+        assert_eq!(rows[0].accept_signature, accept_sig);
+        // A forged accept signature in a snapshot is refused.
+        let forged = test_store();
+        forged.neighborhood_member_admit(&hf_pk, "Household A", &nf_pk, now, &admit_sig).unwrap();
+        assert!(forged.neighborhood_member_accept(&hf_pk, now + 1, &[0u8; 64]).unwrap());
+        // ^ store-level accept does not verify; the roster parser
+        // must drop the forged row instead of merging it.
+        let forged_snapshot = roster_snapshot_response_json(&forged, &node_pk, &node, now).unwrap();
+        let peer2 = test_store();
+        wire_paired_peer(&peer2, "box-a", &node_pk);
+        apply_peer_roster_snapshot(&peer2, &forged_snapshot).unwrap();
+        assert!(peer2.neighborhood_members_list().unwrap().is_empty());
     }
 
     #[test]
