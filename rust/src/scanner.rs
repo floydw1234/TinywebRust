@@ -984,6 +984,9 @@ impl BoxScanner {
         }
         let mut kids: Vec<[u8; PUBKEY_SIZE]> = Vec::new();
         for candidate in &candidates {
+            if store.member_is_helper(candidate)? {
+                continue;
+            }
             if store.member_role_get(candidate)? != crate::store::HouseholdMemberRole::User {
                 continue;
             }

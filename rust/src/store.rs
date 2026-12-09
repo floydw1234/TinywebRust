@@ -406,6 +406,12 @@ pub struct RosterUserRow {
     pub fledgling_sponsor_member_pubkey: Option<[u8; PUBKEY_SIZE]>,
     /// Assigned flat role (`founder` | `super_user` | `user` | `fledgling`).
     pub role: HouseholdMemberRole,
+    /// Membership kind alongside role (`resident` | `helper`).
+    /// A helper has admin powers but is not a resident: no room,
+    /// excluded from resident rosters, location and monitoring.
+    /// Helpers never propagate to a neighborhood (P2 seam: only
+    /// `resident` rows may be projected into a neighborhood roster).
+    pub membership_kind: MembershipKind,
     /// Removal tombstone: when the member was removed (epoch
     /// seconds), if ever. `Some` means removed — it wins over
     /// any older active state in roster merges.
@@ -1143,11 +1149,52 @@ impl HouseholdMemberRole {
     }
 }
 
-/// Role + fledgling sponsor chosen at enrollment approval.
+/// Membership kind alongside the flat role: `resident` lives in
+/// the house; `helper` administers it without living there.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum MembershipKind {
+    #[default]
+    Resident,
+    Helper,
+}
+
+impl MembershipKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            MembershipKind::Resident => "resident",
+            MembershipKind::Helper => "helper",
+        }
+    }
+
+    pub fn from_db(text: &str) -> Option<MembershipKind> {
+        match text {
+            "resident" => Some(MembershipKind::Resident),
+            "helper" => Some(MembershipKind::Helper),
+            _ => None,
+        }
+    }
+
+    pub fn is_helper(self) -> bool {
+        matches!(self, MembershipKind::Helper)
+    }
+}
+
+/// Role, membership kind and fledgling sponsor chosen at enrollment approval.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct EnrollMemberRole {
     pub role: HouseholdMemberRole,
+    pub membership_kind: MembershipKind,
     pub fledgling_sponsor_member_pubkey: Option<[u8; PUBKEY_SIZE]>,
+}
+
+impl EnrollMemberRole {
+    pub fn plain_user() -> Self {
+        Self {
+            role: HouseholdMemberRole::User,
+            membership_kind: MembershipKind::Resident,
+            fledgling_sponsor_member_pubkey: None,
+        }
+    }
 }
 
 /// Household-wide monitoring switch (William, Nov 22, 2026).
@@ -1517,6 +1564,8 @@ const CREATE_USERS: &str = "CREATE TABLE IF NOT EXISTS users (    id INTEGER PRI
 const ADD_USERS_IS_FLEDGLING: &str = "ALTER TABLE users ADD COLUMN is_fledgling INTEGER NOT NULL DEFAULT 0;";
 const ADD_USERS_FLEDGLING_SPONSOR: &str = "ALTER TABLE users ADD COLUMN fledgling_sponsor_pubkey TEXT;";
 const ADD_USERS_ROLE: &str = "ALTER TABLE users ADD COLUMN role TEXT NOT NULL DEFAULT 'user';";
+const ADD_USERS_MEMBERSHIP_KIND: &str =
+    "ALTER TABLE users ADD COLUMN membership_kind TEXT NOT NULL DEFAULT 'resident';";
 const ADD_USERS_REMOVED_AT: &str = "ALTER TABLE users ADD COLUMN removed_at INTEGER;";
 const ADD_USERS_REMOVED_BY: &str = "ALTER TABLE users ADD COLUMN removed_by TEXT;";
 const CREATE_ROLES: &str = "CREATE TABLE IF NOT EXISTS roles (    id INTEGER PRIMARY KEY AUTOINCREMENT,    name TEXT NOT NULL UNIQUE,    description TEXT,    created_at INTEGER NOT NULL DEFAULT (strftime('%s','now')),    updated_at INTEGER NOT NULL DEFAULT (strftime('%s','now')));";
@@ -3900,8 +3949,9 @@ impl Store {
     /// Every user row for a roster snapshot export.
     pub fn roster_users_list(&self) -> Result<Vec<RosterUserRow>> {
         self.users_fledgling_columns_init()?;
+        self.users_member_role_init()?;
         let mut stmt = self.conn.prepare(
-            "SELECT pubkey, username, is_active, created_at, updated_at, is_fledgling, fledgling_sponsor_pubkey, role, removed_at, removed_by FROM users ORDER BY pubkey ASC",
+            "SELECT pubkey, username, is_active, created_at, updated_at, is_fledgling, fledgling_sponsor_pubkey, role, removed_at, removed_by, membership_kind FROM users ORDER BY pubkey ASC",
         )?;
         let rows = stmt.query_map([], |row| {
             let hex: String = row.get(0)?;
@@ -3920,6 +3970,7 @@ impl Store {
             }
             let removed_at: Option<i64> = row.get(8)?;
             let removed_by_hex: Option<String> = row.get(9)?;
+            let kind_text: String = row.get(10)?;
             Ok(RosterUserRow {
                 pubkey,
                 username: row.get(1)?,
@@ -3929,6 +3980,7 @@ impl Store {
                 is_fledgling,
                 fledgling_sponsor_member_pubkey,
                 role,
+                membership_kind: MembershipKind::from_db(&kind_text).unwrap_or_default(),
                 removed_at: removed_at.map(|v| v as u64),
                 removed_by: removed_by_hex.as_deref().and_then(hex_text_to_pubkey),
             })
@@ -4208,8 +4260,15 @@ impl Store {
         }
         let is_fledgling = role == HouseholdMemberRole::Fledgling || row.is_fledgling;
         let is_active = row.is_active && !incoming_removed;
+        // A fledgling can never be a helper (helpers are admins, fledglings are kids).
+        let kind = if is_fledgling {
+            MembershipKind::Resident
+        } else {
+            row.membership_kind
+        };
+        self.users_member_role_init()?;
         self.conn.execute(
-            "INSERT INTO users (pubkey, username, is_active, created_at, updated_at, is_fledgling, fledgling_sponsor_pubkey, role, removed_at, removed_by) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            "INSERT INTO users (pubkey, username, is_active, created_at, updated_at, is_fledgling, fledgling_sponsor_pubkey, role, removed_at, removed_by, membership_kind) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
             params![
                 hex,
                 row.username,
@@ -4223,6 +4282,7 @@ impl Store {
                 role.as_str(),
                 row.removed_at.map(|v| v as i64),
                 row.removed_by.as_ref().map(hex_encode_pubkey),
+                kind.as_str(),
             ],
         )?;
         Ok(true)
@@ -4252,7 +4312,21 @@ impl Store {
             );
             role = local_role;
         }
+        // Helper is admin-equivalent: a peer may not escalate an
+        // existing non-admin member to helper, mirroring super_user.
+        let local_kind = self.member_kind_get(&row.pubkey)?;
+        let mut kind = row.membership_kind;
+        if kind.is_helper() && !local_kind.is_helper() && !local_role.is_admin() {
+            eprintln!(
+                "roster merge: refused peer helper escalation for {}",
+                hex_encode_pubkey(&row.pubkey)
+            );
+            kind = local_kind;
+        }
         let is_fledgling = role == HouseholdMemberRole::Fledgling || row.is_fledgling;
+        if is_fledgling {
+            kind = MembershipKind::Resident;
+        }
         let incoming_removed = row.removed_at.is_some();
         let is_active = row.is_active && !incoming_removed;
         // A tombstone keeps the newest updated_at so later
@@ -4263,7 +4337,7 @@ impl Store {
             row.updated_at
         };
         self.conn.execute(
-            "UPDATE users SET username = ?, is_active = ?, updated_at = ?, is_fledgling = ?, fledgling_sponsor_pubkey = ?, role = ?, removed_at = ?, removed_by = ? WHERE pubkey = ?",
+            "UPDATE users SET username = ?, is_active = ?, updated_at = ?, is_fledgling = ?, fledgling_sponsor_pubkey = ?, role = ?, removed_at = ?, removed_by = ?, membership_kind = ? WHERE pubkey = ?",
             params![
                 row.username,
                 if is_active { 1i64 } else { 0i64 },
@@ -4275,6 +4349,7 @@ impl Store {
                 role.as_str(),
                 row.removed_at.map(|v| v as i64),
                 row.removed_by.as_ref().map(hex_encode_pubkey),
+                kind.as_str(),
                 hex,
             ],
         )?;
@@ -4896,6 +4971,11 @@ impl Store {
             Err(e) if e.to_string().contains("duplicate column name") => {}
             Err(e) => return Err(e.into()),
         }
+        match self.conn.execute_batch(ADD_USERS_MEMBERSHIP_KIND) {
+            Ok(()) => {}
+            Err(e) if e.to_string().contains("duplicate column name") => {}
+            Err(e) => return Err(e.into()),
+        }
         self.users_removal_columns_init()?;
         Ok(())
     }
@@ -4974,9 +5054,31 @@ impl Store {
         }
     }
 
-    /// Whether `member` is a household admin (`founder` or `super_user`).
+    /// Membership kind for a registered member (`resident` when unknown).
+    pub fn member_kind_get(&self, member_pubkey: &[u8; PUBKEY_SIZE]) -> Result<MembershipKind> {
+        self.users_member_role_init()?;
+        let hex = hex_encode_pubkey(member_pubkey);
+        let mut stmt = self
+            .conn
+            .prepare("SELECT membership_kind FROM users WHERE pubkey = ?")?;
+        let mut rows = stmt.query(params![hex])?;
+        match rows.next()? {
+            Some(row) => {
+                let text: String = row.get(0)?;
+                Ok(MembershipKind::from_db(&text).unwrap_or_default())
+            }
+            None => Ok(MembershipKind::Resident),
+        }
+    }
+
+    pub fn member_is_helper(&self, member: &[u8; PUBKEY_SIZE]) -> Result<bool> {
+        Ok(self.member_kind_get(member)?.is_helper())
+    }
+
+    /// Whether `member` is a household admin: founder/super_user
+    /// role, or helper membership kind (admin without residency).
     pub fn member_is_admin(&self, member: &[u8; PUBKEY_SIZE]) -> Result<bool> {
-        Ok(self.member_role_get(member)?.is_admin())
+        Ok(self.member_role_get(member)?.is_admin() || self.member_is_helper(member)?)
     }
 
     fn member_apply_role_row(
@@ -5029,31 +5131,66 @@ impl Store {
         self.member_apply_role_row(member_pubkey, role, fledgling_sponsor, now)
     }
 
+    /// Change a member's membership kind (authorization enforced by caller).
+    pub fn member_membership_kind_set(
+        &self,
+        member_pubkey: &[u8; PUBKEY_SIZE],
+        kind: MembershipKind,
+        now: u64,
+    ) -> Result<()> {
+        self.users_member_role_init()?;
+        if kind.is_helper() && self.member_role_get(member_pubkey)? == HouseholdMemberRole::Fledgling {
+            eprintln!(
+                "store membership: refused helper kind for fledgling member={}",
+                hex_encode_pubkey(member_pubkey)
+            );
+            return Err(invalid("helper members cannot be fledglings"));
+        }
+        let hex = hex_encode_pubkey(member_pubkey);
+        let changed = self.conn.execute(
+            "UPDATE users SET membership_kind = ?, updated_at = ? WHERE pubkey = ?",
+            params![kind.as_str(), now as i64, hex],
+        )?;
+        if changed == 0 {
+            return Err(invalid("member is not registered"));
+        }
+        Ok(())
+    }
+
     /// Every member role row (active or not) for `GET /family/roles`.
     pub fn member_roles_list(
         &self,
-    ) -> Result<Vec<([u8; PUBKEY_SIZE], HouseholdMemberRole, Option<[u8; PUBKEY_SIZE]>)>> {
+    ) -> Result<
+        Vec<(
+            [u8; PUBKEY_SIZE],
+            HouseholdMemberRole,
+            Option<[u8; PUBKEY_SIZE]>,
+            MembershipKind,
+        )>,
+    > {
         self.users_member_role_init()?;
         self.users_fledgling_columns_init()?;
         let mut stmt = self.conn.prepare(
-            "SELECT pubkey, role, fledgling_sponsor_pubkey FROM users ORDER BY pubkey ASC",
+            "SELECT pubkey, role, fledgling_sponsor_pubkey, membership_kind FROM users ORDER BY pubkey ASC",
         )?;
         let rows = stmt.query_map([], |row| {
             let hex: String = row.get(0)?;
             let role_text: String = row.get(1)?;
             let sponsor_hex: Option<String> = row.get(2)?;
-            Ok((hex, role_text, sponsor_hex))
+            let kind_text: String = row.get(3)?;
+            Ok((hex, role_text, sponsor_hex, kind_text))
         })?;
         let mut out = Vec::new();
         for r in rows {
-            let (hex, role_text, sponsor_hex) = r?;
+            let (hex, role_text, sponsor_hex, kind_text) = r?;
             let Some(pubkey) = hex_text_to_pubkey(&hex) else {
                 continue;
             };
             let role =
                 HouseholdMemberRole::from_db(&role_text).unwrap_or(HouseholdMemberRole::User);
             let sponsor = sponsor_hex.and_then(|s| hex_text_to_pubkey(&s));
-            out.push((pubkey, role, sponsor));
+            let kind = MembershipKind::from_db(&kind_text).unwrap_or_default();
+            out.push((pubkey, role, sponsor, kind));
         }
         Ok(out)
     }
@@ -5533,6 +5670,14 @@ impl Store {
         let role = enroll_role.role;
         let sponsor = enroll_role.fledgling_sponsor_member_pubkey;
         let is_fledgling = role == HouseholdMemberRole::Fledgling;
+        if is_fledgling && enroll_role.membership_kind.is_helper() {
+            eprintln!(
+                "store pairing: refused helper+fledgling enrollment member={}",
+                hex_encode_pubkey(&record.member_pubkey)
+            );
+            return Err(invalid("helper members cannot be fledglings"));
+        }
+        let kind = enroll_role.membership_kind;
         let tx = self.conn.unchecked_transaction()?;
         if consume_presence {
             self.presence_challenges_init()?;
@@ -5555,14 +5700,16 @@ impl Store {
                 &code_hash[..],
             ],
         )?;
+        self.users_member_role_init()?;
         let created = tx.execute(
-            "INSERT INTO users (pubkey, username, is_active, is_fledgling, fledgling_sponsor_pubkey, role) VALUES (?, ?, 1, ?, ?, ?) ON CONFLICT(pubkey) DO NOTHING",
+            "INSERT INTO users (pubkey, username, is_active, is_fledgling, fledgling_sponsor_pubkey, role, membership_kind) VALUES (?, ?, 1, ?, ?, ?, ?) ON CONFLICT(pubkey) DO NOTHING",
             params![
                 hex_encode_pubkey(&record.member_pubkey),
                 record.display_name,
                 if is_fledgling { 1i64 } else { 0i64 },
                 sponsor.as_ref().map(hex_encode_pubkey),
                 role.as_str(),
+                kind.as_str(),
             ],
         )?;
         // Only a newly created user takes the approved role/fledgling
@@ -5570,11 +5717,12 @@ impl Store {
         // their current role, sponsor, and fledgling flag (H1).
         if created > 0 {
             tx.execute(
-                "UPDATE users SET is_fledgling = ?, fledgling_sponsor_pubkey = ?, role = ?, updated_at = ? WHERE pubkey = ?",
+                "UPDATE users SET is_fledgling = ?, fledgling_sponsor_pubkey = ?, role = ?, membership_kind = ?, updated_at = ? WHERE pubkey = ?",
                 params![
                     if is_fledgling { 1i64 } else { 0i64 },
                     sponsor.as_ref().map(hex_encode_pubkey),
                     role.as_str(),
+                    kind.as_str(),
                     now as i64,
                     hex_encode_pubkey(&record.member_pubkey),
                 ],
@@ -6042,6 +6190,13 @@ impl Store {
         set_by: &[u8; PUBKEY_SIZE],
         now: u64,
     ) -> Result<()> {
+        if self.member_is_helper(child_member_pubkey)? {
+            eprintln!(
+                "store visibility: refused monitoring target helper member={}",
+                hex_encode_pubkey(child_member_pubkey)
+            );
+            return Err(invalid("helper members cannot be monitoring targets"));
+        }
         self.sessions_init()?;
         self.conn.execute(
             "INSERT INTO visibility_settings (child_member_pubkey, level, monitored, set_by, updated_at) VALUES (?, ?, ?, ?, ?) ON CONFLICT(child_member_pubkey) DO UPDATE SET level = excluded.level, monitored = excluded.monitored, set_by = excluded.set_by, updated_at = excluded.updated_at",
@@ -6253,6 +6408,9 @@ impl Store {
     /// ALL of the household master switch ON, the kid's per-member
     /// `monitored` flag ON, and a stored level. Fails closed.
     pub fn visibility_effective_get(&self, child: &[u8; PUBKEY_SIZE]) -> Result<VisibilityLevel> {
+        if self.member_is_helper(child)? {
+            return Ok(VisibilityLevel::None);
+        }
         if !self.monitoring_enabled()? {
             return Ok(VisibilityLevel::None);
         }
@@ -6262,11 +6420,11 @@ impl Store {
         self.visibility_get(child)
     }
 
-    /// Active household admins as a class (founder + super users).
+    /// Active household admins as a class (founder + super users + helpers).
     pub fn admin_member_pubkeys(&self) -> Result<Vec<[u8; PUBKEY_SIZE]>> {
         self.users_member_role_init()?;
         let mut stmt = self.conn.prepare(
-            "SELECT pubkey FROM users WHERE role IN ('founder', 'super_user') AND is_active = 1 ORDER BY pubkey ASC",
+            "SELECT pubkey FROM users WHERE (role IN ('founder', 'super_user') OR membership_kind = 'helper') AND is_active = 1 ORDER BY pubkey ASC",
         )?;
         let rows = stmt.query_map([], |row| row.get::<_, String>(0))?;
         let mut out = Vec::new();
@@ -12634,10 +12792,7 @@ mod tests {
     }
 
     fn default_enroll_role() -> EnrollMemberRole {
-        EnrollMemberRole {
-            role: HouseholdMemberRole::User,
-            fledgling_sponsor_member_pubkey: None,
-        }
+        EnrollMemberRole::plain_user()
     }
 
     #[test]
@@ -12812,6 +12967,7 @@ mod tests {
             .unwrap();
         let admin_role = EnrollMemberRole {
             role: HouseholdMemberRole::SuperUser,
+            membership_kind: MembershipKind::Resident,
             fledgling_sponsor_member_pubkey: None,
         };
         assert_eq!(
@@ -13177,6 +13333,7 @@ mod tests {
             is_fledgling: false,
             fledgling_sponsor_member_pubkey: None,
             role: HouseholdMemberRole::User,
+            membership_kind: MembershipKind::Resident,
             removed_at,
             removed_by: removed_at.map(|_| founder),
         };

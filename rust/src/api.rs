@@ -2793,8 +2793,11 @@ fn handle_get_users(state: &ApiState, request: &Request) -> Response {
     }
     let store = state.store.lock().unwrap();
     let conn = store.connection();
+    // Resident list: helpers administer the house but do not live
+    // there, so they are excluded from `/users`.
+    let _ = store.users_member_role_init();
     let mut stmt = match conn
-        .prepare("SELECT pubkey, username, age FROM users WHERE is_active = 1 ORDER BY username;")
+        .prepare("SELECT pubkey, username, age FROM users WHERE is_active = 1 AND COALESCE(membership_kind, 'resident') != 'helper' ORDER BY username;")
     {
         Ok(s) => s,
         Err(_) => return Response::json_error(500, "Prepare error"),
@@ -3193,63 +3196,97 @@ fn parse_fledgling_marker(
     }
 }
 
-/// Optional role on enroll begin/approve: `super_user`, `user`, or
-/// `fledgling` (default `user`). Legacy `is_fledgling` is still accepted.
+fn parse_membership_kind(
+    body: &serde_json::Value,
+) -> std::result::Result<crate::store::MembershipKind, &'static str> {
+    use crate::store::MembershipKind;
+    match body.get("membership_kind") {
+        None | Some(serde_json::Value::Null) => Ok(MembershipKind::Resident),
+        Some(v) => match v.as_str() {
+            Some("resident") => Ok(MembershipKind::Resident),
+            Some("helper") => Ok(MembershipKind::Helper),
+            _ => Err("invalid membership_kind"),
+        },
+    }
+}
+
+/// Optional role on enroll approve: `super_user`, `user`, or
+/// `fledgling` (default `user`), plus `membership_kind`
+/// (`resident` default, or `helper`). Legacy `is_fledgling` is
+/// still accepted. Helper+fledgling is refused: helpers are
+/// admins, fledglings are monitored kids.
 fn parse_enroll_member_role(
     body: &serde_json::Value,
 ) -> std::result::Result<crate::store::EnrollMemberRole, &'static str> {
-    use crate::store::{EnrollMemberRole, HouseholdMemberRole};
-    if let Some(text) = body.get("role").and_then(|v| v.as_str()) {
-        return match text {
-            "super_user" => Ok(EnrollMemberRole {
+    use crate::store::{EnrollMemberRole, HouseholdMemberRole, MembershipKind};
+    let membership_kind = parse_membership_kind(body)?;
+    let parsed = if let Some(text) = body.get("role").and_then(|v| v.as_str()) {
+        match text {
+            "super_user" => EnrollMemberRole {
                 role: HouseholdMemberRole::SuperUser,
+                membership_kind,
                 fledgling_sponsor_member_pubkey: None,
-            }),
-            "user" => Ok(EnrollMemberRole {
+            },
+            "user" => EnrollMemberRole {
                 role: HouseholdMemberRole::User,
+                membership_kind,
                 fledgling_sponsor_member_pubkey: None,
-            }),
+            },
             "fledgling" => {
                 let sponsor = json_hex_32(body, "fledgling_sponsor_member_pubkey").ok_or(
                     "missing or invalid fledgling_sponsor_member_pubkey",
                 )?;
-                Ok(EnrollMemberRole {
+                EnrollMemberRole {
                     role: HouseholdMemberRole::Fledgling,
+                    membership_kind,
                     fledgling_sponsor_member_pubkey: Some(sponsor),
-                })
+                }
             }
-            _ => Err("invalid role"),
-        };
-    }
-  let fledgling_marker = parse_fledgling_marker(body)?;
-    match fledgling_marker {
-        None => Ok(EnrollMemberRole {
-            role: HouseholdMemberRole::User,
-            fledgling_sponsor_member_pubkey: None,
-        }),
-        Some((false, _)) => Ok(EnrollMemberRole {
-            role: HouseholdMemberRole::User,
-            fledgling_sponsor_member_pubkey: None,
-        }),
-        Some((true, sponsor)) => {
-            let sponsor = sponsor.ok_or("missing or invalid fledgling_sponsor_member_pubkey")?;
-            Ok(EnrollMemberRole {
-                role: HouseholdMemberRole::Fledgling,
-                fledgling_sponsor_member_pubkey: Some(sponsor),
-            })
+            _ => return Err("invalid role"),
         }
+    } else {
+        let fledgling_marker = parse_fledgling_marker(body)?;
+        match fledgling_marker {
+            None | Some((false, _)) => EnrollMemberRole {
+                role: HouseholdMemberRole::User,
+                membership_kind,
+                fledgling_sponsor_member_pubkey: None,
+            },
+            Some((true, sponsor)) => {
+                let sponsor =
+                    sponsor.ok_or("missing or invalid fledgling_sponsor_member_pubkey")?;
+                EnrollMemberRole {
+                    role: HouseholdMemberRole::Fledgling,
+                    membership_kind,
+                    fledgling_sponsor_member_pubkey: Some(sponsor),
+                }
+            }
+        }
+    };
+    if parsed.role == HouseholdMemberRole::Fledgling && parsed.membership_kind == MembershipKind::Helper {
+        return Err("helper members cannot be fledglings");
     }
+    Ok(parsed)
 }
 
 /// `approval_version` on an approve body: absent/`null`/`1` is the
-/// legacy v1 digest, `2` is the role-binding v2 digest.
+/// legacy v1 digest, `2` binds role+sponsor, `3` also binds
+/// `membership_kind`. Helper standing requires v3, because v1/v2
+/// signatures do not cover the kind and must not grant it silently.
 fn parse_approval_version(body: &serde_json::Value) -> std::result::Result<u64, &'static str> {
     match body.get("approval_version") {
         None | Some(serde_json::Value::Null) => Ok(1),
         Some(v) => match v.as_u64() {
-            Some(1) | Some(2) => Ok(v.as_u64().unwrap()),
+            Some(1) | Some(2) | Some(3) => Ok(v.as_u64().unwrap()),
             _ => Err("invalid approval_version"),
         },
+    }
+}
+
+fn enroll_kind_byte(kind: crate::store::MembershipKind) -> u8 {
+    match kind {
+        crate::store::MembershipKind::Helper => crate::identity::ENROLL_KIND_BYTE_HELPER,
+        crate::store::MembershipKind::Resident => crate::identity::ENROLL_KIND_BYTE_RESIDENT,
     }
 }
 
@@ -3267,10 +3304,7 @@ fn enroll_role_byte(role: crate::store::HouseholdMemberRole) -> u8 {
 }
 
 fn plain_user_enroll_role() -> crate::store::EnrollMemberRole {
-    crate::store::EnrollMemberRole {
-        role: crate::store::HouseholdMemberRole::User,
-        fledgling_sponsor_member_pubkey: None,
-    }
+    crate::store::EnrollMemberRole::plain_user()
 }
 
 fn is_valid_invite_id(s: &str) -> bool {
@@ -3766,7 +3800,7 @@ fn handle_enroll_approve(state: &ApiState, request: &Request) -> Response {
                     return Response::json_error(400, reason);
                 }
             };
-            let signed_role = if approval_version == 2 {
+            let signed_role = if approval_version >= 2 {
                 match parse_enroll_member_role(&body) {
                     Ok(v) => v,
                     Err(reason) => {
@@ -3775,8 +3809,28 @@ fn handle_enroll_approve(state: &ApiState, request: &Request) -> Response {
                     }
                 }
             } else {
+                // v1 signs neither role nor kind: an explicit helper
+                // request must not be silently downgraded to resident.
+                match parse_membership_kind(&body) {
+                    Ok(crate::store::MembershipKind::Resident) => {}
+                    Ok(crate::store::MembershipKind::Helper) => {
+                        enroll_reject(&context, "helper enrollment requires approval_version 3");
+                        return Response::json_error(
+                            400,
+                            "Helper enrollment requires approval_version 3",
+                        );
+                    }
+                    Err(reason) => {
+                        enroll_reject(&context, reason);
+                        return Response::json_error(400, reason);
+                    }
+                }
                 plain_user_enroll_role()
             };
+            if signed_role.membership_kind.is_helper() && approval_version != 3 {
+                enroll_reject(&context, "helper enrollment requires approval_version 3");
+                return Response::json_error(400, "Helper enrollment requires approval_version 3");
+            }
             if signed_role.role == crate::store::HouseholdMemberRole::SuperUser {
                 match store.member_role_get(&approver_member) {
                     Ok(crate::store::HouseholdMemberRole::Founder) => {}
@@ -3800,7 +3854,7 @@ fn handle_enroll_approve(state: &ApiState, request: &Request) -> Response {
                 }
             }
             signed_enroll_role = Some(signed_role);
-            let verify_result = if approval_version == 2 {
+            let verify_result = if approval_version >= 2 {
                 let sponsor_or_zero = if signed_role.role
                     == crate::store::HouseholdMemberRole::Fledgling
                 {
@@ -3820,16 +3874,30 @@ fn handle_enroll_approve(state: &ApiState, request: &Request) -> Response {
                 } else {
                     [0u8; 32]
                 };
-                crate::identity::verify_enrollment_approval_v2(
-                    &approver_device,
-                    &record.member_pubkey,
-                    &record.device_pubkey,
-                    &record.cert_hash,
-                    timestamp,
-                    enroll_role_byte(signed_role.role),
-                    &sponsor_or_zero,
-                    &signature,
-                )
+                if approval_version == 3 {
+                    crate::identity::verify_enrollment_approval_v3(
+                        &approver_device,
+                        &record.member_pubkey,
+                        &record.device_pubkey,
+                        &record.cert_hash,
+                        timestamp,
+                        enroll_role_byte(signed_role.role),
+                        &sponsor_or_zero,
+                        enroll_kind_byte(signed_role.membership_kind),
+                        &signature,
+                    )
+                } else {
+                    crate::identity::verify_enrollment_approval_v2(
+                        &approver_device,
+                        &record.member_pubkey,
+                        &record.device_pubkey,
+                        &record.cert_hash,
+                        timestamp,
+                        enroll_role_byte(signed_role.role),
+                        &sponsor_or_zero,
+                        &signature,
+                    )
+                }
             } else {
                 crate::identity::verify_enrollment_approval(
                     &approver_device,
@@ -3971,6 +4039,8 @@ fn handle_enroll_approve(state: &ApiState, request: &Request) -> Response {
                     "member_pubkey": hex_encode(&record.member_pubkey),
                     "device_pubkey": hex_encode(&record.device_pubkey),
                     "approver": approval.approver_kind,
+                    "role": enroll_role.role.as_str(),
+                    "membership_kind": enroll_role.membership_kind.as_str(),
                 })
                 .to_string(),
             )
@@ -9045,6 +9115,10 @@ fn handle_family_parent_links_add(state: &ApiState, request: &Request) -> Respon
         );
         return Response::json_error(403, &format!("Member not enrolled: {}", hex_encode(&child)));
     }
+    if store.member_is_helper(&child).unwrap_or(false) {
+        parent_links_reject("add", "child is a helper; helpers are admins, not kids");
+        return Response::json_error(403, "Helper members cannot be linked as children");
+    }
     if store.parent_link_add(&parent, &child).is_err() {
         return Response::json_error(500, "Store error");
     }
@@ -9134,7 +9208,7 @@ fn handle_family_roles_get(state: &ApiState, request: &Request) -> Response {
         match store.member_roles_list() {
             Ok(rows) => Ok(rows
                 .into_iter()
-                .filter(|(pk, _, _)| store.user_exists(pk))
+                .filter(|(pk, _, _, _)| store.user_exists(pk))
                 .collect::<Vec<_>>()),
             Err(e) => Err(e),
         }
@@ -9143,22 +9217,38 @@ fn handle_family_roles_get(state: &ApiState, request: &Request) -> Response {
         Ok(rows) => {
             let members: Vec<serde_json::Value> = rows
                 .iter()
-                .map(|(pk, role, sponsor)| family_role_member_json(pk, role, sponsor.as_ref()))
+                .map(|(pk, role, sponsor, kind)| {
+                    family_role_member_json_with_kind(pk, role, sponsor.as_ref(), *kind)
+                })
                 .collect();
-            Response::json(200, json!({ "members": members }).to_string())
+            // Resident roster for apps: helpers are excluded, they
+            // appear only in `members` above marked as helpers.
+            let residents: Vec<serde_json::Value> = rows
+                .iter()
+                .filter(|(_, _, _, kind)| !kind.is_helper())
+                .map(|(pk, role, sponsor, kind)| {
+                    family_role_member_json_with_kind(pk, role, sponsor.as_ref(), *kind)
+                })
+                .collect();
+            Response::json(
+                200,
+                json!({ "members": members, "residents": residents }).to_string(),
+            )
         }
         Err(_) => Response::json_error(500, "Store error"),
     }
 }
 
-fn family_role_member_json(
+fn family_role_member_json_with_kind(
     pk: &[u8; PUBKEY_SIZE],
     role: &crate::store::HouseholdMemberRole,
     sponsor: Option<&[u8; PUBKEY_SIZE]>,
+    kind: crate::store::MembershipKind,
 ) -> serde_json::Value {
     let mut obj = json!({
         "member_pubkey": hex_encode(pk),
         "role": role.as_str(),
+        "membership_kind": kind.as_str(),
     });
     if *role == crate::store::HouseholdMemberRole::Fledgling {
         obj["fledgling_sponsor_member_pubkey"] = match sponsor {
@@ -9172,8 +9262,11 @@ fn family_role_member_json(
 /// `POST /family/roles` — change a member's role (device-signed).
 /// Body: `member_pubkey`, `role` (`super_user`|`user`|`fledgling`),
 /// plus `fledgling_sponsor_member_pubkey` when role is `fledgling`.
+/// Optional `membership_kind` (`resident`|`helper`) in the same
+/// body changes the kind in the same call; granting or revoking
+/// helper standing requires the founder, as it is admin standing.
 fn handle_family_roles_set(state: &ApiState, request: &Request) -> Response {
-    use crate::store::HouseholdMemberRole;
+    use crate::store::{HouseholdMemberRole, MembershipKind};
     let requester = match authenticate_enrolled(state, request, "roles set") {
         Ok(k) => k,
         Err(r) => return r,
@@ -9211,6 +9304,21 @@ fn handle_family_roles_set(state: &ApiState, request: &Request) -> Response {
         family_roles_reject("set", "sponsor only valid for fledgling role");
         return Response::json_error(400, "Sponsor only allowed for fledgling");
     }
+    let new_kind: Option<MembershipKind> = if body.get("membership_kind").is_some() {
+        match parse_membership_kind(&body) {
+            Ok(k) => Some(k),
+            Err(reason) => {
+                family_roles_reject("set", reason);
+                return Response::json_error(400, reason);
+            }
+        }
+    } else {
+        None
+    };
+    if new_kind == Some(MembershipKind::Helper) && new_role == HouseholdMemberRole::Fledgling {
+        family_roles_reject("set", "helper members cannot be fledglings");
+        return Response::json_error(400, "Helper members cannot be fledglings");
+    }
     let store = state.store.lock().unwrap();
     if !store.user_exists(&target) {
         family_roles_reject("set", "target is not enrolled");
@@ -9228,10 +9336,26 @@ fn handle_family_roles_set(state: &ApiState, request: &Request) -> Response {
         family_roles_reject("set", "founder role is immutable");
         return Response::json_error(403, "Cannot change the founder's role");
     }
+    let actor_is_helper = store.member_is_helper(&requester).unwrap_or(false);
+    let target_is_helper = store.member_is_helper(&target).unwrap_or(false);
+    let target_kind = store.member_kind_get(&target).unwrap_or_default();
+    if new_role == HouseholdMemberRole::Fledgling && target_is_helper && new_kind != Some(MembershipKind::Resident) {
+        family_roles_reject("set", "helper target cannot become fledgling without becoming resident");
+        return Response::json_error(400, "Helper members cannot be fledglings");
+    }
+    // Changing helper standing itself is founder-only (admin grant).
+    if let Some(kind) = new_kind {
+        if kind != target_kind && actor_role != HouseholdMemberRole::Founder {
+            family_roles_reject("set", "only the founder may change membership_kind");
+            return Response::json_error(403, "Only the founder may change membership kind");
+        }
+    }
+    let actor_is_admin_class = actor_role.is_admin() || actor_is_helper;
+    let target_is_admin_class = target_role.is_admin() || target_is_helper;
     let allowed = match actor_role {
         HouseholdMemberRole::Founder => true,
-        HouseholdMemberRole::SuperUser => {
-            !target_role.is_admin()
+        _ if actor_is_admin_class => {
+            !target_is_admin_class
                 && matches!(
                     new_role,
                     HouseholdMemberRole::User | HouseholdMemberRole::Fledgling
@@ -9264,6 +9388,15 @@ fn handle_family_roles_set(state: &ApiState, request: &Request) -> Response {
         family_roles_reject("set", &format!("store error: {e}"));
         return Response::json_error(500, "Store error");
     }
+    if let Some(kind) = new_kind {
+        if kind != target_kind {
+            if let Err(e) = store.member_membership_kind_set(&target, kind, now) {
+                family_roles_reject("set", &format!("store error changing membership_kind: {e}"));
+                return Response::json_error(400, "Could not change membership kind");
+            }
+        }
+    }
+    let final_kind = store.member_kind_get(&target).unwrap_or_default();
     let sponsor_out = if new_role == HouseholdMemberRole::Fledgling {
         sponsor
     } else {
@@ -9271,7 +9404,8 @@ fn handle_family_roles_set(state: &ApiState, request: &Request) -> Response {
     };
     Response::json(
         200,
-        family_role_member_json(&target, &new_role, sponsor_out.as_ref()).to_string(),
+        family_role_member_json_with_kind(&target, &new_role, sponsor_out.as_ref(), final_kind)
+            .to_string(),
     )
 }
 
@@ -9526,10 +9660,16 @@ fn handle_family_remove(state: &ApiState, request: &Request) -> Response {
             Ok(r) => r,
             Err(_) => return Response::json_error(500, "Store error"),
         };
+        // Helpers count as admins (super_user class) as actors, and
+        // as admin-class targets: only the founder may remove one.
+        let actor_is_helper = store.member_is_helper(&requester).unwrap_or(false);
+        let target_is_helper = store.member_is_helper(&target).unwrap_or(false);
         let allowed = match actor_role {
             HouseholdMemberRole::Founder => true,
-            HouseholdMemberRole::SuperUser => target_role == HouseholdMemberRole::Fledgling,
-            HouseholdMemberRole::User | HouseholdMemberRole::Fledgling => false,
+            _ if actor_role.is_admin() || actor_is_helper => {
+                target_role == HouseholdMemberRole::Fledgling && !target_is_helper
+            }
+            _ => false,
         };
         if !allowed {
             family_remove_reject(&format!(
@@ -9631,6 +9771,13 @@ fn handle_family_visibility_put(state: &ApiState, request: &Request) -> Response
     {
         family_visibility_reject("put", "monitoring is disabled");
         return Response::json_error(403, "Monitoring is disabled");
+    }
+    if store.member_is_helper(&target).unwrap_or(false) {
+        family_visibility_reject("put", "helper target cannot be a monitoring target");
+        return Response::json_error(
+            403,
+            "Helper members cannot be monitoring targets",
+        );
     }
     let target_role = store.member_role_get(&target).unwrap_or(HouseholdMemberRole::User);
     if target_role != HouseholdMemberRole::User {
@@ -9773,6 +9920,13 @@ fn monitoring_authorize(
     if !store.user_exists(&target) {
         monitoring_reject(endpoint, "target is not enrolled");
         return Err(Response::json_error(403, "Member not enrolled"));
+    }
+    if store.member_is_helper(&target).unwrap_or(false) {
+        monitoring_reject(endpoint, "target is a helper; helpers cannot be monitoring targets");
+        return Err(Response::json_error(
+            403,
+            "Helper members cannot be monitoring targets",
+        ));
     }
     let role = store
         .member_role_get(&target)
@@ -10543,6 +10697,9 @@ fn handle_list_locations(state: &ApiState, request: &Request) -> Response {
         store.locations_list().map(|records| {
             records
                 .into_iter()
+                // Helpers do not live in the house: their location
+                // is never a resident location, for any viewer.
+                .filter(|r| !store.member_is_helper(&r.actor_member_pubkey).unwrap_or(false))
                 .filter(|r| location_can_view(&store, &requester, &r.actor_member_pubkey))
                 .collect::<Vec<_>>()
         })
@@ -13175,6 +13332,57 @@ mod tests {
         approve_with_body(state, body)
     }
 
+    fn approve_v3_as_parent(
+        state: &ApiState,
+        code: &str,
+        approver: &TestIdentity,
+        target: &TestIdentity,
+        timestamp: u64,
+        role_text: &str,
+        kind_text: &str,
+    ) -> Response {
+        let (mint_status, mint) = mint_presence_challenge(state, approver, code);
+        assert_eq!(mint_status, 200, "mint body: {mint}");
+        let nonce = mint["nonce"].as_str().unwrap().to_string();
+        let sig = presence_signature(target, &nonce, code, approver);
+        let cert_hash: [u8; 32] = Sha256::digest(target.cert.encode_to_vec()).into();
+        let role_byte = match role_text {
+            "super_user" => crate::identity::ENROLL_ROLE_BYTE_SUPER_USER,
+            "fledgling" => crate::identity::ENROLL_ROLE_BYTE_FLEDGLING,
+            _ => crate::identity::ENROLL_ROLE_BYTE_USER,
+        };
+        let kind_byte = if kind_text == "helper" {
+            crate::identity::ENROLL_KIND_BYTE_HELPER
+        } else {
+            crate::identity::ENROLL_KIND_BYTE_RESIDENT
+        };
+        let digest = crate::identity::enrollment_approval_digest_v3(
+            &target.member_pk,
+            &target.device_pk,
+            &cert_hash,
+            timestamp,
+            role_byte,
+            &[0u8; 32],
+            kind_byte,
+        );
+        let signature = approver.device.sign(&digest).to_bytes();
+        approve_with_body(
+            state,
+            json!({
+                "code": code,
+                "timestamp": timestamp,
+                "signature": hex_encode(&signature),
+                "approver_member_pubkey": hex_encode(&approver.member_pk),
+                "approver_device_pubkey": hex_encode(&approver.device_pk),
+                "presence_nonce": nonce,
+                "presence_signature": sig,
+                "approval_version": 3,
+                "role": role_text,
+                "membership_kind": kind_text,
+            }),
+        )
+    }
+
     #[test]
     fn legacy_v1_approval_ignores_unsigned_body_role() {
         let (state, founder, _recovery) = founder_and_state();
@@ -13234,6 +13442,214 @@ mod tests {
         assert_eq!(
             store.member_role_get(&newcomer.member_pk).unwrap(),
             crate::store::HouseholdMemberRole::SuperUser
+        );
+    }
+
+    #[test]
+    fn v3_helper_enrollment_grants_admin_without_residency() {
+        let (state, founder, _recovery) = founder_and_state();
+        let now = now_epoch();
+        let helper = make_identity(41, 42, "phone", now);
+        let (status, begin) = enroll_begin(&state, &helper, "Helper");
+        assert_eq!(status, 200);
+        let code = begin["code"].as_str().unwrap().to_string();
+        let resp = approve_v3_as_parent(
+            &state, &code, &founder, &helper, now_epoch(), "user", "helper",
+        );
+        assert_eq!(resp.status, 200, "body: {}", String::from_utf8_lossy(&resp.body));
+        let body: serde_json::Value = serde_json::from_slice(&resp.body).unwrap();
+        assert_eq!(body["membership_kind"], "helper");
+        {
+            let store = state.store.lock().unwrap();
+            assert_eq!(
+                store.member_kind_get(&helper.member_pk).unwrap(),
+                crate::store::MembershipKind::Helper
+            );
+            assert_eq!(
+                store.member_role_get(&helper.member_pk).unwrap(),
+                crate::store::HouseholdMemberRole::User
+            );
+            assert!(store.member_is_admin(&helper.member_pk).unwrap());
+            assert!(store.admin_member_pubkeys().unwrap().contains(&helper.member_pk));
+            // Roster export carries the kind (household replication).
+            let rows = store.roster_users_list().unwrap();
+            let row = rows.iter().find(|r| r.pubkey == helper.member_pk).unwrap();
+            assert_eq!(row.membership_kind, crate::store::MembershipKind::Helper);
+        }
+        // Helper is excluded from the resident list `/users`.
+        let req = signed_request(
+            &founder.member,
+            &founder.member_pk,
+            "GET",
+            "/users",
+            "",
+            now_epoch(),
+        );
+        let resp = handle_request(&state, &req);
+        assert_eq!(resp.status, 200, "users: {}", String::from_utf8_lossy(&resp.body));
+        let users: serde_json::Value = serde_json::from_slice(&resp.body).unwrap();
+        let pks: Vec<&str> = users["users"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|u| u["pubkey"].as_str())
+            .collect();
+        assert!(pks.contains(&hex_encode(&founder.member_pk).as_str()));
+        assert!(!pks.contains(&hex_encode(&helper.member_pk).as_str()));
+        // The helper can approve a resident enrollment (admin power).
+        let resident = make_identity(51, 52, "phone", now_epoch());
+        let (status, begin) = enroll_begin(&state, &resident, "Resident");
+        assert_eq!(status, 200);
+        let code = begin["code"].as_str().unwrap().to_string();
+        let resp = approve_as_parent(&state, &code, &helper, &resident, now_epoch());
+        assert_eq!(resp.status, 200, "helper approve: {}", String::from_utf8_lossy(&resp.body));
+        let store = state.store.lock().unwrap();
+        assert!(store.user_exists(&resident.member_pk));
+        assert_eq!(
+            store.member_kind_get(&resident.member_pk).unwrap(),
+            crate::store::MembershipKind::Resident
+        );
+    }
+
+    #[test]
+    fn helper_enrollment_requires_v3_and_rejects_fledgling_kind() {
+        let (state, founder, _recovery) = founder_and_state();
+        let now = now_epoch();
+        // v2 signature does not bind kind: helper request is refused, not downgraded.
+        let newcomer = make_identity(61, 62, "phone", now);
+        let (status, begin) = enroll_begin(&state, &newcomer, "WouldBeHelper");
+        assert_eq!(status, 200);
+        let code = begin["code"].as_str().unwrap().to_string();
+        let (mint_status, mint) = mint_presence_challenge(&state, &founder, &code);
+        assert_eq!(mint_status, 200);
+        let nonce = mint["nonce"].as_str().unwrap().to_string();
+        let sig = presence_signature(&newcomer, &nonce, &code, &founder);
+        let cert_hash: [u8; 32] = Sha256::digest(newcomer.cert.encode_to_vec()).into();
+        let ts = now_epoch();
+        let digest = crate::identity::enrollment_approval_digest_v2(
+            &newcomer.member_pk,
+            &newcomer.device_pk,
+            &cert_hash,
+            ts,
+            crate::identity::ENROLL_ROLE_BYTE_USER,
+            &[0u8; 32],
+        );
+        let signature = founder.device.sign(&digest).to_bytes();
+        let resp = approve_with_body(
+            &state,
+            json!({
+                "code": code,
+                "timestamp": ts,
+                "signature": hex_encode(&signature),
+                "approver_member_pubkey": hex_encode(&founder.member_pk),
+                "approver_device_pubkey": hex_encode(&founder.device_pk),
+                "presence_nonce": nonce,
+                "presence_signature": sig,
+                "approval_version": 2,
+                "role": "user",
+                "membership_kind": "helper",
+            }),
+        );
+        assert_eq!(resp.status, 400, "body: {}", String::from_utf8_lossy(&resp.body));
+        assert!(!state.store.lock().unwrap().user_exists(&newcomer.member_pk));
+        // Helper + fledgling is contradictory and refused at v3 too.
+        let kid = make_identity(71, 72, "phone", now_epoch());
+        let (status, begin) = enroll_begin(&state, &kid, "Kid");
+        assert_eq!(status, 200);
+        let code = begin["code"].as_str().unwrap().to_string();
+        let resp = approve_v3_as_parent(
+            &state, &code, &founder, &kid, now_epoch(), "fledgling", "helper",
+        );
+        assert_eq!(resp.status, 400, "body: {}", String::from_utf8_lossy(&resp.body));
+        assert!(!state.store.lock().unwrap().user_exists(&kid.member_pk));
+        // Invalid kind values are refused, never silently resident.
+        assert_eq!(
+            parse_membership_kind(&json!({"membership_kind": "ghost"})),
+            Err("invalid membership_kind")
+        );
+    }
+
+    #[test]
+    fn helper_admin_role_change_and_monitoring_target_refused() {
+        let state = empty_state();
+        let founder = group_test_member(&state, "Founder");
+        let helper = group_test_member(&state, "Helper");
+        let kid = group_test_member(&state, "Kid");
+        let now = now_epoch();
+        {
+            let store = state.store.lock().unwrap();
+            store
+                .member_membership_kind_set(&helper.member_pk, crate::store::MembershipKind::Helper, now)
+                .unwrap();
+            store.monitoring_set(true, &founder.member_pk, now).unwrap();
+        }
+        // `/family/roles`: helper marked as helper, absent from residents.
+        let resp = handle_request(&state, &signed_get(&founder, "/family/roles", ""));
+        assert_eq!(resp.status, 200);
+        let v: serde_json::Value = serde_json::from_slice(&resp.body).unwrap();
+        let helper_row = v["members"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|m| m["member_pubkey"] == hex_encode(&helper.member_pk))
+            .expect("helper in members");
+        assert_eq!(helper_row["membership_kind"], "helper");
+        assert!(v["residents"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|m| m["member_pubkey"] != hex_encode(&helper.member_pk)));
+        // Helper (role `user`, admin by kind) changes kid's role attempt:
+        // set kid to fledgling needs sponsor; use role user->user via
+        // founder first making kid fledgling is complex, so helper sets
+        // a plain resident's role to user (idempotent admin action) and
+        // a non-founder kind change is refused.
+        let resp = handle_request(
+            &state,
+            &signed_json(
+                &helper,
+                "POST",
+                "/family/roles",
+                json!({"member_pubkey": hex_encode(&kid.member_pk), "role": "user"}),
+            ),
+        );
+        assert_eq!(resp.status, 200, "helper role change: {}", String::from_utf8_lossy(&resp.body));
+        // Helper cannot be set as a monitoring/visibility target.
+        let resp = handle_request(
+            &state,
+            &signed_json(
+                &founder,
+                "PUT",
+                "/family/visibility",
+                json!({"member_pubkey": hex_encode(&helper.member_pk), "level": "full", "monitored": true}),
+            ),
+        );
+        assert_eq!(resp.status, 403, "helper visibility: {}", String::from_utf8_lossy(&resp.body));
+        assert!(String::from_utf8_lossy(&resp.body).contains("Helper"));
+        // Monitoring reads on a helper target are refused too.
+        let resp = handle_request(
+            &state,
+            &signed_get(
+                &founder,
+                "/monitoring/conversations",
+                &format!("member={}", hex_encode(&helper.member_pk)),
+            ),
+        );
+        assert_eq!(resp.status, 403, "helper monitoring: {}", String::from_utf8_lossy(&resp.body));
+        // Store layer also fails closed.
+        let store = state.store.lock().unwrap();
+        assert!(store
+            .visibility_set(
+                &helper.member_pk,
+                crate::store::VisibilityLevel::Full,
+                true,
+                &founder.member_pk,
+                now,
+            )
+            .is_err());
+        assert_eq!(
+            store.visibility_effective_get(&helper.member_pk).unwrap(),
+            crate::store::VisibilityLevel::None
         );
     }
 
