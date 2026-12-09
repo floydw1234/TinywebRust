@@ -1142,6 +1142,16 @@ pub struct ApiState {
     /// keys are held, so box shares are refused at submit even if
     /// a scanner is attached.
     pub dataset_light: bool,
+    /// P5: this dataset is a neighborhood (shared) space. House-only
+    /// routes/content (chores, location, bedrooms/household devices,
+    /// monitoring, visibility) are absent by construction here.
+    pub is_neighborhood: bool,
+    /// P5 visibility carry-over: the kid's HOME (primary) store and
+    /// scanner on this same box, set only on neighborhood datasets.
+    /// Neighborhood messages of a kid at home effective Full are
+    /// copied there so the existing home monitoring pipeline works.
+    pub home_store: Option<Arc<Mutex<Store>>>,
+    pub home_scanner: Option<Arc<crate::scanner::BoxScanner>>,
     /// Relay mode (cloud relay): only encrypted traffic routes
     /// are served; everything else is refused at the gate.
     pub relay_mode: bool,
@@ -1177,6 +1187,9 @@ impl ApiState {
             reader_pubkey: None,
             scanner: None,
             dataset_light: false,
+            is_neighborhood: false,
+            home_store: None,
+            home_scanner: None,
             relay_mode: false,
             request_replay_cache: Arc::new(RequestReplayCache::new()),
             node_auth_replay_cache: Arc::new(crate::sync::NodeAuthReplayCache::new()),
@@ -1207,6 +1220,9 @@ impl ApiState {
             reader_pubkey: None,
             scanner: None,
             dataset_light: false,
+            is_neighborhood: false,
+            home_store: None,
+            home_scanner: None,
             relay_mode: false,
             request_replay_cache: Arc::new(RequestReplayCache::new()),
             node_auth_replay_cache: Arc::new(crate::sync::NodeAuthReplayCache::new()),
@@ -1241,6 +1257,23 @@ impl ApiState {
     /// [`ApiState::new`] with the LIGHT dataset posture.
     pub fn with_dataset_light(mut self, light: bool) -> Self {
         self.dataset_light = light;
+        self
+    }
+
+    /// P5: mark this dataset as a neighborhood space.
+    pub fn with_neighborhood(mut self, neighborhood: bool) -> Self {
+        self.is_neighborhood = neighborhood;
+        self
+    }
+
+    /// P5: wire the kid's HOME store/scanner for visibility carry-over.
+    pub fn with_home_carry(
+        mut self,
+        home_store: Option<Arc<Mutex<Store>>>,
+        home_scanner: Option<Arc<crate::scanner::BoxScanner>>,
+    ) -> Self {
+        self.home_store = home_store;
+        self.home_scanner = home_scanner;
         self
     }
 
@@ -1484,6 +1517,7 @@ impl DatasetRouter {
             "id": id,
             "founder_pubkey": dataset_founder_pubkey(state),
             "posture": if state.dataset_light { "light" } else { "full" },
+            "kind": if state.is_neighborhood { "neighborhood" } else { "home" },
         })
     }
 }
@@ -1961,6 +1995,74 @@ fn relay_allows_route(route: &Route, method: &str) -> bool {
     }
 }
 
+/// P5: house-only routes absent from a neighborhood dataset by
+/// construction. Lists have no route in this codebase at all, so
+/// they are absent everywhere; the routes below are the concrete
+/// house-only surfaces (chores, bedrooms/utility via household
+/// devices, monitoring UI, location).
+fn neighborhood_refuses_route(r: &Route) -> bool {
+    matches!(
+        r,
+        Route::Chores
+            | Route::Locations
+            | Route::LocationUpdate
+            | Route::Location { .. }
+            | Route::LocationHistory { .. }
+            | Route::HouseholdDevices
+            | Route::MonitoringConversations
+            | Route::MonitoringThread
+            | Route::MonitoringMessages
+            | Route::MonitoringFlags
+            | Route::FamilyMonitoring
+            | Route::FamilyVisibility
+    )
+}
+
+/// P5 carry-over: copy a neighborhood group message into the kid's
+/// HOME store (and scan it there) only when the sender is a kid of
+/// that home at effective Full there — exactly the home conditions
+/// (master ON + monitored ON + level full, via
+/// `visibility_effective_get`). Otherwise nothing is copied, so the
+/// home box holds no readable copy. Best-effort, logged, never
+/// fails the neighborhood submit.
+fn carry_neighborhood_message_to_home(state: &ApiState, msg: &Message) {
+    if !state.is_neighborhood {
+        return;
+    }
+    let Some(home_store) = &state.home_store else { return };
+    let Some(header) = &msg.header else { return };
+    let Ok(sender) = <[u8; PUBKEY_SIZE]>::try_from(header.sender_pubkey.as_slice()) else { return };
+    let expires_at = validation::message_validation_get_expiration(msg);
+    let digest = crate::store::message_store_compute_digest(msg);
+    {
+        let mut home = home_store.lock().unwrap();
+        let effective = home.visibility_effective_get(&sender).unwrap_or(crate::store::VisibilityLevel::None);
+        if effective != crate::store::VisibilityLevel::Full {
+            return;
+        }
+        if home.member_role_get(&sender).unwrap_or(crate::store::HouseholdMemberRole::Founder)
+            != crate::store::HouseholdMemberRole::User
+        {
+            return;
+        }
+        match home.message_store_has_seen(&digest) {
+            Ok(true) => return,
+            _ => {}
+        }
+        if let Err(e) = home.message_store_save(msg, expires_at) {
+            eprintln!("api neighborhood carry-over: home save failed: {e}");
+            return;
+        }
+        let _ = home.message_store_mark_seen(&digest, expires_at);
+    }
+    if let Some(scanner) = &state.home_scanner {
+        let home = home_store.lock().unwrap();
+        if let Err(e) = scanner.scan_message(&home, msg, now_epoch()) {
+            eprintln!("api neighborhood carry-over: home scan failed: {e}");
+        }
+    }
+}
+
 /// Dispatch one parsed request, mirroring `gossip_api_handler`:
 /// global OPTIONS first, then the gossipApi routes, then the
 /// messages, user-messages, location and auth modules in order.
@@ -1980,6 +2082,14 @@ pub fn handle_request(state: &ApiState, request: &Request) -> Response {
             ("Access-Control-Max-Age".to_string(), "86400".to_string()),
         ];
         return response;
+    }
+
+    if state.is_neighborhood && neighborhood_refuses_route(&route(&request.path)) {
+        eprintln!(
+            "api neighborhood: refused house-only route {} {} (absent in the neighborhood)",
+            request.method, request.path
+        );
+        return Response::json_error(404, "Not Found in the neighborhood");
     }
 
     if state.relay_mode && !relay_allows_route(&route(&request.path), &request.method) {
@@ -2520,6 +2630,7 @@ fn handle_gossip_message(state: &ApiState, request: &Request) -> Response {
         let _ = store.message_store_mark_seen(&digest, expires_at);
     }
     scan_stored_message(state, &msg);
+    carry_neighborhood_message_to_home(state, &msg);
     if let Some(gossip) = &state.gossip {
         let service = gossip.lock().unwrap();
         let _ = service.rebroadcast_message(&msg, None);
@@ -2698,6 +2809,7 @@ fn handle_submit_message(state: &ApiState, request: &Request) -> Response {
         let _ = store.message_store_mark_seen(&digest, expires_at);
     }
     scan_stored_message(state, &msg);
+    carry_neighborhood_message_to_home(state, &msg);
     // Broadcast after the accept decision, as in C (which replies
     // first); the outcome is identical from the client's view.
     if let Some(gossip) = &state.gossip {
@@ -5627,6 +5739,20 @@ fn handle_content_submit(state: &ApiState, request: &Request) -> Response {
     }
     let header = envelope.header.as_ref().expect("validated envelope has header");
     let content_type = header.content_type;
+    if state.is_neighborhood
+        && matches!(
+            content_type,
+            crate::chores::CONTENT_CHORE_DEFINITION
+                | crate::chores::CONTENT_CHORE_UPDATE
+                | crate::locations::CONTENT_MEMBER_LOCATION
+        )
+    {
+        content_reject(
+            "submit",
+            &format!("content type {content_type} is house-only and absent in the neighborhood"),
+        );
+        return Response::json_error(404, "Not Found in the neighborhood");
+    }
     if state.relay_mode && !relay_allows_content_type(content_type) {
         eprintln!(
             "relay: refused content type {} ({}) — unencrypted records are not carried by the relay; nothing stored",
@@ -10369,7 +10495,7 @@ fn handle_household_config_get(state: &ApiState, request: &Request) -> Response 
     };
     match (apps, name) {
         (Ok(apps), Ok(name)) => {
-            Response::json(200, json!({ "enabled_apps": apps, "household_name": name }).to_string())
+            Response::json(200, json!({ "enabled_apps": apps, "household_name": name, "dataset_kind": if state.is_neighborhood { "neighborhood" } else { "home" } }).to_string())
         }
         _ => Response::json_error(500, "Store error"),
     }
@@ -10441,7 +10567,7 @@ fn handle_household_config_set(state: &ApiState, request: &Request) -> Response 
         };
         return match result {
             Ok((apps, name)) => {
-                Response::json(200, json!({ "enabled_apps": apps, "household_name": name }).to_string())
+                Response::json(200, json!({ "enabled_apps": apps, "household_name": name, "dataset_kind": if state.is_neighborhood { "neighborhood" } else { "home" } }).to_string())
             }
             Err(_) => Response::json_error(500, "Store error"),
         };
@@ -10484,7 +10610,7 @@ fn handle_household_config_set(state: &ApiState, request: &Request) -> Response 
     };
     match result {
         Ok((apps, name)) => {
-            Response::json(200, json!({ "enabled_apps": apps, "household_name": name }).to_string())
+            Response::json(200, json!({ "enabled_apps": apps, "household_name": name, "dataset_kind": if state.is_neighborhood { "neighborhood" } else { "home" } }).to_string())
         }
         Err(_) => Response::json_error(500, "Store error"),
     }
@@ -12458,12 +12584,13 @@ mod tests {
         assert_eq!(arr[1]["id"], "b");
         assert_eq!(arr[1]["founder_pubkey"], hex_encode(&founder_b.member_pk));
         assert_eq!(arr[1]["posture"], "full");
-        // Exactly the three contracted fields, nothing else.
+        // Exactly the contracted fields, nothing else (P5 adds `kind`).
         for entry in arr {
             let mut keys: Vec<&str> =
                 entry.as_object().unwrap().keys().map(|k| k.as_str()).collect();
             keys.sort_unstable();
-            assert_eq!(keys, vec!["founder_pubkey", "id", "posture"]);
+            assert_eq!(keys, vec!["founder_pubkey", "id", "kind", "posture"]);
+            assert_eq!(entry["kind"], "home");
         }
         // Non-GET /datasets falls through to primary routing
         // (no such route there, so the primary's own 404).
@@ -12545,6 +12672,191 @@ mod tests {
             .contains(&"b-only-group".to_string()));
         assert!(!router_group_names(&router, &founder_a, None)
             .contains(&"b-only-group".to_string()));
+    }
+
+
+    // -- P5 slice 1: neighborhood spaces ---------------------------
+
+    fn p5_member(state: &ApiState, name: &str, role: crate::store::HouseholdMemberRole) -> GroupTestMember {
+        let m = group_test_member(state, name);
+        let store = state.store.lock().unwrap();
+        store.member_role_set(&m.member_pk, role, None, now_epoch()).unwrap();
+        m
+    }
+
+    #[test]
+    fn p5_neighborhood_cross_household_chat_photo_event_rsvp_game_and_exclusions() {
+        let hood = empty_state().with_neighborhood(true);
+        let cousin_a = p5_member(&hood, "CousinA", crate::store::HouseholdMemberRole::User);
+        let cousin_b = p5_member(&hood, "CousinB", crate::store::HouseholdMemberRole::User);
+        let adult = p5_member(&hood, "Adult", crate::store::HouseholdMemberRole::SuperUser);
+        let stranger = group_test_member(&hood, "Stranger");
+        // Stranger is enrolled in hood store by helper but not in group; use a truly unknown key for non-member read below.
+
+        // Bulletin group chat crosses households.
+        let (_, created) = create_group(&hood, &cousin_a, "Bulletin", &[&cousin_b, &adult]);
+        assert_eq!(created["name"], "Bulletin");
+        let (group_id, _hex) = group_id_of(&created);
+        let all = [&cousin_a, &cousin_b, &adult];
+        let session_a = start_and_accept(&hood, &cousin_a, &group_id, &[&cousin_b, &adult]);
+        let msg = encrypt_group_msg(&hood, &cousin_a, &session_a, &group_id, &all, "hood hello");
+        assert_eq!(submit(&hood, &cousin_a, &msg).status, 202);
+        let recent_b = fetch_recent(&hood, &cousin_b);
+        assert!(recent_b.iter().any(|m| !m.session_id.is_empty()), "cousin B sees hood message");
+        assert_eq!(decrypt_text(&hood, &cousin_b, recent_b.iter().find(|m| !m.session_id.is_empty()).unwrap()).unwrap(), "hood hello");
+
+        // Announcements on the bulletin board (adult = parent/admin class).
+        let ann = crate::intercom::build_house_announcement_envelope(&adult.ks, "phone", "BBQ Sunday", now_epoch()).unwrap();
+        assert_eq!(submit_content(&hood, &adult, &ann).status, 202);
+        let resp = handle_request(&hood, &signed_get(&cousin_b, "/announcements", ""));
+        assert_eq!(resp.status, 200);
+        assert!(String::from_utf8_lossy(&resp.body).contains("BBQ Sunday"));
+
+        // Photo wall: blob + post by A appears for B.
+        let ciphertext = b"p5-photo-bytes";
+        let blob_id: [u8; 32] = {
+            use sha2::Digest as _;
+            sha2::Sha256::digest(ciphertext).into()
+        };
+        let blob_env = {
+            let rec = crate::proto::BlobAnnouncement {
+                blob_id: blob_id.to_vec(), size: ciphertext.len() as u64, kind: "photo".to_string(),
+                filename: "hood.jpg".to_string(), sender_member_pubkey: cousin_a.member_pk.to_vec(),
+                sender_device_pubkey: cousin_a.device_pk.to_vec(), created_at: now_epoch(), updated_at: now_epoch(),
+                deleted: false, group_id: Vec::new(), session_id: Vec::new(),
+                key_wraps: vec![crate::proto::BlobKeyWrap { recipient_member_pubkey: cousin_a.member_pk.to_vec(), recipient_device_pubkey: cousin_a.device_pk.to_vec(), ephemeral_pubkey: cousin_a.device_pk.to_vec(), key_nonce: vec![7u8; 24], wrapped_key: vec![6u8; 48] }],
+                signature: Vec::new(), actor_member_pubkey: Vec::new(), actor_device_pubkey: Vec::new(), library: false,
+            };
+            crate::blobs::build_blob_envelope(&cousin_a.ks, "phone", &rec).unwrap()
+        };
+        assert_eq!(submit_content(&hood, &cousin_a, &blob_env).status, 202);
+        let post = crate::photoposts::build_photo_post_envelope(&cousin_a.ks, "phone", blob_id, "hood photo", now_epoch()).unwrap();
+        assert_eq!(submit_content(&hood, &cousin_a, &post).status, 202);
+        let resp = handle_request(&hood, &signed_get(&cousin_b, "/photo-posts", ""));
+        assert_eq!(resp.status, 200, "photo-posts: {}", String::from_utf8_lossy(&resp.body));
+        assert!(String::from_utf8_lossy(&resp.body).contains("hood photo"));
+
+        // Event by A + RSVP yes by B (cross-household).
+        let event = crate::proto::CalendarEvent {
+            event_id: vec![0xA5; 16],
+            title: "Hood BBQ".to_string(), notes: String::new(), location: String::new(),
+            start_unix: 1893456000, end_unix: 1893463200, timezone: "UTC".to_string(), all_day: false, rrule: String::new(),
+            created_by: Vec::new(), actor_member_pubkey: Vec::new(), actor_device_pubkey: Vec::new(),
+            created_at: now_epoch(), updated_at: now_epoch(), deleted: false, signature: Vec::new(),
+        };
+        let ev_env = crate::events::build_event_envelope(&cousin_a.ks, "phone", &event).unwrap();
+        assert_eq!(submit_content(&hood, &cousin_a, &ev_env).status, 202);
+        let rsvp_env = crate::rsvp::build_event_rsvp_envelope(&cousin_b.ks, "phone", [0xA5; 16], "yes", now_epoch()).unwrap();
+        assert_eq!(submit_content(&hood, &cousin_b, &rsvp_env).status, 202);
+        let q = format!("event={}", hex_encode(&[0xA5; 16]));
+        let resp = handle_request(&hood, &signed_get(&cousin_a, "/events/rsvps", &q));
+        assert_eq!(resp.status, 200, "rsvps: {}", String::from_utf8_lossy(&resp.body));
+        assert!(String::from_utf8_lossy(&resp.body).contains("\"yes\""));
+
+        // Cross-household game completes (setout/move/finish).
+        let gid = [0x67; 16];
+        let mk = |actor: &GroupTestMember, seq: u64, kind: &str, payload: Vec<u8>| {
+            crate::games::build_game_record_envelope(&actor.ks, "phone", &crate::proto::GameRecord {
+                game_id: gid.to_vec(), seq, kind: kind.to_string(),
+                game_kind: if seq == 0 { "checkers".to_string() } else { String::new() },
+                actor_member_pubkey: Vec::new(), actor_device_pubkey: Vec::new(),
+                players: if seq == 0 { vec![cousin_a.member_pk.to_vec(), cousin_b.member_pk.to_vec()] } else { Vec::new() },
+                payload, created_at: now_epoch(), signature: Vec::new(),
+            }).unwrap()
+        };
+        assert_eq!(submit_content(&hood, &cousin_a, &mk(&cousin_a, 0, "setout", Vec::new())).status, 202);
+        assert_eq!(submit_content(&hood, &cousin_b, &mk(&cousin_b, 1, "move", b"e2e4".to_vec())).status, 202);
+        assert_eq!(submit_content(&hood, &cousin_a, &mk(&cousin_a, 2, "finish", cousin_a.member_pk.to_vec())).status, 202);
+        let resp = handle_request(&hood, &signed_get(&cousin_b, "/games", ""));
+        assert_eq!(resp.status, 200);
+        assert!(String::from_utf8_lossy(&resp.body).contains("checkers"));
+
+        // Excluded by construction in the neighborhood.
+        for path in ["/chores", "/locations", "/household/devices", "/monitoring/conversations?member=00", "/family/monitoring"] {
+            let resp = handle_request(&hood, &signed_get(&cousin_a, path, ""));
+            assert_eq!(resp.status, 404, "hood {path} must be absent");
+        }
+        // Non-member key gets nothing: unknown signer on hood groups.
+        let ghost = make_identity(91, 92, "phone", now_epoch());
+        let req = signed_request(&ghost.member, &ghost.member_pk, "GET", "/groups", "", now_epoch());
+        assert_eq!(handle_request(&hood, &req).status, 401);
+        let _ = stranger;
+    }
+
+    #[test]
+    fn p5_neighborhood_carry_over_on_and_off() {
+        use crate::store::{BoxCapability, HouseholdMemberRole, VisibilityLevel};
+        // Kid + cousin in the neighborhood; kid also enrolled at home.
+        let hood0 = empty_state();
+        let kid = group_test_member(&hood0, "Kid");
+        let cousin = group_test_member(&hood0, "Cousin");
+        // Home box state with scanner + key-holder, kid at Full.
+        let mut reader = crate::keystore::Keystore::new();
+        reader.generate_keypair().unwrap();
+        let reader_pk = reader.get_public_key().unwrap();
+        let node_signing = SigningKey::from_bytes(&[0x5Au8; 32]);
+        let node_pk = node_signing.verifying_key().to_bytes();
+        let scanner = Arc::new(crate::scanner::BoxScanner::with_classifier(node_signing, reader, Box::new(crate::scanner::WordlistClassifier)).unwrap());
+        let home = empty_state().with_scanner(Some(scanner.clone()));
+        let founder = group_test_member(&home, "Founder");
+        let now = now_epoch();
+        {
+            let store = home.store.lock().unwrap();
+            store.member_role_set(&founder.member_pk, HouseholdMemberRole::Founder, None, now).unwrap();
+            store.user_register_with_role(&kid.member_pk, "Kid", HouseholdMemberRole::User).unwrap();
+            let cert = crate::identity::issue_device_certificate(&kid.ks, "phone", now, 0).unwrap();
+            store.device_add(&cert, now).unwrap();
+            store.monitoring_set(true, &founder.member_pk, now).unwrap();
+            store.visibility_set(&kid.member_pk, VisibilityLevel::Full, true, &founder.member_pk, now).unwrap();
+            let mut caps = std::collections::BTreeMap::new();
+            caps.insert(hex_encode(&node_pk), BoxCapability { key_holder: true, reader_pubkey: Some(reader_pk) });
+            store.household_set_box_capabilities(&caps, &founder.member_pk, now).unwrap();
+            store.household_record_own_reader_pubkey(&node_pk, &reader_pk, now).unwrap();
+        }
+        let hood = hood0.with_neighborhood(true).with_home_carry(Some(home.store.clone()), Some(scanner.clone()));
+        let (_, created) = create_group(&hood, &kid, "Bulletin", &[&cousin]);
+        let (group_id, _hex) = group_id_of(&created);
+        let session = [0x51u8; 16];
+        let root = [0x42u8; 32];
+        // Kid's own session state in the hood, cousin accepts a member share.
+        let _hood_share = box_share_for(&hood, &kid, &reader_pk, &group_id, &session, &root);
+        {
+            let cousin_share = crate::sessions::build_share_envelope(&kid.ks, "phone", &cousin.member_pk, &cousin.device_pk, &group_id, &session, &root, now_epoch()).unwrap();
+            let store = hood.store.lock().unwrap();
+            crate::sessions::accept_share(&store, &cousin_share, &cousin.ks, "phone", now_epoch()).unwrap();
+        }
+        // Kid box-shares the neighborhood session to their HOME box (home route).
+        let share = box_share_for(&home, &kid, &reader_pk, &group_id, &session, &root);
+        assert_eq!(submit_content(&home, &kid, &share).status, 202);
+        // ON: neighborhood message is carried home and readable via monitoring.
+        let msg = encrypt_group_msg(&hood, &kid, &session, &group_id, &[&kid, &cousin], "carry on text");
+        assert_eq!(submit(&hood, &kid, &msg).status, 202);
+        let q = format!("member={}&group={}", hex_encode(&kid.member_pk), hex_encode(&group_id));
+        let resp = handle_request(&home, &signed_get(&founder, "/monitoring/thread", &q));
+        assert_eq!(resp.status, 200, "monitoring ON: {}", String::from_utf8_lossy(&resp.body));
+        let v: serde_json::Value = serde_json::from_slice(&resp.body).unwrap();
+        assert!(v["messages"].as_array().map(|a| !a.is_empty()).unwrap_or(false), "monitoring must hold carried message: {v}");
+        {
+            // The home box holds a readable copy: reader session state exists for this session.
+            let store = home.store.lock().unwrap();
+            assert!(store.session_get(&session, &reader_pk).unwrap().is_some());
+            let _ = &msg;
+        }
+        // OFF: master monitoring off -> no copy, monitoring refuses, home holds nothing new.
+        {
+            let store = home.store.lock().unwrap();
+            store.monitoring_set(false, &founder.member_pk, now_epoch()).unwrap();
+        }
+        let msg2 = encrypt_group_msg(&hood, &kid, &session, &group_id, &[&kid, &cousin], "carry off text");
+        assert_eq!(submit(&hood, &kid, &msg2).status, 202);
+        let resp = handle_request(&home, &signed_get(&founder, "/monitoring/thread", &q));
+        assert_eq!(resp.status, 403, "monitoring OFF must refuse");
+        {
+            let store = home.store.lock().unwrap();
+            let rows = store.monitoring_recent_messages(&kid.member_pk, 50).unwrap();
+            // Only the ON message is held at home.
+            assert_eq!(rows.len(), 1, "home must hold no readable copy of OFF message");
+        }
     }
 
     #[test]
