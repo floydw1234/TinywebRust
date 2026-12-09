@@ -19,12 +19,22 @@ import {
 import { shortHex, toHex } from '../utils/hex'
 import {
   CONNECT_FOUR_GAME_KIND,
+  YAHTZEE_CATEGORY_NAMES,
+  YAHTZEE_GAME_KIND,
   encodeConnectFourMove,
+  encodeYahtzeeRoll,
+  encodeYahtzeeScore,
   foldGames,
+  foldYahtzeeGames,
   gamesForMember,
   isPlayersTurn,
+  isYahtzeePlayersTurn,
   legalColumns,
+  scoreCategory,
+  violatesJokerRule,
+  yahtzeeGamesForMember,
   type ConnectFourState,
+  type YahtzeeState,
 } from '../utils/games'
 import {
   LOBBY_HEARTBEAT_INTERVAL_SECONDS,
@@ -78,6 +88,11 @@ export default function GameRoom({ identity }: Props) {
 
   // Games
   const [games, setGames] = useState<ConnectFourState[]>([])
+  const [yahtzeeGames, setYahtzeeGames] = useState<YahtzeeState[]>([])
+  const [gameKindChoice, setGameKindChoice] = useState<string>(CONNECT_FOUR_GAME_KIND)
+  const [yahtzeeOpponents, setYahtzeeOpponents] = useState<string[]>([])
+  const [holds, setHolds] = useState<boolean[]>([false, false, false, false, false])
+  const [holdsTurnKey, setHoldsTurnKey] = useState('')
   const [gamesErr, setGamesErr] = useState('')
   const [opponent, setOpponent] = useState('')
   const [createStatus, setCreateStatus] = useState('')
@@ -119,7 +134,9 @@ export default function GameRoom({ identity }: Props) {
   const loadGames = useCallback(async () => {
     try {
       const records = await getGames()
-      setGames(identity ? gamesForMember(records, identity) : foldGames(records))
+      const cf = identity ? gamesForMember(records, identity) : foldGames(records)
+      setGames(cf.filter((g) => g.gameKind !== YAHTZEE_GAME_KIND))
+      setYahtzeeGames(identity ? yahtzeeGamesForMember(records, identity) : foldYahtzeeGames(records))
       setGamesErr('')
     } catch (e) {
       setGamesErr(errText(e))
@@ -184,6 +201,13 @@ export default function GameRoom({ identity }: Props) {
     () => games.find((g) => sameHex(g.gameId, selectedGameId)) || null,
     [games, selectedGameId],
   )
+
+  const selectedYahtzee = useMemo(
+    () => yahtzeeGames.find((g) => sameHex(g.gameId, selectedGameId)) || null,
+    [yahtzeeGames, selectedGameId],
+  )
+
+  // Holds are a per-turn local choice; cleared below when the turn changes.
 
   const opponents = useMemo(
     () => users.filter((u) => !identity || !sameHex(u.pubkey, identity)),
@@ -267,9 +291,16 @@ export default function GameRoom({ identity }: Props) {
       setCreateStatus('No identity loaded.')
       return
     }
-    const foe = opponent || opponents[0]?.pubkey || ''
-    if (!foe) {
+    const isYahtzee = gameKindChoice === YAHTZEE_GAME_KIND
+    const playersHex = isYahtzee
+      ? [identity, ...yahtzeeOpponents.filter((p) => !sameHex(p, identity))]
+      : [identity, opponent || opponents[0]?.pubkey || '']
+    if (!isYahtzee && !playersHex[1]) {
       setCreateStatus('Pick an opponent first.')
+      return
+    }
+    if (isYahtzee && (playersHex.length < 2 || playersHex.length > 6)) {
+      setCreateStatus('Yahtzee seats 2–6 players: tick 1–5 other members.')
       return
     }
     const gameId = randomGameIdHex()
@@ -279,13 +310,59 @@ export default function GameRoom({ identity }: Props) {
         gameIdHex: gameId,
         seq: 0,
         kind: 'setout',
-        gameKind: CONNECT_FOUR_GAME_KIND,
-        playersHex: [identity, foe],
+        gameKind: isYahtzee ? YAHTZEE_GAME_KIND : CONNECT_FOUR_GAME_KIND,
+        playersHex,
       })
       setCreateStatus(`Created: ${JSON.stringify(res)}`)
       setSelectedGameId(gameId)
     } catch (e) {
       setCreateStatus(`Create failed: ${errText(e)}`)
+    } finally {
+      await loadGames()
+    }
+  }
+
+  const doYahtzeeRoll = async () => {
+    if (!selectedYahtzee || !identity) return
+    const firstRoll = selectedYahtzee.rollsUsed === 0 || selectedYahtzee.currentDice === null
+    let holdMask = 0
+    const dice = Array.from({ length: 5 }, (_, i) => {
+      if (!firstRoll && holds[i] && selectedYahtzee.currentDice) {
+        holdMask |= 1 << i
+        return selectedYahtzee.currentDice[i]
+      }
+      return 1 + Math.floor(Math.random() * 6)
+    })
+    setMoveStatus(firstRoll ? 'Rolling…' : 'Re-rolling…')
+    try {
+      const res = await submitGameRecord({
+        gameIdHex: selectedYahtzee.gameId,
+        seq: selectedYahtzee.nextSeq,
+        kind: 'move',
+        payload: encodeYahtzeeRoll(dice, firstRoll ? 0 : holdMask),
+      })
+      setMoveStatus(`Roll: ${JSON.stringify(res)}`)
+    } catch (e) {
+      setMoveStatus(`Roll failed: ${errText(e)}`)
+    } finally {
+      await loadGames()
+    }
+  }
+
+  const doYahtzeeScore = async (category: number) => {
+    if (!selectedYahtzee || !identity) return
+    setMoveStatus(`Scoring ${YAHTZEE_CATEGORY_NAMES[category]}…`)
+    try {
+      const res = await submitGameRecord({
+        gameIdHex: selectedYahtzee.gameId,
+        seq: selectedYahtzee.nextSeq,
+        kind: 'move',
+        payload: encodeYahtzeeScore(category),
+      })
+      setMoveStatus(`Score: ${JSON.stringify(res)}`)
+      setHolds([false, false, false, false, false])
+    } catch (e) {
+      setMoveStatus(`Score failed: ${errText(e)}`)
     } finally {
       await loadGames()
     }
@@ -310,7 +387,8 @@ export default function GameRoom({ identity }: Props) {
   }
 
   const doChat = async () => {
-    if (!selectedGame) return
+    const chatGameId = selectedGame?.gameId || selectedYahtzee?.gameId || ''
+    if (!chatGameId) return
     const text = chatDraft.trim()
     if (!text) {
       setChatStatus('Enter a chat line first.')
@@ -318,13 +396,13 @@ export default function GameRoom({ identity }: Props) {
     }
     setChatStatus('Posting…')
     try {
-      const res = await submitGameChat(selectedGame.gameId, text)
+      const res = await submitGameChat(chatGameId, text)
       setChatStatus(`Posted: ${JSON.stringify(res)}`)
       setChatDraft('')
     } catch (e) {
       setChatStatus(`Post failed: ${errText(e)}`)
     } finally {
-      await loadChat(selectedGame.gameId)
+      await loadChat(chatGameId)
     }
   }
 
@@ -341,6 +419,17 @@ export default function GameRoom({ identity }: Props) {
 
   const myTurn = selectedGame ? isPlayersTurn(selectedGame, identity) : false
   const legal = selectedGame ? legalColumns(selectedGame.board) : []
+  const yahtzeeTurnKey = selectedYahtzee
+    ? `${selectedYahtzee.gameId}:${selectedYahtzee.scoresCompleted}:${selectedYahtzee.currentSeat}`
+    : ''
+  if (yahtzeeTurnKey !== holdsTurnKey) {
+    // New Yahtzee turn (or a different game): holds from the last turn lapse.
+    setHoldsTurnKey(yahtzeeTurnKey)
+    setHolds([false, false, false, false, false])
+  }
+  const myYahtzeeTurn = selectedYahtzee ? isYahtzeePlayersTurn(selectedYahtzee, identity) : false
+  const diceFaces = ['⚀', '⚁', '⚂', '⚃', '⚄', '⚅']
+  const chatGameId = selectedGame?.gameId || selectedYahtzee?.gameId || ''
 
   return (
     <div>
@@ -446,26 +535,58 @@ export default function GameRoom({ identity }: Props) {
       </div>
 
       <div className="card">
-        <h2>Games — Connect Four (types 174/175)</h2>
-        <label className="field">Opponent</label>
-        <select value={opponent} onChange={(e) => setOpponent(e.target.value)}>
-          <option value="">(first other member)</option>
-          {opponents.map((u) => (
-            <option key={u.pubkey} value={u.pubkey}>
-              {u.username} ({shortHex(u.pubkey)})
-            </option>
-          ))}
+        <h2>Games — Connect Four + Yahtzee (types 174/175)</h2>
+        <label className="field">Game</label>
+        <select value={gameKindChoice} onChange={(e) => setGameKindChoice(e.target.value)}>
+          <option value={CONNECT_FOUR_GAME_KIND}>Connect Four (2 players)</option>
+          <option value={YAHTZEE_GAME_KIND}>Yahtzee (2–6 players)</option>
         </select>
+        {gameKindChoice === YAHTZEE_GAME_KIND ? (
+          <div>
+            <label className="field">Seat other members (you are seat 0; tick 1–5)</label>
+            {opponents.length === 0 && <p className="status-line">No other members known yet.</p>}
+            {opponents.map((u) => (
+              <label key={u.pubkey} className="row" style={{ display: 'flex', gap: 6, alignItems: 'center' }}>
+                <input
+                  type="checkbox"
+                  checked={yahtzeeOpponents.includes(u.pubkey)}
+                  onChange={(e) =>
+                    setYahtzeeOpponents((prev) =>
+                      e.target.checked ? [...prev, u.pubkey] : prev.filter((p) => p !== u.pubkey),
+                    )
+                  }
+                />
+                {u.username} ({shortHex(u.pubkey)})
+              </label>
+            ))}
+          </div>
+        ) : (
+          <div>
+            <label className="field">Opponent</label>
+            <select value={opponent} onChange={(e) => setOpponent(e.target.value)}>
+              <option value="">(first other member)</option>
+              {opponents.map((u) => (
+                <option key={u.pubkey} value={u.pubkey}>
+                  {u.username} ({shortHex(u.pubkey)})
+                </option>
+              ))}
+            </select>
+          </div>
+        )}
         <div className="row" style={{ marginTop: 8 }}>
-          <button onClick={() => void doCreateGame()}>Create Connect Four game</button>
+          <button onClick={() => void doCreateGame()}>
+            Create {gameKindChoice === YAHTZEE_GAME_KIND ? 'Yahtzee' : 'Connect Four'} game
+          </button>
           <button className="secondary" onClick={() => void loadGames()}>
             Refresh games
           </button>
         </div>
         {createStatus && <p className="status-line">{createStatus}</p>}
-        <h3>Your games ({games.length})</h3>
+        <h3>Your games ({games.length + yahtzeeGames.length})</h3>
         {gamesErr && <p className="status-line status-bad">{gamesErr}</p>}
-        {games.length === 0 && !gamesErr && <p className="status-line">No games yet.</p>}
+        {games.length + yahtzeeGames.length === 0 && !gamesErr && (
+          <p className="status-line">No games yet.</p>
+        )}
         {games.map((g) => (
           <div
             className={`list-item${sameHex(g.gameId, selectedGameId) ? ' selected' : ''}`}
@@ -480,6 +601,25 @@ export default function GameRoom({ identity }: Props) {
               {g.players.map((p) => nameOf(p)).join(' vs ')}
               {g.winnerPlayer ? ` · winner ${nameOf(g.winnerPlayer)}` : ''}
               {g.nextPlayer && g.status === 'playing' ? ` · next ${nameOf(g.nextPlayer)}` : ''}
+            </div>
+          </div>
+        ))}
+        {yahtzeeGames.map((g) => (
+          <div
+            className={`list-item${sameHex(g.gameId, selectedGameId) ? ' selected' : ''}`}
+            key={g.gameId}
+            onClick={() => setSelectedGameId(g.gameId)}
+          >
+            <div>
+              <span className="mono">{shortHex(g.gameId)}</span> · yahtzee · {g.status} ·{' '}
+              {g.scoresCompleted}/13 rounds scored
+            </div>
+            <div className="meta" style={{ color: '#71717a', fontSize: 12 }}>
+              {g.players.map((p) => nameOf(p)).join(' vs ')}
+              {g.winnerPlayers.length > 0
+                ? ` · winner ${g.winnerPlayers.map((p) => nameOf(p)).join(', ')}`
+                : ''}
+              {g.currentPlayer && g.status === 'playing' ? ` · next ${nameOf(g.currentPlayer)}` : ''}
             </div>
           </div>
         ))}
@@ -536,7 +676,142 @@ export default function GameRoom({ identity }: Props) {
               })}
             </div>
             {moveStatus && <p className="status-line">{moveStatus}</p>}
+          </div>
+        )}
 
+        {selectedYahtzee && (
+          <div>
+            <h3>
+              Yahtzee — {selectedYahtzee.status}
+              {selectedYahtzee.currentPlayer
+                ? ` · turn: ${nameOf(selectedYahtzee.currentPlayer)}${myYahtzeeTurn ? ' (you)' : ''}`
+                : ''}
+              {selectedYahtzee.status === 'finished' && selectedYahtzee.winnerPlayers.length > 0
+                ? ` · winner: ${selectedYahtzee.winnerPlayers.map((p) => nameOf(p)).join(', ')}`
+                : ''}
+            </h3>
+            <p className="status-line">
+              Round {Math.min(13, Math.floor(selectedYahtzee.scoresCompleted / Math.max(1, selectedYahtzee.players.length)) + 1)}/13
+              · rolls used {selectedYahtzee.rollsUsed}/3 · rolls remaining{' '}
+              {3 - selectedYahtzee.rollsUsed}
+              {myYahtzeeTurn ? ' · your turn — roll, tap dice to hold, then tap a score cell' : ''}
+            </p>
+            <div className="row" style={{ gap: 6, alignItems: 'center' }}>
+              {(selectedYahtzee.currentDice ?? [0, 0, 0, 0, 0]).map((d, i) => (
+                <button
+                  key={i}
+                  className={holds[i] ? '' : 'secondary'}
+                  disabled={
+                    !myYahtzeeTurn ||
+                    selectedYahtzee.rollsUsed === 0 ||
+                    selectedYahtzee.rollsUsed >= 3 ||
+                    d === 0
+                  }
+                  onClick={() =>
+                    setHolds((prev) => prev.map((h, j) => (j === i ? !h : h)))
+                  }
+                  style={{ fontSize: 28, width: 48, height: 48, lineHeight: 1 }}
+                  title={d === 0 ? 'not rolled yet' : holds[i] ? `holding ${d}` : `tap to hold ${d}`}
+                >
+                  {d === 0 ? '·' : diceFaces[d - 1]}
+                </button>
+              ))}
+              <button
+                onClick={() => void doYahtzeeRoll()}
+                disabled={!myYahtzeeTurn || selectedYahtzee.status !== 'playing' || selectedYahtzee.rollsUsed >= 3}
+              >
+                Roll ({3 - selectedYahtzee.rollsUsed} left)
+              </button>
+            </div>
+            <p className="status-line">
+              Held: {holds.map((h, i) => (h ? (selectedYahtzee.currentDice?.[i] ?? '·') : '–')).join(' ')}
+              {' '}· held dice stay, the rest re-roll
+            </p>
+            <table style={{ borderCollapse: 'collapse', fontSize: 13 }}>
+              <thead>
+                <tr>
+                  <th style={{ textAlign: 'left', padding: '2px 6px' }}>Category</th>
+                  {selectedYahtzee.players.map((p, seat) => (
+                    <th key={p} style={{ padding: '2px 6px' }}>
+                      {nameOf(p)}{sameHex(p, identity) ? ' (you)' : ''} · seat {seat}
+                    </th>
+                  ))}
+                </tr>
+              </thead>
+              <tbody>
+                {YAHTZEE_CATEGORY_NAMES.map((name, cat) => (
+                  <tr key={name}>
+                    <td style={{ padding: '2px 6px' }}>{name}</td>
+                    {selectedYahtzee.players.map((p, seat) => {
+                      const card = selectedYahtzee.scorecards[seat]
+                      const scored = card[cat]
+                      const isMine = sameHex(p, identity)
+                      const open = scored === null
+                      const blocked =
+                        !selectedYahtzee.currentDice ||
+                        violatesJokerRule(selectedYahtzee.currentDice, cat, card)
+                      const preview =
+                        isMine && myYahtzeeTurn && open && selectedYahtzee.currentDice && !blocked
+                          ? scoreCategory(selectedYahtzee.currentDice, cat, card)
+                          : null
+                      return (
+                        <td key={p} style={{ padding: '2px 6px', textAlign: 'center' }}>
+                          {scored !== null ? (
+                            scored
+                          ) : preview !== null ? (
+                            <button className="secondary" onClick={() => void doYahtzeeScore(cat)}>
+                              {preview}
+                            </button>
+                          ) : (
+                            <span style={{ color: '#71717a' }}>{open && blocked && isMine && myYahtzeeTurn && selectedYahtzee.currentDice ? 'joker ✕' : '—'}</span>
+                          )}
+                        </td>
+                      )
+                    })}
+                  </tr>
+                ))}
+                {(
+                  [
+                    ['Upper subtotal', (t: YahtzeeState['totals'][number]) => t.upper],
+                    ['Upper bonus (+35 at 63)', (t: YahtzeeState['totals'][number]) => t.upperBonus],
+                    ['Lower subtotal', (t: YahtzeeState['totals'][number]) => t.lower],
+                    ['Yahtzee bonus chips', (t: YahtzeeState['totals'][number]) => `${t.bonusChips} × 100`],
+                    ['Grand total', (t: YahtzeeState['totals'][number]) => t.grand],
+                  ] as const
+                ).map(([label, get]) => (
+                  <tr key={label} style={{ fontWeight: label === 'Grand total' ? 700 : 400 }}>
+                    <td style={{ padding: '2px 6px' }}>{label}</td>
+                    {selectedYahtzee.totals.map((t, seat) => (
+                      <td key={seat} style={{ padding: '2px 6px', textAlign: 'center' }}>
+                        {get(t)}
+                      </td>
+                    ))}
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+            {selectedYahtzee.status === 'finished' && (
+              <p className="status-line">
+                Final standings:{' '}
+                {selectedYahtzee.players
+                  .map((p, seat) => ({ p, seat, grand: selectedYahtzee.totals[seat].grand }))
+                  .sort((a, b) => b.grand - a.grand)
+                  .map(({ p, seat, grand }) => `${nameOf(p)} (seat ${seat}) ${grand}`)
+                  .join(' · ')}
+                {selectedYahtzee.winnerSeats.length > 1 ? ' · tied win' : ''}
+              </p>
+            )}
+            {selectedYahtzee.invalidReasons.length > 0 && (
+              <p className="status-line status-bad">
+                Rejected actions: {selectedYahtzee.invalidReasons.join('; ')}
+              </p>
+            )}
+            {moveStatus && <p className="status-line">{moveStatus}</p>}
+          </div>
+        )}
+
+        {chatGameId && (
+          <div>
             <h3>Game chat</h3>
             {chatErr && <p className="status-line status-bad">{chatErr}</p>}
             {chat.length === 0 && !chatErr && <p className="status-line">No chat yet.</p>}
@@ -559,7 +834,7 @@ export default function GameRoom({ identity }: Props) {
             />
             <div className="row" style={{ marginTop: 8 }}>
               <button onClick={() => void doChat()}>Send chat</button>
-              <button className="secondary" onClick={() => void loadChat(selectedGame.gameId)}>
+              <button className="secondary" onClick={() => void loadChat(chatGameId)}>
                 Refresh chat
               </button>
             </div>
