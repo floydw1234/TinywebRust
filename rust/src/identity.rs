@@ -619,6 +619,73 @@ pub fn verify_neighborhood_accept(
     }
 }
 
+/// Domain separator for the founder-signed remote-invite digest.
+pub const REMOTE_INVITE_DOMAIN: &[u8] = b"TWREMOTEINVITE\0";
+
+/// Signing digest for a founder-signed remote enrollment invite:
+/// `SHA256("TWREMOTEINVITE\0" || invite_id (16 raw bytes) ||
+/// joiner_member_pubkey (32) || role_byte (1) || sponsor (32,
+/// the issuing founder member key) || kind_byte (1) ||
+/// SHA256(household_id) || expires_at (u64 LE))`.
+/// `role_byte`/`kind_byte` use the enrollment-approval bytes.
+#[allow(clippy::too_many_arguments)]
+pub fn remote_invite_digest(
+    invite_id: &[u8; 16],
+    joiner_member_pubkey: &[u8; SIGN_PUBKEY_SIZE],
+    role_byte: u8,
+    sponsor: &[u8; SIGN_PUBKEY_SIZE],
+    kind_byte: u8,
+    household_id: &str,
+    expires_at: u64,
+) -> [u8; 32] {
+    let mut hasher = Sha256::new();
+    hasher.update(REMOTE_INVITE_DOMAIN);
+    hasher.update(invite_id);
+    hasher.update(joiner_member_pubkey);
+    hasher.update([role_byte]);
+    hasher.update(sponsor);
+    hasher.update([kind_byte]);
+    hasher.update(sha256(household_id.as_bytes()));
+    hasher.update(expires_at.to_le_bytes());
+    hasher.finalize().into()
+}
+
+/// Verify a remote invite signed by the issuing founder's member
+/// key over [`remote_invite_digest`]. Rejections are logged.
+#[allow(clippy::too_many_arguments)]
+pub fn verify_remote_invite(
+    founder_member_pubkey: &[u8; SIGN_PUBKEY_SIZE],
+    invite_id: &[u8; 16],
+    joiner_member_pubkey: &[u8; SIGN_PUBKEY_SIZE],
+    role_byte: u8,
+    sponsor: &[u8; SIGN_PUBKEY_SIZE],
+    kind_byte: u8,
+    household_id: &str,
+    expires_at: u64,
+    signature: &[u8],
+) -> Result<()> {
+    let digest = remote_invite_digest(
+        invite_id,
+        joiner_member_pubkey,
+        role_byte,
+        sponsor,
+        kind_byte,
+        household_id,
+        expires_at,
+    );
+    match verify_signature(founder_member_pubkey, &digest, signature) {
+        Ok(()) => Ok(()),
+        Err(e) => {
+            eprintln!(
+                "identity: rejected remote invite founder={} joiner={}: {e}",
+                hex(founder_member_pubkey),
+                hex(joiner_member_pubkey)
+            );
+            Err(e)
+        }
+    }
+}
+
 /// Domain separator for the presence-proof signing digest.
 pub const PRESENCE_DOMAIN: &[u8] = b"TWPRESENCE\0";
 
