@@ -108,6 +108,9 @@ pub struct NodeConfig {
     /// `/d/<name>/` (`TINYWEB_DATASETS`); the primary dataset is
     /// always served and never listed here.
     pub datasets: Vec<String>,
+    /// Extra dataset names that are neighborhood spaces (P5,
+    /// `TINYWEB_NEIGHBORHOOD_DATASETS`, subset of `datasets`).
+    pub neighborhood_datasets: Vec<String>,
     /// `TINYWEB_DATASETS` entries rejected by
     /// [`parse_datasets`], kept so startup can log each one.
     pub datasets_rejected: Vec<String>,
@@ -137,6 +140,7 @@ impl Default for NodeConfig {
             light_datasets: Vec::new(),
             full_datasets: Vec::new(),
             datasets: Vec::new(),
+            neighborhood_datasets: Vec::new(),
             datasets_rejected: Vec::new(),
         }
     }
@@ -381,6 +385,10 @@ pub fn apply_env_overrides(config: &mut NodeConfig) {
     }
     if let Ok(v) = std::env::var("TINYWEB_FULL_DATASETS") {
         config.full_datasets = parse_light_datasets(Some(&v));
+    }
+    if let Ok(v) = std::env::var("TINYWEB_NEIGHBORHOOD_DATASETS") {
+        let (valid, _) = parse_datasets(Some(&v));
+        config.neighborhood_datasets = valid;
     }
     if let Ok(v) = std::env::var("TINYWEB_DATASETS") {
         let (valid, rejected) = parse_datasets(Some(&v));
@@ -920,6 +928,9 @@ fn build_dataset_api_state(
     blob_dir: PathBuf,
     scanner: Option<Arc<scanner::BoxScanner>>,
     posture: DatasetPosture,
+    is_neighborhood: bool,
+    home_store: Option<Arc<Mutex<Store>>>,
+    home_scanner: Option<Arc<scanner::BoxScanner>>,
 ) -> api::ApiState {
     api::ApiState::with_blob_dir(store, gossip, validation_config, blob_dir)
         .with_wake_service(shared.wake_service.clone())
@@ -934,6 +945,8 @@ fn build_dataset_api_state(
         .with_tls_cert_sha256(Some(shared.tls_cert_sha256.clone()))
         .with_scanner(scanner)
         .with_dataset_light(posture == DatasetPosture::Light)
+        .with_neighborhood(is_neighborhood)
+        .with_home_carry(home_store, home_scanner)
 }
 
 fn posture_label(posture: DatasetPosture) -> &'static str {
@@ -1512,6 +1525,9 @@ pub fn run() -> i32 {
         blob_dir(),
         box_scanner.clone(),
         posture,
+        false,
+        None,
+        None,
     );
     let mut router = api::DatasetRouter::new(api_state);
     for extra in extra_datasets {
@@ -1528,6 +1544,9 @@ pub fn run() -> i32 {
             extra.blob_dir,
             extra_scanner,
             extra.posture,
+            config.neighborhood_datasets.iter().any(|n| n == &extra.name),
+            Some(store.clone()),
+            shared_scanner.clone(),
         );
         router = router.with_dataset(extra.name, extra_state);
     }
