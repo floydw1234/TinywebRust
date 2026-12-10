@@ -731,6 +731,16 @@ pub enum Route {
     EnrollPresenceChallenge,
     /// `POST /enroll/backup-approve` — backup-key device blessing (Brief BK1).
     EnrollBackupApprove,
+    /// `GET|POST /enroll/remote-invite` — founder-signed remote invite.
+    EnrollRemoteInvite,
+    /// `POST /enroll/remote-invite/cancel` — founder cancels the invite.
+    EnrollRemoteInviteCancel,
+    /// `POST /enroll/remote-redeem` — joiner redeems with the word key.
+    EnrollRemoteRedeem,
+    /// `GET|PUT /family/remote-add` — founder-only remote-add switch.
+    FamilyRemoteAdd,
+    /// `GET|PUT /neighborhood/organizer` — designated organizer key.
+    NeighborhoodOrganizer,
     /// `GET|POST|DELETE /members/backup-key` — per-member backup key (Brief BK1).
     MembersBackupKey,
     /// `POST /setup/founder` (first-run setup)
@@ -898,6 +908,11 @@ pub fn route(path: &str) -> Route {
         "/enroll/pending" => Route::EnrollPending,
         "/enroll/presence-challenge" => Route::EnrollPresenceChallenge,
         "/enroll/backup-approve" => Route::EnrollBackupApprove,
+        "/enroll/remote-invite" => Route::EnrollRemoteInvite,
+        "/enroll/remote-invite/cancel" => Route::EnrollRemoteInviteCancel,
+        "/enroll/remote-redeem" => Route::EnrollRemoteRedeem,
+        "/family/remote-add" => Route::FamilyRemoteAdd,
+        "/neighborhood/organizer" => Route::NeighborhoodOrganizer,
         "/members/backup-key" => Route::MembersBackupKey,
         "/setup/founder" => Route::SetupFounder,
         "/setup/status" => Route::SetupStatus,
@@ -1048,6 +1063,11 @@ fn allowed_methods_for(path: &str) -> &'static str {
         "/monitoring/conversations" | "/monitoring/thread" | "/monitoring/messages"
         | "/monitoring/flags" => "GET, OPTIONS",
         "/family/monitoring" => "GET, PUT, OPTIONS",
+        "/family/remote-add" => "GET, PUT, OPTIONS",
+        "/enroll/remote-invite" => "GET, POST, OPTIONS",
+        "/enroll/remote-invite/cancel" => "POST, OPTIONS",
+        "/enroll/remote-redeem" => "POST, OPTIONS",
+        "/neighborhood/organizer" => "GET, PUT, OPTIONS",
         "/family/box-capabilities" => "GET, PUT, OPTIONS",
         "/family/remove" => "POST, OPTIONS",
         "/watch/items" | "/watch/progress" => "GET, OPTIONS",
@@ -2089,6 +2109,29 @@ pub fn handle_request(state: &ApiState, request: &Request) -> Response {
         },
         Route::EnrollBackupApprove => match request.method.as_str() {
             "POST" => handle_enroll_backup_approve(state, request),
+            _ => Response::json_error(405, "Method Not Allowed"),
+        },
+        Route::EnrollRemoteInvite => match request.method.as_str() {
+            "POST" => handle_remote_invite_issue(state, request),
+            "GET" => handle_remote_invite_get(state, request),
+            _ => Response::json_error(405, "Method Not Allowed"),
+        },
+        Route::EnrollRemoteInviteCancel => match request.method.as_str() {
+            "POST" => handle_remote_invite_cancel(state, request),
+            _ => Response::json_error(405, "Method Not Allowed"),
+        },
+        Route::EnrollRemoteRedeem => match request.method.as_str() {
+            "POST" => handle_remote_redeem(state, request),
+            _ => Response::json_error(405, "Method Not Allowed"),
+        },
+        Route::FamilyRemoteAdd => match request.method.as_str() {
+            "GET" => handle_family_remote_add_get(state, request),
+            "PUT" => handle_family_remote_add_put(state, request),
+            _ => Response::json_error(405, "Method Not Allowed"),
+        },
+        Route::NeighborhoodOrganizer => match request.method.as_str() {
+            "GET" => handle_neighborhood_organizer_get(state, request),
+            "PUT" => handle_neighborhood_organizer_put(state, request),
             _ => Response::json_error(405, "Method Not Allowed"),
         },
         Route::MembersBackupKey => match request.method.as_str() {
@@ -3978,10 +4021,11 @@ fn handle_enroll_approve(state: &ApiState, request: &Request) -> Response {
         }
     }
 
-    // Presence proof is required: without both presence fields
-    // there is no way to approve.
+    // No founder approval step exists for remote invites any more
+    // (UX revision 2): approval always requires a presence proof.
+    // Remote joiners enroll through `POST /enroll/remote-redeem`.
     if presence.is_none() {
-        enroll_reject(&context, "missing presence proof");
+        enroll_reject(&context, "missing presence proof (approval requires a presence proof; remote joiners use /enroll/remote-redeem)");
         return Response::json_error(400, "Missing presence proof");
     }
 
@@ -4037,7 +4081,8 @@ fn handle_enroll_approve(state: &ApiState, request: &Request) -> Response {
         }
     }
 
-    match store.pairing_complete_with_presence(&code_hash, &approval, enroll_role, now) {
+    let completion = store.pairing_complete_with_presence(&code_hash, &approval, enroll_role, now);
+    match completion {
         Ok(crate::store::PairingCompleteOutcome::Completed) => {
             enroll_info(&format!(
                 "approve approved approver={} joiner={} approver_device={} joiner_device={} form={id_form} code_hash={}",
@@ -4064,6 +4109,8 @@ fn handle_enroll_approve(state: &ApiState, request: &Request) -> Response {
                     "approver": approval.approver_kind,
                     "role": enroll_role.role.as_str(),
                     "membership_kind": enroll_role.membership_kind.as_str(),
+                    "remote": false,
+                    "remote_added": false,
                 })
                 .to_string(),
             )
@@ -7903,7 +7950,9 @@ fn handle_neighborhood_members(state: &ApiState, request: &Request) -> Response 
         Ok(rows) => {
             let members: Vec<serde_json::Value> = rows.iter().map(neighborhood_member_json).collect();
             let count = members.len();
-            Response::json(200, json!({ "members": members, "count": count }).to_string())
+            let organizer = store.neighborhood_organizer_get().ok().flatten()
+                .or_else(|| rows.first().map(|r| r.neighborhood_founder_pubkey));
+            Response::json(200, json!({ "members": members, "count": count, "organizer_pubkey": organizer.map(|k| hex_encode(&k)) }).to_string())
         }
         Err(e) => {
             neighborhood_reject(&format!("store error listing members: {e}"));
@@ -7946,6 +7995,17 @@ fn handle_neighborhood_admit(state: &ApiState, request: &Request) -> Response {
         neighborhood_reject("admit missing admit_signature");
         return Response::json_error(400, "Missing or invalid admit_signature");
     };
+    let remote_pairing = body.get("remote").and_then(|v| v.as_bool()).unwrap_or(false);
+    let organizer_arg = match body.get("organizer_pubkey") {
+        None | Some(serde_json::Value::Null) => None,
+        Some(_) => match json_hex_32(&body, "organizer_pubkey") {
+            Some(k) => Some(k),
+            None => {
+                neighborhood_reject("admit missing or invalid organizer_pubkey");
+                return Response::json_error(400, "Missing or invalid organizer_pubkey");
+            }
+        },
+    };
     let Some(founder_hex) = dataset_founder_pubkey(state) else {
         neighborhood_reject("admit on unfounded dataset");
         return Response::json_error(409, "Dataset has no founder yet");
@@ -7957,6 +8017,19 @@ fn handle_neighborhood_admit(state: &ApiState, request: &Request) -> Response {
     if neighborhood_founder != dataset_founder {
         neighborhood_reject("admit signer is not the dataset founder");
         return Response::json_error(403, "Admit signature must be by the neighborhood founder");
+    }
+    if let Some(organizer) = organizer_arg {
+        let store0 = state.store.lock().unwrap();
+        if store0.neighborhood_organizer_set(&organizer, &neighborhood_founder, admitted_at).is_err() {
+            return Response::json_error(500, "Internal error");
+        }
+    }
+    if remote_pairing {
+        let organizer = neighborhood_organizer_effective(state, &neighborhood_founder);
+        if organizer != neighborhood_founder && organizer != household_founder {
+            neighborhood_reject("remote admit refused: organizer is not one of the two approving founders");
+            return Response::json_error(403, "Remote neighborhood pairing requires the designated organizer as one of the two approvers");
+        }
     }
     if let Err(e) = crate::identity::verify_neighborhood_admit(&neighborhood_founder, &household_founder, &household_name, admitted_at, &admit_signature) {
         neighborhood_reject(&format!("admit signature rejected: {e}"));
@@ -8009,6 +8082,14 @@ fn handle_neighborhood_accept(state: &ApiState, request: &Request) -> Response {
         neighborhood_reject("accept missing accept_signature");
         return Response::json_error(400, "Missing or invalid accept_signature");
     };
+    let remote_pairing = body.get("remote").and_then(|v| v.as_bool()).unwrap_or(false);
+    if remote_pairing {
+        let organizer = neighborhood_organizer_effective(state, &neighborhood_founder);
+        if organizer != neighborhood_founder && organizer != household_founder {
+            neighborhood_reject("remote accept refused: organizer is not one of the two approving founders");
+            return Response::json_error(403, "Remote neighborhood pairing requires the designated organizer as one of the two approvers");
+        }
+    }
     if let Err(e) = crate::identity::verify_neighborhood_accept(&neighborhood_founder, &household_founder, &household_name, accepted_at, &accept_signature) {
         neighborhood_reject(&format!("accept signature rejected: {e}"));
         return Response::json_error(401, "Invalid accept signature");
@@ -9402,7 +9483,7 @@ fn handle_family_roles_get(state: &ApiState, request: &Request) -> Response {
         match store.member_roles_list() {
             Ok(rows) => Ok(rows
                 .into_iter()
-                .filter(|(pk, _, _, _)| store.user_exists(pk))
+                .filter(|(pk, _, _, _, _, _)| store.user_exists(pk))
                 .collect::<Vec<_>>()),
             Err(e) => Err(e),
         }
@@ -9411,17 +9492,23 @@ fn handle_family_roles_get(state: &ApiState, request: &Request) -> Response {
         Ok(rows) => {
             let members: Vec<serde_json::Value> = rows
                 .iter()
-                .map(|(pk, role, sponsor, kind)| {
-                    family_role_member_json_with_kind(pk, role, sponsor.as_ref(), *kind)
+                .map(|(pk, role, sponsor, kind, remote_added, remote_cleared_at)| {
+                    let mut v = family_role_member_json_with_kind(pk, role, sponsor.as_ref(), *kind);
+                    v["remote_added"] = json!(*remote_added);
+                    v["remote_cleared_at"] = json!(remote_cleared_at);
+                    v
                 })
                 .collect();
             // Resident roster for apps: helpers are excluded, they
             // appear only in `members` above marked as helpers.
             let residents: Vec<serde_json::Value> = rows
                 .iter()
-                .filter(|(_, _, _, kind)| !kind.is_helper())
-                .map(|(pk, role, sponsor, kind)| {
-                    family_role_member_json_with_kind(pk, role, sponsor.as_ref(), *kind)
+                .filter(|(_, _, _, kind, _, _)| !kind.is_helper())
+                .map(|(pk, role, sponsor, kind, remote_added, remote_cleared_at)| {
+                    let mut v = family_role_member_json_with_kind(pk, role, sponsor.as_ref(), *kind);
+                    v["remote_added"] = json!(*remote_added);
+                    v["remote_cleared_at"] = json!(remote_cleared_at);
+                    v
                 })
                 .collect();
             Response::json(
@@ -9646,6 +9733,581 @@ fn handle_family_monitoring_get(state: &ApiState, request: &Request) -> Response
         Ok(s) => Response::json(200, monitoring_json(&s).to_string()),
         Err(_) => Response::json_error(500, "Store error"),
     }
+}
+
+pub const REMOTE_INVITE_TTL_SECONDS: u64 = 24 * 60 * 60;
+pub const REMOTE_ENROLLMENTS_PER_DAY_MAX: usize = 3;
+pub const REMOTE_INVITES_OUTSTANDING_MAX: usize = 1;
+/// Wrong-words redemption attempts that burn an invite.
+pub const REMOTE_INVITE_MAX_FAILED_ATTEMPTS: u32 = 5;
+
+fn remote_reject(context: &str, reason: &str) {
+    eprintln!("remote: rejected {context}: {reason}");
+}
+
+/// Household (dataset) id bound into remote invites: this
+/// dataset's founder member pubkey hex (unique per household,
+/// served by `GET /datasets`), or `"unfounded"` before setup.
+fn remote_household_id(state: &ApiState) -> String {
+    dataset_founder_pubkey(state).unwrap_or_else(|| "unfounded".to_string())
+}
+
+fn remote_invite_json(invite: &crate::store::RemoteInvite) -> serde_json::Value {
+    json!({
+        "invite_id": invite.invite_id,
+        "issuer": hex_encode(&invite.issuer),
+        "role": invite.role.as_str(),
+        "sponsor": hex_encode(&invite.sponsor),
+        "membership_kind": invite.membership_kind.as_str(),
+        "household_id": invite.household_id,
+        "expires_at": invite.expires_at,
+        "created_at": invite.created_at,
+        "signature": hex_encode(&invite.signature),
+        "sealed_payload": invite.sealed_payload,
+        "failed_attempts": invite.failed_attempts,
+        "failed_attempts_max": REMOTE_INVITE_MAX_FAILED_ATTEMPTS,
+        "status": invite.status,
+        "used_at": invite.used_at,
+    })
+}
+
+fn remote_add_json(s: &crate::store::MonitoringSetting) -> serde_json::Value {
+    json!({
+        "enabled": s.enabled,
+        "set_by": s.set_by.map(|k| hex_encode(&k)),
+        "updated_at": s.updated_at,
+    })
+}
+
+/// `PUT /family/remote-add` — founder exactly (not super_user)
+/// flips the remote-add switch, mirroring `PUT /family/monitoring`.
+fn handle_family_remote_add_put(state: &ApiState, request: &Request) -> Response {
+    let requester = match authenticate_enrolled(state, request, "remote-add put") {
+        Ok(k) => k,
+        Err(r) => return r,
+    };
+    let store = state.store.lock().unwrap();
+    if store.member_role_get(&requester).unwrap_or(crate::store::HouseholdMemberRole::User)
+        != crate::store::HouseholdMemberRole::Founder
+    {
+        remote_reject("switch", &format!("{} is not the founder", enroll_key_prefix(&requester)));
+        return Response::json_error(403, "Only the founder may change remote add");
+    }
+    let Some(body) = json_body(request) else {
+        remote_reject("switch", "body is not valid JSON");
+        return Response::json_error(400, "Invalid JSON body");
+    };
+    let Some(enabled) = body.get("enabled").and_then(|v| v.as_bool()) else {
+        remote_reject("switch", "missing or invalid enabled");
+        return Response::json_error(400, "Missing or invalid enabled");
+    };
+    let now = now_epoch();
+    if store.remote_add_set(enabled, &requester, now).is_err() {
+        return Response::json_error(500, "Store error");
+    }
+    Response::json(200, remote_add_json(&crate::store::MonitoringSetting {
+        enabled, set_by: Some(requester), updated_at: now,
+    }).to_string())
+}
+
+/// `GET /family/remote-add` — any enrolled member reads the switch.
+fn handle_family_remote_add_get(state: &ApiState, request: &Request) -> Response {
+    if let Err(r) = authenticate_enrolled(state, request, "remote-add get") { return r; }
+    let store = state.store.lock().unwrap();
+    match store.remote_add_get() {
+        Ok(s) => Response::json(200, remote_add_json(&s).to_string()),
+        Err(_) => Response::json_error(500, "Store error"),
+    }
+}
+
+/// `POST /enroll/remote-invite` — the founder issues a single-use
+/// remote invite (UX revision 2). Signed TWREQUEST by the founder;
+/// the body also carries the founder member signature over
+/// `identity::remote_invite_digest`. Body: `invite_id` (32 hex),
+/// `role` (default `user`), `membership_kind` (default
+/// `resident`), `fledgling_sponsor_member_pubkey` (only for a
+/// fledgling invite; other roles are sponsored by the founder),
+/// `expires_at` (within 24 hours), `verifier_hash` (64 hex, hash
+/// of the word key — never the words), `sealed_payload` (the
+/// ciphertext carried in the invite link), `signature` (hex),
+/// optional `household_id` (must match). No joiner key is bound;
+/// the joiner's key is bound at redemption.
+fn handle_remote_invite_issue(state: &ApiState, request: &Request) -> Response {
+    let requester = match authenticate_enrolled(state, request, "remote-invite issue") {
+        Ok(k) => k,
+        Err(r) => return r,
+    };
+    let Some(body) = json_body(request) else {
+        remote_reject("invite issue", "body is not valid JSON");
+        return Response::json_error(400, "Invalid JSON body");
+    };
+    let now = now_epoch();
+    let household_id = remote_household_id(state);
+    let store = state.store.lock().unwrap();
+    if store.member_role_get(&requester).unwrap_or(crate::store::HouseholdMemberRole::User)
+        != crate::store::HouseholdMemberRole::Founder
+    {
+        remote_reject("invite issue", &format!("{} is not the founder", enroll_key_prefix(&requester)));
+        return Response::json_error(403, "Only the founder may issue a remote invite");
+    }
+    if !store.remote_add_enabled().unwrap_or(false) {
+        remote_reject("invite issue", "remote-add switch is OFF");
+        return Response::json_error(403, "Remote add is disabled");
+    }
+    let Some(invite_id) = body.get("invite_id").and_then(|v| v.as_str()).filter(|s| is_valid_invite_id(s)) else {
+        remote_reject("invite issue", "missing or invalid invite_id");
+        return Response::json_error(400, "Missing or invalid invite_id");
+    };
+    let invite_id = invite_id.to_string();
+    if let Some(claimed) = body.get("household_id").and_then(|v| v.as_str()) {
+        if claimed != household_id {
+            remote_reject("invite issue", "household_id does not match this household");
+            return Response::json_error(400, "household_id does not match this household");
+        }
+    }
+    let enroll_role = match parse_enroll_member_role(&body) {
+        Ok(v) => v,
+        Err(reason) => {
+            remote_reject("invite issue", reason);
+            return Response::json_error(400, reason);
+        }
+    };
+    if enroll_role.role == crate::store::HouseholdMemberRole::Founder {
+        remote_reject("invite issue", "founder cannot be invited");
+        return Response::json_error(400, "Invalid role");
+    }
+    let Some(expires_at) = body.get("expires_at").and_then(|v| v.as_u64()) else {
+        remote_reject("invite issue", "missing or invalid expires_at");
+        return Response::json_error(400, "Missing or invalid expires_at");
+    };
+    if expires_at <= now || expires_at > now + REMOTE_INVITE_TTL_SECONDS + 60 {
+        remote_reject("invite issue", "expires_at outside the 24 hour invite lifetime");
+        return Response::json_error(400, "Invite expiry must be within 24 hours");
+    }
+    let Some(verifier_hash) = body
+        .get("verifier_hash")
+        .and_then(|v| v.as_str())
+        .and_then(hex_decode)
+        .and_then(|b| <[u8; 32]>::try_from(b.as_slice()).ok())
+    else {
+        remote_reject("invite issue", "missing or invalid verifier_hash");
+        return Response::json_error(400, "Missing or invalid verifier_hash");
+    };
+    let Some(sealed_payload) = body
+        .get("sealed_payload")
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.is_empty() && s.len() <= 8192)
+    else {
+        remote_reject("invite issue", "missing or invalid sealed_payload");
+        return Response::json_error(400, "Missing or invalid sealed_payload");
+    };
+    let sealed_payload = sealed_payload.to_string();
+    let Some(signature) = body.get("signature").and_then(|v| v.as_str()).and_then(hex_decode).filter(|s| s.len() == 64) else {
+        remote_reject("invite issue", "missing or invalid signature");
+        return Response::json_error(400, "Missing or invalid signature");
+    };
+    match store.remote_invite_outstanding(now) {
+        Ok(Some(_)) => {
+            remote_reject("invite issue", "an invite is already outstanding");
+            return Response::json_error(409, "A remote invite is already outstanding");
+        }
+        Ok(None) => {}
+        Err(_) => return Response::json_error(500, "Store error"),
+    }
+    if store.remote_invite_get(&invite_id).ok().flatten().is_some() {
+        remote_reject("invite issue", "invite_id already exists");
+        return Response::json_error(409, "Invite already exists");
+    }
+    match store.remote_invite_used_count_since(now.saturating_sub(24 * 60 * 60)) {
+        Ok(n) if n >= REMOTE_ENROLLMENTS_PER_DAY_MAX => {
+            remote_reject("invite issue", "daily remote enrollment cap reached");
+            return Response::json_error(429, "Daily remote enrollment cap reached");
+        }
+        Ok(_) => {}
+        Err(_) => return Response::json_error(500, "Store error"),
+    }
+    let Some(invite_bytes) = hex_decode(&invite_id).and_then(|b| <[u8; 16]>::try_from(b.as_slice()).ok()) else {
+        remote_reject("invite issue", "invite_id is not 16 bytes");
+        return Response::json_error(400, "Missing or invalid invite_id");
+    };
+    // Sponsor: the fledgling sponsor the founder picked (must be
+    // enrolled), or the issuing founder for other roles.
+    let sponsor = match enroll_role.fledgling_sponsor_member_pubkey {
+        Some(s) => {
+            if !store.user_exists(&s) {
+                remote_reject("invite issue", "fledgling sponsor is not enrolled");
+                return Response::json_error(400, "Fledgling sponsor is not an enrolled member");
+            }
+            s
+        }
+        None => requester,
+    };
+    if crate::identity::verify_remote_invite(
+        &requester, &invite_bytes, enroll_role_byte(enroll_role.role),
+        &sponsor, enroll_kind_byte(enroll_role.membership_kind), &household_id, expires_at, &verifier_hash, &signature,
+    ).is_err() {
+        remote_reject("invite issue", "invite signature rejected");
+        return Response::json_error(401, "Invalid invite signature");
+    }
+    let invite = crate::store::RemoteInvite {
+        invite_id: invite_id.clone(),
+        issuer: requester,
+        role: enroll_role.role,
+        sponsor,
+        membership_kind: enroll_role.membership_kind,
+        household_id: household_id.clone(),
+        expires_at,
+        created_at: now,
+        signature,
+        verifier_hash,
+        sealed_payload,
+        failed_attempts: 0,
+        status: "pending".to_string(),
+        used_at: None,
+    };
+    if store.remote_invite_create(&invite).is_err() {
+        return Response::json_error(500, "Store error");
+    }
+    enroll_info(&format!("remote invite issued founder={} sponsor={} invite={} expires_at={expires_at}", enroll_key_prefix(&requester), enroll_key_prefix(&sponsor), enroll_prefix(&invite_id)));
+    Response::json(200, remote_invite_json(&invite).to_string())
+}
+
+/// `POST /enroll/remote-invite/cancel` — the founder cancels the
+/// outstanding invite. Body: `invite_id` (32 hex).
+fn handle_remote_invite_cancel(state: &ApiState, request: &Request) -> Response {
+    let requester = match authenticate_enrolled(state, request, "remote-invite cancel") {
+        Ok(k) => k,
+        Err(r) => return r,
+    };
+    let Some(body) = json_body(request) else {
+        remote_reject("invite cancel", "body is not valid JSON");
+        return Response::json_error(400, "Invalid JSON body");
+    };
+    let store = state.store.lock().unwrap();
+    if store.member_role_get(&requester).unwrap_or(crate::store::HouseholdMemberRole::User)
+        != crate::store::HouseholdMemberRole::Founder
+    {
+        remote_reject("invite cancel", &format!("{} is not the founder", enroll_key_prefix(&requester)));
+        return Response::json_error(403, "Only the founder may cancel a remote invite");
+    }
+    let Some(invite_id) = body.get("invite_id").and_then(|v| v.as_str()).filter(|s| is_valid_invite_id(s)) else {
+        remote_reject("invite cancel", "missing or invalid invite_id");
+        return Response::json_error(400, "Missing or invalid invite_id");
+    };
+    match store.remote_invite_get(invite_id) {
+        Ok(Some(_)) => {}
+        Ok(None) => {
+            remote_reject("invite cancel", "unknown remote invite");
+            return Response::json_error(404, "Unknown remote invite");
+        }
+        Err(_) => return Response::json_error(500, "Store error"),
+    }
+    match store.remote_invite_cancel(invite_id) {
+        Ok(true) => {
+            enroll_info(&format!("remote invite cancelled founder={} invite={}", enroll_key_prefix(&requester), enroll_prefix(invite_id)));
+            Response::json(200, json!({"status": "cancelled", "invite_id": invite_id}).to_string())
+        }
+        Ok(false) => {
+            remote_reject("invite cancel", "remote invite is not pending");
+            Response::json_error(400, "Remote invite is not pending")
+        }
+        Err(_) => Response::json_error(500, "Store error"),
+    }
+}
+
+/// `POST /enroll/remote-redeem` — the joiner redeems a remote
+/// invite with the word key derived from the 3 invite words and
+/// is enrolled automatically (no founder approval step). Body:
+/// `invite_id`, `word_key` (64 hex), `member_pubkey`,
+/// `device_pubkey`, `display_name`, `device_cert` (as in
+/// `/enroll/begin`). The joiner's key is bound here, at
+/// redemption. Refusals are logged and returned plainly; a wrong
+/// word key counts toward burning the invite after
+/// [`REMOTE_INVITE_MAX_FAILED_ATTEMPTS`] failures.
+fn handle_remote_redeem(state: &ApiState, request: &Request) -> Response {
+    let now = now_epoch();
+    let Some(body) = json_body(request) else {
+        remote_reject("redeem", "body is not valid JSON");
+        return Response::json_error(400, "Invalid JSON body");
+    };
+    let Some(invite_id) = body.get("invite_id").and_then(|v| v.as_str()).filter(|s| is_valid_invite_id(s)) else {
+        remote_reject("redeem", "missing or invalid invite_id");
+        return Response::json_error(400, "Missing or invalid invite_id");
+    };
+    let invite_id = invite_id.to_string();
+    let context = format!("redeem invite={}", enroll_prefix(&invite_id));
+    let Some(word_key) = body
+        .get("word_key")
+        .and_then(|v| v.as_str())
+        .and_then(hex_decode)
+        .and_then(|b| <[u8; 32]>::try_from(b.as_slice()).ok())
+    else {
+        remote_reject(&context, "missing or invalid word_key");
+        return Response::json_error(400, "Missing or invalid word_key");
+    };
+    let Some(member_pubkey) = json_hex_32(&body, "member_pubkey") else {
+        remote_reject(&context, "missing or invalid member_pubkey");
+        return Response::json_error(400, "Missing or invalid member_pubkey");
+    };
+    let Some(device_pubkey) = json_hex_32(&body, "device_pubkey") else {
+        remote_reject(&context, "missing or invalid device_pubkey");
+        return Response::json_error(400, "Missing or invalid device_pubkey");
+    };
+    let display_name = body
+        .get("display_name")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .trim()
+        .to_string();
+    let display_name = if display_name.is_empty() { "Member".to_string() } else { display_name };
+    if display_name.chars().count() > ENROLL_BEGIN_DISPLAY_NAME_MAX_LEN {
+        remote_reject(&context, "display_name is too long");
+        return Response::json_error(400, "display_name is too long");
+    }
+    let Some(cert_hex) = body.get("device_cert").and_then(|v| v.as_str()) else {
+        remote_reject(&context, "missing device_cert");
+        return Response::json_error(400, "Missing device_cert");
+    };
+    let Some(cert_bytes) = hex_decode(cert_hex) else {
+        remote_reject(&context, "device_cert is not hex");
+        return Response::json_error(400, "Invalid device_cert");
+    };
+    let cert = match DeviceCertificate::decode(cert_bytes.as_slice()) {
+        Ok(c) => c,
+        Err(_) => {
+            remote_reject(&context, "device_cert does not decode");
+            return Response::json_error(400, "Invalid device certificate");
+        }
+    };
+    if cert.member_pubkey != member_pubkey[..] || cert.device_pubkey != device_pubkey[..] {
+        remote_reject(&context, "device certificate names different keys than the request");
+        return Response::json_error(400, "Device certificate does not match member/device pubkey");
+    }
+    // Compute before locking the store: the helper locks it itself.
+    let household_id = remote_household_id(state);
+    let store = state.store.lock().unwrap();
+    if !store.remote_add_enabled().unwrap_or(false) {
+        remote_reject(&context, "remote enrollment refused: remote-add switch is OFF");
+        return Response::json_error(403, "Remote add is disabled");
+    }
+    let invite = match store.remote_invite_get(&invite_id) {
+        Ok(Some(inv)) => inv,
+        Ok(None) => {
+            remote_reject(&context, "unknown remote invite");
+            return Response::json_error(404, "Unknown remote invite");
+        }
+        Err(_) => return Response::json_error(500, "Internal error"),
+    };
+    match invite.status.as_str() {
+        "used" => {
+            remote_reject(&context, "remote invite already used");
+            return Response::json_error(400, "Remote invite already used");
+        }
+        "cancelled" => {
+            remote_reject(&context, "remote invite cancelled");
+            return Response::json_error(400, "Remote invite cancelled");
+        }
+        "burned" => {
+            remote_reject(&context, "remote invite burned after failed attempts");
+            return Response::json_error(400, "Remote invite burned after too many failed attempts; ask the founder to reissue");
+        }
+        _ => {}
+    }
+    if invite.status == "expired" || now >= invite.expires_at {
+        let _ = store.remote_invite_mark_expired(&invite_id);
+        remote_reject(&context, "remote invite expired");
+        return Response::json_error(400, "Remote invite expired");
+    }
+    if crate::identity::remote_invite_verifier_hash(&word_key) != invite.verifier_hash {
+        match store.remote_invite_record_failed_attempt(&invite_id, REMOTE_INVITE_MAX_FAILED_ATTEMPTS) {
+            Ok((count, burned)) => {
+                if burned {
+                    remote_reject(&context, "wrong invite words: invite burned after 5 failed attempts");
+                    return Response::json_error(401, "Wrong invite words. This invite has been burned after 5 failed attempts; ask the founder to reissue.");
+                }
+                remote_reject(&context, &format!("wrong invite words (failed attempt {count} of {REMOTE_INVITE_MAX_FAILED_ATTEMPTS})"));
+                return Response::json_error(401, &format!("Wrong invite words (failed attempt {count} of {REMOTE_INVITE_MAX_FAILED_ATTEMPTS})."));
+            }
+            Err(_) => return Response::json_error(500, "Internal error"),
+        }
+    }
+    if invite.household_id != household_id {
+        remote_reject(&context, "remote invite household does not match");
+        return Response::json_error(403, "Remote invite is for a different household");
+    }
+    match store.remote_invite_used_count_since(now.saturating_sub(24 * 60 * 60)) {
+        Ok(n) if n >= REMOTE_ENROLLMENTS_PER_DAY_MAX => {
+            remote_reject(&context, "daily remote enrollment cap reached");
+            return Response::json_error(429, "Daily remote enrollment cap reached");
+        }
+        Ok(_) => {}
+        Err(_) => return Response::json_error(500, "Internal error"),
+    }
+    let Some(invite_bytes) = hex_decode(&invite_id).and_then(|b| <[u8; 16]>::try_from(b.as_slice()).ok()) else {
+        return Response::json_error(400, "Missing or invalid invite_id");
+    };
+    if crate::identity::verify_remote_invite(
+        &invite.issuer, &invite_bytes, enroll_role_byte(invite.role),
+        &invite.sponsor, enroll_kind_byte(invite.membership_kind), &invite.household_id, invite.expires_at, &invite.verifier_hash, &invite.signature,
+    ).is_err() {
+        remote_reject(&context, "remote invite signature rejected at redemption");
+        return Response::json_error(401, "Invalid remote invite signature");
+    }
+    if invite.role == crate::store::HouseholdMemberRole::Fledgling && !store.user_exists(&invite.sponsor) {
+        remote_reject(&context, "remote invite fledgling sponsor is not enrolled");
+        return Response::json_error(400, "Fledgling sponsor is not an enrolled member");
+    }
+    match store.device_is_trusted(&member_pubkey, &device_pubkey, now) {
+        Ok(true) => {
+            remote_reject(&context, "device is already enrolled");
+            return Response::json_error(400, "Device already enrolled");
+        }
+        Ok(false) => {}
+        Err(_) => return Response::json_error(500, "Internal error"),
+    }
+    // Bind the joiner's key now: open a pairing for this joiner and
+    // complete it in the same request, consuming the invite and
+    // marking the member remote-added atomically.
+    let Some((code, code_hash)) = generate_pairing_code() else {
+        remote_reject(&context, "failed to generate pairing code");
+        return Response::json_error(500, "Internal error");
+    };
+    let _ = code;
+    let is_fledgling = invite.role == crate::store::HouseholdMemberRole::Fledgling;
+    if let Err(e) = store.pairing_create(
+        &code_hash,
+        &cert,
+        &display_name,
+        now,
+        now + PAIRING_CODE_TTL_SECONDS,
+        None,
+        is_fledgling,
+        if is_fledgling { Some(&invite.sponsor) } else { None },
+    ) {
+        remote_reject(&context, &format!("pairing not created: {e}"));
+        return Response::json_error(400, "Device certificate rejected");
+    }
+    let enroll_role = crate::store::EnrollMemberRole {
+        role: invite.role,
+        membership_kind: invite.membership_kind,
+        fledgling_sponsor_member_pubkey: if is_fledgling { Some(invite.sponsor) } else { None },
+    };
+    let approval = crate::store::PairingApproval {
+        approver_kind: "remote_invite".to_string(),
+        approver_member_pubkey: Some(invite.issuer),
+        approver_device_pubkey: None,
+        approval_signature: invite.signature.clone(),
+        approval_timestamp: invite.created_at,
+    };
+    match store.pairing_complete_remote(&code_hash, &approval, enroll_role, now, &invite.invite_id) {
+        Ok(crate::store::PairingCompleteOutcome::Completed) => {
+            enroll_info(&format!("remote redeem enrolled member={} device={} invite={} role={}", enroll_key_prefix(&member_pubkey), enroll_key_prefix(&device_pubkey), enroll_prefix(&invite_id), invite.role.as_str()));
+            Response::json(200, json!({
+                "status": "enrolled",
+                "member_pubkey": hex_encode(&member_pubkey),
+                "device_pubkey": hex_encode(&device_pubkey),
+                "role": invite.role.as_str(),
+                "membership_kind": invite.membership_kind.as_str(),
+                "sponsor": hex_encode(&invite.sponsor),
+                "household_id": invite.household_id,
+                "remote": true,
+                "remote_added": true,
+            }).to_string())
+        }
+        Ok(crate::store::PairingCompleteOutcome::AlreadyUsed) => {
+            remote_reject(&context, "remote invite already used");
+            Response::json_error(400, "Remote invite already used")
+        }
+        Ok(crate::store::PairingCompleteOutcome::Expired) => {
+            remote_reject(&context, "remote invite expired");
+            Response::json_error(400, "Remote invite expired")
+        }
+        Ok(crate::store::PairingCompleteOutcome::UnknownCode) => {
+            remote_reject(&context, "pairing vanished before completion");
+            Response::json_error(404, "Unknown pairing code")
+        }
+        Err(e) => {
+            remote_reject(&context, &format!("remote enrollment completion failed: {e}"));
+            Response::json_error(400, "Enrollment could not be completed")
+        }
+    }
+}
+
+/// `GET /enroll/remote-invite` — admins see the outstanding invite
+/// and the remote-add state (bench founder view).
+fn handle_remote_invite_get(state: &ApiState, request: &Request) -> Response {
+    let requester = match authenticate_enrolled(state, request, "remote-invite get") {
+        Ok(k) => k,
+        Err(r) => return r,
+    };
+    let now = now_epoch();
+    let store = state.store.lock().unwrap();
+    if !store.member_is_admin(&requester).unwrap_or(false) {
+        remote_reject("invite get", &format!("{} is not a household admin", enroll_key_prefix(&requester)));
+        return Response::json_error(403, "Only a household admin may view remote invites");
+    }
+    let outstanding = store.remote_invite_outstanding(now).ok().flatten();
+    let used_today = store.remote_invite_used_count_since(now.saturating_sub(24 * 60 * 60)).unwrap_or(0);
+    let enabled = store.remote_add_enabled().unwrap_or(false);
+    let household_id = {
+        let rows = store.roster_users_list().unwrap_or_default();
+        rows.iter().find(|r| r.role == crate::store::HouseholdMemberRole::Founder).map(|r| hex_encode(&r.pubkey)).unwrap_or_else(|| "unfounded".to_string())
+    };
+    Response::json(200, json!({
+        "invite": outstanding.as_ref().map(remote_invite_json),
+        "remote_add_enabled": enabled,
+        "remote_used_last_24h": used_today,
+        "remote_per_day_max": REMOTE_ENROLLMENTS_PER_DAY_MAX,
+        "household_id": household_id,
+    }).to_string())
+}
+
+/// Effective neighborhood organizer: stored config, else the
+/// neighborhood founder (the founding organizer by default).
+fn neighborhood_organizer_effective(state: &ApiState, neighborhood_founder: &[u8; PUBKEY_SIZE]) -> [u8; PUBKEY_SIZE] {
+    let store = state.store.lock().unwrap();
+    store.neighborhood_organizer_get().ok().flatten().unwrap_or(*neighborhood_founder)
+}
+
+fn handle_neighborhood_organizer_get(state: &ApiState, request: &Request) -> Response {
+    if let Err(r) = authenticate_enrolled(state, request, "neighborhood organizer get") { return r; }
+    let founder = dataset_founder_pubkey(state).and_then(|h| hex_decode_32(&h));
+    let store = state.store.lock().unwrap();
+    let stored = store.neighborhood_organizer_get().ok().flatten();
+    let effective = stored.or(founder);
+    Response::json(200, json!({
+        "organizer_pubkey": effective.map(|k| hex_encode(&k)),
+        "configured": stored.is_some(),
+    }).to_string())
+}
+
+/// `PUT /neighborhood/organizer` — dataset founder designates the
+/// organizer key (named config, never a hardcoded person).
+fn handle_neighborhood_organizer_put(state: &ApiState, request: &Request) -> Response {
+    let requester = match authenticate_enrolled(state, request, "neighborhood organizer put") {
+        Ok(k) => k,
+        Err(r) => return r,
+    };
+    let store = state.store.lock().unwrap();
+    if store.member_role_get(&requester).unwrap_or(crate::store::HouseholdMemberRole::User)
+        != crate::store::HouseholdMemberRole::Founder
+    {
+        neighborhood_reject("organizer set by non-founder");
+        return Response::json_error(403, "Only the founder may set the neighborhood organizer");
+    }
+    let Some(body) = json_body(request) else {
+        neighborhood_reject("organizer body is not valid JSON");
+        return Response::json_error(400, "Invalid JSON body");
+    };
+    let Some(organizer) = json_hex_32(&body, "organizer_pubkey") else {
+        neighborhood_reject("organizer missing organizer_pubkey");
+        return Response::json_error(400, "Missing or invalid organizer_pubkey");
+    };
+    let now = now_epoch();
+    if store.neighborhood_organizer_set(&organizer, &requester, now).is_err() {
+        return Response::json_error(500, "Store error");
+    }
+    Response::json(200, json!({ "organizer_pubkey": hex_encode(&organizer), "configured": true }).to_string())
 }
 
 fn box_capabilities_reject(context: &str, reason: &str) {
@@ -12596,6 +13258,267 @@ mod tests {
         assert_eq!(v["member_count"], 0);
         let resp = router.handle(&signed_users(&founder));
         assert_eq!(resp.status, 401);
+    }
+
+
+    // -- remote intro ------------------------------------------------
+
+    fn remote_switch(state: &ApiState, founder: &TestIdentity, on: bool) -> Response {
+        let body = json!({ "enabled": on }).to_string().into_bytes();
+        handle_request(state, &signed_request_with_body(&founder.member, &founder.member_pk, "PUT", "/family/remote-add", "", now_epoch(), &body))
+    }
+
+    const TEST_WORDS: &str = "apple banana cherry";
+
+    fn test_word_key(seed: u8, words: &str) -> [u8; 32] {
+        crate::identity::remote_invite_word_key(&[seed; 16], words)
+    }
+
+    fn issue_invite(state: &ApiState, founder: &TestIdentity, seed: u8, expires_at: u64) -> (u16, serde_json::Value) {
+        issue_invite_as(state, founder, seed, expires_at, "user", None)
+    }
+
+    fn issue_invite_as(state: &ApiState, founder: &TestIdentity, seed: u8, expires_at: u64, role: &str, sponsor: Option<&TestIdentity>) -> (u16, serde_json::Value) {
+        let invite_id = hex_encode(&[seed; 16]);
+        let household_id = hex_encode(&founder.member_pk);
+        let word_key = test_word_key(seed, TEST_WORDS);
+        let verifier = crate::identity::remote_invite_verifier_hash(&word_key);
+        let sponsor_key = sponsor.map(|s| s.member_pk).unwrap_or(founder.member_pk);
+        let (role_byte, sponsor_arg) = match role {
+            "super_user" => (crate::identity::ENROLL_ROLE_BYTE_SUPER_USER, founder.member_pk),
+            "fledgling" => (crate::identity::ENROLL_ROLE_BYTE_FLEDGLING, sponsor_key),
+            _ => (crate::identity::ENROLL_ROLE_BYTE_USER, founder.member_pk),
+        };
+        let digest = crate::identity::remote_invite_digest(&[seed; 16], role_byte, &sponsor_arg, crate::identity::ENROLL_KIND_BYTE_RESIDENT, &household_id, expires_at, &verifier);
+        let signature = founder.member.sign(&digest).to_bytes();
+        let mut body = json!({
+            "invite_id": invite_id,
+            "role": role, "membership_kind": "resident", "expires_at": expires_at,
+            "signature": hex_encode(&signature), "household_id": household_id,
+            "verifier_hash": hex_encode(&verifier), "sealed_payload": "c2VhbGVkLXRlc3QtcGF5bG9hZA",
+        });
+        if role == "fledgling" { body["fledgling_sponsor_member_pubkey"] = json!(hex_encode(&sponsor_arg)); }
+        let resp = handle_request(state, &signed_request_with_body(&founder.member, &founder.member_pk, "POST", "/enroll/remote-invite", "", now_epoch(), &body.to_string().into_bytes()));
+        let v: serde_json::Value = serde_json::from_slice(&resp.body).unwrap_or(serde_json::Value::Null);
+        (resp.status, v)
+    }
+
+    fn redeem_remote(state: &ApiState, id: &TestIdentity, name: &str, invite_id: &str, word_key: &[u8; 32]) -> (u16, serde_json::Value) {
+        let mut req = bare_request("POST", "/enroll/remote-redeem");
+        req.body = json!({
+            "invite_id": invite_id, "word_key": hex_encode(word_key),
+            "member_pubkey": hex_encode(&id.member_pk), "device_pubkey": hex_encode(&id.device_pk),
+            "display_name": name, "device_cert": hex_encode(&id.cert.encode_to_vec()),
+        }).to_string().into_bytes();
+        let resp = handle_request(state, &req);
+        let v: serde_json::Value = serde_json::from_slice(&resp.body).unwrap_or(serde_json::Value::Null);
+        (resp.status, v)
+    }
+
+    fn cancel_invite(state: &ApiState, founder: &TestIdentity, invite_id: &str) -> Response {
+        let body = json!({ "invite_id": invite_id }).to_string().into_bytes();
+        handle_request(state, &signed_request_with_body(&founder.member, &founder.member_pk, "POST", "/enroll/remote-invite/cancel", "", now_epoch(), &body))
+    }
+
+    #[test]
+    fn remote_add_switch_is_founder_only_and_defaults_off() {
+        let (state, founder, _recovery) = founder_and_state();
+        let resp = handle_request(&state, &signed_request(&founder.member, &founder.member_pk, "GET", "/family/remote-add", "", now_epoch()));
+        assert_eq!(resp.status, 200);
+        let v: serde_json::Value = serde_json::from_slice(&resp.body).unwrap();
+        assert_eq!(v["enabled"], false);
+        assert_eq!(remote_switch(&state, &founder, true).status, 200);
+        // A normal member cannot flip it.
+        let now = now_epoch();
+        let member = make_identity(31, 32, "phone", now);
+        let (s, begin) = enroll_begin(&state, &member, "Member");
+        assert_eq!(s, 200);
+        let code = begin["code"].as_str().unwrap().to_string();
+        assert_eq!(approve_as_parent(&state, &code, &founder, &member, now_epoch()).status, 200);
+        assert_eq!(remote_switch(&state, &member, false).status, 403);
+        let resp = handle_request(&state, &signed_request(&founder.member, &founder.member_pk, "GET", "/family/remote-add", "", now_epoch()));
+        let v: serde_json::Value = serde_json::from_slice(&resp.body).unwrap();
+        assert_eq!(v["enabled"], true, "non-founder attempt must not flip the switch");
+    }
+
+    #[test]
+    fn remote_redeem_happy_path_no_approval_and_reuse_refused() {
+        let (state, founder, _recovery) = founder_and_state();
+        let now = now_epoch();
+        // Switch OFF: issue refused.
+        let (s, v) = issue_invite(&state, &founder, 0xA1, now + REMOTE_INVITE_TTL_SECONDS);
+        assert_eq!(s, 403, "issue while OFF: {v}");
+        assert_eq!(remote_switch(&state, &founder, true).status, 200);
+        // 24h expiry is accepted (the old 15 minute window is gone).
+        let (s, invite) = issue_invite(&state, &founder, 0xA1, now + REMOTE_INVITE_TTL_SECONDS);
+        assert_eq!(s, 200, "issue: {invite}");
+        assert_eq!(invite["sponsor"], hex_encode(&founder.member_pk));
+        assert_eq!(invite["household_id"], hex_encode(&founder.member_pk));
+        assert!(invite.get("joiner_member_pubkey").is_none(), "no joiner pre-bind: {invite}");
+        assert!(invite.get("verifier_hash").is_none(), "verifier never leaves the box: {invite}");
+        let invite_id = invite["invite_id"].as_str().unwrap().to_string();
+        // The box stores only the verifier hash, never the word key.
+        {
+            let store = state.store.lock().unwrap();
+            let stored = store.remote_invite_get(&invite_id).unwrap().unwrap();
+            assert_eq!(stored.verifier_hash, crate::identity::remote_invite_verifier_hash(&test_word_key(0xA1, TEST_WORDS)));
+            assert_ne!(stored.verifier_hash, test_word_key(0xA1, TEST_WORDS));
+            assert_eq!(stored.sealed_payload, "c2VhbGVkLXRlc3QtcGF5bG9hZA");
+        }
+        // Outstanding cap: a second invite is refused.
+        let (s, v) = issue_invite(&state, &founder, 0xA2, now + REMOTE_INVITE_TTL_SECONDS);
+        assert_eq!(s, 409, "second outstanding: {v}");
+        // Happy path: a joiner whose key was unknown at issue redeems
+        // with the correct words and is enrolled automatically — no
+        // approval call anywhere.
+        let joiner = make_identity(41, 42, "phone", now);
+        let (s, v) = redeem_remote(&state, &joiner, "Remote Joiner", &invite_id, &test_word_key(0xA1, TEST_WORDS));
+        assert_eq!(s, 200, "redeem: {v}");
+        assert_eq!(v["status"], "enrolled");
+        assert_eq!(v["remote_added"], true);
+        assert_eq!(v["role"], "user");
+        // Roster marks the member remote-added.
+        let resp = handle_request(&state, &signed_request(&founder.member, &founder.member_pk, "GET", "/family/roles", "", now_epoch()));
+        let v: serde_json::Value = serde_json::from_slice(&resp.body).unwrap();
+        let row = v["members"].as_array().unwrap().iter().find(|m| m["member_pubkey"] == hex_encode(&joiner.member_pk)).unwrap();
+        assert_eq!(row["remote_added"], true);
+        // Reused invite refused for a different joiner.
+        let other = make_identity(43, 44, "phone", now_epoch());
+        let (s, v) = redeem_remote(&state, &other, "Other", &invite_id, &test_word_key(0xA1, TEST_WORDS));
+        assert_eq!(s, 400, "reused invite: {v}");
+        assert!(v["error"].as_str().unwrap().contains("already used"));
+        // No approval path remains: a normal begin approved without a
+        // presence proof is refused.
+        let plain = make_identity(45, 46, "phone", now_epoch());
+        let (s, begin) = enroll_begin(&state, &plain, "Plain");
+        assert_eq!(s, 200);
+        let code = begin["code"].as_str().unwrap().to_string();
+        let ts = now_epoch();
+        let cert_hash: [u8; 32] = Sha256::digest(plain.cert.encode_to_vec()).into();
+        let digest = crate::identity::enrollment_approval_digest(&plain.member_pk, &plain.device_pk, &cert_hash, ts);
+        let sig = founder.device.sign(&digest).to_bytes();
+        let resp = approve_with_body(&state, json!({
+            "code": code, "timestamp": ts, "signature": hex_encode(&sig),
+            "approver_member_pubkey": hex_encode(&founder.member_pk),
+            "approver_device_pubkey": hex_encode(&founder.device_pk),
+        }));
+        assert_eq!(resp.status, 400, "approve without presence: {}", String::from_utf8_lossy(&resp.body));
+        assert!(String::from_utf8_lossy(&resp.body).contains("presence"));
+    }
+
+    #[test]
+    fn remote_redeem_wrong_words_burn_cancel_expire_and_switch_off() {
+        let (state, founder, _recovery) = founder_and_state();
+        let now = now_epoch();
+        assert_eq!(remote_switch(&state, &founder, true).status, 200);
+        // Wrong words: counted per invite, burned after 5.
+        let (s, invite) = issue_invite(&state, &founder, 0xB1, now + REMOTE_INVITE_TTL_SECONDS);
+        assert_eq!(s, 200, "issue: {invite}");
+        let invite_id = invite["invite_id"].as_str().unwrap().to_string();
+        let joiner = make_identity(51, 52, "phone", now);
+        let wrong = test_word_key(0xB1, "wrong wrong wrong");
+        for attempt in 1..REMOTE_INVITE_MAX_FAILED_ATTEMPTS {
+            let (s, v) = redeem_remote(&state, &joiner, "Wrong Words", &invite_id, &wrong);
+            assert_eq!(s, 401, "attempt {attempt}: {v}");
+            assert!(v["error"].as_str().unwrap().contains(&format!("failed attempt {attempt} of 5")), "{v}");
+        }
+        let (s, v) = redeem_remote(&state, &joiner, "Wrong Words", &invite_id, &wrong);
+        assert_eq!(s, 401, "burn attempt: {v}");
+        assert!(v["error"].as_str().unwrap().contains("burned"), "{v}");
+        // Even the correct words cannot redeem a burned invite.
+        let (s, v) = redeem_remote(&state, &joiner, "Wrong Words", &invite_id, &test_word_key(0xB1, TEST_WORDS));
+        assert_eq!(s, 400, "burned redeem: {v}");
+        assert!(v["error"].as_str().unwrap().contains("burned"), "{v}");
+        // Founder reissues after the burn and the new invite works.
+        let (s, invite) = issue_invite(&state, &founder, 0xB2, now + REMOTE_INVITE_TTL_SECONDS);
+        assert_eq!(s, 200, "reissue: {invite}");
+        let invite2 = invite["invite_id"].as_str().unwrap().to_string();
+        // Cancelled invite refused.
+        assert_eq!(cancel_invite(&state, &founder, &invite2).status, 200);
+        let (s, v) = redeem_remote(&state, &joiner, "Cancelled", &invite2, &test_word_key(0xB2, TEST_WORDS));
+        assert_eq!(s, 400, "cancelled redeem: {v}");
+        assert!(v["error"].as_str().unwrap().contains("cancelled"), "{v}");
+        // Expired invite refused.
+        let (s, invite) = issue_invite(&state, &founder, 0xB3, now + REMOTE_INVITE_TTL_SECONDS);
+        assert_eq!(s, 200, "issue expired: {invite}");
+        let invite3 = invite["invite_id"].as_str().unwrap().to_string();
+        { let store = state.store.lock().unwrap(); store.remote_invite_mark_expired(&invite3).unwrap(); }
+        let (s, v) = redeem_remote(&state, &joiner, "Expired", &invite3, &test_word_key(0xB3, TEST_WORDS));
+        assert_eq!(s, 400, "expired redeem: {v}");
+        assert!(v["error"].as_str().unwrap().contains("expired"), "{v}");
+        // Switch OFF at redemption refused; back ON and a fledgling
+        // invite enrolls with the founder-picked sponsor.
+        let (s, invite) = issue_invite_as(&state, &founder, 0xB4, now + REMOTE_INVITE_TTL_SECONDS, "fledgling", Some(&founder));
+        assert_eq!(s, 200, "issue fledgling: {invite}");
+        let invite4 = invite["invite_id"].as_str().unwrap().to_string();
+        assert_eq!(remote_switch(&state, &founder, false).status, 200);
+        let (s, v) = redeem_remote(&state, &joiner, "Switch Off", &invite4, &test_word_key(0xB4, TEST_WORDS));
+        assert_eq!(s, 403, "switch off redeem: {v}");
+        assert_eq!(remote_switch(&state, &founder, true).status, 200);
+        let (s, v) = redeem_remote(&state, &joiner, "Fledgling Joiner", &invite4, &test_word_key(0xB4, TEST_WORDS));
+        assert_eq!(s, 200, "fledgling redeem: {v}");
+        assert_eq!(v["role"], "fledgling");
+        assert_eq!(v["sponsor"], hex_encode(&founder.member_pk));
+    }
+
+    #[test]
+    fn remote_neighborhood_pairing_requires_organizer_among_approvers() {
+        use ed25519_dalek::Signer as _;
+        let router = DatasetRouter::new(empty_state()).with_dataset("hood", empty_state());
+        let now = now_epoch();
+        let nf = make_identity(61, 62, "phone", now);
+        let hf = make_identity(71, 72, "phone", now);
+        let third = make_identity(81, 82, "phone", now);
+        let recovery_pk = SigningKey::from_bytes(&[99u8; 32]).verifying_key().to_bytes();
+        let mut req = bare_request("POST", "/setup/founder");
+        req.body = json!({
+            "display_name": "Neighborhood Founder", "device_label": "phone",
+            "member_pubkey": hex_encode(&nf.member_pk), "device_pubkey": hex_encode(&nf.device_pk),
+            "device_cert": hex_encode(&nf.cert.encode_to_vec()), "recovery_pubkey": hex_encode(&recovery_pk),
+        }).to_string().into_bytes();
+        assert_eq!(router.handle(&prefixed(req, "/d/hood")).status, 200);
+        let admit = |organizer: Option<&TestIdentity>, remote: bool| {
+            let at = now_epoch();
+            let sig = nf.member.sign(&crate::identity::neighborhood_admit_digest(&nf.member_pk, &hf.member_pk, "Household A", at)).to_bytes();
+            let mut b = json!({
+                "neighborhood_founder_pubkey": hex_encode(&nf.member_pk),
+                "household_founder_pubkey": hex_encode(&hf.member_pk),
+                "household_name": "Household A", "admitted_at": at,
+                "admit_signature": hex_encode(&sig), "remote": remote,
+            });
+            if let Some(o) = organizer { b["organizer_pubkey"] = json!(hex_encode(&o.member_pk)); }
+            let mut r = bare_request("POST", "/neighborhood/admit");
+            r.body = b.to_string().into_bytes();
+            router.handle(&prefixed(r, "/d/hood"))
+        };
+        // Remote with a third-party organizer: refused.
+        assert_eq!(admit(Some(&third), true).status, 403);
+        // Remote with the organizer among the approvers: accepted.
+        let resp = admit(Some(&nf), true);
+        assert_eq!(resp.status, 200, "remote admit with organizer: {}", String::from_utf8_lossy(&resp.body));
+        // Remote accept is refused while the organizer is a third party.
+        let org_body = json!({ "organizer_pubkey": hex_encode(&third.member_pk) }).to_string().into_bytes();
+        let resp = router.handle(&prefixed(signed_request_with_body(&nf.member, &nf.member_pk, "PUT", "/neighborhood/organizer", "", now_epoch(), &org_body), "/d/hood"));
+        // signed_request_with_body signs the stripped path; router prefix needs the same helper the members test uses.
+        assert_eq!(resp.status, 200, "set organizer: {}", String::from_utf8_lossy(&resp.body));
+        let accept = |remote: bool| {
+            let at = now_epoch();
+            let sig = hf.member.sign(&crate::identity::neighborhood_accept_digest(&nf.member_pk, &hf.member_pk, "Household A", at)).to_bytes();
+            let mut r = bare_request("POST", "/neighborhood/accept");
+            r.body = json!({
+                "neighborhood_founder_pubkey": hex_encode(&nf.member_pk),
+                "household_founder_pubkey": hex_encode(&hf.member_pk),
+                "household_name": "Household A", "accepted_at": at,
+                "accept_signature": hex_encode(&sig), "remote": remote,
+            }).to_string().into_bytes();
+            router.handle(&prefixed(r, "/d/hood"))
+        };
+        assert_eq!(accept(true).status, 403);
+        let org_body = json!({ "organizer_pubkey": hex_encode(&hf.member_pk) }).to_string().into_bytes();
+        let resp = router.handle(&prefixed(signed_request_with_body(&nf.member, &nf.member_pk, "PUT", "/neighborhood/organizer", "", now_epoch(), &org_body), "/d/hood"));
+        assert_eq!(resp.status, 200);
+        let resp = accept(true);
+        assert_eq!(resp.status, 200, "remote accept with organizer: {}", String::from_utf8_lossy(&resp.body));
     }
 
     #[test]
