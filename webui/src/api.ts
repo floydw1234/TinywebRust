@@ -1064,6 +1064,8 @@ export interface HouseholdConfig {
   enabled_apps: string[] | null
   /** Box-served household display name (P4); '' until an admin sets one. */
   household_name: string
+  /** P5 dataset kind: 'neighborhood' for a shared space, else 'home'. */
+  dataset_kind?: string
 }
 
 /** Raw GET /household/config — status + body, never throws on HTTP errors. */

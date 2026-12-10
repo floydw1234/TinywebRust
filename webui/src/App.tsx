@@ -18,6 +18,9 @@ import { getActiveFamilyId, getFamilyMeta } from './utils/families'
 import House from './pages/House'
 import Photos from './pages/Photos'
 import GameRoom from './pages/GameRoom'
+import Bulletin from './pages/Bulletin'
+import { getHouseholdConfig } from './api'
+import { isNeighborhoodKind } from './utils/bulletin'
 
 type Tab =
   | 'dashboard'
@@ -33,6 +36,7 @@ type Tab =
   | 'house'
   | 'photos'
   | 'gameroom'
+  | 'bulletin'
 
 export default function App() {
   const [tab, setTab] = useState<Tab>('dashboard')
@@ -42,6 +46,15 @@ export default function App() {
   // run the house and has no room (House tab) entry there.
   const isHelper =
     getFamilyMeta(localStorage, getActiveFamilyId()).membershipKind === 'helper'
+  // P5: in a neighborhood family the house-only tabs are absent.
+  const [datasetKind, setDatasetKind] = useState<string>('')
+  const isNeighborhood = isNeighborhoodKind(datasetKind)
+  useEffect(() => {
+    if (!identity) { setDatasetKind(''); return }
+    let cancelled = false
+    getHouseholdConfig().then((c) => { if (!cancelled) setDatasetKind(c.dataset_kind ?? 'home') }).catch(() => { if (!cancelled) setDatasetKind('') })
+    return () => { cancelled = true }
+  }, [identity, tab])
   const [rawCalls, setRawCalls] = useState<RawCall[]>(getRawCalls())
 
   const refreshIdentity = useCallback(() => {
@@ -136,9 +149,11 @@ export default function App() {
           <button className={tab === 'messages' ? 'active' : ''} onClick={() => setTab('messages')}>
             Messages
           </button>
+          {!isNeighborhood && (
           <button className={tab === 'location' ? 'active' : ''} onClick={() => setTab('location')}>
             Location
           </button>
+          )}
           <button className={tab === 'events' ? 'active' : ''} onClick={() => setTab('events')}>
             Events
           </button>
@@ -157,10 +172,17 @@ export default function App() {
           <button className={tab === 'backup' ? 'active' : ''} onClick={() => setTab('backup')}>
             Backup
           </button>
+          {!isNeighborhood && (
           <button className={tab === 'monitoring' ? 'active' : ''} onClick={() => setTab('monitoring')}>
             Monitoring
           </button>
-          {!isHelper && (
+          )}
+          {isNeighborhood && (
+          <button className={tab === 'bulletin' ? 'active' : ''} onClick={() => setTab('bulletin')}>
+            Bulletin
+          </button>
+          )}
+          {!isHelper && !isNeighborhood && (
             <button className={tab === 'house' ? 'active' : ''} onClick={() => setTab('house')}>
               House
             </button>
@@ -199,7 +221,8 @@ export default function App() {
         {tab === 'setup' && <Setup />}
         {tab === 'backup' && <Backup identity={identity} />}
         {tab === 'monitoring' && <Monitoring identity={identity} />}
-        {tab === 'house' && !isHelper && <House identity={identity} />}
+        {tab === 'house' && !isHelper && !isNeighborhood && <House identity={identity} />}
+        {tab === 'bulletin' && <Bulletin identity={identity} />}
         {tab === 'photos' && <Photos identity={identity} />}
         {tab === 'gameroom' && <GameRoom identity={identity} />}
       </main>
