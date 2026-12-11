@@ -78,6 +78,13 @@ fn generate_self_signed_pem() -> std::io::Result<(String, String)> {
 }
 
 fn write_secret_file(path: &Path, contents: &str, mode: u32) -> std::io::Result<()> {
+    // Key-storage guard: TLS private keys (and their cert) are key
+    // material and may only be written inside the designated key
+    // directory (or the temp dir in tests). Refuse loudly otherwise.
+    crate::keystore::check_key_write_path(path).map_err(|e| {
+        eprintln!("tls: REFUSED TLS key write outside designated key directory: {e}");
+        std::io::Error::other(e.to_string())
+    })?;
     let mut file = OpenOptions::new()
         .write(true)
         .create(true)

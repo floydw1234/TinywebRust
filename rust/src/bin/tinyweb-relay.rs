@@ -197,15 +197,8 @@ fn load_or_generate_node_key(keys_dir: &Path) -> Result<([u8; 32], SigningKey), 
             tinyweb::keystore::keystore_generate_keypair().map_err(|e| e.to_string())?;
             let secret = tinyweb::keystore::keystore_get_private_key()
                 .map_err(|e| e.to_string())?;
-            std::fs::write(&key_path, secret).map_err(|e| e.to_string())?;
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::PermissionsExt;
-                let _ = std::fs::set_permissions(
-                    &key_path,
-                    std::fs::Permissions::from_mode(0o600),
-                );
-            }
+            tinyweb::keystore::write_key_bytes(&key_path, &secret)
+                .map_err(|e| e.to_string())?;
             println!("relay: generated node keypair at {}", key_path.display());
         }
     }

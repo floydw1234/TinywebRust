@@ -172,6 +172,130 @@ pub(crate) fn fill_random(buf: &mut [u8]) -> Result<()> {
 }
 
 // ---------------------------------------------------------------------------
+// Key-storage guard: one API for every key write
+// ---------------------------------------------------------------------------
+//
+// William's rule (Dec 11, 2026): keys are only ever written to files
+// covered by `.gitignore` — never put keys in the source tree. This
+// follows the history-rewrite incident (`state/keys/*.key` was
+// committed in the prototype era and the history had to be rewritten).
+// Every key write in this crate goes through [`write_key_bytes`],
+// which refuses loudly (log + error, never silent) any path outside
+// the designated key directory or the system temp directory (the
+// only place tests/fixtures may write keys).
+
+/// Environment variable that overrides the designated key directory.
+pub const KEYS_DIR_ENV: &str = "TINYWEB_KEYS_DIR";
+
+/// The designated key directory: `TINYWEB_KEYS_DIR` when set,
+/// otherwise `state/keys`. The default is covered by `.gitignore`
+/// (`state/keys/` plus `*.key`), so keys written there are ignored
+/// by construction, not by discipline.
+pub fn designated_keys_dir() -> PathBuf {
+    match std::env::var(KEYS_DIR_ENV) {
+        Ok(v) if !v.trim().is_empty() => PathBuf::from(v),
+        _ => PathBuf::from("state/keys"),
+    }
+}
+
+/// Lexically normalized absolute form of `path`: relative paths are
+/// resolved against the current directory, and `.` / `..` components
+/// are folded without touching the filesystem (the file need not
+/// exist yet). Symlinks are not resolved; the guard is a path-policy
+/// check, not a race-proof filesystem jail.
+fn normalized_absolute(path: &Path) -> PathBuf {
+    use std::path::Component;
+    let absolute = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        std::env::current_dir()
+            .unwrap_or_else(|_| PathBuf::from("/"))
+            .join(path)
+    };
+    let mut out = PathBuf::new();
+    for component in absolute.components() {
+        match component {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                out.pop();
+            }
+            other => out.push(other.as_os_str()),
+        }
+    }
+    out
+}
+
+fn is_within(path: &Path, dir: &Path) -> bool {
+    let mut path_components = path.components();
+    for dir_component in dir.components() {
+        match path_components.next() {
+            Some(c) if c == dir_component => {}
+            _ => return false,
+        }
+    }
+    true
+}
+
+/// True when `path` may hold key material: inside the designated
+/// key directory ([`designated_keys_dir`]) or inside the system
+/// temp directory (`std::env::temp_dir()`, where tests write keys).
+pub fn key_write_path_allowed(path: &Path) -> bool {
+    let target = normalized_absolute(path);
+    let designated = normalized_absolute(&designated_keys_dir());
+    if is_within(&target, &designated) {
+        return true;
+    }
+    let temp_root = normalized_absolute(&std::env::temp_dir());
+    is_within(&target, &temp_root)
+}
+
+/// Refuse `path` as a key-file target when it lies outside the
+/// designated key directory and the temp directory. Refusal is
+/// loud by construction: a log line is printed and an error is
+/// returned; the write never happens silently.
+pub fn check_key_write_path(path: &Path) -> Result<()> {
+    if key_write_path_allowed(path) {
+        return Ok(());
+    }
+    let designated = designated_keys_dir();
+    eprintln!(
+        "keystore: REFUSED key write outside designated key directory: \
+         path={} designated={} (keys must be written only inside the \
+         gitignored key directory; tests may use the temp directory)",
+        path.display(),
+        designated.display()
+    );
+    Err(invalid(&format!(
+        "refused key write outside designated key directory: {} \
+         (designated: {}; temp dir is allowed for tests)",
+        path.display(),
+        designated.display()
+    )))
+}
+
+/// The one API every key write goes through. Writes `bytes` to
+/// `path` (creating parent directories) with mode `0600` on Unix,
+/// after [`check_key_write_path`] has approved the target. Any
+/// caller that persists key material must use this function (or an
+/// API layered on it, such as [`Keystore::save_private_key`]) so
+/// the guard cannot be bypassed by a stray `std::fs::write`.
+pub fn write_key_bytes(path: &Path, bytes: &[u8]) -> Result<()> {
+    check_key_write_path(path)?;
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() {
+            std::fs::create_dir_all(parent)?;
+        }
+    }
+    std::fs::write(path, bytes)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))?;
+    }
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
 // Ed25519 -> Curve25519 conversion (libsodium
 // `crypto_sign_ed25519_pk_to_curve25519` /
 // `crypto_sign_ed25519_sk_to_curve25519`)
@@ -385,7 +509,8 @@ impl Keystore {
         file_bytes.extend_from_slice(&nonce);
         file_bytes.extend_from_slice(&ciphertext);
         debug_assert_eq!(file_bytes.len(), KEY_FILE_SIZE);
-        std::fs::write(filename.as_ref(), &file_bytes)?;
+        // Guard: every key write goes through the one checked API.
+        write_key_bytes(filename.as_ref(), &file_bytes)?;
         Ok(())
     }
 
@@ -625,6 +750,12 @@ pub fn ensure_reader_keypair(keys_dir: &Path) -> Result<Keystore> {
             return Err(e);
         }
     };
+    // Guard: refuse (loudly) any reader-key write outside the
+    // designated key directory before touching the filesystem.
+    if let Err(e) = check_key_write_path(&path) {
+        eprintln!("keystore reader: {e}");
+        return Err(e);
+    }
     let write_result = (|| -> std::io::Result<()> {
         use std::io::Write;
         let mut file = std::fs::OpenOptions::new()
@@ -811,6 +942,9 @@ impl MemberKeystore {
             return Err(Error::NotLoaded);
         }
         let dir = dir.as_ref();
+        // Guard: check before creating directories so a refused
+        // target leaves nothing behind.
+        check_key_write_path(&dir.join(MEMBER_KEY_FILE))?;
         std::fs::create_dir_all(dir)?;
         self.member
             .save_private_key(dir.join(MEMBER_KEY_FILE), passphrase)?;
@@ -1374,5 +1508,71 @@ mod tests {
         assert_ne!(other.get_public_key().expect("other pk"), first_pk);
         assert!(crate::encryption::unwrap_wrapped_key(&ephemeral, &wrap, &other).is_err());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn guard_refuses_key_write_to_source_tree_path() {
+        // (a) A key write aimed at the source tree is refused and
+        // creates nothing. The manifest dir is the crate root,
+        // which is never the designated key dir or the temp dir.
+        let source_path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("guard-evil.key");
+        assert!(!source_path.exists());
+        assert!(check_key_write_path(&source_path).is_err());
+        assert!(!key_write_path_allowed(&source_path));
+
+        let mut ks = Keystore::new();
+        ks.generate_keypair().expect("generate");
+        let result = ks.save_private_key(&source_path, "pw");
+        assert!(
+            matches!(result, Err(Error::InvalidArgument(_))),
+            "source-tree key write must be refused, got {result:?}"
+        );
+        assert!(!source_path.exists(), "refused write must create nothing");
+    }
+
+    #[test]
+    fn guard_allows_designated_and_temp_and_round_trips() {
+        // (b) A normal key write through the guarded API lands
+        // where asked (here the temp dir, where tests must write)
+        // and round-trips under its passphrase.
+        let dir = std::env::temp_dir().join(format!(
+            "tinyweb-keystore-test-{}-guard-ok",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let path = dir.join("member.key");
+        assert!(key_write_path_allowed(&path));
+
+        let mut ks = Keystore::new();
+        ks.generate_keypair().expect("generate");
+        let pk = ks.get_public_key().expect("pk");
+        write_key_bytes(&dir.join("raw.key"), &[7u8; 64]).expect("guarded raw write");
+        ks.save_private_key(&path, "guard passphrase").expect("save");
+
+        let file_bytes = std::fs::read(&path).expect("read saved key");
+        assert_eq!(file_bytes.len(), KEY_FILE_SIZE);
+
+        let mut loaded = Keystore::new();
+        loaded
+            .load_private_key(&path, "guard passphrase")
+            .expect("load");
+        assert_eq!(loaded.get_public_key().expect("pk"), pk);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn guard_designated_dir_is_state_keys_by_default() {
+        // The default designated dir is the gitignored runtime
+        // dir; an explicit source-tree sibling is not within it.
+        let default_dir = designated_keys_dir();
+        assert!(
+            default_dir.ends_with("state/keys") || default_dir.ends_with("state\\keys"),
+            "default designated dir must be state/keys, got {}",
+            default_dir.display()
+        );
+        let inside = designated_keys_dir().join("node_private.key");
+        assert!(key_write_path_allowed(&inside));
     }
 }
