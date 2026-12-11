@@ -647,6 +647,9 @@ pub struct Response {
     pub body: Vec<u8>,
     /// Extra headers (used by the global OPTIONS reply).
     pub extra_headers: Vec<(String, String)>,
+    /// HEAD answer: headers (incl. Content-Length) describe
+    /// the body a GET would return, but no body goes on the wire.
+    pub suppress_body: bool,
 }
 
 impl Response {
@@ -656,6 +659,7 @@ impl Response {
             content_type: Some("application/json".to_string()),
             body: body.into().into_bytes(),
             extra_headers: Vec::new(),
+            suppress_body: false,
         }
     }
     fn json_error(status: u16, error: &str) -> Self {
@@ -667,6 +671,7 @@ impl Response {
             content_type: None,
             body: body.as_bytes().to_vec(),
             extra_headers: Vec::new(),
+            suppress_body: false,
         }
     }
     fn protobuf(status: u16, body: Vec<u8>) -> Self {
@@ -675,6 +680,7 @@ impl Response {
             content_type: Some("application/x-protobuf".to_string()),
             body,
             extra_headers: Vec::new(),
+            suppress_body: false,
         }
     }
     fn empty(status: u16) -> Self {
@@ -683,6 +689,7 @@ impl Response {
             content_type: None,
             body: Vec::new(),
             extra_headers: Vec::new(),
+            suppress_body: false,
         }
     }
 }
@@ -1095,7 +1102,7 @@ fn allowed_methods_for(path: &str) -> &'static str {
         "/sync/message-pull" => "POST, OPTIONS",
         "/neighborhood/members" => "GET, OPTIONS",
         "/neighborhood/admit" | "/neighborhood/accept" => "POST, OPTIONS",
-        _ if path.starts_with("/blobs/") => "GET, PUT, OPTIONS",
+        _ if path.starts_with("/blobs/") => "GET, HEAD, PUT, OPTIONS",
         _ if path.starts_with("/events/") => "GET, POST, PUT, DELETE, OPTIONS",
         "/content/recent" => "GET, OPTIONS",
         "/gossip/peers"
@@ -1744,7 +1751,9 @@ fn write_response(
     }
     head.push_str("\r\n");
     stream.write_all(head.as_bytes())?;
-    stream.write_all(&response.body)?;
+    if !response.suppress_body {
+        stream.write_all(&response.body)?;
+    }
     stream.flush()
 }
 
@@ -2317,6 +2326,14 @@ pub fn handle_request(state: &ApiState, request: &Request) -> Response {
         Route::Blob { blob_id } => match request.method.as_str() {
             "PUT" => handle_blob_put(state, request, &blob_id),
             "GET" => handle_blob_get(state, request, &blob_id),
+            // HEAD is the GET answer with no body on the wire:
+            // media players probe stream URLs this way, and a
+            // 405 here reads to them as a dead stream.
+            "HEAD" => {
+                let mut response = handle_blob_get(state, request, &blob_id);
+                response.suppress_body = true;
+                response
+            }
             _ => Response::json_error(405, "Method Not Allowed"),
         },
         Route::HouseholdConfig => match request.method.as_str() {
@@ -7154,6 +7171,7 @@ fn blob_bytes_response(bytes: Vec<u8>, content_type: &str, range: Option<&str>) 
                 ("Accept-Ranges".to_string(), "bytes".to_string()),
                 ("Content-Range".to_string(), format!("bytes {s}-{e}/{len}")),
             ],
+            suppress_body: false,
         },
         RangeOutcome::Unsatisfiable => Response {
             status: 416,
@@ -7163,12 +7181,14 @@ fn blob_bytes_response(bytes: Vec<u8>, content_type: &str, range: Option<&str>) 
                 ("Accept-Ranges".to_string(), "bytes".to_string()),
                 ("Content-Range".to_string(), format!("bytes */{len}")),
             ],
+            suppress_body: false,
         },
         RangeOutcome::Full => Response {
             status: 200,
             content_type: Some(content_type.to_string()),
             body: bytes,
             extra_headers: vec![("Accept-Ranges".to_string(), "bytes".to_string())],
+            suppress_body: false,
         },
     }
 }
@@ -20838,6 +20858,53 @@ mod tests {
         let signed = get_blob(&state, &parent, &blob_hex);
         assert_eq!(signed.status, 200);
         assert_eq!(signed.body, file);
+        let _ = std::fs::remove_dir_all(&state.blob_dir);
+    }
+
+    #[test]
+    fn head_blob_answers_like_get_without_body_on_the_wire() {
+        let (state, parent, _child) = blob_state("stream-head");
+        let now = now_epoch();
+        let file: Vec<u8> = (0u8..100).collect();
+        let blob_hex = seed_watch_item(&state, &parent, file.clone(), now);
+        let resp = issue_stream_token(&state, &parent, &blob_hex);
+        let v: serde_json::Value = serde_json::from_slice(&resp.body).unwrap();
+        let token = v["stream_token"].as_str().unwrap().to_string();
+
+        // HEAD with a range: same status and headers as GET,
+        // body held back only at the wire.
+        let mut req = get_blob_with_token(&blob_hex, &token, Some("bytes=10-19"));
+        req.method = "HEAD".to_string();
+        let head = handle_request(&state, &req);
+        assert_eq!(head.status, 206);
+        assert_eq!(head.content_type.as_deref(), Some("video/mp4"));
+        assert_eq!(header_of(&head, "Content-Range"), "bytes 10-19/100");
+        assert_eq!(header_of(&head, "Accept-Ranges"), "bytes");
+        assert!(head.suppress_body);
+        let mut wire: Vec<u8> = Vec::new();
+        write_response(&mut wire, &head, true).unwrap();
+        let text = String::from_utf8_lossy(&wire).into_owned();
+        assert!(text.contains("Content-Length: 10\r\n"), "wire head: {text}");
+        assert!(text.ends_with("\r\n\r\n"), "no body bytes on the wire: {text:?}");
+
+        // HEAD without a range describes the full body.
+        let mut req = get_blob_with_token(&blob_hex, &token, None);
+        req.method = "HEAD".to_string();
+        let head = handle_request(&state, &req);
+        assert_eq!(head.status, 200);
+        let mut wire: Vec<u8> = Vec::new();
+        write_response(&mut wire, &head, true).unwrap();
+        let text = String::from_utf8_lossy(&wire).into_owned();
+        assert!(text.contains("Content-Length: 100\r\n"), "wire head: {text}");
+        assert!(text.ends_with("\r\n\r\n"), "no body bytes on the wire: {text:?}");
+
+        // A bad token is still refused, and other methods stay 405.
+        let mut req = get_blob_with_token(&blob_hex, &"00".repeat(32), None);
+        req.method = "HEAD".to_string();
+        assert_eq!(handle_request(&state, &req).status, 401);
+        let mut req = get_blob_with_token(&blob_hex, &token, None);
+        req.method = "POST".to_string();
+        assert_eq!(handle_request(&state, &req).status, 405);
         let _ = std::fs::remove_dir_all(&state.blob_dir);
     }
 
