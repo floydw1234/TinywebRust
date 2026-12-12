@@ -398,6 +398,14 @@ fn run() -> i32 {
 
     install_signal_handlers();
 
+    // Key-storage guard: refuse to run with a designated key
+    // directory repointed into the git-tracked tree. The write
+    // guard enforces the same rule on the node key write below.
+    if let Err(e) = tinyweb::keystore::validate_designated_keys_dir() {
+        eprintln!("error: {e}");
+        return 1;
+    }
+
     let keys_dir = home.join("state/keys");
     if let Err(e) = ensure_keys_dir(&keys_dir) {
         eprintln!("error: failed to create keys directory: {e}");

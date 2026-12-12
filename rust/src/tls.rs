@@ -34,9 +34,21 @@ impl NodeTlsIdentity {
 /// Load existing TLS files or create a self-signed certificate on
 /// first run. The key file is written mode `600` on Unix.
 pub fn ensure_node_tls_identity(keys_dir: &Path) -> std::io::Result<NodeTlsIdentity> {
-    fs::create_dir_all(keys_dir)?;
     let cert_path = keys_dir.join(TLS_CERT_FILENAME);
     let key_path = keys_dir.join(TLS_KEY_FILENAME);
+    // Guard before touching the filesystem: when either file is
+    // missing a write will follow, so refuse a bad target before
+    // creating any directory at it. Existing files are read-only
+    // here and stay unaffected.
+    if !(cert_path.is_file() && key_path.is_file()) {
+        for path in [&cert_path, &key_path] {
+            crate::keystore::check_key_write_path(path).map_err(|e| {
+                eprintln!("tls: REFUSED TLS key write outside designated key directory: {e}");
+                std::io::Error::other(e.to_string())
+            })?;
+        }
+    }
+    fs::create_dir_all(keys_dir)?;
 
     let (cert_pem, key_pem) = if cert_path.is_file() && key_path.is_file() {
         (

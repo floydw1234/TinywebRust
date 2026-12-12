@@ -999,6 +999,16 @@ pub fn run() -> i32 {
 
     install_signal_handlers();
 
+    // Key-storage guard: refuse to run with a designated key
+    // directory repointed into the git-tracked tree (see
+    // keystore::validate_designated_keys_dir). The write guard
+    // enforces the same rule, but startup refuses before any
+    // state directory is created.
+    if let Err(e) = keystore::validate_designated_keys_dir() {
+        eprintln!("error: {e}");
+        return 1;
+    }
+
     // State paths + store (`initialize_storage`).
     if let Err(e) = ensure_state_directories() {
         eprintln!("error: failed to create state directories: {e}");

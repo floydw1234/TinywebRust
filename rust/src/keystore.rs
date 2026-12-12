@@ -180,9 +180,12 @@ pub(crate) fn fill_random(buf: &mut [u8]) -> Result<()> {
 // follows the history-rewrite incident (`state/keys/*.key` was
 // committed in the prototype era and the history had to be rewritten).
 // Every key write in this crate goes through [`write_key_bytes`],
-// which refuses loudly (log + error, never silent) any path outside
-// the designated key directory or the system temp directory (the
-// only place tests/fixtures may write keys).
+// which refuses loudly (log + error, never silent) any path whose
+// canonical form lies outside the canonical designated key
+// directory or the canonical system temp directory (the only place
+// tests/fixtures may write keys), and refuses a designated
+// directory that itself resolves inside the git-tracked tree
+// without gitignore coverage.
 
 /// Environment variable that overrides the designated key directory.
 pub const KEYS_DIR_ENV: &str = "TINYWEB_KEYS_DIR";
@@ -198,11 +201,44 @@ pub fn designated_keys_dir() -> PathBuf {
     }
 }
 
+/// Canonical form of `path` with symlinks resolved for the part
+/// that already exists: the deepest existing ancestor is
+/// canonicalized and the not-yet-existing tail is re-appended, so a
+/// file that will be created inside an existing symlinked directory
+/// is judged by where it will really land. Falls back to the
+/// lexically normalized absolute form when nothing can be
+/// canonicalized. This is still a check-then-write policy check,
+/// not a race-proof filesystem jail.
+fn canonical_lenient(path: &Path) -> PathBuf {
+    let absolute = normalized_absolute(path);
+    let mut tail: Vec<std::ffi::OsString> = Vec::new();
+    let mut cursor = absolute.clone();
+    loop {
+        if std::fs::symlink_metadata(&cursor).is_ok() {
+            match std::fs::canonicalize(&cursor) {
+                Ok(mut canon) => {
+                    for part in tail.iter().rev() {
+                        canon.push(part);
+                    }
+                    return canon;
+                }
+                Err(_) => return absolute,
+            }
+        }
+        match (cursor.file_name(), cursor.parent()) {
+            (Some(name), Some(parent)) => {
+                tail.push(name.to_os_string());
+                cursor = parent.to_path_buf();
+            }
+            _ => return absolute,
+        }
+    }
+}
+
 /// Lexically normalized absolute form of `path`: relative paths are
 /// resolved against the current directory, and `.` / `..` components
 /// are folded without touching the filesystem (the file need not
-/// exist yet). Symlinks are not resolved; the guard is a path-policy
-/// check, not a race-proof filesystem jail.
+/// exist yet).
 fn normalized_absolute(path: &Path) -> PathBuf {
     use std::path::Component;
     let absolute = if path.is_absolute() {
@@ -236,41 +272,197 @@ fn is_within(path: &Path, dir: &Path) -> bool {
     true
 }
 
-/// True when `path` may hold key material: inside the designated
-/// key directory ([`designated_keys_dir`]) or inside the system
-/// temp directory (`std::env::temp_dir()`, where tests write keys).
-pub fn key_write_path_allowed(path: &Path) -> bool {
-    let target = normalized_absolute(path);
-    let designated = normalized_absolute(&designated_keys_dir());
-    if is_within(&target, &designated) {
-        return true;
+/// Git worktree top level containing `anchor`, or `None` when the
+/// path is not inside a git worktree or `git` cannot be run. Key
+/// writes happen at startup on machines that may have no checkout
+/// at all, so an undetectable worktree means "not tracked
+/// territory" here; the refusal below only fires on positive
+/// evidence that the directory is tracked and not ignored.
+fn git_toplevel(anchor: &Path) -> Option<PathBuf> {
+    let mut dir = normalized_absolute(anchor);
+    while std::fs::symlink_metadata(&dir).is_err() {
+        if !dir.pop() {
+            return None;
+        }
     }
-    let temp_root = normalized_absolute(&std::env::temp_dir());
-    is_within(&target, &temp_root)
+    let output = std::process::Command::new("git")
+        .arg("-C")
+        .arg(&dir)
+        .args(["rev-parse", "--show-toplevel"])
+        .output()
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let text = String::from_utf8(output.stdout).ok()?;
+    let top = text.trim();
+    if top.is_empty() {
+        return None;
+    }
+    Some(canonical_lenient(Path::new(top)))
 }
 
-/// Refuse `path` as a key-file target when it lies outside the
-/// designated key directory and the temp directory. Refusal is
-/// loud by construction: a log line is printed and an error is
-/// returned; the write never happens silently.
-pub fn check_key_write_path(path: &Path) -> Result<()> {
-    if key_write_path_allowed(path) {
+/// Whether `probe_rel` (relative to the worktree top level) is
+/// git-ignored, via `git check-ignore`. `None` when git gives no
+/// usable answer.
+fn git_path_ignored(toplevel: &Path, probe_rel: &Path) -> Option<bool> {
+    let status = std::process::Command::new("git")
+        .arg("-C")
+        .arg(toplevel)
+        .arg("check-ignore")
+        .arg("-q")
+        .arg("--")
+        .arg(probe_rel)
+        .status()
+        .ok()?;
+    match status.code() {
+        Some(0) => Some(true),
+        Some(1) => Some(false),
+        _ => None,
+    }
+}
+
+/// Validate one candidate key directory: refuse when its canonical
+/// form resolves inside a git worktree without being git-ignored,
+/// because keys written there would sit in tracked territory. The
+/// ignore probe uses a `.pem` filename on purpose: the long-standing
+/// `*.key` rule matches key files in any directory, so probing with
+/// a `.key` name would call even a source directory "ignored"; a
+/// directory only counts as safe when key material of any kind,
+/// including the TLS `.pem` files, is ignored inside it.
+fn validate_keys_dir(dir: &Path) -> Result<()> {
+    let canonical = canonical_lenient(dir);
+    let Some(toplevel) = git_toplevel(&canonical) else {
+        return Ok(());
+    };
+    if !is_within(&canonical, &toplevel) {
         return Ok(());
     }
+    let relative = canonical.strip_prefix(&toplevel).unwrap_or(Path::new(""));
+    let probe = relative.join("keystore-guard-probe.pem");
+    match git_path_ignored(&toplevel, &probe) {
+        Some(true) => Ok(()),
+        Some(false) => {
+            eprintln!(
+                "keystore: REFUSED designated key directory inside the \
+                 git-tracked tree without gitignore coverage: dir={} \
+                 canonical={} worktree={} (point {} at a git-ignored \
+                 directory such as state/keys, or outside the worktree)",
+                dir.display(),
+                canonical.display(),
+                toplevel.display(),
+                KEYS_DIR_ENV
+            );
+            Err(invalid(&format!(
+                "refused designated key directory inside git-tracked tree \
+                 without gitignore coverage: {} (canonical: {}; worktree: {})",
+                dir.display(),
+                canonical.display(),
+                toplevel.display()
+            )))
+        }
+        None => {
+            eprintln!(
+                "keystore: REFUSED designated key directory whose \
+                 gitignore coverage could not be verified: dir={} \
+                 canonical={} worktree={}",
+                dir.display(),
+                canonical.display(),
+                toplevel.display()
+            );
+            Err(invalid(&format!(
+                "refused designated key directory with unverifiable \
+                 gitignore coverage: {} (canonical: {}; worktree: {})",
+                dir.display(),
+                canonical.display(),
+                toplevel.display()
+            )))
+        }
+    }
+}
+
+/// Validate the configured designated key directory
+/// ([`designated_keys_dir`]): canonicalize it and refuse when it
+/// resolves inside the git-tracked tree without gitignore coverage.
+/// Callers that must not run with a repointed key directory call
+/// this at startup; the write guard calls it as well, so a bad
+/// setting is refused even without a startup check.
+pub fn validate_designated_keys_dir() -> Result<()> {
+    validate_keys_dir(&designated_keys_dir())
+}
+
+/// Why `path` may not hold key material, or `None` when it may.
+/// A target is judged against the root it lexically claims: the
+/// canonical (symlink-resolved) target must stay inside the
+/// canonical form of that same root, so a symlink planted inside
+/// the designated directory (or the temp directory) cannot carry a
+/// write into the tracked tree or anywhere else outside the root.
+fn key_write_refusal(path: &Path) -> Option<String> {
+    let target = normalized_absolute(path);
     let designated = designated_keys_dir();
-    eprintln!(
-        "keystore: REFUSED key write outside designated key directory: \
-         path={} designated={} (keys must be written only inside the \
-         gitignored key directory; tests may use the temp directory)",
-        path.display(),
-        designated.display()
-    );
-    Err(invalid(&format!(
+    let designated_lexical = normalized_absolute(&designated);
+    if is_within(&target, &designated_lexical) {
+        if let Err(e) = validate_keys_dir(&designated) {
+            return Some(e.to_string());
+        }
+        let canonical_target = canonical_lenient(path);
+        let canonical_designated = canonical_lenient(&designated);
+        if !is_within(&canonical_target, &canonical_designated) {
+            return Some(format!(
+                "refused key write whose canonical path escapes the \
+                 designated key directory: path={} canonical={} \
+                 designated={} canonical_designated={}",
+                path.display(),
+                canonical_target.display(),
+                designated.display(),
+                canonical_designated.display()
+            ));
+        }
+        return None;
+    }
+    let temp_lexical = normalized_absolute(&std::env::temp_dir());
+    if is_within(&target, &temp_lexical) {
+        let canonical_target = canonical_lenient(path);
+        let canonical_temp = canonical_lenient(&std::env::temp_dir());
+        if !is_within(&canonical_target, &canonical_temp) {
+            return Some(format!(
+                "refused key write whose canonical path escapes the \
+                 temp directory: path={} canonical={} temp={}",
+                path.display(),
+                canonical_target.display(),
+                canonical_temp.display()
+            ));
+        }
+        return None;
+    }
+    Some(format!(
         "refused key write outside designated key directory: {} \
          (designated: {}; temp dir is allowed for tests)",
         path.display(),
         designated.display()
-    )))
+    ))
+}
+
+/// True when `path` may hold key material: canonically inside the
+/// designated key directory ([`designated_keys_dir`], itself
+/// validated against the tracked tree) or canonically inside the
+/// system temp directory (`std::env::temp_dir()`, where tests
+/// write keys).
+pub fn key_write_path_allowed(path: &Path) -> bool {
+    key_write_refusal(path).is_none()
+}
+
+/// Refuse `path` as a key-file target when the guard does not allow
+/// it. Refusal is loud by construction: a log line is printed and
+/// an error is returned; the write never happens silently.
+pub fn check_key_write_path(path: &Path) -> Result<()> {
+    match key_write_refusal(path) {
+        None => Ok(()),
+        Some(reason) => {
+            eprintln!("keystore: REFUSED {reason}");
+            Err(invalid(&reason))
+        }
+    }
 }
 
 /// The one API every key write goes through. Writes `bytes` to
@@ -689,6 +881,17 @@ fn set_permissions_0600(_path: &Path) -> std::io::Result<()> {
 /// across restarts because the file is reused. Never logs secret key
 /// material; failures are logged with their reason and returned.
 pub fn ensure_reader_keypair(keys_dir: &Path) -> Result<Keystore> {
+    let path = reader_key_path(keys_dir);
+    // Guard before touching the filesystem: when no key file exists
+    // yet a write will follow, so refuse a bad target before
+    // creating any directory at it. An existing file is read-only
+    // here and stays unaffected.
+    if !path.is_file() {
+        if let Err(e) = check_key_write_path(&path) {
+            eprintln!("keystore reader: {e}");
+            return Err(e);
+        }
+    }
     if let Err(e) = std::fs::create_dir_all(keys_dir) {
         eprintln!(
             "keystore reader: failed to create keys directory {}: {e}",
@@ -696,7 +899,6 @@ pub fn ensure_reader_keypair(keys_dir: &Path) -> Result<Keystore> {
         );
         return Err(Error::Io(e));
     }
-    let path = reader_key_path(keys_dir);
     if path.is_file() {
         let bytes = match std::fs::read(&path) {
             Ok(b) => b,
@@ -1510,8 +1712,71 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    // The designated-dir setting is process-global, so every test
+    // that reads or writes it holds this lock for its whole run.
+    static KEYS_DIR_ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    fn lock_keys_dir_env() -> std::sync::MutexGuard<'static, ()> {
+        KEYS_DIR_ENV_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    /// Sets (or clears) `TINYWEB_KEYS_DIR` while holding the env
+    /// lock; restores the previous value on drop.
+    struct KeysDirEnvGuard {
+        _lock: std::sync::MutexGuard<'static, ()>,
+        previous: Option<String>,
+    }
+
+    impl KeysDirEnvGuard {
+        fn set(dir: &Path) -> Self {
+            let lock = lock_keys_dir_env();
+            let previous = std::env::var(KEYS_DIR_ENV).ok();
+            std::env::set_var(KEYS_DIR_ENV, dir.as_os_str());
+            Self {
+                _lock: lock,
+                previous,
+            }
+        }
+
+        fn unset() -> Self {
+            let lock = lock_keys_dir_env();
+            let previous = std::env::var(KEYS_DIR_ENV).ok();
+            std::env::remove_var(KEYS_DIR_ENV);
+            Self {
+                _lock: lock,
+                previous,
+            }
+        }
+    }
+
+    impl Drop for KeysDirEnvGuard {
+        fn drop(&mut self) {
+            match &self.previous {
+                Some(value) => std::env::set_var(KEYS_DIR_ENV, value),
+                None => std::env::remove_var(KEYS_DIR_ENV),
+            }
+        }
+    }
+
+    fn git_init(dir: &Path) {
+        let output = std::process::Command::new("git")
+            .arg("init")
+            .arg("-q")
+            .arg(dir)
+            .output()
+            .expect("run git init");
+        assert!(
+            output.status.success(),
+            "git init failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+
     #[test]
     fn guard_refuses_key_write_to_source_tree_path() {
+        let _env_lock = lock_keys_dir_env();
         // (a) A key write aimed at the source tree is refused and
         // creates nothing. The manifest dir is the crate root,
         // which is never the designated key dir or the temp dir.
@@ -1533,6 +1798,7 @@ mod tests {
 
     #[test]
     fn guard_allows_designated_and_temp_and_round_trips() {
+        let _env_lock = lock_keys_dir_env();
         // (b) A normal key write through the guarded API lands
         // where asked (here the temp dir, where tests must write)
         // and round-trips under its passphrase.
@@ -1564,6 +1830,7 @@ mod tests {
 
     #[test]
     fn guard_designated_dir_is_state_keys_by_default() {
+        let _env = KeysDirEnvGuard::unset();
         // The default designated dir is the gitignored runtime
         // dir; an explicit source-tree sibling is not within it.
         let default_dir = designated_keys_dir();
@@ -1574,5 +1841,135 @@ mod tests {
         );
         let inside = designated_keys_dir().join("node_private.key");
         assert!(key_write_path_allowed(&inside));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn guard_refuses_symlink_escape_from_designated_dir() {
+        // Regression (review symlink bypass): a symlink planted
+        // inside the designated key directory and pointing into a
+        // tracked-tree stand-in must not carry a key write out.
+        // Before the canonical check this write was allowed and
+        // the key landed in the tree.
+        let base = std::env::temp_dir().join(format!(
+            "tinyweb-keystore-test-{}-guard-symlink",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&base);
+        let designated = base.join("keys");
+        let tree_src = base.join("tree").join("src");
+        std::fs::create_dir_all(&designated).expect("mkdir designated");
+        std::fs::create_dir_all(&tree_src).expect("mkdir tree");
+        std::os::unix::fs::symlink(&tree_src, designated.join("evil"))
+            .expect("plant symlink");
+        let _env = KeysDirEnvGuard::set(&designated);
+
+        let escaped = designated.join("evil").join("probe.key");
+        let landed = tree_src.join("probe.key");
+        assert!(!landed.exists());
+        assert!(
+            matches!(
+                check_key_write_path(&escaped),
+                Err(Error::InvalidArgument(_))
+            ),
+            "symlink-escaped write must be refused"
+        );
+        assert!(!key_write_path_allowed(&escaped));
+        let result = write_key_bytes(&escaped, &[9u8; 64]);
+        assert!(
+            matches!(result, Err(Error::InvalidArgument(_))),
+            "symlink-escaped write must be refused, got {result:?}"
+        );
+        assert!(!landed.exists(), "refused write must land nothing in the tree");
+
+        // A plain write directly inside the designated dir still works.
+        let good = designated.join("good.key");
+        write_key_bytes(&good, &[9u8; 64]).expect("designated write");
+        assert_eq!(std::fs::read(&good).expect("read good"), [9u8; 64]);
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn guard_refuses_symlink_escape_from_temp_dir() {
+        // Same escape through the temp allowance: a symlink in the
+        // temp dir pointing at the crate source tree must not let a
+        // key write land in the tree.
+        let _env_lock = lock_keys_dir_env();
+        let base = std::env::temp_dir().join(format!(
+            "tinyweb-keystore-test-{}-guard-temp-symlink",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).expect("mkdir base");
+        let source_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("src");
+        std::os::unix::fs::symlink(&source_dir, base.join("evil"))
+            .expect("plant symlink");
+        let landed = source_dir.join("guard-temp-symlink-probe.key");
+        assert!(!landed.exists());
+        let escaped = base.join("evil").join("guard-temp-symlink-probe.key");
+        let result = write_key_bytes(&escaped, &[9u8; 64]);
+        assert!(
+            matches!(result, Err(Error::InvalidArgument(_))),
+            "temp symlink-escaped write must be refused, got {result:?}"
+        );
+        assert!(!landed.exists(), "refused write must land nothing in the tree");
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn guard_refuses_repointed_keys_dir_inside_tracked_tree() {
+        // Regression (review repointing bypass): pointing
+        // TINYWEB_KEYS_DIR at a tracked, non-ignored directory made
+        // that directory "designated", so writes there were
+        // allowed. The fake worktree even carries the historical
+        // `*.key` rule, which must not rescue the source dir: only
+        // genuine directory-level gitignore coverage counts.
+        let base = std::env::temp_dir().join(format!(
+            "tinyweb-keystore-test-{}-guard-repoint",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&base);
+        let repo = base.join("repo");
+        std::fs::create_dir_all(repo.join("src")).expect("mkdir src");
+        std::fs::create_dir_all(repo.join("state").join("keys")).expect("mkdir keys");
+        git_init(&repo);
+        std::fs::write(repo.join(".gitignore"), "*.key\nstate/keys/\n")
+            .expect("write gitignore");
+
+        // Repointed at the tracked source dir: refused everywhere.
+        {
+            let _env = KeysDirEnvGuard::set(&repo.join("src"));
+            assert!(
+                matches!(
+                    validate_designated_keys_dir(),
+                    Err(Error::InvalidArgument(_))
+                ),
+                "repointed tracked dir must fail validation"
+            );
+            let target = repo.join("src").join("probe.key");
+            assert!(!target.exists());
+            assert!(!key_write_path_allowed(&target));
+            let result = write_key_bytes(&target, &[9u8; 64]);
+            assert!(
+                matches!(result, Err(Error::InvalidArgument(_))),
+                "write into repointed tracked dir must be refused, got {result:?}"
+            );
+            assert!(!target.exists(), "refused write must create nothing");
+        }
+
+        // Repointed at the git-ignored key dir: allowed, and the
+        // write really lands there.
+        {
+            let _env = KeysDirEnvGuard::set(&repo.join("state").join("keys"));
+            validate_designated_keys_dir().expect("ignored dir must validate");
+            let target = repo.join("state").join("keys").join("probe.key");
+            assert!(key_write_path_allowed(&target));
+            write_key_bytes(&target, &[9u8; 64]).expect("ignored-dir write");
+            assert_eq!(std::fs::read(&target).expect("read probe"), [9u8; 64]);
+        }
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 }
