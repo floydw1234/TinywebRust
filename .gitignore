@@ -7,6 +7,9 @@ CMakeCache.txt
 node_key.bin
 *.bin
 *.key
+# Key material: never in the source tree (see briefs/BRIEF-key-storage-guard.md)
+**/state/keys/
+**/state/keys_backup/
 *.dat
 *.db
 blockchain.json
