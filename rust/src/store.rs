@@ -1369,11 +1369,76 @@ pub struct NeighborhoodMember {
     pub household_founder_pubkey: [u8; PUBKEY_SIZE],
     pub household_name: String,
     pub neighborhood_founder_pubkey: [u8; PUBKEY_SIZE],
+    /// `pending`, `active`, `removed` (by the neighborhood
+    /// founder), or `withdrawn` (by the household founder).
     pub status: String,
     pub admitted_at: u64,
     pub admit_signature: Vec<u8>,
     pub accepted_at: Option<u64>,
     pub accept_signature: Vec<u8>,
+    /// Tombstone time for `removed`/`withdrawn` rows.
+    pub removed_at: Option<u64>,
+    /// Neighborhood-founder (removed) or household-founder
+    /// (withdrawn) signature over the matching digest.
+    pub removed_signature: Vec<u8>,
+}
+
+/// Signed clan-config of a founded neighborhood (founding flow):
+/// written once by the neighborhood founder at
+/// `POST /neighborhood/found`, carried by roster sync. Persisted
+/// as JSON under `household_config` key `clan_config`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ClanConfig {
+    pub neighborhood_name: String,
+    pub neighborhood_founder_pubkey: [u8; PUBKEY_SIZE],
+    /// Founding household id (founding founder member pubkey hex).
+    pub household_id: String,
+    pub founding_household_name: String,
+    pub founded_at: u64,
+    /// Neighborhood founder member signature over
+    /// `identity::clan_founding_digest` (hex at the JSON layer).
+    pub signature: Vec<u8>,
+}
+
+/// One durable Front Door founding invitation (founding flow):
+/// a row on the issuing founder's box (`outgoing`) or on the
+/// invited founder's box (`incoming`). Reuses the remote-intro
+/// word-key machinery: only `verifier_hash` of the word key is
+/// stored, never the words.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FoundingInvite {
+    pub invite_id: String,
+    /// `outgoing` or `incoming`.
+    pub direction: String,
+    pub neighborhood_name: String,
+    /// Hood dataset name on both boxes (e.g. `hood`).
+    pub neighborhood_dataset: String,
+    pub neighborhood_founder_pubkey: [u8; PUBKEY_SIZE],
+    pub neighborhood_household_id: String,
+    pub founding_box_url: String,
+    pub founding_tls_cert_sha256: Option<String>,
+    /// Invited household founder, when known (box-URL delivery
+    /// learns it from the target's `GET /datasets`).
+    pub invited_household_founder_pubkey: Option<[u8; PUBKEY_SIZE]>,
+    pub invited_household_name: String,
+    /// JSON array snapshot of member families shown in the
+    /// pending-join view: `[{"household_founder_pubkey": hex,
+    /// "household_name": str}]`.
+    pub member_families_json: String,
+    pub target_box_url: String,
+    /// `direct` (box-to-box delivered) or `words` (link + 3 words).
+    pub transport: String,
+    /// `pending`, `delivered`, `accepted`, `declined`, `burned`,
+    /// `expired`, or `cancelled`.
+    pub status: String,
+    pub verifier_hash: [u8; 32],
+    pub sealed_payload: String,
+    pub failed_attempts: u32,
+    /// Issuer member signature over `identity::remote_invite_digest`.
+    pub signature: Vec<u8>,
+    pub created_at: u64,
+    pub expires_at: u64,
+    pub resolved_at: Option<u64>,
 }
 
 /// One founder-signed remote enrollment invite (remote-intro,
@@ -1731,7 +1796,10 @@ const ADD_PAIRING_REMOTE_INVITE_ID: &str =
 const ADD_USERS_REMOTE_ADDED: &str =
     "ALTER TABLE users ADD COLUMN remote_added INTEGER NOT NULL DEFAULT 0;";
 const ADD_USERS_REMOTE_CLEARED_AT: &str = "ALTER TABLE users ADD COLUMN remote_cleared_at INTEGER;";
-const CREATE_NEIGHBORHOOD_MEMBERS: &str = "CREATE TABLE IF NOT EXISTS neighborhood_members ( household_founder_pubkey BLOB PRIMARY KEY, household_name TEXT NOT NULL DEFAULT '', neighborhood_founder_pubkey BLOB NOT NULL, status TEXT NOT NULL DEFAULT 'pending', admitted_at INTEGER NOT NULL DEFAULT 0, admit_signature BLOB NOT NULL DEFAULT X'', accepted_at INTEGER, accept_signature BLOB NOT NULL DEFAULT X'');";
+const CREATE_NEIGHBORHOOD_MEMBERS: &str = "CREATE TABLE IF NOT EXISTS neighborhood_members ( household_founder_pubkey BLOB PRIMARY KEY, household_name TEXT NOT NULL DEFAULT '', neighborhood_founder_pubkey BLOB NOT NULL, status TEXT NOT NULL DEFAULT 'pending', admitted_at INTEGER NOT NULL DEFAULT 0, admit_signature BLOB NOT NULL DEFAULT X'', accepted_at INTEGER, accept_signature BLOB NOT NULL DEFAULT X'', removed_at INTEGER, removed_signature BLOB NOT NULL DEFAULT X'');";
+const ADD_NBH_REMOVED_AT: &str = "ALTER TABLE neighborhood_members ADD COLUMN removed_at INTEGER;";
+const ADD_NBH_REMOVED_SIG: &str = "ALTER TABLE neighborhood_members ADD COLUMN removed_signature BLOB NOT NULL DEFAULT X'';";
+const CREATE_FRONTDOOR_INVITES: &str = "CREATE TABLE IF NOT EXISTS frontdoor_invites ( invite_id TEXT PRIMARY KEY, direction TEXT NOT NULL DEFAULT 'incoming', neighborhood_name TEXT NOT NULL DEFAULT '', neighborhood_dataset TEXT NOT NULL DEFAULT '', neighborhood_founder_pubkey BLOB NOT NULL, neighborhood_household_id TEXT NOT NULL DEFAULT '', founding_box_url TEXT NOT NULL DEFAULT '', founding_tls_cert_sha256 TEXT, invited_household_founder_pubkey BLOB, invited_household_name TEXT NOT NULL DEFAULT '', member_families_json TEXT NOT NULL DEFAULT '[]', target_box_url TEXT NOT NULL DEFAULT '', transport TEXT NOT NULL DEFAULT 'words', status TEXT NOT NULL DEFAULT 'pending', verifier_hash BLOB NOT NULL, sealed_payload TEXT NOT NULL DEFAULT '', failed_attempts INTEGER NOT NULL DEFAULT 0, signature BLOB NOT NULL DEFAULT X'', created_at INTEGER NOT NULL DEFAULT 0, expires_at INTEGER NOT NULL DEFAULT 0, resolved_at INTEGER);";
 const CREATE_STREAM_TOKENS: &str = "CREATE TABLE IF NOT EXISTS stream_tokens ( token_hash BLOB PRIMARY KEY, member_pubkey BLOB NOT NULL, blob_id BLOB NOT NULL, created_at INTEGER NOT NULL, expires_at INTEGER NOT NULL);";
 const CREATE_PUSH_TOKENS: &str = "CREATE TABLE IF NOT EXISTS push_tokens ( member_pubkey BLOB NOT NULL, device_pubkey BLOB NOT NULL, platform TEXT NOT NULL, token TEXT NOT NULL, environment TEXT NOT NULL DEFAULT 'sandbox', updated_at INTEGER NOT NULL DEFAULT 0, PRIMARY KEY (device_pubkey, platform));";
 const CREATE_CALL_STATS: &str = "CREATE TABLE IF NOT EXISTS call_stats ( id INTEGER PRIMARY KEY AUTOINCREMENT, call_id TEXT NOT NULL, role TEXT NOT NULL, duration_seconds REAL NOT NULL, path TEXT NOT NULL, packets_lost_pct REAL NOT NULL, jitter_ms REAL NOT NULL, rtt_ms REAL NOT NULL, ended_reason TEXT NOT NULL DEFAULT '', member_pubkey BLOB NOT NULL, device_pubkey BLOB NOT NULL, received_at INTEGER NOT NULL DEFAULT 0);";
@@ -4048,6 +4116,13 @@ impl Store {
 
     pub fn neighborhood_members_init(&self) -> Result<()> {
         self.conn.execute_batch(CREATE_NEIGHBORHOOD_MEMBERS)?;
+        for ddl in [ADD_NBH_REMOVED_AT, ADD_NBH_REMOVED_SIG] {
+            match self.conn.execute_batch(ddl) {
+                Ok(()) => {}
+                Err(e) if e.to_string().contains("duplicate column name") => {}
+                Err(e) => return Err(e.into()),
+            }
+        }
         Ok(())
     }
 
@@ -4063,7 +4138,7 @@ impl Store {
     ) -> Result<()> {
         self.neighborhood_members_init()?;
         self.conn.execute(
-            "INSERT INTO neighborhood_members (household_founder_pubkey, household_name, neighborhood_founder_pubkey, status, admitted_at, admit_signature) VALUES (?, ?, ?, 'pending', ?, ?) ON CONFLICT(household_founder_pubkey) DO UPDATE SET household_name=excluded.household_name, neighborhood_founder_pubkey=excluded.neighborhood_founder_pubkey, admitted_at=excluded.admitted_at, admit_signature=excluded.admit_signature WHERE neighborhood_members.status != 'active'",
+            "INSERT INTO neighborhood_members (household_founder_pubkey, household_name, neighborhood_founder_pubkey, status, admitted_at, admit_signature) VALUES (?, ?, ?, 'pending', ?, ?) ON CONFLICT(household_founder_pubkey) DO UPDATE SET household_name=excluded.household_name, neighborhood_founder_pubkey=excluded.neighborhood_founder_pubkey, status='pending', admitted_at=excluded.admitted_at, admit_signature=excluded.admit_signature, accepted_at=NULL, accept_signature=X'', removed_at=NULL, removed_signature=X'' WHERE neighborhood_members.status != 'active'",
             params![&household_founder[..], household_name, &neighborhood_founder[..], admitted_at as i64, admit_signature],
         )?;
         Ok(())
@@ -4079,28 +4154,100 @@ impl Store {
     ) -> Result<bool> {
         self.neighborhood_members_init()?;
         let changed = self.conn.execute(
-            "UPDATE neighborhood_members SET status='active', accepted_at=?, accept_signature=? WHERE household_founder_pubkey=? AND status='pending'",
+            "UPDATE neighborhood_members SET status='active', accepted_at=?, accept_signature=?, removed_at=NULL, removed_signature=X'' WHERE household_founder_pubkey=? AND status='pending'",
             params![accepted_at as i64, accept_signature, &household_founder[..]],
         )?;
         Ok(changed > 0)
     }
 
-    /// Merge one replicated member row: active beats pending,
-    /// otherwise the newest admission wins. Used by roster sync.
+    /// Merge one replicated member row: a tombstone
+    /// (`removed`/`withdrawn`) at or after the local row's
+    /// timestamps wins; otherwise active beats pending and the
+    /// newest admission wins. Used by roster sync.
     pub fn neighborhood_member_merge(&self, m: &NeighborhoodMember) -> Result<()> {
         self.neighborhood_members_init()?;
         if let Some(local) = self.neighborhood_member_get(&m.household_founder_pubkey)? {
-            if local.status == "active" {
-                return Ok(());
-            }
-            if m.status != "active" && m.admitted_at <= local.admitted_at {
-                return Ok(());
+            let incoming_tombstone = m.status == "removed" || m.status == "withdrawn";
+            let local_tombstone = local.status == "removed" || local.status == "withdrawn";
+            if incoming_tombstone {
+                let incoming_at = m.removed_at.unwrap_or(0);
+                let local_at = local
+                    .removed_at
+                    .unwrap_or(local.accepted_at.unwrap_or(local.admitted_at));
+                if local_tombstone && incoming_at < local_at {
+                    return Ok(());
+                }
+                if !local_tombstone && incoming_at < local.admitted_at {
+                    return Ok(());
+                }
+            } else if local_tombstone {
+                // A stale non-tombstone never resurrects a removed
+                // household; compare against the incoming row's
+                // buy-in time (accept when present, else admit).
+                let incoming_ts = m.accepted_at.unwrap_or(m.admitted_at);
+                if incoming_ts <= local.removed_at.unwrap_or(0) {
+                    return Ok(());
+                }
+            } else {
+                if local.status == "active" && m.status != "active" {
+                    return Ok(());
+                }
+                if m.status != "active" && m.admitted_at <= local.admitted_at {
+                    return Ok(());
+                }
             }
         }
         self.conn.execute(
-            "INSERT OR REPLACE INTO neighborhood_members (household_founder_pubkey, household_name, neighborhood_founder_pubkey, status, admitted_at, admit_signature, accepted_at, accept_signature) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
-            params![&m.household_founder_pubkey[..], m.household_name, &m.neighborhood_founder_pubkey[..], m.status, m.admitted_at as i64, &m.admit_signature[..], m.accepted_at.map(|v| v as i64), &m.accept_signature[..]],
+            "INSERT OR REPLACE INTO neighborhood_members (household_founder_pubkey, household_name, neighborhood_founder_pubkey, status, admitted_at, admit_signature, accepted_at, accept_signature, removed_at, removed_signature) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            params![&m.household_founder_pubkey[..], m.household_name, &m.neighborhood_founder_pubkey[..], m.status, m.admitted_at as i64, &m.admit_signature[..], m.accepted_at.map(|v| v as i64), &m.accept_signature[..], m.removed_at.map(|v| v as i64), &m.removed_signature[..]],
         )?;
+        Ok(())
+    }
+
+    /// Tombstone a member row (`removed` by the neighborhood
+    /// founder or `withdrawn` by the household founder).
+    /// Returns `false` when no live (pending/active) row exists.
+    pub fn neighborhood_member_remove(
+        &self,
+        household_founder: &[u8; PUBKEY_SIZE],
+        status: &str,
+        removed_at: u64,
+        removed_signature: &[u8],
+    ) -> Result<bool> {
+        self.neighborhood_members_init()?;
+        let changed = self.conn.execute(
+            "UPDATE neighborhood_members SET status=?, removed_at=?, removed_signature=? WHERE household_founder_pubkey=? AND status IN ('pending','active')",
+            params![status, removed_at as i64, removed_signature, &household_founder[..]],
+        )?;
+        Ok(changed > 0)
+    }
+
+    /// Delete a still-`pending` admission (decline cleanup:
+    /// a declined family leaves nothing in the clan).
+    /// Returns whether a row was deleted.
+    pub fn neighborhood_member_delete_pending(
+        &self,
+        household_founder: &[u8; PUBKEY_SIZE],
+    ) -> Result<bool> {
+        self.neighborhood_members_init()?;
+        let changed = self.conn.execute(
+            "DELETE FROM neighborhood_members WHERE household_founder_pubkey=? AND status='pending'",
+            params![&household_founder[..]],
+        )?;
+        Ok(changed > 0)
+    }
+
+    /// Drop every hood mesh peer (pairing trust + gossip row).
+    /// Used when this box's household is removed/withdrawn from
+    /// the neighborhood so replication stops.
+    pub fn neighborhood_drop_mesh_peers(&self) -> Result<()> {
+        let peers = self.gossip_peers_fetch_all()?;
+        for peer in peers {
+            if peer.node_pubkey.iter().any(|b| *b != 0) {
+                let _ = self.node_trust_remove(&peer.node_pubkey);
+            }
+            let _ = self.gossip_peers_remove(&peer.hostname);
+        }
         Ok(())
     }
 
@@ -4110,7 +4257,7 @@ impl Store {
     ) -> Result<Option<NeighborhoodMember>> {
         self.neighborhood_members_init()?;
         let mut stmt = self.conn.prepare(
-            "SELECT household_founder_pubkey, household_name, neighborhood_founder_pubkey, status, admitted_at, admit_signature, accepted_at, accept_signature FROM neighborhood_members WHERE household_founder_pubkey = ?",
+            "SELECT household_founder_pubkey, household_name, neighborhood_founder_pubkey, status, admitted_at, admit_signature, accepted_at, accept_signature, removed_at, removed_signature FROM neighborhood_members WHERE household_founder_pubkey = ?",
         )?;
         let mut rows = stmt.query(params![&household_founder[..]])?;
         match rows.next()? {
@@ -4122,7 +4269,7 @@ impl Store {
     pub fn neighborhood_members_list(&self) -> Result<Vec<NeighborhoodMember>> {
         self.neighborhood_members_init()?;
         let mut stmt = self.conn.prepare(
-            "SELECT household_founder_pubkey, household_name, neighborhood_founder_pubkey, status, admitted_at, admit_signature, accepted_at, accept_signature FROM neighborhood_members ORDER BY household_founder_pubkey ASC",
+            "SELECT household_founder_pubkey, household_name, neighborhood_founder_pubkey, status, admitted_at, admit_signature, accepted_at, accept_signature, removed_at, removed_signature FROM neighborhood_members ORDER BY household_founder_pubkey ASC",
         )?;
         let rows = stmt.query_map([], neighborhood_member_from_row)?;
         let mut out = Vec::new();
@@ -4130,6 +4277,131 @@ impl Store {
             out.push(row?);
         }
         Ok(out)
+    }
+
+    // -- clan config + Front Door founding invites ---------------
+
+    /// Raw clan-config JSON (`household_config` key
+    /// `clan_config` on the neighborhood dataset), if founded.
+    pub fn clan_config_raw_get(&self) -> Result<Option<String>> {
+        self.household_config_init()?;
+        let mut stmt = self
+            .conn
+            .prepare("SELECT value FROM household_config WHERE key = 'clan_config'")?;
+        let mut rows = stmt.query(params![])?;
+        match rows.next()? {
+            Some(row) => Ok(Some(row.get(0)?)),
+            None => Ok(None),
+        }
+    }
+
+    pub fn clan_config_raw_set(
+        &self,
+        raw_json: &str,
+        updated_by: &[u8; PUBKEY_SIZE],
+        now: u64,
+    ) -> Result<()> {
+        self.household_config_init()?;
+        self.conn.execute(
+            "INSERT INTO household_config (key, value, updated_by, updated_at) VALUES ('clan_config', ?, ?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_by = excluded.updated_by, updated_at = excluded.updated_at",
+            params![raw_json, &updated_by[..], now as i64],
+        )?;
+        Ok(())
+    }
+
+    pub fn frontdoor_invites_init(&self) -> Result<()> {
+        self.conn.execute_batch(CREATE_FRONTDOOR_INVITES)?;
+        Ok(())
+    }
+
+    pub fn founding_invite_create(&self, invite: &FoundingInvite) -> Result<()> {
+        self.frontdoor_invites_init()?;
+        self.conn.execute(
+            "INSERT INTO frontdoor_invites (invite_id, direction, neighborhood_name, neighborhood_dataset, neighborhood_founder_pubkey, neighborhood_household_id, founding_box_url, founding_tls_cert_sha256, invited_household_founder_pubkey, invited_household_name, member_families_json, target_box_url, transport, status, verifier_hash, sealed_payload, failed_attempts, signature, created_at, expires_at, resolved_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            params![invite.invite_id, invite.direction, invite.neighborhood_name, invite.neighborhood_dataset, &invite.neighborhood_founder_pubkey[..], invite.neighborhood_household_id, invite.founding_box_url, invite.founding_tls_cert_sha256, invite.invited_household_founder_pubkey.map(|k| k.to_vec()), invite.invited_household_name, invite.member_families_json, invite.target_box_url, invite.transport, invite.status, &invite.verifier_hash[..], invite.sealed_payload, invite.failed_attempts as i64, &invite.signature[..], invite.created_at as i64, invite.expires_at as i64, invite.resolved_at.map(|v| v as i64)],
+        )?;
+        Ok(())
+    }
+
+    pub fn founding_invite_get(&self, invite_id: &str) -> Result<Option<FoundingInvite>> {
+        self.frontdoor_invites_init()?;
+        let mut stmt = self.conn.prepare(
+            "SELECT * FROM frontdoor_invites WHERE invite_id = ?",
+        )?;
+        let mut rows = stmt.query(params![invite_id])?;
+        match rows.next()? {
+            Some(row) => Ok(Some(founding_invite_from_row(row)?)),
+            None => Ok(None),
+        }
+    }
+
+    pub fn founding_invites_list(&self) -> Result<Vec<FoundingInvite>> {
+        self.frontdoor_invites_init()?;
+        let mut stmt = self.conn.prepare(
+            "SELECT * FROM frontdoor_invites ORDER BY created_at ASC, invite_id ASC",
+        )?;
+        let rows = stmt.query_map([], founding_invite_from_row)?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row?);
+        }
+        Ok(out)
+    }
+
+    /// Move an invite to a new status. Only `pending`/`delivered`
+    /// rows move, unless `force` (expiry sweep of delivered rows).
+    pub fn founding_invite_set_status(
+        &self,
+        invite_id: &str,
+        status: &str,
+        resolved_at: Option<u64>,
+    ) -> Result<bool> {
+        self.frontdoor_invites_init()?;
+        let changed = self.conn.execute(
+            "UPDATE frontdoor_invites SET status=?, resolved_at=? WHERE invite_id=? AND status IN ('pending','delivered')",
+            params![status, resolved_at.map(|v| v as i64), invite_id],
+        )?;
+        Ok(changed > 0)
+    }
+
+    /// Record successful box-to-box delivery of an outgoing invite.
+    pub fn founding_invite_mark_delivered(&self, invite_id: &str) -> Result<bool> {
+        self.frontdoor_invites_init()?;
+        let changed = self.conn.execute(
+            "UPDATE frontdoor_invites SET transport='direct', status='delivered' WHERE invite_id=? AND status='pending'",
+            params![invite_id],
+        )?;
+        Ok(changed > 0)
+    }
+
+    /// Count one wrong-words redemption attempt; burns the
+    /// invite (status `burned`) at `max_failures`, mirroring
+    /// [`Store::remote_invite_record_failed_attempt`].
+    /// Returns `(failed_attempts, burned)`.
+    pub fn founding_invite_record_failed_attempt(
+        &self,
+        invite_id: &str,
+        max_failures: u32,
+    ) -> Result<(u32, bool)> {
+        self.frontdoor_invites_init()?;
+        self.conn.execute(
+            "UPDATE frontdoor_invites SET failed_attempts = failed_attempts + 1 WHERE invite_id = ? AND status IN ('pending','delivered')",
+            params![invite_id],
+        )?;
+        let count: i64 = self.conn.query_row(
+            "SELECT failed_attempts FROM frontdoor_invites WHERE invite_id = ?",
+            params![invite_id],
+            |row| row.get(0),
+        )?;
+        let count = count.max(0) as u32;
+        let burned = count >= max_failures;
+        if burned {
+            self.conn.execute(
+                "UPDATE frontdoor_invites SET status='burned' WHERE invite_id = ? AND status IN ('pending','delivered')",
+                params![invite_id],
+            )?;
+        }
+        Ok((count, burned))
     }
 
     /// Every user row for a roster snapshot export.
@@ -11297,6 +11569,7 @@ fn neighborhood_member_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Nei
     let household_blob: Vec<u8> = row.get(0)?;
     let neighborhood_blob: Vec<u8> = row.get(2)?;
     let accepted: Option<i64> = row.get(6)?;
+    let removed: Option<i64> = row.get(8)?;
     Ok(NeighborhoodMember {
         household_founder_pubkey: blob_to_array(&household_blob),
         household_name: row.get(1)?,
@@ -11306,6 +11579,39 @@ fn neighborhood_member_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Nei
         admit_signature: row.get(5)?,
         accepted_at: accepted.map(|v| v as u64),
         accept_signature: row.get(7)?,
+        removed_at: removed.map(|v| v as u64),
+        removed_signature: row.get(9)?,
+    })
+}
+
+fn founding_invite_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<FoundingInvite> {
+    let founder_blob: Vec<u8> = row.get("neighborhood_founder_pubkey")?;
+    let invited_blob: Option<Vec<u8>> = row.get("invited_household_founder_pubkey")?;
+    let verifier_blob: Vec<u8> = row.get("verifier_hash")?;
+    let resolved: Option<i64> = row.get("resolved_at")?;
+    Ok(FoundingInvite {
+        invite_id: row.get("invite_id")?,
+        direction: row.get("direction")?,
+        neighborhood_name: row.get("neighborhood_name")?,
+        neighborhood_dataset: row.get("neighborhood_dataset")?,
+        neighborhood_founder_pubkey: blob_to_array(&founder_blob),
+        neighborhood_household_id: row.get("neighborhood_household_id")?,
+        founding_box_url: row.get("founding_box_url")?,
+        founding_tls_cert_sha256: row.get("founding_tls_cert_sha256")?,
+        invited_household_founder_pubkey: invited_blob
+            .and_then(|b| <[u8; PUBKEY_SIZE]>::try_from(b.as_slice()).ok()),
+        invited_household_name: row.get("invited_household_name")?,
+        member_families_json: row.get("member_families_json")?,
+        target_box_url: row.get("target_box_url")?,
+        transport: row.get("transport")?,
+        status: row.get("status")?,
+        verifier_hash: <[u8; 32]>::try_from(verifier_blob.as_slice()).unwrap_or([0u8; 32]),
+        sealed_payload: row.get("sealed_payload")?,
+        failed_attempts: row.get::<_, i64>("failed_attempts")?.max(0) as u32,
+        signature: row.get("signature")?,
+        created_at: row.get::<_, i64>("created_at")? as u64,
+        expires_at: row.get::<_, i64>("expires_at")? as u64,
+        resolved_at: resolved.map(|v| v as u64),
     })
 }
 

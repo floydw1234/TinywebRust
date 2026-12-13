@@ -619,6 +619,158 @@ pub fn verify_neighborhood_accept(
     }
 }
 
+/// Domain separator for the clan-founding signing digest.
+pub const CLAN_FOUNDING_DOMAIN: &[u8] = b"TWCLANFOUND\0";
+/// Domain separator for the neighborhood-remove signing digest.
+pub const NEIGHBORHOOD_REMOVE_DOMAIN: &[u8] = b"TWNBHREMOVE\0";
+/// Domain separator for the neighborhood-withdraw signing digest.
+pub const NEIGHBORHOOD_WITHDRAW_DOMAIN: &[u8] = b"TWNBHWITHDR\0";
+/// Domain separator for the neighborhood-decline signing digest.
+pub const NEIGHBORHOOD_DECLINE_DOMAIN: &[u8] = b"TWNBHDECLIN\0";
+
+/// Signing digest for founding a neighborhood (clan-config):
+/// `SHA256("TWCLANFOUND\0" || neighborhood_founder (32) ||
+/// SHA256(household_id) || SHA256(neighborhood_name) ||
+/// founded_at (u64 LE))`. Signed by the neighborhood
+/// founder's member key.
+pub fn clan_founding_digest(
+    neighborhood_founder: &[u8; SIGN_PUBKEY_SIZE],
+    household_id: &str,
+    neighborhood_name: &str,
+    founded_at: u64,
+) -> [u8; 32] {
+    let mut hasher = Sha256::new();
+    hasher.update(CLAN_FOUNDING_DOMAIN);
+    hasher.update(neighborhood_founder);
+    hasher.update(sha256(household_id.as_bytes()));
+    hasher.update(sha256(neighborhood_name.as_bytes()));
+    hasher.update(founded_at.to_le_bytes());
+    hasher.finalize().into()
+}
+
+/// Verify a clan-founding signature (neighborhood founder).
+pub fn verify_clan_founding(
+    neighborhood_founder: &[u8; SIGN_PUBKEY_SIZE],
+    household_id: &str,
+    neighborhood_name: &str,
+    founded_at: u64,
+    signature: &[u8],
+) -> Result<()> {
+    let digest = clan_founding_digest(neighborhood_founder, household_id, neighborhood_name, founded_at);
+    match verify_signature(neighborhood_founder, &digest, signature) {
+        Ok(()) => Ok(()),
+        Err(e) => {
+            eprintln!("identity: rejected clan founding founder={}: {e}", hex(neighborhood_founder));
+            Err(e)
+        }
+    }
+}
+
+/// Signing digest for a neighborhood-founder removal of a
+/// household: `SHA256("TWNBHREMOVE\0" || neighborhood_founder
+/// (32) || household_founder (32) || removed_at (u64 LE))`.
+/// Signed by the neighborhood founder's member key.
+pub fn neighborhood_remove_digest(
+    neighborhood_founder: &[u8; SIGN_PUBKEY_SIZE],
+    household_founder: &[u8; SIGN_PUBKEY_SIZE],
+    removed_at: u64,
+) -> [u8; 32] {
+    let mut hasher = Sha256::new();
+    hasher.update(NEIGHBORHOOD_REMOVE_DOMAIN);
+    hasher.update(neighborhood_founder);
+    hasher.update(household_founder);
+    hasher.update(removed_at.to_le_bytes());
+    hasher.finalize().into()
+}
+
+/// Verify a neighborhood removal signature (neighborhood founder).
+pub fn verify_neighborhood_remove(
+    neighborhood_founder: &[u8; SIGN_PUBKEY_SIZE],
+    household_founder: &[u8; SIGN_PUBKEY_SIZE],
+    removed_at: u64,
+    signature: &[u8],
+) -> Result<()> {
+    let digest = neighborhood_remove_digest(neighborhood_founder, household_founder, removed_at);
+    match verify_signature(neighborhood_founder, &digest, signature) {
+        Ok(()) => Ok(()),
+        Err(e) => {
+            eprintln!("identity: rejected neighborhood remove household={}: {e}", hex(household_founder));
+            Err(e)
+        }
+    }
+}
+
+/// Signing digest for a household founder withdrawing their own
+/// household: `SHA256("TWNBHWITHDR\0" || neighborhood_founder
+/// (32) || household_founder (32) || removed_at (u64 LE))`.
+/// Signed by the household founder's member key.
+pub fn neighborhood_withdraw_digest(
+    neighborhood_founder: &[u8; SIGN_PUBKEY_SIZE],
+    household_founder: &[u8; SIGN_PUBKEY_SIZE],
+    removed_at: u64,
+) -> [u8; 32] {
+    let mut hasher = Sha256::new();
+    hasher.update(NEIGHBORHOOD_WITHDRAW_DOMAIN);
+    hasher.update(neighborhood_founder);
+    hasher.update(household_founder);
+    hasher.update(removed_at.to_le_bytes());
+    hasher.finalize().into()
+}
+
+/// Verify a neighborhood withdrawal signature (household founder).
+pub fn verify_neighborhood_withdraw(
+    neighborhood_founder: &[u8; SIGN_PUBKEY_SIZE],
+    household_founder: &[u8; SIGN_PUBKEY_SIZE],
+    removed_at: u64,
+    signature: &[u8],
+) -> Result<()> {
+    let digest = neighborhood_withdraw_digest(neighborhood_founder, household_founder, removed_at);
+    match verify_signature(household_founder, &digest, signature) {
+        Ok(()) => Ok(()),
+        Err(e) => {
+            eprintln!("identity: rejected neighborhood withdraw household={}: {e}", hex(household_founder));
+            Err(e)
+        }
+    }
+}
+
+/// Signing digest for a household founder declining a founding
+/// invitation: `SHA256("TWNBHDECLIN\0" || neighborhood_founder
+/// (32) || household_founder (32) || SHA256(invite_id) ||
+/// declined_at (u64 LE))`. Signed by the household founder.
+pub fn neighborhood_decline_digest(
+    neighborhood_founder: &[u8; SIGN_PUBKEY_SIZE],
+    household_founder: &[u8; SIGN_PUBKEY_SIZE],
+    invite_id: &str,
+    declined_at: u64,
+) -> [u8; 32] {
+    let mut hasher = Sha256::new();
+    hasher.update(NEIGHBORHOOD_DECLINE_DOMAIN);
+    hasher.update(neighborhood_founder);
+    hasher.update(household_founder);
+    hasher.update(sha256(invite_id.as_bytes()));
+    hasher.update(declined_at.to_le_bytes());
+    hasher.finalize().into()
+}
+
+/// Verify a neighborhood decline signature (household founder).
+pub fn verify_neighborhood_decline(
+    neighborhood_founder: &[u8; SIGN_PUBKEY_SIZE],
+    household_founder: &[u8; SIGN_PUBKEY_SIZE],
+    invite_id: &str,
+    declined_at: u64,
+    signature: &[u8],
+) -> Result<()> {
+    let digest = neighborhood_decline_digest(neighborhood_founder, household_founder, invite_id, declined_at);
+    match verify_signature(household_founder, &digest, signature) {
+        Ok(()) => Ok(()),
+        Err(e) => {
+            eprintln!("identity: rejected neighborhood decline household={}: {e}", hex(household_founder));
+            Err(e)
+        }
+    }
+}
+
 /// Domain separator for the founder-signed remote-invite digest (v2).
 pub const REMOTE_INVITE_DOMAIN: &[u8] = b"TWREMOTEINVITE2\0";
 
