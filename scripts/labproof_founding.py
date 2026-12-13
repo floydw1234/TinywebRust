@@ -1,0 +1,282 @@
+#!/usr/bin/env python3
+"""Bench driver + two-box proof for the neighborhood founding flow.
+
+This is the bench-side test UI hook for the founding flow (the
+worktree has no webui/ tree; the bench drives these exact signed
+routes). It drives two scratch boxes over HTTPS:
+
+  Box A (founding box)  FOUND_A_BASE  default https://127.0.0.1:18021
+  Box B (invited family) FOUND_B_BASE default https://127.0.0.1:18022
+
+Both nodes are started (by the operator of this proof) with
+TINYWEB_DATASETS=hood TINYWEB_NEIGHBORHOOD_DATASETS=hood and state
+roots FOUND_A_STATE / FOUND_B_STATE (node keys are read from
+<state>/state/keys/node_private.key for pair requests).
+
+Flow proven: founder creates on A; family on B is invited by box
+URL (direct delivery into B's Front Door inbox), sees the pending
+join, declines -> nothing in the clan; re-invited, accepts ->
+bulletin (hood event) on A appears on B; a third household never
+invited gets 401; B withdraws, rejoins, then the neighborhood
+founder removes B -> tombstone replicates and replication stops.
+"""
+import hashlib, json, os, struct, sys, time
+from urllib.parse import urlparse
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import labproof_p2p3 as h
+
+A = os.environ.get("FOUND_A_BASE", "https://127.0.0.1:18021")
+B = os.environ.get("FOUND_B_BASE", "https://127.0.0.1:18022")
+
+def _host(base):
+    return urlparse(base).hostname or "127.0.0.1"
+
+A_HOST = _host(A)
+B_HOST = _host(B)
+A_STATE = os.environ.get("FOUND_A_STATE", "/tmp/founding-a")
+B_STATE = os.environ.get("FOUND_B_STATE", "/tmp/founding-b")
+A_NODE_KEY = f"{A_STATE}/state/keys/node_private.key"
+B_NODE_KEY = f"{B_STATE}/state/keys/node_private.key"
+A_PORT = int(A.rsplit(":", 1)[1])
+B_PORT = int(B.rsplit(":", 1)[1])
+
+RESULTS = []
+def report(name, ok, detail=""):
+    RESULTS.append((name, ok))
+    print(f"{'PASS' if ok else 'FAIL'}  {name}  {detail}", flush=True)
+
+FA = h.Ident("founding-founder-a")
+FB = h.Ident("founding-household-b")
+GHOST = h.Ident("founding-ghost")
+CLAN = "Maple Clan"
+HOUSEHOLD_ID = FA.member_pk.hex()
+
+def le64(n): return struct.pack("<Q", n)
+def sha(b): return hashlib.sha256(b).digest()
+
+def clan_sigs(name, household_name, at):
+    found = FA.member.sign(sha(b"TWCLANFOUND\0" + FA.member_pk + sha(HOUSEHOLD_ID.encode()) + sha(name.encode()) + le64(at))).signature.hex()
+    admit = FA.member.sign(sha(b"TWNBHADMIT\0" + FA.member_pk + FA.member_pk + le64(at) + sha(household_name.encode()))).signature.hex()
+    accept = FA.member.sign(sha(b"TWNBHACCEPT\0" + FA.member_pk + FA.member_pk + le64(at) + sha(household_name.encode()))).signature.hex()
+    return found, admit, accept
+
+def make_invite(label, expires):
+    id_bytes = hashlib.sha256(("founding-invite-" + label).encode()).digest()[:16]
+    word_key = sha(b"TWREMOTEWORDS1\0" + id_bytes + b"maple river stone")
+    verifier = sha(b"TWREMOTEVERIFIER\0" + word_key)
+    sig = FA.member.sign(sha(b"TWREMOTEINVITE2\0" + id_bytes + bytes([0]) + FA.member_pk + bytes([0])
+                             + sha(HOUSEHOLD_ID.encode()) + le64(expires) + verifier)).signature.hex()
+    return {
+        "invite_id": id_bytes.hex(),
+        "neighborhood_name": CLAN,
+        "neighborhood_dataset": "hood",
+        "neighborhood_founder_pubkey": HOUSEHOLD_ID,
+        "neighborhood_household_id": HOUSEHOLD_ID,
+        "founding_box_url": A,
+        "target_box_url": B,
+        "invited_household_founder_pubkey": FB.member_pk.hex(),
+        "invited_household_name": "Household B",
+        "member_families": [{"household_founder_pubkey": HOUSEHOLD_ID, "household_name": "Founding Household"}],
+        "expires_at": expires,
+        "verifier_hash": verifier.hex(),
+        "sealed_payload": "c2VhbGVkLWZvdW5kaW5nLWludml0ZQ",
+        "signature": sig,
+    }, word_key
+
+def admit_b(at):
+    sig = h.neighborhood_sig(b"TWNBHADMIT\0", FA, FA.member_pk, FB.member_pk, "Household B", at)
+    return h.jhttp("POST", A, "/d/hood/neighborhood/admit",
+                   {"neighborhood_founder_pubkey": HOUSEHOLD_ID,
+                    "household_founder_pubkey": FB.member_pk.hex(),
+                    "household_name": "Household B", "admitted_at": at,
+                    "admit_signature": sig})
+
+def members(base, ident=FA):
+    s, v = h.req(ident, "GET", base, "/d/hood/neighborhood/members")
+    return s, (v.get("members", []) if isinstance(v, dict) else [])
+
+def member_status(base, founder_pk, ident=FA):
+    _, ms = members(base, ident)
+    for m in ms:
+        if m.get("household_founder_pubkey") == founder_pk:
+            return m.get("status")
+    return None
+
+def wait_status(base, founder_pk, want, timeout=240):
+    deadline = time.time() + timeout
+    last = None
+    while time.time() < deadline:
+        last = member_status(base, founder_pk)
+        if last == want: return True, last
+        time.sleep(5)
+    return False, last
+
+def pair_hood():
+    _, ha = h.jhttp("GET", A, "/health"); _, hb = h.jhttp("GET", B, "/health")
+    from nacl.signing import SigningKey
+    a_pk = bytes(SigningKey(open(A_NODE_KEY, 'rb').read()[:32]).verify_key).hex()
+    b_pk = bytes(SigningKey(open(B_NODE_KEY, 'rb').read()[:32]).verify_key).hex()
+    s, v = h.node_req(A_NODE_KEY, "POST", B, "/d/hood/sync/pair/request",
+                      {"node_pubkey": a_pk, "address": A_HOST, "api_port": A_PORT,
+                       "gossip_port": 19021, "tls_cert_sha256": ha.get("tls_cert_sha256")})
+    report("pair: A->B hood pair request", s == 200, f"{s} {v}")
+    rid = v.get("request_id")
+    if rid:
+        s2, v2 = h.req(FA, "POST", B, "/d/hood/sync/pair/approve", {"request_id": rid})
+        report("pair: B approves A (hood)", s2 == 200, f"{s2} {v2}")
+    s, v = h.node_req(B_NODE_KEY, "POST", A, "/d/hood/sync/pair/request",
+                      {"node_pubkey": b_pk, "address": B_HOST, "api_port": B_PORT,
+                       "gossip_port": 19022, "tls_cert_sha256": hb.get("tls_cert_sha256")})
+    report("pair: B->A hood pair request", s == 200, f"{s} {v}")
+    rid = v.get("request_id")
+    if rid:
+        s2, v2 = h.req(FA, "POST", A, "/d/hood/sync/pair/approve", {"request_id": rid})
+        report("pair: A approves B (hood)", s2 == 200, f"{s2} {v2}")
+    return hb
+
+def main():
+    # Setup: FA founds home + hood on A, home on B, hood replica on B.
+    s, v = h.setup_founder(A, "", FA, "Founder A")
+    report("setup: home founded on A", s in (200, 409), f"-> {s}")
+    s, v = h.setup_founder(A, "/d/hood", FA, "Founder A")
+    report("setup: hood founded on A", s in (200, 409), f"-> {s}")
+    s, v = h.setup_founder(B, "", FB, "Founder B")
+    report("setup: home founded on B", s in (200, 409), f"-> {s}")
+    s, v = h.setup_founder(B, "/d/hood", FA, "Founder A")
+    report("setup: hood replica seeded on B", s in (200, 409), f"-> {s}")
+
+    # Pair hood datasets before founding so replication can start as soon as the clan exists.
+    hb_health = pair_hood()
+    time.sleep(8)
+
+    # Create: FA founds the clan on A's hood.
+    at = h.now()
+    found, admit, accept = clan_sigs(CLAN, "Founding Household", at)
+    s, v = h.req(FA, "POST", A, "/d/hood/neighborhood/found",
+                 {"neighborhood_name": CLAN, "household_id": HOUSEHOLD_ID,
+                  "founding_household_name": "Founding Household", "founded_at": at,
+                  "signature": found, "admit_signature": admit, "accept_signature": accept})
+    ok = s == 200 and v.get("clan_config", {}).get("neighborhood_name") == CLAN \
+        and v.get("member", {}).get("status") == "active"
+    report("create: clan founded on A (config + founding household active)", ok, f"-> {s} {v}")
+
+    # Let the first hood roster round replicate before asserting clan view.
+    time.sleep(12)
+
+    # Clan-config replicates to B's hood.
+    clan_ok, last = False, None
+    deadline = time.time() + 240
+    while time.time() < deadline:
+        s, v = h.req(FA, "GET", B, "/d/hood/neighborhood/clan")
+        last = (s, v)
+        if s == 200 and (v.get("clan_config") or {}).get("neighborhood_name") == CLAN:
+            clan_ok = True; break
+        time.sleep(5)
+    report("create: clan-config replicated to B hood", clan_ok, f"last={last}")
+
+    # Invite #1 by box URL -> direct delivery into B's inbox.
+    expires = h.now() + 24 * 3600
+    inv1, _wk = make_invite("one", expires)
+    s, v = admit_b(h.now())
+    report("invite: hood admission pending for B", s == 200 and v.get("status") == "pending", f"-> {s} {v}")
+    s, v = h.req(FA, "POST", A, "/neighborhood/invite", inv1)
+    ok = s == 200 and v.get("transport") == "direct" and v.get("delivered") is True
+    report("invite: issued by box URL, delivered box-to-box", ok, f"-> {s} {v}")
+    s, v = h.req(FB, "GET", B, "/frontdoor/inbox")
+    inc = v.get("incoming", []) if isinstance(v, dict) else []
+    ok = s == 200 and len(inc) == 1 and inc[0].get("neighborhood_name") == CLAN \
+        and inc[0].get("member_families", [{}])[0].get("household_name") == "Founding Household" \
+        and inc[0].get("transport") == "direct"
+    report("buy-in: B founder sees pending join in Front Door inbox", ok, f"-> {s} {v}")
+    s, v = h.req(GHOST, "GET", B, "/frontdoor/inbox")
+    report("buy-in: never-invited key gets nothing from inbox", s == 401, f"-> {s}")
+
+    # Decline -> invite burned, nothing in the clan.
+    dat = h.now()
+    dsig = FB.member.sign(sha(b"TWNBHDECLIN\0" + FA.member_pk + FB.member_pk
+                              + sha(inv1["invite_id"].encode()) + le64(dat))).signature.hex()
+    s, v = h.req(FB, "POST", B, "/frontdoor/inbox/decline",
+                 {"invite_id": inv1["invite_id"], "declined_at": dat, "signature": dsig})
+    ok = s == 200 and v.get("status") == "declined" \
+        and v.get("cleanup", {}).get("hood_pending_deleted") is True \
+        and v.get("cleanup", {}).get("founder_inbox_marked") is True
+    report("decline: B declines from inbox (cleanup forwarded)", ok, f"-> {s} {v}")
+    st = member_status(A, FB.member_pk.hex())
+    report("decline: nothing about B persists in the clan on A", st is None, f"members status for B={st}")
+    s, v = h.req(FA, "GET", A, "/frontdoor/inbox")
+    out = v.get("outgoing", []) if isinstance(v, dict) else []
+    report("decline: founder sent-state shows declined",
+           any(o.get("invite_id") == inv1["invite_id"] and o.get("status") == "declined" for o in out), f"-> {out}")
+
+    # Re-invite -> accept -> bulletin replicates.
+    inv2, _wk2 = make_invite("two", h.now() + 24 * 3600)
+    s, v = admit_b(h.now())
+    report("re-invite: hood admission pending again", s == 200 and v.get("status") == "pending", f"-> {s}")
+    s, v = h.req(FA, "POST", A, "/neighborhood/invite", inv2)
+    report("re-invite: delivered box-to-box", s == 200 and v.get("delivered") is True, f"-> {s}")
+    aat = h.now()
+    asig = FB.member.sign(sha(b"TWNBHACCEPT\0" + FA.member_pk + FB.member_pk + le64(aat) + sha(b"Household B"))).signature.hex()
+    s, v = h.req(FB, "POST", B, "/frontdoor/inbox/accept",
+                 {"invite_id": inv2["invite_id"], "accepted_at": aat, "accept_signature": asig})
+    ok = s == 200 and v.get("status") == "accepted" and v.get("member", {}).get("status") == "active"
+    report("accept: B buys in from inbox, active on founding hood", ok, f"-> {s} {v}")
+    ok, last = wait_status(B, FB.member_pk.hex(), "active")
+    report("accept: active membership replicated to B hood", ok, f"last={last}")
+    s, v = h.create_event(A, "/d/hood", FA, "founding-bulletin-1", "founding-b1")
+    report("bulletin: post on A hood", s in (200, 202), f"-> {s}")
+    ok, last = h.wait_event(B, "/d/hood", FA, "founding-bulletin-1", timeout=240)
+    report("bulletin: post on A appears on B", ok, f"wait B: {last}")
+    s, v = h.req(GHOST, "GET", A, "/d/hood/users")
+    report("isolation: third household never invited gets 401 in hood", s == 401, f"-> {s}")
+
+    # Withdraw (own founder), then rejoin via a third invite.
+    wat = h.now()
+    wsig = FB.member.sign(sha(b"TWNBHWITHDR\0" + FA.member_pk + FB.member_pk + le64(wat))).signature.hex()
+    s, v = h.jhttp("POST", A, "/d/hood/neighborhood/withdraw",
+                   {"neighborhood_founder_pubkey": HOUSEHOLD_ID,
+                    "household_founder_pubkey": FB.member_pk.hex(),
+                    "removed_at": wat, "signature": wsig})
+    report("withdraw: B's founder withdraws B", s == 200 and v.get("status") == "withdrawn", f"-> {s} {v}")
+    ok, last = wait_status(B, FB.member_pk.hex(), "withdrawn")
+    report("withdraw: tombstone replicated to B hood", ok, f"last={last}")
+    inv3, _wk3 = make_invite("three", h.now() + 24 * 3600)
+    s, v = admit_b(h.now())
+    report("rejoin: hood admission pending (third invite)", s == 200 and v.get("status") == "pending", f"-> {s}")
+    s, v = h.req(FA, "POST", A, "/neighborhood/invite", inv3)
+    report("rejoin: third invite delivered", s == 200 and v.get("delivered") is True, f"-> {s}")
+    aat = h.now()
+    asig = FB.member.sign(sha(b"TWNBHACCEPT\0" + FA.member_pk + FB.member_pk + le64(aat) + sha(b"Household B"))).signature.hex()
+    s, v = h.req(FB, "POST", B, "/frontdoor/inbox/accept",
+                 {"invite_id": inv3["invite_id"], "accepted_at": aat, "accept_signature": asig})
+    report("rejoin: B accepts again", s == 200 and v.get("status") == "accepted", f"-> {s} {v}")
+    ok, last = wait_status(B, FB.member_pk.hex(), "active")
+    report("rejoin: active again on B hood", ok, f"last={last}")
+
+    # Removal by the neighborhood founder stops replication.
+    rat = h.now()
+    rsig = FA.member.sign(sha(b"TWNBHREMOVE\0" + FA.member_pk + FB.member_pk + le64(rat))).signature.hex()
+    s, v = h.jhttp("POST", A, "/d/hood/neighborhood/remove",
+                   {"neighborhood_founder_pubkey": HOUSEHOLD_ID,
+                    "household_founder_pubkey": FB.member_pk.hex(),
+                    "removed_at": rat, "signature": rsig,
+                    "peer_node_pubkey": hb_health.get("node_pubkey")})
+    report("remove: neighborhood founder removes B", s == 200 and v.get("status") == "removed", f"-> {s} {v}")
+    ok, last = wait_status(B, FB.member_pk.hex(), "removed")
+    report("remove: tombstone replicated to B, dropped from member list", ok, f"last={last}")
+    s, ms = members(A)
+    active = [m for m in ms if m.get("status") == "active"]
+    report("remove: A member list has only the founding household active",
+           len(active) == 1 and active[0].get("household_founder_pubkey") == HOUSEHOLD_ID, f"-> {ms}")
+    s, v = h.create_event(A, "/d/hood", FA, "founding-after-remove", "founding-ar")
+    report("remove: new bulletin post on A", s in (200, 202), f"-> {s}")
+    time.sleep(90)
+    s, titles, v = h.list_event_titles(B, "/d/hood", FA)
+    report("remove: replication to B stopped (new post absent on B)",
+           "founding-after-remove" not in titles, f"B titles={titles}")
+
+    failed = [n for n, ok in RESULTS if not ok]
+    print(f"FOUNDING LIVE: {len(RESULTS) - len(failed)}/{len(RESULTS)} passed")
+    return 1 if failed else 0
+
+if __name__ == "__main__":
+    raise SystemExit(main())

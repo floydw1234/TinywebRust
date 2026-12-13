@@ -1422,7 +1422,7 @@ pub fn run() -> i32 {
             let interval = std::env::var("TINYWEB_SYNC_INTERVAL_SECONDS")
                 .ok()
                 .and_then(|v| v.parse::<u64>().ok())
-                .filter(|n| *n >= 30)
+                .filter(|n| *n >= 5)
                 .unwrap_or(300);
             let mut waited = 0u64;
             while sync_running.load(Ordering::SeqCst) {
@@ -1457,6 +1457,7 @@ pub fn run() -> i32 {
                 }
             }
             let ds_store = extra.store.clone();
+            let ds_home = store.clone();
             let ds_running = cleanup_running.clone();
             let ds_hostname = config.hostname.clone();
             let ds_blob_dir = extra.blob_dir.clone();
@@ -1466,7 +1467,7 @@ pub fn run() -> i32 {
                 let interval = std::env::var("TINYWEB_SYNC_INTERVAL_SECONDS")
                     .ok()
                     .and_then(|v| v.parse::<u64>().ok())
-                    .filter(|n| *n >= 30)
+                    .filter(|n| *n >= 5)
                     .unwrap_or(300);
                 let mut waited = 0u64;
                 while ds_running.load(Ordering::SeqCst) {
@@ -1474,8 +1475,9 @@ pub fn run() -> i32 {
                     waited += 1;
                     if waited >= interval {
                         waited = 0;
-                        crate::sync::run_dataset_sync_rounds(
+                        crate::sync::run_dataset_sync_rounds_with_home(
                             &ds_store,
+                            Some(ds_home.clone()),
                             &ds_pipeline,
                             &ds_hostname,
                             ds_blob_dir.clone(),

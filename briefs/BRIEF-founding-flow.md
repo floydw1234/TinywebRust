@@ -81,3 +81,22 @@ two-box run is the proof.
 Write REPORT.md in the worktree root: what was built, the route/record
 contract (exact), design choices vs the P2/P3 precedent, test counts,
 the two-box proof output, risks and anything unproven.
+
+## AMENDMENT (William, Dec 13, 2026, 02:45 — supersedes B/C where they conflict)
+
+F. **Front Door inbox (founders only)**: invitations live in a
+   requests inbox at the Front Door, visible ONLY to family founders.
+   Server side: pending neighborhood invitations are durable records
+   the founder's box holds and lists for its founder — incoming
+   invitations (accept/decline from the inbox) and the state of
+   invitations this founder has sent. The one-off redeem screen in
+   section C becomes: redeeming delivers the invitation INTO the
+   target founder's inbox; the buy-in decision happens there.
+G. **Families are addressed by BOX URL**: the neighborhood founder
+   invites a family by entering/searching that family's box URL.
+   Server side: an invitation can be issued against a target box URL
+   and delivered box-to-box to that box's founder inbox when the boxes
+   can reach each other; the link + 3 words machinery (section B)
+   remains the fallback transport when direct delivery is impossible.
+   Validate the target URL resolves to a tinyweb box and record which
+   transport was used; document both in the REPORT.
