@@ -107,7 +107,7 @@ Persisted under hood `household_config` key `clan_config` and replicated in `GET
 |--------|------|------|---------|
 | `POST` | `/neighborhood/invite` | TWREQUEST neighborhood founder | Issue founding invite |
 | `GET` | `/frontdoor/inbox` | TWREQUEST **family founder** | Incoming + outgoing invites |
-| `POST` | `/frontdoor/inbox/deliver` | Node or founder (deliver path) | Deliver invite payload to target box |
+| `POST` | `/frontdoor/inbox/deliver` | Unauthenticated — payload is self-verifying (sealed invite; acceptance still requires the invited founder + admit step) | Deliver invite payload to target box |
 | `POST` | `/frontdoor/inbox/redeem` | TWREQUEST founder | Words fallback → inbox |
 | `POST` | `/frontdoor/inbox/accept` | TWREQUEST invited founder | Buy-in → forward hood accept |
 | `POST` | `/frontdoor/inbox/decline` | TWREQUEST invited founder | Decline + hood cleanup |
