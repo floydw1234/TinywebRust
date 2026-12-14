@@ -73,3 +73,46 @@ Full cargo test suite green with exact counts.
 
 Write `~/worker-logs/founding-bootstrap-report.md` with changes, test
 counts, and the member-registration finding.
+
+## REWORK — Williams membership model (Dec 14, 2026)
+
+Williams rule: there are NO neighborhood users. A neighborhood
+holds FAMILIES; each family has a home there (its household record
+plus its member roster, attested by its own box/founder). People
+use the neighborhood as members of their family, with their family
+identity.
+
+This supersedes Build item 2 and the "member-registration"
+investigation above (that question is now answered by design:
+ordinary members are never registered in the hood — they are on
+their family's roster there):
+
+1. Keep the bootstrap exemption for `POST /neighborhood/found`
+   and `POST /neighborhood/accept` from the dataset `user_exists`
+   step (handler proofs authorize as above).
+2. REMOVE the register-founder-as-user writes on found/accept.
+   Instead, on found and on accept, record the family's HOME in
+   the hood dataset: the household row (already in
+   `neighborhood_members`) PLUS the family's member roster — the
+   member pubkeys of that household from its primary dataset —
+   stored as a founder-signed roster record in the hood store.
+3. Hood route auth: for neighborhood (hood dataset) routes,
+   replace the per-person `user_exists` requirement with FAMILY
+   MEMBERSHIP: the caller is authorized if their key is a member
+   household's founder or appears in a member family's stored
+   roster. Non-hood datasets keep `user_exists` exactly as today.
+4. Roster updates: a household founder can push a refreshed
+   signed roster for their own family (small route or reuse an
+   existing signed-record path — pick the simplest consistent
+   mechanism and document it in the report).
+5. Tests through the full HTTP request path (router built as
+   main builds it; fresh temp stores): founding founder AND an
+   ordinary member of the founding family can call hood routes
+   after founding; a member of a non-member family is rejected;
+   after admit+accept, the second family's ordinary member can
+   call hood routes; an unrelated key is rejected everywhere;
+   non-hood dataset auth unchanged. Full cargo suite green with
+   exact counts.
+6. Report to `~/worker-logs/foundboot-rework-report.md`:
+   mechanism chosen for roster storage/update, test counts,
+   remaining gaps.

@@ -771,6 +771,51 @@ pub fn verify_neighborhood_decline(
     }
 }
 
+/// Domain separator for the founder-signed family roster digest.
+pub const NEIGHBORHOOD_ROSTER_DOMAIN: &[u8] = b"TWNBHROSTER\0";
+
+/// Signing digest for a family's neighborhood roster record:
+/// `SHA256("TWNBHROSTER\0" || household_founder (32) ||
+/// member_count (u64 LE) || member pubkeys (32 each, sorted
+/// ascending) || updated_at (u64 LE))`. Signed by the household
+/// founder's member key; the roster attests which member keys
+/// belong to that family in the neighborhood.
+pub fn neighborhood_roster_digest(
+    household_founder: &[u8; SIGN_PUBKEY_SIZE],
+    member_pubkeys: &[[u8; SIGN_PUBKEY_SIZE]],
+    updated_at: u64,
+) -> [u8; 32] {
+    let mut sorted: Vec<[u8; SIGN_PUBKEY_SIZE]> = member_pubkeys.to_vec();
+    sorted.sort();
+    sorted.dedup();
+    let mut hasher = Sha256::new();
+    hasher.update(NEIGHBORHOOD_ROSTER_DOMAIN);
+    hasher.update(household_founder);
+    hasher.update((sorted.len() as u64).to_le_bytes());
+    for member in &sorted {
+        hasher.update(member);
+    }
+    hasher.update(updated_at.to_le_bytes());
+    hasher.finalize().into()
+}
+
+/// Verify a family roster signature (household founder).
+pub fn verify_neighborhood_roster(
+    household_founder: &[u8; SIGN_PUBKEY_SIZE],
+    member_pubkeys: &[[u8; SIGN_PUBKEY_SIZE]],
+    updated_at: u64,
+    signature: &[u8],
+) -> Result<()> {
+    let digest = neighborhood_roster_digest(household_founder, member_pubkeys, updated_at);
+    match verify_signature(household_founder, &digest, signature) {
+        Ok(()) => Ok(()),
+        Err(e) => {
+            eprintln!("identity: rejected neighborhood roster household={}: {e}", hex(household_founder));
+            Err(e)
+        }
+    }
+}
+
 /// Domain separator for the founder-signed remote-invite digest (v2).
 pub const REMOTE_INVITE_DOMAIN: &[u8] = b"TWREMOTEINVITE2\0";
 
