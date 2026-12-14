@@ -1383,6 +1383,25 @@ pub struct NeighborhoodMember {
     pub removed_signature: Vec<u8>,
 }
 
+/// One family's member roster as recorded in a neighborhood
+/// (hood) dataset (William, Dec 14, 2026): a neighborhood holds
+/// families, not individual users, so the hood store keeps, per
+/// member household, the founder-signed roster of that family's
+/// member pubkeys. `signature` is the household founder's member
+/// signature over `identity::neighborhood_roster_digest`; it is
+/// empty only for a roster the box itself derived from that
+/// family's primary dataset at founding time (attested by the
+/// founding proof and the primary roster it was read from).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NeighborhoodFamilyRoster {
+    pub household_founder_pubkey: [u8; PUBKEY_SIZE],
+    /// Member pubkeys, sorted ascending, deduplicated; always
+    /// includes the household founder when stored via the API.
+    pub member_pubkeys: Vec<[u8; PUBKEY_SIZE]>,
+    pub updated_at: u64,
+    pub signature: Vec<u8>,
+}
+
 /// Signed clan-config of a founded neighborhood (founding flow):
 /// written once by the neighborhood founder at
 /// `POST /neighborhood/found`, carried by roster sync. Persisted
@@ -1799,6 +1818,7 @@ const ADD_USERS_REMOTE_CLEARED_AT: &str = "ALTER TABLE users ADD COLUMN remote_c
 const CREATE_NEIGHBORHOOD_MEMBERS: &str = "CREATE TABLE IF NOT EXISTS neighborhood_members ( household_founder_pubkey BLOB PRIMARY KEY, household_name TEXT NOT NULL DEFAULT '', neighborhood_founder_pubkey BLOB NOT NULL, status TEXT NOT NULL DEFAULT 'pending', admitted_at INTEGER NOT NULL DEFAULT 0, admit_signature BLOB NOT NULL DEFAULT X'', accepted_at INTEGER, accept_signature BLOB NOT NULL DEFAULT X'', removed_at INTEGER, removed_signature BLOB NOT NULL DEFAULT X'');";
 const ADD_NBH_REMOVED_AT: &str = "ALTER TABLE neighborhood_members ADD COLUMN removed_at INTEGER;";
 const ADD_NBH_REMOVED_SIG: &str = "ALTER TABLE neighborhood_members ADD COLUMN removed_signature BLOB NOT NULL DEFAULT X'';";
+const CREATE_NEIGHBORHOOD_FAMILY_ROSTERS: &str = "CREATE TABLE IF NOT EXISTS neighborhood_family_rosters ( household_founder_pubkey BLOB PRIMARY KEY, member_pubkeys BLOB NOT NULL DEFAULT X'', updated_at INTEGER NOT NULL DEFAULT 0, signature BLOB NOT NULL DEFAULT X'');";
 const CREATE_FRONTDOOR_INVITES: &str = "CREATE TABLE IF NOT EXISTS frontdoor_invites ( invite_id TEXT PRIMARY KEY, direction TEXT NOT NULL DEFAULT 'incoming', neighborhood_name TEXT NOT NULL DEFAULT '', neighborhood_dataset TEXT NOT NULL DEFAULT '', neighborhood_founder_pubkey BLOB NOT NULL, neighborhood_household_id TEXT NOT NULL DEFAULT '', founding_box_url TEXT NOT NULL DEFAULT '', founding_tls_cert_sha256 TEXT, invited_household_founder_pubkey BLOB, invited_household_name TEXT NOT NULL DEFAULT '', member_families_json TEXT NOT NULL DEFAULT '[]', target_box_url TEXT NOT NULL DEFAULT '', transport TEXT NOT NULL DEFAULT 'words', status TEXT NOT NULL DEFAULT 'pending', verifier_hash BLOB NOT NULL, sealed_payload TEXT NOT NULL DEFAULT '', failed_attempts INTEGER NOT NULL DEFAULT 0, signature BLOB NOT NULL DEFAULT X'', created_at INTEGER NOT NULL DEFAULT 0, expires_at INTEGER NOT NULL DEFAULT 0, resolved_at INTEGER);";
 const CREATE_STREAM_TOKENS: &str = "CREATE TABLE IF NOT EXISTS stream_tokens ( token_hash BLOB PRIMARY KEY, member_pubkey BLOB NOT NULL, blob_id BLOB NOT NULL, created_at INTEGER NOT NULL, expires_at INTEGER NOT NULL);";
 const CREATE_PUSH_TOKENS: &str = "CREATE TABLE IF NOT EXISTS push_tokens ( member_pubkey BLOB NOT NULL, device_pubkey BLOB NOT NULL, platform TEXT NOT NULL, token TEXT NOT NULL, environment TEXT NOT NULL DEFAULT 'sandbox', updated_at INTEGER NOT NULL DEFAULT 0, PRIMARY KEY (device_pubkey, platform));";
@@ -4277,6 +4297,115 @@ impl Store {
             out.push(row?);
         }
         Ok(out)
+    }
+
+    pub fn neighborhood_family_rosters_init(&self) -> Result<()> {
+        self.conn.execute_batch(CREATE_NEIGHBORHOOD_FAMILY_ROSTERS)?;
+        Ok(())
+    }
+
+    /// Store (replace) one family's roster record in this hood
+    /// store. Member keys are sorted and deduplicated, and the
+    /// household founder is always included.
+    pub fn neighborhood_family_roster_set(
+        &self,
+        roster: &NeighborhoodFamilyRoster,
+    ) -> Result<()> {
+        self.neighborhood_family_rosters_init()?;
+        let mut members = roster.member_pubkeys.clone();
+        if !members.contains(&roster.household_founder_pubkey) {
+            members.push(roster.household_founder_pubkey);
+        }
+        members.sort();
+        members.dedup();
+        let mut blob = Vec::with_capacity(members.len() * PUBKEY_SIZE);
+        for member in &members {
+            blob.extend_from_slice(member);
+        }
+        self.conn.execute(
+            "INSERT INTO neighborhood_family_rosters (household_founder_pubkey, member_pubkeys, updated_at, signature) VALUES (?, ?, ?, ?) ON CONFLICT(household_founder_pubkey) DO UPDATE SET member_pubkeys=excluded.member_pubkeys, updated_at=excluded.updated_at, signature=excluded.signature",
+            params![&roster.household_founder_pubkey[..], blob, roster.updated_at as i64, &roster.signature[..]],
+        )?;
+        Ok(())
+    }
+
+    pub fn neighborhood_family_roster_get(
+        &self,
+        household_founder: &[u8; PUBKEY_SIZE],
+    ) -> Result<Option<NeighborhoodFamilyRoster>> {
+        self.neighborhood_family_rosters_init()?;
+        let mut stmt = self.conn.prepare(
+            "SELECT household_founder_pubkey, member_pubkeys, updated_at, signature FROM neighborhood_family_rosters WHERE household_founder_pubkey = ?",
+        )?;
+        let mut rows = stmt.query(params![&household_founder[..]])?;
+        match rows.next()? {
+            Some(row) => Ok(Some(neighborhood_family_roster_from_row(row)?)),
+            None => Ok(None),
+        }
+    }
+
+    pub fn neighborhood_family_rosters_list(&self) -> Result<Vec<NeighborhoodFamilyRoster>> {
+        self.neighborhood_family_rosters_init()?;
+        let mut stmt = self.conn.prepare(
+            "SELECT household_founder_pubkey, member_pubkeys, updated_at, signature FROM neighborhood_family_rosters ORDER BY household_founder_pubkey ASC",
+        )?;
+        let rows = stmt.query_map([], neighborhood_family_roster_from_row)?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row?);
+        }
+        Ok(out)
+    }
+
+    /// Hood family-membership check (William, Dec 14, 2026):
+    /// `pubkey` may use this neighborhood when it founds an
+    /// `active` member household, appears in the stored roster
+    /// of an `active` member family, or is the neighborhood
+    /// founder named by the clan config (or by an active member
+    /// row's neighborhood founder). There are no hood users:
+    /// the `users` table of a hood store is never consulted.
+    pub fn hood_family_member_authorized(&self, pubkey: &[u8; PUBKEY_SIZE]) -> bool {
+        let run = (|| -> Result<bool> {
+            let members = self.neighborhood_members_list()?;
+            let mut neighborhood_founder: Option<[u8; PUBKEY_SIZE]> = None;
+            for row in &members {
+                if row.status != "active" {
+                    continue;
+                }
+                if row.household_founder_pubkey == *pubkey {
+                    return Ok(true);
+                }
+                neighborhood_founder = Some(row.neighborhood_founder_pubkey);
+            }
+            if neighborhood_founder == Some(*pubkey) {
+                return Ok(true);
+            }
+            if let Some(raw) = self.clan_config_raw_get()? {
+                if let Some(hex) = serde_json::from_str::<serde_json::Value>(&raw)
+                    .ok()
+                    .and_then(|v| {
+                        v.get("neighborhood_founder_pubkey")
+                            .and_then(|x| x.as_str())
+                            .map(|s| s.to_string())
+                    })
+                {
+                    if hex_text_to_pubkey(&hex) == Some(*pubkey) {
+                        return Ok(true);
+                    }
+                }
+            }
+            for roster in self.neighborhood_family_rosters_list()? {
+                let active = members.iter().any(|row| {
+                    row.status == "active"
+                        && row.household_founder_pubkey == roster.household_founder_pubkey
+                });
+                if active && roster.member_pubkeys.contains(pubkey) {
+                    return Ok(true);
+                }
+            }
+            Ok(false)
+        })();
+        run.unwrap_or(false)
     }
 
     // -- clan config + Front Door founding invites ---------------
@@ -11581,6 +11710,23 @@ fn neighborhood_member_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Nei
         accept_signature: row.get(7)?,
         removed_at: removed.map(|v| v as u64),
         removed_signature: row.get(9)?,
+    })
+}
+
+fn neighborhood_family_roster_from_row(
+    row: &rusqlite::Row<'_>,
+) -> rusqlite::Result<NeighborhoodFamilyRoster> {
+    let founder_blob: Vec<u8> = row.get(0)?;
+    let members_blob: Vec<u8> = row.get(1)?;
+    let mut member_pubkeys = Vec::new();
+    for chunk in members_blob.chunks_exact(PUBKEY_SIZE) {
+        member_pubkeys.push(blob_to_array(chunk));
+    }
+    Ok(NeighborhoodFamilyRoster {
+        household_founder_pubkey: blob_to_array(&founder_blob),
+        member_pubkeys,
+        updated_at: row.get::<_, i64>(2)? as u64,
+        signature: row.get(3)?,
     })
 }
 
