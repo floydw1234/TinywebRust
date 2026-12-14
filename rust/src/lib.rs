@@ -106,10 +106,14 @@ pub struct NodeConfig {
     pub full_datasets: Vec<String>,
     /// Additional dataset names served by this box under
     /// `/d/<name>/` (`TINYWEB_DATASETS`); the primary dataset is
-    /// always served and never listed here.
+    /// always served and never listed here. After operator config
+    /// is parsed this always contains the structural `hood`
+    /// dataset (see [`ensure_structural_hood_dataset`]).
     pub datasets: Vec<String>,
     /// Extra dataset names that are neighborhood spaces (P5,
     /// `TINYWEB_NEIGHBORHOOD_DATASETS`, subset of `datasets`).
+    /// After operator config is parsed this always contains the
+    /// structural `hood` dataset.
     pub neighborhood_datasets: Vec<String>,
     /// `TINYWEB_DATASETS` entries rejected by
     /// [`parse_datasets`], kept so startup can log each one.
@@ -290,6 +294,36 @@ fn dataset_posture(
     (DatasetPosture::Full, "default")
 }
 
+/// The structural neighborhood dataset name. Every box serves
+/// this dataset as a neighborhood dataset out of the box, with no
+/// operator config required (William, Dec 14, 2026).
+pub const STRUCTURAL_HOOD_DATASET: &str = "hood";
+
+/// Ensure the structural `hood` dataset is registered as a
+/// neighborhood dataset: add it to `datasets` and to
+/// `neighborhood_datasets` when absent. Never removes or
+/// duplicates an operator-configured entry, so `TINYWEB_DATASETS`
+/// and `TINYWEB_NEIGHBORHOOD_DATASETS` keep working exactly as
+/// configured, with `hood` present in addition. Idempotent.
+fn ensure_structural_hood_dataset(config: &mut NodeConfig) {
+    if !config
+        .datasets
+        .iter()
+        .any(|n| n == STRUCTURAL_HOOD_DATASET)
+    {
+        config.datasets.push(STRUCTURAL_HOOD_DATASET.to_string());
+    }
+    if !config
+        .neighborhood_datasets
+        .iter()
+        .any(|n| n == STRUCTURAL_HOOD_DATASET)
+    {
+        config
+            .neighborhood_datasets
+            .push(STRUCTURAL_HOOD_DATASET.to_string());
+    }
+}
+
 /// Pure parse of the `TINYWEB_CLASSIFIER` value: `off`, `0`,
 /// and `false` (ASCII case-insensitive, trimmed) disable the
 /// classifier; unset and every other value leave it enabled.
@@ -402,6 +436,10 @@ pub fn apply_env_overrides(config: &mut NodeConfig) {
             config.log_level = "INFO".to_string();
         }
     }
+    // The neighborhood dataset is structural: every box is
+    // neighborhood-ready out of the box, whether or not the
+    // operator named any dataset in the env vars above.
+    ensure_structural_hood_dataset(config);
 }
 
 // ---------------------------------------------------------------------------
@@ -966,6 +1004,60 @@ fn log_dataset_line(name: &str, db_path: &std::path::Path, founder_id: Option<&s
     );
 }
 
+/// Build the router `run()` serves: the primary dataset plus one
+/// `ApiState` per extra dataset, each marked as a neighborhood
+/// dataset when its name is in `config.neighborhood_datasets`.
+/// Because `config` has passed through
+/// [`ensure_structural_hood_dataset`] by this point, the `hood`
+/// dataset is always among the extras on a normally started box.
+#[allow(clippy::too_many_arguments)]
+fn build_dataset_router(
+    shared: &SharedApiServices,
+    config: &NodeConfig,
+    primary_store: Arc<Mutex<Store>>,
+    gossip: Option<Arc<Mutex<GossipService>>>,
+    validation_config: GossipValidationConfig,
+    primary_posture: DatasetPosture,
+    primary_scanner: Option<Arc<scanner::BoxScanner>>,
+    shared_scanner: Option<Arc<scanner::BoxScanner>>,
+    extra_datasets: Vec<ExtraDataset>,
+) -> api::DatasetRouter {
+    let api_state = build_dataset_api_state(
+        shared,
+        primary_store.clone(),
+        gossip,
+        validation_config,
+        blob_dir(),
+        primary_scanner,
+        primary_posture,
+        false,
+        None,
+        None,
+    );
+    let mut router = api::DatasetRouter::new(api_state);
+    for extra in extra_datasets {
+        let extra_scanner = if extra.posture == DatasetPosture::Full {
+            shared_scanner.clone()
+        } else {
+            None
+        };
+        let extra_state = build_dataset_api_state(
+            shared,
+            extra.store,
+            None,
+            validation_config,
+            extra.blob_dir,
+            extra_scanner,
+            extra.posture,
+            config.neighborhood_datasets.iter().any(|n| n == &extra.name),
+            Some(primary_store.clone()),
+            shared_scanner.clone(),
+        );
+        router = router.with_dataset(extra.name, extra_state);
+    }
+    router
+}
+
 pub fn run() -> i32 {
     let argv: Vec<String> = std::env::args().collect();
     let program = argv.first().cloned().unwrap_or_else(|| "tinyweb".to_string());
@@ -979,6 +1071,9 @@ pub fn run() -> i32 {
 
     let mut config = NodeConfig::default();
     apply_env_overrides(&mut config);
+    // Structural hood again after parsing (idempotent): a config
+    // built without the env path still ends up neighborhood-ready.
+    ensure_structural_hood_dataset(&mut config);
     let config = match parse_args(&argv[1.min(argv.len())..], config) {
         Ok(ParseResult::Run(c)) => c,
         Ok(ParseResult::Help) => {
@@ -995,6 +1090,10 @@ pub fn run() -> i32 {
         eprintln!("error: configuration validation failed: {e}");
         return 1;
     }
+    println!(
+        "dataset \"{}\": structural neighborhood dataset always-on (served under /d/{}/)",
+        STRUCTURAL_HOOD_DATASET, STRUCTURAL_HOOD_DATASET
+    );
     let validation_config = config.validation_config();
 
     install_signal_handlers();
@@ -1529,39 +1628,17 @@ pub fn run() -> i32 {
         node_pubkey: keystore::keystore_get_public_key().ok(),
         tls_cert_sha256: tls_identity.cert_sha256.clone(),
     };
-    let api_state = build_dataset_api_state(
+    let router = build_dataset_router(
         &shared_api,
+        &config,
         store.clone(),
         Some(service.clone()),
         validation_config,
-        blob_dir(),
-        box_scanner.clone(),
         posture,
-        false,
-        None,
-        None,
+        box_scanner.clone(),
+        shared_scanner.clone(),
+        extra_datasets,
     );
-    let mut router = api::DatasetRouter::new(api_state);
-    for extra in extra_datasets {
-        let extra_scanner = if extra.posture == DatasetPosture::Full {
-            shared_scanner.clone()
-        } else {
-            None
-        };
-        let extra_state = build_dataset_api_state(
-            &shared_api,
-            extra.store,
-            None,
-            validation_config,
-            extra.blob_dir,
-            extra_scanner,
-            extra.posture,
-            config.neighborhood_datasets.iter().any(|n| n == &extra.name),
-            Some(store.clone()),
-            shared_scanner.clone(),
-        );
-        router = router.with_dataset(extra.name, extra_state);
-    }
     let mut api_server = match api::ApiServer::start_with_router(
         config.api_port,
         router,
@@ -1786,6 +1863,184 @@ mod tests {
         let (valid, rejected) = parse_datasets(Some(&format!("{},x", "b".repeat(32))));
         assert_eq!(valid.len(), 2);
         assert!(rejected.is_empty());
+    }
+
+    fn bare_api_request(method: &str, path: &str) -> api::Request {
+        api::Request {
+            method: method.to_string(),
+            path: path.to_string(),
+            query: String::new(),
+            headers: std::collections::HashMap::new(),
+            body: Vec::new(),
+        }
+    }
+
+    /// Build the router the way `run()` does, over fresh
+    /// in-memory stores (one per dataset in `config.datasets`).
+    fn built_router(config: &NodeConfig) -> api::DatasetRouter {
+        let shared = SharedApiServices {
+            wake_service: None,
+            turn_service: None,
+            reader_pubkey: None,
+            node_address: String::new(),
+            api_port: 8000,
+            gossip_port: 9000,
+            node_pubkey: None,
+            tls_cert_sha256: String::new(),
+        };
+        let fresh_store = || {
+            let s = Store::open_in_memory().unwrap();
+            s.init_schema().unwrap();
+            Arc::new(Mutex::new(s))
+        };
+        let extras = config
+            .datasets
+            .iter()
+            .map(|name| ExtraDataset {
+                name: name.clone(),
+                store: fresh_store(),
+                blob_dir: dataset_blob_dir(name),
+                posture: DatasetPosture::Full,
+            })
+            .collect();
+        build_dataset_router(
+            &shared,
+            config,
+            fresh_store(),
+            None,
+            GossipValidationConfig {
+                max_clock_skew_seconds: 300,
+                message_ttl_seconds: 30 * 24 * 60 * 60,
+                max_payload_bytes: 1024 * 1024,
+            },
+            DatasetPosture::Full,
+            None,
+            None,
+            extras,
+        )
+    }
+
+    fn datasets_listing(router: &api::DatasetRouter) -> serde_json::Value {
+        let resp = router.handle(&bare_api_request("GET", "/datasets"));
+        assert_eq!(resp.status, 200);
+        serde_json::from_slice(&resp.body).unwrap()
+    }
+
+    #[test]
+    fn ensure_structural_hood_dataset_adds_hood_and_preserves_operator_config() {
+        // No operator config at all -> hood appears in both lists.
+        let mut cfg = NodeConfig::default();
+        ensure_structural_hood_dataset(&mut cfg);
+        assert_eq!(cfg.datasets, vec![STRUCTURAL_HOOD_DATASET.to_string()]);
+        assert_eq!(
+            cfg.neighborhood_datasets,
+            vec![STRUCTURAL_HOOD_DATASET.to_string()]
+        );
+        // Idempotent: a second pass adds nothing.
+        ensure_structural_hood_dataset(&mut cfg);
+        assert_eq!(cfg.datasets.len(), 1);
+        assert_eq!(cfg.neighborhood_datasets.len(), 1);
+        // Operator datasets are never removed or reordered.
+        let mut cfg = NodeConfig::default();
+        cfg.datasets = vec!["foo".to_string()];
+        ensure_structural_hood_dataset(&mut cfg);
+        assert_eq!(
+            cfg.datasets,
+            vec!["foo".to_string(), STRUCTURAL_HOOD_DATASET.to_string()]
+        );
+        assert_eq!(
+            cfg.neighborhood_datasets,
+            vec![STRUCTURAL_HOOD_DATASET.to_string()]
+        );
+        // Operator already named hood in one list only -> the
+        // other list gains it, with no duplicates anywhere.
+        let mut cfg = NodeConfig::default();
+        cfg.neighborhood_datasets = vec![STRUCTURAL_HOOD_DATASET.to_string()];
+        ensure_structural_hood_dataset(&mut cfg);
+        assert_eq!(cfg.datasets, vec![STRUCTURAL_HOOD_DATASET.to_string()]);
+        assert_eq!(cfg.neighborhood_datasets.len(), 1);
+        let mut cfg = NodeConfig::default();
+        cfg.datasets = vec![STRUCTURAL_HOOD_DATASET.to_string()];
+        ensure_structural_hood_dataset(&mut cfg);
+        assert_eq!(cfg.datasets.len(), 1);
+        assert_eq!(
+            cfg.neighborhood_datasets,
+            vec![STRUCTURAL_HOOD_DATASET.to_string()]
+        );
+    }
+
+    #[test]
+    fn structural_hood_served_with_no_dataset_env() {
+        // (a) No TINYWEB_DATASETS / TINYWEB_NEIGHBORHOOD_DATASETS:
+        // the default config plus the structural ensure is what
+        // apply_env_overrides produces on such a box.
+        let mut cfg = NodeConfig::default();
+        ensure_structural_hood_dataset(&mut cfg);
+        // An empty hood dataset initializes cleanly on a fresh
+        // store (this is the run() per-dataset init path, in
+        // memory): no members, no clan config needed to serve.
+        let hood_store = Store::open_in_memory().unwrap();
+        hood_store.init_schema().unwrap();
+        assert!(hood_store.neighborhood_members_list().unwrap().is_empty());
+
+        let router = built_router(&cfg);
+        // Founding is auth-gated (401), NOT a router 404.
+        let resp = router.handle(&bare_api_request(
+            "POST",
+            "/d/hood/neighborhood/found",
+        ));
+        assert_eq!(resp.status, 401, "found: {}", String::from_utf8_lossy(&resp.body));
+        // The listing names hood as a neighborhood dataset.
+        let listing = datasets_listing(&router);
+        let hood = listing
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|e| e["id"] == STRUCTURAL_HOOD_DATASET)
+            .expect("hood must be listed");
+        assert_eq!(hood["kind"], "neighborhood");
+    }
+
+    #[test]
+    fn structural_hood_served_alongside_operator_dataset() {
+        // (b) Operator config TINYWEB_DATASETS=foo: hood is still
+        // served and foo still works.
+        let (valid, rejected) = parse_datasets(Some("foo"));
+        assert!(rejected.is_empty());
+        let mut cfg = NodeConfig::default();
+        cfg.datasets = valid;
+        ensure_structural_hood_dataset(&mut cfg);
+        assert_eq!(
+            cfg.datasets,
+            vec!["foo".to_string(), STRUCTURAL_HOOD_DATASET.to_string()]
+        );
+
+        let router = built_router(&cfg);
+        let resp = router.handle(&bare_api_request(
+            "POST",
+            "/d/hood/neighborhood/found",
+        ));
+        assert_eq!(resp.status, 401, "hood found: {}", String::from_utf8_lossy(&resp.body));
+        // foo dispatches to its own dataset: a protected route is
+        // auth-gated there (401), not a router 404.
+        let resp = router.handle(&bare_api_request("GET", "/d/foo/users"));
+        assert_eq!(resp.status, 401, "foo users: {}", String::from_utf8_lossy(&resp.body));
+        // Both datasets are listed, hood as the neighborhood.
+        let listing = datasets_listing(&router);
+        let ids: Vec<&str> = listing
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|e| e["id"].as_str().unwrap())
+            .collect();
+        assert_eq!(ids, vec!["primary", "foo", "hood"]);
+        let kinds: Vec<&str> = listing
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|e| e["kind"].as_str().unwrap())
+            .collect();
+        assert_eq!(kinds, vec!["home", "home", "neighborhood"]);
     }
 
     #[test]
