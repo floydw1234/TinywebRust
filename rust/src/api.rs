@@ -430,8 +430,17 @@ pub fn validate_request_auth_at(
     // 6. The user must be registered before a replay slot is recorded
     // (unregistered keys cannot grow the cache). Replay state remains
     // process-local — a restart clears it while timestamps may still
-    // be inside the window.
-    if !store.user_exists(&pubkey) {
+    // be inside the window. Founding bootstrap: `NeighborhoodFound`
+    // and `NeighborhoodAccept` are exempt from this step only — the
+    // hood dataset is empty on a fresh box, and both handlers carry
+    // their own signed authorization, so no caller could ever be
+    // registered first. Signature/digest/replay checks above stay
+    // intact for them; every other route stays member-gated.
+    let bootstrap_route = matches!(
+        route(&request.path),
+        Route::NeighborhoodFound | Route::NeighborhoodAccept
+    );
+    if !bootstrap_route && !store.user_exists(&pubkey) {
         return Err(RequestAuthResult::UserNotRegistered);
     }
 
@@ -1511,6 +1520,49 @@ fn dataset_founder_pubkey(state: &ApiState) -> Option<String> {
             .find(|r| r.role == crate::store::HouseholdMemberRole::Founder)
             .map(|r| hex_encode(&r.pubkey)),
         Err(_) => None,
+    }
+}
+
+/// Founding authorization for `POST /neighborhood/found` on an
+/// already-seeded hood dataset the requester must be that dataset's
+/// roster founder; on an empty hood store (fresh box) the requester
+/// must be the primary dataset's founder, read through the hood
+/// state's home store (wired by `run()` for every extra dataset).
+/// A hood state with neither falls back to the handler's signed
+/// founding proofs as the gate.
+fn founding_founder_authorized(state: &ApiState, requester: &[u8; PUBKEY_SIZE]) -> bool {
+    if let Some(founder_hex) = dataset_founder_pubkey(state) {
+        return hex_decode_32(&founder_hex) == Some(*requester);
+    }
+    let Some(home_store) = &state.home_store else {
+        return true;
+    };
+    let home = home_store.lock().unwrap();
+    match home.roster_users_list() {
+        Ok(rows) => rows.iter().any(|r| {
+            &r.pubkey == requester && r.role == crate::store::HouseholdMemberRole::Founder
+        }),
+        Err(_) => false,
+    }
+}
+
+/// Register a founding/accepting household founder as a user of
+/// the hood dataset store after a successful bootstrap handler, so
+/// their subsequent calls pass normal request auth. Non-fatal: the
+/// founding/acceptance writes have already committed.
+fn register_hood_founder(
+    store: &Store,
+    founder: &[u8; PUBKEY_SIZE],
+    household_name: &str,
+    founding: bool,
+) {
+    let role = if founding {
+        crate::store::HouseholdMemberRole::Founder
+    } else {
+        crate::store::HouseholdMemberRole::User
+    };
+    if let Err(e) = store.user_register_with_role(founder, household_name, role) {
+        neighborhood_reject(&format!("hood founder registration failed: {e}"));
     }
 }
 
@@ -8429,10 +8481,14 @@ fn founding_reject(reason: &str) {
     eprintln!("api founding: rejected: {reason}");
 }
 
-/// `GET /neighborhood/members` — enrolled members list this
-/// dataset's member households (both approvals per row).
+/// `GET /neighborhood/members` — registered hood users list this
+/// dataset's member households (both approvals per row). Hood
+/// membership is household-level: a founder registered by the
+/// found/accept bootstrap (or a member replicated into the hood
+/// roster) is the gate; no separate device enrollment exists in
+/// the hood store for member households yet.
 fn handle_neighborhood_members(state: &ApiState, request: &Request) -> Response {
-    if let Err(r) = authenticate_enrolled(state, request, "neighborhood members") {
+    if let Err(r) = authenticate(state, request) {
         return r;
     }
     let store = state.store.lock().unwrap();
@@ -8580,6 +8636,21 @@ fn handle_neighborhood_accept(state: &ApiState, request: &Request) -> Response {
             return Response::json_error(403, "Remote neighborhood pairing requires the designated organizer as one of the two approvers");
         }
     }
+    // Bootstrap TWREQUEST (optional): box-to-box forwarding sends
+    // no auth headers and is authorized by the body signatures
+    // below; when a caller does present TWREQUEST headers, the
+    // `user_exists` step is exempt for this route and the signed
+    // caller must be the household founder named in the body.
+    if has_auth_headers(request) {
+        let caller = match authenticate(state, request) {
+            Ok(k) => k,
+            Err(r) => return r,
+        };
+        if caller != household_founder {
+            neighborhood_reject("accept caller is not the household founder");
+            return Response::json_error(403, "Accept caller must be the household founder");
+        }
+    }
     if let Err(e) = crate::identity::verify_neighborhood_accept(&neighborhood_founder, &household_founder, &household_name, accepted_at, &accept_signature) {
         neighborhood_reject(&format!("accept signature rejected: {e}"));
         return Response::json_error(401, "Invalid accept signature");
@@ -8605,10 +8676,16 @@ fn handle_neighborhood_accept(state: &ApiState, request: &Request) -> Response {
         return Response::json_error(400, "Accept does not match the pending admission");
     }
     match store.neighborhood_member_accept(&household_founder, accepted_at, &accept_signature) {
-        Ok(true) => match store.neighborhood_member_get(&household_founder) {
-            Ok(Some(row)) => Response::json(200, neighborhood_member_json(&row).to_string()),
-            _ => Response::json_error(500, "Internal error"),
-        },
+        Ok(true) => {
+            // Bootstrap registration: the accepting household
+            // founder becomes a hood user, so their subsequent
+            // clan/members calls pass normal request auth.
+            register_hood_founder(&store, &household_founder, &household_name, false);
+            match store.neighborhood_member_get(&household_founder) {
+                Ok(Some(row)) => Response::json(200, neighborhood_member_json(&row).to_string()),
+                _ => Response::json_error(500, "Internal error"),
+            }
+        }
         Ok(false) => Response::json_error(409, "Household admission is not pending"),
         Err(e) => {
             neighborhood_reject(&format!("accept store error: {e}"));
@@ -8626,13 +8703,20 @@ fn handle_neighborhood_accept(state: &ApiState, request: &Request) -> Response {
 /// `founded_at`, `signature` (over
 /// `identity::clan_founding_digest`), `admit_signature`,
 /// `accept_signature` (the P2 self-admission pair at
-/// `founded_at`). TWREQUEST-enrolled; requester must be this
-/// dataset's founder.
+/// `founded_at`). Founding bootstrap: TWREQUEST signature only
+/// (no `user_exists`/enrollment gate — the hood store starts
+/// empty); the requester must be the hood dataset's founder, or
+/// the primary dataset's founder on a fresh hood store.
 fn handle_neighborhood_found(state: &ApiState, request: &Request) -> Response {
     if !state.is_neighborhood {
         return Response::json_error(404, "Not Found in the neighborhood");
     }
-    let requester = match authenticate_enrolled(state, request, "neighborhood found") {
+    // Bootstrap auth: TWREQUEST signature/digest/replay only (the
+    // `user_exists` step is exempt for this route — the hood store
+    // is empty on a fresh box). No enrolled-device gate here: the
+    // caller's devices live in the primary dataset, and the handler
+    // proofs below are the authorization.
+    let requester = match authenticate(state, request) {
         Ok(k) => k,
         Err(r) => return r,
     };
@@ -8695,11 +8779,7 @@ fn handle_neighborhood_found(state: &ApiState, request: &Request) -> Response {
         founding_reject("found missing accept_signature");
         return Response::json_error(400, "Missing or invalid accept_signature");
     };
-    let Some(founder_hex) = dataset_founder_pubkey(state) else {
-        founding_reject("found on unfounded dataset");
-        return Response::json_error(409, "Dataset has no founder yet");
-    };
-    if hex_decode_32(&founder_hex) != Some(requester) {
+    if !founding_founder_authorized(state, &requester) {
         founding_reject("found requester is not the dataset founder");
         return Response::json_error(403, "Only the neighborhood founder may found the neighborhood");
     }
@@ -8728,6 +8808,7 @@ fn handle_neighborhood_found(state: &ApiState, request: &Request) -> Response {
         if existing.neighborhood_founder_pubkey == requester
             && existing.neighborhood_name == neighborhood_name
         {
+            register_hood_founder(&store, &requester, &founding_household_name, true);
             return match store.neighborhood_member_get(&requester) {
                 Ok(Some(row)) => Response::json(
                     200,
@@ -8754,6 +8835,10 @@ fn handle_neighborhood_found(state: &ApiState, request: &Request) -> Response {
     {
         return Response::json_error(500, "Store error");
     }
+    // Bootstrap registration: the founding founder becomes a hood
+    // user (Founder role, so admit's dataset-founder check and the
+    // clan/members reads pass normal auth from here on).
+    register_hood_founder(&store, &requester, &founding_household_name, true);
     match store.neighborhood_member_get(&requester) {
         Ok(Some(row)) => Response::json(
             200,
@@ -8764,12 +8849,13 @@ fn handle_neighborhood_found(state: &ApiState, request: &Request) -> Response {
 }
 
 /// `GET /neighborhood/clan` — clan-config + member households
-/// of this neighborhood dataset (enrolled readers).
+/// of this neighborhood dataset (registered hood users; see
+/// `handle_neighborhood_members` for the gate).
 fn handle_neighborhood_clan(state: &ApiState, request: &Request) -> Response {
     if !state.is_neighborhood {
         return Response::json_error(404, "Not Found in the neighborhood");
     }
-    if let Err(r) = authenticate_enrolled(state, request, "neighborhood clan") {
+    if let Err(r) = authenticate(state, request) {
         return r;
     }
     let store = state.store.lock().unwrap();
@@ -15604,6 +15690,222 @@ mod tests {
         let v: serde_json::Value = serde_json::from_slice(&resp.body).unwrap();
         assert_eq!(v["status"], "removed");
         assert_eq!(v["removed_signature"], hex_encode(&remove_sig));
+    }
+
+    #[test]
+    fn founding_bootstrap_found_accept_on_empty_hood() {
+        use ed25519_dalek::Signer as _;
+        let now = now_epoch();
+        let fa = make_identity(31, 32, "phone", now);
+        let hb = make_identity(41, 42, "phone", now);
+        let stranger = make_identity(61, 62, "phone", now);
+        let recovery_pk = SigningKey::from_bytes(&[99u8; 32])
+            .verifying_key()
+            .to_bytes();
+        // Fresh stores the way run() builds the router: the founder
+        // key is registered ONLY in the primary dataset; the hood
+        // store starts empty, home-carry wired like main's extras.
+        let primary = empty_state();
+        seed_founder(&primary, &fa, &recovery_pk, now);
+        let hood = empty_state()
+            .with_neighborhood(true)
+            .with_home_carry(Some(primary.store.clone()), None);
+        {
+            let hood_store = hood.store.lock().unwrap();
+            assert_eq!(hood_store.user_count().unwrap(), 0);
+            assert!(!hood_store.user_exists(&fa.member_pk));
+        }
+        let router = DatasetRouter::new(primary).with_dataset("hood", hood);
+        let found_body = |signer: &TestIdentity, name: &str, household_name: &str, at: u64| {
+            let hid = hex_encode(&signer.member_pk);
+            let sig = signer
+                .member
+                .sign(&crate::identity::clan_founding_digest(
+                    &signer.member_pk,
+                    &hid,
+                    name,
+                    at,
+                ))
+                .to_bytes();
+            let admit = signer
+                .member
+                .sign(&crate::identity::neighborhood_admit_digest(
+                    &signer.member_pk,
+                    &signer.member_pk,
+                    household_name,
+                    at,
+                ))
+                .to_bytes();
+            let accept = signer
+                .member
+                .sign(&crate::identity::neighborhood_accept_digest(
+                    &signer.member_pk,
+                    &signer.member_pk,
+                    household_name,
+                    at,
+                ))
+                .to_bytes();
+            json!({
+                "neighborhood_name": name, "household_id": hid,
+                "founding_household_name": household_name, "founded_at": at,
+                "signature": hex_encode(&sig), "admit_signature": hex_encode(&admit),
+                "accept_signature": hex_encode(&accept),
+            })
+            .to_string()
+            .into_bytes()
+        };
+        // Bad founder proof: valid TWREQUEST, garbage founding
+        // signature -> 401 (bootstrap keeps handler proofs).
+        let mut bad: serde_json::Value =
+            serde_json::from_slice(&found_body(&fa, "Maple Clan", "Founding Household", now))
+                .unwrap();
+        bad["signature"] = json!(hex_encode(&[0u8; 64]));
+        let resp = router.handle(&prefixed(
+            signed_request_with_body(
+                &fa.member,
+                &fa.member_pk,
+                "POST",
+                "/neighborhood/found",
+                "",
+                now_epoch(),
+                &bad.to_string().into_bytes(),
+            ),
+            "/d/hood",
+        ));
+        assert_eq!(resp.status, 401, "bad founder proof: {}", String::from_utf8_lossy(&resp.body));
+        // An unregistered non-founder with a self-consistent proof
+        // is not the primary founder -> 403.
+        let resp = router.handle(&prefixed(
+            signed_request_with_body(
+                &stranger.member,
+                &stranger.member_pk,
+                "POST",
+                "/neighborhood/found",
+                "",
+                now_epoch(),
+                &found_body(&stranger, "Maple Clan", "Stranger Household", now),
+            ),
+            "/d/hood",
+        ));
+        assert_eq!(resp.status, 403, "stranger found: {}", String::from_utf8_lossy(&resp.body));
+        // Found succeeds on the empty hood dataset.
+        let found_req = prefixed(
+            signed_request_with_body(
+                &fa.member,
+                &fa.member_pk,
+                "POST",
+                "/neighborhood/found",
+                "",
+                now_epoch(),
+                &found_body(&fa, "Maple Clan", "Founding Household", now),
+            ),
+            "/d/hood",
+        );
+        let resp = router.handle(&found_req);
+        assert_eq!(resp.status, 200, "found: {}", String::from_utf8_lossy(&resp.body));
+        let v: serde_json::Value = serde_json::from_slice(&resp.body).unwrap();
+        assert_eq!(v["clan_config"]["neighborhood_name"], "Maple Clan");
+        assert_eq!(v["member"]["status"], "active");
+        // Replay of the identical TWREQUEST is still refused.
+        let resp = router.handle(&found_req);
+        assert_eq!(resp.status, 401, "replayed found: {}", String::from_utf8_lossy(&resp.body));
+        assert!(String::from_utf8_lossy(&resp.body).contains("Replayed request"));
+        // An unregistered key still gets UserNotRegistered on a
+        // non-bootstrap hood route.
+        let resp = router.handle(&prefixed(
+            signed_request(&hb.member, &hb.member_pk, "GET", "/neighborhood/clan", "", now_epoch()),
+            "/d/hood",
+        ));
+        assert_eq!(resp.status, 401, "unregistered clan: {}", String::from_utf8_lossy(&resp.body));
+        assert!(String::from_utf8_lossy(&resp.body).contains("User not registered"));
+        // The neighborhood founder admits Household B.
+        let admit_at = now + 1;
+        let admit_sig = fa
+            .member
+            .sign(&crate::identity::neighborhood_admit_digest(
+                &fa.member_pk,
+                &hb.member_pk,
+                "Household B",
+                admit_at,
+            ))
+            .to_bytes();
+        let mut req = bare_request("POST", "/neighborhood/admit");
+        req.body = json!({
+            "neighborhood_founder_pubkey": hex_encode(&fa.member_pk),
+            "household_founder_pubkey": hex_encode(&hb.member_pk),
+            "household_name": "Household B", "admitted_at": admit_at,
+            "admit_signature": hex_encode(&admit_sig),
+        })
+        .to_string()
+        .into_bytes();
+        let resp = router.handle(&prefixed(req, "/d/hood"));
+        assert_eq!(resp.status, 200, "admit B: {}", String::from_utf8_lossy(&resp.body));
+        // Accept presented by the wrong TWREQUEST caller -> 403.
+        let accept_at = now + 2;
+        let accept_sig = hb
+            .member
+            .sign(&crate::identity::neighborhood_accept_digest(
+                &fa.member_pk,
+                &hb.member_pk,
+                "Household B",
+                accept_at,
+            ))
+            .to_bytes();
+        let accept_body = json!({
+            "neighborhood_founder_pubkey": hex_encode(&fa.member_pk),
+            "household_founder_pubkey": hex_encode(&hb.member_pk),
+            "household_name": "Household B", "accepted_at": accept_at,
+            "accept_signature": hex_encode(&accept_sig),
+        })
+        .to_string()
+        .into_bytes();
+        let resp = router.handle(&prefixed(
+            signed_request_with_body(
+                &fa.member,
+                &fa.member_pk,
+                "POST",
+                "/neighborhood/accept",
+                "",
+                now_epoch(),
+                &accept_body,
+            ),
+            "/d/hood",
+        ));
+        assert_eq!(resp.status, 403, "wrong-caller accept: {}", String::from_utf8_lossy(&resp.body));
+        // Household B's founder accepts (bootstrap TWREQUEST: not
+        // yet a hood user) -> active.
+        let resp = router.handle(&prefixed(
+            signed_request_with_body(
+                &hb.member,
+                &hb.member_pk,
+                "POST",
+                "/neighborhood/accept",
+                "",
+                now_epoch(),
+                &accept_body,
+            ),
+            "/d/hood",
+        ));
+        assert_eq!(resp.status, 200, "accept B: {}", String::from_utf8_lossy(&resp.body));
+        let v: serde_json::Value = serde_json::from_slice(&resp.body).unwrap();
+        assert_eq!(v["status"], "active");
+        // Both founders can now read clan and members on the hood.
+        for founder in [&fa, &hb] {
+            let resp = router.handle(&prefixed(
+                signed_request(&founder.member, &founder.member_pk, "GET", "/neighborhood/clan", "", now_epoch()),
+                "/d/hood",
+            ));
+            assert_eq!(resp.status, 200, "clan: {}", String::from_utf8_lossy(&resp.body));
+            let v: serde_json::Value = serde_json::from_slice(&resp.body).unwrap();
+            assert_eq!(v["count"], 2);
+            let resp = router.handle(&prefixed(
+                signed_request(&founder.member, &founder.member_pk, "GET", "/neighborhood/members", "", now_epoch()),
+                "/d/hood",
+            ));
+            assert_eq!(resp.status, 200, "members: {}", String::from_utf8_lossy(&resp.body));
+            let v: serde_json::Value = serde_json::from_slice(&resp.body).unwrap();
+            assert_eq!(v["count"], 2);
+        }
     }
 
     fn router_datasets_listing_null_founder_and_light_posture() {
