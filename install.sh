@@ -141,8 +141,8 @@ version_le() {
 # ELF e_machine (bytes 18-19, little-endian on every supported target).
 binary_arch() {
     local path="$1" b18 b19 machine
-    b18="$(od -An -tu1 -j18 -N1 "$path" 2>/dev/null | tr -d ' ')"
-    b19="$(od -An -tu1 -j19 -N1 "$path" 2>/dev/null | tr -d ' ')"
+    b18="$(od -An -tu1 -j18 -N1 "$path" 2>/dev/null | tr -d ' ' || true)"
+    b19="$(od -An -tu1 -j19 -N1 "$path" 2>/dev/null | tr -d ' ' || true)"
     [ -n "$b18" ] && [ -n "$b19" ] || { echo ""; return; }
     machine=$(( b18 + b19 * 256 ))
     case "$machine" in
@@ -154,20 +154,39 @@ binary_arch() {
     esac
 }
 
-# Highest GLIBC_x.y the binary requires, via whichever binutil exists.
+# Highest GLIBC_x.y the binary requires. This function must NEVER
+# fail: it runs inside a command substitution under
+# `set -euo pipefail`, so any non-zero exit here would kill the
+# installer silently before the caller can warn and continue (the
+# stock-Pi failure this gate exists to prevent). Every probe is
+# guarded and the empty result means "could not determine".
+#
+# Probe order: readelf/objdump/strings when binutils is installed.
+# On a stock Pi OS / Debian box there is no binutils, so fall back
+# to scanning the raw binary with grep -a: the GLIBC_ version-need
+# names are plain ASCII in the ELF string tables, and grep is a
+# base tool the installer already needs (same class as the od ELF
+# check above). No extra package is ever required to install.
 binary_required_glibc() {
-    local path="$1" out=""
+    local path="$1" versions=""
     if command -v readelf >/dev/null 2>&1; then
-        out="$(readelf --version-info "$path" 2>/dev/null || true)"
+        versions="$(readelf --version-info "$path" 2>/dev/null \
+            | grep -oE 'GLIBC_[0-9]+\.[0-9]+' || true)"
     fi
-    if [ -z "$out" ] && command -v objdump >/dev/null 2>&1; then
-        out="$(objdump -T "$path" 2>/dev/null || true)"
+    if [ -z "$versions" ] && command -v objdump >/dev/null 2>&1; then
+        versions="$(objdump -T "$path" 2>/dev/null \
+            | grep -oE 'GLIBC_[0-9]+\.[0-9]+' || true)"
     fi
-    if [ -z "$out" ] && command -v strings >/dev/null 2>&1; then
-        out="$(strings "$path" 2>/dev/null || true)"
+    if [ -z "$versions" ] && command -v strings >/dev/null 2>&1; then
+        versions="$(strings "$path" 2>/dev/null \
+            | grep -oE 'GLIBC_[0-9]+\.[0-9]+' || true)"
     fi
-    echo "$out" | grep -oE 'GLIBC_[0-9]+\.[0-9]+' | sed 's/^GLIBC_//' \
-        | sort -t. -k1,1n -k2,2n | tail -1
+    if [ -z "$versions" ]; then
+        versions="$(grep -a -oE 'GLIBC_[0-9]+\.[0-9]+' "$path" 2>/dev/null || true)"
+    fi
+    [ -n "$versions" ] || return 0
+    printf '%s\n' "$versions" | sed 's/^GLIBC_//' \
+        | sort -t. -k1,1n -k2,2n | tail -n 1 || true
 }
 
 verify_binary() {
@@ -177,7 +196,7 @@ verify_binary() {
 
     # It must be an ELF executable at all.
     local magic
-    magic="$(od -An -tx1 -N4 "$path" 2>/dev/null | tr -d ' \n')"
+    magic="$(od -An -tx1 -N4 "$path" 2>/dev/null | tr -d ' \n' || true)"
     [ "$magic" = "7f454c46" ] || die "$path is not an ELF binary (magic: ${magic:-unreadable}); supply the tinyweb binary built for ${HOST_PLATFORM}."
 
     local bin_arch
@@ -189,14 +208,19 @@ verify_binary() {
     # glibc: the binary must not require a newer glibc than the host has.
     # This is the gate that turns the Dec 11 spark->Debian failure into
     # an install-time refusal instead of a loader error after deploy.
+    # The probe must never be able to kill the installer: an
+    # undetermined requirement degrades to a warning, never to a
+    # silent exit. Only a proven mismatch refuses.
     local required
-    required="$(binary_required_glibc "$path")"
+    required="$(binary_required_glibc "$path" || true)"
     if [ -n "$required" ] && [ -n "$HOST_GLIBC" ]; then
         if ! version_le "$required" "$HOST_GLIBC"; then
             die "glibc mismatch: $path requires glibc $required but this host has glibc $HOST_GLIBC ($HOST_DISTRO_PRETTY). A binary built on a newer-glibc platform does not run here. Use the tinyweb artifact built for ${HOST_PLATFORM} (built on this target class), never a copy from a newer platform."
         fi
     elif [ -z "$required" ]; then
-        info "warning: could not read required GLIBC_ versions from $path (no readelf/objdump/strings); skipping the glibc gate for this binary"
+        info "warning: could not determine which glibc versions $path requires; skipping the glibc gate and continuing. If the node then fails to start with a GLIBC_ loader error, use the tinyweb artifact built for ${HOST_PLATFORM}."
+    elif [ -z "$HOST_GLIBC" ]; then
+        info "warning: could not determine this host's glibc version (the binary requires glibc $required); skipping the glibc gate and continuing. If the node then fails to start with a GLIBC_ loader error, use the tinyweb artifact built for ${HOST_PLATFORM}."
     fi
 
     # Every dynamic library must resolve on THIS host. A binary that
@@ -376,7 +400,7 @@ main() {
 
     local bin
     bin="$(find_binary)"
-    [ -n "$bin" ] || die "no node binary found; pass --binary PATH (an artifact built for ${HOST_PLATFORM}), or place one beside install.sh"
+    [ -n "$bin" ] || die "no node binary found; copy the tinyweb artifact built for ${HOST_PLATFORM} to this box first (for example with scp), then pass it with --binary PATH, or place it beside install.sh"
     info "binary: $bin"
     verify_binary "$bin"
 
