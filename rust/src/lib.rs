@@ -202,7 +202,7 @@ fn parse_light_datasets(value: Option<&str>) -> Vec<String> {
 
 /// A dataset name is valid when it matches `[a-z0-9-]{1,32}`
 /// (checked after trim + ASCII lowercase).
-fn dataset_name_valid(name: &str) -> bool {
+pub fn dataset_name_valid(name: &str) -> bool {
     !name.is_empty()
         && name.len() <= 32
         && name
