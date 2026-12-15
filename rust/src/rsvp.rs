@@ -202,7 +202,29 @@ pub fn verify_event_rsvp_envelope(
     envelope: &Envelope,
     now: u64,
 ) -> Result<EventRsvpRecord> {
-    match verify_event_rsvp_envelope_inner(store, envelope, now) {
+    verify_event_rsvp_envelope_bound(store, envelope, now, None)
+}
+
+/// Hood variant of [`verify_event_rsvp_envelope`]: the acting
+/// member is the TWREQUEST caller authenticated by family
+/// membership (the envelope carries only a device key). The
+/// envelope signature check is unchanged.
+pub fn verify_event_rsvp_envelope_for_member(
+    store: &Store,
+    envelope: &Envelope,
+    now: u64,
+    actor_member: &[u8; PUBKEY_SIZE],
+) -> Result<EventRsvpRecord> {
+    verify_event_rsvp_envelope_bound(store, envelope, now, Some(*actor_member))
+}
+
+fn verify_event_rsvp_envelope_bound(
+    store: &Store,
+    envelope: &Envelope,
+    now: u64,
+    actor_member: Option<[u8; PUBKEY_SIZE]>,
+) -> Result<EventRsvpRecord> {
+    match verify_event_rsvp_envelope_inner(store, envelope, now, actor_member) {
         Ok(record) => Ok(record),
         Err(e) => {
             let sender = envelope
@@ -216,10 +238,42 @@ pub fn verify_event_rsvp_envelope(
     }
 }
 
+/// Hood projection fallback, mirroring
+/// `intercom::hood_house_announcement_record`: a well-formed,
+/// validly signed RSVP envelope stored on a hood dataset
+/// projects with its signing device key as actor.
+pub fn hood_event_rsvp_record(envelope: &Envelope) -> Option<EventRsvpRecord> {
+    let header = envelope.header.as_ref()?;
+    if header.content_type != CONTENT_EVENT_RSVP {
+        return None;
+    }
+    let (event_id, status) =
+        parse_event_rsvp_payload(&envelope.payload_ciphertext).ok()?;
+    let actor_device =
+        <[u8; PUBKEY_SIZE]>::try_from(header.sender_pubkey.as_slice()).ok()?;
+    if !header.recipients_pubkey.is_empty()
+        || !header.group_id.is_empty()
+        || !envelope.keywraps.is_empty()
+    {
+        return None;
+    }
+    if !validation::verify_envelope_signature(envelope) {
+        return None;
+    }
+    Some(EventRsvpRecord {
+        event_id,
+        status,
+        updated_at: header.timestamp,
+        actor_member_pubkey: actor_device,
+        actor_device_pubkey: actor_device,
+    })
+}
+
 fn verify_event_rsvp_envelope_inner(
     store: &Store,
     envelope: &Envelope,
     now: u64,
+    bound_member: Option<[u8; PUBKEY_SIZE]>,
 ) -> Result<EventRsvpRecord> {
     let header = envelope
         .header
@@ -242,13 +296,16 @@ fn verify_event_rsvp_envelope_inner(
     if !validation::verify_envelope_signature(envelope) {
         return Err(Error::BadSignature);
     }
-    let Some(actor_member) = store.member_for_device_pubkey(&actor_device)? else {
+    let Some(actor_member) = (match bound_member {
+        Some(member) => Some(member),
+        None => store.member_for_device_or_hood(&actor_device)?,
+    }) else {
         return Err(Error::ActorNotEnrolled(format!(
             "device={} is not enrolled",
             hex(&actor_device)
         )));
     };
-    if !store.device_is_trusted(&actor_member, &actor_device, now)? {
+    if !store.device_trusted_for_member(&actor_member, &actor_device, now)? {
         return Err(Error::ActorNotEnrolled(format!(
             "member={} device={}",
             hex(&actor_member),

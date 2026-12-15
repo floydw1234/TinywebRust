@@ -355,13 +355,13 @@ fn verify_photo_comment_envelope_inner(
         &digest,
         &record.signature,
     )?;
-    if !store.user_exists(&record.actor_member_pubkey) {
+    if !store.registered_or_hood_member(&record.actor_member_pubkey) {
         return Err(Error::ActorNotEnrolled(format!(
             "member={} is not registered",
             hex(&record.actor_member_pubkey)
         )));
     }
-    if !store.device_is_trusted(
+    if !store.device_trusted_for_member(
         &record.actor_member_pubkey,
         &record.actor_device_pubkey,
         now,

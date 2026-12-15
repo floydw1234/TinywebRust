@@ -456,13 +456,13 @@ fn verify_blob_envelope_inner(
     // The sender must be registered and the acting device
     // must be an enrolled, currently trusted device of the
     // acting member.
-    if !store.user_exists(sender_member) {
+    if !store.registered_or_hood_member(sender_member) {
         return Err(Error::ActorNotEnrolled(format!(
             "sender member={} is not registered",
             hex(sender_member)
         )));
     }
-    if !store.device_is_trusted(actor_member, actor_device, now)? {
+    if !store.device_trusted_for_member(actor_member, actor_device, now)? {
         return Err(Error::ActorNotEnrolled(format!(
             "member={} device={}",
             hex(actor_member),

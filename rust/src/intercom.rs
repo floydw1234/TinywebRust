@@ -173,7 +173,31 @@ pub fn verify_house_announcement_envelope(
     envelope: &Envelope,
     now: u64,
 ) -> Result<HouseAnnouncementRecord> {
-    match verify_house_announcement_envelope_inner(store, envelope, now) {
+    verify_house_announcement_envelope_bound(store, envelope, now, None)
+}
+
+/// Like [`verify_house_announcement_envelope`], but for a hood
+/// dataset, where the envelope carries only a device key and no
+/// device rows exist: the acting member is the TWREQUEST caller
+/// the API layer authenticated by family membership, and the
+/// parent gate resolves through the member's hood role. The
+/// envelope signature check is unchanged.
+pub fn verify_house_announcement_envelope_for_member(
+    store: &Store,
+    envelope: &Envelope,
+    now: u64,
+    actor_member: &[u8; PUBKEY_SIZE],
+) -> Result<HouseAnnouncementRecord> {
+    verify_house_announcement_envelope_bound(store, envelope, now, Some(*actor_member))
+}
+
+fn verify_house_announcement_envelope_bound(
+    store: &Store,
+    envelope: &Envelope,
+    now: u64,
+    actor_member: Option<[u8; PUBKEY_SIZE]>,
+) -> Result<HouseAnnouncementRecord> {
+    match verify_house_announcement_envelope_inner(store, envelope, now, actor_member) {
         Ok(record) => Ok(record),
         Err(e) => {
             let sender = envelope
@@ -187,10 +211,44 @@ pub fn verify_house_announcement_envelope(
     }
 }
 
+/// Hood projection fallback: an announcement envelope that the
+/// API layer already accepted under a member-bound verification
+/// (see [`verify_house_announcement_envelope_for_member`]) must
+/// still project from the stored envelope alone, where no member
+/// binding survives. Returns the record with the signing device
+/// key as its actor when the envelope is well-formed and its
+/// signature verifies; the caller gates this on the store
+/// actually holding hood families.
+pub fn hood_house_announcement_record(envelope: &Envelope) -> Option<HouseAnnouncementRecord> {
+    let header = envelope.header.as_ref()?;
+    if header.content_type != CONTENT_HOUSE_ANNOUNCEMENT {
+        return None;
+    }
+    let text = parse_house_announcement_payload(&envelope.payload_ciphertext).ok()?;
+    let actor_device =
+        <[u8; PUBKEY_SIZE]>::try_from(header.sender_pubkey.as_slice()).ok()?;
+    if !header.recipients_pubkey.is_empty()
+        || !header.group_id.is_empty()
+        || !envelope.keywraps.is_empty()
+    {
+        return None;
+    }
+    if !validation::verify_envelope_signature(envelope) {
+        return None;
+    }
+    Some(HouseAnnouncementRecord {
+        text,
+        created_at: header.timestamp,
+        actor_member_pubkey: actor_device,
+        actor_device_pubkey: actor_device,
+    })
+}
+
 fn verify_house_announcement_envelope_inner(
     store: &Store,
     envelope: &Envelope,
     now: u64,
+    bound_member: Option<[u8; PUBKEY_SIZE]>,
 ) -> Result<HouseAnnouncementRecord> {
     let header = envelope
         .header
@@ -213,20 +271,23 @@ fn verify_house_announcement_envelope_inner(
     if !validation::verify_envelope_signature(envelope) {
         return Err(Error::BadSignature);
     }
-    let Some(actor_member) = store.member_for_device_pubkey(&actor_device)? else {
+    let Some(actor_member) = (match bound_member {
+        Some(member) => Some(member),
+        None => store.member_for_device_or_hood(&actor_device)?,
+    }) else {
         return Err(Error::ActorNotEnrolled(format!(
             "device={} is not enrolled",
             hex(&actor_device)
         )));
     };
-    if !store.device_is_trusted(&actor_member, &actor_device, now)? {
+    if !store.device_trusted_for_member(&actor_member, &actor_device, now)? {
         return Err(Error::ActorNotEnrolled(format!(
             "member={} device={}",
             hex(&actor_member),
             hex(&actor_device)
         )));
     }
-    if !store.is_household_parent(&actor_member)? {
+    if !store.is_parent_or_hood_founder(&actor_member)? {
         return Err(Error::NotAuthorized(format!(
             "member={} is not a household parent",
             hex(&actor_member)
