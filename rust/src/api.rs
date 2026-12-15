@@ -4799,11 +4799,12 @@ fn handle_enroll_begin(state: &ApiState, request: &Request) -> Response {
 fn handle_enroll_presence_challenge(state: &ApiState, request: &Request) -> Response {
     let now = now_epoch();
     let store = state.store.lock().unwrap();
-    let requester = match validate_request_auth_at(
+    let requester = match validate_request_auth_at_for_dataset(
         request,
         &store,
         &state.request_replay_cache,
         now,
+        state.is_neighborhood,
     ) {
         Ok(k) => k,
         Err(e) => {
@@ -4814,7 +4815,13 @@ fn handle_enroll_presence_challenge(state: &ApiState, request: &Request) -> Resp
             return Response::json_error(401, e.error_string());
         }
     };
-    if !store.member_is_admin(&requester).unwrap_or(false) {
+    let is_admin = if state.is_neighborhood {
+        store.hood_member_role(&requester)
+            == Some(crate::store::HouseholdMemberRole::Founder)
+    } else {
+        store.member_is_admin(&requester).unwrap_or(false)
+    };
+    if !is_admin {
         enroll_reject(
             "presence-challenge",
             &format!(
@@ -5769,11 +5776,12 @@ fn pending_entry(record: &PairingRecord) -> Result<serde_json::Value, String> {
 fn handle_enroll_pending(state: &ApiState, request: &Request) -> Response {
     let now = now_epoch();
     let store = state.store.lock().unwrap();
-    let requester = match validate_request_auth_at(
+    let requester = match validate_request_auth_at_for_dataset(
         request,
         &store,
         &state.request_replay_cache,
         now,
+        state.is_neighborhood,
     ) {
         Ok(k) => k,
         Err(e) => {
@@ -5781,7 +5789,7 @@ fn handle_enroll_pending(state: &ApiState, request: &Request) -> Response {
             return Response::json_error(401, e.error_string());
         }
     };
-    if !is_enrolled(&store, &requester) {
+    if !dataset_is_enrolled(state, &store, &requester) {
         enroll_reject(
             "pending",
             &format!("{} is registered but not enrolled", enroll_key_prefix(&requester)),
