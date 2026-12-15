@@ -1058,6 +1058,21 @@ fn build_dataset_router(
     router
 }
 
+/// STUN is optional (calls fall back to TURN/direct): try to start
+/// it, and on bind failure warn and continue without it (`None`)
+/// instead of aborting startup. The success path is unchanged.
+fn start_stun_optional(port: u16) -> Option<StunServer> {
+    match StunServer::start(port) {
+        Ok(server) => Some(server),
+        Err(e) => {
+            eprintln!(
+                "stun: unavailable on port {port}: {e}; continuing without it (calls fall back to TURN/direct)"
+            );
+            None
+        }
+    }
+}
+
 pub fn run() -> i32 {
     let argv: Vec<String> = std::env::args().collect();
     let program = argv.first().cloned().unwrap_or_else(|| "tinyweb".to_string());
@@ -1654,20 +1669,10 @@ pub fn run() -> i32 {
         }
     };
 
-    let mut stun_server = match StunServer::start(stun::DEFAULT_STUN_PORT) {
-        Ok(s) => s,
-        Err(e) => {
-            eprintln!(
-                "error: failed to start STUN server on port {}: {e}",
-                stun::DEFAULT_STUN_PORT
-            );
-            api_server.stop();
-            cleanup_running.store(false, Ordering::SeqCst);
-            let _ = cleanup_thread.join();
-            service.lock().unwrap().stop();
-            return 1;
-        }
-    };
+    // STUN is optional: a bind failure (e.g. a sibling node on the
+    // same host already holds 3478) warns and continues without
+    // it rather than killing the node.
+    let mut stun_server = start_stun_optional(stun::DEFAULT_STUN_PORT);
 
     println!("=================================================================");
     println!("TinyWeb Gossip Node Online");
@@ -1677,7 +1682,10 @@ pub fn run() -> i32 {
     println!("  Gossip UDP Port:   {}", config.gossip_port);
     println!("  HTTPS API Port:    {}", config.api_port);
     println!("  TLS cert SHA-256:  {}", tls_identity.cert_sha256);
-    println!("  STUN UDP Port:     {}", stun_server.port());
+    match &stun_server {
+        Some(server) => println!("  STUN UDP Port:     {}", server.port()),
+        None => println!("  STUN UDP Port:     disabled (unavailable)"),
+    }
     println!("  Storage Path:      {}", db_path.display());
     println!("-----------------------------------------------------------------");
     println!("Waiting for gossip traffic... Press Ctrl+C to exit.");
@@ -1687,7 +1695,9 @@ pub fn run() -> i32 {
     }
 
     println!("\nReceived shutdown signal. Stopping services...");
-    stun_server.stop();
+    if let Some(server) = &mut stun_server {
+        server.stop();
+    }
     api_server.stop();
     cleanup_running.store(false, Ordering::SeqCst);
     let _ = cleanup_thread.join();
@@ -2210,5 +2220,22 @@ mod tests {
         let again = bootstrap_founder_in_store(&store, "Second", "phone", now);
         assert!(again.is_err());
         assert_eq!(store.user_count().unwrap(), 1);
+    }
+
+    #[test]
+    fn stun_optional_start_succeeds_on_free_port() {
+        let mut server = start_stun_optional(0).expect("free port must bind");
+        assert_ne!(server.port(), 0);
+        server.stop();
+    }
+
+    #[test]
+    fn stun_optional_start_tolerates_occupied_port() {
+        // Occupy a UDP port, then the optional start must degrade
+        // to None (node continues) instead of an error/exit.
+        let blocker = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        let occupied = blocker.local_addr().unwrap().port();
+        assert!(start_stun_optional(occupied).is_none());
+        drop(blocker);
     }
 }
