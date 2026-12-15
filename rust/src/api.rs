@@ -9169,6 +9169,10 @@ fn neighborhood_remove_common(
     let status = if withdrawn { "withdrawn" } else { "removed" };
     match store.neighborhood_member_remove(&household_founder, status, removed_at, signature) {
         Ok(true) => {
+            // Removal drops the family's roster copy here too, so
+            // it stops being advertised to peer boxes; peers drop
+            // their copies when the tombstone replicates.
+            let _ = store.neighborhood_family_roster_delete(&household_founder);
             // Unpair the removed household's box on founder-initiated
             // removal only (withdrawal may be followed by rejoin).
             if !withdrawn {

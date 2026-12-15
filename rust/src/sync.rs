@@ -874,6 +874,19 @@ pub fn roster_body_json(
             })
         })
         .collect();
+    let neighborhood_family_rosters: Vec<serde_json::Value> = store
+        .neighborhood_family_rosters_list()
+        .unwrap_or_default()
+        .iter()
+        .map(|r| {
+            serde_json::json!({
+                "household_founder_pubkey": hex_encode(&r.household_founder_pubkey),
+                "member_pubkeys": r.member_pubkeys.iter().map(|k| hex_encode(k)).collect::<Vec<_>>(),
+                "updated_at": r.updated_at,
+                "signature": hex_encode(&r.signature),
+            })
+        })
+        .collect();
     let clan_config: serde_json::Value = store
         .clan_config_raw_get()
         .ok()
@@ -891,6 +904,7 @@ pub fn roster_body_json(
         "visibility_settings": visibility,
         "backup_keys": backup_keys,
         "neighborhood_members": neighborhood_members,
+        "neighborhood_family_rosters": neighborhood_family_rosters,
         "clan_config": clan_config,
         "monitoring": {
             "enabled": monitoring.enabled,
@@ -1197,6 +1211,78 @@ fn parse_roster_neighborhood_members(
     out
 }
 
+fn parse_roster_neighborhood_family_rosters(
+    value: &serde_json::Value,
+) -> Vec<crate::store::NeighborhoodFamilyRoster> {
+    let Some(entries) = value.as_array() else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for e in entries {
+        let Some(household) = e
+            .get("household_founder_pubkey")
+            .and_then(|v| v.as_str())
+            .and_then(hex_decode_32)
+        else {
+            continue;
+        };
+        let Some(list) = e.get("member_pubkeys").and_then(|v| v.as_array()) else {
+            continue;
+        };
+        if list.is_empty() || list.len() > 256 {
+            continue;
+        }
+        let mut member_pubkeys = Vec::new();
+        let mut malformed = false;
+        for entry in list {
+            match entry.as_str().and_then(hex_decode_32) {
+                Some(k) => member_pubkeys.push(k),
+                None => {
+                    malformed = true;
+                    break;
+                }
+            }
+        }
+        if malformed {
+            continue;
+        }
+        let Some(updated_at) = e.get("updated_at").and_then(|v| v.as_u64()) else {
+            continue;
+        };
+        let signature = e
+            .get("signature")
+            .and_then(|v| v.as_str())
+            .and_then(hex_decode)
+            .unwrap_or_default();
+        // Copies only: a peer accepts a roster only on the
+        // household founder's signature. Unsigned (empty) and
+        // forged rosters are dropped here; the store merge
+        // re-verifies, so no path can store an unverified copy.
+        if signature.len() != 64
+            || crate::identity::verify_neighborhood_roster(
+                &household,
+                &member_pubkeys,
+                updated_at,
+                &signature,
+            )
+            .is_err()
+        {
+            eprintln!(
+                "sync roster: refused neighborhood family roster {}: founder signature invalid",
+                hex_encode(&household)
+            );
+            continue;
+        }
+        out.push(crate::store::NeighborhoodFamilyRoster {
+            household_founder_pubkey: household,
+            member_pubkeys,
+            updated_at,
+            signature,
+        });
+    }
+    out
+}
+
 fn roster_clamp_updated_at(wire: u64, issued_at: u64, now: u64) -> u64 {
     let ceiling = now
         .saturating_add(ROSTER_UPDATED_AT_MAX_SKEW_SECONDS)
@@ -1382,12 +1468,42 @@ fn apply_peer_roster_snapshot_verified(
             .roster_merge_box_capabilities(caps)
             .map_err(|e| format!("roster merge store error: {e:?}"))?;
     }
-    for member in parse_roster_neighborhood_members(
+    let parsed_members = parse_roster_neighborhood_members(
         snapshot.get("neighborhood_members").unwrap_or(&serde_json::Value::Null),
+    );
+    for member in &parsed_members {
+        store
+            .neighborhood_member_merge(member)
+            .map_err(|e| format!("roster merge store error: {e:?}"))?;
+    }
+    // Family rosters are copies only: each is stored only on a
+    // verified household-founder signature and only when newer
+    // than the copy already held (see the store merge).
+    for roster in parse_roster_neighborhood_family_rosters(
+        snapshot
+            .get("neighborhood_family_rosters")
+            .unwrap_or(&serde_json::Value::Null),
     ) {
         store
-            .neighborhood_member_merge(&member)
+            .neighborhood_family_roster_merge_replicated(&roster)
             .map_err(|e| format!("roster merge store error: {e:?}"))?;
+    }
+    // A tombstoned household drops its roster copy, so its keys
+    // stop passing hood auth on this peer.
+    for member in &parsed_members {
+        if member.status == "removed" || member.status == "withdrawn" {
+            let tombstoned = store
+                .neighborhood_member_get(&member.household_founder_pubkey)
+                .ok()
+                .flatten()
+                .map(|row| row.status == "removed" || row.status == "withdrawn")
+                .unwrap_or(false);
+            if tombstoned {
+                store
+                    .neighborhood_family_roster_delete(&member.household_founder_pubkey)
+                    .map_err(|e| format!("roster merge store error: {e:?}"))?;
+            }
+        }
     }
     // Clan-config (founding flow): first verified founding wins;
     // a conflicting founder is refused and logged.
@@ -3325,6 +3441,127 @@ mod tests {
         wire_paired_peer(&peer2, "box-a", &node_pk);
         apply_peer_roster_snapshot(&peer2, &forged_snapshot).unwrap();
         assert!(peer2.neighborhood_members_list().unwrap().is_empty());
+    }
+
+    #[test]
+    fn roster_snapshot_replicates_neighborhood_family_rosters() {
+        use ed25519_dalek::Signer as _;
+        let node = SigningKey::from_bytes(&[0xAD; 32]);
+        let node_pk = node.verifying_key().to_bytes();
+        let nf = SigningKey::from_bytes(&[0x61; 32]);
+        let nf_pk = nf.verifying_key().to_bytes();
+        let hf = SigningKey::from_bytes(&[0x71; 32]);
+        let hf_pk = hf.verifying_key().to_bytes();
+        let m1 = SigningKey::from_bytes(&[0x72; 32]);
+        let m1_pk = m1.verifying_key().to_bytes();
+        let m2 = SigningKey::from_bytes(&[0x73; 32]);
+        let m2_pk = m2.verifying_key().to_bytes();
+        let stranger = SigningKey::from_bytes(&[0x74; 32]);
+        let stranger_pk = stranger.verifying_key().to_bytes();
+        let now = now_unix();
+        let source = test_store();
+        let admit_sig = nf.sign(&crate::identity::neighborhood_admit_digest(&nf_pk, &hf_pk, "Household A", now)).to_bytes().to_vec();
+        let accept_sig = hf.sign(&crate::identity::neighborhood_accept_digest(&nf_pk, &hf_pk, "Household A", now + 1)).to_bytes().to_vec();
+        source.neighborhood_member_admit(&hf_pk, "Household A", &nf_pk, now, &admit_sig).unwrap();
+        assert!(source.neighborhood_member_accept(&hf_pk, now + 1, &accept_sig).unwrap());
+        let signed_roster = |members: &[[u8; 32]], updated_at: u64| {
+            let sig = hf
+                .sign(&crate::identity::neighborhood_roster_digest(&hf_pk, members, updated_at))
+                .to_bytes()
+                .to_vec();
+            crate::store::NeighborhoodFamilyRoster {
+                household_founder_pubkey: hf_pk,
+                member_pubkeys: members.to_vec(),
+                updated_at,
+                signature: sig,
+            }
+        };
+        // Founding on box A: signed roster with one ordinary member.
+        source
+            .neighborhood_family_roster_set(&signed_roster(&[hf_pk, m1_pk], now + 2))
+            .unwrap();
+        let snapshot = roster_snapshot_response_json(&source, &node_pk, &node, now).unwrap();
+        assert_eq!(snapshot["neighborhood_family_rosters"].as_array().unwrap().len(), 1);
+        // Box B: roster copy appears and member keys pass hood auth.
+        let peer = test_store();
+        wire_paired_peer(&peer, "box-a", &node_pk);
+        apply_peer_roster_snapshot(&peer, &snapshot).unwrap();
+        let copy = peer.neighborhood_family_roster_get(&hf_pk).unwrap().unwrap();
+        assert_eq!(copy.updated_at, now + 2);
+        assert!(copy.member_pubkeys.contains(&m1_pk));
+        assert!(peer.hood_family_member_authorized(&m1_pk));
+        assert!(peer.hood_family_member_authorized(&hf_pk));
+        assert!(!peer.hood_family_member_authorized(&stranger_pk));
+        // An updated roster supersedes the copy.
+        source
+            .neighborhood_family_roster_set(&signed_roster(&[hf_pk, m2_pk], now + 3))
+            .unwrap();
+        let snapshot2 = roster_snapshot_response_json(&source, &node_pk, &node, now).unwrap();
+        apply_peer_roster_snapshot(&peer, &snapshot2).unwrap();
+        let copy2 = peer.neighborhood_family_roster_get(&hf_pk).unwrap().unwrap();
+        assert_eq!(copy2.updated_at, now + 3);
+        assert!(peer.hood_family_member_authorized(&m2_pk));
+        assert!(!peer.hood_family_member_authorized(&m1_pk));
+        // A stale older snapshot does not roll the copy back.
+        apply_peer_roster_snapshot(&peer, &snapshot).unwrap();
+        let copy3 = peer.neighborhood_family_roster_get(&hf_pk).unwrap().unwrap();
+        assert_eq!(copy3.updated_at, now + 3);
+        assert!(peer.hood_family_member_authorized(&m2_pk));
+        // Removal drops the roster copy on the peer.
+        let remove_sig = nf
+            .sign(&crate::identity::neighborhood_remove_digest(&nf_pk, &hf_pk, now + 10))
+            .to_bytes()
+            .to_vec();
+        assert!(source.neighborhood_member_remove(&hf_pk, "removed", now + 10, &remove_sig).unwrap());
+        assert!(source.neighborhood_family_roster_delete(&hf_pk).unwrap());
+        let snapshot3 = roster_snapshot_response_json(&source, &node_pk, &node, now + 10).unwrap();
+        apply_peer_roster_snapshot(&peer, &snapshot3).unwrap();
+        assert!(peer.neighborhood_family_roster_get(&hf_pk).unwrap().is_none());
+        assert!(!peer.hood_family_member_authorized(&m2_pk));
+    }
+
+    #[test]
+    fn roster_snapshot_rejects_forged_and_unsigned_family_rosters() {
+        use ed25519_dalek::Signer as _;
+        let node = SigningKey::from_bytes(&[0xAD; 32]);
+        let node_pk = node.verifying_key().to_bytes();
+        let nf = SigningKey::from_bytes(&[0x61; 32]);
+        let nf_pk = nf.verifying_key().to_bytes();
+        let hf = SigningKey::from_bytes(&[0x71; 32]);
+        let hf_pk = hf.verifying_key().to_bytes();
+        let m1 = SigningKey::from_bytes(&[0x72; 32]);
+        let m1_pk = m1.verifying_key().to_bytes();
+        let now = now_unix();
+        let make_source = |signature: Vec<u8>| {
+            let source = test_store();
+            let admit_sig = nf.sign(&crate::identity::neighborhood_admit_digest(&nf_pk, &hf_pk, "Household A", now)).to_bytes().to_vec();
+            let accept_sig = hf.sign(&crate::identity::neighborhood_accept_digest(&nf_pk, &hf_pk, "Household A", now + 1)).to_bytes().to_vec();
+            source.neighborhood_member_admit(&hf_pk, "Household A", &nf_pk, now, &admit_sig).unwrap();
+            assert!(source.neighborhood_member_accept(&hf_pk, now + 1, &accept_sig).unwrap());
+            // Store-level set does not verify; the peer parser and
+            // merge must refuse forged or unsigned rosters.
+            source
+                .neighborhood_family_roster_set(&crate::store::NeighborhoodFamilyRoster {
+                    household_founder_pubkey: hf_pk,
+                    member_pubkeys: vec![hf_pk, m1_pk],
+                    updated_at: now + 2,
+                    signature,
+                })
+                .unwrap();
+            source
+        };
+        for signature in [vec![0u8; 64], Vec::new()] {
+            let source = make_source(signature);
+            let snapshot = roster_snapshot_response_json(&source, &node_pk, &node, now).unwrap();
+            let peer = test_store();
+            wire_paired_peer(&peer, "box-a", &node_pk);
+            apply_peer_roster_snapshot(&peer, &snapshot).unwrap();
+            assert!(peer.neighborhood_family_roster_get(&hf_pk).unwrap().is_none());
+            assert!(!peer.hood_family_member_authorized(&m1_pk));
+            // The member household itself still replicates, so the
+            // founder passes even though the forged roster did not.
+            assert!(peer.hood_family_member_authorized(&hf_pk));
+        }
     }
 
     #[test]
