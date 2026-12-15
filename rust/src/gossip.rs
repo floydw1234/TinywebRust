@@ -1818,6 +1818,11 @@ mod tests {
         let err = pipeline.ingest_envelope(&envelope, Some(source)).unwrap_err();
         assert!(format!("{err}").contains("validator opted out"), "err: {err}");
         assert_eq!(stored_envelope_count(&store), 0);
+        // Messages are refused on the same gate, before validation.
+        let msg_err = pipeline
+            .ingest_message(&Message::default(), Some(source))
+            .unwrap_err();
+        assert!(format!("{msg_err}").contains("validator opted out"), "err: {msg_err}");
         // Back ON: the same envelope ingests and stores.
         pipeline.set_validator_off(false);
         pipeline.ingest_envelope(&envelope, Some(source)).unwrap();

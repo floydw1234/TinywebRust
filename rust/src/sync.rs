@@ -2413,7 +2413,14 @@ pub fn run_dataset_sync_rounds_with_home_validator(
                 .map_err(|e| format!("{e}"))
         };
         let home_ref = home_store.as_deref();
-        match sync_with_peer_and_home(store, home_ref, &transport, &mut ingest, &blob_store) {
+        match sync_with_peer_and_home_validator(
+            store,
+            home_ref,
+            &transport,
+            &mut ingest,
+            &blob_store,
+            validator_enabled,
+        ) {
             Ok(report) => {
                 record_peer_status(
                     &peer.hostname,
@@ -2999,6 +3006,44 @@ mod tests {
         .unwrap();
         assert_eq!(other.pulled, 1);
         assert!(other.in_sync_after);
+    }
+
+    #[test]
+    fn validator_off_dataset_rounds_skip_with_computed_posture() {
+        // The production per-dataset entry point, fed the posture
+        // computed from box config, returns without contacting a
+        // peer or pulling anything for an opted-out dataset.
+        let mut cfg = crate::NodeConfig::default();
+        cfg.neighborhood_datasets = vec!["hood".to_string()];
+        cfg.datasets = vec!["hood".to_string()];
+        cfg.validator_off_datasets = vec!["hood".to_string()];
+        let validator_enabled = crate::validator_enabled_for(&cfg, "hood");
+        assert!(!validator_enabled);
+        let store = std::sync::Arc::new(Mutex::new(test_store()));
+        let mut service = crate::gossip::GossipService::new(0, None, None);
+        let pipeline = service.attach_ingest(
+            store.clone(),
+            crate::validation::GossipValidationConfig {
+                max_clock_skew_seconds: 300,
+                message_ttl_seconds: 30 * 24 * 60 * 60,
+                max_payload_bytes: 1024 * 1024,
+            },
+            None,
+        );
+        pipeline.set_validator_off(!validator_enabled);
+        assert!(pipeline.validator_off());
+        // Must return promptly with no peer contact and no pull:
+        // the store stays empty and no keystore access is needed.
+        run_dataset_sync_rounds_with_home_validator(
+            &store,
+            None,
+            &pipeline,
+            "test-node",
+            std::path::PathBuf::from("/tmp/tinyweb-valoptout-test-blobs"),
+            "/d/hood",
+            validator_enabled,
+        );
+        assert!(household_fingerprint(&store.lock().unwrap()).unwrap().is_empty());
     }
 
     #[test]
