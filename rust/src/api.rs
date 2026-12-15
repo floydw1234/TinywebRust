@@ -1204,6 +1204,153 @@ fn allowed_methods_for(path: &str) -> &'static str {
 }
 
 // ---------------------------------------------------------------------------
+// Family-name directory (invite-by-name; see briefs/BRIEF-invite-by-name.md)
+// ---------------------------------------------------------------------------
+
+/// One directory record: the hint that a family name maps to a box.
+/// Never trusted on its own; always verified against the box itself.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DirectoryRecord {
+    pub family_name: String,
+    pub box_url: String,
+    pub founder_pubkey: String,
+    pub tls_cert_sha256: Option<String>,
+}
+
+/// Outcome of a directory lookup for one family name.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum DirectoryLookup {
+    One(DirectoryRecord),
+    NotFound,
+    Ambiguous,
+}
+
+/// A candidate box's own published identity (from the box itself).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CandidateIdentity {
+    pub founder_pubkey: Option<String>,
+    pub household_name: String,
+    pub tls_pin: Option<String>,
+}
+
+/// Directory lookup + candidate identity fetch. The production
+/// implementation speaks HTTPS; tests inject a stub.
+pub trait FamilyDirectoryTransport: Send + Sync {
+    fn lookup(
+        &self,
+        directory_url: &str,
+        family_name: &str,
+    ) -> std::result::Result<DirectoryLookup, String>;
+    fn fetch_candidate(
+        &self,
+        box_url: &str,
+    ) -> std::result::Result<CandidateIdentity, String>;
+}
+
+/// Percent-encode one query value (unreserved bytes pass through).
+fn directory_query_encode(value: &str) -> String {
+    let mut out = String::new();
+    for b in value.bytes() {
+        match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
+                out.push(b as char)
+            }
+            _ => out.push_str(&format!("%{b:02X}")),
+        }
+    }
+    out
+}
+
+/// Strictly parse one directory record object (`None` = malformed).
+fn parse_directory_record(v: &serde_json::Value) -> Option<DirectoryRecord> {
+    let family_name = v.get("family_name")?.as_str()?.trim().to_string();
+    let box_url = v
+        .get("box_url")?
+        .as_str()?
+        .trim()
+        .trim_end_matches('/')
+        .to_string();
+    let founder_pubkey = v.get("founder_pubkey")?.as_str()?.trim().to_ascii_lowercase();
+    if family_name.is_empty()
+        || box_url.is_empty()
+        || founder_pubkey.len() != 64
+        || !founder_pubkey.bytes().all(|b| b.is_ascii_hexdigit())
+    {
+        return None;
+    }
+    Some(DirectoryRecord {
+        family_name,
+        box_url,
+        founder_pubkey,
+        tls_cert_sha256: v
+            .get("tls_cert_sha256")
+            .and_then(|t| t.as_str())
+            .map(|t| t.to_string()),
+    })
+}
+
+/// Map a directory HTTP reply to a lookup outcome. A 200 carrying a
+/// `matches` array is accepted only when it holds exactly one record;
+/// ambiguity is an error by design, never a client-side pick.
+fn parse_directory_reply(status: u16, body: &serde_json::Value) -> std::result::Result<DirectoryLookup, String> {
+    match status {
+        404 => Ok(DirectoryLookup::NotFound),
+        409 => Ok(DirectoryLookup::Ambiguous),
+        200 => {
+            if let Some(matches) = body.get("matches").and_then(|m| m.as_array()) {
+                return match matches.as_slice() {
+                    [only] => parse_directory_record(only)
+                        .map(DirectoryLookup::One)
+                        .ok_or_else(|| "directory record is malformed".to_string()),
+                    [] => Ok(DirectoryLookup::NotFound),
+                    _ => Ok(DirectoryLookup::Ambiguous),
+                };
+            }
+            parse_directory_record(body)
+                .map(DirectoryLookup::One)
+                .ok_or_else(|| "directory record is malformed".to_string())
+        }
+        other => Err(format!("directory replied {other}")),
+    }
+}
+
+/// Built-in HTTPS transport for the directory contract.
+pub struct HttpFamilyDirectoryTransport;
+
+impl FamilyDirectoryTransport for HttpFamilyDirectoryTransport {
+    fn lookup(
+        &self,
+        directory_url: &str,
+        family_name: &str,
+    ) -> std::result::Result<DirectoryLookup, String> {
+        let base = directory_url.trim().trim_end_matches('/');
+        let url = format!(
+            "{base}/v1/lookup?family_name={}",
+            directory_query_encode(family_name)
+        );
+        let agent = founding_agent(None);
+        let (status, body) = match agent.get(&url).call() {
+            Ok(resp) => {
+                let status = resp.status();
+                (status, resp.into_json().unwrap_or(serde_json::Value::Null))
+            }
+            Err(ureq::Error::Status(code, resp)) => {
+                (code, resp.into_json().unwrap_or(serde_json::Value::Null))
+            }
+            Err(e) => return Err(format!("directory lookup: {e}")),
+        };
+        parse_directory_reply(status, &body)
+    }
+
+    fn fetch_candidate(
+        &self,
+        box_url: &str,
+    ) -> std::result::Result<CandidateIdentity, String> {
+        founding_fetch_identity(box_url)
+    }
+}
+
+// ---------------------------------------------------------------------------
 // Shared API state and the HTTP server
 // ---------------------------------------------------------------------------
 
@@ -1272,6 +1419,15 @@ pub struct ApiState {
     /// SHA-256 fingerprint (hex) of this box's TLS certificate for
     /// client pinning; unset in unit tests that bypass the listener.
     pub tls_cert_sha256: Option<String>,
+    /// Operator-configured family-name directory base URL
+    /// (`TINYWEB_DIRECTORY_URL`, trimmed, no trailing `/`); `None`
+    /// means name invites are unavailable on this box while URL
+    /// invites keep working. Never defaults to any hosted registry.
+    pub directory_url: Option<String>,
+    /// Transport for directory lookup + candidate identity fetch;
+    /// `None` uses the built-in HTTPS transport. Tests inject a stub
+    /// so the two-store harness needs no real network.
+    pub family_directory_transport: Option<Arc<dyn FamilyDirectoryTransport>>,
 }
 
 impl ApiState {
@@ -1303,6 +1459,8 @@ impl ApiState {
             node_auth_replay_cache: Arc::new(crate::sync::NodeAuthReplayCache::new()),
             enroll_begin_throttle: Arc::new(EnrollBeginThrottle::new()),
             tls_cert_sha256: None,
+            directory_url: None,
+            family_directory_transport: None,
         }
     }
 
@@ -1336,6 +1494,8 @@ impl ApiState {
             node_auth_replay_cache: Arc::new(crate::sync::NodeAuthReplayCache::new()),
             enroll_begin_throttle: Arc::new(EnrollBeginThrottle::new()),
             tls_cert_sha256: None,
+            directory_url: None,
+            family_directory_transport: None,
         }
     }
 
@@ -1420,6 +1580,25 @@ impl ApiState {
     /// payloads (`tls_cert_sha256`).
     pub fn with_tls_cert_sha256(mut self, fingerprint: Option<String>) -> Self {
         self.tls_cert_sha256 = fingerprint;
+        self
+    }
+
+    /// Operator-configured family-name directory (see
+    /// `briefs/BRIEF-invite-by-name.md`); blank means unavailable.
+    pub fn with_directory_url(mut self, directory_url: Option<String>) -> Self {
+        self.directory_url = directory_url
+            .map(|u| u.trim().trim_end_matches('/').to_string())
+            .filter(|u| !u.is_empty());
+        self
+    }
+
+    /// Stub/alt transport for directory lookup + candidate fetch
+    /// (tests; production leaves this `None` for HTTPS).
+    pub fn with_family_directory_transport(
+        mut self,
+        transport: Option<Arc<dyn FamilyDirectoryTransport>>,
+    ) -> Self {
+        self.family_directory_transport = transport;
         self
     }
 }
@@ -1810,9 +1989,23 @@ impl DatasetRouter {
         } else {
             dataset_founder_pubkey(state)
         };
+        // Home datasets publish their family (household) name so a
+        // directory hint can be verified against the box itself
+        // (invite-by-name); neighborhood entries carry "".
+        let household_name = if state.is_neighborhood {
+            String::new()
+        } else {
+            state
+                .store
+                .lock()
+                .unwrap()
+                .household_name()
+                .unwrap_or_default()
+        };
         json!({
             "id": id,
             "founder_pubkey": founder_pubkey,
+            "household_name": household_name,
             "posture": if state.dataset_light { "light" } else { "full" },
             "kind": if state.is_neighborhood { "neighborhood" } else { "home" },
         })
@@ -8637,12 +8830,14 @@ fn founding_post_json(
     }
 }
 
-/// Validate that `base_url` resolves to a tinyweb box (`GET
-/// /node/info` service + `GET /datasets`); returns the primary
-/// founder pubkey hex (when founded) and the observed TLS pin.
-fn founding_validate_box(
+/// Fetch a box's own identity (`GET /node/info` service +
+/// `GET /datasets`): the primary founder pubkey hex (when founded),
+/// the primary household (family) name, and the observed TLS pin.
+/// This is the verification source for invite-by-name: the values
+/// come from the candidate box itself, never from a directory.
+fn founding_fetch_identity(
     base_url: &str,
-) -> std::result::Result<(Option<String>, Option<String>), String> {
+) -> std::result::Result<CandidateIdentity, String> {
     let observed = std::sync::Arc::new(std::sync::Mutex::new(None));
     let agent = ureq::AgentBuilder::new()
         .timeout(std::time::Duration::from_secs(10))
@@ -8664,14 +8859,123 @@ fn founding_validate_box(
         .map_err(|e| format!("target /datasets: {e}"))?
         .into_json()
         .map_err(|e| format!("target /datasets bad JSON: {e}"))?;
-    let founder = datasets
-        .as_array()
-        .and_then(|rows| rows.first())
+    let primary = datasets.as_array().and_then(|rows| rows.first().cloned());
+    let founder = primary
+        .as_ref()
         .and_then(|row| row.get("founder_pubkey"))
         .and_then(|v| v.as_str())
         .map(|s| s.to_string());
+    let household_name = primary
+        .as_ref()
+        .and_then(|row| row.get("household_name"))
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .trim()
+        .to_string();
     let pin = observed.lock().ok().and_then(|slot| slot.clone());
-    Ok((founder, pin))
+    Ok(CandidateIdentity {
+        founder_pubkey: founder,
+        household_name,
+        tls_pin: pin,
+    })
+}
+
+/// Validate that `base_url` resolves to a tinyweb box; returns the
+/// primary founder pubkey hex (when founded) and the observed TLS
+/// pin. Unchanged discipline for the box-URL invite path.
+fn founding_validate_box(
+    base_url: &str,
+) -> std::result::Result<(Option<String>, Option<String>), String> {
+    let identity = founding_fetch_identity(base_url)?;
+    Ok((identity.founder_pubkey, identity.tls_pin))
+}
+
+/// Resolve `family_name` through the configured directory (a hint)
+/// and verify the record against the candidate box itself. On
+/// success returns the verified record, identity, and TLS pin.
+/// Every failure is a loud, specific response; callers must send
+/// and persist nothing on `Err`.
+fn resolve_family_name(
+    state: &ApiState,
+    family_name: &str,
+) -> std::result::Result<(DirectoryRecord, CandidateIdentity), Response> {
+    let Some(directory_url) = state.directory_url.clone() else {
+        return Err(Response::json_error(
+            503,
+            "Family-name invites are unavailable: no directory is configured on this box (set TINYWEB_DIRECTORY_URL); invite by box URL instead",
+        ));
+    };
+    let transport: Arc<dyn FamilyDirectoryTransport> = match &state.family_directory_transport {
+        Some(t) => Arc::clone(t),
+        None => Arc::new(HttpFamilyDirectoryTransport),
+    };
+    let record = match transport.lookup(&directory_url, family_name) {
+        Ok(DirectoryLookup::One(record)) => record,
+        Ok(DirectoryLookup::NotFound) => {
+            founding_reject(&format!("invite-by-name: unknown family name {family_name:?}"));
+            return Err(Response::json_error(
+                404,
+                &format!("Family name not found in the configured directory: \"{family_name}\""),
+            ));
+        }
+        Ok(DirectoryLookup::Ambiguous) => {
+            founding_reject(&format!("invite-by-name: ambiguous family name {family_name:?}"));
+            return Err(Response::json_error(
+                409,
+                &format!("Family name is ambiguous in the configured directory: \"{family_name}\" matches more than one box; invite by box URL instead"),
+            ));
+        }
+        Err(e) => {
+            founding_reject(&format!("invite-by-name: directory lookup failed: {e}"));
+            return Err(Response::json_error(
+                502,
+                "Family directory lookup failed; try again or invite by box URL instead",
+            ));
+        }
+    };
+    // The directory answer is only a hint: verify name + founder key
+    // against the candidate box itself before anything is sent.
+    let candidate = match transport.fetch_candidate(&record.box_url) {
+        Ok(identity) => identity,
+        Err(e) => {
+            founding_reject(&format!(
+                "invite-by-name: candidate fetch failed for {:?}: {e}",
+                record.box_url
+            ));
+            return Err(Response::json_error(
+                502,
+                &format!("Resolved box for family \"{family_name}\" could not be verified; nothing was sent"),
+            ));
+        }
+    };
+    if candidate.household_name.trim() != record.family_name.trim()
+        || candidate.founder_pubkey.is_none()
+    {
+        founding_reject(&format!(
+            "invite-by-name: household name mismatch for {family_name:?}: directory={:?} box={:?}",
+            record.family_name, candidate.household_name
+        ));
+        return Err(Response::json_error(
+            409,
+            &format!("Directory record for family \"{family_name}\" does not match the box at {} (household name mismatch); nothing was sent", record.box_url),
+        ));
+    }
+    let verified_founder = candidate.founder_pubkey.clone().unwrap_or_default().to_ascii_lowercase();
+    if verified_founder != record.founder_pubkey.to_ascii_lowercase() {
+        founding_reject(&format!(
+            "invite-by-name: founder key mismatch for {family_name:?}: directory={} box={verified_founder}",
+            record.founder_pubkey
+        ));
+        return Err(Response::json_error(
+            409,
+            &format!("Directory record for family \"{family_name}\" does not match the box at {} (founder key mismatch); nothing was sent", record.box_url),
+        ));
+    }
+    // Canonical spelling comes from the verified directory record.
+    let mut record = record;
+    record.family_name = candidate.household_name.trim().to_string();
+    record.founder_pubkey = verified_founder;
+    Ok((record, candidate))
 }
 
 fn founding_reject(reason: &str) {
@@ -9362,7 +9666,12 @@ fn require_primary_founder(
 /// resolves to a tinyweb box and delivers box-to-box into
 /// that box's founder inbox (`transport: "direct"`); without
 /// one (or when delivery fails) the link + 3 words remain
-/// the transport (`transport: "words"`).
+/// the transport (`transport: "words"`). With
+/// `target_family_name` instead of a URL, the box first resolves
+/// the name through the operator-configured directory (a hint)
+/// and verifies household name + founder key against the
+/// candidate box itself before the same flow runs; see
+/// `briefs/BRIEF-invite-by-name.md`.
 fn handle_neighborhood_invite(state: &ApiState, request: &Request) -> Response {
     if let Some(r) = frontdoor_refuse_neighborhood(state) {
         return r;
@@ -9401,10 +9710,57 @@ fn handle_neighborhood_invite(state: &ApiState, request: &Request) -> Response {
         founding_reject("invite signature rejected");
         return Response::json_error(401, "Invalid invite signature");
     }
+    // Family-name addressing (invite-by-name): resolve through
+    // the configured directory, verify against the box itself,
+    // then continue as a URL invite to the verified box. Any
+    // failure returns before anything is stored or sent.
+    let target_family_name = body
+        .get("target_family_name")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .trim()
+        .to_string();
+    let mut resolved: Option<(DirectoryRecord, CandidateIdentity)> = None;
+    if !target_family_name.is_empty() {
+        if target_family_name.chars().count() > HOUSEHOLD_NAME_MAX_LEN {
+            founding_reject("invite-by-name: target_family_name too long");
+            return Response::json_error(400, "target_family_name is too long");
+        }
+        if !invite.target_box_url.is_empty() {
+            founding_reject("invite-by-name: both target_box_url and target_family_name set");
+            return Response::json_error(400, "Specify either target_box_url or target_family_name, not both");
+        }
+        let (record, candidate) = match resolve_family_name(state, &target_family_name) {
+            Ok(pair) => pair,
+            Err(resp) => return resp,
+        };
+        if let Some(named) = invite.invited_household_founder_pubkey {
+            if hex_encode(&named) != record.founder_pubkey {
+                founding_reject("invite-by-name: body founder differs from verified founder");
+                return Response::json_error(409, &format!("Directory record for family \"{}\" does not match the box at {} (founder key mismatch); nothing was sent", record.family_name, record.box_url));
+            }
+        }
+        if !invite.invited_household_name.is_empty()
+            && invite.invited_household_name.trim() != record.family_name.trim()
+        {
+            founding_reject("invite-by-name: body household name differs from resolved name");
+            return Response::json_error(409, &format!("Directory record for family \"{}\" does not match the box at {} (household name mismatch); nothing was sent", record.family_name, record.box_url));
+        }
+        invite.target_box_url = record.box_url.clone();
+        invite.invited_household_founder_pubkey = hex_decode_32(&record.founder_pubkey);
+        if invite.invited_household_name.is_empty() {
+            invite.invited_household_name = record.family_name.clone();
+        }
+        resolved = Some((record, candidate));
+    }
     // Box-URL addressing: validate the target resolves to a
     // tinyweb box and learn the invited founder when unknown.
-    let mut target_pin: Option<String> = None;
-    if !invite.target_box_url.is_empty() {
+    // A name-resolved target was already verified against the box
+    // itself, so it is not fetched a second time here.
+    let mut target_pin: Option<String> = resolved
+        .as_ref()
+        .and_then(|(_, candidate)| candidate.tls_pin.clone());
+    if resolved.is_none() && !invite.target_box_url.is_empty() {
         match founding_validate_box(&invite.target_box_url) {
             Ok((founder_hex, pin)) => {
                 target_pin = pin;
@@ -9459,6 +9815,18 @@ fn handle_neighborhood_invite(state: &ApiState, request: &Request) -> Response {
     }
     let mut out = founding_invite_json(&invite);
     out["delivered"] = json!(delivered);
+    match &resolved {
+        Some((record, _)) => {
+            out["resolved_box_url"] = json!(record.box_url);
+            out["resolved_family_name"] = json!(record.family_name);
+            out["resolved_founder_pubkey"] = json!(record.founder_pubkey);
+        }
+        None => {
+            out["resolved_box_url"] = serde_json::Value::Null;
+            out["resolved_family_name"] = serde_json::Value::Null;
+            out["resolved_founder_pubkey"] = serde_json::Value::Null;
+        }
+    }
     Response::json(200, out.to_string())
 }
 
@@ -14966,13 +15334,15 @@ mod tests {
         assert_eq!(arr[1]["id"], "b");
         assert_eq!(arr[1]["founder_pubkey"], hex_encode(&founder_b.member_pk));
         assert_eq!(arr[1]["posture"], "full");
-        // Exactly the contracted fields, nothing else (P5 adds `kind`).
+        // Exactly the contracted fields, nothing else (P5 adds
+        // `kind`; invite-by-name adds `household_name`).
         for entry in arr {
             let mut keys: Vec<&str> =
                 entry.as_object().unwrap().keys().map(|k| k.as_str()).collect();
             keys.sort_unstable();
-            assert_eq!(keys, vec!["founder_pubkey", "id", "kind", "posture"]);
+            assert_eq!(keys, vec!["founder_pubkey", "household_name", "id", "kind", "posture"]);
             assert_eq!(entry["kind"], "home");
+            assert_eq!(entry["household_name"], "");
         }
         // Non-GET /datasets falls through to primary routing
         // (no such route there, so the primary's own 404).
@@ -15991,6 +16361,210 @@ mod tests {
         let v: serde_json::Value = serde_json::from_slice(&resp.body).unwrap();
         assert_eq!(v["status"], "removed");
         assert_eq!(v["removed_signature"], hex_encode(&remove_sig));
+    }
+
+    // -- invite-by-name (stub directory, two-store harness) ------
+
+    struct StubDirectory {
+        records: std::collections::HashMap<String, DirectoryLookup>,
+        candidates: std::collections::HashMap<String, CandidateIdentity>,
+    }
+
+    impl FamilyDirectoryTransport for StubDirectory {
+        fn lookup(
+            &self,
+            _directory_url: &str,
+            family_name: &str,
+        ) -> std::result::Result<DirectoryLookup, String> {
+            Ok(self
+                .records
+                .get(family_name)
+                .cloned()
+                .unwrap_or(DirectoryLookup::NotFound))
+        }
+
+        fn fetch_candidate(
+            &self,
+            box_url: &str,
+        ) -> std::result::Result<CandidateIdentity, String> {
+            self.candidates
+                .get(box_url)
+                .cloned()
+                .ok_or_else(|| format!("no stub candidate for {box_url}"))
+        }
+    }
+
+    #[test]
+    fn invite_by_family_name_resolves_verifies_and_stores() {
+        use ed25519_dalek::Signer as _;
+        let now = now_epoch();
+        let fa = make_identity(31, 32, "phone", now);
+        let hb = make_identity(41, 42, "phone", now);
+        let stranger = make_identity(61, 62, "phone", now);
+        let recovery_pk = SigningKey::from_bytes(&[99u8; 32]).verifying_key().to_bytes();
+        // Two stores: A invites, B is the family being invited.
+        let state_b = empty_state();
+        seed_founder(&state_b, &hb, &recovery_pk, now);
+        {
+            let store = state_b.store.lock().unwrap();
+            store.household_set_name("Household B", &hb.member_pk, now).unwrap();
+        }
+        // The candidate box publishes its family name + founder key.
+        let router_b = DatasetRouter::new(state_b.clone());
+        let resp = router_b.handle(&bare_request("GET", "/datasets"));
+        assert_eq!(resp.status, 200);
+        let v: serde_json::Value = serde_json::from_slice(&resp.body).unwrap();
+        assert_eq!(v[0]["household_name"], "Household B");
+        assert_eq!(v[0]["founder_pubkey"], hex_encode(&hb.member_pk));
+        // Candidate identity read from B's own store (as the real
+        // fetch would return it), keyed by a fast-refusing URL.
+        let box_url = "http://127.0.0.1:9".to_string();
+        let candidate = CandidateIdentity {
+            founder_pubkey: Some(hex_encode(&hb.member_pk)),
+            household_name: "Household B".to_string(),
+            tls_pin: None,
+        };
+        let record = |founder: String| DirectoryRecord {
+            family_name: "Household B".to_string(),
+            box_url: box_url.clone(),
+            founder_pubkey: founder,
+            tls_cert_sha256: None,
+        };
+        let mut records = std::collections::HashMap::new();
+        records.insert("Household B".to_string(), DirectoryLookup::One(record(hex_encode(&hb.member_pk))));
+        records.insert("Wrong Key".to_string(), DirectoryLookup::One(record(hex_encode(&stranger.member_pk))));
+        records.insert("Dup Name".to_string(), DirectoryLookup::Ambiguous);
+        let stub = Arc::new(StubDirectory {
+            records,
+            candidates: std::collections::HashMap::from([(box_url.clone(), candidate)]),
+        });
+        let state_a = empty_state()
+            .with_directory_url(Some("https://directory.example".to_string()))
+            .with_family_directory_transport(Some(stub));
+        seed_founder(&state_a, &fa, &recovery_pk, now);
+        let household_id = hex_encode(&fa.member_pk);
+        let expires = now + REMOTE_INVITE_TTL_SECONDS;
+        let make_payload = |seed: u8| {
+            let id_bytes = [seed; 16];
+            let word_key = crate::identity::remote_invite_word_key(&id_bytes, "maple river stone");
+            let verifier = crate::identity::remote_invite_verifier_hash(&word_key);
+            let sig = fa.member.sign(&crate::identity::remote_invite_digest(
+                &id_bytes,
+                enroll_role_byte(crate::store::HouseholdMemberRole::User),
+                &fa.member_pk,
+                enroll_kind_byte(crate::store::MembershipKind::Resident),
+                &household_id,
+                expires,
+                &verifier,
+            )).to_bytes();
+            json!({
+                "invite_id": hex_encode(&id_bytes),
+                "neighborhood_name": "Maple Clan",
+                "neighborhood_dataset": "hood",
+                "neighborhood_founder_pubkey": household_id,
+                "neighborhood_household_id": household_id,
+                "founding_box_url": "",
+                "member_families": [],
+                "expires_at": expires,
+                "verifier_hash": hex_encode(&verifier),
+                "sealed_payload": "c2VhbGVkLWZvdW5kaW5nLWludml0ZQ",
+                "signature": hex_encode(&sig),
+            })
+        };
+        let invite = |state: &ApiState, payload: serde_json::Value| {
+            handle_request(state, &signed_request_with_body(
+                &fa.member, &fa.member_pk, "POST", "/neighborhood/invite", "", now_epoch(),
+                &payload.to_string().into_bytes(),
+            ))
+        };
+        let stored_count = |state: &ApiState| {
+            state.store.lock().unwrap().founding_invites_list().unwrap().len()
+        };
+        // Happy path: resolves, verifies against B, stores outgoing.
+        let mut payload = make_payload(0xA1);
+        payload["target_family_name"] = json!("Household B");
+        let resp = invite(&state_a, payload);
+        assert_eq!(resp.status, 200, "name invite: {}", String::from_utf8_lossy(&resp.body));
+        let v: serde_json::Value = serde_json::from_slice(&resp.body).unwrap();
+        assert_eq!(v["resolved_box_url"], box_url);
+        assert_eq!(v["resolved_family_name"], "Household B");
+        assert_eq!(v["resolved_founder_pubkey"], hex_encode(&hb.member_pk));
+        assert_eq!(v["target_box_url"], box_url);
+        assert_eq!(v["invited_household_founder_pubkey"], hex_encode(&hb.member_pk));
+        assert_eq!(v["invited_household_name"], "Household B");
+        assert_eq!(stored_count(&state_a), 1);
+        // Wrong-key directory record: rejected, nothing stored.
+        let mut payload = make_payload(0xA2);
+        payload["target_family_name"] = json!("Wrong Key");
+        let resp = invite(&state_a, payload);
+        assert_eq!(resp.status, 409, "wrong key: {}", String::from_utf8_lossy(&resp.body));
+        assert!(String::from_utf8_lossy(&resp.body).contains("founder key mismatch"));
+        assert!(String::from_utf8_lossy(&resp.body).contains("nothing was sent"));
+        // Household-name mismatch (body names another family).
+        let mut payload = make_payload(0xA3);
+        payload["target_family_name"] = json!("Household B");
+        payload["invited_household_name"] = json!("Household C");
+        let resp = invite(&state_a, payload);
+        assert_eq!(resp.status, 409);
+        assert!(String::from_utf8_lossy(&resp.body).contains("household name mismatch"));
+        // Unknown name errors clearly; ambiguous name errors clearly.
+        let mut payload = make_payload(0xA4);
+        payload["target_family_name"] = json!("No Such Family");
+        let resp = invite(&state_a, payload);
+        assert_eq!(resp.status, 404);
+        assert!(String::from_utf8_lossy(&resp.body).contains("Family name not found in the configured directory"));
+        let mut payload = make_payload(0xA5);
+        payload["target_family_name"] = json!("Dup Name");
+        let resp = invite(&state_a, payload);
+        assert_eq!(resp.status, 409);
+        assert!(String::from_utf8_lossy(&resp.body).contains("ambiguous"));
+        // Both addressing modes at once is refused.
+        let mut payload = make_payload(0xA6);
+        payload["target_family_name"] = json!("Household B");
+        payload["target_box_url"] = json!(box_url);
+        let resp = invite(&state_a, payload);
+        assert_eq!(resp.status, 400);
+        assert_eq!(stored_count(&state_a), 1, "only the happy-path invite is stored");
+        // No directory configured: name invites unavailable (503),
+        // while a plain words/URL invite on the same box still works.
+        let state_plain = empty_state();
+        seed_founder(&state_plain, &fa, &recovery_pk, now);
+        let mut payload = make_payload(0xA7);
+        payload["target_family_name"] = json!("Household B");
+        let resp = invite(&state_plain, payload);
+        assert_eq!(resp.status, 503);
+        assert!(String::from_utf8_lossy(&resp.body).contains("no directory is configured"));
+        let resp = invite(&state_plain, make_payload(0xA8));
+        assert_eq!(resp.status, 200, "words invite unchanged: {}", String::from_utf8_lossy(&resp.body));
+        let v: serde_json::Value = serde_json::from_slice(&resp.body).unwrap();
+        assert_eq!(v["transport"], "words");
+        assert_eq!(v["delivered"], false);
+        assert!(v["resolved_box_url"].is_null());
+        assert!(v["resolved_family_name"].is_null());
+        assert!(v["resolved_founder_pubkey"].is_null());
+    }
+
+    #[test]
+    fn directory_reply_parser_is_strict() {
+        let good = json!({
+            "family_name": "Household B", "box_url": "https://box.example/",
+            "founder_pubkey": "AB".repeat(32), "tls_cert_sha256": null,
+        });
+        match parse_directory_reply(200, &good).unwrap() {
+            DirectoryLookup::One(r) => {
+                assert_eq!(r.box_url, "https://box.example");
+                assert_eq!(r.founder_pubkey, "ab".repeat(32));
+            }
+            other => panic!("expected One, got {other:?}"),
+        }
+        assert_eq!(parse_directory_reply(404, &json!({"error": "no"})).unwrap(), DirectoryLookup::NotFound);
+        assert_eq!(parse_directory_reply(409, &json!({"error": "many"})).unwrap(), DirectoryLookup::Ambiguous);
+        let multi = json!({ "matches": [good.clone(), good.clone()] });
+        assert_eq!(parse_directory_reply(200, &multi).unwrap(), DirectoryLookup::Ambiguous);
+        let bad = json!({ "family_name": "X", "box_url": "https://b.example", "founder_pubkey": "zz" });
+        assert!(parse_directory_reply(200, &bad).is_err());
+        assert!(parse_directory_reply(500, &good).is_err());
+        assert_eq!(directory_query_encode("A B&c"), "A%20B%26c");
     }
 
     #[test]
