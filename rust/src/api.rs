@@ -409,6 +409,33 @@ fn hood_guest_only(store: &Store, pubkey: &[u8; PUBKEY_SIZE], now: u64) -> bool 
     !store.hood_family_member_authorized(pubkey) && store.hood_guest_authorized(pubkey, now)
 }
 
+/// Shared-space content types a guest-only caller may submit
+/// (see `handle_content_submit`). House announcements are
+/// read-only for guests and so appear only in the read set.
+fn guest_shared_submit_content_type(content_type: u32) -> bool {
+    matches!(
+        content_type,
+        crate::sessions::CONTENT_GROUP_KEY_SHARE
+            | crate::sessions::CONTENT_CONVERSATION_METADATA
+            | crate::events::CONTENT_CALENDAR_EVENT
+            | crate::reactions::CONTENT_MESSAGE_REACTION
+            | crate::blobs::CONTENT_BLOB_ANNOUNCEMENT
+            | crate::photocomments::CONTENT_PHOTO_COMMENT
+            | crate::photoposts::CONTENT_PHOTO_POST
+            | crate::rsvp::CONTENT_EVENT_RSVP
+    )
+}
+
+/// Shared-space content types a guest-only caller may read via
+/// `handle_content_recent`: the submit allowlist plus the house
+/// announcement (read-only for guests). Every other type —
+/// watch, TV/couch, game, call notes, locations, chores, lobby —
+/// is above the fledgling ceiling and refused for guests.
+fn guest_shared_read_content_type(content_type: u32) -> bool {
+    guest_shared_submit_content_type(content_type)
+        || content_type == crate::intercom::CONTENT_HOUSE_ANNOUNCEMENT
+}
+
 /// [`validate_request_auth_at`] with the dataset kind: on a
 /// neighborhood (hood) dataset the step-6 membership check is
 /// family membership in the hood store (see
@@ -7086,19 +7113,7 @@ fn handle_content_submit(state: &ApiState, request: &Request) -> Response {
             let store = state.store.lock().unwrap();
             hood_guest_only(&store, &requester, now_epoch())
         };
-        if guest_only
-            && !matches!(
-                content_type,
-                crate::sessions::CONTENT_GROUP_KEY_SHARE
-                    | crate::sessions::CONTENT_CONVERSATION_METADATA
-                    | crate::events::CONTENT_CALENDAR_EVENT
-                    | crate::reactions::CONTENT_MESSAGE_REACTION
-                    | crate::blobs::CONTENT_BLOB_ANNOUNCEMENT
-                    | crate::photocomments::CONTENT_PHOTO_COMMENT
-                    | crate::photoposts::CONTENT_PHOTO_POST
-                    | crate::rsvp::CONTENT_EVENT_RSVP
-            )
-        {
+        if guest_only && !guest_shared_submit_content_type(content_type) {
             content_reject(
                 "submit",
                 &format!("content type {content_type} is not a guest shared-space type"),
@@ -10451,11 +10466,16 @@ fn visit_lookup_for_host_action(
 /// guest for the day. Remote approval: TWREQUEST on the hood
 /// dataset plus the approver's own signature over
 /// `identity::neighborhood_visit_admit_digest`; no presence is
-/// required or checked. The stored expiry is always the day
-/// boundary (next ~02:00 local, `guest_visit_day_expiry`); a
-/// client-sent earlier `expires_at` is honored, a later one is
-/// capped at the boundary. The signature covers the expiry the
-/// client sent, before capping.
+/// required or checked. The stored `admitted_at` and the day
+/// boundary (next ~02:00 local, `guest_visit_day_expiry`) are
+/// computed from the server's `now_epoch()` at admission,
+/// never from the client-supplied `admitted_at`: a
+/// future-dated client time cannot stretch the day past the
+/// next 02:00. The client `admitted_at` is still required and
+/// binds the admit signature (verified over the client-sent
+/// values, before the server time is substituted); a
+/// client-sent earlier `expires_at` is honored, a later one
+/// is capped at the server-computed boundary.
 fn handle_neighborhood_visit_admit(state: &ApiState, request: &Request) -> Response {
     if !state.is_neighborhood {
         return Response::json_error(404, "Not Found in the neighborhood");
@@ -10473,7 +10493,9 @@ fn handle_neighborhood_visit_admit(state: &ApiState, request: &Request) -> Respo
     if visit.status != "pending" {
         return Response::json_error(409, "Guest visit is not pending");
     }
-    let Some(admitted_at) = body.get("admitted_at").and_then(|v| v.as_u64()) else {
+    // Client-sent time binds the signature only; the stored
+    // admission time and day boundary use the server clock.
+    let Some(client_admitted_at) = body.get("admitted_at").and_then(|v| v.as_u64()) else {
         return Response::json_error(400, "Missing or invalid admitted_at");
     };
     let expires_at = body.get("expires_at").and_then(|v| v.as_u64());
@@ -10490,7 +10512,7 @@ fn handle_neighborhood_visit_admit(state: &ApiState, request: &Request) -> Respo
         &visit.visit_id,
         &visit.visitor_member_pubkey,
         &visit.host_household_founder_pubkey,
-        admitted_at,
+        client_admitted_at,
         expires_at,
         &admit_signature,
     )
@@ -10499,12 +10521,13 @@ fn handle_neighborhood_visit_admit(state: &ApiState, request: &Request) -> Respo
         neighborhood_reject("visit admit signature rejected");
         return Response::json_error(401, "Invalid admit signature");
     }
-    let day_expiry = crate::store::guest_visit_day_expiry(admitted_at);
+    let server_admitted_at = now_epoch();
+    let day_expiry = crate::store::guest_visit_day_expiry(server_admitted_at);
     let effective_expires_at = expires_at.map(|e| e.min(day_expiry)).or(Some(day_expiry));
     let store = state.store.lock().unwrap();
     match store.neighborhood_guest_visit_admit(
         &visit.visit_id,
-        admitted_at,
+        server_admitted_at,
         effective_expires_at,
         &admit_signature,
     ) {
@@ -15153,6 +15176,21 @@ fn handle_content_recent(state: &ApiState, request: &Request) -> Response {
             );
             return Response::json_error(403, "Forbidden");
         }
+        // Guest-only callers (active visit, not a member-family
+        // key) may read only shared-space types here. Without
+        // this fence the broadcast branch below would hand a
+        // guest every watch/TV/game/call record on the hood
+        // store, above the fledgling ceiling.
+        if state.is_neighborhood
+            && hood_guest_only(&store, &requester, now_epoch())
+            && !guest_shared_read_content_type(content_type)
+        {
+            content_reject(
+                "recent",
+                &format!("content type {content_type} is not a guest shared-space type"),
+            );
+            return Response::json_error(403, "Guests may only use shared spaces");
+        }
     }
     let stored = {
         let store = state.store.lock().unwrap();
@@ -17261,6 +17299,78 @@ mod tests {
                 .single()
                 .expect("expiry is a valid local time");
             assert_eq!((local.hour(), local.minute(), local.second()), (2, 0, 0), "expiry lands at 02:00 local");
+        }
+    }
+
+    #[test]
+    fn guest_recent_content_refuses_watch_and_game_for_guest_only() {
+        let sc = guest_scenario();
+        let hood = &sc.hood;
+        let (s, knock) = guest_knock(hood, &sc.guest, &sc.visitor_founder, &sc.visitor_founder.member_pk, &sc.host_founder.member_pk);
+        assert_eq!(s, 200, "knock: {knock}");
+        let visit_id = knock["visit_id"].as_str().unwrap().to_string();
+        let (s, admitted) = guest_admit(hood, &sc.host_founder, &sc.guest, &visit_id, None);
+        assert_eq!(s, 200, "admit: {admitted}");
+
+        // A member puts a game record and a watch item on the hood store.
+        let game_env = crate::games::build_game_record_envelope(&sc.host_founder.ks, "phone", &crate::proto::GameRecord {
+            game_id: vec![0x71; 16], seq: 0, kind: "setout".to_string(), game_kind: "checkers".to_string(),
+            actor_member_pubkey: Vec::new(), actor_device_pubkey: Vec::new(),
+            players: vec![sc.host_founder.member_pk.to_vec(), sc.host_parent.member_pk.to_vec()],
+            payload: Vec::new(), created_at: now_epoch(), signature: Vec::new(),
+        }).unwrap();
+        assert_eq!(submit_content(hood, &sc.host_founder, &game_env).status, 202, "member game submit");
+        let watch_env = crate::watch::build_watch_item_envelope(&sc.host_parent.ks, "phone", &sample_watch_item(vec![9u8; 32], now_epoch())).unwrap();
+        {
+            let store = hood.store.lock().unwrap();
+            store.gossip_store_save_envelope(&watch_env, 9_999_999_999).unwrap();
+        }
+
+        // Guest is refused for watch and game types; a member still succeeds and sees the records.
+        for ct in [crate::watch::CONTENT_WATCH_LIBRARY_ITEM, crate::games::CONTENT_GAME_RECORD] {
+            let (s, v) = fetch_content(hood, &sc.guest, &sc.guest.member_pk, ct);
+            assert_eq!(s, 403, "guest recent content_type {ct} must be refused: {v}");
+            let (s, v) = fetch_content(hood, &sc.host_founder, &sc.host_founder.member_pk, ct);
+            assert_eq!(s, 200, "member recent content_type {ct}: {v}");
+            assert_eq!(v["count"], 1, "member sees the hood record for {ct}: {v}");
+        }
+        // Shared-space reads still work for the guest.
+        for ct in [crate::sessions::CONTENT_GROUP_KEY_SHARE, crate::intercom::CONTENT_HOUSE_ANNOUNCEMENT, crate::events::CONTENT_CALENDAR_EVENT] {
+            let (s, v) = fetch_content(hood, &sc.guest, &sc.guest.member_pk, ct);
+            assert_eq!(s, 200, "guest shared read content_type {ct}: {v}");
+        }
+    }
+
+    #[test]
+    fn guest_visit_future_admission_expires_at_next_2am_by_server_time() {
+        let sc = guest_scenario();
+        let hood = &sc.hood;
+        let (s, knock) = guest_knock(hood, &sc.guest, &sc.visitor_founder, &sc.visitor_founder.member_pk, &sc.host_founder.member_pk);
+        assert_eq!(s, 200, "knock: {knock}");
+        let visit_id = knock["visit_id"].as_str().unwrap().to_string();
+        // Approver's client future-dates admitted_at by 7 days and signs over it.
+        let future_admitted_at = now_epoch() + 7 * 24 * 60 * 60;
+        let digest = crate::identity::neighborhood_visit_admit_digest(
+            &visit_id, &sc.guest.member_pk, &sc.host_founder.member_pk, future_admitted_at, None,
+        );
+        let sig = sc.host_founder.signing.sign(&digest).to_bytes();
+        let before = now_epoch();
+        let resp = handle_request(hood, &signed_json(&sc.host_founder, "POST", "/neighborhood/visit/admit", json!({
+            "visit_id": visit_id, "admitted_at": future_admitted_at, "admit_signature": hex_encode(&sig),
+        })));
+        let after = now_epoch();
+        assert_eq!(resp.status, 200, "future-dated admit: {}", String::from_utf8_lossy(&resp.body));
+        let admitted: serde_json::Value = serde_json::from_slice(&resp.body).unwrap();
+        let stored_admitted_at = admitted["admitted_at"].as_u64().unwrap();
+        let stored_expires_at = admitted["expires_at"].as_u64().unwrap();
+        assert!(stored_admitted_at >= before && stored_admitted_at <= after, "stored admitted_at is server time {stored_admitted_at}, not client future {future_admitted_at} (window {before}..={after})");
+        assert_eq!(stored_expires_at, crate::store::guest_visit_day_expiry(stored_admitted_at), "expiry is the next 02:00 from server admission");
+        assert!(stored_expires_at < crate::store::guest_visit_day_expiry(future_admitted_at), "future client time must not stretch expiry");
+        assert!(stored_expires_at <= after + 25 * 60 * 60, "expiry stays within the server day");
+        {
+            let store = hood.store.lock().unwrap();
+            assert!(store.hood_guest_authorized(&sc.guest.member_pk, now_epoch()), "guest is active at server now");
+            assert!(!store.hood_guest_authorized(&sc.guest.member_pk, stored_expires_at), "guest is expired at the server day boundary");
         }
     }
 
