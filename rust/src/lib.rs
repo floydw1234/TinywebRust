@@ -115,6 +115,15 @@ pub struct NodeConfig {
     /// After operator config is parsed this always contains the
     /// structural `hood` dataset.
     pub neighborhood_datasets: Vec<String>,
+    /// Neighborhood dataset names this box does NOT validate
+    /// (`TINYWEB_VALIDATOR_OFF_DATASETS`): no sync pull, ingest,
+    /// store, or relay for them. Empty (the default) means every
+    /// neighborhood dataset is validator-ON. Box-local config
+    /// only — never replicated, never founder-signed.
+    pub validator_off_datasets: Vec<String>,
+    /// `TINYWEB_VALIDATOR_OFF_DATASETS` entries rejected by
+    /// [`parse_datasets`], kept so startup can log each one.
+    pub validator_off_rejected: Vec<String>,
     /// `TINYWEB_DATASETS` entries rejected by
     /// [`parse_datasets`], kept so startup can log each one.
     pub datasets_rejected: Vec<String>,
@@ -149,6 +158,8 @@ impl Default for NodeConfig {
             full_datasets: Vec::new(),
             datasets: Vec::new(),
             neighborhood_datasets: Vec::new(),
+            validator_off_datasets: Vec::new(),
+            validator_off_rejected: Vec::new(),
             datasets_rejected: Vec::new(),
             directory_url: String::new(),
         }
@@ -299,6 +310,52 @@ fn dataset_posture(
     (DatasetPosture::Full, "default")
 }
 
+/// Whether this box validates `dataset_name`: ON by default for
+/// every neighborhood dataset, OFF only when the owner listed the
+/// name in `TINYWEB_VALIDATOR_OFF_DATASETS`. Non-neighborhood
+/// datasets are never opted out (the primary home always serves).
+pub fn validator_enabled_for(config: &NodeConfig, dataset_name: &str) -> bool {
+    if !config
+        .neighborhood_datasets
+        .iter()
+        .any(|n| n == dataset_name)
+    {
+        return true;
+    }
+    !config
+        .validator_off_datasets
+        .iter()
+        .any(|n| n == dataset_name)
+}
+
+/// Opt-out names that match no served neighborhood dataset: a
+/// served neighborhood dataset is one this box both serves
+/// (`datasets`) and marks as a neighborhood
+/// (`neighborhood_datasets`). Such a name can never take effect
+/// (see [`validator_enabled_for`]), so startup logs it instead of
+/// dropping it silently — a mistyped name must not leave the box
+/// validating against the owner's instruction.
+pub fn validator_off_unmatched_datasets(config: &NodeConfig) -> Vec<String> {
+    config
+        .validator_off_datasets
+        .iter()
+        .filter(|name| {
+            let is_neighborhood = config.neighborhood_datasets.iter().any(|n| n == *name);
+            let is_served = config.datasets.is_empty()
+                || config.datasets.iter().any(|n| n == *name);
+            !(is_neighborhood && is_served)
+        })
+        .cloned()
+        .collect()
+}
+
+/// Arm a dataset ingest pipeline with the box's computed
+/// validator posture at dataset setup, so OFF refuses ingest on
+/// the pipeline the server actually runs.
+fn arm_dataset_pipeline(pipeline: &gossip::IngestPipeline, validator_off: bool) {
+    pipeline.set_validator_off(validator_off);
+}
+
 /// The structural neighborhood dataset name. Every box serves
 /// this dataset as a neighborhood dataset out of the box, with no
 /// operator config required (William, Dec 14, 2026).
@@ -439,6 +496,11 @@ pub fn apply_env_overrides(config: &mut NodeConfig) {
         if !trimmed.is_empty() {
             config.directory_url = trimmed.to_string();
         }
+    }
+    if let Ok(v) = std::env::var("TINYWEB_VALIDATOR_OFF_DATASETS") {
+        let (valid, rejected) = parse_datasets(Some(&v));
+        config.validator_off_datasets = valid;
+        config.validator_off_rejected = rejected;
     }
     if let Ok(v) = std::env::var("TINYWEB_LOG_LEVEL") {
         if v.eq_ignore_ascii_case("ERROR") {
@@ -1093,6 +1155,7 @@ struct ExtraDataset {
     store: Arc<Mutex<Store>>,
     blob_dir: PathBuf,
     posture: DatasetPosture,
+    validator_off: bool,
 }
 
 /// Box-global services shared by every dataset's `ApiState`:
@@ -1121,6 +1184,7 @@ fn build_dataset_api_state(
     scanner: Option<Arc<scanner::BoxScanner>>,
     posture: DatasetPosture,
     is_neighborhood: bool,
+    validator_off: bool,
     home_store: Option<Arc<Mutex<Store>>>,
     home_scanner: Option<Arc<scanner::BoxScanner>>,
 ) -> api::ApiState {
@@ -1139,6 +1203,7 @@ fn build_dataset_api_state(
         .with_scanner(scanner)
         .with_dataset_light(posture == DatasetPosture::Light)
         .with_neighborhood(is_neighborhood)
+        .with_validator_off(validator_off)
         .with_home_carry(home_store, home_scanner)
 }
 
@@ -1186,6 +1251,7 @@ fn build_dataset_router(
         primary_scanner,
         primary_posture,
         false,
+        false,
         None,
         None,
     );
@@ -1205,6 +1271,7 @@ fn build_dataset_router(
             extra_scanner,
             extra.posture,
             config.neighborhood_datasets.iter().any(|n| n == &extra.name),
+            extra.validator_off,
             Some(primary_store.clone()),
             shared_scanner.clone(),
         );
@@ -1340,6 +1407,16 @@ pub fn run() -> i32 {
             "warning: ignoring invalid TINYWEB_DATASETS entry \"{rejected}\" (names must match [a-z0-9-]{{1,32}}; \"primary\" is reserved)"
         );
     }
+    for rejected in &config.validator_off_rejected {
+        eprintln!(
+            "warning: ignoring invalid TINYWEB_VALIDATOR_OFF_DATASETS entry \"{rejected}\" (names must match [a-z0-9-]{{1,32}}; \"primary\" is reserved)"
+        );
+    }
+    for unmatched in validator_off_unmatched_datasets(&config) {
+        eprintln!(
+            "warning: TINYWEB_VALIDATOR_OFF_DATASETS entry \"{unmatched}\" matches no served neighborhood dataset on this box; it has no effect and the validator stays ON for every served dataset (check for a typo)"
+        );
+    }
     let primary_founder_id: Option<String> = {
         let s = store.lock().unwrap();
         founder_pubkey_hex(&s)
@@ -1377,12 +1454,20 @@ pub fn run() -> i32 {
         let (posture, posture_reason) =
             extra_dataset_posture(&config, founder_id.as_deref(), primary_founder_id.as_deref());
         log_dataset_line(name, &extra_db_path, founder_id.as_deref(), posture, posture_reason);
-        println!("dataset \"{name}\": per-dataset box sync enabled (P2) under /d/{name}/");
+        let validator_off = !validator_enabled_for(&config, name);
+        if validator_off {
+            println!(
+                "dataset \"{name}\": validator OFF on this box (TINYWEB_VALIDATOR_OFF_DATASETS); no sync, ingest, or relay for this dataset"
+            );
+        } else {
+            println!("dataset \"{name}\": per-dataset box sync enabled (P2) under /d/{name}/");
+        }
         extra_datasets.push(ExtraDataset {
             name: name.clone(),
             store: extra_store,
             blob_dir: dataset_blob_dir(name),
             posture,
+            validator_off,
         });
     }
 
@@ -1736,12 +1821,21 @@ pub fn run() -> i32 {
         // loop over its own store/blob dir under its `/d/<name>`
         // prefix. LIGHT datasets sync without a scanner.
         for extra in &extra_datasets {
+            if extra.validator_off {
+                println!(
+                    "sync: dataset \"{}\" sync loop skipped (validator off on this box)",
+                    extra.name
+                );
+                continue;
+            }
             let mut ds_service = GossipService::new(0, None, None);
             let ds_pipeline = ds_service.attach_ingest(
                 extra.store.clone(),
                 validation_config,
                 Some(decryptor.clone()),
             );
+            arm_dataset_pipeline(&ds_pipeline, extra.validator_off);
+            let ds_validator_enabled = !extra.validator_off;
             if extra.posture == DatasetPosture::Full {
                 if let Some(scanner) = &shared_scanner {
                     ds_pipeline.set_scanner(scanner.clone());
@@ -1766,13 +1860,14 @@ pub fn run() -> i32 {
                     waited += 1;
                     if waited >= interval {
                         waited = 0;
-                        crate::sync::run_dataset_sync_rounds_with_home(
+                        crate::sync::run_dataset_sync_rounds_with_home_validator(
                             &ds_store,
                             Some(ds_home.clone()),
                             &ds_pipeline,
                             &ds_hostname,
                             ds_blob_dir.clone(),
                             &ds_prefix,
+                            ds_validator_enabled,
                         );
                     }
                 }
@@ -2099,6 +2194,7 @@ mod tests {
                 store: fresh_store(),
                 blob_dir: dataset_blob_dir(name),
                 posture: DatasetPosture::Full,
+                validator_off: !validator_enabled_for(config, name),
             })
             .collect();
         build_dataset_router(
@@ -2385,6 +2481,117 @@ mod tests {
         assert_eq!(
             extra_dataset_posture(&cfg, Some(&primary), Some(&primary)),
             (DatasetPosture::Light, "TINYWEB_LIGHT_DATASETS")
+        );
+    }
+
+    #[test]
+    fn validator_posture_defaults_on_and_opts_out_per_neighborhood() {
+        // Default: every neighborhood dataset is validator-ON.
+        let mut cfg = NodeConfig::default();
+        ensure_structural_hood_dataset(&mut cfg);
+        assert!(cfg.validator_off_datasets.is_empty());
+        assert!(validator_enabled_for(&cfg, STRUCTURAL_HOOD_DATASET));
+        // Opt-out is per neighborhood and box-local.
+        cfg.validator_off_datasets = vec![STRUCTURAL_HOOD_DATASET.to_string()];
+        assert!(!validator_enabled_for(&cfg, STRUCTURAL_HOOD_DATASET));
+        // A second neighborhood stays ON, and a non-neighborhood
+        // dataset name can never be opted out.
+        cfg.neighborhood_datasets.push("otherhood".to_string());
+        assert!(validator_enabled_for(&cfg, "otherhood"));
+        cfg.validator_off_datasets.push("foo".to_string());
+        assert!(validator_enabled_for(&cfg, "foo"));
+        // The env list parses with the dataset-name rules.
+        let (valid, _) = parse_datasets(Some("Hood, otherhood,, Hood"));
+        assert_eq!(valid, vec!["hood".to_string(), "otherhood".to_string()]);
+    }
+
+    #[test]
+    fn validator_off_router_refuses_dataset_but_lists_posture() {
+        let mut cfg = NodeConfig::default();
+        ensure_structural_hood_dataset(&mut cfg);
+        cfg.validator_off_datasets = vec![STRUCTURAL_HOOD_DATASET.to_string()];
+        let router = built_router(&cfg);
+        // Sync relay and client reads/writes refuse while OFF.
+        for (method, path) in [
+            ("GET", "/d/hood/sync/fingerprint"),
+            ("POST", "/d/hood/sync/pull"),
+            ("GET", "/d/hood/messages/recent"),
+            ("POST", "/d/hood/messages/submit"),
+        ] {
+            let resp = router.handle(&bare_api_request(method, path));
+            assert_eq!(resp.status, 403, "{method} {path}: {}", String::from_utf8_lossy(&resp.body));
+        }
+        // The node-level listing still answers while OFF.
+        let listing = datasets_listing(&router);
+        let hood = listing
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|e| e["id"] == STRUCTURAL_HOOD_DATASET)
+            .expect("hood must be listed");
+        assert_eq!(hood["kind"], "neighborhood");
+    }
+
+    #[test]
+    fn dataset_pipeline_arming_uses_computed_validator_posture() {
+        // Production dataset setup arms the ingest pipeline with
+        // the computed posture, not a default-on assumption.
+        let mut cfg = NodeConfig::default();
+        ensure_structural_hood_dataset(&mut cfg);
+        cfg.validator_off_datasets = vec![STRUCTURAL_HOOD_DATASET.to_string()];
+        let fresh_store = || {
+            let s = Store::open_in_memory().unwrap();
+            s.init_schema().unwrap();
+            Arc::new(Mutex::new(s))
+        };
+        let validation = GossipValidationConfig {
+            max_clock_skew_seconds: 300,
+            message_ttl_seconds: 30 * 24 * 60 * 60,
+            max_payload_bytes: 1024 * 1024,
+        };
+        // OFF dataset: the pipeline the server runs is armed off.
+        let mut off_service = GossipService::new(0, None, None);
+        let off_pipeline = off_service.attach_ingest(fresh_store(), validation, None);
+        arm_dataset_pipeline(&off_pipeline, !validator_enabled_for(&cfg, STRUCTURAL_HOOD_DATASET));
+        assert!(off_pipeline.validator_off());
+        // ON dataset: the same arming leaves the pipeline on.
+        cfg.neighborhood_datasets.push("otherhood".to_string());
+        cfg.datasets.push("otherhood".to_string());
+        let mut on_service = GossipService::new(0, None, None);
+        let on_pipeline = on_service.attach_ingest(fresh_store(), validation, None);
+        arm_dataset_pipeline(&on_pipeline, !validator_enabled_for(&cfg, "otherhood"));
+        assert!(!on_pipeline.validator_off());
+    }
+
+    #[test]
+    fn validator_off_mistyped_names_are_rejected_or_unmatched() {
+        // Invalid and reserved names are kept for the startup log,
+        // mirroring TINYWEB_DATASETS, not dropped silently.
+        let (valid, rejected) = parse_datasets(Some("hood, bad_name, primary, hod"));
+        assert_eq!(valid, vec!["hood".to_string(), "hod".to_string()]);
+        assert_eq!(rejected, vec!["bad_name".to_string(), "primary".to_string()]);
+        let mut cfg = NodeConfig::default();
+        ensure_structural_hood_dataset(&mut cfg);
+        cfg.validator_off_datasets = valid;
+        cfg.validator_off_rejected = rejected;
+        assert_eq!(
+            cfg.validator_off_rejected,
+            vec!["bad_name".to_string(), "primary".to_string()]
+        );
+        // A valid but mistyped name ("hod" for "hood") matches no
+        // served neighborhood dataset and is surfaced for the log.
+        assert_eq!(
+            validator_off_unmatched_datasets(&cfg),
+            vec!["hod".to_string()]
+        );
+        // A correctly spelled opt-out matches and is not warned.
+        cfg.validator_off_datasets = vec![STRUCTURAL_HOOD_DATASET.to_string()];
+        assert!(validator_off_unmatched_datasets(&cfg).is_empty());
+        // A non-neighborhood name also matches nothing served.
+        cfg.validator_off_datasets = vec!["foo".to_string()];
+        assert_eq!(
+            validator_off_unmatched_datasets(&cfg),
+            vec!["foo".to_string()]
         );
     }
 
