@@ -527,6 +527,7 @@ pub fn validate_request_auth_at_for_dataset(
     let member_ok = bootstrap_route
         || (if is_neighborhood {
             store.hood_family_member_authorized(&pubkey)
+                || hood_seeded_founder_authorized(store, &pubkey)
                 || (guest_shared_route(&route(&request.path), &request.method)
                     && store.hood_guest_authorized(&pubkey, now))
         } else {
@@ -4799,11 +4800,12 @@ fn handle_enroll_begin(state: &ApiState, request: &Request) -> Response {
 fn handle_enroll_presence_challenge(state: &ApiState, request: &Request) -> Response {
     let now = now_epoch();
     let store = state.store.lock().unwrap();
-    let requester = match validate_request_auth_at(
+    let requester = match validate_request_auth_at_for_dataset(
         request,
         &store,
         &state.request_replay_cache,
         now,
+        state.is_neighborhood,
     ) {
         Ok(k) => k,
         Err(e) => {
@@ -4814,7 +4816,13 @@ fn handle_enroll_presence_challenge(state: &ApiState, request: &Request) -> Resp
             return Response::json_error(401, e.error_string());
         }
     };
-    if !store.member_is_admin(&requester).unwrap_or(false) {
+    let is_admin = if state.is_neighborhood {
+        store.hood_member_role(&requester)
+            == Some(crate::store::HouseholdMemberRole::Founder)
+    } else {
+        store.member_is_admin(&requester).unwrap_or(false)
+    };
+    if !is_admin {
         enroll_reject(
             "presence-challenge",
             &format!(
@@ -5769,11 +5777,12 @@ fn pending_entry(record: &PairingRecord) -> Result<serde_json::Value, String> {
 fn handle_enroll_pending(state: &ApiState, request: &Request) -> Response {
     let now = now_epoch();
     let store = state.store.lock().unwrap();
-    let requester = match validate_request_auth_at(
+    let requester = match validate_request_auth_at_for_dataset(
         request,
         &store,
         &state.request_replay_cache,
         now,
+        state.is_neighborhood,
     ) {
         Ok(k) => k,
         Err(e) => {
@@ -5781,7 +5790,7 @@ fn handle_enroll_pending(state: &ApiState, request: &Request) -> Response {
             return Response::json_error(401, e.error_string());
         }
     };
-    if !is_enrolled(&store, &requester) {
+    if !dataset_is_enrolled(state, &store, &requester) {
         enroll_reject(
             "pending",
             &format!("{} is registered but not enrolled", enroll_key_prefix(&requester)),
@@ -7957,8 +7966,30 @@ fn parse_blob_id(context: &str, blob_id_hex: &str) -> Result<[u8; 32], Response>
 /// device, or — on a neighborhood dataset, which holds no users
 /// or devices by design — a member of a family with a home here
 /// (see `Store::hood_family_member_authorized`).
+/// Hood bootstrap founder: the clan founder from the hood clan
+/// config, or a founder row seeded in the hood store by
+/// `/setup/founder` before any clan exists. Such a key must be
+/// able to act (pair, poll pendings) before family membership
+/// can exist on an empty hood.
+fn hood_seeded_founder_authorized(store: &Store, pubkey: &[u8; PUBKEY_SIZE]) -> bool {
+    if let Some(config) = clan_config_get(store) {
+        if config.neighborhood_founder_pubkey == *pubkey {
+            return true;
+        }
+    }
+    match store.roster_users_list() {
+        Ok(rows) => rows.iter().any(|r| {
+            &r.pubkey == pubkey && r.role == crate::store::HouseholdMemberRole::Founder
+        }),
+        Err(_) => false,
+    }
+}
+
 fn dataset_is_enrolled(state: &ApiState, store: &Store, member: &[u8; PUBKEY_SIZE]) -> bool {
-    if state.is_neighborhood && store.hood_family_member_authorized(member) {
+    if state.is_neighborhood
+        && (store.hood_family_member_authorized(member)
+            || hood_seeded_founder_authorized(store, member))
+    {
         return true;
     }
     is_enrolled(store, member)
@@ -9086,7 +9117,13 @@ fn handle_sync_pair_approve(state: &ApiState, request: &Request) -> Response {
     };
     let is_parent = {
         let store = state.store.lock().unwrap();
-        store.is_household_parent(&requester).unwrap_or(false)
+        if state.is_neighborhood {
+            store.hood_member_role(&requester)
+                == Some(crate::store::HouseholdMemberRole::Founder)
+                || hood_seeded_founder_authorized(&store, &requester)
+        } else {
+            store.is_household_parent(&requester).unwrap_or(false)
+        }
     };
     if !is_parent {
         sync_pair_reject(
