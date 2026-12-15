@@ -4344,6 +4344,55 @@ impl Store {
         }
     }
 
+    /// Delete one family's roster copy. Used when the household
+    /// is removed or withdrawn: the copy must stop authorizing
+    /// its keys and stop being advertised to peers.
+    pub fn neighborhood_family_roster_delete(
+        &self,
+        household_founder: &[u8; PUBKEY_SIZE],
+    ) -> Result<bool> {
+        self.neighborhood_family_rosters_init()?;
+        let changed = self.conn.execute(
+            "DELETE FROM neighborhood_family_rosters WHERE household_founder_pubkey = ?",
+            params![&household_founder[..]],
+        )?;
+        Ok(changed > 0)
+    }
+
+    /// Accept a replicated roster copy from a peer box. Copies
+    /// only: the home box stays the authority, so the household
+    /// founder signature over
+    /// `identity::neighborhood_roster_digest` must verify, and
+    /// the copy is stored only when strictly newer (by its signed
+    /// `updated_at`) than the copy already held. Returns whether
+    /// the copy was stored. An unsigned or forged roster, and a
+    /// stale or equal one, are refused.
+    pub fn neighborhood_family_roster_merge_replicated(
+        &self,
+        roster: &NeighborhoodFamilyRoster,
+    ) -> Result<bool> {
+        if roster.signature.len() != 64 {
+            return Ok(false);
+        }
+        if crate::identity::verify_neighborhood_roster(
+            &roster.household_founder_pubkey,
+            &roster.member_pubkeys,
+            roster.updated_at,
+            &roster.signature,
+        )
+        .is_err()
+        {
+            return Ok(false);
+        }
+        if let Some(existing) = self.neighborhood_family_roster_get(&roster.household_founder_pubkey)? {
+            if roster.updated_at <= existing.updated_at {
+                return Ok(false);
+            }
+        }
+        self.neighborhood_family_roster_set(roster)?;
+        Ok(true)
+    }
+
     pub fn neighborhood_family_rosters_list(&self) -> Result<Vec<NeighborhoodFamilyRoster>> {
         self.neighborhood_family_rosters_init()?;
         let mut stmt = self.conn.prepare(
