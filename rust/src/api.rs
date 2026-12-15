@@ -373,6 +373,42 @@ pub fn validate_request_auth_at(
     validate_request_auth_at_for_dataset(request, store, replay, now, false)
 }
 
+/// Shared-space routes an active neighborhood guest may use
+/// (brief §2/§3.2): bulletin/groups and messages, photo wall,
+/// events and RSVPs, and announcements read. Every other hood
+/// route stays member-only, so a guest fails member powers,
+/// family admin, monitoring, and hood admin by construction.
+/// House-only routes are already refused for everyone on a hood
+/// dataset by `neighborhood_refuses_route`.
+fn guest_shared_route(r: &Route, method: &str) -> bool {
+    match r {
+        Route::Groups
+        | Route::ContentSubmit
+        | Route::ContentRecent
+        | Route::SubmitMessage
+        | Route::RecentMessages
+        | Route::Conversation
+        | Route::Conversations
+        | Route::PhotoPosts
+        | Route::PhotoComments
+        | Route::Events
+        | Route::EventRsvps
+        | Route::Announcements
+        | Route::Reactions
+        | Route::NeighborhoodVisits
+        | Route::NeighborhoodVisitLeave => true,
+        Route::Event { .. } => method == "GET" || method == "POST",
+        Route::Blob { .. } => method == "GET" || method == "PUT" || method == "HEAD",
+        _ => false,
+    }
+}
+
+/// Whether `pubkey` passes hood auth only as a guest (not as a
+/// member-family key) at `now`.
+fn hood_guest_only(store: &Store, pubkey: &[u8; PUBKEY_SIZE], now: u64) -> bool {
+    !store.hood_family_member_authorized(pubkey) && store.hood_guest_authorized(pubkey, now)
+}
+
 /// [`validate_request_auth_at`] with the dataset kind: on a
 /// neighborhood (hood) dataset the step-6 membership check is
 /// family membership in the hood store (see
@@ -464,6 +500,8 @@ pub fn validate_request_auth_at_for_dataset(
     let member_ok = bootstrap_route
         || (if is_neighborhood {
             store.hood_family_member_authorized(&pubkey)
+                || (guest_shared_route(&route(&request.path), &request.method)
+                    && store.hood_guest_authorized(&pubkey, now))
         } else {
             store.user_exists(&pubkey)
         });
@@ -939,6 +977,18 @@ pub enum Route {
     NeighborhoodInvite,
     /// `POST /neighborhood/roster` — household founder pushes a refreshed signed family roster.
     NeighborhoodRoster,
+    /// `POST /neighborhood/visit/knock` — visitor knocks on a host family's home.
+    NeighborhoodVisitKnock,
+    /// `POST /neighborhood/visit/admit` — host founder admits a knocked guest.
+    NeighborhoodVisitAdmit,
+    /// `POST /neighborhood/visit/deny` — host founder denies a knock.
+    NeighborhoodVisitDeny,
+    /// `POST /neighborhood/visit/leave` — guest leaves a visit.
+    NeighborhoodVisitLeave,
+    /// `POST /neighborhood/visit/revoke` — host founder revokes a visit.
+    NeighborhoodVisitRevoke,
+    /// `GET /neighborhood/visits` — visits by host family or by visitor.
+    NeighborhoodVisits,
     /// `POST /frontdoor/inbox/deliver` — box-to-box invitation delivery.
     FrontdoorDeliver,
     /// `POST /frontdoor/inbox/redeem` — words fallback delivers into the inbox.
@@ -1053,6 +1103,12 @@ pub fn route(path: &str) -> Route {
         "/neighborhood/decline" => Route::NeighborhoodDecline,
         "/neighborhood/invite" => Route::NeighborhoodInvite,
         "/neighborhood/roster" => Route::NeighborhoodRoster,
+        "/neighborhood/visit/knock" => Route::NeighborhoodVisitKnock,
+        "/neighborhood/visit/admit" => Route::NeighborhoodVisitAdmit,
+        "/neighborhood/visit/deny" => Route::NeighborhoodVisitDeny,
+        "/neighborhood/visit/leave" => Route::NeighborhoodVisitLeave,
+        "/neighborhood/visit/revoke" => Route::NeighborhoodVisitRevoke,
+        "/neighborhood/visits" => Route::NeighborhoodVisits,
         "/frontdoor/inbox/deliver" => Route::FrontdoorDeliver,
         "/frontdoor/inbox/redeem" => Route::FrontdoorRedeem,
         "/frontdoor/inbox" => Route::FrontdoorInbox,
@@ -1180,6 +1236,9 @@ fn allowed_methods_for(path: &str) -> &'static str {
         "/neighborhood/found" | "/neighborhood/remove" | "/neighborhood/withdraw"
         | "/neighborhood/decline" | "/neighborhood/invite" | "/neighborhood/roster" => "POST, OPTIONS",
         "/neighborhood/clan" => "GET, OPTIONS",
+        "/neighborhood/visit/knock" | "/neighborhood/visit/admit" | "/neighborhood/visit/deny"
+        | "/neighborhood/visit/leave" | "/neighborhood/visit/revoke" => "POST, OPTIONS",
+        "/neighborhood/visits" => "GET, OPTIONS",
         "/frontdoor/inbox" => "GET, OPTIONS",
         "/frontdoor/inbox/deliver" | "/frontdoor/inbox/redeem" | "/frontdoor/inbox/accept"
         | "/frontdoor/inbox/decline" | "/frontdoor/inbox/declined" => "POST, OPTIONS",
@@ -3688,6 +3747,30 @@ pub fn handle_request(state: &ApiState, request: &Request) -> Response {
             "POST" => handle_neighborhood_roster(state, request),
             _ => Response::json_error(405, "Method Not Allowed"),
         },
+        Route::NeighborhoodVisitKnock => match request.method.as_str() {
+            "POST" => handle_neighborhood_visit_knock(state, request),
+            _ => Response::json_error(405, "Method Not Allowed"),
+        },
+        Route::NeighborhoodVisitAdmit => match request.method.as_str() {
+            "POST" => handle_neighborhood_visit_admit(state, request),
+            _ => Response::json_error(405, "Method Not Allowed"),
+        },
+        Route::NeighborhoodVisitDeny => match request.method.as_str() {
+            "POST" => handle_neighborhood_visit_deny(state, request),
+            _ => Response::json_error(405, "Method Not Allowed"),
+        },
+        Route::NeighborhoodVisitLeave => match request.method.as_str() {
+            "POST" => handle_neighborhood_visit_leave(state, request),
+            _ => Response::json_error(405, "Method Not Allowed"),
+        },
+        Route::NeighborhoodVisitRevoke => match request.method.as_str() {
+            "POST" => handle_neighborhood_visit_revoke(state, request),
+            _ => Response::json_error(405, "Method Not Allowed"),
+        },
+        Route::NeighborhoodVisits => match request.method.as_str() {
+            "GET" => handle_neighborhood_visits(state, request),
+            _ => Response::json_error(405, "Method Not Allowed"),
+        },
         Route::FrontdoorDeliver => match request.method.as_str() {
             "POST" => handle_frontdoor_deliver(state, request),
             _ => Response::json_error(405, "Method Not Allowed"),
@@ -3738,7 +3821,10 @@ fn authenticate(
 /// user check everywhere else.
 fn dataset_member_exists(state: &ApiState, store: &Store, pubkey: &[u8; PUBKEY_SIZE]) -> bool {
     if state.is_neighborhood {
+        // Message submit is a shared-space route: an active
+        // guest counts as a sender/recipient here, nowhere else.
         store.hood_family_member_authorized(pubkey)
+            || store.hood_guest_authorized(pubkey, now_epoch())
     } else {
         store.user_exists(pubkey)
     }
@@ -6991,6 +7077,35 @@ fn handle_content_submit(state: &ApiState, request: &Request) -> Response {
         );
         return Response::json_error(404, "Not Found in the neighborhood");
     }
+    // Guest-only callers (active visit, not a member-family key)
+    // may submit only shared-space content. Announcements stay
+    // read-only for guests, and games, calls, watch, lobby, and
+    // every house-only type stay refused.
+    if state.is_neighborhood {
+        let guest_only = {
+            let store = state.store.lock().unwrap();
+            hood_guest_only(&store, &requester, now_epoch())
+        };
+        if guest_only
+            && !matches!(
+                content_type,
+                crate::sessions::CONTENT_GROUP_KEY_SHARE
+                    | crate::sessions::CONTENT_CONVERSATION_METADATA
+                    | crate::events::CONTENT_CALENDAR_EVENT
+                    | crate::reactions::CONTENT_MESSAGE_REACTION
+                    | crate::blobs::CONTENT_BLOB_ANNOUNCEMENT
+                    | crate::photocomments::CONTENT_PHOTO_COMMENT
+                    | crate::photoposts::CONTENT_PHOTO_POST
+                    | crate::rsvp::CONTENT_EVENT_RSVP
+            )
+        {
+            content_reject(
+                "submit",
+                &format!("content type {content_type} is not a guest shared-space type"),
+            );
+            return Response::json_error(403, "Guests may only use shared spaces");
+        }
+    }
     if state.relay_mode && !relay_allows_content_type(content_type) {
         eprintln!(
             "relay: refused content type {} ({}) — unencrypted records are not carried by the relay; nothing stored",
@@ -8011,6 +8126,15 @@ fn authenticate_enrolled(
     context: &str,
 ) -> Result<[u8; PUBKEY_SIZE], Response> {
     let requester = authenticate(state, request)?;
+    // An active guest on a hood dataset has no hood enrollment
+    // (their devices live at home); the visit record is their
+    // session, so the enrolled check does not apply to them.
+    if state.is_neighborhood {
+        let store = state.store.lock().unwrap();
+        if store.hood_guest_authorized(&requester, now_epoch()) {
+            return Ok(requester);
+        }
+    }
     let enrolled = {
         let store = state.store.lock().unwrap();
         is_enrolled(&store, &requester)
@@ -9246,6 +9370,27 @@ fn neighborhood_reject(reason: &str) {
     eprintln!("api neighborhood: rejected: {reason}");
 }
 
+fn neighborhood_guest_visit_json(
+    v: &crate::store::NeighborhoodGuestVisit,
+    now: u64,
+) -> serde_json::Value {
+    json!({
+        "visit_id": v.visit_id,
+        "visitor_member_pubkey": hex_encode(&v.visitor_member_pubkey),
+        "visitor_household_founder_pubkey": hex_encode(&v.visitor_household_founder_pubkey),
+        "host_household_founder_pubkey": hex_encode(&v.host_household_founder_pubkey),
+        "status": v.effective_status(now),
+        "knocked_at": v.knocked_at,
+        "admitted_at": v.admitted_at,
+        "expires_at": v.expires_at,
+        "closed_at": v.closed_at,
+        "knock_signature": hex_encode(&v.knock_signature),
+        "admit_signature": if v.admit_signature.is_empty() { serde_json::Value::Null } else { json!(hex_encode(&v.admit_signature)) },
+        "closed_by": v.closed_by.map(|k| hex_encode(&k)),
+        "close_reason": v.close_reason,
+    })
+}
+
 fn neighborhood_member_json(m: &crate::store::NeighborhoodMember) -> serde_json::Value {
     json!({
         "household_founder_pubkey": hex_encode(&m.household_founder_pubkey),
@@ -10071,6 +10216,446 @@ fn handle_neighborhood_clan(state: &ApiState, request: &Request) -> Response {
                 200,
                 json!({ "clan_config": clan.as_ref().map(clan_config_json), "members": members, "count": members.len() }).to_string(),
             )
+        }
+        Err(_) => Response::json_error(500, "Internal error"),
+    }
+}
+
+/// Whether `founder` heads an `active` member household here.
+fn hood_active_family(store: &Store, founder: &[u8; PUBKEY_SIZE]) -> bool {
+    matches!(store.neighborhood_member_get(founder), Ok(Some(row)) if row.status == "active")
+}
+
+/// Whether `key` belongs to `founder`'s family on the hood:
+/// the founder key itself or a key in its stored roster.
+fn hood_family_key(store: &Store, founder: &[u8; PUBKEY_SIZE], key: &[u8; PUBKEY_SIZE]) -> bool {
+    if *founder == *key {
+        return true;
+    }
+    matches!(store.neighborhood_family_roster_get(founder), Ok(Some(r)) if r.member_pubkeys.contains(key))
+}
+
+/// Host approvers for a guest visit (FINAL knock model,
+/// Dec 15, 2026): the host household founder plus ALL super
+/// users of the host family. A knock is routed to every one of
+/// them, and any one of them may admit, deny, or revoke —
+/// remotely, by signed TWREQUEST only; no presence is required
+/// or checked. Standing is proven on the hood store
+/// (`hood_host_approver`: host roster key with a founder or
+/// super-user role), or, on the host family's own box, against
+/// that family's home store (`state.home_store`), where home
+/// roles live in production.
+fn is_host_approver(
+    state: &ApiState,
+    store: &Store,
+    visit: &crate::store::NeighborhoodGuestVisit,
+    requester: &[u8; PUBKEY_SIZE],
+) -> bool {
+    if store.hood_host_approver(&visit.host_household_founder_pubkey, requester) {
+        return true;
+    }
+    if let Some(home_store) = &state.home_store {
+        let home = home_store.lock().unwrap();
+        let home_founder = home.member_role_founders_pubkey().ok().flatten();
+        if home_founder == Some(visit.host_household_founder_pubkey) {
+            return matches!(
+                home.member_role_get(requester),
+                Ok(crate::store::HouseholdMemberRole::Founder
+                    | crate::store::HouseholdMemberRole::SuperUser)
+            );
+        }
+    }
+    false
+}
+
+fn require_host_approver(
+    state: &ApiState,
+    store: &Store,
+    visit: &crate::store::NeighborhoodGuestVisit,
+    requester: &[u8; PUBKEY_SIZE],
+) -> Result<(), Response> {
+    if is_host_approver(state, store, visit, requester) {
+        Ok(())
+    } else {
+        neighborhood_reject("guest visit host action by a non-approver");
+        Err(Response::json_error(
+            403,
+            "Only the host founder or a host super user may admit, deny, or revoke a guest visit",
+        ))
+    }
+}
+
+fn visit_row_response(
+    store: &Store,
+    visit_id: &str,
+) -> Response {
+    match store.neighborhood_guest_visit_get(visit_id) {
+        Ok(Some(v)) => Response::json(
+            200,
+            neighborhood_guest_visit_json(&v, now_epoch()).to_string(),
+        ),
+        _ => Response::json_error(500, "Internal error"),
+    }
+}
+
+/// `POST /neighborhood/visit/knock` — a visitor (or, for a kid,
+/// their sponsoring parent) knocks on a host family's home.
+/// FINAL knock model: a knock is a REQUEST only. Both families
+/// must be active members of this same neighborhood. The
+/// pending visit is routed to all host approvers (host founder
+/// plus every host super user; `GET /neighborhood/visits` by
+/// host), who may approve remotely. Self-verifying signed body,
+/// like admit/accept: the visitor is not yet a guest in the
+/// host home. Creates a `pending` visit on the hood dataset
+/// only; grants nothing by itself.
+fn handle_neighborhood_visit_knock(state: &ApiState, request: &Request) -> Response {
+    if !state.is_neighborhood {
+        return Response::json_error(404, "Not Found in the neighborhood");
+    }
+    let Some(body) = json_body(request) else {
+        neighborhood_reject("visit knock body is not valid JSON");
+        return Response::json_error(400, "Invalid JSON body");
+    };
+    let Some(visitor) = json_hex_32(&body, "visitor_member_pubkey") else {
+        neighborhood_reject("visit knock missing visitor_member_pubkey");
+        return Response::json_error(400, "Missing or invalid visitor_member_pubkey");
+    };
+    let Some(visitor_founder) = json_hex_32(&body, "visitor_household_founder_pubkey") else {
+        neighborhood_reject("visit knock missing visitor_household_founder_pubkey");
+        return Response::json_error(400, "Missing or invalid visitor_household_founder_pubkey");
+    };
+    let Some(host_founder) = json_hex_32(&body, "host_household_founder_pubkey") else {
+        neighborhood_reject("visit knock missing host_household_founder_pubkey");
+        return Response::json_error(400, "Missing or invalid host_household_founder_pubkey");
+    };
+    let Some(knocked_at) = body.get("knocked_at").and_then(|v| v.as_u64()) else {
+        neighborhood_reject("visit knock missing knocked_at");
+        return Response::json_error(400, "Missing or invalid knocked_at");
+    };
+    let Some(knock_signature) = body
+        .get("knock_signature")
+        .and_then(|v| v.as_str())
+        .and_then(hex_decode)
+        .filter(|b| b.len() == 64)
+    else {
+        neighborhood_reject("visit knock missing knock_signature");
+        return Response::json_error(400, "Missing or invalid knock_signature");
+    };
+    let signer = match body.get("knock_signer_pubkey") {
+        None | Some(serde_json::Value::Null) => visitor,
+        Some(_) => match json_hex_32(&body, "knock_signer_pubkey") {
+            Some(k) => k,
+            None => return Response::json_error(400, "Missing or invalid knock_signer_pubkey"),
+        },
+    };
+    if visitor_founder == host_founder {
+        neighborhood_reject("visit knock on the visitor's own home");
+        return Response::json_error(400, "Visitor and host families must differ");
+    }
+    let store = state.store.lock().unwrap();
+    if !hood_active_family(&store, &visitor_founder) || !hood_active_family(&store, &host_founder) {
+        neighborhood_reject("visit knock naming a non-member or non-active family");
+        return Response::json_error(
+            403,
+            "Both visitor and host families must be active members of this neighborhood",
+        );
+    }
+    // The signer is the visitor, or a sponsoring parent in the
+    // visitor family's stored hood roster (kid/fledgling knock).
+    let signer_ok = signer == visitor && hood_family_key(&store, &visitor_founder, &visitor)
+        || signer != visitor && hood_family_key(&store, &visitor_founder, &signer);
+    if !signer_ok {
+        neighborhood_reject("visit knock signer is not the visitor or a sponsor in their family roster");
+        return Response::json_error(
+            403,
+            "Knock signer must be the visitor or a sponsoring member of the visitor's family",
+        );
+    }
+    if crate::identity::verify_neighborhood_visit_knock(
+        &signer,
+        &visitor,
+        &visitor_founder,
+        &host_founder,
+        knocked_at,
+        &knock_signature,
+    )
+    .is_err()
+    {
+        neighborhood_reject("visit knock signature rejected");
+        return Response::json_error(401, "Invalid knock signature");
+    }
+    let now = now_epoch();
+    if let Ok(Some(live)) =
+        store.neighborhood_guest_visit_live_for(&visitor, &host_founder, now)
+    {
+        // One live visit per visitor per host: a second knock
+        // returns the live (pending or active) visit.
+        return Response::json(
+            200,
+            neighborhood_guest_visit_json(&live, now).to_string(),
+        );
+    }
+    let mut id_bytes = [0u8; 16];
+    if getrandom::getrandom(&mut id_bytes).is_err() {
+        return Response::json_error(500, "Internal error");
+    }
+    let visit = crate::store::NeighborhoodGuestVisit {
+        visit_id: hex_encode(&id_bytes),
+        visitor_member_pubkey: visitor,
+        visitor_household_founder_pubkey: visitor_founder,
+        host_household_founder_pubkey: host_founder,
+        status: "pending".to_string(),
+        knocked_at,
+        admitted_at: None,
+        // Expiry is set at admission (day boundary); a pending
+        // knock carries none and grants nothing.
+        expires_at: None,
+        closed_at: None,
+        knock_signature,
+        admit_signature: Vec::new(),
+        closed_by: None,
+        close_reason: None,
+    };
+    match store.neighborhood_guest_visit_knock(&visit) {
+        Ok(()) => visit_row_response(&store, &visit.visit_id),
+        Err(e) => {
+            neighborhood_reject(&format!("visit knock store error: {e}"));
+            Response::json_error(500, "Internal error")
+        }
+    }
+}
+
+fn visit_lookup_for_host_action(
+    state: &ApiState,
+    request: &Request,
+) -> Result<(crate::store::NeighborhoodGuestVisit, [u8; PUBKEY_SIZE], serde_json::Value), Response> {
+    let requester = authenticate(state, request)?;
+    let Some(body) = json_body(request) else {
+        return Err(Response::json_error(400, "Invalid JSON body"));
+    };
+    let Some(visit_id) = body.get("visit_id").and_then(|v| v.as_str()) else {
+        return Err(Response::json_error(400, "Missing or invalid visit_id"));
+    };
+    let store = state.store.lock().unwrap();
+    let visit = match store.neighborhood_guest_visit_get(visit_id) {
+        Ok(Some(v)) => v,
+        Ok(None) => return Err(Response::json_error(404, "No guest visit with that id")),
+        Err(_) => return Err(Response::json_error(500, "Internal error")),
+    };
+    drop(store);
+    Ok((visit, requester, body))
+}
+
+/// `POST /neighborhood/visit/admit` — a host approver (host
+/// founder or any host super user) admits a pending knock as a
+/// guest for the day. Remote approval: TWREQUEST on the hood
+/// dataset plus the approver's own signature over
+/// `identity::neighborhood_visit_admit_digest`; no presence is
+/// required or checked. The stored expiry is always the day
+/// boundary (next ~02:00 local, `guest_visit_day_expiry`); a
+/// client-sent earlier `expires_at` is honored, a later one is
+/// capped at the boundary. The signature covers the expiry the
+/// client sent, before capping.
+fn handle_neighborhood_visit_admit(state: &ApiState, request: &Request) -> Response {
+    if !state.is_neighborhood {
+        return Response::json_error(404, "Not Found in the neighborhood");
+    }
+    let (visit, requester, body) = match visit_lookup_for_host_action(state, request) {
+        Ok(v) => v,
+        Err(r) => return r,
+    };
+    {
+        let store = state.store.lock().unwrap();
+        if let Err(r) = require_host_approver(state, &store, &visit, &requester) {
+            return r;
+        }
+    }
+    if visit.status != "pending" {
+        return Response::json_error(409, "Guest visit is not pending");
+    }
+    let Some(admitted_at) = body.get("admitted_at").and_then(|v| v.as_u64()) else {
+        return Response::json_error(400, "Missing or invalid admitted_at");
+    };
+    let expires_at = body.get("expires_at").and_then(|v| v.as_u64());
+    let Some(admit_signature) = body
+        .get("admit_signature")
+        .and_then(|v| v.as_str())
+        .and_then(hex_decode)
+        .filter(|b| b.len() == 64)
+    else {
+        return Response::json_error(400, "Missing or invalid admit_signature");
+    };
+    if crate::identity::verify_neighborhood_visit_admit(
+        &requester,
+        &visit.visit_id,
+        &visit.visitor_member_pubkey,
+        &visit.host_household_founder_pubkey,
+        admitted_at,
+        expires_at,
+        &admit_signature,
+    )
+    .is_err()
+    {
+        neighborhood_reject("visit admit signature rejected");
+        return Response::json_error(401, "Invalid admit signature");
+    }
+    let day_expiry = crate::store::guest_visit_day_expiry(admitted_at);
+    let effective_expires_at = expires_at.map(|e| e.min(day_expiry)).or(Some(day_expiry));
+    let store = state.store.lock().unwrap();
+    match store.neighborhood_guest_visit_admit(
+        &visit.visit_id,
+        admitted_at,
+        effective_expires_at,
+        &admit_signature,
+    ) {
+        Ok(true) => visit_row_response(&store, &visit.visit_id),
+        Ok(false) => Response::json_error(409, "Guest visit is not pending"),
+        Err(_) => Response::json_error(500, "Internal error"),
+    }
+}
+
+fn handle_neighborhood_visit_close_as(
+    state: &ApiState,
+    request: &Request,
+    status: &str,
+) -> Response {
+    if !state.is_neighborhood {
+        return Response::json_error(404, "Not Found in the neighborhood");
+    }
+    let (visit, requester, body) = match visit_lookup_for_host_action(state, request) {
+        Ok(v) => v,
+        Err(r) => return r,
+    };
+    {
+        let store = state.store.lock().unwrap();
+        if let Err(r) = require_host_approver(state, &store, &visit, &requester) {
+            return r;
+        }
+    }
+    let closed_at = body
+        .get("closed_at")
+        .and_then(|v| v.as_u64())
+        .unwrap_or_else(now_epoch);
+    let store = state.store.lock().unwrap();
+    match store.neighborhood_guest_visit_close(
+        &visit.visit_id,
+        status,
+        closed_at,
+        Some(&requester),
+        Some(status),
+    ) {
+        Ok(true) => visit_row_response(&store, &visit.visit_id),
+        Ok(false) => Response::json_error(409, "Guest visit is not live"),
+        Err(_) => Response::json_error(500, "Internal error"),
+    }
+}
+
+/// `POST /neighborhood/visit/deny` — a host approver (host
+/// founder or any host super user) denies a knock, remotely.
+fn handle_neighborhood_visit_deny(state: &ApiState, request: &Request) -> Response {
+    handle_neighborhood_visit_close_as(state, request, "denied")
+}
+
+/// `POST /neighborhood/visit/revoke` — a host approver revokes
+/// a visit; the next guest request fails at once.
+fn handle_neighborhood_visit_revoke(state: &ApiState, request: &Request) -> Response {
+    handle_neighborhood_visit_close_as(state, request, "revoked")
+}
+
+/// `POST /neighborhood/visit/leave` — the guest (or their
+/// sponsoring parent in the visitor family's roster) leaves.
+fn handle_neighborhood_visit_leave(state: &ApiState, request: &Request) -> Response {
+    if !state.is_neighborhood {
+        return Response::json_error(404, "Not Found in the neighborhood");
+    }
+    let requester = match authenticate(state, request) {
+        Ok(k) => k,
+        Err(r) => return r,
+    };
+    let Some(body) = json_body(request) else {
+        return Response::json_error(400, "Invalid JSON body");
+    };
+    let Some(visit_id) = body.get("visit_id").and_then(|v| v.as_str()) else {
+        return Response::json_error(400, "Missing or invalid visit_id");
+    };
+    let closed_at = body
+        .get("closed_at")
+        .and_then(|v| v.as_u64())
+        .unwrap_or_else(now_epoch);
+    let store = state.store.lock().unwrap();
+    let visit = match store.neighborhood_guest_visit_get(visit_id) {
+        Ok(Some(v)) => v,
+        Ok(None) => return Response::json_error(404, "No guest visit with that id"),
+        Err(_) => return Response::json_error(500, "Internal error"),
+    };
+    let leaver_ok = requester == visit.visitor_member_pubkey
+        || hood_family_key(
+            &store,
+            &visit.visitor_household_founder_pubkey,
+            &requester,
+        ) && requester != visit.visitor_member_pubkey
+            && store.hood_family_member_authorized(&requester);
+    if !leaver_ok {
+        neighborhood_reject("visit leave by someone other than the guest or their sponsor");
+        return Response::json_error(
+            403,
+            "Only the guest or their sponsoring parent may end this visit",
+        );
+    }
+    match store.neighborhood_guest_visit_close(
+        &visit.visit_id,
+        "ended",
+        closed_at,
+        Some(&requester),
+        Some("guest_left"),
+    ) {
+        Ok(true) => visit_row_response(&store, &visit.visit_id),
+        Ok(false) => Response::json_error(409, "Guest visit is not live"),
+        Err(_) => Response::json_error(500, "Internal error"),
+    }
+}
+
+/// `GET /neighborhood/visits` — visits for one host family
+/// (`host_household_founder_pubkey`) or one visitor
+/// (`visitor_member_pubkey`), exactly one query key. A guest
+/// may read only their own visits.
+fn handle_neighborhood_visits(state: &ApiState, request: &Request) -> Response {
+    if !state.is_neighborhood {
+        return Response::json_error(404, "Not Found in the neighborhood");
+    }
+    let requester = match authenticate(state, request) {
+        Ok(k) => k,
+        Err(r) => return r,
+    };
+    let host = query_pubkey(request, "host_household_founder_pubkey");
+    let visitor = query_pubkey(request, "visitor_member_pubkey");
+    let (rows, restricted) = {
+        let store = state.store.lock().unwrap();
+        let guest_only = hood_guest_only(&store, &requester, now_epoch());
+        let rows = match (host, visitor) {
+            (Some(h), None) => store.neighborhood_guest_visits_by_host(&h),
+            (None, Some(v)) => store.neighborhood_guest_visits_by_visitor(&v),
+            _ => {
+                return Response::json_error(
+                    400,
+                    "Give exactly one of host_household_founder_pubkey or visitor_member_pubkey",
+                )
+            }
+        };
+        (rows, guest_only)
+    };
+    if restricted && visitor != Some(requester) {
+        return Response::json_error(403, "A guest may read only their own visits");
+    }
+    match rows {
+        Ok(rows) => {
+            let now = now_epoch();
+            let visits: Vec<serde_json::Value> = rows
+                .iter()
+                .map(|v| neighborhood_guest_visit_json(v, now))
+                .collect();
+            let count = visits.len();
+            Response::json(200, json!({ "visits": visits, "count": count }).to_string())
         }
         Err(_) => Response::json_error(500, "Internal error"),
     }
@@ -16284,6 +16869,398 @@ mod tests {
             let rows = store.monitoring_recent_messages(&kid.member_pk, 50).unwrap();
             // Only the ON message is held at home.
             assert_eq!(rows.len(), 1, "home must hold no readable copy of OFF message");
+        }
+    }
+
+    // -- guest visits (Dec 15 brief, server slice) ----------------
+
+    struct GuestScenario {
+        hood: ApiState,
+        host_founder: GroupTestMember,
+        host_parent: GroupTestMember,
+        host_member: GroupTestMember,
+        visitor_founder: GroupTestMember,
+        guest: GroupTestMember,
+    }
+
+    /// Host and visitor families are active hood members. The
+    /// guest is a kid of the visitor family who is deliberately
+    /// NOT in the visitor family's stored hood roster, so the
+    /// guest passes hood auth only through an active visit.
+    /// `host_parent` is a host super user (FINAL approver set);
+    /// `host_member` is a plain host user who must never approve.
+    fn guest_scenario() -> GuestScenario {
+        let hood = empty_state().with_neighborhood(true);
+        let host_founder = group_test_member(&hood, "HostFounder");
+        let host_parent = p5_member(&hood, "HostParent", crate::store::HouseholdMemberRole::SuperUser);
+        let host_member = p5_member(&hood, "HostMember", crate::store::HouseholdMemberRole::User);
+        let visitor_founder = group_test_member(&hood, "VisitorFounder");
+        let guest = group_test_member(&hood, "GuestKid");
+        seed_hood_family(&hood, &host_founder.member_pk, &host_founder.member_pk, &[host_founder.member_pk, host_parent.member_pk, host_member.member_pk]);
+        seed_hood_family(&hood, &host_founder.member_pk, &visitor_founder.member_pk, &[visitor_founder.member_pk]);
+        {
+            let store = hood.store.lock().unwrap();
+            assert!(!store.hood_family_member_authorized(&guest.member_pk), "guest must not be a hood member key");
+            assert!(store.hood_family_member_authorized(&host_founder.member_pk));
+        }
+        GuestScenario { hood, host_founder, host_parent, host_member, visitor_founder, guest }
+    }
+
+    fn guest_knock(
+        state: &ApiState,
+        visitor: &GroupTestMember,
+        signer: &GroupTestMember,
+        visitor_founder: &[u8; 32],
+        host_founder: &[u8; 32],
+    ) -> (u16, serde_json::Value) {
+        let knocked_at = now_epoch();
+        let digest = crate::identity::neighborhood_visit_knock_digest(
+            &visitor.member_pk, visitor_founder, host_founder, knocked_at,
+        );
+        let sig = signer.signing.sign(&digest).to_bytes();
+        let mut req = bare_request("POST", "/neighborhood/visit/knock");
+        req.body = json!({
+            "visitor_member_pubkey": hex_encode(&visitor.member_pk),
+            "visitor_household_founder_pubkey": hex_encode(visitor_founder),
+            "host_household_founder_pubkey": hex_encode(host_founder),
+            "knocked_at": knocked_at,
+            "knock_signature": hex_encode(&sig),
+            "knock_signer_pubkey": hex_encode(&signer.member_pk),
+        }).to_string().into_bytes();
+        let resp = handle_request(state, &req);
+        let v: serde_json::Value = serde_json::from_slice(&resp.body).unwrap_or(serde_json::Value::Null);
+        (resp.status, v)
+    }
+
+    fn guest_admit(
+        state: &ApiState,
+        host_founder: &GroupTestMember,
+        visitor: &GroupTestMember,
+        visit_id: &str,
+        expires_at: Option<u64>,
+    ) -> (u16, serde_json::Value) {
+        guest_admit_as(state, host_founder, &host_founder.member_pk, visitor, visit_id, expires_at)
+    }
+
+    /// Admit signed by `approver` for the host family named by
+    /// `host_founder_pk` (founder or super-user approval).
+    fn guest_admit_as(
+        state: &ApiState,
+        approver: &GroupTestMember,
+        host_founder_pk: &[u8; 32],
+        visitor: &GroupTestMember,
+        visit_id: &str,
+        expires_at: Option<u64>,
+    ) -> (u16, serde_json::Value) {
+        let admitted_at = now_epoch();
+        let digest = crate::identity::neighborhood_visit_admit_digest(
+            visit_id, &visitor.member_pk, host_founder_pk, admitted_at, expires_at,
+        );
+        let sig = approver.signing.sign(&digest).to_bytes();
+        let mut body = json!({
+            "visit_id": visit_id, "admitted_at": admitted_at,
+            "admit_signature": hex_encode(&sig),
+        });
+        if let Some(exp) = expires_at { body["expires_at"] = json!(exp); }
+        let resp = handle_request(state, &signed_json(approver, "POST", "/neighborhood/visit/admit", body));
+        let v: serde_json::Value = serde_json::from_slice(&resp.body).unwrap_or(serde_json::Value::Null);
+        (resp.status, v)
+    }
+
+    fn guest_host_close(
+        state: &ApiState,
+        actor: &GroupTestMember,
+        path: &str,
+        visit_id: &str,
+    ) -> (u16, serde_json::Value) {
+        let resp = handle_request(state, &signed_json(actor, "POST", path, json!({
+            "visit_id": visit_id, "closed_at": now_epoch(),
+        })));
+        let v: serde_json::Value = serde_json::from_slice(&resp.body).unwrap_or(serde_json::Value::Null);
+        (resp.status, v)
+    }
+
+    #[test]
+    fn guest_visit_lifecycle_shared_only_and_revoke() {
+        let sc = guest_scenario();
+        let hood = &sc.hood;
+        // A host home store that must stay untouched by the visit.
+        let home = empty_state();
+
+        // Knock naming a non-member host family fails.
+        let ghost_founder = [0xEEu8; 32];
+        let (s, v) = guest_knock(hood, &sc.guest, &sc.visitor_founder, &sc.visitor_founder.member_pk, &ghost_founder);
+        assert_eq!(s, 403, "non-member host knock: {v}");
+
+        // Sponsoring parent knocks for the guest kid: pending, grants nothing.
+        let (s, knock) = guest_knock(hood, &sc.guest, &sc.visitor_founder, &sc.visitor_founder.member_pk, &sc.host_founder.member_pk);
+        assert_eq!(s, 200, "knock: {knock}");
+        assert_eq!(knock["status"], "pending");
+        for field in ["visit_id", "visitor_member_pubkey", "visitor_household_founder_pubkey", "host_household_founder_pubkey", "status", "knocked_at", "admitted_at", "expires_at", "closed_at", "knock_signature", "admit_signature", "closed_by", "close_reason"] {
+            assert!(knock.get(field).is_some(), "visit row missing {field}: {knock}");
+        }
+        assert_eq!(knock["visitor_member_pubkey"], hex_encode(&sc.guest.member_pk));
+        let visit_id = knock["visit_id"].as_str().unwrap().to_string();
+        assert_eq!(handle_request(hood, &signed_get(&sc.guest, "/groups", "")).status, 401, "pending knock grants nothing");
+
+        // A second knock while pending returns the same visit.
+        let (s, again) = guest_knock(hood, &sc.guest, &sc.visitor_founder, &sc.visitor_founder.member_pk, &sc.host_founder.member_pk);
+        assert_eq!(s, 200);
+        assert_eq!(again["visit_id"], visit_id);
+
+        // Admit by a non-host signer and by a plain host user both fail.
+        let (s, v) = guest_admit(hood, &sc.visitor_founder, &sc.guest, &visit_id, None);
+        assert_eq!(s, 403, "admit by visitor founder must fail: {v}");
+        let (s, v) = guest_admit_as(hood, &sc.host_member, &sc.host_founder.member_pk, &sc.guest, &visit_id, None);
+        assert_eq!(s, 403, "admit by plain host user must fail: {v}");
+        let (s, v) = guest_host_close(hood, &sc.host_member, "/neighborhood/visit/deny", &visit_id);
+        assert_eq!(s, 403, "deny by plain host user must fail: {v}");
+
+        // A host super user admits remotely (signed request, no
+        // presence): active for the day, expiring at the next
+        // ~02:00 local. Then the same super user revokes it.
+        let (s, admitted) = guest_admit_as(hood, &sc.host_parent, &sc.host_founder.member_pk, &sc.guest, &visit_id, None);
+        assert_eq!(s, 200, "super-user admit: {admitted}");
+        assert_eq!(admitted["status"], "active");
+        let admitted_at = admitted["admitted_at"].as_u64().unwrap();
+        let expires_at = admitted["expires_at"].as_u64().expect("admission always carries the day expiry");
+        assert_eq!(expires_at, crate::store::guest_visit_day_expiry(admitted_at), "expiry is the day boundary");
+        assert!(expires_at > admitted_at && expires_at <= admitted_at + 25 * 60 * 60);
+        let (s, revoked) = guest_host_close(hood, &sc.host_parent, "/neighborhood/visit/revoke", &visit_id);
+        assert_eq!(s, 200, "super-user revoke: {revoked}");
+        assert_eq!(revoked["status"], "revoked");
+
+        // Re-knock; the host founder admits: active, and a knock during the active visit returns it.
+        let (s, knock) = guest_knock(hood, &sc.guest, &sc.visitor_founder, &sc.visitor_founder.member_pk, &sc.host_founder.member_pk);
+        assert_eq!(s, 200, "re-knock: {knock}");
+        let visit_id = knock["visit_id"].as_str().unwrap().to_string();
+        let (s, admitted) = guest_admit(hood, &sc.host_founder, &sc.guest, &visit_id, None);
+        assert_eq!(s, 200, "admit: {admitted}");
+        assert_eq!(admitted["status"], "active");
+        let (s, again) = guest_knock(hood, &sc.guest, &sc.visitor_founder, &sc.visitor_founder.member_pk, &sc.host_founder.member_pk);
+        assert_eq!(s, 200);
+        assert_eq!(again["visit_id"], visit_id);
+        assert_eq!(again["status"], "active");
+        {
+            let store = hood.store.lock().unwrap();
+            assert!(store.hood_guest_authorized(&sc.guest.member_pk, now_epoch()));
+        }
+
+        // Shared rooms only: reads and a group post work for the guest.
+        for path in ["/groups", "/photo-posts", "/events", "/announcements"] {
+            let resp = handle_request(hood, &signed_get(&sc.guest, path, ""));
+            assert_eq!(resp.status, 200, "guest GET {path}: {}", String::from_utf8_lossy(&resp.body));
+        }
+        let (s, created) = create_group(hood, &sc.guest, "GuestPorch", &[]);
+        assert_eq!(s, 200, "guest creates a shared-room group: {created}");
+        // A host announcement is readable by the guest, never postable by one.
+        let ann = crate::intercom::build_house_announcement_envelope(&sc.host_parent.ks, "phone", "Porch BBQ", now_epoch()).unwrap();
+        assert_eq!(submit_content(hood, &sc.host_parent, &ann).status, 202);
+        let resp = handle_request(hood, &signed_get(&sc.guest, "/announcements", ""));
+        assert!(String::from_utf8_lossy(&resp.body).contains("Porch BBQ"));
+        let guest_ann = crate::intercom::build_house_announcement_envelope(&sc.guest.ks, "phone", "Guest announcement", now_epoch()).unwrap();
+        assert_eq!(submit_content(hood, &sc.guest, &guest_ann).status, 403, "guests never post announcements");
+
+        // Guest creates an event and posts a photo; the host reads both.
+        let event = crate::proto::CalendarEvent {
+            event_id: vec![0xB7; 16],
+            title: "Guest Block Party".to_string(), notes: String::new(), location: String::new(),
+            start_unix: 1893456000, end_unix: 1893463200, timezone: "UTC".to_string(), all_day: false, rrule: String::new(),
+            created_by: Vec::new(), actor_member_pubkey: Vec::new(), actor_device_pubkey: Vec::new(),
+            created_at: now_epoch(), updated_at: now_epoch(), deleted: false, signature: Vec::new(),
+        };
+        let ev_env = crate::events::build_event_envelope(&sc.guest.ks, "phone", &event).unwrap();
+        assert_eq!(submit_content(hood, &sc.guest, &ev_env).status, 202, "guest creates an event");
+        let resp = handle_request(hood, &signed_get(&sc.host_founder, "/events", ""));
+        assert!(String::from_utf8_lossy(&resp.body).contains("Guest Block Party"));
+        let rsvp_env = crate::rsvp::build_event_rsvp_envelope(&sc.host_parent.ks, "phone", [0xB7; 16], "yes", now_epoch()).unwrap();
+        assert_eq!(submit_content(hood, &sc.host_parent, &rsvp_env).status, 202);
+        let ciphertext = b"guest-photo-bytes";
+        let blob_id: [u8; 32] = {
+            use sha2::Digest as _;
+            sha2::Sha256::digest(ciphertext).into()
+        };
+        let blob_env = {
+            let rec = crate::proto::BlobAnnouncement {
+                blob_id: blob_id.to_vec(), size: ciphertext.len() as u64, kind: "photo".to_string(),
+                filename: "guest.jpg".to_string(), sender_member_pubkey: sc.guest.member_pk.to_vec(),
+                sender_device_pubkey: sc.guest.device_pk.to_vec(), created_at: now_epoch(), updated_at: now_epoch(),
+                deleted: false, group_id: Vec::new(), session_id: Vec::new(),
+                key_wraps: vec![crate::proto::BlobKeyWrap { recipient_member_pubkey: sc.guest.member_pk.to_vec(), recipient_device_pubkey: sc.guest.device_pk.to_vec(), ephemeral_pubkey: sc.guest.device_pk.to_vec(), key_nonce: vec![7u8; 24], wrapped_key: vec![6u8; 48] }],
+                signature: Vec::new(), actor_member_pubkey: Vec::new(), actor_device_pubkey: Vec::new(), library: false,
+            };
+            crate::blobs::build_blob_envelope(&sc.guest.ks, "phone", &rec).unwrap()
+        };
+        assert_eq!(submit_content(hood, &sc.guest, &blob_env).status, 202, "guest announces a photo blob");
+        let post = crate::photoposts::build_photo_post_envelope(&sc.guest.ks, "phone", blob_id, "guest photo", now_epoch()).unwrap();
+        assert_eq!(submit_content(hood, &sc.guest, &post).status, 202, "guest posts a photo");
+        let resp = handle_request(hood, &signed_get(&sc.host_founder, "/photo-posts", ""));
+        assert!(String::from_utf8_lossy(&resp.body).contains("guest photo"));
+
+        // Member-only and house-only surfaces refuse the guest.
+        for path in ["/chores", "/locations", "/household/devices", "/monitoring/conversations?member=00", "/family/monitoring", "/family/visibility"] {
+            let resp = handle_request(hood, &signed_get(&sc.guest, path, ""));
+            assert_eq!(resp.status, 404, "guest hood {path} must be absent");
+        }
+        assert_eq!(handle_request(hood, &signed_get(&sc.guest, "/neighborhood/members", "")).status, 401);
+        assert_eq!(handle_request(hood, &signed_get(&sc.guest, "/family/roles", "")).status, 401);
+        let (s, v) = guest_host_close(hood, &sc.guest, "/neighborhood/visit/revoke", &visit_id);
+        assert_eq!(s, 401, "guest cannot revoke (member-power route): {v}");
+        let (s, v) = guest_host_close(hood, &sc.guest, "/neighborhood/visit/admit", &visit_id);
+        assert!(s == 401 || s == 400, "guest cannot admit: {s} {v}");
+
+        // The guest reads their own visits, not the host queue.
+        let q = format!("visitor_member_pubkey={}", hex_encode(&sc.guest.member_pk));
+        let resp = handle_request(hood, &signed_get(&sc.guest, "/neighborhood/visits", &q));
+        assert_eq!(resp.status, 200, "guest visits: {}", String::from_utf8_lossy(&resp.body));
+        let q = format!("host_household_founder_pubkey={}", hex_encode(&sc.host_founder.member_pk));
+        assert_eq!(handle_request(hood, &signed_get(&sc.guest, "/neighborhood/visits", &q)).status, 403);
+
+        // Host revokes: the very next guest request fails.
+        let (s, revoked) = guest_host_close(hood, &sc.host_founder, "/neighborhood/visit/revoke", &visit_id);
+        assert_eq!(s, 200, "revoke: {revoked}");
+        assert_eq!(revoked["status"], "revoked");
+        assert_eq!(handle_request(hood, &signed_get(&sc.guest, "/groups", "")).status, 401, "revoked guest loses shared access at once");
+        {
+            let store = hood.store.lock().unwrap();
+            assert!(!store.hood_guest_authorized(&sc.guest.member_pk, now_epoch()));
+        }
+
+        // Nothing was written to the separate home store.
+        {
+            let store = home.store.lock().unwrap();
+            assert!(store.neighborhood_guest_visits_list().unwrap().is_empty());
+            assert!(store.neighborhood_members_list().unwrap().is_empty());
+        }
+    }
+
+    #[test]
+    fn guest_visit_deny_leave_expiry_and_membership_close() {
+        let sc = guest_scenario();
+        let hood = &sc.hood;
+        // Self-knock by the visitor founder (a roster member) at the host home.
+        let knock_as_self = |state: &ApiState| guest_knock(state, &sc.visitor_founder, &sc.visitor_founder, &sc.visitor_founder.member_pk, &sc.host_founder.member_pk);
+
+        // Deny closes the knock and grants nothing at any point.
+        let (s, knock) = knock_as_self(hood);
+        assert_eq!(s, 200, "knock: {knock}");
+        let visit_id = knock["visit_id"].as_str().unwrap().to_string();
+        let (s, denied) = guest_host_close(hood, &sc.host_founder, "/neighborhood/visit/deny", &visit_id);
+        assert_eq!(s, 200, "deny: {denied}");
+        assert_eq!(denied["status"], "denied");
+        let (s, v) = guest_admit(hood, &sc.host_founder, &sc.visitor_founder, &visit_id, None);
+        assert_eq!(s, 409, "admitting a denied visit fails: {v}");
+
+        // A host super user may also deny a knock.
+        let (s, knock) = knock_as_self(hood);
+        assert_eq!(s, 200, "knock: {knock}");
+        let visit_id = knock["visit_id"].as_str().unwrap().to_string();
+        let (s, denied) = guest_host_close(hood, &sc.host_parent, "/neighborhood/visit/deny", &visit_id);
+        assert_eq!(s, 200, "super-user deny: {denied}");
+        assert_eq!(denied["status"], "denied");
+
+        // A far-future client expiry is capped at the day boundary.
+        let (s, knock) = knock_as_self(hood);
+        assert_eq!(s, 200);
+        let visit_id = knock["visit_id"].as_str().unwrap().to_string();
+        let (s, admitted) = guest_admit(hood, &sc.host_founder, &sc.visitor_founder, &visit_id, Some(now_epoch() + 7 * 24 * 60 * 60));
+        assert_eq!(s, 200, "admit far-future: {admitted}");
+        let admitted_at = admitted["admitted_at"].as_u64().unwrap();
+        assert_eq!(admitted["expires_at"].as_u64().unwrap(), crate::store::guest_visit_day_expiry(admitted_at), "expiry capped at ~02:00 local");
+        let (s, _) = guest_host_close(hood, &sc.host_founder, "/neighborhood/visit/revoke", &visit_id);
+        assert_eq!(s, 200, "revoke the capped visit so the next knock is fresh");
+
+        // Expired visit fails authorization with no sweep, and lists as expired.
+        let (s, knock) = knock_as_self(hood);
+        assert_eq!(s, 200);
+        let visit_id = knock["visit_id"].as_str().unwrap().to_string();
+        let (s, admitted) = guest_admit(hood, &sc.host_founder, &sc.visitor_founder, &visit_id, Some(now_epoch().saturating_sub(10)));
+        assert_eq!(s, 200, "admit expired: {admitted}");
+        {
+            let store = hood.store.lock().unwrap();
+            assert!(!store.hood_guest_authorized(&sc.visitor_founder.member_pk, now_epoch()));
+            // The visitor founder is a hood member via their own
+            // family, so expiry is checked at the visit layer here.
+            let visit = store.neighborhood_guest_visit_get(&visit_id).unwrap().unwrap();
+            assert_eq!(visit.effective_status(now_epoch()), "expired");
+        }
+        let q = format!("host_household_founder_pubkey={}", hex_encode(&sc.host_founder.member_pk));
+        let resp = handle_request(hood, &signed_get(&sc.host_founder, "/neighborhood/visits", &q));
+        assert_eq!(resp.status, 200);
+        assert!(String::from_utf8_lossy(&resp.body).contains("\"expired\""), "list reports expired: {}", String::from_utf8_lossy(&resp.body));
+
+        // Guest-only expiry: a guest kid admitted with a past expiry gets 401 on shared rooms.
+        let (s, knock) = guest_knock(hood, &sc.guest, &sc.visitor_founder, &sc.visitor_founder.member_pk, &sc.host_founder.member_pk);
+        assert_eq!(s, 200);
+        let kid_visit = knock["visit_id"].as_str().unwrap().to_string();
+        let (s, _) = guest_admit(hood, &sc.host_founder, &sc.guest, &kid_visit, Some(now_epoch().saturating_sub(10)));
+        assert_eq!(s, 200);
+        assert_eq!(handle_request(hood, &signed_get(&sc.guest, "/groups", "")).status, 401, "expired guest fails without a sweep");
+
+        // Leave ends a live visit.
+        let (s, knock) = guest_knock(hood, &sc.guest, &sc.visitor_founder, &sc.visitor_founder.member_pk, &sc.host_founder.member_pk);
+        assert_eq!(s, 200);
+        let kid_visit = knock["visit_id"].as_str().unwrap().to_string();
+        let (s, _) = guest_admit(hood, &sc.host_founder, &sc.guest, &kid_visit, None);
+        assert_eq!(s, 200);
+        assert_eq!(handle_request(hood, &signed_get(&sc.guest, "/groups", "")).status, 200);
+        let resp = handle_request(hood, &signed_json(&sc.guest, "POST", "/neighborhood/visit/leave", json!({
+            "visit_id": kid_visit, "closed_at": now_epoch(),
+        })));
+        assert_eq!(resp.status, 200, "leave: {}", String::from_utf8_lossy(&resp.body));
+        let v: serde_json::Value = serde_json::from_slice(&resp.body).unwrap();
+        assert_eq!(v["status"], "ended");
+        assert_eq!(handle_request(hood, &signed_get(&sc.guest, "/groups", "")).status, 401);
+
+        // Either family leaving the neighborhood closes the visit at once.
+        let (s, knock) = guest_knock(hood, &sc.guest, &sc.visitor_founder, &sc.visitor_founder.member_pk, &sc.host_founder.member_pk);
+        assert_eq!(s, 200);
+        let kid_visit = knock["visit_id"].as_str().unwrap().to_string();
+        let (s, _) = guest_admit(hood, &sc.host_founder, &sc.guest, &kid_visit, None);
+        assert_eq!(s, 200);
+        {
+            let store = hood.store.lock().unwrap();
+            store.neighborhood_member_remove(&sc.host_founder.member_pk, "removed", now_epoch(), &[]).unwrap();
+            let visit = store.neighborhood_guest_visit_get(&kid_visit).unwrap().unwrap();
+            assert_eq!(visit.status, "closed_membership");
+            assert!(!store.hood_guest_authorized(&sc.guest.member_pk, now_epoch()));
+        }
+        assert_eq!(handle_request(hood, &signed_get(&sc.guest, "/groups", "")).status, 401);
+    }
+
+    #[test]
+    fn guest_visit_routes_conformance() {
+        assert_eq!(route("/neighborhood/visit/knock"), Route::NeighborhoodVisitKnock);
+        assert_eq!(route("/neighborhood/visit/admit"), Route::NeighborhoodVisitAdmit);
+        assert_eq!(route("/neighborhood/visit/deny"), Route::NeighborhoodVisitDeny);
+        assert_eq!(route("/neighborhood/visit/leave"), Route::NeighborhoodVisitLeave);
+        assert_eq!(route("/neighborhood/visit/revoke"), Route::NeighborhoodVisitRevoke);
+        assert_eq!(route("/neighborhood/visits"), Route::NeighborhoodVisits);
+        for path in ["/neighborhood/visit/knock", "/neighborhood/visit/admit", "/neighborhood/visit/deny", "/neighborhood/visit/leave", "/neighborhood/visit/revoke"] {
+            assert_eq!(allowed_methods_for(path), "POST, OPTIONS", "{path}");
+        }
+        assert_eq!(allowed_methods_for("/neighborhood/visits"), "GET, OPTIONS");
+        let hood = empty_state().with_neighborhood(true);
+        assert_eq!(handle_request(&hood, &bare_request("GET", "/neighborhood/visit/knock")).status, 405);
+        assert_eq!(handle_request(&hood, &bare_request("POST", "/neighborhood/visits")).status, 405);
+        assert_eq!(handle_request(&hood, &bare_request("GET", "/neighborhood/visit/admit")).status, 405);
+        // Visit routes do not exist on a home dataset.
+        let home = empty_state();
+        assert_eq!(handle_request(&home, &bare_request("POST", "/neighborhood/visit/knock")).status, 404);
+    }
+
+    #[test]
+    fn guest_visit_day_expiry_is_next_2am_local() {
+        use chrono::{Local, TimeZone, Timelike};
+        for admitted_at in [now_epoch(), 1_700_000_000, 1_800_000_000] {
+            let expiry = crate::store::guest_visit_day_expiry(admitted_at);
+            assert!(expiry > admitted_at, "expiry must follow admission");
+            assert!(expiry <= admitted_at + 25 * 60 * 60, "expiry is within the day");
+            let local = Local
+                .timestamp_opt(expiry as i64, 0)
+                .single()
+                .expect("expiry is a valid local time");
+            assert_eq!((local.hour(), local.minute(), local.second()), (2, 0, 0), "expiry lands at 02:00 local");
         }
     }
 

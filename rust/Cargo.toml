@@ -16,6 +16,9 @@ prost = "0.13"
 rusqlite = { version = "0.32", features = ["bundled"] }
 serde_json = "1"
 sha2 = "0.10"
+# Local wall-clock for the guest-visit day boundary (next ~02:00
+# local); clock only, no date handling beyond that.
+chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
 zeroize = "1"
 chacha20poly1305 = "0.10"
 ureq = { version = "2", features = ["json", "tls"], default-features = false }

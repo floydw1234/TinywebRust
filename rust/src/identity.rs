@@ -771,6 +771,115 @@ pub fn verify_neighborhood_decline(
     }
 }
 
+/// Domain separator for a guest-visit knock digest.
+pub const NEIGHBORHOOD_VISIT_KNOCK_DOMAIN: &[u8] = b"TWVISITKNOCK\0";
+/// Domain separator for a guest-visit admit digest.
+pub const NEIGHBORHOOD_VISIT_ADMIT_DOMAIN: &[u8] = b"TWVISITADMIT\0";
+
+/// Signing digest for a neighborhood guest-visit knock:
+/// `SHA256("TWVISITKNOCK\0" || visitor (32) ||
+/// visitor_household_founder (32) || host_household_founder (32) ||
+/// knocked_at (u64 LE))`. Signed by the
+/// visitor's member key, or by the sponsoring parent's member key
+/// for a kid visitor (the API checks that signer against the
+/// visitor family's stored hood roster). The server generates
+/// the `visit_id` at knock time, so it is not in this digest.
+pub fn neighborhood_visit_knock_digest(
+    visitor: &[u8; SIGN_PUBKEY_SIZE],
+    visitor_household_founder: &[u8; SIGN_PUBKEY_SIZE],
+    host_household_founder: &[u8; SIGN_PUBKEY_SIZE],
+    knocked_at: u64,
+) -> [u8; 32] {
+    let mut hasher = Sha256::new();
+    hasher.update(NEIGHBORHOOD_VISIT_KNOCK_DOMAIN);
+    hasher.update(visitor);
+    hasher.update(visitor_household_founder);
+    hasher.update(host_household_founder);
+    hasher.update(knocked_at.to_le_bytes());
+    hasher.finalize().into()
+}
+
+/// Verify a guest-visit knock signature against `signer`.
+pub fn verify_neighborhood_visit_knock(
+    signer: &[u8; SIGN_PUBKEY_SIZE],
+    visitor: &[u8; SIGN_PUBKEY_SIZE],
+    visitor_household_founder: &[u8; SIGN_PUBKEY_SIZE],
+    host_household_founder: &[u8; SIGN_PUBKEY_SIZE],
+    knocked_at: u64,
+    signature: &[u8],
+) -> Result<()> {
+    let digest = neighborhood_visit_knock_digest(
+        visitor,
+        visitor_household_founder,
+        host_household_founder,
+        knocked_at,
+    );
+    match verify_signature(signer, &digest, signature) {
+        Ok(()) => Ok(()),
+        Err(e) => {
+            eprintln!(
+                "identity: rejected guest visit knock visitor={}: {e}",
+                hex(visitor)
+            );
+            Err(e)
+        }
+    }
+}
+
+/// Signing digest for a host admitting a guest visit:
+/// `SHA256("TWVISITADMIT\0" || SHA256(visit_id) || visitor (32) ||
+/// host_household_founder (32) || admitted_at (u64 LE) ||
+/// expires_at (u64 LE, 0 when none))`. The digest names the host
+/// family by its founder; it is signed by the approving host
+/// approver's own member key (the host founder, or one of the
+/// host family's super users — FINAL knock model, Dec 15, 2026).
+pub fn neighborhood_visit_admit_digest(
+    visit_id: &str,
+    visitor: &[u8; SIGN_PUBKEY_SIZE],
+    host_household_founder: &[u8; SIGN_PUBKEY_SIZE],
+    admitted_at: u64,
+    expires_at: Option<u64>,
+) -> [u8; 32] {
+    let mut hasher = Sha256::new();
+    hasher.update(NEIGHBORHOOD_VISIT_ADMIT_DOMAIN);
+    hasher.update(sha256(visit_id.as_bytes()));
+    hasher.update(visitor);
+    hasher.update(host_household_founder);
+    hasher.update(admitted_at.to_le_bytes());
+    hasher.update(expires_at.unwrap_or(0).to_le_bytes());
+    hasher.finalize().into()
+}
+
+/// Verify a guest-visit admit signature against `signer`, the
+/// approving host approver (host founder or a host super user).
+/// The digest still names the host family by its founder.
+pub fn verify_neighborhood_visit_admit(
+    signer: &[u8; SIGN_PUBKEY_SIZE],
+    visit_id: &str,
+    visitor: &[u8; SIGN_PUBKEY_SIZE],
+    host_household_founder: &[u8; SIGN_PUBKEY_SIZE],
+    admitted_at: u64,
+    expires_at: Option<u64>,
+    signature: &[u8],
+) -> Result<()> {
+    let digest = neighborhood_visit_admit_digest(
+        visit_id,
+        visitor,
+        host_household_founder,
+        admitted_at,
+        expires_at,
+    );
+    match verify_signature(signer, &digest, signature) {
+        Ok(()) => Ok(()),
+        Err(e) => {
+            eprintln!(
+                "identity: rejected guest visit admit visit={visit_id}: {e}"
+            );
+            Err(e)
+        }
+    }
+}
+
 /// Domain separator for the founder-signed family roster digest.
 pub const NEIGHBORHOOD_ROSTER_DOMAIN: &[u8] = b"TWNBHROSTER\0";
 
