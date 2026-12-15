@@ -950,6 +950,9 @@ pub struct IngestPipeline {
     /// Box auto-scanner (Brief S3), attached at startup when the
     /// node has a signing key; `None` disables scanning.
     scanner: Mutex<Option<Arc<crate::scanner::BoxScanner>>>,
+    /// Validator opt-out for this pipeline's dataset: ingest
+    /// refuses before validation or storage while true.
+    validator_off: Mutex<bool>,
 }
 
 impl IngestPipeline {
@@ -970,7 +973,18 @@ impl IngestPipeline {
             dispatcher,
             decryptor,
             scanner: Mutex::new(None),
+            validator_off: Mutex::new(false),
         }
+    }
+
+    /// Set the validator opt-out for this pipeline's dataset.
+    pub fn set_validator_off(&self, off: bool) {
+        *self.validator_off.lock().unwrap() = off;
+    }
+
+    /// Whether this pipeline's dataset is validator-OFF.
+    pub fn validator_off(&self) -> bool {
+        *self.validator_off.lock().unwrap()
     }
 
     /// Attach the box auto-scanner (Brief S3): freshly stored
@@ -1054,6 +1068,13 @@ impl IngestPipeline {
         envelope: &Envelope,
         source: Option<SocketAddr>,
     ) -> Result<()> {
+        // 0. Validator opt-out: refuse before any validation,
+        // storage, or forwarding for this dataset.
+        if self.validator_off() {
+            return Err(Error::Validation(
+                "validator opted out for this dataset on this box".to_string(),
+            ));
+        }
         // 1. Validate envelope.
         validation::gossip_validate_envelope(envelope, &self.config, now_epoch())?;
 
@@ -1342,6 +1363,13 @@ impl IngestPipeline {
         message: &Message,
         source: Option<SocketAddr>,
     ) -> Result<()> {
+        // 0. Validator opt-out: refuse before any validation,
+        // storage, or forwarding for this dataset.
+        if self.validator_off() {
+            return Err(Error::Validation(
+                "validator opted out for this dataset on this box".to_string(),
+            ));
+        }
         // 1. Validate message (signature, timestamp, size).
         validation::message_validate(message)?;
 
@@ -1775,6 +1803,25 @@ mod tests {
         assert!(
             legacy_dispatch_error_to_log(Err(Error::NoHandler(164)), true).is_none()
         );
+    }
+
+    #[test]
+    fn validator_off_pipeline_refuses_ingest_then_resumes() {
+        let store = test_store();
+        let (envelope, _member_pk) = member_location_envelope(&store, "Alice");
+        let mut service = GossipService::new(0, None, None);
+        let pipeline = service.attach_ingest(store.clone(), test_config(), None);
+        let source: SocketAddr = "127.0.0.1:59986".parse().unwrap();
+        // OFF: refused before validation or storage.
+        pipeline.set_validator_off(true);
+        assert!(pipeline.validator_off());
+        let err = pipeline.ingest_envelope(&envelope, Some(source)).unwrap_err();
+        assert!(format!("{err}").contains("validator opted out"), "err: {err}");
+        assert_eq!(stored_envelope_count(&store), 0);
+        // Back ON: the same envelope ingests and stores.
+        pipeline.set_validator_off(false);
+        pipeline.ingest_envelope(&envelope, Some(source)).unwrap();
+        assert_eq!(stored_envelope_count(&store), 1);
     }
 
     /// Brief (gossip log noise): a registered handler that errors

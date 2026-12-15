@@ -1753,6 +1753,35 @@ pub fn sync_with_peer_and_home<T: SyncTransport, I: FnMut(&Envelope) -> std::res
     ingest: &mut I,
     blobs: &dyn SyncBlobStore,
 ) -> std::result::Result<PeerSyncReport, String> {
+    sync_with_peer_and_home_validator(store, home_store, transport, ingest, blobs, true)
+}
+
+/// [`sync_with_peer_and_home`] with the box's validator posture
+/// for this dataset. When `validator_enabled` is false this box
+/// does not pull, store, or relay the dataset: the round contacts
+/// no peer and moves no records.
+pub fn sync_with_peer_and_home_validator<T: SyncTransport, I: FnMut(&Envelope) -> std::result::Result<(), String>>(
+    store: &Mutex<Store>,
+    home_store: Option<&Mutex<Store>>,
+    transport: &T,
+    ingest: &mut I,
+    blobs: &dyn SyncBlobStore,
+    validator_enabled: bool,
+) -> std::result::Result<PeerSyncReport, String> {
+    if !validator_enabled {
+        eprintln!("sync: round skipped (validator opted out for this dataset on this box)");
+        return Ok(PeerSyncReport {
+            pulled: 0,
+            failed: 0,
+            blobs_pulled: 0,
+            blobs_failed: 0,
+            roster_merged: false,
+            roster_refused: false,
+            messages_pulled: 0,
+            messages_failed: 0,
+            in_sync_after: false,
+        });
+    }
     let (mut roster_merged, mut roster_refused) = (false, false);
     match transport.get_bytes("/sync/roster") {
         Ok(wire) => {
@@ -2262,6 +2291,36 @@ pub fn run_dataset_sync_rounds_with_home(
     blob_dir: std::path::PathBuf,
     path_prefix: &str,
 ) {
+    run_dataset_sync_rounds_with_home_validator(
+        store,
+        home_store,
+        pipeline,
+        own_hostname,
+        blob_dir,
+        path_prefix,
+        true,
+    );
+}
+
+/// [`run_dataset_sync_rounds_with_home`] with the box's validator
+/// posture. When the validator is OFF for this dataset, no peer
+/// is contacted and nothing is pulled.
+#[allow(clippy::too_many_arguments)]
+pub fn run_dataset_sync_rounds_with_home_validator(
+    store: &std::sync::Arc<Mutex<Store>>,
+    home_store: Option<std::sync::Arc<Mutex<Store>>>,
+    pipeline: &std::sync::Arc<crate::gossip::IngestPipeline>,
+    own_hostname: &str,
+    blob_dir: std::path::PathBuf,
+    path_prefix: &str,
+    validator_enabled: bool,
+) {
+    if !validator_enabled {
+        eprintln!(
+            "sync: dataset rounds skipped for {path_prefix} (validator opted out on this box)"
+        );
+        return;
+    }
     let peers = {
         let store = lock_store(store);
         match store.gossip_peers_fetch_all() {
@@ -2861,6 +2920,85 @@ mod tests {
         let digest = crate::validation::compute_message_signing_digest(&msg).unwrap();
         msg.signature = signing.sign(&digest).to_bytes().to_vec();
         msg
+    }
+
+    #[test]
+    fn validator_off_round_pulls_nothing_and_reenabling_catches_up() {
+        // Two-store harness: box A (local) and box B (peer) for
+        // one neighborhood dataset, plus a second dataset pair
+        // that must stay unaffected.
+        let a = std::sync::Arc::new(Mutex::new(test_store()));
+        let mut b = test_store();
+        save(&b, &envelope(TEST_NOTE, 1_700_000_000, b"hood note one"));
+        save(&b, &envelope(TEST_NOTE, 1_700_000_100, b"hood note two"));
+        let transport = FakeTransport {
+            peer: Mutex::new(b),
+            peer_blobs: std::collections::HashMap::new(),
+            peer_node_key: SigningKey::from_bytes(&[0xAB; 32]),
+        };
+        let a_for_ingest = a.clone();
+        let mut ingest = |env: &Envelope| {
+            a_for_ingest
+                .lock()
+                .unwrap()
+                .gossip_store_save_envelope(env, u64::MAX / 2)
+                .map_err(|e| format!("{e:?}"))
+        };
+        // OFF: the round contacts no peer and stores nothing.
+        let off = sync_with_peer_and_home_validator(
+            &a,
+            None,
+            &transport,
+            &mut ingest,
+            &MemBlobStore::default(),
+            false,
+        )
+        .unwrap();
+        assert_eq!(off.pulled, 0);
+        assert_eq!(off.failed, 0);
+        assert!(!off.in_sync_after);
+        assert!(household_fingerprint(&a.lock().unwrap()).unwrap().is_empty());
+        // Back ON: one round catches up on everything missed.
+        let on = sync_with_peer_and_home_validator(
+            &a,
+            None,
+            &transport,
+            &mut ingest,
+            &MemBlobStore::default(),
+            true,
+        )
+        .unwrap();
+        assert_eq!(on.pulled, 2);
+        assert!(on.in_sync_after);
+        // Other dataset unaffected while the first was OFF: its
+        // own pair syncs normally in the same period.
+        let other_a = std::sync::Arc::new(Mutex::new(test_store()));
+        let mut other_b = test_store();
+        save(&other_b, &envelope(TEST_NOTE, 1_700_000_000, b"other hood note"));
+        let other_transport = FakeTransport {
+            peer: Mutex::new(other_b),
+            peer_blobs: std::collections::HashMap::new(),
+            peer_node_key: SigningKey::from_bytes(&[0xAB; 32]),
+        };
+        let other_for_ingest = other_a.clone();
+        let mut other_ingest = |env: &Envelope| {
+            other_for_ingest
+                .lock()
+                .unwrap()
+                .gossip_store_save_envelope(env, u64::MAX / 2)
+                .map_err(|e| format!("{e:?}"))
+        };
+        let other = sync_with_peer_and_home_validator(
+            &other_a,
+            None,
+            &other_transport,
+            &mut other_ingest,
+            &MemBlobStore::default(),
+            true,
+        )
+        .unwrap();
+        assert_eq!(other.pulled, 1);
+        assert!(other.in_sync_after);
     }
 
     #[test]

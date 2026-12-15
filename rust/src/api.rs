@@ -1250,6 +1250,10 @@ pub struct ApiState {
     /// keys are held, so box shares are refused at submit even if
     /// a scanner is attached.
     pub dataset_light: bool,
+    /// Validator opt-out for this neighborhood dataset on this
+    /// box: no store, forward, or validate. Every route on this
+    /// dataset refuses 403 while true. Box-local config only.
+    pub validator_off: bool,
     /// P5: this dataset is a neighborhood (shared) space. House-only
     /// routes/content (chores, location, bedrooms/household devices,
     /// monitoring, visibility) are absent by construction here.
@@ -1295,6 +1299,7 @@ impl ApiState {
             reader_pubkey: None,
             scanner: None,
             dataset_light: false,
+            validator_off: false,
             is_neighborhood: false,
             home_store: None,
             home_scanner: None,
@@ -1328,6 +1333,7 @@ impl ApiState {
             reader_pubkey: None,
             scanner: None,
             dataset_light: false,
+            validator_off: false,
             is_neighborhood: false,
             home_store: None,
             home_scanner: None,
@@ -1359,6 +1365,12 @@ impl ApiState {
         reader_pubkey: Option<[u8; PUBKEY_SIZE]>,
     ) -> Self {
         self.reader_pubkey = reader_pubkey;
+        self
+    }
+
+    /// [`ApiState::new`] with the validator opt-out posture.
+    pub fn with_validator_off(mut self, off: bool) -> Self {
+        self.validator_off = off;
         self
     }
 
@@ -2381,6 +2393,17 @@ pub fn handle_request(state: &ApiState, request: &Request) -> Response {
             ("Access-Control-Max-Age".to_string(), "86400".to_string()),
         ];
         return response;
+    }
+
+    if state.validator_off {
+        eprintln!(
+            "api validator: refused {} {} (validator opted out for this dataset on this box)",
+            request.method, request.path
+        );
+        return Response::json_error(
+            403,
+            "validator opted out for this dataset on this box; use another member box for this neighborhood",
+        );
     }
 
     if state.is_neighborhood && neighborhood_refuses_route(&route(&request.path)) {
@@ -16373,6 +16396,31 @@ mod tests {
         assert_eq!(v[1]["id"], "b");
         assert_eq!(v[1]["founder_pubkey"], serde_json::Value::Null);
         assert_eq!(v[1]["posture"], "light");
+    }
+
+    #[test]
+    fn validator_off_state_refuses_sync_and_data_routes() {
+        let off = empty_state().with_validator_off(true).with_neighborhood(true);
+        for (method, path) in [
+            ("GET", "/sync/fingerprint"),
+            ("POST", "/sync/pull"),
+            ("GET", "/sync/roster"),
+            ("GET", "/messages/recent"),
+            ("POST", "/messages/submit"),
+            ("GET", "/neighborhood/members"),
+        ] {
+            let resp = handle_request(&off, &bare_request(method, path));
+            assert_eq!(resp.status, 403, "{method} {path}: {}", String::from_utf8_lossy(&resp.body));
+            assert!(
+                String::from_utf8_lossy(&resp.body).contains("validator opted out"),
+                "{method} {path} body: {}",
+                String::from_utf8_lossy(&resp.body)
+            );
+        }
+        // The same routes on a validator-ON state are not posture
+        // refusals (they fail later, on auth, with 401).
+        let on = empty_state().with_neighborhood(true);
+        assert_eq!(handle_request(&on, &bare_request("GET", "/messages/recent")).status, 401);
     }
 
     #[test]

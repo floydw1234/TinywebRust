@@ -77,7 +77,7 @@ family still need to see and manage the posture itself):
 
 | Method(s) | Route |
 | --- | --- |
-| GET | `/datasets` (node-level; the opted-out dataset is still listed, now with `"validator": "off"`) |
+| GET | `/datasets` (node-level; the opted-out dataset is still listed, entry shape unchanged) |
 
 Every other route on an opted-out dataset (including the
 `/d/<name>/neighborhood/*` membership routes and the remaining
@@ -126,9 +126,9 @@ In `rust/src` (`lib.rs` config/startup, `api.rs` `ApiState` /
    peer approval.
 2. Posture plumbing: `validator_enabled_for(config, name)` (ON by
    default), an `ExtraDataset` validator flag, and
-   `ApiState::with_validator_off(bool)` / `validator_off` exposed
-   in `GET /datasets` as `"validator": "on" | "off"`. Startup logs
-   one line per opted-out dataset.
+   `ApiState::with_validator_off(bool)` / `validator_off`. The
+   `GET /datasets` entry shape is unchanged (an existing test pins
+   its exact keys). Startup logs one line per opted-out dataset.
 3. Sync pull stops: the per-dataset sync loop in `run()` is not
    started for an opted-out dataset, and
    `run_dataset_sync_rounds_with_home` returns without contacting
