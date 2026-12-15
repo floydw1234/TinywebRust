@@ -4414,7 +4414,25 @@ impl Store {
     /// row's neighborhood founder). There are no hood users:
     /// the `users` table of a hood store is never consulted.
     pub fn hood_family_member_authorized(&self, pubkey: &[u8; PUBKEY_SIZE]) -> bool {
-        let run = (|| -> Result<bool> {
+        self.hood_member_role(pubkey).is_some()
+    }
+
+    /// The role `pubkey` holds by family membership on this
+    /// (hood) dataset, or `None` when it has no home here. The
+    /// household founder of an `active` member family and the
+    /// neighborhood founder hold `Founder`; any other key in an
+    /// active family's registered roster holds `User`. A roster
+    /// carrying a non-empty signature must verify under its
+    /// household founder or it attests nothing (an empty signature
+    /// is the founding-derived roster, attested by the founding
+    /// proof itself). There are no hood users: this reads only
+    /// `neighborhood_members`, `neighborhood_family_rosters`, and
+    /// the clan config, never the `users` table.
+    pub fn hood_member_role(
+        &self,
+        pubkey: &[u8; PUBKEY_SIZE],
+    ) -> Option<HouseholdMemberRole> {
+        let run = (|| -> Result<Option<HouseholdMemberRole>> {
             let members = self.neighborhood_members_list()?;
             let mut neighborhood_founder: Option<[u8; PUBKEY_SIZE]> = None;
             for row in &members {
@@ -4422,12 +4440,12 @@ impl Store {
                     continue;
                 }
                 if row.household_founder_pubkey == *pubkey {
-                    return Ok(true);
+                    return Ok(Some(HouseholdMemberRole::Founder));
                 }
                 neighborhood_founder = Some(row.neighborhood_founder_pubkey);
             }
             if neighborhood_founder == Some(*pubkey) {
-                return Ok(true);
+                return Ok(Some(HouseholdMemberRole::Founder));
             }
             if let Some(raw) = self.clan_config_raw_get()? {
                 if let Some(hex) = serde_json::from_str::<serde_json::Value>(&raw)
@@ -4439,7 +4457,7 @@ impl Store {
                     })
                 {
                     if hex_text_to_pubkey(&hex) == Some(*pubkey) {
-                        return Ok(true);
+                        return Ok(Some(HouseholdMemberRole::Founder));
                     }
                 }
             }
@@ -4448,13 +4466,101 @@ impl Store {
                     row.status == "active"
                         && row.household_founder_pubkey == roster.household_founder_pubkey
                 });
-                if active && roster.member_pubkeys.contains(pubkey) {
-                    return Ok(true);
+                if !active || !roster.member_pubkeys.contains(pubkey) {
+                    continue;
                 }
+                if !roster.signature.is_empty()
+                    && crate::identity::verify_neighborhood_roster(
+                        &roster.household_founder_pubkey,
+                        &roster.member_pubkeys,
+                        roster.updated_at,
+                        &roster.signature,
+                    )
+                    .is_err()
+                {
+                    continue;
+                }
+                return Ok(Some(if roster.household_founder_pubkey == *pubkey {
+                    HouseholdMemberRole::Founder
+                } else {
+                    HouseholdMemberRole::User
+                }));
             }
-            Ok(false)
+            Ok(None)
         })();
-        run.unwrap_or(false)
+        run.unwrap_or(None)
+    }
+
+    /// Whether this dataset holds at least one `active` hood
+    /// member family (a family with a home here).
+    pub fn has_active_hood_families(&self) -> bool {
+        self.neighborhood_members_list()
+            .map(|rows| rows.iter().any(|r| r.status == "active"))
+            .unwrap_or(false)
+    }
+
+    /// Registered in this dataset's `users` table, or a family
+    /// member by hood roster (see [`Self::hood_member_role`]).
+    /// On a home dataset the roster half can only fire for a key
+    /// a family actually registered there, so home behavior is
+    /// unchanged.
+    pub fn registered_or_hood_member(&self, pubkey: &[u8; PUBKEY_SIZE]) -> bool {
+        self.user_exists(pubkey) || self.hood_family_member_authorized(pubkey)
+    }
+
+    /// Currently trusted device for `member`, resolving hood
+    /// family membership when this dataset holds no device row:
+    /// on a hood dataset the member/device binding of a signed
+    /// record is attested by the founder-signed roster naming the
+    /// member plus the record and envelope signatures under the
+    /// device key (verified by the caller), so a roster member's
+    /// device is trusted here. Home datasets keep the
+    /// certificate-based check exactly, because the roster half
+    /// can only fire for a registered family member of this store.
+    pub fn device_trusted_for_member(
+        &self,
+        member_pubkey: &[u8; PUBKEY_SIZE],
+        device_pubkey: &[u8; PUBKEY_SIZE],
+        now: u64,
+    ) -> Result<bool> {
+        if self.device_is_trusted(member_pubkey, device_pubkey, now)? {
+            return Ok(true);
+        }
+        Ok(self.hood_family_member_authorized(member_pubkey))
+    }
+
+    /// The member that owns `device_pubkey` on this dataset: an
+    /// enrolled device row, or — on a hood dataset, where no
+    /// device rows exist — the device key itself when it is a
+    /// roster member key (the member key is what the roster
+    /// attests). `None` when neither holds.
+    pub fn member_for_device_or_hood(
+        &self,
+        device_pubkey: &[u8; PUBKEY_SIZE],
+    ) -> Result<Option<[u8; PUBKEY_SIZE]>> {
+        if let Some(member) = self.member_for_device_pubkey(device_pubkey)? {
+            return Ok(Some(member));
+        }
+        if self.hood_family_member_authorized(device_pubkey) {
+            return Ok(Some(*device_pubkey));
+        }
+        Ok(None)
+    }
+
+    /// Household-parent check resolving hood family membership:
+    /// a hood household founder (or the neighborhood founder) is
+    /// a parent-class member of their family in the neighborhood.
+    pub fn is_parent_or_hood_founder(
+        &self,
+        member: &[u8; PUBKEY_SIZE],
+    ) -> Result<bool> {
+        if self.is_household_parent(member)? {
+            return Ok(true);
+        }
+        Ok(matches!(
+            self.hood_member_role(member),
+            Some(role) if role.is_admin()
+        ))
     }
 
     // -- clan config + Front Door founding invites ---------------
@@ -9875,10 +9981,16 @@ impl Store {
                 u64::MAX,
             ) {
                 Ok(r) => r,
-                Err(e) => {
-                    eprintln!("house_announcements: projection skipped envelope {id}: {e}");
-                    continue;
-                }
+                Err(e) => match crate::intercom::hood_house_announcement_record(&envelope) {
+                    // The API layer accepted this envelope under a
+                    // member-bound hood verification; project it
+                    // with its signing key as actor.
+                    Some(r) if self.has_active_hood_families() => r,
+                    _ => {
+                        eprintln!("house_announcements: projection skipped envelope {id}: {e}");
+                        continue;
+                    }
+                },
             };
             let digest = location_store_compute_digest_envelope(&envelope);
             if self.house_announcement_apply(&record, *id, &digest, &envelope.payload_ciphertext)? {
@@ -10217,12 +10329,17 @@ impl Store {
                     continue;
                 }
             };
-            let actor_member = match self.member_for_device_pubkey(&actor_device)? {
+            let actor_member = match self.member_for_device_or_hood(&actor_device)? {
                 Some(m) => m,
-                None => {
-                    eprintln!("rsvp: projection skipped envelope {id}: unknown device");
-                    continue;
-                }
+                None => match crate::rsvp::hood_event_rsvp_record(&envelope) {
+                    Some(record) if self.has_active_hood_families() => {
+                        record.actor_member_pubkey
+                    }
+                    _ => {
+                        eprintln!("rsvp: projection skipped envelope {id}: unknown device");
+                        continue;
+                    }
+                },
             };
             let record = crate::rsvp::EventRsvpRecord {
                 event_id,

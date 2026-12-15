@@ -371,13 +371,13 @@ fn verify_event_envelope_inner(
     // The creator must be a registered member and the acting
     // device must be an enrolled, currently trusted device of
     // the acting member.
-    if !store.user_exists(created_by) {
+    if !store.registered_or_hood_member(created_by) {
         return Err(Error::ActorNotEnrolled(format!(
             "creator member={} is not registered",
             hex(created_by)
         )));
     }
-    if !store.device_is_trusted(actor_member, actor_device, now)? {
+    if !store.device_trusted_for_member(actor_member, actor_device, now)? {
         return Err(Error::ActorNotEnrolled(format!(
             "member={} device={}",
             hex(actor_member),

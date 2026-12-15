@@ -326,13 +326,13 @@ fn check_actor_enrolled(
     actor_device: &[u8; PUBKEY_SIZE],
     now: u64,
 ) -> Result<()> {
-    if !store.user_exists(actor_member) {
+    if !store.registered_or_hood_member(actor_member) {
         return Err(Error::ActorNotEnrolled(format!(
             "member={} is not registered",
             hex(actor_member)
         )));
     }
-    if !store.device_is_trusted(actor_member, actor_device, now)? {
+    if !store.device_trusted_for_member(actor_member, actor_device, now)? {
         return Err(Error::ActorNotEnrolled(format!(
             "member={} device={}",
             hex(actor_member),
@@ -569,7 +569,7 @@ fn verify_lobby_signal_envelope_inner(
     if header.timestamp != record.ts {
         return Err(malformed("header timestamp is not the signal ts"));
     }
-    if !store.device_is_trusted(&record.to_member_pubkey, &record.to_device_pubkey, now)? {
+    if !store.device_trusted_for_member(&record.to_member_pubkey, &record.to_device_pubkey, now)? {
         return Err(malformed("signal to-device is not a trusted enrolled device"));
     }
     if !validation::verify_envelope_signature(envelope) {

@@ -4107,10 +4107,10 @@ fn handle_get_conversation(state: &ApiState, request: &Request) -> Response {
     }
     {
         let store = state.store.lock().unwrap();
-        if !store.user_exists(&user) {
+        if !dataset_member_exists(state, &store, &user) {
             return Response::json_error(403, "User not registered");
         }
-        if !store.user_exists(&with) {
+        if !dataset_member_exists(state, &store, &with) {
             return Response::json_error(403, "Conversation partner not registered");
         }
     }
@@ -6302,7 +6302,7 @@ fn handle_create_group(state: &ApiState, request: &Request) -> Response {
     let now = now_epoch();
     let store = state.store.lock().unwrap();
     for pk in &members {
-        if *pk != requester && !is_enrolled(&store, pk) {
+        if *pk != requester && !dataset_is_enrolled(state, &store, pk) {
             groups_reject(
                 "create",
                 &format!("member {} is not enrolled", hex_encode(pk)),
@@ -6417,7 +6417,7 @@ fn handle_add_group_member(
         out["status"] = json!("already_member");
         return Response::json(200, out.to_string());
     }
-    if !is_enrolled(&store, &target) {
+    if !dataset_is_enrolled(state, &store, &target) {
         groups_reject(
             "add member",
             &format!("member {} is not enrolled", hex_encode(&target)),
@@ -7263,7 +7263,7 @@ fn handle_content_submit(state: &ApiState, request: &Request) -> Response {
                     else {
                         return Response::json_error(403, "Recipient not registered");
                     };
-                    if !store.user_exists(&recipient_key) {
+                    if !store.registered_or_hood_member(&recipient_key) {
                         content_reject(
                             "submit metadata",
                             &format!("recipient {} is not registered", hex_encode(&recipient_key)),
@@ -7682,7 +7682,7 @@ fn handle_content_submit(state: &ApiState, request: &Request) -> Response {
                 None
             }
             crate::intercom::CONTENT_HOUSE_ANNOUNCEMENT => {
-                if !store.is_household_parent(&requester).unwrap_or(false) {
+                if !store.is_parent_or_hood_founder(&requester).unwrap_or(false) {
                     content_reject(
                         "submit house announcement",
                         &format!(
@@ -7695,9 +7695,15 @@ fn handle_content_submit(state: &ApiState, request: &Request) -> Response {
                         "Only a parent may post a house announcement",
                     );
                 }
-                let announcement = match crate::intercom::verify_house_announcement_envelope(
-                    &store, &envelope, now,
-                ) {
+                let announcement = match if state.is_neighborhood {
+                    crate::intercom::verify_house_announcement_envelope_for_member(
+                        &store, &envelope, now, &requester,
+                    )
+                } else {
+                    crate::intercom::verify_house_announcement_envelope(
+                        &store, &envelope, now,
+                    )
+                } {
                     Ok(a) => a,
                     Err(e) => {
                         content_reject(
@@ -7724,8 +7730,13 @@ fn handle_content_submit(state: &ApiState, request: &Request) -> Response {
                 None
             }
             crate::rsvp::CONTENT_EVENT_RSVP => {
-                let rsvp =
-                    match crate::rsvp::verify_event_rsvp_envelope(&store, &envelope, now) {
+                let rsvp = match if state.is_neighborhood {
+                    crate::rsvp::verify_event_rsvp_envelope_for_member(
+                        &store, &envelope, now, &requester,
+                    )
+                } else {
+                    crate::rsvp::verify_event_rsvp_envelope(&store, &envelope, now)
+                } {
                         Ok(r) => r,
                         Err(e) => {
                             content_reject("submit event rsvp", &format!("event rsvp rejected: {e}"));
@@ -8005,6 +8016,17 @@ fn parse_blob_id(context: &str, blob_id_hex: &str) -> Result<[u8; 32], Response>
 /// Authenticate + require enrollment (a registered member
 /// with a device on record), the gate for blob transfer and
 /// household config reads.
+/// Enrolled on this dataset: a registered user with a trusted
+/// device, or — on a neighborhood dataset, which holds no users
+/// or devices by design — a member of a family with a home here
+/// (see `Store::hood_family_member_authorized`).
+fn dataset_is_enrolled(state: &ApiState, store: &Store, member: &[u8; PUBKEY_SIZE]) -> bool {
+    if state.is_neighborhood && store.hood_family_member_authorized(member) {
+        return true;
+    }
+    is_enrolled(store, member)
+}
+
 fn authenticate_enrolled(
     state: &ApiState,
     request: &Request,
@@ -8013,7 +8035,7 @@ fn authenticate_enrolled(
     let requester = authenticate(state, request)?;
     let enrolled = {
         let store = state.store.lock().unwrap();
-        is_enrolled(&store, &requester)
+        dataset_is_enrolled(state, &store, &requester)
     };
     if !enrolled {
         blobs_reject(
@@ -10293,6 +10315,30 @@ fn require_primary_founder(
     Ok(requester)
 }
 
+/// Neighborhood-founder gate for the founding invite (William,
+/// Dec 15, 2026: neighborhood invite/admit requires NEIGHBORHOOD
+/// founder status only). The requester must be this dataset's
+/// neighborhood founder — the clan founder when a clan is founded
+/// here, else the founding roster founder — and enrolled on this
+/// dataset. No separate family-founder requirement is imposed:
+/// on the founding box the neighborhood founder key is the key
+/// that founded the hood, whatever family it also founds.
+fn require_neighborhood_founder(
+    state: &ApiState,
+    request: &Request,
+    context: &str,
+) -> std::result::Result<[u8; PUBKEY_SIZE], Response> {
+    let requester = authenticate_enrolled(state, request, context)?;
+    if hood_neighborhood_founder(state) != Some(requester) {
+        founding_reject(&format!("{context}: requester is not the neighborhood founder"));
+        return Err(Response::json_error(
+            403,
+            "Only the neighborhood founder may do this",
+        ));
+    }
+    Ok(requester)
+}
+
 /// `POST /neighborhood/invite` — the neighborhood founder
 /// (Front Door, primary dataset) issues a family invitation,
 /// reusing the remote-intro machinery (single-use, 24h,
@@ -10318,7 +10364,7 @@ fn handle_neighborhood_invite(state: &ApiState, request: &Request) -> Response {
     if let Some(r) = frontdoor_refuse_neighborhood(state) {
         return r;
     }
-    let requester = match require_primary_founder(state, request, "neighborhood invite") {
+    let requester = match require_neighborhood_founder(state, request, "neighborhood invite") {
         Ok(k) => k,
         Err(r) => return r,
     };
@@ -17575,6 +17621,168 @@ mod tests {
         assert_eq!(resp.status, 401, "removed roster member: {}", String::from_utf8_lossy(&resp.body));
         let resp = hood_clan(&router, &mb2);
         assert_eq!(resp.status, 200, "remaining roster member: {}", String::from_utf8_lossy(&resp.body));
+    }
+
+    #[test]
+    fn hood_roster_only_member_surfaces() {
+        use ed25519_dalek::Signer as _;
+        // Identities that are never registered in the hood store:
+        // no hood users, no hood devices, only roster entries.
+        let roster_only = || {
+            let mut ks = MemberKeystore::new();
+            ks.generate_member_key().unwrap();
+            let device_pk = ks.add_device_key("phone").unwrap();
+            let member_pk = ks.member_public_key().unwrap();
+            let secret = ks.member_keystore().get_private_key().unwrap();
+            let signing = SigningKey::from_keypair_bytes(&secret).unwrap();
+            GroupTestMember { ks, member_pk, device_pk, signing }
+        };
+        let fa = roster_only();
+        let ma = roster_only();
+        let hb = roster_only();
+        let mb = roster_only();
+        let stranger = roster_only();
+        let hood = empty_state().with_neighborhood(true);
+        let now = now_epoch();
+        let signed_roster = |founder: &GroupTestMember, members: &[[u8; 32]]| {
+            let sig = founder
+                .signing
+                .sign(&crate::identity::neighborhood_roster_digest(
+                    &founder.member_pk,
+                    members,
+                    now,
+                ))
+                .to_bytes();
+            crate::store::NeighborhoodFamilyRoster {
+                household_founder_pubkey: founder.member_pk,
+                member_pubkeys: members.to_vec(),
+                updated_at: now,
+                signature: sig.to_vec(),
+            }
+        };
+        {
+            let store = hood.store.lock().unwrap();
+            let cfg = json!({
+                "neighborhood_name": "Maple",
+                "neighborhood_founder_pubkey": hex_encode(&fa.member_pk),
+                "household_id": hex_encode(&fa.member_pk),
+                "founding_household_name": "Founding",
+                "founded_at": now,
+                "signature": hex_encode(&[7u8; 64]),
+            });
+            store.clan_config_raw_set(&cfg.to_string(), &fa.member_pk, now).unwrap();
+            store.neighborhood_member_admit(&fa.member_pk, "Founding", &fa.member_pk, now, &[]).unwrap();
+            store.neighborhood_member_accept(&fa.member_pk, now, &[]).unwrap();
+            store.neighborhood_family_roster_set(&signed_roster(&fa, &[fa.member_pk, ma.member_pk])).unwrap();
+            store.neighborhood_member_admit(&hb.member_pk, "Household B", &fa.member_pk, now, &[]).unwrap();
+            store.neighborhood_member_accept(&hb.member_pk, now, &[]).unwrap();
+            store.neighborhood_family_roster_set(&signed_roster(&hb, &[hb.member_pk, mb.member_pk])).unwrap();
+            assert_eq!(store.user_count().unwrap(), 0);
+            assert!(!store.user_exists(&mb.member_pk));
+        }
+
+        // Members list: roster member reads it, non-member refused.
+        let resp = handle_request(&hood, &signed_get(&mb, "/neighborhood/members", ""));
+        assert_eq!(resp.status, 200, "members: {}", String::from_utf8_lossy(&resp.body));
+        let v: serde_json::Value = serde_json::from_slice(&resp.body).unwrap();
+        assert_eq!(v["count"], 2);
+        let resp = handle_request(&hood, &signed_get(&stranger, "/neighborhood/members", ""));
+        assert_eq!(resp.status, 401, "non-member members: {}", String::from_utf8_lossy(&resp.body));
+
+        // Photo wall (184): blob + post by a roster-only member,
+        // read back by the other family's founder.
+        let ciphertext = b"roster-photo-bytes";
+        let blob_id: [u8; 32] = {
+            use sha2::Digest as _;
+            sha2::Sha256::digest(ciphertext).into()
+        };
+        let blob_env = {
+            let rec = crate::proto::BlobAnnouncement {
+                blob_id: blob_id.to_vec(), size: ciphertext.len() as u64, kind: "photo".to_string(),
+                filename: "roster.jpg".to_string(), sender_member_pubkey: mb.member_pk.to_vec(),
+                sender_device_pubkey: mb.device_pk.to_vec(), created_at: now_epoch(), updated_at: now_epoch(),
+                deleted: false, group_id: Vec::new(), session_id: Vec::new(),
+                key_wraps: vec![crate::proto::BlobKeyWrap { recipient_member_pubkey: mb.member_pk.to_vec(), recipient_device_pubkey: mb.device_pk.to_vec(), ephemeral_pubkey: mb.device_pk.to_vec(), key_nonce: vec![7u8; 24], wrapped_key: vec![6u8; 48] }],
+                signature: Vec::new(), actor_member_pubkey: Vec::new(), actor_device_pubkey: Vec::new(), library: false,
+            };
+            crate::blobs::build_blob_envelope(&mb.ks, "phone", &rec).unwrap()
+        };
+        let resp = submit_content(&hood, &mb, &blob_env);
+        assert_eq!(resp.status, 202, "hood blob: {}", String::from_utf8_lossy(&resp.body));
+        let post = crate::photoposts::build_photo_post_envelope(&mb.ks, "phone", blob_id, "roster photo", now_epoch()).unwrap();
+        let resp = submit_content(&hood, &mb, &post);
+        assert_eq!(resp.status, 202, "hood photo post: {}", String::from_utf8_lossy(&resp.body));
+        let resp = handle_request(&hood, &signed_get(&hb, "/photo-posts", ""));
+        assert_eq!(resp.status, 200, "photo-posts: {}", String::from_utf8_lossy(&resp.body));
+        assert!(String::from_utf8_lossy(&resp.body).contains("roster photo"));
+        let bad_post = crate::photoposts::build_photo_post_envelope(&stranger.ks, "phone", blob_id, "stranger photo", now_epoch()).unwrap();
+        assert_eq!(submit_content(&hood, &stranger, &bad_post).status, 401);
+        let resp = handle_request(&hood, &signed_get(&stranger, "/photo-posts", ""));
+        assert_eq!(resp.status, 401);
+
+        // Event (162): created by a roster-only member, read back
+        // as list and as a single event.
+        let event = crate::proto::CalendarEvent {
+            event_id: vec![0xB6; 16],
+            title: "Roster BBQ".to_string(), notes: String::new(), location: String::new(),
+            start_unix: 1893456000, end_unix: 1893463200, timezone: "UTC".to_string(), all_day: false, rrule: String::new(),
+            created_by: Vec::new(), actor_member_pubkey: Vec::new(), actor_device_pubkey: Vec::new(),
+            created_at: now_epoch(), updated_at: now_epoch(), deleted: false, signature: Vec::new(),
+        };
+        let ev_env = crate::events::build_event_envelope(&mb.ks, "phone", &event).unwrap();
+        let resp = submit_content(&hood, &mb, &ev_env);
+        assert_eq!(resp.status, 202, "hood event: {}", String::from_utf8_lossy(&resp.body));
+        let resp = handle_request(&hood, &signed_get(&mb, "/events", ""));
+        assert_eq!(resp.status, 200, "events: {}", String::from_utf8_lossy(&resp.body));
+        assert!(String::from_utf8_lossy(&resp.body).contains("Roster BBQ"));
+        let ev_path = format!("/events/{}", hex_encode(&[0xB6; 16]));
+        let resp = handle_request(&hood, &signed_get(&hb, &ev_path, ""));
+        assert_eq!(resp.status, 200, "event get: {}", String::from_utf8_lossy(&resp.body));
+        assert_eq!(submit_content(&hood, &stranger, &ev_env).status, 401);
+        let resp = handle_request(&hood, &signed_get(&stranger, "/events", ""));
+        assert_eq!(resp.status, 401);
+
+        // Announcement (179): the member family's founder posts
+        // (parent rights travel from the roster), an ordinary
+        // roster member is refused as a non-parent, everyone in
+        // the hood reads it back.
+        let ann = crate::intercom::build_house_announcement_envelope(&hb.ks, "phone", "Roster BBQ Sunday", now_epoch()).unwrap();
+        let resp = submit_content(&hood, &hb, &ann);
+        assert_eq!(resp.status, 202, "hood announcement: {}", String::from_utf8_lossy(&resp.body));
+        let kid_ann = crate::intercom::build_house_announcement_envelope(&mb.ks, "phone", "kid bulletin", now_epoch()).unwrap();
+        let resp = submit_content(&hood, &mb, &kid_ann);
+        assert_eq!(resp.status, 403, "non-parent announcement: {}", String::from_utf8_lossy(&resp.body));
+        let resp = handle_request(&hood, &signed_get(&mb, "/announcements", ""));
+        assert_eq!(resp.status, 200, "announcements: {}", String::from_utf8_lossy(&resp.body));
+        assert!(String::from_utf8_lossy(&resp.body).contains("Roster BBQ Sunday"));
+        let resp = handle_request(&hood, &signed_get(&stranger, "/announcements", ""));
+        assert_eq!(resp.status, 401);
+
+        // Bulletin messages: a hood group across the two families,
+        // posted by one roster member and read by the other, plus
+        // the conversation view that used to say "User not
+        // registered".
+        let (status, created) = create_group(&hood, &mb, "Bulletin", &[&hb]);
+        assert_eq!(status, 200, "bulletin group: {created}");
+        let (group_id, _hex) = group_id_of(&created);
+        let msg = relay_plain_message(&mb, &hb.member_pk, &group_id, &[], "roster bulletin hello");
+        let resp = submit(&hood, &mb, &msg);
+        assert_eq!(resp.status, 202, "bulletin post: {}", String::from_utf8_lossy(&resp.body));
+        let recent = fetch_recent(&hood, &hb);
+        assert!(recent.iter().any(|m| m.payload_ciphertext == b"roster bulletin hello".to_vec()), "roster member reads bulletin");
+        let q = format!("user={}&with={}", hex_encode(&hb.member_pk), hex_encode(&mb.member_pk));
+        let resp = handle_request(&hood, &signed_get(&hb, "/messages/conversation", &q));
+        assert_eq!(resp.status, 200, "conversation: {}", String::from_utf8_lossy(&resp.body));
+        let bad_msg = relay_plain_message(&stranger, &hb.member_pk, &group_id, &[], "stranger bulletin");
+        assert_eq!(submit(&hood, &stranger, &bad_msg).status, 401);
+        let (status, _) = create_group(&hood, &stranger, "Nope", &[&hb]);
+        assert_eq!(status, 401);
+
+        // Still no hood users were written by any of this.
+        let store = hood.store.lock().unwrap();
+        assert_eq!(store.user_count().unwrap(), 0);
+        assert!(!store.user_exists(&mb.member_pk));
+        assert!(!store.user_exists(&hb.member_pk));
     }
 
     // -- multiple neighborhoods per family (server slice) --------

@@ -372,13 +372,13 @@ fn verify_photo_post_envelope_inner(
         &digest,
         &record.signature,
     )?;
-    if !store.user_exists(&record.poster_member_pubkey) {
+    if !store.registered_or_hood_member(&record.poster_member_pubkey) {
         return Err(Error::ActorNotEnrolled(format!(
             "member={} is not registered",
             hex(&record.poster_member_pubkey)
         )));
     }
-    if !store.device_is_trusted(
+    if !store.device_trusted_for_member(
         &record.poster_member_pubkey,
         &record.poster_device_pubkey,
         now,
