@@ -578,6 +578,148 @@ pub fn ensure_dataset_directories(name: &str) -> std::io::Result<()> {
     Ok(())
 }
 
+/// `state/neighborhood_datasets.json` — the node's own record of
+/// neighborhood datasets created on demand (multiple-neighborhoods
+/// slice). Startup merges it back into the served set so a restart
+/// restores every created neighborhood with no env vars.
+pub fn neighborhood_manifest_path() -> PathBuf {
+    PathBuf::from("state/neighborhood_datasets.json")
+}
+
+/// Derive an additional neighborhood's dataset name from its
+/// stable identity: SHA-256 over (founder pubkey || name ||
+/// founded_at LE), first 12 hex chars, as `hood-<id>`. Never from
+/// the human-typed name alone.
+pub fn derive_neighborhood_dataset_name(
+    founder_pubkey: &[u8; 32],
+    neighborhood_name: &str,
+    founded_at: u64,
+) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(founder_pubkey);
+    hasher.update(neighborhood_name.as_bytes());
+    hasher.update(founded_at.to_le_bytes());
+    let digest: [u8; 32] = hasher.finalize().into();
+    format!("hood-{}", hex_encode(&digest[..6]))
+}
+
+/// Derive a local dataset name for a joined (replicated)
+/// neighborhood when the remote name is taken: same derivation
+/// over the remote founder key, name, and household id.
+pub fn derive_joined_neighborhood_dataset_name(
+    neighborhood_founder_pubkey: &[u8; 32],
+    neighborhood_name: &str,
+    neighborhood_household_id: &str,
+) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(neighborhood_founder_pubkey);
+    hasher.update(neighborhood_name.as_bytes());
+    hasher.update(neighborhood_household_id.as_bytes());
+    let digest: [u8; 32] = hasher.finalize().into();
+    format!("hood-{}", hex_encode(&digest[..6]))
+}
+
+/// Whether `name` is a neighborhood dataset name (`hood` or `hood-*`).
+pub fn is_neighborhood_dataset_name(name: &str) -> bool {
+    name == STRUCTURAL_HOOD_DATASET
+        || (name.starts_with("hood-") && dataset_name_valid(name))
+}
+
+/// Load created neighborhood dataset names from the manifest.
+/// Missing/corrupt manifest yields an empty list; invalid,
+/// reserved, and duplicate entries are dropped.
+pub fn load_created_neighborhood_datasets(path: &std::path::Path) -> Vec<String> {
+    let Ok(raw) = std::fs::read_to_string(path) else {
+        return Vec::new();
+    };
+    let Ok(value) = serde_json::from_str::<serde_json::Value>(&raw) else {
+        return Vec::new();
+    };
+    let Some(items) = value.as_array() else {
+        return Vec::new();
+    };
+    let mut out: Vec<String> = Vec::new();
+    for item in items {
+        let Some(name) = item.as_str() else { continue };
+        let name = name.trim().to_ascii_lowercase();
+        if name == "primary" || !dataset_name_valid(&name) {
+            continue;
+        }
+        if !out.contains(&name) {
+            out.push(name);
+        }
+    }
+    out
+}
+
+/// Persist the full created-neighborhood list (atomic tmp + rename).
+pub fn save_created_neighborhood_datasets(
+    path: &std::path::Path,
+    names: &[String],
+) -> std::io::Result<()> {
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() {
+            std::fs::create_dir_all(parent)?;
+        }
+    }
+    let body = serde_json::to_string(&names).unwrap_or_else(|_| "[]".to_string());
+    let tmp = path.with_extension("json.tmp");
+    std::fs::write(&tmp, body)?;
+    std::fs::rename(&tmp, path)
+}
+
+/// Record one created neighborhood dataset in the manifest.
+pub fn persist_created_neighborhood_dataset(
+    path: &std::path::Path,
+    name: &str,
+) -> std::io::Result<()> {
+    let mut names = load_created_neighborhood_datasets(path);
+    let name = name.trim().to_ascii_lowercase();
+    if !names.contains(&name) {
+        names.push(name);
+        save_created_neighborhood_datasets(path, &names)?;
+    }
+    Ok(())
+}
+
+/// Scan a datasets root (`state/datasets/`) for neighborhood
+/// dataset directories, as restart recovery alongside the manifest.
+pub fn discover_neighborhood_dataset_dirs(root: &std::path::Path) -> Vec<String> {
+    let Ok(entries) = std::fs::read_dir(root) else {
+        return Vec::new();
+    };
+    let mut out: Vec<String> = Vec::new();
+    for entry in entries.flatten() {
+        if !entry.file_type().map(|t| t.is_dir()).unwrap_or(false) {
+            continue;
+        }
+        let name = entry.file_name().to_string_lossy().to_ascii_lowercase();
+        if is_neighborhood_dataset_name(&name) && !out.contains(&name) {
+            out.push(name);
+        }
+    }
+    out.sort();
+    out
+}
+
+/// Merge created neighborhood names into `config`: each becomes a
+/// served dataset and a neighborhood dataset. Never removes or
+/// duplicates operator-configured entries. Idempotent.
+pub fn merge_created_neighborhood_datasets(config: &mut NodeConfig, created: &[String]) {
+    for name in created {
+        let name = name.trim().to_ascii_lowercase();
+        if name == "primary" || !dataset_name_valid(&name) {
+            continue;
+        }
+        if !config.datasets.iter().any(|n| n == &name) {
+            config.datasets.push(name.clone());
+        }
+        if !config.neighborhood_datasets.iter().any(|n| n == &name) {
+            config.neighborhood_datasets.push(name);
+        }
+    }
+}
+
 /// Founder member pubkey (lowercase hex) of the household in
 /// `store`, or `None` when no founder row exists yet.
 fn founder_pubkey_hex(store: &Store) -> Option<String> {
@@ -1055,7 +1197,10 @@ fn build_dataset_router(
         );
         router = router.with_dataset(extra.name, extra_state);
     }
-    router
+    router.with_neighborhood_storage(
+        PathBuf::from("state/datasets"),
+        neighborhood_manifest_path(),
+    )
 }
 
 /// STUN is optional (calls fall back to TURN/direct): try to start
@@ -1089,7 +1234,7 @@ pub fn run() -> i32 {
     // Structural hood again after parsing (idempotent): a config
     // built without the env path still ends up neighborhood-ready.
     ensure_structural_hood_dataset(&mut config);
-    let config = match parse_args(&argv[1.min(argv.len())..], config) {
+    let mut config = match parse_args(&argv[1.min(argv.len())..], config) {
         Ok(ParseResult::Run(c)) => c,
         Ok(ParseResult::Help) => {
             print_usage(&program);
@@ -1101,6 +1246,25 @@ pub fn run() -> i32 {
             return 1;
         }
     };
+    // Restore neighborhoods created on demand in earlier runs:
+    // the node's own manifest plus a scan of state/datasets/ as
+    // recovery. No env vars are involved (box-setup coherence).
+    {
+        let mut created = load_created_neighborhood_datasets(&neighborhood_manifest_path());
+        for name in discover_neighborhood_dataset_dirs(std::path::Path::new("state/datasets")) {
+            if !created.contains(&name) {
+                created.push(name);
+            }
+        }
+        if !created.is_empty() {
+            println!(
+                "neighborhoods: restoring {} created dataset(s) from node state: {}",
+                created.len(),
+                created.join(", ")
+            );
+            merge_created_neighborhood_datasets(&mut config, &created);
+        }
+    }
     if let Err(e) = config.validate() {
         eprintln!("error: configuration validation failed: {e}");
         return 1;
@@ -2051,6 +2215,65 @@ mod tests {
             .map(|e| e["kind"].as_str().unwrap())
             .collect();
         assert_eq!(kinds, vec!["home", "home", "neighborhood"]);
+    }
+
+    #[test]
+    fn neighborhood_dataset_name_derives_from_stable_identity_not_name_alone() {
+        let founder = [7u8; 32];
+        let a = derive_neighborhood_dataset_name(&founder, "Birch Clan", 100);
+        let b = derive_neighborhood_dataset_name(&founder, "Birch Clan", 101);
+        let c = derive_neighborhood_dataset_name(&[8u8; 32], "Birch Clan", 100);
+        assert!(a.starts_with("hood-") && a.len() == 17, "name: {a}");
+        assert!(dataset_name_valid(&a));
+        assert_ne!(a, b, "founded_at is part of the founding identity");
+        assert_ne!(a, c, "founder key is part of the stable identity");
+        assert_ne!(a, "birch-clan", "never the human-typed name alone");
+        assert!(is_neighborhood_dataset_name("hood"));
+        assert!(is_neighborhood_dataset_name(&a));
+        assert!(!is_neighborhood_dataset_name("foo"));
+    }
+
+    #[test]
+    fn neighborhood_manifest_round_trip_and_merge_restores_created() {
+        let base = std::env::temp_dir().join(format!(
+            "tinyweb-neighborhood-manifest-{}-{}",
+            std::process::id(),
+            now_epoch()
+        ));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+        let manifest = base.join("state/neighborhood_datasets.json");
+        assert!(load_created_neighborhood_datasets(&manifest).is_empty());
+        persist_created_neighborhood_dataset(&manifest, "hood-abc123abc123").unwrap();
+        persist_created_neighborhood_dataset(&manifest, "hood-abc123abc123").unwrap();
+        persist_created_neighborhood_dataset(&manifest, "hood-def456def456").unwrap();
+        assert_eq!(
+            load_created_neighborhood_datasets(&manifest),
+            vec!["hood-abc123abc123".to_string(), "hood-def456def456".to_string()]
+        );
+        // Directory scan recovers a dataset whose manifest entry was lost.
+        let datasets_root = base.join("state/datasets");
+        std::fs::create_dir_all(datasets_root.join("hood-fff000fff000/storage")).unwrap();
+        std::fs::create_dir_all(datasets_root.join("foo/storage")).unwrap();
+        assert_eq!(
+            discover_neighborhood_dataset_dirs(&datasets_root),
+            vec!["hood-fff000fff000".to_string()]
+        );
+        let mut cfg = NodeConfig::default();
+        ensure_structural_hood_dataset(&mut cfg);
+        merge_created_neighborhood_datasets(
+            &mut cfg,
+            &["hood-abc123abc123".to_string(), "hood".to_string(), "primary".to_string(), "BAD NAME".to_string()],
+        );
+        assert_eq!(
+            cfg.datasets,
+            vec!["hood".to_string(), "hood-abc123abc123".to_string()]
+        );
+        assert_eq!(cfg.neighborhood_datasets, cfg.datasets);
+        // Idempotent second merge.
+        merge_created_neighborhood_datasets(&mut cfg, &["hood-abc123abc123".to_string()]);
+        assert_eq!(cfg.datasets.len(), 2);
+        let _ = std::fs::remove_dir_all(&base);
     }
 
     #[test]
