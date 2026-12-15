@@ -1,78 +1,103 @@
-# TinyWeb (C Edition)
+# TinyWeb
 
-TinyWeb is a private, family-focused communication network built on a **decentralized gossip protocol**. It provides a lightweight, encrypted message relay with local SQLite persistence, designed to give parents control over their children's digital environment without the risks of the open web.
+TinyWeb is a private communication network for one family. It runs on a small box in your home. Your family's messages, photos, and calls stay on that box, because no company cloud ever reads them.
 
-## Quick Start
-
-### Build
-```bash
-cmake -S . -B build
-cmake --build build
-```
-
-### Run
-```bash
-./build/tinyweb --id 1 --gossip-port 9000 --api-port 8000
-```
-
-## Core Architecture
-
-TinyWeb nodes communicate over a peer-to-peer network:
-- **Gossip Transport (UDP/9000)**: Messages are signed, encrypted, and broadcast to known peers.
-- **HTTP API (TCP/8000)**: Used by clients (mobile/web) to submit messages and fetch history.
-- **Protobuf**: All messages use strictly defined Protocol Buffer schemas for safety and efficiency.
-- **SQLite**: Local persistence with automatic TTL cleanup (default 30 days).
-
-## HTTP API Endpoints
-
-### Messaging
-- `POST /messages/submit` – Submit a signed `Tinyweb__Message` protobuf.
-- `GET /messages/recent` – Fetch recent message history.
-- `GET /messages/conversations` – List active conversation partners.
-- `GET /messages/conversation` – Fetch messages for a specific conversation.
-
-### Location Tracking
-- `POST /location/update` – Submit a location update (GPS coordinates).
-- `GET /location/:user_id` – Get the latest location for a user.
-- `GET /location/history/:user_id` – Get location history with pagination.
-
-Location data is encrypted and only accessible to authorized users (self, parents, or admins). All endpoints require authentication.
-
-### Network & Health
-- `GET /gossip/peers` – List currently known gossip peers.
-- `GET /health` – Node status (useful for Docker/orchestration).
-
-## Project Structure
-
-- `src/main.c` – Node entry point and service orchestration.
-- `src/proto/` – Protobuf definitions (`envelope`, `message`, `content`, `client_request`).
-- `src/packages/comm/` – Gossip transport and HTTP API handlers.
-- `src/packages/sql/` – SQLite storage logic and schema management.
-- `src/packages/validation/` – Cryptographic signature and timestamp validation.
-- `src/packages/discovery/` – Peer discovery (Tailscale, DNS, Static).
-
-## Deployment
-
-TinyWeb is designed to run in Docker. Configuration is driven by `scripts/network_config.json`, which defines the node topology.
-
-```bash
-# Generate Docker Compose configs
-python3 scripts/docker_config_generator.py --master-config scripts/configs/network_config.json
-
-# Start the network
-docker-compose up -d
-```
-
-**Note:** This project is still in MVP stage/proof of concept.
-
----
+Think of it as an open source, self-hosted answer to kids-phone services like Gabb. A Gabb-style phone gives a child calls, texts, and GPS, and it keeps the open web out. But the child's words still pass through a company's servers. TinyWeb keeps the same safety, and it moves the server into your house. The box is yours, the keys are yours, and the network ends at your front door unless you open it.
 
 ## Why TinyWeb?
 
-Hello. Welcome to Tiny Web, the redundant communication network for families! Why do we exist? These days there is a demand for kids to have a phone and that is valid! Parents want to have communication and be able to track their children when they are out there in the world. Right now there are a couple of options. You have the Gabb phone and competitors which provide calling/texting/GPS features, and they work great. If kids want to be able to communicate with their friends, share content, play games with their friends, then they have to get an Andriod or iPhone. When they do get a full-fledged smartphone, the flood gates are open. In an instant, they can access any information on the entire web, and I am assuming that you wouldn't want that for your children without some safeguards. Of course, there are parental controls, right? I have one simple example that demonstrates why those are insufficient. Imagine putting your child into a library with all of the world's content, ripe for the picking. This library lets you access any information that anyone else has put on the internet, uncurated, and unfiltered. Not only is it uncurated, but there are algorithms behind this content that are trying to cause addictive behavior. The current parental locks put metaphorical locks on certain books to make sure that they don't read them, but what happens of they miss a book? What happens if new books are introduced to the library? Like they are every day? See the problem? Now imagine an empty library, put your child in with a few books, that you approve. This mirrors an older simpler time when content could be controlled and it was not controlling us. And it is the solution.
+Put a child in front of a modern phone and you put them in a library with every book in the world. New books arrive every day. Some of them are written to hold a child's attention and never let go. Parental controls lock a few shelves, but the library keeps growing, so the locks always miss something.
 
-I propose a decentralized application that runs on nodes within the parent's households. This "backend" application will be paired with devices for children and apps for parents. This network will allow parents to communicate with their children track GPS as the Gabb phone does, but it will also allow families to join each other's network with the right permissions. This will allow, for the first time, kids to interact with trusted members of the community in a safe and secure way. They will be able to message, play games, etc. Not only that, this will provide a platform for parents to communicate with each other to set up events, activities, and playdates. Each network will be completely private, encrypted, and free from any intervention since the networks are hosted at home!
+TinyWeb starts with an empty library. You put in a few books that you approve. Your child can message, share photos, play games, and watch family videos with people you know. Nothing else is on the shelves, because nothing else can get in. That is the whole idea: a small, closed, friendly network that a family runs for itself.
 
-## Business Plan
+## What you get
 
-I will open source the backend for this application(this repo) and open source some apps for degoogled android. I hope to host a apps/services repo for people. They can download services and apps from this repo and add them to their own networks super easily. The services will be isolated into docker compose files and run alongside the core docker image that runs the main server and communicates with the extensions via bridge. And the associated apps will communicate to the extensions. Everything will be open source and hosting of the extensions/apps will be free. I will only charge for hosting if people want me to host this for them. Extentions and apps should be auto configured via a dashboard(to be built) where they can auto start the extension on their instance and push apps to the network phones via a repo url. The initial extensions will be existing open source projects like jellyfin and immich. The only source of income will be if people decide to host with me. They will have to buy and setup their own phones, i will provide a base image to flash on their android phones based on an open source de-googled andoid image.
+One box in the home runs everything. The family uses it through phone apps.
+
+- **Messages and group chats** for the family, end-to-end encrypted.
+- **Photos** on a family photo wall, with comments and reactions.
+- **Calls** between family members, with group calls.
+- **Events** with replies, so a family can plan a day out or a party.
+- **Chores and lists** for running the home.
+- **Family videos** on the box, played back from the box itself. The box streams what it stores, byte for byte, with no outside media service.
+- **Location** sharing inside the family, under parent control.
+- **Games** that family members play together.
+- **Parent controls** built into the box: contact rules, monitoring switches per child, and an automatic scan that flags worrying messages for parents. The scan runs on your box, not in a cloud.
+
+## The shape of the product
+
+TinyWeb is three pieces.
+
+1. **The box server.** One native Rust program in [`rust/`](rust/). It holds the family's data in a local database, serves the phone apps over an encrypted connection, and talks to other boxes. There is no separate database server and no container stack to manage.
+2. **The phone apps.** A native Swift app for iPhone and a native Kotlin app for Android. They live in their own repos:
+   - [tinywebIosApp](https://github.com/floydw1234/tinywebIosApp)
+   - [tinywebAndroidApp](https://github.com/floydw1234/tinywebAndroidApp)
+3. **A web test bench.** A small web page and test scripts in this repo that let developers exercise a box from a browser. Families do not use the bench; the phone apps are the family face of TinyWeb.
+
+## Families, the House, and Neighborhoods
+
+A **family** (a household) is the basic unit. One person starts the family and becomes its **founder**. Other **parents** help run it. **Kids** join with fewer powers, and **guests** can be let in with the lowest powers of all. Parents decide who joins, and a parent approves each new phone.
+
+The apps show the family as a **House**:
+
+- The **Front Door** is where invitations arrive. A founder sees requests there and lets people in or turns them away.
+- The **Living Room** is everyday family life: messages, photos, events, and games.
+- The **Kitchen** is for running the home: chores and lists.
+- The **Utility Room** holds settings and care of the box itself. It never opens to visitors.
+
+Separate families can connect their boxes into a **Neighborhood**. A family founder founds a neighborhood, and other founders join only by their own choice. The founder of one family invites another family by that family's **box URL**, and the invited founder accepts or declines at their own Front Door. No family is added without its founder's clear yes.
+
+Neighborhood families share a **bulletin board**: a common chat, a photo wall, announcements, events, and games. Private family life stays home. Chores, location, monitoring, and the Utility Room never cross into the neighborhood.
+
+A member of one family can also **knock** on another family's door in the same neighborhood. A knock asks for a visit and grants nothing by itself. The host founder or a host parent lets the visitor in, and the visit lasts for the day. It ends on its own late that night. A visitor gets guest powers in the shared spaces only, and their own family's private life stays private.
+
+## Honest status
+
+Self-hosting is on the way, but it is **not ready**. The code is public, and the install is not finished. If you try to set TinyWeb up today, it will hand you errors. Please do not read anything below as a finished install guide.
+
+Ready-to-go boxes from us are coming soon. A finished box will need no command line at all: you will plug it in and set it up from your phone.
+
+For now, this repo is for developers and the curious. The steps below build the box server from source. They work on a developer machine, and they are not a public install path.
+
+## Developer setup
+
+You need a Rust toolchain. The server is one Cargo project in `rust/`.
+
+```bash
+cd rust
+cargo build --release
+cargo run --release -- --help
+```
+
+Useful first steps on a developer machine:
+
+```bash
+# Start the box server (HTTPS API on port 8000, gossip on UDP port 9000)
+cargo run --release
+
+# On a fresh, empty node only: create the founding member
+cargo run --release -- bootstrap-founder --name "Founder"
+```
+
+Settings come from `TINYWEB_*` environment variables and the flags shown by `--help`. State lives under `state/` in the working directory. The file [`rust/SETUP_API.md`](rust/SETUP_API.md) describes the setup and enrollment API, and [`rust/DESIGN.md`](rust/DESIGN.md) describes the design.
+
+The script [`install.sh`](install.sh) is an early one-command box installer for developer testing of the install flow. It is not a finished public installer.
+
+Run the tests with:
+
+```bash
+cd rust
+cargo test
+```
+
+## How it stays private
+
+Each person holds their own keys on their own phone. The box checks a signature on every request, so a request counts only when the right key signed it. Messages travel encrypted, and boxes relay encrypted traffic that they cannot read. A small relay program in this repo can keep a family talking when its box is down, and it holds no reading keys, so it cannot read what it carries either.
+
+## Old prototype
+
+TinyWeb began as a C prototype. That code is retired. The Rust program above is the current product, and this repo still carries some files from the C era. They are leftovers, not part of the build.
+
+## License
+
+MIT. See [`rust/Cargo.toml`](rust/Cargo.toml).
