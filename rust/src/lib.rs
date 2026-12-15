@@ -118,6 +118,10 @@ pub struct NodeConfig {
     /// `TINYWEB_DATASETS` entries rejected by
     /// [`parse_datasets`], kept so startup can log each one.
     pub datasets_rejected: Vec<String>,
+    /// Family-name directory base URL (`TINYWEB_DIRECTORY_URL`);
+    /// empty means name invites are unavailable (URL invites still
+    /// work). Never defaults to any hosted registry.
+    pub directory_url: String,
 }
 
 impl Default for NodeConfig {
@@ -146,6 +150,7 @@ impl Default for NodeConfig {
             datasets: Vec::new(),
             neighborhood_datasets: Vec::new(),
             datasets_rejected: Vec::new(),
+            directory_url: String::new(),
         }
     }
 }
@@ -428,6 +433,12 @@ pub fn apply_env_overrides(config: &mut NodeConfig) {
         let (valid, rejected) = parse_datasets(Some(&v));
         config.datasets = valid;
         config.datasets_rejected = rejected;
+    }
+    if let Ok(v) = std::env::var("TINYWEB_DIRECTORY_URL") {
+        let trimmed = v.trim().trim_end_matches('/');
+        if !trimmed.is_empty() {
+            config.directory_url = trimmed.to_string();
+        }
     }
     if let Ok(v) = std::env::var("TINYWEB_LOG_LEVEL") {
         if v.eq_ignore_ascii_case("ERROR") {
@@ -948,6 +959,7 @@ struct ExtraDataset {
 struct SharedApiServices {
     wake_service: Option<Arc<push::WakeService>>,
     turn_service: Option<Arc<turn::TurnService>>,
+    directory_url: Option<String>,
     reader_pubkey: Option<[u8; 32]>,
     node_address: String,
     api_port: u16,
@@ -973,6 +985,7 @@ fn build_dataset_api_state(
     api::ApiState::with_blob_dir(store, gossip, validation_config, blob_dir)
         .with_wake_service(shared.wake_service.clone())
         .with_turn_service(shared.turn_service.clone())
+        .with_directory_url(shared.directory_url.clone())
         .with_reader_pubkey(shared.reader_pubkey)
         .with_node_identity(
             shared.node_address.clone(),
@@ -1627,9 +1640,19 @@ pub fn run() -> i32 {
     // HTTP API (C `start_http_api` / `gossip_api_start`): one
     // ApiState per dataset over the shared box services. Extras
     // get no gossip service (P1: API only).
+    if config.directory_url.is_empty() {
+        println!("directory: no family-name directory configured (TINYWEB_DIRECTORY_URL); name invites unavailable, URL invites still work");
+    } else {
+        println!("directory: family-name directory configured at {}", config.directory_url);
+    }
     let shared_api = SharedApiServices {
         wake_service,
         turn_service,
+        directory_url: if config.directory_url.is_empty() {
+            None
+        } else {
+            Some(config.directory_url.clone())
+        },
         reader_pubkey,
         node_address: if !config.hostname.is_empty() {
             config.hostname.clone()
@@ -1891,6 +1914,7 @@ mod tests {
         let shared = SharedApiServices {
             wake_service: None,
             turn_service: None,
+            directory_url: None,
             reader_pubkey: None,
             node_address: String::new(),
             api_port: 8000,
