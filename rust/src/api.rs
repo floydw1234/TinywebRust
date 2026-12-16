@@ -1549,7 +1549,7 @@ fn hood_retirement_due(state: &ApiState, primary: Option<&ApiState>) -> Option<u
     }
     let store = state.store.lock().unwrap();
     let members = store.neighborhood_members_list().ok()?;
-    let clan_founder = clan_config_get(&store).map(|c| c.neighborhood_founder_pubkey);
+    let clan_founder = store.hood_neighborhood_founder_pubkey();
     // Founder dissolve first: it applies to every box.
     if let Some(founder) = clan_founder {
         if let Some(row) = members.iter().find(|m| m.household_founder_pubkey == founder) {
@@ -11167,11 +11167,14 @@ fn handle_neighborhood_remove(state: &ApiState, request: &Request) -> Response {
         founding_reject("remove body malformed");
         return Response::json_error(400, "Invalid remove body");
     };
+    // The one neighborhood-founder resolver (Store): clan config,
+    // else active member rows, else legacy founder row — the same
+    // gate admit/invite/founding use, so a founder authorized on
+    // one path is authorized on remove.
     let clan_founder = {
         let store = state.store.lock().unwrap();
-        clan_config_get(&store).map(|c| c.neighborhood_founder_pubkey)
-    }
-    .or_else(|| dataset_founder_pubkey(state).and_then(|h| hex_decode_32(&h)));
+        store.hood_neighborhood_founder_pubkey()
+    };
     if clan_founder != Some(neighborhood_founder) {
         founding_reject("remove signer is not the neighborhood founder");
         return Response::json_error(403, "Only the neighborhood founder may remove a household");
@@ -14097,8 +14100,8 @@ fn neighborhood_organizer_effective(state: &ApiState, neighborhood_founder: &[u8
 
 fn handle_neighborhood_organizer_get(state: &ApiState, request: &Request) -> Response {
     if let Err(r) = authenticate_enrolled(state, request, "neighborhood organizer get") { return r; }
-    let founder = dataset_founder_pubkey(state).and_then(|h| hex_decode_32(&h));
     let store = state.store.lock().unwrap();
+    let founder = store.hood_neighborhood_founder_pubkey();
     let stored = store.neighborhood_organizer_get().ok().flatten();
     let effective = stored.or(founder);
     Response::json(200, json!({
@@ -18944,6 +18947,45 @@ mod tests {
         purge_replicate(&hood_a, &hood_b, &fa, now);
         assert_eq!(multi_hood_clan(&router_b, "hood", &mb).status, 404, "dissolve must retire member box");
         assert!(!router_b.has_dataset("hood"));
+    }
+
+    #[test]
+    fn hood_remove_founder_gate_uses_member_row_resolver_without_clan() {
+        use ed25519_dalek::Signer as _;
+        let now = now_epoch();
+        let (router_a, _router_b, fa, _ma, hb, _mb, hood_a, _hood_b) = purge_found_and_join(now);
+        // Clan-config JSON has not landed on this copy (replication
+        // stage): active member rows still name the founder. The
+        // remove gate must resolve through the same Store resolver
+        // as admit (CB-8/B1), not clan-config-only.
+        {
+            let s = hood_a.lock().unwrap();
+            s.connection()
+                .execute("DELETE FROM household_config WHERE key = 'clan_config'", [])
+                .unwrap();
+            assert_eq!(s.hood_neighborhood_founder_pubkey(), Some(fa.member_pk));
+        }
+        let at = now + 60;
+        // A non-founder claiming founder authority is refused.
+        let bad_sig = hb
+            .member
+            .sign(&crate::identity::neighborhood_remove_digest(&hb.member_pk, &hb.member_pk, at))
+            .to_bytes();
+        let mut req = bare_request("POST", "/neighborhood/remove");
+        req.body = json!({"neighborhood_founder_pubkey": hex_encode(&hb.member_pk), "household_founder_pubkey": hex_encode(&hb.member_pk), "removed_at": at, "signature": hex_encode(&bad_sig)}).to_string().into_bytes();
+        assert_eq!(router_a.handle(&prefixed(req, "/d/hood")).status, 403);
+        // The neighborhood founder (member-row stage) removes B.
+        let sig = fa
+            .member
+            .sign(&crate::identity::neighborhood_remove_digest(&fa.member_pk, &hb.member_pk, at))
+            .to_bytes();
+        let mut req = bare_request("POST", "/neighborhood/remove");
+        req.body = json!({"neighborhood_founder_pubkey": hex_encode(&fa.member_pk), "household_founder_pubkey": hex_encode(&hb.member_pk), "removed_at": at, "signature": hex_encode(&sig)}).to_string().into_bytes();
+        let resp = router_a.handle(&prefixed(req, "/d/hood"));
+        assert_eq!(resp.status, 200, "remove without clan: {}", String::from_utf8_lossy(&resp.body));
+        let s = hood_a.lock().unwrap();
+        let row = s.neighborhood_member_get(&hb.member_pk).unwrap().expect("member row");
+        assert_eq!(row.status, "removed");
     }
 
     #[test]
