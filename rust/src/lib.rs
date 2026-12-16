@@ -127,6 +127,12 @@ pub struct NodeConfig {
     /// `TINYWEB_DATASETS` entries rejected by
     /// [`parse_datasets`], kept so startup can log each one.
     pub datasets_rejected: Vec<String>,
+    /// Dev bench dir (`TINYWEB_BENCH_DIR`, `--bench-dir`);
+    /// `None` disables bench serving + the dev gate entirely.
+    pub bench_dir: Option<PathBuf>,
+    /// Dev gate key (`TINYWEB_DEV_KEY`, env only — never a flag);
+    /// `None` with a bench dir fails closed.
+    pub dev_key: Option<String>,
 }
 
 impl Default for NodeConfig {
@@ -157,6 +163,8 @@ impl Default for NodeConfig {
             validator_off_datasets: Vec::new(),
             validator_off_rejected: Vec::new(),
             datasets_rejected: Vec::new(),
+            bench_dir: None,
+            dev_key: None,
         }
     }
 }
@@ -491,6 +499,16 @@ pub fn apply_env_overrides(config: &mut NodeConfig) {
         config.validator_off_datasets = valid;
         config.validator_off_rejected = rejected;
     }
+    if let Ok(v) = std::env::var("TINYWEB_BENCH_DIR") {
+        if !v.is_empty() {
+            config.bench_dir = Some(PathBuf::from(v));
+        }
+    }
+    if let Ok(v) = std::env::var("TINYWEB_DEV_KEY") {
+        if !v.is_empty() {
+            config.dev_key = Some(v);
+        }
+    }
     if let Ok(v) = std::env::var("TINYWEB_LOG_LEVEL") {
         if v.eq_ignore_ascii_case("ERROR") {
             config.log_level = "ERROR".to_string();
@@ -522,6 +540,7 @@ fn print_usage(program: &str) {
     println!("  -g, --gossip-port <port> Gossip UDP port (default: 9000)");
     println!("  -p, --api-port <port>    HTTP API port (default: 8000)");
     println!("  -d, --debug              Enable debug logging");
+    println!("  --bench-dir <path>       Serve the dev bench from <path> (or TINYWEB_BENCH_DIR)");
     println!("  -h, --help               Show this help message");
     println!();
     println!("Subcommands:");
@@ -573,6 +592,16 @@ pub fn parse_args(args: &[String], mut config: NodeConfig) -> Result<ParseResult
             "-d" | "--debug" => {
                 config.debug_mode = true;
                 i += 1;
+            }
+            "--bench-dir" => {
+                let Some(value) = args.get(i + 1) else {
+                    return Err(format!("Unknown option: {arg}"));
+                };
+                if value.is_empty() {
+                    return Err("--bench-dir requires a non-empty path".to_string());
+                }
+                config.bench_dir = Some(PathBuf::from(value));
+                i += 2;
             }
             "-h" | "--help" => return Ok(ParseResult::Help),
             _ => return Err(format!("Unknown option: {arg}")),
@@ -1304,10 +1333,12 @@ fn build_dataset_router(
         );
         router = router.with_dataset(extra.name, extra_state);
     }
-    router.with_neighborhood_storage(
-        PathBuf::from("state/datasets"),
-        neighborhood_manifest_path(),
-    )
+    router
+        .with_neighborhood_storage(
+            PathBuf::from("state/datasets"),
+            neighborhood_manifest_path(),
+        )
+        .with_dev_bench(config.bench_dir.clone(), config.dev_key.clone())
 }
 
 /// STUN is optional (calls fall back to TURN/direct): try to start
@@ -1375,6 +1406,21 @@ pub fn run() -> i32 {
     if let Err(e) = config.validate() {
         eprintln!("error: configuration validation failed: {e}");
         return 1;
+    }
+    if let Some(dir) = &config.bench_dir {
+        if let Err(e) = api::validate_dev_bench_dir(dir) {
+            eprintln!("error: {e}");
+            return 1;
+        }
+        println!(
+            "bench: serving {} (gate: {})",
+            dir.display(),
+            if config.dev_key.is_some() {
+                "enabled"
+            } else {
+                "fail-closed (no key)"
+            }
+        );
     }
     println!(
         "dataset \"{}\": structural neighborhood dataset always-on (served under /d/{}/)",
@@ -2083,6 +2129,23 @@ mod tests {
             ParseResult::Help => panic!("unexpected help"),
         };
         assert_eq!(cfg.node_id, "node_01");
+    }
+
+    #[test]
+    fn bench_config_disabled_by_default_and_flag_sets_dir() {
+        let cfg = NodeConfig::default();
+        assert_eq!(cfg.bench_dir, None);
+        assert_eq!(cfg.dev_key, None);
+        let cfg = match parse_args(&args(&["--bench-dir", "state/bench"]), NodeConfig::default())
+            .unwrap()
+        {
+            ParseResult::Run(c) => c,
+            ParseResult::Help => panic!("unexpected help"),
+        };
+        assert_eq!(cfg.bench_dir, Some(PathBuf::from("state/bench")));
+        // No CLI flag supplies the dev key (flags leak via ps/history).
+        assert!(parse_args(&args(&["--dev-key", "x"]), NodeConfig::default()).is_err());
+        assert!(parse_args(&args(&["--bench-dir"]), NodeConfig::default()).is_err());
     }
 
     #[test]

@@ -1907,11 +1907,345 @@ pub struct NeighborhoodStorage {
     pub manifest_path: Option<std::path::PathBuf>,
 }
 
+/// Dev bench layer config (dev-vite-bypass): a directory of
+/// pre-built bench files plus the optional dev gate key.
+/// `None` on the router means the layer is disabled entirely.
+#[derive(Clone, Debug)]
+pub struct BenchConfig {
+    pub dir: std::path::PathBuf,
+    /// `TINYWEB_DEV_KEY`; `None` fails closed for gated traffic.
+    pub dev_key: Option<String>,
+}
+
+/// Refuse a bench dir that cannot serve a bench at all.
+pub fn validate_dev_bench_dir(dir: &std::path::Path) -> Result<(), String> {
+    if !dir.is_dir() {
+        return Err(format!(
+            "bench dir {} is missing or not a directory (TINYWEB_BENCH_DIR)",
+            dir.display()
+        ));
+    }
+    if !dir.join("index.html").is_file() {
+        return Err(format!(
+            "bench dir {} has no index.html (TINYWEB_BENCH_DIR)",
+            dir.display()
+        ));
+    }
+    Ok(())
+}
+
+fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+    let mut diff: u8 = (a.len() != b.len()) as u8;
+    let n = a.len().max(b.len());
+    for i in 0..n {
+        let x = a.get(i).copied().unwrap_or(0);
+        let y = b.get(i).copied().unwrap_or(0);
+        diff |= x ^ y;
+    }
+    diff == 0
+}
+
+/// Percent-decode a URL path (`+` stays literal, unlike query vars).
+fn percent_decode_path(value: &str) -> String {
+    let bytes = value.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            let hex = std::str::from_utf8(&bytes[i + 1..i + 3]).unwrap_or("");
+            match u8::from_str_radix(hex, 16) {
+                Ok(b) => {
+                    out.push(b);
+                    i += 3;
+                }
+                Err(_) => {
+                    out.push(bytes[i]);
+                    i += 1;
+                }
+            }
+        } else {
+            out.push(bytes[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+fn percent_encode_component(value: &str) -> String {
+    let mut out = String::new();
+    for b in value.bytes() {
+        match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'!' | b'~'
+            | b'*' | b'\'' | b'(' | b')' => out.push(b as char),
+            _ => out.push_str(&format!("%{b:02X}")),
+        }
+    }
+    out
+}
+
+/// Strip exactly one `/api` prefix; `/api` alone becomes `/`.
+fn strip_api_prefix(path: &str) -> Option<String> {
+    if path == "/api" {
+        Some("/".to_string())
+    } else {
+        path.strip_prefix("/api/").map(|rest| format!("/{rest}"))
+    }
+}
+
+fn is_blob_path(path: &str) -> bool {
+    if let Some(rest) = path.strip_prefix("/blobs/") {
+        return !rest.is_empty() && !rest.contains('/');
+    }
+    if let Some(rest) = path.strip_prefix("/d/") {
+        if let Some((_name, tail)) = rest.split_once('/') {
+            if let Some(blob) = tail.strip_prefix("blobs/") {
+                return !blob.is_empty() && !blob.contains('/');
+            }
+        }
+    }
+    false
+}
+
+fn is_static_candidate(path: &str) -> bool {
+    path != "/datasets"
+        && path != "/neighborhoods/create"
+        && !path.starts_with("/d/")
+        && matches!(route(path), Route::NotFound)
+}
+
+fn has_twrequest_headers(request: &Request) -> bool {
+    ["x-user-pubkey", "x-signature", "x-timestamp"]
+        .iter()
+        .all(|name| request.header(name).is_some_and(|v| !v.is_empty()))
+}
+
+fn cookie_value(request: &Request, name: &str) -> Option<String> {
+    let header = request.header("cookie")?;
+    for part in header.split(';') {
+        let part = part.trim();
+        if let Some((k, v)) = part.split_once('=') {
+            if k.trim() == name {
+                return Some(url_decode(v.trim()));
+            }
+        }
+    }
+    None
+}
+
+fn dev_gate_unauthorized() -> Response {
+    Response {
+        status: 401,
+        content_type: Some("text/plain; charset=utf-8".to_string()),
+        body: b"Unauthorized: a valid API key is required.".to_vec(),
+        extra_headers: Vec::new(),
+        suppress_body: false,
+    }
+}
+
+fn bench_content_type(path: &std::path::Path) -> &'static str {
+    match path
+        .extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase()
+        .as_str()
+    {
+        "html" => "text/html; charset=utf-8",
+        "js" | "mjs" => "text/javascript; charset=utf-8",
+        "css" => "text/css; charset=utf-8",
+        "json" => "application/json",
+        "svg" => "image/svg+xml",
+        "png" => "image/png",
+        "jpg" | "jpeg" => "image/jpeg",
+        "ico" => "image/x-icon",
+        "woff2" => "font/woff2",
+        "wasm" => "application/wasm",
+        "map" => "application/json",
+        _ => "application/octet-stream",
+    }
+}
+
+fn bench_cache_control(request_path: &str, is_index: bool) -> &'static str {
+    if is_index {
+        return "no-cache";
+    }
+    let in_assets = request_path.split('/').any(|seg| seg == "assets");
+    let file = request_path.rsplit('/').next().unwrap_or("");
+    // Vite hashed names look like `index-a1b2c3d4.js`.
+    let hashed = file.rsplit_once('-').is_some_and(|(_, tail)| {
+        let stem = tail.split('.').next().unwrap_or("");
+        stem.len() >= 6 && stem.bytes().all(|b| b.is_ascii_alphanumeric())
+    });
+    if in_assets || hashed {
+        "public, max-age=31536000, immutable"
+    } else {
+        "no-cache"
+    }
+}
+
+fn days_from_civil(y: i64, m: u32, d: u32) -> i64 {
+    let y = if m <= 2 { y - 1 } else { y };
+    let era = if y >= 0 { y } else { y - 399 } / 400;
+    let yoe = y - era * 400;
+    let mp = ((m + 9) % 12) as i64;
+    let doy = (153 * mp + 2) / 5 + d as i64 - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    era * 146097 + doe - 719468
+}
+
+fn civil_from_days(z: i64) -> (i64, u32, u32) {
+    let z = z + 719468;
+    let era = if z >= 0 { z } else { z - 146096 } / 146097;
+    let doe = z - era * 146097;
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
+    let y = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = (doy - (153 * mp + 2) / 5 + 1) as u32;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 } as u32;
+    (if m <= 2 { y + 1 } else { y }, m, d)
+}
+
+fn format_http_date(epoch_secs: u64) -> String {
+    const DAYS: [&str; 7] = ["Thu", "Fri", "Sat", "Sun", "Mon", "Tue", "Wed"];
+    const MONTHS: [&str; 12] = [
+        "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+    ];
+    let days = (epoch_secs / 86400) as i64;
+    let secs = epoch_secs % 86400;
+    let (y, m, d) = civil_from_days(days);
+    format!(
+        "{}, {:02} {} {:04} {:02}:{:02}:{:02} GMT",
+        DAYS[(days.rem_euclid(7)) as usize],
+        d,
+        MONTHS[(m - 1) as usize],
+        y,
+        secs / 3600,
+        (secs % 3600) / 60,
+        secs % 60
+    )
+}
+
+fn parse_http_date(value: &str) -> Option<u64> {
+    // IMF-fixdate: `Sun, 06 Nov 1994 08:49:37 GMT`
+    let s = value.trim();
+    let (_, rest) = s.split_once(", ")?;
+    let mut parts = rest.split(' ');
+    let day: u32 = parts.next()?.parse().ok()?;
+    let month_str = parts.next()?;
+    let month = [
+        "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+    ]
+    .iter()
+    .position(|m| *m == month_str)? as u32
+        + 1;
+    let year: i64 = parts.next()?.parse().ok()?;
+    let time = parts.next()?;
+    let mut t = time.split(':');
+    let hh: u64 = t.next()?.parse().ok()?;
+    let mm: u64 = t.next()?.parse().ok()?;
+    let ss: u64 = t.next()?.parse().ok()?;
+    let days = days_from_civil(year, month, day);
+    if days < 0 {
+        return None;
+    }
+    Some(days as u64 * 86400 + hh * 3600 + mm * 60 + ss)
+}
+
+enum BenchServe {
+    Served(Response),
+    Reject,
+    Fallback,
+}
+
+fn bench_serve_file(
+    file_path: &std::path::Path,
+    request_path: &str,
+    is_index: bool,
+    request: &Request,
+) -> BenchServe {
+    let body = match std::fs::read(file_path) {
+        Ok(b) => b,
+        Err(_) => return BenchServe::Reject,
+    };
+    let metadata = std::fs::metadata(file_path).ok();
+    let mtime = metadata
+        .as_ref()
+        .and_then(|m| m.modified().ok())
+        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let etag = format!("\"{mtime}-{}\"", body.len());
+    let cache = bench_cache_control(request_path, is_index);
+    let not_modified = request
+        .header("if-none-match")
+        .is_some_and(|v| v.trim() == etag)
+        || request
+            .header("if-modified-since")
+            .and_then(parse_http_date)
+            .is_some_and(|since| mtime <= since);
+    if not_modified {
+        return BenchServe::Served(Response {
+            status: 304,
+            content_type: None,
+            body: Vec::new(),
+            extra_headers: vec![
+                ("ETag".to_string(), etag),
+                ("Cache-Control".to_string(), cache.to_string()),
+            ],
+            suppress_body: true,
+        });
+    }
+    BenchServe::Served(Response {
+        status: 200,
+        content_type: Some(bench_content_type(file_path).to_string()),
+        body,
+        extra_headers: vec![
+            ("Cache-Control".to_string(), cache.to_string()),
+            ("ETag".to_string(), etag),
+            ("Last-Modified".to_string(), format_http_date(mtime)),
+        ],
+        suppress_body: request.method == "HEAD",
+    })
+}
+
+fn bench_serve(bench_dir: &std::path::Path, request: &Request) -> BenchServe {
+    let decoded = percent_decode_path(&request.path);
+    if decoded.contains('\0') {
+        return BenchServe::Reject;
+    }
+    if decoded == "/" || decoded == "/index.html" {
+        return bench_serve_file(&bench_dir.join("index.html"), &decoded, true, request);
+    }
+    let mut relative = std::path::PathBuf::new();
+    for seg in decoded.split('/').filter(|s| !s.is_empty()) {
+        if seg == ".." || seg == "." || seg.starts_with('.') {
+            return BenchServe::Reject;
+        }
+        relative.push(seg);
+    }
+    let candidate = bench_dir.join(&relative);
+    if candidate.exists() {
+        let (Ok(base), Ok(canon)) = (
+            std::fs::canonicalize(bench_dir),
+            std::fs::canonicalize(&candidate),
+        ) else {
+            return BenchServe::Reject;
+        };
+        if !canon.starts_with(&base) || canon.is_dir() {
+            return BenchServe::Reject;
+        }
+        return bench_serve_file(&canon, &decoded, false, request);
+    }
+    BenchServe::Fallback
+}
+
 #[derive(Clone)]
 pub struct DatasetRouter {
     primary: ApiState,
     extras: Arc<RwLock<Vec<(String, ApiState)>>>,
     neighborhood_storage: NeighborhoodStorage,
+    bench: Option<BenchConfig>,
 }
 
 impl DatasetRouter {
@@ -1920,7 +2254,26 @@ impl DatasetRouter {
             primary,
             extras: Arc::new(RwLock::new(Vec::new())),
             neighborhood_storage: NeighborhoodStorage::default(),
+            bench: None,
         }
+    }
+
+    /// Enable the dev bench layer (static + gate + `/api` strip).
+    /// `bench_dir: None` leaves the layer disabled (the default).
+    pub fn with_dev_bench(
+        mut self,
+        bench_dir: Option<std::path::PathBuf>,
+        dev_key: Option<String>,
+    ) -> Self {
+        self.bench = bench_dir.map(|dir| BenchConfig {
+            dir,
+            dev_key: dev_key.filter(|k| !k.is_empty()),
+        });
+        self
+    }
+
+    pub fn bench_enabled(&self) -> bool {
+        self.bench.is_some()
     }
 
     /// Add one additional dataset served under `/d/<name>/`.
@@ -2055,8 +2408,97 @@ impl DatasetRouter {
         &self.primary
     }
 
-    /// Dispatch one parsed request to the dataset that owns it.
+    /// Dispatch with the dev bench layer (when enabled) in front
+    /// of [`Self::handle_dispatch`]: `/api` strip, dev gate, then
+    /// existing dispatch, then bench static / SPA fallback.
     pub fn handle(&self, request: &Request) -> Response {
+        let Some(bench) = &self.bench else {
+            return self.handle_dispatch(request);
+        };
+        let is_api = strip_api_prefix(&request.path).is_some();
+        let mut effective = request.clone();
+        if let Some(stripped) = strip_api_prefix(&request.path) {
+            effective.path = stripped;
+        }
+        // Global OPTIONS preflight stays first, as in handle_request.
+        if request.method == "OPTIONS" {
+            return self.handle_dispatch(&effective);
+        }
+        let is_static = !is_api
+            && (request.method == "GET" || request.method == "HEAD")
+            && is_static_candidate(&effective.path);
+        let gated = is_api || is_static;
+        if gated {
+            let blob_exempt = is_blob_path(&effective.path)
+                && effective
+                    .query_var("stream_token")
+                    .is_some_and(|v| !v.is_empty());
+            if !blob_exempt {
+                // First-visit bootstrap: GET /?key=<key> (bench root only).
+                if !is_api && request.method == "GET" && effective.path == "/" {
+                    if let (Some(key), Some(given)) =
+                        (&bench.dev_key, effective.query_var("key"))
+                    {
+                        if constant_time_eq(given.as_bytes(), key.as_bytes()) {
+                            return Response {
+                                status: 302,
+                                content_type: None,
+                                body: Vec::new(),
+                                extra_headers: vec![
+                                    ("Location".to_string(), "/".to_string()),
+                                    (
+                                        "Set-Cookie".to_string(),
+                                        format!(
+                                            "tw_dev_key={}; Path=/; HttpOnly; Secure; SameSite=Lax",
+                                            percent_encode_component(key)
+                                        ),
+                                    ),
+                                ],
+                                suppress_body: false,
+                            };
+                        }
+                    }
+                }
+                let key_pass = bench.dev_key.as_ref().is_some_and(|key| {
+                    request
+                        .header("x-api-key")
+                        .is_some_and(|v| constant_time_eq(v.as_bytes(), key.as_bytes()))
+                        || cookie_value(request, "tw_dev_key")
+                            .is_some_and(|v| constant_time_eq(v.as_bytes(), key.as_bytes()))
+                });
+                let twrequest_pass = is_api && has_twrequest_headers(request);
+                if !key_pass && !twrequest_pass {
+                    return dev_gate_unauthorized();
+                }
+            }
+        }
+        if is_static {
+            // API/dataset dispatch wins over static fallback.
+            let dispatched = self.handle_dispatch(&effective);
+            if dispatched.status != 404 {
+                return dispatched;
+            }
+            return match bench_serve(&bench.dir, &effective) {
+                BenchServe::Served(resp) => resp,
+                BenchServe::Reject => dispatched,
+                BenchServe::Fallback => {
+                    match bench_serve_file(
+                        &bench.dir.join("index.html"),
+                        "/index.html",
+                        true,
+                        &effective,
+                    ) {
+                        BenchServe::Served(resp) => resp,
+                        _ => dispatched,
+                    }
+                }
+            };
+        }
+        self.handle_dispatch(&effective)
+    }
+
+    /// Dispatch one parsed request to the dataset that owns it.
+    fn handle_dispatch(&self, request: &Request) -> Response {
         // Node-level listing; non-GET falls through to the
         // primary dataset's normal routing below.
         if request.method == "GET" && request.path == "/datasets" {
@@ -16254,6 +16696,350 @@ mod tests {
                 max_payload_bytes: 1024 * 1024,
             },
         )
+    }
+
+    // -- dev bench layer (dev-vite-bypass) -----------------------
+
+    fn bench_dir_fixture() -> std::path::PathBuf {
+        use std::sync::atomic::{AtomicU32, Ordering as AtomicOrdering};
+        static COUNTER: AtomicU32 = AtomicU32::new(0);
+        let n = COUNTER.fetch_add(1, AtomicOrdering::SeqCst);
+        let dir = std::env::temp_dir().join(format!(
+            "tinyweb-bench-test-{}-{n}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("assets")).unwrap();
+        std::fs::write(dir.join("index.html"), b"<html>bench</html>").unwrap();
+        std::fs::write(dir.join("assets/app-a1b2c3d4.js"), b"console.log(1)").unwrap();
+        std::fs::write(dir.join("style.css"), b"body{}").unwrap();
+        std::fs::write(dir.join(".secret"), b"nope").unwrap();
+        dir
+    }
+
+    fn bench_router(key: Option<&str>) -> (DatasetRouter, std::path::PathBuf) {
+        let dir = bench_dir_fixture();
+        let router = DatasetRouter::new(empty_state()).with_dev_bench(
+            Some(dir.clone()),
+            key.map(|k| k.to_string()),
+        );
+        (router, dir)
+    }
+
+    fn req_with(
+        method: &str,
+        path: &str,
+        query: &str,
+        headers: &[(&str, &str)],
+    ) -> Request {
+        Request {
+            method: method.to_string(),
+            path: path.to_string(),
+            query: query.to_string(),
+            headers: headers
+                .iter()
+                .map(|(k, v)| (k.to_string(), v.to_string()))
+                .collect(),
+            body: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn bench_strip_api_prefix_table() {
+        assert_eq!(strip_api_prefix("/api").as_deref(), Some("/"));
+        assert_eq!(strip_api_prefix("/api/health").as_deref(), Some("/health"));
+        assert_eq!(
+            strip_api_prefix("/api/d/hood/health").as_deref(),
+            Some("/d/hood/health")
+        );
+        assert_eq!(
+            strip_api_prefix("/api/api/health").as_deref(),
+            Some("/api/health")
+        );
+        assert_eq!(strip_api_prefix("/health"), None);
+        assert_eq!(strip_api_prefix("/apix"), None);
+    }
+
+    #[test]
+    fn bench_gate_matrix() {
+        let (router, _dir) = bench_router(Some("test-dev-key"));
+        // No key: static and unsigned /api both 401 with Vite wording.
+        let resp = router.handle(&bare_request("GET", "/"));
+        assert_eq!(resp.status, 401);
+        assert_eq!(
+            String::from_utf8_lossy(&resp.body),
+            "Unauthorized: a valid API key is required."
+        );
+        assert_eq!(router.handle(&bare_request("GET", "/api/health")).status, 401);
+        // Wrong key everywhere: 401, no cookie set.
+        let resp = router.handle(&req_with("GET", "/", "key=wrong", &[]));
+        assert_eq!(resp.status, 401);
+        assert!(resp.extra_headers.iter().all(|(k, _)| k != "Set-Cookie"));
+        assert_eq!(
+            router.handle(&req_with("GET", "/", "", &[("x-api-key", "wrong")])).status,
+            401
+        );
+        assert_eq!(
+            router
+                .handle(&req_with("GET", "/", "", &[("cookie", "tw_dev_key=wrong")]))
+                .status,
+            401
+        );
+        // Header and cookie each pass; static index served no-cache.
+        let resp = router.handle(&req_with("GET", "/", "", &[("x-api-key", "test-dev-key")]));
+        assert_eq!(resp.status, 200);
+        assert_eq!(resp.body, b"<html>bench</html>");
+        assert!(resp
+            .extra_headers
+            .iter()
+            .any(|(k, v)| k == "Cache-Control" && v == "no-cache"));
+        let resp = router.handle(&req_with(
+            "GET",
+            "/",
+            "",
+            &[("cookie", "other=1; tw_dev_key=test-dev-key")],
+        ));
+        assert_eq!(resp.status, 200);
+        // Bootstrap: correct key -> 302 + exact cookie attributes.
+        let resp = router.handle(&req_with("GET", "/", "key=test-dev-key", &[]));
+        assert_eq!(resp.status, 302);
+        assert!(resp.extra_headers.iter().any(|(k, v)| k == "Location" && v == "/"));
+        assert!(resp.extra_headers.iter().any(|(k, v)| k == "Set-Cookie"
+            && v == "tw_dev_key=test-dev-key; Path=/; HttpOnly; Secure; SameSite=Lax"));
+        // Root node traffic is not gated.
+        assert_eq!(router.handle(&bare_request("GET", "/health")).status, 200);
+        // OPTIONS preflight is answered before the gate.
+        let resp = router.handle(&bare_request("OPTIONS", "/api/health"));
+        assert_eq!(resp.status, 200);
+        // stream_token on a non-blob path is no exemption.
+        assert_eq!(
+            router
+                .handle(&req_with("GET", "/api/messages/recent", "stream_token=x", &[]))
+                .status,
+            401
+        );
+        // Blob path with a token present passes the gate (node then
+        // 401s the unknown token itself); without a token, gate 401.
+        let resp = router.handle(&req_with(
+            "GET",
+            "/api/blobs/nope",
+            "stream_token=abc",
+            &[],
+        ));
+        assert_ne!(
+            String::from_utf8_lossy(&resp.body),
+            "Unauthorized: a valid API key is required."
+        );
+        assert_eq!(
+            router.handle(&bare_request("GET", "/api/blobs/nope")).status,
+            401
+        );
+    }
+
+    #[test]
+    fn bench_gate_fail_closed_without_key() {
+        let (router, _dir) = bench_router(None);
+        assert_eq!(router.handle(&bare_request("GET", "/")).status, 401);
+        assert_eq!(router.handle(&bare_request("GET", "/api/health")).status, 401);
+        assert_eq!(
+            router
+                .handle(&req_with("GET", "/", "key=anything", &[]))
+                .status,
+            401
+        );
+        // Root traffic still works fail-closed.
+        assert_eq!(router.handle(&bare_request("GET", "/health")).status, 200);
+    }
+
+    #[test]
+    fn bench_twrequest_header_pass() {
+        let (router, _dir) = bench_router(Some("test-dev-key"));
+        let req = req_with(
+            "GET",
+            "/api/health",
+            "",
+            &[
+                ("x-user-pubkey", "aa"),
+                ("x-signature", "bb"),
+                ("x-timestamp", "1"),
+            ],
+        );
+        // Presence passes the gate; dispatch answers /health.
+        assert_eq!(router.handle(&req).status, 200);
+        // Missing one header: gate 401.
+        let req = req_with(
+            "GET",
+            "/api/health",
+            "",
+            &[("x-user-pubkey", "aa"), ("x-signature", "bb")],
+        );
+        assert_eq!(router.handle(&req).status, 401);
+    }
+
+    #[test]
+    fn bench_static_serving_and_guards() {
+        let (router, _dir) = bench_router(Some("test-dev-key"));
+        let auth = [("x-api-key", "test-dev-key")];
+        // Hashed asset: immutable caching + JS content type.
+        let resp = router.handle(&req_with("GET", "/assets/app-a1b2c3d4.js", "", &auth));
+        assert_eq!(resp.status, 200);
+        assert_eq!(resp.body, b"console.log(1)");
+        assert_eq!(
+            resp.content_type.as_deref(),
+            Some("text/javascript; charset=utf-8")
+        );
+        assert!(resp.extra_headers.iter().any(|(k, v)| k == "Cache-Control"
+            && v == "public, max-age=31536000, immutable"));
+        // SPA fallback serves index.html.
+        let resp = router.handle(&req_with("GET", "/some/spa/route", "", &auth));
+        assert_eq!(resp.status, 200);
+        assert_eq!(resp.body, b"<html>bench</html>");
+        // Traversal, encoded traversal and dotfiles: JSON 404, no bytes.
+        for path in ["/../.secret", "/%2e%2e/.secret", "/.secret", "/assets/../.secret"] {
+            let resp = router.handle(&req_with("GET", path, "", &auth));
+            assert_eq!(resp.status, 404, "{path}");
+            assert_ne!(resp.body, b"nope");
+            assert_eq!(resp.content_type.as_deref(), Some("application/json"));
+        }
+        // HEAD: headers with suppressed body.
+        let resp = router.handle(&req_with("HEAD", "/", "", &auth));
+        assert_eq!(resp.status, 200);
+        assert!(resp.suppress_body);
+        // POST / is never a file write/serve.
+        let resp = router.handle(&req_with("POST", "/", "", &auth));
+        assert!(resp.status == 404 || resp.status == 405);
+        // ETag conditional request -> 304.
+        let first = router.handle(&req_with("GET", "/style.css", "", &auth));
+        let etag = first
+            .extra_headers
+            .iter()
+            .find(|(k, _)| k == "ETag")
+            .map(|(_, v)| v.clone())
+            .unwrap();
+        let resp = router.handle(&req_with(
+            "GET",
+            "/style.css",
+            "",
+            &[("x-api-key", "test-dev-key"), ("if-none-match", &etag)],
+        ));
+        assert_eq!(resp.status, 304);
+        // Content-type / cache mapping units.
+        assert_eq!(
+            bench_content_type(std::path::Path::new("a.css")),
+            "text/css; charset=utf-8"
+        );
+        assert_eq!(bench_cache_control("/index.html", true), "no-cache");
+        assert_eq!(
+            bench_cache_control("/assets/app-a1b2c3d4.js", false),
+            "public, max-age=31536000, immutable"
+        );
+        assert!(constant_time_eq(b"key", b"key"));
+        assert!(!constant_time_eq(b"key", b"kez"));
+        assert!(!constant_time_eq(b"key", b"keylonger"));
+    }
+
+    #[test]
+    fn bench_api_compat_and_disabled_default() {
+        let (router, _dir) = bench_router(Some("test-dev-key"));
+        let auth = [("x-api-key", "test-dev-key")];
+        // /api/health and /health agree.
+        let via_api = router.handle(&req_with("GET", "/api/health", "", &auth));
+        let direct = router.handle(&bare_request("GET", "/health"));
+        assert_eq!(via_api.status, 200);
+        assert_eq!(via_api.body, direct.body);
+        // Unknown /api path: JSON 404, never HTML.
+        let resp = router.handle(&req_with("GET", "/api/definitely-not-a-route", "", &auth));
+        assert_eq!(resp.status, 404);
+        assert_eq!(resp.content_type.as_deref(), Some("application/json"));
+        assert_ne!(resp.body, b"<html>bench</html>");
+        // Disabled by default: /api stays 404 and / stays 404.
+        let plain = DatasetRouter::new(empty_state());
+        assert!(!plain.bench_enabled());
+        assert_eq!(plain.handle(&bare_request("GET", "/api/health")).status, 404);
+        assert_eq!(plain.handle(&bare_request("GET", "/")).status, 404);
+        assert_eq!(plain.handle(&bare_request("GET", "/health")).status, 200);
+    }
+
+    #[test]
+    fn bench_blob_exemption_through_router() {
+        let (state, parent, _child) = blob_state("bench-blob-exempt");
+        let now = now_epoch();
+        let file: Vec<u8> = (0u8..100).collect();
+        let blob_hex = seed_watch_item(&state, &parent, file.clone(), now);
+        let other_hex = hex_encode(&[9u8; 32]);
+        let resp = issue_stream_token(&state, &parent, &blob_hex);
+        assert_eq!(resp.status, 200);
+        let v: serde_json::Value = serde_json::from_slice(&resp.body).unwrap();
+        let token = v["stream_token"].as_str().unwrap().to_string();
+        let dir = bench_dir_fixture();
+        let router =
+            DatasetRouter::new(state).with_dev_bench(Some(dir), Some("test-dev-key".to_string()));
+        // No dev key: /api blob with token serves exact bytes.
+        let got = router.handle(&req_with(
+            "GET",
+            &format!("/api/blobs/{blob_hex}"),
+            &format!("stream_token={token}"),
+            &[],
+        ));
+        assert_eq!(got.status, 200, "{}", String::from_utf8_lossy(&got.body));
+        assert_eq!(got.body, file);
+        // Range through the exemption.
+        let mut range_req = req_with(
+            "GET",
+            &format!("/api/blobs/{blob_hex}"),
+            &format!("stream_token={token}"),
+            &[],
+        );
+        range_req.headers.insert("range".to_string(), "bytes=0-9".to_string());
+        let ranged = router.handle(&range_req);
+        assert_eq!(ranged.status, 206);
+        assert_eq!(ranged.body, file[0..10].to_vec());
+        assert!(ranged
+            .extra_headers
+            .iter()
+            .any(|(k, v)| k == "Content-Range" && v == "bytes 0-9/100"));
+        // HEAD through the exemption.
+        let head = router.handle(&req_with(
+            "HEAD",
+            &format!("/api/blobs/{blob_hex}"),
+            &format!("stream_token={token}"),
+            &[],
+        ));
+        assert_eq!(head.status, 200);
+        assert!(head.suppress_body);
+        // Root form works too.
+        let root = router.handle(&req_with(
+            "GET",
+            &format!("/blobs/{blob_hex}"),
+            &format!("stream_token={token}"),
+            &[],
+        ));
+        assert_eq!(root.status, 200);
+        assert_eq!(root.body, file);
+        // Token minted for one blob does not authorize another.
+        let wrong = router.handle(&req_with(
+            "GET",
+            &format!("/api/blobs/{other_hex}"),
+            &format!("stream_token={token}"),
+            &[],
+        ));
+        assert_eq!(wrong.status, 401);
+        assert_ne!(
+            String::from_utf8_lossy(&wrong.body),
+            "Unauthorized: a valid API key is required."
+        );
+    }
+
+    #[test]
+    fn bench_api_dataset_prefix() {
+        let (_router, founder_a, founder_b) = two_dataset_router();
+        let dir = bench_dir_fixture();
+        let router = _router.with_dev_bench(Some(dir), Some("test-dev-key".to_string()));
+        // Signed call signed over the stripped dataset path, sent
+        // via /api/d/b/... with no dev key (TWREQUEST pass).
+        let req = prefixed(signed_users(&founder_b), "/api/d/b");
+        assert_eq!(router.handle(&req).status, 200);
+        let _ = founder_a;
     }
 
     /// The founding household at the store level (what the
