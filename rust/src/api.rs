@@ -16756,6 +16756,76 @@ mod tests {
     }
 
     #[test]
+    fn bench_blob_exemption_through_router() {
+        let (state, parent, _child) = blob_state("bench-blob-exempt");
+        let now = now_epoch();
+        let file: Vec<u8> = (0u8..100).collect();
+        let blob_hex = seed_watch_item(&state, &parent, file.clone(), now);
+        let other_hex = hex_encode(&[9u8; 32]);
+        let resp = issue_stream_token(&state, &parent, &blob_hex);
+        assert_eq!(resp.status, 200);
+        let v: serde_json::Value = serde_json::from_slice(&resp.body).unwrap();
+        let token = v["stream_token"].as_str().unwrap().to_string();
+        let dir = bench_dir_fixture();
+        let router =
+            DatasetRouter::new(state).with_dev_bench(Some(dir), Some("test-dev-key".to_string()));
+        // No dev key: /api blob with token serves exact bytes.
+        let got = router.handle(&req_with(
+            "GET",
+            &format!("/api/blobs/{blob_hex}"),
+            &format!("stream_token={token}"),
+            &[],
+        ));
+        assert_eq!(got.status, 200, "{}", String::from_utf8_lossy(&got.body));
+        assert_eq!(got.body, file);
+        // Range through the exemption.
+        let mut range_req = req_with(
+            "GET",
+            &format!("/api/blobs/{blob_hex}"),
+            &format!("stream_token={token}"),
+            &[],
+        );
+        range_req.headers.insert("range".to_string(), "bytes=0-9".to_string());
+        let ranged = router.handle(&range_req);
+        assert_eq!(ranged.status, 206);
+        assert_eq!(ranged.body, file[0..10].to_vec());
+        assert!(ranged
+            .extra_headers
+            .iter()
+            .any(|(k, v)| k == "Content-Range" && v == "bytes 0-9/100"));
+        // HEAD through the exemption.
+        let head = router.handle(&req_with(
+            "HEAD",
+            &format!("/api/blobs/{blob_hex}"),
+            &format!("stream_token={token}"),
+            &[],
+        ));
+        assert_eq!(head.status, 200);
+        assert!(head.suppress_body);
+        // Root form works too.
+        let root = router.handle(&req_with(
+            "GET",
+            &format!("/blobs/{blob_hex}"),
+            &format!("stream_token={token}"),
+            &[],
+        ));
+        assert_eq!(root.status, 200);
+        assert_eq!(root.body, file);
+        // Token minted for one blob does not authorize another.
+        let wrong = router.handle(&req_with(
+            "GET",
+            &format!("/api/blobs/{other_hex}"),
+            &format!("stream_token={token}"),
+            &[],
+        ));
+        assert_eq!(wrong.status, 401);
+        assert_ne!(
+            String::from_utf8_lossy(&wrong.body),
+            "Unauthorized: a valid API key is required."
+        );
+    }
+
+    #[test]
     fn bench_api_dataset_prefix() {
         let (_router, founder_a, founder_b) = two_dataset_router();
         let dir = bench_dir_fixture();
