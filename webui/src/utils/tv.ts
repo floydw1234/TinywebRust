@@ -93,6 +93,22 @@ function u64le(v: number): Uint8Array {
   return b
 }
 
+function f64le(v: number): Uint8Array {
+  const b = new Uint8Array(8)
+  new DataView(b.buffer).setFloat64(0, v, true)
+  return b
+}
+
+export const TV_PLAYBACK_RATE_MIN = 0.25
+export const TV_PLAYBACK_RATE_MAX = 4
+export const TV_PLAYBACK_RATE_DEFAULT = 1
+
+/** Proto default 0 means 1.0×. */
+export function tvPlaybackRateEffective(rate: number | undefined): number {
+  if (rate === undefined || rate === 0) return TV_PLAYBACK_RATE_DEFAULT
+  return rate
+}
+
 function digestOf(parts: Uint8Array[]): Uint8Array {
   const total = parts.reduce((n, p) => n + p.length, 0)
   const combined = new Uint8Array(total)
@@ -148,6 +164,7 @@ export function tvStateDigest(s: TvStateData): Uint8Array {
   parts.push(u64le(s.updatedAt))
   parts.push(s.actorMemberPubkey)
   parts.push(s.actorDevicePubkey)
+  parts.push(f64le(tvPlaybackRateEffective(s.playbackRate)))
   return digestOf(parts)
 }
 
@@ -226,10 +243,17 @@ export async function buildTvStateEnvelope(args: {
   remoteDevicePubkey?: Uint8Array
   stampedAt?: number
   updatedAt?: number
+  playbackRate?: number
 }): Promise<Uint8Array> {
   await sodium.ready
   const keys = await enrolledKeys()
   const updatedAt = stampOrNext(args.updatedAt)
+  const playbackRate = tvPlaybackRateEffective(args.playbackRate)
+  if (playbackRate < TV_PLAYBACK_RATE_MIN || playbackRate > TV_PLAYBACK_RATE_MAX) {
+    throw new Error(
+      `playback_rate must be between ${TV_PLAYBACK_RATE_MIN} and ${TV_PLAYBACK_RATE_MAX}`,
+    )
+  }
   const record: TvStateData = {
     itemId: args.status === 'off' ? new Uint8Array(0) : args.itemId,
     status: args.status,
@@ -242,6 +266,7 @@ export async function buildTvStateEnvelope(args: {
     actorMemberPubkey: keys.memberPubkey,
     actorDevicePubkey: keys.devicePubkey,
     signature: new Uint8Array(0),
+    playbackRate,
   }
   record.signature = sodium.crypto_sign_detached(tvStateDigest(record), keys.deviceSecret)
   const payload = serializeTvState(record)
@@ -300,7 +325,9 @@ export function livePositionSeconds(tv: {
   status: string
   position_seconds: number
   stamped_at: number
+  playback_rate?: number
 }, nowSeconds: number): number {
   if (tv.status !== 'playing') return tv.position_seconds
-  return tv.position_seconds + Math.max(0, nowSeconds - tv.stamped_at)
+  const rate = tvPlaybackRateEffective(tv.playback_rate)
+  return tv.position_seconds + Math.max(0, nowSeconds - tv.stamped_at) * rate
 }

@@ -864,11 +864,12 @@ pub struct MissedNoteRecord {
 /// version of the living-room TV state (Watch Together).
 /// Derived from `CONTENT_TV_STATE` envelopes; only the
 /// newest version is ever held (single row).
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct TvStateRecord {
     pub item_id: Vec<u8>,
     pub status: String,
     pub position_seconds: u64,
+    pub playback_rate: f64,
     pub stamped_at: u64,
     pub remote_member_pubkey: Vec<u8>,
     pub remote_device_pubkey: Vec<u8>,
@@ -1934,7 +1935,8 @@ const CREATE_WATCH_PROGRESS_META: &str = "CREATE TABLE IF NOT EXISTS watch_progr
 const CREATE_CALL_SIGNALS: &str = "CREATE TABLE IF NOT EXISTS call_signals ( id INTEGER PRIMARY KEY AUTOINCREMENT, call_id BLOB NOT NULL, kind TEXT NOT NULL DEFAULT '', from_member_pubkey BLOB NOT NULL, from_device_pubkey BLOB NOT NULL, to_member_pubkey BLOB NOT NULL, to_device_pubkey BLOB NOT NULL, media_fingerprint TEXT NOT NULL DEFAULT '', payload TEXT NOT NULL DEFAULT '', created_at INTEGER NOT NULL DEFAULT 0, envelope_digest BLOB NOT NULL, payload_bytes BLOB NOT NULL);";
 const CREATE_CALL_SIGNALS_META: &str = "CREATE TABLE IF NOT EXISTS call_signals_meta ( key TEXT PRIMARY KEY, value INTEGER NOT NULL);";
 const CREATE_IDX_CALL_SIGNALS_TO: &str = "CREATE INDEX IF NOT EXISTS idx_call_signals_to ON call_signals(to_device_pubkey, created_at);";
-const CREATE_TV_STATE: &str = "CREATE TABLE IF NOT EXISTS tv_state ( id INTEGER PRIMARY KEY CHECK (id = 1), item_id BLOB, status TEXT NOT NULL DEFAULT 'off', position_seconds INTEGER NOT NULL DEFAULT 0, stamped_at INTEGER NOT NULL DEFAULT 0, remote_member_pubkey BLOB, remote_device_pubkey BLOB, session_id BLOB, updated_at INTEGER NOT NULL DEFAULT 0, actor_member_pubkey BLOB, actor_device_pubkey BLOB, envelope_digest BLOB NOT NULL, payload BLOB NOT NULL);";
+const CREATE_TV_STATE: &str = "CREATE TABLE IF NOT EXISTS tv_state ( id INTEGER PRIMARY KEY CHECK (id = 1), item_id BLOB, status TEXT NOT NULL DEFAULT 'off', position_seconds INTEGER NOT NULL DEFAULT 0, playback_rate REAL NOT NULL DEFAULT 1.0, stamped_at INTEGER NOT NULL DEFAULT 0, remote_member_pubkey BLOB, remote_device_pubkey BLOB, session_id BLOB, updated_at INTEGER NOT NULL DEFAULT 0, actor_member_pubkey BLOB, actor_device_pubkey BLOB, envelope_digest BLOB NOT NULL, payload BLOB NOT NULL);";
+const ADD_TV_STATE_PLAYBACK_RATE: &str = "ALTER TABLE tv_state ADD COLUMN playback_rate REAL NOT NULL DEFAULT 1.0;";
 const CREATE_TV_STATE_META: &str = "CREATE TABLE IF NOT EXISTS tv_state_meta ( key TEXT PRIMARY KEY, value INTEGER NOT NULL);";
 const CREATE_COUCH_SEATS: &str = "CREATE TABLE IF NOT EXISTS couch_seats ( actor_member_pubkey BLOB NOT NULL, session_id BLOB NOT NULL, seated INTEGER NOT NULL DEFAULT 0, updated_at INTEGER NOT NULL DEFAULT 0, actor_device_pubkey BLOB NOT NULL, envelope_digest BLOB NOT NULL, payload BLOB NOT NULL, PRIMARY KEY (actor_member_pubkey, session_id));";
 const CREATE_COUCH_SEATS_META: &str = "CREATE TABLE IF NOT EXISTS couch_seats_meta ( key TEXT PRIMARY KEY, value INTEGER NOT NULL);";
@@ -11502,6 +11504,11 @@ impl Store {
 
     pub fn tv_init(&self) -> Result<()> {
         self.conn.execute_batch(CREATE_TV_STATE)?;
+        match self.conn.execute_batch(ADD_TV_STATE_PLAYBACK_RATE) {
+            Ok(()) => {}
+            Err(e) if e.to_string().contains("duplicate column name") => {}
+            Err(e) => return Err(e.into()),
+        }
         self.conn.execute_batch(CREATE_TV_STATE_META)?;
         self.conn.execute_batch(CREATE_COUCH_SEATS)?;
         self.conn.execute_batch(CREATE_COUCH_SEATS_META)?;
@@ -11545,15 +11552,15 @@ impl Store {
             }
         }
         self.conn.execute(
-            "INSERT INTO tv_state (id, item_id, status, position_seconds, stamped_at, remote_member_pubkey, remote_device_pubkey, session_id, updated_at, actor_member_pubkey, actor_device_pubkey, envelope_digest, payload) VALUES (1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(id) DO UPDATE SET item_id=excluded.item_id, status=excluded.status, position_seconds=excluded.position_seconds, stamped_at=excluded.stamped_at, remote_member_pubkey=excluded.remote_member_pubkey, remote_device_pubkey=excluded.remote_device_pubkey, session_id=excluded.session_id, updated_at=excluded.updated_at, actor_member_pubkey=excluded.actor_member_pubkey, actor_device_pubkey=excluded.actor_device_pubkey, envelope_digest=excluded.envelope_digest, payload=excluded.payload",
-            params![&record.item_id[..], record.status, record.position_seconds as i64, record.stamped_at as i64, &record.remote_member_pubkey[..], &record.remote_device_pubkey[..], &record.session_id[..], record.updated_at as i64, &record.actor_member_pubkey[..], &record.actor_device_pubkey[..], &envelope_digest[..], record.encode_to_vec()],
+            "INSERT INTO tv_state (id, item_id, status, position_seconds, playback_rate, stamped_at, remote_member_pubkey, remote_device_pubkey, session_id, updated_at, actor_member_pubkey, actor_device_pubkey, envelope_digest, payload) VALUES (1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(id) DO UPDATE SET item_id=excluded.item_id, status=excluded.status, position_seconds=excluded.position_seconds, playback_rate=excluded.playback_rate, stamped_at=excluded.stamped_at, remote_member_pubkey=excluded.remote_member_pubkey, remote_device_pubkey=excluded.remote_device_pubkey, session_id=excluded.session_id, updated_at=excluded.updated_at, actor_member_pubkey=excluded.actor_member_pubkey, actor_device_pubkey=excluded.actor_device_pubkey, envelope_digest=excluded.envelope_digest, payload=excluded.payload",
+            params![&record.item_id[..], record.status, record.position_seconds as i64, crate::tv::tv_playback_rate_effective(record.playback_rate), record.stamped_at as i64, &record.remote_member_pubkey[..], &record.remote_device_pubkey[..], &record.session_id[..], record.updated_at as i64, &record.actor_member_pubkey[..], &record.actor_device_pubkey[..], &envelope_digest[..], record.encode_to_vec()],
         )?;
         Ok(true)
     }
 
     fn tv_state_row(&self) -> Result<Option<TvStateRecord>> {
         self.tv_init()?;
-        let mut stmt = self.conn.prepare("SELECT item_id, status, position_seconds, stamped_at, remote_member_pubkey, remote_device_pubkey, session_id, updated_at, actor_member_pubkey, actor_device_pubkey, envelope_digest, payload FROM tv_state WHERE id = 1")?;
+        let mut stmt = self.conn.prepare("SELECT item_id, status, position_seconds, playback_rate, stamped_at, remote_member_pubkey, remote_device_pubkey, session_id, updated_at, actor_member_pubkey, actor_device_pubkey, envelope_digest, payload FROM tv_state WHERE id = 1")?;
         let mut rows = stmt.query(params![])?;
         match rows.next()? { Some(row) => Ok(Some(tv_state_from_row(row)?)), None => Ok(None) }
     }
@@ -12600,19 +12607,21 @@ fn call_signal_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<CallSignalR
 }
 
 fn tv_state_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<TvStateRecord> {
-    let digest_blob: Vec<u8> = row.get(10)?;
+    let digest_blob: Vec<u8> = row.get(11)?;
     let mut envelope_digest = [0u8; GOSSIP_SEEN_DIGEST_SIZE];
     if digest_blob.len() == GOSSIP_SEEN_DIGEST_SIZE { envelope_digest.copy_from_slice(&digest_blob); }
     Ok(TvStateRecord {
         item_id: row.get::<_, Option<Vec<u8>>>(0)?.unwrap_or_default(), status: row.get(1)?,
-        position_seconds: row.get::<_, i64>(2)? as u64, stamped_at: row.get::<_, i64>(3)? as u64,
-        remote_member_pubkey: row.get::<_, Option<Vec<u8>>>(4)?.unwrap_or_default(),
-        remote_device_pubkey: row.get::<_, Option<Vec<u8>>>(5)?.unwrap_or_default(),
-        session_id: row.get::<_, Option<Vec<u8>>>(6)?.unwrap_or_default(),
-        updated_at: row.get::<_, i64>(7)? as u64,
-        actor_member_pubkey: row.get::<_, Option<Vec<u8>>>(8)?.unwrap_or_default(),
-        actor_device_pubkey: row.get::<_, Option<Vec<u8>>>(9)?.unwrap_or_default(),
-        envelope_digest, payload: row.get(11)?,
+        position_seconds: row.get::<_, i64>(2)? as u64,
+        playback_rate: crate::tv::tv_playback_rate_effective(row.get::<_, f64>(3)?),
+        stamped_at: row.get::<_, i64>(4)? as u64,
+        remote_member_pubkey: row.get::<_, Option<Vec<u8>>>(5)?.unwrap_or_default(),
+        remote_device_pubkey: row.get::<_, Option<Vec<u8>>>(6)?.unwrap_or_default(),
+        session_id: row.get::<_, Option<Vec<u8>>>(7)?.unwrap_or_default(),
+        updated_at: row.get::<_, i64>(8)? as u64,
+        actor_member_pubkey: row.get::<_, Option<Vec<u8>>>(9)?.unwrap_or_default(),
+        actor_device_pubkey: row.get::<_, Option<Vec<u8>>>(10)?.unwrap_or_default(),
+        envelope_digest, payload: row.get(12)?,
     })
 }
 

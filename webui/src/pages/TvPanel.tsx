@@ -13,6 +13,7 @@ import {
   type WatchItem,
 } from '../api'
 import { fromHex, shortHex, toHex } from '../utils/hex'
+import { PLAYBACK_RATES } from '../utils/player'
 import {
   buildCouchChatEnvelope,
   buildCouchSeatEnvelope,
@@ -20,6 +21,7 @@ import {
   livePositionSeconds,
   noteStampSeen,
   ownTvIdentity,
+  tvPlaybackRateEffective,
 } from '../utils/tv'
 
 interface Props {
@@ -163,20 +165,31 @@ export default function TvPanel({ identity, items }: Props) {
     })
   }
 
+  const currentRate = tv ? tvPlaybackRateEffective(tv.playback_rate) : 1
+
+  const publishTv = (cur: TvStateRow, overrides: { status?: 'playing' | 'paused' | 'off'; playbackRate?: number }) =>
+    buildTvStateEnvelope({
+      itemId: fromHex(cur.item_id),
+      status: overrides.status ?? (cur.status as 'playing' | 'paused'),
+      positionSeconds: livePositionSeconds(cur, Math.floor(Date.now() / 1000)),
+      sessionId: fromHex(cur.session_id),
+      remoteMemberPubkey: fromHex(cur.remote_member_pubkey),
+      remoteDevicePubkey: fromHex(cur.remote_device_pubkey),
+      playbackRate: overrides.playbackRate ?? tvPlaybackRateEffective(cur.playback_rate),
+    })
+
   const togglePlay = () => {
     const cur = tvRef.current
     if (!cur || cur.status === 'off') return
     const next = cur.status === 'playing' ? 'paused' : 'playing'
-    void act(next === 'paused' ? 'Pause TV' : 'Play TV', () =>
-      buildTvStateEnvelope({
-        itemId: fromHex(cur.item_id),
-        status: next,
-        positionSeconds: livePositionSeconds(cur, Math.floor(Date.now() / 1000)),
-        sessionId: fromHex(cur.session_id),
-        remoteMemberPubkey: fromHex(cur.remote_member_pubkey),
-        remoteDevicePubkey: fromHex(cur.remote_device_pubkey),
-      }),
-    )
+    void act(next === 'paused' ? 'Pause TV' : 'Play TV', () => publishTv(cur, { status: next }))
+  }
+
+  const setPlaybackRate = (rate: number) => {
+    const cur = tvRef.current
+    if (!cur || cur.status === 'off') return
+    if (tvPlaybackRateEffective(cur.playback_rate) === rate) return
+    void act(`Set playback ${rate}×`, () => publishTv(cur, { playbackRate: rate }))
   }
 
   const turnOff = () => {
@@ -242,7 +255,7 @@ export default function TvPanel({ identity, items }: Props) {
         <>
           <p className="status-line">
             <strong>{item?.title || shortHex(tv.item_id)}</strong> · {tv.status} · {clock(live)}
-            {tv.status === 'playing' ? ' (live)' : ''}
+            {tv.status === 'playing' ? ` (live, ${currentRate}×)` : ''}
           </p>
           <p className="status-line">
             Remote: {nameOf(tv.remote_member_pubkey)}
@@ -259,6 +272,22 @@ export default function TvPanel({ identity, items }: Props) {
               <button disabled={busy} onClick={togglePlay}>
                 {tv.status === 'playing' ? 'Pause' : 'Play'}
               </button>
+            )}
+            {isHolder && (
+              <label className="row" style={{ gap: 4, alignItems: 'center' }}>
+                Speed
+                <select
+                  value={currentRate}
+                  disabled={busy}
+                  onChange={(e) => setPlaybackRate(Number(e.target.value))}
+                >
+                  {PLAYBACK_RATES.map((rate) => (
+                    <option key={rate} value={rate}>
+                      {rate}×
+                    </option>
+                  ))}
+                </select>
+              </label>
             )}
             {isHolder && (
               <button className="secondary" disabled={busy} onClick={turnOff}>

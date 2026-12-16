@@ -9275,6 +9275,7 @@ fn handle_watch_tv(state: &ApiState, request: &Request) -> Response {
             "item_id": hex_encode(&s.item_id),
             "status": s.status,
             "position_seconds": s.position_seconds,
+            "playback_rate": crate::tv::tv_playback_rate_effective(s.playback_rate),
             "stamped_at": s.stamped_at,
             "remote_member_pubkey": hex_encode(&s.remote_member_pubkey),
             "remote_device_pubkey": hex_encode(&s.remote_device_pubkey),
@@ -9287,6 +9288,7 @@ fn handle_watch_tv(state: &ApiState, request: &Request) -> Response {
             "item_id": "",
             "status": "off",
             "position_seconds": 0,
+            "playback_rate": crate::tv::TV_PLAYBACK_RATE_DEFAULT,
             "stamped_at": 0,
             "remote_member_pubkey": "",
             "remote_device_pubkey": "",
@@ -26297,6 +26299,7 @@ mod tests {
         assert_eq!(status, 200);
         assert_eq!(v["status"], "off");
         assert_eq!(v["item_id"], "");
+        assert_eq!(v["playback_rate"], 1.0);
         assert_eq!(handle_request(&state, &bare_request("GET", "/watch/tv")).status, 401);
 
         let mk_tv = |status: &str, pos: u64, remote: &GroupTestMember, at: u64| crate::proto::TvState {
@@ -26305,6 +26308,7 @@ mod tests {
             remote_member_pubkey: remote.member_pk.to_vec(), remote_device_pubkey: remote.device_pk.to_vec(),
             session_id: vec![1u8; 16], updated_at: at,
             actor_member_pubkey: Vec::new(), actor_device_pubkey: Vec::new(), signature: Vec::new(),
+            playback_rate: 0.0,
         };
         // Turn-on by child (non-holder while off) -> child holds remote.
         let env = crate::tv::build_tv_state_envelope(&child.ks, "phone", &mk_tv("playing", 0, &child, base)).unwrap();
@@ -26314,6 +26318,7 @@ mod tests {
         assert_eq!(v["item_id"], hex_encode(&[7u8; 16]));
         assert_eq!(v["remote_member_pubkey"], hex_encode(&child.member_pk));
         assert_eq!(v["session_id"], hex_encode(&[1u8; 16]));
+        assert_eq!(v["playback_rate"], 1.0);
         // Non-holder non-parent control rejected.
         let env = crate::tv::build_tv_state_envelope(&carol.ks, "phone", &mk_tv("paused", 5, &carol, base + 1)).unwrap();
         assert_eq!(submit_content(&state, &carol, &env).status, 403);
