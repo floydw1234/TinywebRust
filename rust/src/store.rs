@@ -4690,6 +4690,38 @@ impl Store {
         run.unwrap_or(None)
     }
 
+    /// Household founder for `member` on this hood dataset, from
+    /// the membership graph (`neighborhood_members` and verified
+    /// family rosters). Returns `None` when the member belongs to
+    /// no `active` household here.
+    pub fn hood_household_founder_for_member(
+        &self,
+        member: &[u8; PUBKEY_SIZE],
+    ) -> Option<[u8; PUBKEY_SIZE]> {
+        let members = self.neighborhood_members_list().ok()?;
+        for row in &members {
+            if row.status != "active" {
+                continue;
+            }
+            if row.household_founder_pubkey == *member {
+                return Some(*member);
+            }
+        }
+        for roster in self.neighborhood_family_rosters_list().ok()? {
+            if !roster.member_pubkeys.contains(member) {
+                continue;
+            }
+            let active = members.iter().any(|row| {
+                row.status == "active"
+                    && row.household_founder_pubkey == roster.household_founder_pubkey
+            });
+            if active {
+                return Some(roster.household_founder_pubkey);
+            }
+        }
+        None
+    }
+
     /// Whether this dataset holds at least one `active` hood
     /// member family (a family with a home here).
     pub fn has_active_hood_families(&self) -> bool {

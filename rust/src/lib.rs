@@ -5,6 +5,7 @@ pub mod discovery;
 pub mod encryption;
 pub mod events;
 pub mod gossip;
+pub mod hood_homes;
 pub mod identity;
 pub mod keystore;
 pub mod locations;
@@ -1242,10 +1243,9 @@ fn build_dataset_api_state(
     posture: DatasetPosture,
     is_neighborhood: bool,
     validator_off: bool,
-    home_store: Option<Arc<Mutex<Store>>>,
-    home_scanner: Option<Arc<scanner::BoxScanner>>,
+    hood_homes: hood_homes::HoodHomeStores,
 ) -> api::ApiState {
-    api::ApiState::with_blob_dir(store, gossip, validation_config, blob_dir)
+    let mut state = api::ApiState::with_blob_dir(store, gossip, validation_config, blob_dir)
         .with_wake_service(shared.wake_service.clone())
         .with_turn_service(shared.turn_service.clone())
         .with_reader_pubkey(shared.reader_pubkey)
@@ -1259,8 +1259,11 @@ fn build_dataset_api_state(
         .with_scanner(scanner)
         .with_dataset_light(posture == DatasetPosture::Light)
         .with_neighborhood(is_neighborhood)
-        .with_validator_off(validator_off)
-        .with_home_carry(home_store, home_scanner)
+        .with_validator_off(validator_off);
+    if is_neighborhood {
+        state = state.with_hood_homes(hood_homes);
+    }
+    state
 }
 
 fn posture_label(posture: DatasetPosture) -> &'static str {
@@ -1298,6 +1301,8 @@ fn build_dataset_router(
     shared_scanner: Option<Arc<scanner::BoxScanner>>,
     extra_datasets: Vec<ExtraDataset>,
 ) -> api::DatasetRouter {
+    let hood_homes =
+        hood_homes::HoodHomeStores::register(primary_store.clone(), shared_scanner.clone());
     let api_state = build_dataset_api_state(
         shared,
         primary_store.clone(),
@@ -1308,10 +1313,9 @@ fn build_dataset_router(
         primary_posture,
         false,
         false,
-        None,
-        None,
+        hood_homes.clone(),
     );
-    let mut router = api::DatasetRouter::new(api_state);
+    let mut router = api::DatasetRouter::new(api_state).with_hood_homes(hood_homes.clone());
     for extra in extra_datasets {
         let extra_scanner = if extra.posture == DatasetPosture::Full {
             shared_scanner.clone()
@@ -1328,8 +1332,7 @@ fn build_dataset_router(
             extra.posture,
             config.neighborhood_datasets.iter().any(|n| n == &extra.name),
             extra.validator_off,
-            Some(primary_store.clone()),
-            shared_scanner.clone(),
+            hood_homes.clone(),
         );
         router = router.with_dataset(extra.name, extra_state);
     }
@@ -1893,6 +1896,8 @@ pub fn run() -> i32 {
         // gets its own ingest pipeline (no UDP gossip) and sync
         // loop over its own store/blob dir under its `/d/<name>`
         // prefix. LIGHT datasets sync without a scanner.
+        let box_hood_homes =
+            hood_homes::HoodHomeStores::register(store.clone(), shared_scanner.clone());
         for extra in &extra_datasets {
             if extra.validator_off {
                 println!(
@@ -1915,7 +1920,7 @@ pub fn run() -> i32 {
                 }
             }
             let ds_store = extra.store.clone();
-            let ds_home = store.clone();
+            let ds_hood_homes = box_hood_homes.clone();
             let ds_running = cleanup_running.clone();
             let ds_hostname = config.hostname.clone();
             let ds_blob_dir = extra.blob_dir.clone();
@@ -1935,7 +1940,7 @@ pub fn run() -> i32 {
                         waited = 0;
                         crate::sync::run_dataset_sync_rounds_with_home_validator(
                             &ds_store,
-                            Some(ds_home.clone()),
+                            ds_hood_homes.clone(),
                             &ds_pipeline,
                             &ds_hostname,
                             ds_blob_dir.clone(),

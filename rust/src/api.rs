@@ -1345,12 +1345,11 @@ pub struct ApiState {
     /// routes/content (chores, location, bedrooms/household devices,
     /// monitoring, visibility) are absent by construction here.
     pub is_neighborhood: bool,
-    /// P5 visibility carry-over: the kid's HOME (primary) store and
-    /// scanner on this same box, set only on neighborhood datasets.
-    /// Neighborhood messages of a kid at home effective Full are
-    /// copied there so the existing home monitoring pipeline works.
-    pub home_store: Option<Arc<Mutex<Store>>>,
-    pub home_scanner: Option<Arc<crate::scanner::BoxScanner>>,
+    /// P5 visibility carry-over: box-local home stores keyed by
+    /// household founder, set only on neighborhood datasets.
+    /// Hood code resolves a member's home via the membership graph,
+    /// not a single primary alias.
+    pub hood_homes: crate::hood_homes::HoodHomeStores,
     /// Relay mode (cloud relay): only encrypted traffic routes
     /// are served; everything else is refused at the gate.
     pub relay_mode: bool,
@@ -1392,8 +1391,7 @@ impl ApiState {
             dataset_light: false,
             validator_off: false,
             is_neighborhood: false,
-            home_store: None,
-            home_scanner: None,
+            hood_homes: crate::hood_homes::HoodHomeStores::default(),
             relay_mode: false,
             request_replay_cache: Arc::new(RequestReplayCache::new()),
             node_auth_replay_cache: Arc::new(crate::sync::NodeAuthReplayCache::new()),
@@ -1427,8 +1425,7 @@ impl ApiState {
             dataset_light: false,
             validator_off: false,
             is_neighborhood: false,
-            home_store: None,
-            home_scanner: None,
+            hood_homes: crate::hood_homes::HoodHomeStores::default(),
             relay_mode: false,
             request_replay_cache: Arc::new(RequestReplayCache::new()),
             node_auth_replay_cache: Arc::new(crate::sync::NodeAuthReplayCache::new()),
@@ -1479,14 +1476,20 @@ impl ApiState {
         self
     }
 
-    /// P5: wire the kid's HOME store/scanner for visibility carry-over.
+    /// P5: wire box-local home store(s) for hood membership resolution.
     pub fn with_home_carry(
         mut self,
         home_store: Option<Arc<Mutex<Store>>>,
         home_scanner: Option<Arc<crate::scanner::BoxScanner>>,
     ) -> Self {
-        self.home_store = home_store;
-        self.home_scanner = home_scanner;
+        if let Some(store) = home_store {
+            self.hood_homes = crate::hood_homes::HoodHomeStores::register(store, home_scanner);
+        }
+        self
+    }
+
+    pub fn with_hood_homes(mut self, homes: crate::hood_homes::HoodHomeStores) -> Self {
+        self.hood_homes = homes;
         self
     }
 
@@ -1537,13 +1540,12 @@ impl ApiState {
     }
 }
 
-/// Whether this hood dataset copy must retire on this box: the
-/// box's own household (primary founder via the home store, falling
-/// back to the hood store's own founder lookup) is tombstoned
+/// Whether this hood dataset copy must retire on this box: any
+/// household this box hosts (via `hood_homes`) is tombstoned
 /// (`removed`/`withdrawn`), or the founding household is tombstoned
 /// (founder-side dissolve, which retires it for everyone).
 /// Returns the tombstone time when retirement is due.
-fn hood_retirement_due(state: &ApiState, primary: Option<&ApiState>) -> Option<u64> {
+fn hood_retirement_due(state: &ApiState, _primary: Option<&ApiState>) -> Option<u64> {
     if !state.is_neighborhood {
         return None;
     }
@@ -1558,29 +1560,15 @@ fn hood_retirement_due(state: &ApiState, primary: Option<&ApiState>) -> Option<u
             }
         }
     }
-    let local = primary
-        .and_then(|p| {
-            p.store
-                .lock()
-                .ok()
-                .and_then(|g| g.member_role_founders_pubkey().ok().flatten())
-        })
-        .or_else(|| {
-        state
-            .home_store
-            .as_ref()
-            .and_then(|h| h.lock().ok())
-            .and_then(|g| g.member_role_founders_pubkey().ok().flatten())
-    });
-    let local = local?;
-    let row = members
-        .iter()
-        .find(|m| m.household_founder_pubkey == local)?;
-    if row.status == "removed" || row.status == "withdrawn" {
-        Some(row.removed_at.unwrap_or(0))
-    } else {
-        None
+    for local in state.hood_homes.local_household_founders() {
+        let Some(row) = members.iter().find(|m| m.household_founder_pubkey == local) else {
+            continue;
+        };
+        if row.status == "removed" || row.status == "withdrawn" {
+            return Some(row.removed_at.unwrap_or(0));
+        }
     }
+    None
 }
 
 fn tls_pin_field(state: &ApiState) -> serde_json::Value {
@@ -1740,16 +1728,23 @@ fn founding_founder_authorized(state: &ApiState, requester: &[u8; PUBKEY_SIZE]) 
     if let Some(founder) = hood_neighborhood_founder(state) {
         return founder == *requester;
     }
-    let Some(home_store) = &state.home_store else {
+    if state.hood_homes.local_household_founders().is_empty() {
         return true;
-    };
-    let home = home_store.lock().unwrap();
-    match home.roster_users_list() {
-        Ok(rows) => rows.iter().any(|r| {
-            &r.pubkey == requester && r.role == crate::store::HouseholdMemberRole::Founder
-        }),
-        Err(_) => false,
     }
+    for founder in state.hood_homes.local_household_founders() {
+        let Some((home_store, _)) = state.hood_homes.get(&founder) else {
+            continue;
+        };
+        let home = home_store.lock().unwrap();
+        if let Ok(rows) = home.roster_users_list() {
+            if rows.iter().any(|r| {
+                &r.pubkey == requester && r.role == crate::store::HouseholdMemberRole::Founder
+            }) {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 fn family_roster_json(roster: &crate::store::NeighborhoodFamilyRoster) -> serde_json::Value {
@@ -1872,19 +1867,14 @@ fn record_family_home(
         Some(roster) => roster,
         None => {
             let mut members = vec![*household_founder];
-            if let Some(home_store) = &state.home_store {
+            if let Some((home_store, _)) = state.hood_homes.get(household_founder) {
                 let home = home_store.lock().unwrap();
-                let home_founder = home
-                    .roster_users_list()
+                if home
+                    .member_role_founders_pubkey()
                     .ok()
-                    .and_then(|rows| {
-                        rows.iter()
-                            .find(|r| {
-                                r.role == crate::store::HouseholdMemberRole::Founder
-                            })
-                            .map(|r| r.pubkey)
-                    });
-                if home_founder == Some(*household_founder) {
+                    .flatten()
+                    == Some(*household_founder)
+                {
                     members = primary_family_member_pubkeys(&home);
                 }
             }
@@ -1905,14 +1895,15 @@ fn record_family_home(
             [u8; PUBKEY_SIZE],
             (String, crate::store::HouseholdMemberRole),
         > = std::collections::HashMap::new();
-        if let Some(home_store) = &state.home_store {
+        if let Some((home_store, _)) = state.hood_homes.get(household_founder) {
             let home = home_store.lock().unwrap();
             if let Ok(rows) = home.roster_users_list() {
-                let home_is_family = rows.iter().any(|r| {
-                    r.pubkey == *household_founder
-                        && r.role == crate::store::HouseholdMemberRole::Founder
-                });
-                if home_is_family {
+                if home
+                    .member_role_founders_pubkey()
+                    .ok()
+                    .flatten()
+                    == Some(*household_founder)
+                {
                     for row in rows {
                         names.insert(row.pubkey, (row.username, row.role));
                     }
@@ -2298,16 +2289,26 @@ pub struct DatasetRouter {
     extras: Arc<RwLock<Vec<(String, ApiState)>>>,
     neighborhood_storage: NeighborhoodStorage,
     bench: Option<BenchConfig>,
+    hood_homes: crate::hood_homes::HoodHomeStores,
 }
 
 impl DatasetRouter {
     pub fn new(primary: ApiState) -> Self {
         DatasetRouter {
+            hood_homes: crate::hood_homes::HoodHomeStores::default(),
             primary,
             extras: Arc::new(RwLock::new(Vec::new())),
             neighborhood_storage: NeighborhoodStorage::default(),
             bench: None,
         }
+    }
+
+    /// Box-local home stores for hood membership resolution on every
+    /// neighborhood dataset this router serves.
+    pub fn with_hood_homes(mut self, homes: crate::hood_homes::HoodHomeStores) -> Self {
+        self.hood_homes = homes.clone();
+        self.primary.hood_homes = homes;
+        self
     }
 
     /// Enable the dev bench layer (static + gate + `/api` strip).
@@ -2328,8 +2329,23 @@ impl DatasetRouter {
         self.bench.is_some()
     }
 
+    /// Home stores every neighborhood dataset on this router uses:
+    /// explicit `with_hood_homes`, else register the primary household.
+    fn effective_hood_homes(&self) -> crate::hood_homes::HoodHomeStores {
+        if !self.hood_homes.local_household_founders().is_empty() {
+            return self.hood_homes.clone();
+        }
+        crate::hood_homes::HoodHomeStores::register(
+            self.primary.store.clone(),
+            self.primary.scanner.clone(),
+        )
+    }
+
     /// Add one additional dataset served under `/d/<name>/`.
-    pub fn with_dataset(self, name: impl Into<String>, state: ApiState) -> Self {
+    pub fn with_dataset(self, name: impl Into<String>, mut state: ApiState) -> Self {
+        if state.is_neighborhood && state.hood_homes.local_household_founders().is_empty() {
+            state.hood_homes = self.effective_hood_homes();
+        }
         self.extras.write().unwrap().push((name.into(), state));
         self
     }
@@ -2664,7 +2680,7 @@ impl DatasetRouter {
             blob_dir,
         )
         .with_neighborhood(true)
-        .with_home_carry(Some(self.primary.store.clone()), None);
+        .with_hood_homes(self.effective_hood_homes());
         state.node_address = self.primary.node_address.clone();
         state.node_api_port = self.primary.node_api_port;
         state.node_gossip_port = self.primary.node_gossip_port;
@@ -3678,9 +3694,16 @@ fn carry_neighborhood_message_to_home(state: &ApiState, msg: &Message) {
     if !state.is_neighborhood {
         return;
     }
-    let Some(home_store) = &state.home_store else { return };
     let Some(header) = &msg.header else { return };
     let Ok(sender) = <[u8; PUBKEY_SIZE]>::try_from(header.sender_pubkey.as_slice()) else { return };
+    let household_founder = {
+        let hood = state.store.lock().unwrap();
+        hood.hood_household_founder_for_member(&sender)
+    };
+    let Some(household_founder) = household_founder else { return };
+    let Some((home_store, home_scanner)) = state.hood_homes.get(&household_founder) else {
+        return;
+    };
     let expires_at = validation::message_validation_get_expiration(msg);
     let digest = crate::store::message_store_compute_digest(msg);
     {
@@ -3704,7 +3727,7 @@ fn carry_neighborhood_message_to_home(state: &ApiState, msg: &Message) {
         }
         let _ = home.message_store_mark_seen(&digest, expires_at);
     }
-    if let Some(scanner) = &state.home_scanner {
+    if let Some(scanner) = home_scanner {
         let home = home_store.lock().unwrap();
         if let Err(e) = scanner.scan_message(&home, msg, now_epoch()) {
             eprintln!("api neighborhood carry-over: home scan failed: {e}");
@@ -10688,7 +10711,7 @@ fn hood_family_key(store: &Store, founder: &[u8; PUBKEY_SIZE], key: &[u8; PUBKEY
 /// or checked. Standing is proven on the hood store
 /// (`hood_host_approver`: host roster key with a founder or
 /// super-user role), or, on the host family's own box, against
-/// that family's home store (`state.home_store`), where home
+/// that family's home store (`state.hood_homes`), where home
 /// roles live in production.
 fn is_host_approver(
     state: &ApiState,
@@ -10699,16 +10722,16 @@ fn is_host_approver(
     if store.hood_host_approver(&visit.host_household_founder_pubkey, requester) {
         return true;
     }
-    if let Some(home_store) = &state.home_store {
+    if let Some((home_store, _)) = state
+        .hood_homes
+        .get(&visit.host_household_founder_pubkey)
+    {
         let home = home_store.lock().unwrap();
-        let home_founder = home.member_role_founders_pubkey().ok().flatten();
-        if home_founder == Some(visit.host_household_founder_pubkey) {
-            return matches!(
-                home.member_role_get(requester),
-                Ok(crate::store::HouseholdMemberRole::Founder
-                    | crate::store::HouseholdMemberRole::SuperUser)
-            );
-        }
+        return matches!(
+            home.member_role_get(requester),
+            Ok(crate::store::HouseholdMemberRole::Founder
+                | crate::store::HouseholdMemberRole::SuperUser)
+        );
     }
     false
 }
@@ -11163,13 +11186,7 @@ fn neighborhood_remove_common(
             // router unregisters + moves files aside; flagging the
             // state here also stops a directly held state serving.
             let local_due = household_founder == neighborhood_founder
-                || state
-                    .home_store
-                    .as_ref()
-                    .and_then(|h| h.lock().ok())
-                    .and_then(|g| g.member_role_founders_pubkey().ok().flatten())
-                    .map(|f| f == household_founder)
-                    .unwrap_or(false);
+                || state.hood_homes.hosts_household(&household_founder);
             if local_due {
                 let _ = store.neighborhood_drop_mesh_peers();
                 state.mark_retired();
@@ -17623,8 +17640,8 @@ mod tests {
         }
         let hood = hood0.with_neighborhood(true).with_home_carry(Some(home.store.clone()), Some(scanner.clone()));
         // Family membership in the hood for both households.
-        seed_hood_family(&hood, &kid.member_pk, &kid.member_pk, &[kid.member_pk]);
-        seed_hood_family(&hood, &kid.member_pk, &cousin.member_pk, &[cousin.member_pk]);
+        seed_hood_family(&hood, &founder.member_pk, &founder.member_pk, &[founder.member_pk, kid.member_pk]);
+        seed_hood_family(&hood, &founder.member_pk, &cousin.member_pk, &[cousin.member_pk]);
         let (_, created) = create_group(&hood, &kid, "Bulletin", &[&cousin]);
         let (group_id, _hex) = group_id_of(&created);
         let session = [0x51u8; 16];
