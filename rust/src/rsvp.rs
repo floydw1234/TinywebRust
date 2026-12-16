@@ -267,7 +267,7 @@ fn verify_event_rsvp_envelope_inner(
     }
     let Some(actor_member) = (match bound_member {
         Some(member) => Some(member),
-        None => store.member_for_device_or_hood(&actor_device)?,
+        None => store.member_for_device_pubkey(&actor_device)?,
     }) else {
         return Err(Error::ActorNotEnrolled(format!(
             "device={} is not enrolled",

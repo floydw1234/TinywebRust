@@ -117,6 +117,16 @@ pub fn actor_gate_message(err: Error) -> String {
 /// Store result alias.
 pub type Result<T> = std::result::Result<T, Error>;
 
+/// Which membership table [`Store::check_actor`] consults on this
+/// dataset: home stores use `users`; neighborhood stores use hood
+/// roster tables only (no hood `users` rows).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum DatasetKind {
+    #[default]
+    Home,
+    Neighborhood,
+}
+
 fn invalid(msg: &str) -> Error {
     Error::InvalidArgument(msg.to_string())
 }
@@ -2074,6 +2084,7 @@ const LOCATION_SCHEMA: &[&str] = &[
 /// `db_init_gossip`, dropping the store is `db_close`.
 pub struct Store {
     conn: Connection,
+    dataset_kind: DatasetKind,
 }
 
 impl Store {
@@ -2085,7 +2096,10 @@ impl Store {
         // C: `PRAGMA journal_mode=WAL;` via sqlite3_exec, fatal on error.
         let _: String = conn.query_row("PRAGMA journal_mode=WAL;", [], |row| row.get(0))?;
         conn.execute_batch("PRAGMA foreign_keys=ON; PRAGMA busy_timeout=5000;")?;
-        Ok(Store { conn })
+        Ok(Store {
+            conn,
+            dataset_kind: DatasetKind::Home,
+        })
     }
 
     /// In-memory database, for tests. No WAL pragma (meaningless for
@@ -2093,7 +2107,49 @@ impl Store {
     pub fn open_in_memory() -> Result<Self> {
         let conn = Connection::open_in_memory()?;
         conn.execute_batch("PRAGMA foreign_keys=ON; PRAGMA busy_timeout=5000;")?;
-        Ok(Store { conn })
+        Ok(Store {
+            conn,
+            dataset_kind: DatasetKind::Home,
+        })
+    }
+
+    /// Membership gate dataset kind for this store (set on
+    /// neighborhood datasets at router construction).
+    pub fn dataset_kind(&self) -> DatasetKind {
+        self.dataset_kind
+    }
+
+    pub fn set_dataset_kind(&mut self, kind: DatasetKind) {
+        self.dataset_kind = kind;
+    }
+
+    /// Whether `member` may act on this dataset per
+    /// [`Self::dataset_kind`]: `users` on home; hood roster or an
+    /// active guest visit on neighborhood (never hood `users`).
+    pub fn actor_member_enrolled_at(
+        &self,
+        member: &[u8; PUBKEY_SIZE],
+        now: u64,
+    ) -> bool {
+        match self.dataset_kind {
+            DatasetKind::Home => self.user_exists(member),
+            DatasetKind::Neighborhood => {
+                self.hood_family_member_authorized(member)
+                    || self.hood_guest_authorized(member, now)
+            }
+        }
+    }
+
+    /// Parent-class authority on this dataset: household admin on
+    /// home, household/neighborhood founder on hood roster.
+    pub fn is_parent_class_member(&self, member: &[u8; PUBKEY_SIZE]) -> Result<bool> {
+        match self.dataset_kind {
+            DatasetKind::Home => self.is_household_parent(member),
+            DatasetKind::Neighborhood => Ok(matches!(
+                self.hood_member_role(member),
+                Some(role) if role.is_admin()
+            )),
+        }
     }
 
     /// Borrow the raw connection (`db_get_handle`). Mainly so callers
@@ -4672,7 +4728,7 @@ impl Store {
                 // even when no `active` member row has landed on
                 // this box (membership by roster replication, not
                 // local seeding). Without this, lobby presence
-                // verification (`registered_or_hood_member`) and
+                // verification (`hood_family_member_authorized`) and
                 // every hood auth gate refused that founder.
                 // Ordinary members still require an active row.
                 if roster.household_founder_pubkey == *pubkey && verified {
@@ -4707,15 +4763,6 @@ impl Store {
             .unwrap_or(false)
     }
 
-    /// Registered in this dataset's `users` table, or a family
-    /// member by hood roster (see [`Self::hood_member_role`]).
-    /// On a home dataset the roster half can only fire for a key
-    /// a family actually registered there, so home behavior is
-    /// unchanged.
-    pub fn registered_or_hood_member(&self, pubkey: &[u8; PUBKEY_SIZE]) -> bool {
-        self.user_exists(pubkey) || self.hood_family_member_authorized(pubkey)
-    }
-
     /// Certificate-based device trust for `member` on this dataset.
     /// Hood datasets hold replicated `devices` rows (roster sync or
     /// family-home replication); there is no roster membership
@@ -4729,25 +4776,16 @@ impl Store {
         self.device_is_trusted(member_pubkey, device_pubkey, now)
     }
 
-    /// The member that owns `device_pubkey` on this dataset (a row
-    /// in this store's `devices` table). Hood roster members are
-    /// not treated as their own device key.
-    pub fn member_for_device_or_hood(
-        &self,
-        device_pubkey: &[u8; PUBKEY_SIZE],
-    ) -> Result<Option<[u8; PUBKEY_SIZE]>> {
-        self.member_for_device_pubkey(device_pubkey)
-    }
-
     /// Single feature-ingest actor gate for this dataset:
-    /// roster-or-`users` membership plus enrolled, trusted device.
+    /// membership per [`Self::dataset_kind`] plus enrolled,
+    /// trusted device on this store's `devices` table.
     pub fn check_actor(
         &self,
         member_pubkey: &[u8; PUBKEY_SIZE],
         device_pubkey: &[u8; PUBKEY_SIZE],
         now: u64,
     ) -> Result<()> {
-        if !self.registered_or_hood_member(member_pubkey) {
+        if !self.actor_member_enrolled_at(member_pubkey, now) {
             return Err(Error::InvalidArgument(format!(
                 "member={} is not registered",
                 hex_encode_pubkey(member_pubkey)
@@ -4766,7 +4804,8 @@ impl Store {
     /// Member-only half of [`Self::check_actor`] (e.g. call peer
     /// that is named without a device on the record).
     pub fn check_actor_member(&self, member_pubkey: &[u8; PUBKEY_SIZE]) -> Result<()> {
-        if !self.registered_or_hood_member(member_pubkey) {
+        let now = now_epoch();
+        if !self.actor_member_enrolled_at(member_pubkey, now) {
             return Err(Error::InvalidArgument(format!(
                 "member={} is not registered",
                 hex_encode_pubkey(member_pubkey)
@@ -4794,22 +4833,6 @@ impl Store {
             }
         }
         Ok(applied)
-    }
-
-    /// Household-parent check resolving hood family membership:
-    /// a hood household founder (or the neighborhood founder) is
-    /// a parent-class member of their family in the neighborhood.
-    pub fn is_parent_or_hood_founder(
-        &self,
-        member: &[u8; PUBKEY_SIZE],
-    ) -> Result<bool> {
-        if self.is_household_parent(member)? {
-            return Ok(true);
-        }
-        Ok(matches!(
-            self.hood_member_role(member),
-            Some(role) if role.is_admin()
-        ))
     }
 
     // -- neighborhood guest visits (Dec 15 brief) -----------------

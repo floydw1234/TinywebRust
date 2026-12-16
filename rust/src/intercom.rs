@@ -273,7 +273,7 @@ fn verify_house_announcement_envelope_inner(
     }
     let Some(actor_member) = (match bound_member {
         Some(member) => Some(member),
-        None => store.member_for_device_or_hood(&actor_device)?,
+        None => store.member_for_device_pubkey(&actor_device)?,
     }) else {
         return Err(Error::ActorNotEnrolled(format!(
             "device={} is not enrolled",
@@ -283,7 +283,7 @@ fn verify_house_announcement_envelope_inner(
     store
         .check_actor(&actor_member, &actor_device, now)
         .map_err(|e| Error::ActorNotEnrolled(crate::store::actor_gate_message(e)))?;
-    if !store.is_parent_or_hood_founder(&actor_member)? {
+    if !store.is_parent_class_member(&actor_member)? {
         return Err(Error::NotAuthorized(format!(
             "member={} is not a household parent",
             hex(&actor_member)
