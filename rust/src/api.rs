@@ -527,7 +527,6 @@ pub fn validate_request_auth_at_for_dataset(
     let member_ok = bootstrap_route
         || (if is_neighborhood {
             store.hood_family_member_authorized(&pubkey)
-                || hood_seeded_founder_authorized(store, &pubkey)
                 || (guest_shared_route(&route(&request.path), &request.method)
                     && store.hood_guest_authorized(&pubkey, now))
         } else {
@@ -1713,20 +1712,11 @@ fn dataset_founder_pubkey(state: &ApiState) -> Option<String> {
 }
 
 /// The neighborhood founder of a hood dataset: the clan-config
-/// founder once founded, else a founder row seeded in the hood
-/// store (legacy `/setup/founder` seeding in tests).
+/// founder once `POST /neighborhood/found` has run. Hood datasets
+/// never hold home-style founder rows from `/setup/founder`.
 fn hood_neighborhood_founder(state: &ApiState) -> Option<[u8; PUBKEY_SIZE]> {
     let store = state.store.lock().unwrap();
-    if let Some(config) = clan_config_get(&store) {
-        return Some(config.neighborhood_founder_pubkey);
-    }
-    match store.roster_users_list() {
-        Ok(rows) => rows
-            .iter()
-            .find(|r| r.role == crate::store::HouseholdMemberRole::Founder)
-            .map(|r| r.pubkey),
-        Err(_) => None,
-    }
+    clan_config_get(&store).map(|c| c.neighborhood_founder_pubkey)
 }
 
 /// Founding authorization for `POST /neighborhood/found`: on an
@@ -6546,6 +6536,13 @@ fn handle_setup_status(state: &ApiState) -> Response {
 /// `founder` enrollment audit record with an empty approval
 /// signature. Replies `{"member_pubkey": hex, "device_pubkey": hex}`.
 fn handle_setup_founder(state: &ApiState, request: &Request) -> Response {
+    if state.is_neighborhood {
+        setup_reject("founder setup refused on a neighborhood dataset");
+        return Response::json_error(
+            409,
+            "Founder setup is not available on a neighborhood dataset",
+        );
+    }
     let now = now_epoch();
     let Some(body) = json_body(request) else {
         setup_reject("body is not valid JSON");
@@ -8545,40 +8542,14 @@ fn parse_blob_id(context: &str, blob_id_hex: &str) -> Result<[u8; 32], Response>
 /// Authenticate + require enrollment (a registered member
 /// with a device on record), the gate for blob transfer and
 /// household config reads.
-/// Enrolled on this dataset: a registered user with a trusted
-/// device, or — on a neighborhood dataset, which holds no users
-/// or devices by design — a member of a family with a home here
-/// (see `Store::hood_family_member_authorized`).
-/// Hood bootstrap founder: the clan founder from the hood clan
-/// config, or a founder row seeded in the hood store by
-/// `/setup/founder` before any clan exists. Such a key must be
-/// able to act (pair, poll pendings) before family membership
-/// can exist on an empty hood.
-fn hood_seeded_founder_authorized(store: &Store, pubkey: &[u8; PUBKEY_SIZE]) -> bool {
-    if let Some(config) = clan_config_get(store) {
-        if config.neighborhood_founder_pubkey == *pubkey {
-            return true;
-        }
-    }
-    if hood_replicated_founder_authorized(store, pubkey) {
-        return true;
-    }
-    match store.roster_users_list() {
-        Ok(rows) => rows.iter().any(|r| {
-            &r.pubkey == pubkey && r.role == crate::store::HouseholdMemberRole::Founder
-        }),
-        Err(_) => false,
-    }
-}
-
 /// Replicated founder: `pubkey` heads a family whose only hood
 /// evidence on this box is a replicated roster copy — a signed
 /// `neighborhood_family_rosters` row naming `pubkey` as its
 /// household founder and as a member, with a signature that
-/// verifies under that founder key. The locally seeded founder
-/// (clan config / `/setup/founder` user row) passes the checks
-/// above; a founder whose membership reaches this box only by
-/// roster replication has neither, so without this check every
+/// verifies under that founder key. The clan-config neighborhood
+/// founder is authorized via `Store::hood_member_role`; a founder
+/// whose membership reaches this box only by roster replication
+/// has no clan row here, so without this check every
 /// enrolled/presence gate (`validate_request_auth_at_for_dataset`
 /// step 6, `dataset_is_enrolled`) refused them with
 /// `User not registered`, including lobby presence (177/178) and
@@ -8605,10 +8576,7 @@ fn hood_replicated_founder_authorized(store: &Store, pubkey: &[u8; PUBKEY_SIZE])
 }
 
 fn dataset_is_enrolled(state: &ApiState, store: &Store, member: &[u8; PUBKEY_SIZE]) -> bool {
-    if state.is_neighborhood
-        && (store.hood_family_member_authorized(member)
-            || hood_seeded_founder_authorized(store, member))
-    {
+    if state.is_neighborhood && store.hood_family_member_authorized(member) {
         return true;
     }
     is_enrolled(store, member)
@@ -9741,7 +9709,6 @@ fn handle_sync_pair_approve(state: &ApiState, request: &Request) -> Response {
         if state.is_neighborhood {
             store.hood_member_role(&requester)
                 == Some(crate::store::HouseholdMemberRole::Founder)
-                || hood_seeded_founder_authorized(&store, &requester)
         } else {
             store.is_household_parent(&requester).unwrap_or(false)
         }
@@ -11297,18 +11264,23 @@ fn require_primary_founder(
 /// Neighborhood-founder gate for the founding invite (William,
 /// Dec 15, 2026: neighborhood invite/admit requires NEIGHBORHOOD
 /// founder status only). The requester must be this dataset's
-/// neighborhood founder — the clan founder when a clan is founded
-/// here, else the founding roster founder — and enrolled on this
-/// dataset. No separate family-founder requirement is imposed:
-/// on the founding box the neighborhood founder key is the key
-/// that founded the hood, whatever family it also founds.
+/// neighborhood founder — on a hood dataset, the clan-config
+/// founder; on the home dataset (Front Door invite), the primary
+/// household founder — and enrolled on that dataset.
 fn require_neighborhood_founder(
     state: &ApiState,
     request: &Request,
     context: &str,
 ) -> std::result::Result<[u8; PUBKEY_SIZE], Response> {
     let requester = authenticate_enrolled(state, request, context)?;
-    if hood_neighborhood_founder(state) != Some(requester) {
+    let expected = if state.is_neighborhood {
+        hood_neighborhood_founder(state)
+    } else {
+        // Front Door founding invite runs on the home dataset;
+        // the neighborhood founder is the primary household founder.
+        dataset_founder_pubkey(state).and_then(|h| hex_decode_32(&h))
+    };
+    if expected != Some(requester) {
         founding_reject(&format!("{context}: requester is not the neighborhood founder"));
         return Err(Response::json_error(
             403,
@@ -14117,9 +14089,13 @@ fn handle_neighborhood_organizer_put(state: &ApiState, request: &Request) -> Res
         Err(r) => return r,
     };
     let store = state.store.lock().unwrap();
-    if store.member_role_get(&requester).unwrap_or(crate::store::HouseholdMemberRole::User)
-        != crate::store::HouseholdMemberRole::Founder
-    {
+    let is_founder = if state.is_neighborhood {
+        store.hood_member_role(&requester) == Some(crate::store::HouseholdMemberRole::Founder)
+    } else {
+        store.member_role_get(&requester).unwrap_or(crate::store::HouseholdMemberRole::User)
+            == crate::store::HouseholdMemberRole::Founder
+    };
+    if !is_founder {
         neighborhood_reject("organizer set by non-founder");
         return Response::json_error(403, "Only the founder may set the neighborhood organizer");
     }
@@ -17103,6 +17079,96 @@ mod tests {
         (resp.status, value)
     }
 
+    fn test_router_with_hood_home_carry() -> DatasetRouter {
+        let primary = empty_state();
+        let hood = empty_state()
+            .with_neighborhood(true)
+            .with_home_carry(Some(primary.store.clone()), None);
+        DatasetRouter::new(primary).with_dataset("hood", hood)
+    }
+
+    /// Primary `POST /setup/founder` then signed `POST /neighborhood/found`
+    /// on `/d/hood` (hood datasets never accept `/setup/founder`).
+    fn test_found_hood_via_primary(
+        router: &DatasetRouter,
+        founder: &TestIdentity,
+        recovery_pk: &[u8; 32],
+        founded_at: u64,
+        clan_name: &str,
+        founding_household_name: &str,
+    ) {
+        use ed25519_dalek::Signer as _;
+        let mut req = bare_request("POST", "/setup/founder");
+        req.body = json!({
+            "display_name": "Founder",
+            "device_label": "phone",
+            "member_pubkey": hex_encode(&founder.member_pk),
+            "device_pubkey": hex_encode(&founder.device_pk),
+            "device_cert": hex_encode(&founder.cert.encode_to_vec()),
+            "recovery_pubkey": hex_encode(recovery_pk),
+        })
+        .to_string()
+        .into_bytes();
+        assert_eq!(router.handle(&req).status, 200, "primary founder setup");
+        let household_id = hex_encode(&founder.member_pk);
+        let sig = founder
+            .member
+            .sign(&crate::identity::clan_founding_digest(
+                &founder.member_pk,
+                &household_id,
+                clan_name,
+                founded_at,
+            ))
+            .to_bytes();
+        let admit = founder
+            .member
+            .sign(&crate::identity::neighborhood_admit_digest(
+                &founder.member_pk,
+                &founder.member_pk,
+                founding_household_name,
+                founded_at,
+            ))
+            .to_bytes();
+        let accept = founder
+            .member
+            .sign(&crate::identity::neighborhood_accept_digest(
+                &founder.member_pk,
+                &founder.member_pk,
+                founding_household_name,
+                founded_at,
+            ))
+            .to_bytes();
+        let body = json!({
+            "neighborhood_name": clan_name,
+            "household_id": household_id,
+            "founding_household_name": founding_household_name,
+            "founded_at": founded_at,
+            "signature": hex_encode(&sig),
+            "admit_signature": hex_encode(&admit),
+            "accept_signature": hex_encode(&accept),
+        })
+        .to_string()
+        .into_bytes();
+        let resp = router.handle(&prefixed(
+            signed_request_with_body(
+                &founder.member,
+                &founder.member_pk,
+                "POST",
+                "/neighborhood/found",
+                "",
+                now_epoch(),
+                &body,
+            ),
+            "/d/hood",
+        ));
+        assert_eq!(
+            resp.status,
+            200,
+            "found hood: {}",
+            String::from_utf8_lossy(&resp.body)
+        );
+    }
+
     fn setup_status(state: &ApiState) -> (u16, serde_json::Value) {
         let resp = handle_request(state, &bare_request("GET", "/setup/status"));
         let value: serde_json::Value =
@@ -18335,19 +18401,13 @@ mod tests {
     #[test]
     fn remote_neighborhood_pairing_requires_organizer_among_approvers() {
         use ed25519_dalek::Signer as _;
-        let router = DatasetRouter::new(empty_state()).with_dataset("hood", empty_state());
+        let router = test_router_with_hood_home_carry();
         let now = now_epoch();
         let nf = make_identity(61, 62, "phone", now);
         let hf = make_identity(71, 72, "phone", now);
         let third = make_identity(81, 82, "phone", now);
         let recovery_pk = SigningKey::from_bytes(&[99u8; 32]).verifying_key().to_bytes();
-        let mut req = bare_request("POST", "/setup/founder");
-        req.body = json!({
-            "display_name": "Neighborhood Founder", "device_label": "phone",
-            "member_pubkey": hex_encode(&nf.member_pk), "device_pubkey": hex_encode(&nf.device_pk),
-            "device_cert": hex_encode(&nf.cert.encode_to_vec()), "recovery_pubkey": hex_encode(&recovery_pk),
-        }).to_string().into_bytes();
-        assert_eq!(router.handle(&prefixed(req, "/d/hood")).status, 200);
+        test_found_hood_via_primary(&router, &nf, &recovery_pk, now, "Pair Clan", "Founding Household");
         let admit = |organizer: Option<&TestIdentity>, remote: bool| {
             let at = now_epoch();
             let sig = nf.member.sign(&crate::identity::neighborhood_admit_digest(&nf.member_pk, &hf.member_pk, "Household A", at)).to_bytes();
@@ -18395,20 +18455,12 @@ mod tests {
     #[test]
     fn neighborhood_join_needs_both_signed_approvals() {
         use ed25519_dalek::Signer as _;
-        let router = DatasetRouter::new(empty_state()).with_dataset("hood", empty_state());
+        let router = test_router_with_hood_home_carry();
         let now = now_epoch();
         let nf = make_identity(61, 62, "phone", now);
         let hf = make_identity(71, 72, "phone", now);
         let recovery_pk = SigningKey::from_bytes(&[99u8; 32]).verifying_key().to_bytes();
-        // Found the neighborhood on the extra dataset.
-        let mut req = bare_request("POST", "/setup/founder");
-        req.body = json!({
-            "display_name": "Neighborhood Founder", "device_label": "phone",
-            "member_pubkey": hex_encode(&nf.member_pk), "device_pubkey": hex_encode(&nf.device_pk),
-            "device_cert": hex_encode(&nf.cert.encode_to_vec()), "recovery_pubkey": hex_encode(&recovery_pk),
-        }).to_string().into_bytes();
-        let resp = router.handle(&prefixed(req, "/d/hood"));
-        assert_eq!(resp.status, 200, "found hood: {}", String::from_utf8_lossy(&resp.body));
+        test_found_hood_via_primary(&router, &nf, &recovery_pk, now, "Join Clan", "Founding Household");
 
         let admit_at = now;
         let admit_sig = nf.member.sign(&crate::identity::neighborhood_admit_digest(&nf.member_pk, &hf.member_pk, "Household A", admit_at)).to_bytes();
@@ -18458,8 +18510,15 @@ mod tests {
         let resp = router.handle(&prefixed(signed_request(&nf.member, &nf.member_pk, "GET", "/neighborhood/members", "", now_epoch()), "/d/hood"));
         assert_eq!(resp.status, 200, "members: {}", String::from_utf8_lossy(&resp.body));
         let v: serde_json::Value = serde_json::from_slice(&resp.body).unwrap();
-        assert_eq!(v["count"], 1);
-        assert_eq!(v["members"][0]["household_founder_pubkey"], hex_encode(&hf.member_pk));
+        assert_eq!(v["count"], 2, "founding household + joined household");
+        let founders: Vec<String> = v["members"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|m| m["household_founder_pubkey"].as_str().unwrap().to_string())
+            .collect();
+        assert!(founders.contains(&hex_encode(&hf.member_pk)));
+        assert!(founders.contains(&hex_encode(&nf.member_pk)));
         // The primary dataset has no such household (isolation).
         let resp = router.handle(&bare_request("GET", "/neighborhood/members"));
         assert_eq!(resp.status, 401);
@@ -18472,8 +18531,7 @@ mod tests {
         let fa = make_identity(31, 32, "phone", now);
         let hb = make_identity(41, 42, "phone", now);
         let recovery_pk = SigningKey::from_bytes(&[99u8; 32]).verifying_key().to_bytes();
-        let hood = empty_state().with_neighborhood(true);
-        let router = DatasetRouter::new(empty_state()).with_dataset("hood", hood);
+        let router = test_router_with_hood_home_carry();
         let state_b = empty_state();
         seed_founder(&state_b, &hb, &recovery_pk, now);
         // A non-founder enrolled member on box B.
@@ -18495,7 +18553,7 @@ mod tests {
             router.handle(&prefixed(req, prefix)).status
         };
         assert_eq!(setup(&router, "", &fa, "Founder A"), 200);
-        assert_eq!(setup(&router, "/d/hood", &fa, "Founder A"), 200);
+        assert_eq!(setup(&router, "/d/hood", &fa, "Founder A"), 409);
 
         // -- Create: found the clan on the hood. ----------------
         let household_id = hex_encode(&fa.member_pk);
@@ -22407,6 +22465,20 @@ mod tests {
     }
 
     // -- first-run setup -------------------------------------------
+
+    #[test]
+    fn neighborhood_refuses_founder_setup() {
+        let hood = empty_state().with_neighborhood(true);
+        let founder = make_identity(11, 12, "phone", now_epoch());
+        let recovery_pk = SigningKey::from_bytes(&[99u8; 32]).verifying_key().to_bytes();
+        let (status, body) = setup_founder(&hood, &founder, "Founder", "phone", Some(&recovery_pk));
+        assert_eq!(status, 409, "hood setup refused: {body}");
+        assert!(body["error"]
+            .as_str()
+            .unwrap()
+            .contains("neighborhood"));
+        assert_eq!(hood.store.lock().unwrap().user_count().unwrap(), 0);
+    }
 
     #[test]
     fn setup_founder_on_empty_node_creates_bootstrap_equivalent_records() {
