@@ -1361,12 +1361,14 @@ pub struct ApiState {
     pub node_gossip_port: u16,
     /// This box's node Ed25519 public key (pair-status peer info).
     pub node_pubkey: Option<[u8; PUBKEY_SIZE]>,
-    /// This box's reader (encryption) Ed25519 public key, a SEPARATE
-    /// keypair from the node signing key (Brief S1); `GET /health`
-    /// advertises it as `reader_pubkey` so peers can seal wrapped
-    /// keys to this box.
+    /// This dataset's own reader (encryption) Ed25519 public key, a
+    /// SEPARATE keypair from the node signing key (Brief S1) and
+    /// from every sibling dataset's reader key (shim-pin-lifecycle);
+    /// `GET /health` advertises it as `reader_pubkey` so peers seal
+    /// wrapped keys for this dataset to it.
     pub reader_pubkey: Option<[u8; PUBKEY_SIZE]>,
-    /// Box auto-scanner (Brief S3): freshly stored messages are
+    /// This dataset's own auto-scanner (Brief S3), built on this
+    /// dataset's reader keypair: freshly stored messages are
     /// scanned for monitored kids; `None` disables scanning.
     pub scanner: Option<Arc<crate::scanner::BoxScanner>>,
     /// LIGHT posture for this box's dataset: no box-share reading
@@ -1395,8 +1397,11 @@ pub struct ApiState {
     pub node_auth_replay_cache: Arc<crate::sync::NodeAuthReplayCache>,
     /// Throttle rapid unauthenticated `/enroll/begin` from the same pair.
     pub enroll_begin_throttle: Arc<EnrollBeginThrottle>,
-    /// SHA-256 fingerprint (hex) of this box's TLS certificate for
-    /// client pinning; unset in unit tests that bypass the listener.
+    /// SHA-256 fingerprint (hex) of the box TLS certificate for
+    /// client pinning — box identity (one listener, one cert),
+    /// recorded on this dataset from the box owner at build time,
+    /// never copied from a sibling dataset; unset in unit tests
+    /// that bypass the listener.
     pub tls_cert_sha256: Option<String>,
     /// Hood-removal purge: this neighborhood dataset copy has been
     /// retired on this box (removed/withdrawn household, or founder
@@ -2393,17 +2398,46 @@ pub fn dataset_founder_id(store: &Store, is_neighborhood: bool) -> Option<String
         .map(|pk| hex_encode(&pk))
 }
 
+/// Box identity record: the values that name the physical box and
+/// its one listener — TLS certificate pin, advertised node
+/// address/ports, node pubkey, and the wake/TURN box services.
+/// Set once at startup from the certificate/keystore/config owners
+/// (`lib.rs`) and read by [`DatasetRouter::build_dataset_state`]
+/// for every dataset it builds. Values legitimately coincide
+/// across datasets (one cert, one listener, one node key); the
+/// ownership point is that they are sourced here, from the box
+/// owner, never copied out of a sibling dataset's `ApiState`
+/// (shim-pin-lifecycle). Default (unset) serves routers built
+/// without startup wiring.
+#[derive(Clone, Default)]
+pub struct BoxIdentity {
+    pub tls_cert_sha256: Option<String>,
+    pub node_address: String,
+    pub node_api_port: u16,
+    pub node_gossip_port: u16,
+    pub node_pubkey: Option<[u8; PUBKEY_SIZE]>,
+    pub wake_service: Option<Arc<crate::push::WakeService>>,
+    pub turn_service: Option<Arc<crate::turn::TurnService>>,
+}
+
 /// Box dataset policy: the posture inputs every dataset state built
-/// by a [`DatasetRouter`] is derived from. Set once at startup from
-/// node config + the shared scanner; default policy (classifier on,
-/// no lists, no scanner) serves routers built without startup wiring.
+/// by a [`DatasetRouter`] is derived from, plus the box inputs a
+/// per-dataset scanner is built from — the box node signing key
+/// (cloned per dataset scanner), the shared classifier Arc (box
+/// compute, one instance), and the root under which each dataset's
+/// own reader keypair file lives (`<root>/<dataset name>/`). Set
+/// once at startup from node config + keystore; default policy
+/// (classifier on, no lists, no signing key, ephemeral dataset
+/// reader keypairs) serves routers built without startup wiring.
 #[derive(Clone)]
 pub struct DatasetBuildPolicy {
     pub classifier_enabled: bool,
     pub light_datasets: Vec<String>,
     pub full_datasets: Vec<String>,
     pub validator_off_datasets: Vec<String>,
-    pub shared_scanner: Option<Arc<crate::scanner::BoxScanner>>,
+    pub box_signing_key: Option<ed25519_dalek::SigningKey>,
+    pub shared_classifier: Option<Arc<dyn crate::scanner::TextClassifier>>,
+    pub dataset_keys_root: Option<std::path::PathBuf>,
 }
 
 impl Default for DatasetBuildPolicy {
@@ -2413,7 +2447,9 @@ impl Default for DatasetBuildPolicy {
             light_datasets: Vec::new(),
             full_datasets: Vec::new(),
             validator_off_datasets: Vec::new(),
-            shared_scanner: None,
+            box_signing_key: None,
+            shared_classifier: None,
+            dataset_keys_root: None,
         }
     }
 }
@@ -2426,6 +2462,7 @@ pub struct DatasetRouter {
     bench: Option<BenchConfig>,
     hood_homes: crate::hood_homes::HoodHomeStores,
     dataset_policy: DatasetBuildPolicy,
+    box_identity: BoxIdentity,
 }
 
 impl DatasetRouter {
@@ -2437,28 +2474,52 @@ impl DatasetRouter {
             neighborhood_storage: NeighborhoodStorage::default(),
             bench: None,
             dataset_policy: DatasetBuildPolicy::default(),
+            box_identity: BoxIdentity::default(),
         }
     }
 
-    /// Box dataset policy (posture inputs + shared scanner) every
-    /// dataset state built by this router is derived from.
+    /// Box dataset policy (posture inputs + per-dataset scanner
+    /// box inputs) every dataset state built by this router is
+    /// derived from.
     pub fn with_dataset_policy(mut self, policy: DatasetBuildPolicy) -> Self {
         self.dataset_policy = policy;
         self
     }
 
+    /// Box identity record (pin, node identity, wake/TURN services)
+    /// every dataset state built by this router records at build
+    /// time. Set once at startup; never derived from the primary
+    /// dataset's state.
+    pub fn with_box_identity(mut self, identity: BoxIdentity) -> Self {
+        self.box_identity = identity;
+        self
+    }
+
     /// The one dataset-state construction: build an additional
-    /// dataset's `ApiState` from its own store/blob dir, the primary
-    /// template's box-global fields, and this router's dataset
-    /// policy. Used for startup-restored datasets and for hoods
-    /// created at runtime (`POST /neighborhoods/create`) alike, so a
-    /// hood's validator posture, scanner, and LIGHT posture cannot
-    /// differ across a restart. `dataset_founder` is the founding
-    /// household founder (hex) when the caller has it from the
-    /// authenticated founding act; `None` derives it from the store
-    /// via [`dataset_founder_id`]. Extras never carry a gossip
-    /// service in `ApiState` (per-dataset sync pipelines are startup
+    /// dataset's `ApiState` from its own store/blob dir, this
+    /// router's box-identity record and dataset policy. Used for
+    /// startup-restored datasets and for hoods created at runtime
+    /// (`POST /neighborhoods/create`) alike, so a hood's validator
+    /// posture, scanner, and LIGHT posture cannot differ across a
+    /// restart. `dataset_founder` is the founding household
+    /// founder (hex) when the caller has it from the authenticated
+    /// founding act; `None` derives it from the store via
+    /// [`dataset_founder_id`]. Extras never carry a gossip service
+    /// in `ApiState` (per-dataset sync pipelines are startup
     /// wiring in `lib.rs`, not API state).
+    ///
+    /// Identity (shim-pin-lifecycle): box-scoped fields (TLS pin,
+    /// node identity, wake/TURN) are recorded from this router's
+    /// [`BoxIdentity`] — never copied from the primary sibling.
+    /// Dataset-scoped identity is derived here from the dataset
+    /// being built: its own reader keypair (loaded/created under
+    /// `policy.dataset_keys_root/<name>/`, or an ephemeral generated
+    /// keypair when no root is configured), its own `BoxScanner`
+    /// when Full and a box signing key is configured, and the
+    /// self-assert of its own reader pubkey into its own store.
+    /// A reader keypair that cannot be loaded/created is an error
+    /// — callers fail loudly (startup) or reply 500 (runtime
+    /// creation); there is no neighbour-key fallback.
     pub fn build_dataset_state(
         &self,
         name: &str,
@@ -2466,7 +2527,7 @@ impl DatasetRouter {
         blob_dir: std::path::PathBuf,
         is_neighborhood: bool,
         dataset_founder: Option<&str>,
-    ) -> ApiState {
+    ) -> Result<ApiState, String> {
         let policy = &self.dataset_policy;
         let founder_id = dataset_founder.map(|f| f.to_string()).or_else(|| {
             store
@@ -2482,11 +2543,78 @@ impl DatasetRouter {
             founder_id.as_deref(),
             primary_founder.as_deref(),
         );
+        // This dataset's own reader keypair: the dataset identity
+        // record, loaded/created at the one builder. Persistent
+        // when a keys root is configured (stable across restarts);
+        // ephemeral only for filesystem-less datasets (in-memory
+        // runtime hoods, test routers), whose stores are ephemeral
+        // by the same definition.
+        let reader_keystore = match &policy.dataset_keys_root {
+            Some(root) => {
+                let keys_dir = root.join(name);
+                crate::keystore::ensure_reader_keypair(&keys_dir).map_err(|e| {
+                    format!(
+                        "dataset \"{name}\" reader keypair ({}): {e}",
+                        keys_dir.display()
+                    )
+                })?
+            }
+            None => {
+                let mut keystore = crate::keystore::Keystore::new();
+                keystore.generate_keypair().map_err(|e| {
+                    format!("dataset \"{name}\" ephemeral reader keypair: {e}")
+                })?;
+                keystore
+            }
+        };
+        let reader_pubkey = reader_keystore
+            .get_public_key()
+            .map_err(|e| format!("dataset \"{name}\" reader pubkey: {e}"))?;
+        // Own scanner only when Full and the box signing key is
+        // configured: dataset reader keypair + cloned box signing
+        // key + the shared classifier Arc.
         let scanner = if posture == DatasetPosture::Full {
-            policy.shared_scanner.clone()
+            match &policy.box_signing_key {
+                Some(signing) => {
+                    // The one shared classifier is built beside the
+                    // signing key in lib.rs; an unpaired policy is a
+                    // misconfiguration, never a licence to build a
+                    // second per-dataset classifier here.
+                    let classifier =
+                        policy.shared_classifier.clone().ok_or_else(|| {
+                            format!(
+                                "dataset \"{name}\" shared classifier: box signing key configured without the shared classifier"
+                            )
+                        })?;
+                    Some(Arc::new(
+                        crate::scanner::BoxScanner::with_shared_classifier(
+                            signing.clone(),
+                            reader_keystore,
+                            classifier,
+                        )
+                        .map_err(|e| format!("dataset \"{name}\" scanner: {e}"))?,
+                    ))
+                }
+                None => None,
+            }
         } else {
             None
         };
+        // Self-assert this dataset's own reader pubkey in its own
+        // store's box_capabilities entry (founder controls only
+        // key_holder), so a box share addressed to this dataset is
+        // recognised on the dataset that receives it — including
+        // runtime-created hoods, which no startup loop reaches.
+        if let Some(node_pubkey) = self.box_identity.node_pubkey {
+            let guard = store
+                .lock()
+                .map_err(|_| format!("dataset \"{name}\" store lock poisoned"))?;
+            guard
+                .household_record_own_reader_pubkey(&node_pubkey, &reader_pubkey, now_epoch())
+                .map_err(|e| {
+                    format!("dataset \"{name}\" own reader pubkey record: {e}")
+                })?;
+        }
         let validator_off =
             !validator_enabled_for_dataset(is_neighborhood, name, &policy.validator_off_datasets);
         let mut state = ApiState::with_blob_dir(
@@ -2495,16 +2623,16 @@ impl DatasetRouter {
             self.primary.validation_config,
             blob_dir,
         )
-        .with_wake_service(self.primary.wake_service.clone())
-        .with_turn_service(self.primary.turn_service.clone())
-        .with_reader_pubkey(self.primary.reader_pubkey)
+        .with_wake_service(self.box_identity.wake_service.clone())
+        .with_turn_service(self.box_identity.turn_service.clone())
+        .with_reader_pubkey(Some(reader_pubkey))
         .with_node_identity(
-            self.primary.node_address.clone(),
-            self.primary.node_api_port,
-            self.primary.node_gossip_port,
-            self.primary.node_pubkey,
+            self.box_identity.node_address.clone(),
+            self.box_identity.node_api_port,
+            self.box_identity.node_gossip_port,
+            self.box_identity.node_pubkey,
         )
-        .with_tls_cert_sha256(self.primary.tls_cert_sha256.clone())
+        .with_tls_cert_sha256(self.box_identity.tls_cert_sha256.clone())
         .with_scanner(scanner)
         .with_dataset_light(posture == DatasetPosture::Light)
         .with_neighborhood(is_neighborhood)
@@ -2512,7 +2640,7 @@ impl DatasetRouter {
         if is_neighborhood {
             state = state.with_hood_homes(self.effective_hood_homes());
         }
-        state
+        Ok(state)
     }
 
     /// Box-local home stores for hood membership resolution on every
@@ -2549,7 +2677,7 @@ impl DatasetRouter {
         }
         crate::hood_homes::HoodHomeStores::register(
             self.primary.store.clone(),
-            self.dataset_policy.shared_scanner.clone(),
+            self.primary.scanner.clone(),
         )
     }
 
@@ -3149,9 +3277,15 @@ impl DatasetRouter {
                             match self.open_created_neighborhood_store(&name) {
                                 Ok((store, blob_dir)) => {
                                     let founder = hex_encode(requester);
-                                    let state = self.build_dataset_state(
+                                    let state = match self.build_dataset_state(
                                         &name, store, blob_dir, true, Some(&founder),
-                                    );
+                                    ) {
+                                        Ok(state) => state,
+                                        Err(e) => {
+                                            eprintln!("api neighborhoods: dataset identity failed for {name}: {e}");
+                                            return Response::json_error(500, "Dataset identity failed");
+                                        }
+                                    };
                                     (name, state, true)
                                 }
                                 Err(r) => return r,
@@ -3164,9 +3298,15 @@ impl DatasetRouter {
                     match self.open_created_neighborhood_store(&name) {
                         Ok((store, blob_dir)) => {
                             let founder = hex_encode(requester);
-                            let state = self.build_dataset_state(
+                            let state = match self.build_dataset_state(
                                 &name, store, blob_dir, true, Some(&founder),
-                            );
+                            ) {
+                                Ok(state) => state,
+                                Err(e) => {
+                                    eprintln!("api neighborhoods: dataset identity failed for {name}: {e}");
+                                    return Response::json_error(500, "Dataset identity failed");
+                                }
+                            };
                             (name, state, true)
                         }
                         Err(r) => return r,
@@ -3351,8 +3491,13 @@ impl DatasetRouter {
             Err(r) => return r,
         };
         let founder = hex_encode(&neighborhood_founder);
-        let state =
-            self.build_dataset_state(&local_name, store, blob_dir, true, Some(&founder));
+        let state = match self.build_dataset_state(&local_name, store, blob_dir, true, Some(&founder)) {
+            Ok(state) => state,
+            Err(e) => {
+                eprintln!("api neighborhoods: dataset identity failed for {local_name}: {e}");
+                return Response::json_error(500, "Dataset identity failed");
+            }
+        };
         if !self.register_dataset(local_name.clone(), state) {
             self.discard_neighborhood_files(&local_name);
             return Response::json_error(409, "Neighborhood dataset already exists");
@@ -21511,29 +21656,41 @@ mod tests {
         let hb = make_identity(41, 42, "phone", now);
         let mut reader = crate::keystore::Keystore::new();
         reader.generate_keypair().unwrap();
-        let reader_pk = reader.get_public_key().unwrap();
+        let primary_reader_pk = reader.get_public_key().unwrap();
         let node_signing = SigningKey::from_bytes(&[0x5Au8; 32]);
         let node_pk = node_signing.verifying_key().to_bytes();
-        let scanner = Arc::new(
-            crate::scanner::BoxScanner::with_classifier(
-                node_signing,
-                reader,
-                Box::new(crate::scanner::WordlistClassifier),
-            )
-            .unwrap(),
-        );
+        // The primary carries DISTINCT box/reader values from the
+        // router's box identity + policy below: if the builder
+        // borrowed anything from the primary sibling (the old
+        // shim), the assertions on box2.local/ddeeff/own-reader
+        // would fail.
         let primary = empty_state()
             .with_node_identity("box.local".to_string(), 8000, 9000, Some(node_pk))
             .with_tls_cert_sha256(Some("aabbcc".to_string()))
-            .with_reader_pubkey(Some(reader_pk));
+            .with_reader_pubkey(Some(primary_reader_pk));
         seed_founder(&primary, &fa, &recovery_pk, now);
-        let router = DatasetRouter::new(primary).with_dataset_policy(DatasetBuildPolicy {
-            classifier_enabled: true,
-            light_datasets: Vec::new(),
-            full_datasets: Vec::new(),
-            validator_off_datasets: vec!["hood-off".to_string()],
-            shared_scanner: Some(scanner.clone()),
-        });
+        let router = DatasetRouter::new(primary)
+            .with_box_identity(BoxIdentity {
+                tls_cert_sha256: Some("ddeeff".to_string()),
+                node_address: "box2.local".to_string(),
+                node_api_port: 8100,
+                node_gossip_port: 9100,
+                node_pubkey: Some(node_pk),
+                wake_service: None,
+                turn_service: None,
+            })
+            .with_dataset_policy(DatasetBuildPolicy {
+                classifier_enabled: true,
+                light_datasets: Vec::new(),
+                full_datasets: Vec::new(),
+                validator_off_datasets: vec!["hood-off".to_string()],
+                box_signing_key: Some(node_signing.clone()),
+                shared_classifier: Some(Arc::from(
+                    Box::new(crate::scanner::WordlistClassifier)
+                        as Box<dyn crate::scanner::TextClassifier>,
+                )),
+                dataset_keys_root: None,
+            });
         let fresh_store = || {
             let s = Store::open_in_memory().unwrap();
             s.init_schema().unwrap();
@@ -21542,49 +21699,103 @@ mod tests {
         let blobs = std::path::PathBuf::from("/tmp/tw-build-dataset-state-test");
         // Runtime-created shape (founding founder hint, as
         // POST /neighborhoods/create passes it): primary-founded
-        // hood is Full with the shared scanner; the listed name is
-        // validator-off; box-global fields come from the primary.
-        let runtime = router.build_dataset_state(
-            "hood-off",
-            fresh_store(),
-            blobs.clone(),
-            true,
-            Some(&hex_encode(&fa.member_pk)),
-        );
+        // hood is Full with its OWN scanner on its OWN reader key;
+        // the listed name is validator-off; box fields come from
+        // the router box identity, not the primary above.
+        let runtime_store = fresh_store();
+        let runtime = router
+            .build_dataset_state(
+                "hood-off",
+                runtime_store.clone(),
+                blobs.clone(),
+                true,
+                Some(&hex_encode(&fa.member_pk)),
+            )
+            .expect("ephemeral dataset identity builds");
         assert!(runtime.is_neighborhood);
         assert!(runtime.validator_off, "listed hood name must be validator-off");
         assert!(!runtime.dataset_light, "primary-founded hood stays Full");
-        assert!(
-            runtime.scanner.as_ref().is_some_and(|s| Arc::ptr_eq(s, &scanner)),
-            "Full hood carries the shared scanner"
+        let runtime_reader = runtime.reader_pubkey.expect("own reader pubkey");
+        assert_ne!(
+            runtime_reader, primary_reader_pk,
+            "extra dataset must not advertise the primary's reader pubkey"
         );
-        assert_eq!(runtime.node_address, "box.local");
-        assert_eq!(runtime.node_api_port, 8000);
-        assert_eq!(runtime.node_gossip_port, 9000);
+        let runtime_scanner = runtime
+            .scanner
+            .as_ref()
+            .expect("Full hood carries its own scanner");
+        assert_eq!(
+            *runtime_scanner.reader_pubkey(),
+            runtime_reader,
+            "scanner is built on this dataset's own reader keypair"
+        );
+        assert_eq!(runtime.node_address, "box2.local");
+        assert_eq!(runtime.node_api_port, 8100);
+        assert_eq!(runtime.node_gossip_port, 9100);
         assert_eq!(runtime.node_pubkey, Some(node_pk));
-        assert_eq!(runtime.reader_pubkey, Some(reader_pk));
-        assert_eq!(runtime.tls_cert_sha256.as_deref(), Some("aabbcc"));
+        assert_eq!(runtime.tls_cert_sha256.as_deref(), Some("ddeeff"));
         assert!(runtime.hood_homes.hosts_household(&fa.member_pk));
-        // Foreign-founded hood (join hint): LIGHT, no scanner.
-        let foreign = router.build_dataset_state(
-            "hood-foreign",
-            fresh_store(),
-            blobs.clone(),
-            true,
-            Some(&hex_encode(&hb.member_pk)),
+        // The builder self-asserts the dataset's own reader pubkey
+        // into its own store (runtime hoods get no startup loop).
+        {
+            let guard = runtime_store.lock().unwrap();
+            let caps = guard.household_box_capabilities().unwrap();
+            assert_eq!(
+                caps.get(&hex_encode(&node_pk))
+                    .and_then(|c| c.reader_pubkey),
+                Some(runtime_reader),
+                "own store records own reader pubkey"
+            );
+        }
+        // A second Full dataset gets a distinct reader identity and
+        // a distinct scanner — no shared scanner Arc.
+        let second = router
+            .build_dataset_state(
+                "hood-full2",
+                fresh_store(),
+                blobs.clone(),
+                true,
+                Some(&hex_encode(&fa.member_pk)),
+            )
+            .expect("ephemeral dataset identity builds");
+        assert_ne!(second.reader_pubkey, Some(runtime_reader));
+        assert!(
+            !Arc::ptr_eq(
+                second.scanner.as_ref().unwrap(),
+                runtime.scanner.as_ref().unwrap()
+            ),
+            "each Full dataset carries its own scanner instance"
         );
+        // Foreign-founded hood (join hint): LIGHT, no scanner, but
+        // still its own reader identity and the box pin.
+        let foreign = router
+            .build_dataset_state(
+                "hood-foreign",
+                fresh_store(),
+                blobs.clone(),
+                true,
+                Some(&hex_encode(&hb.member_pk)),
+            )
+            .expect("ephemeral dataset identity builds");
         assert!(foreign.dataset_light, "foreign-founded hood runs LIGHT");
         assert!(foreign.scanner.is_none(), "LIGHT hood carries no scanner");
         assert!(!foreign.validator_off, "unlisted hood name stays validator-ON");
+        let foreign_reader = foreign.reader_pubkey.expect("own reader pubkey");
+        assert_ne!(foreign_reader, primary_reader_pk);
+        assert_ne!(foreign_reader, runtime_reader);
+        assert_eq!(foreign.node_address, "box2.local");
+        assert_eq!(foreign.tls_cert_sha256.as_deref(), Some("ddeeff"));
         // Non-neighborhood datasets are never opted out, even when
         // the name is listed.
-        let home = router.build_dataset_state(
-            "hood-off",
-            fresh_store(),
-            blobs.clone(),
-            false,
-            Some(&hex_encode(&fa.member_pk)),
-        );
+        let home = router
+            .build_dataset_state(
+                "hood-off",
+                fresh_store(),
+                blobs.clone(),
+                false,
+                Some(&hex_encode(&fa.member_pk)),
+            )
+            .expect("ephemeral dataset identity builds");
         assert!(!home.validator_off);
         // Startup-restored shape (no hint; founder derived from the
         // persisted clan_config) derives the identical posture for
@@ -21600,7 +21811,9 @@ mod tests {
             },
         );
         multi_hood_seed_clan(&restored_seed, &hb.member_pk, "Birch Clan", now);
-        let restored = router.build_dataset_state("hood-foreign", restored_store, blobs, true, None);
+        let restored = router
+            .build_dataset_state("hood-foreign", restored_store, blobs, true, None)
+            .expect("ephemeral dataset identity builds");
         assert_eq!(restored.dataset_light, foreign.dataset_light);
         assert_eq!(restored.scanner.is_none(), foreign.scanner.is_none());
         assert_eq!(restored.validator_off, foreign.validator_off);
@@ -21626,7 +21839,9 @@ mod tests {
             light_datasets: Vec::new(),
             full_datasets: Vec::new(),
             validator_off_datasets: Vec::new(),
-            shared_scanner: None,
+            box_signing_key: None,
+            shared_classifier: None,
+            dataset_keys_root: None,
         });
         let fresh_store = || {
             let s = Store::open_in_memory().unwrap();
@@ -21650,8 +21865,9 @@ mod tests {
             pre_clan.lock().unwrap().hood_neighborhood_founder_pubkey(),
             Some(hb.member_pk)
         );
-        let built =
-            router.build_dataset_state("hood-pre-clan", pre_clan, blobs.clone(), true, None);
+        let built = router
+            .build_dataset_state("hood-pre-clan", pre_clan, blobs.clone(), true, None)
+            .expect("ephemeral dataset identity builds");
         assert!(
             built.dataset_light,
             "member-row foreign founder must posture LIGHT"
@@ -21674,8 +21890,9 @@ mod tests {
             ).unwrap();
             assert!(s.clan_config_get().is_none());
         }
-        let built =
-            router.build_dataset_state("hood-partial", partial, blobs.clone(), true, None);
+        let built = router
+            .build_dataset_state("hood-partial", partial, blobs.clone(), true, None)
+            .expect("ephemeral dataset identity builds");
         assert!(
             built.dataset_light,
             "partial clan blob must not scrape the primary founder"
@@ -21687,8 +21904,149 @@ mod tests {
             seed_founder(&state, &fa, &recovery_pk, now);
             state.store.clone()
         };
-        let built = router.build_dataset_state("home-extra", home_store, blobs, false, None);
+        let built = router
+            .build_dataset_state("home-extra", home_store, blobs, false, None)
+            .expect("ephemeral dataset identity builds");
         assert!(!built.dataset_light, "primary-founded home extra stays Full");
+    }
+
+    #[test]
+    fn build_dataset_state_persistent_reader_keypair_owned_by_dataset() {
+        // Shim-pin-lifecycle persistent mode: with a dataset keys
+        // root configured, the builder loads/creates the dataset's
+        // OWN reader keypair file under <root>/<name>/ — stable for
+        // that dataset across builds (restarts), distinct from
+        // every sibling dataset, 0600, inside the temp dir the
+        // key-write guard allows for tests.
+        let now = now_epoch();
+        let recovery_pk = SigningKey::from_bytes(&[99u8; 32]).verifying_key().to_bytes();
+        let fa = make_identity(31, 32, "phone", now);
+        let node_signing = SigningKey::from_bytes(&[0x5Au8; 32]);
+        let node_pk = node_signing.verifying_key().to_bytes();
+        let primary = empty_state();
+        seed_founder(&primary, &fa, &recovery_pk, now);
+        let root = std::env::temp_dir().join(format!(
+            "tinyweb-pinlife-test-{}-keysroot",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        let router = DatasetRouter::new(primary)
+            .with_box_identity(BoxIdentity {
+                tls_cert_sha256: Some("aabbcc".to_string()),
+                node_address: String::new(),
+                node_api_port: 8000,
+                node_gossip_port: 9000,
+                node_pubkey: Some(node_pk),
+                wake_service: None,
+                turn_service: None,
+            })
+            .with_dataset_policy(DatasetBuildPolicy {
+                classifier_enabled: true,
+                light_datasets: Vec::new(),
+                full_datasets: Vec::new(),
+                validator_off_datasets: Vec::new(),
+                box_signing_key: Some(node_signing.clone()),
+                shared_classifier: Some(Arc::from(
+                    Box::new(crate::scanner::WordlistClassifier)
+                        as Box<dyn crate::scanner::TextClassifier>,
+                )),
+                dataset_keys_root: Some(root.clone()),
+            });
+        let fresh_store = || {
+            let s = Store::open_in_memory().unwrap();
+            s.init_schema().unwrap();
+            Arc::new(Mutex::new(s))
+        };
+        let blobs = std::path::PathBuf::from("/tmp/tw-build-dataset-state-test");
+        let founder = hex_encode(&fa.member_pk);
+        let store_a = fresh_store();
+        let first = router
+            .build_dataset_state("hood-a", store_a.clone(), blobs.clone(), true, Some(&founder))
+            .expect("persistent dataset identity builds");
+        let first_reader = first.reader_pubkey.expect("own reader pubkey");
+        assert_eq!(
+            first.scanner.as_ref().unwrap().reader_pubkey(),
+            &first_reader,
+            "scanner opens shares sealed to this dataset's reader"
+        );
+        let key_file = root.join("hood-a").join(crate::keystore::READER_KEY_FILENAME);
+        assert!(key_file.is_file(), "dataset reader keypair persisted: {}", key_file.display());
+        assert_eq!(std::fs::read(&key_file).unwrap().len(), 64);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&key_file).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600, "dataset reader key file must be 0600");
+        }
+        // Rebuild (restart) for the same dataset: same identity.
+        let second = router
+            .build_dataset_state("hood-a", fresh_store(), blobs.clone(), true, Some(&founder))
+            .expect("persistent dataset identity rebuilds");
+        assert_eq!(second.reader_pubkey, Some(first_reader));
+        // A sibling dataset owns a different keypair file + pubkey.
+        let sibling = router
+            .build_dataset_state("hood-b", fresh_store(), blobs, true, Some(&founder))
+            .expect("sibling dataset identity builds");
+        assert_ne!(sibling.reader_pubkey, Some(first_reader));
+        assert!(root.join("hood-b").join(crate::keystore::READER_KEY_FILENAME).is_file());
+        // Own store recorded own reader at build time.
+        let guard = store_a.lock().unwrap();
+        let caps = guard.household_box_capabilities().unwrap();
+        assert_eq!(
+            caps.get(&hex_encode(&node_pk)).and_then(|c| c.reader_pubkey),
+            Some(first_reader)
+        );
+        drop(guard);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn build_dataset_state_refuses_unpaired_signing_key_without_shared_classifier() {
+        // Shim-pin-lifecycle review blocker: a Full dataset whose
+        // policy carries a box signing key but no shared classifier
+        // must fail the build loudly. The builder owns per-dataset
+        // identity and must never invent a second classifier
+        // instance — lib.rs builds the one shared classifier beside
+        // the signing key. Callers surface this like every other
+        // identity failure (startup-fatal / runtime-500).
+        let now = now_epoch();
+        let recovery_pk = SigningKey::from_bytes(&[99u8; 32]).verifying_key().to_bytes();
+        let fa = make_identity(31, 32, "phone", now);
+        let node_signing = SigningKey::from_bytes(&[0x5Au8; 32]);
+        let primary = empty_state();
+        seed_founder(&primary, &fa, &recovery_pk, now);
+        let router = DatasetRouter::new(primary).with_dataset_policy(DatasetBuildPolicy {
+            classifier_enabled: true,
+            light_datasets: Vec::new(),
+            full_datasets: Vec::new(),
+            validator_off_datasets: Vec::new(),
+            box_signing_key: Some(node_signing),
+            shared_classifier: None,
+            dataset_keys_root: None,
+        });
+        let store = {
+            let s = Store::open_in_memory().unwrap();
+            s.init_schema().unwrap();
+            Arc::new(Mutex::new(s))
+        };
+        let blobs = std::path::PathBuf::from("/tmp/tw-build-dataset-state-test");
+        // Primary-founded hood hint => Full posture, the only path
+        // that builds a scanner from the signing key.
+        let result = router.build_dataset_state(
+            "hood-unpaired",
+            store,
+            blobs,
+            true,
+            Some(&hex_encode(&fa.member_pk)),
+        );
+        let err = match result {
+            Ok(_) => panic!("signing key without the shared classifier must refuse"),
+            Err(e) => e,
+        };
+        assert!(
+            err.contains("hood-unpaired") && err.contains("shared classifier"),
+            "refusal names the dataset and the missing shared classifier: {err}"
+        );
     }
 
     #[test]
@@ -21701,7 +22059,9 @@ mod tests {
             light_datasets: Vec::new(),
             full_datasets: Vec::new(),
             validator_off_datasets: vec![derived.clone()],
-            shared_scanner: None,
+            box_signing_key: None,
+            shared_classifier: None,
+            dataset_keys_root: None,
         });
         // Found-create at runtime: the created hood honors the
         // box validator opt-out for its (derived) name.
