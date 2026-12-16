@@ -204,12 +204,6 @@ fn check_envelope_common(envelope: &Envelope, content_type: u32, updated_at: u64
     Ok(())
 }
 
-fn check_actor(store: &Store, member: &[u8; 32], device: &[u8; 32], now: u64) -> Result<()> {
-    if !store.user_exists(member) { return Err(Error::ActorNotEnrolled(format!("member={} is not registered", hex(member)))); }
-    if !store.device_is_trusted(member, device, now)? { return Err(Error::ActorNotEnrolled(format!("member={} device={}", hex(member), hex(device)))); }
-    Ok(())
-}
-
 pub fn verify_watch_item_envelope(store: &Store, envelope: &Envelope, now: u64) -> Result<WatchLibraryItem> {
     match verify_item_inner(store, envelope, now) {
         Ok(r) => Ok(r),
@@ -240,7 +234,9 @@ fn verify_item_inner(store: &Store, envelope: &Envelope, now: u64) -> Result<Wat
     check_envelope_common(envelope, CONTENT_WATCH_LIBRARY_ITEM, item.updated_at, &item.actor_device_pubkey)?;
     let digest = watch_item_digest(&item);
     verify_digest_signature(actor_device, &digest, &item.signature)?;
-    check_actor(store, actor_member, actor_device, now)?;
+    store
+        .check_actor(actor_member, actor_device, now)
+        .map_err(|e| Error::ActorNotEnrolled(crate::store::actor_gate_message(e)))?;
     // Only the adder may issue versions of their item.
     if actor_member != added_by { return Err(Error::NotAuthorized("watch item actor is not its adder".into())); }
     store.watch_items_project_pending()?;
@@ -281,7 +277,9 @@ fn verify_progress_inner(store: &Store, envelope: &Envelope, now: u64) -> Result
     check_envelope_common(envelope, CONTENT_WATCH_PROGRESS, p.updated_at, &p.actor_device_pubkey)?;
     let digest = watch_progress_digest(&p);
     verify_digest_signature(actor_device, &digest, &p.signature)?;
-    check_actor(store, actor_member, actor_device, now)?;
+    store
+        .check_actor(actor_member, actor_device, now)
+        .map_err(|e| Error::ActorNotEnrolled(crate::store::actor_gate_message(e)))?;
     store.watch_progress_project_pending()?;
     if let Some(current) = store.watch_progress_get(&p.actor_member_pubkey, &p.item_id)? {
         if p.updated_at < current.updated_at { return Err(Error::StaleVersion(format!("progress at {} older than held {}", p.updated_at, current.updated_at))); }

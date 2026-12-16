@@ -23,6 +23,10 @@
 #      `tinyweb bootstrap-founder` for the founder name given.
 #   5. Self-verifies: starts the node via start.sh and requires
 #      GET /health to answer 200 over a fresh HTTPS connection.
+#      That probe needs curl (or wget) on PATH; the installer checks
+#      for one before doing any work and refuses early with the
+#      apt fix named, because stock Debian 12 ships neither and the
+#      old failure blamed the node after a 60s wait.
 #
 # The hood neighborhood dataset is structural in the node binary
 # itself; the installer sets no dataset env vars.
@@ -358,8 +362,50 @@ port_in_use() {
     (exec 3<>"/dev/tcp/127.0.0.1/$1") 2>/dev/null
 }
 
+# ---------------------------------------------------------------------------
+# Health probe tool: curl if present, else wget, else refuse early
+# ---------------------------------------------------------------------------
+# verify_health probes the node's self-signed HTTPS /health endpoint.
+# That needs a TLS-capable download tool: curl, or wget (its
+# --no-check-certificate accepts the node's self-signed cert, the
+# wget spelling of curl -k). Stock Debian 12 ships neither, so main
+# checks before doing any work: with no tool the old installer did
+# the whole install, started a healthy node, then blamed the node
+# ("/health did not answer 200") after a 60s wait of silent 000s.
+# A plain /dev/tcp or process probe is not a fallback here: it
+# would claim success without ever seeing an HTTP 200 over TLS.
+HEALTH_TOOL=""
+detect_health_tool() {
+    if command -v curl >/dev/null 2>&1; then HEALTH_TOOL="curl"; return 0; fi
+    if command -v wget >/dev/null 2>&1; then HEALTH_TOOL="wget"; return 0; fi
+    HEALTH_TOOL=""; return 1
+}
+
+require_health_tool() {
+    detect_health_tool && return 0
+    die "no download tool found: this installer needs curl (or wget) to check that the node came up over HTTPS, but neither curl nor wget is installed on this box. Install curl with: apt-get install -y curl (run it with sudo if you are not root), then run this install command again. Nothing has been installed yet."
+}
+
+# One fresh HTTPS GET of /health into file $1; prints 200 or 000.
+health_http_code() {
+    local out="$1" code=""
+    if [ "$HEALTH_TOOL" = "wget" ]; then
+        if wget -q --no-check-certificate --no-proxy -O "$out" \
+            "https://127.0.0.1:${API_PORT}/health" 2>/dev/null; then
+            echo "200"
+        else
+            echo "000"
+        fi
+    else
+        code="$(curl -sk --noproxy '*' -o "$out" -w '%{http_code}' \
+            "https://127.0.0.1:${API_PORT}/health" 2>/dev/null || true)"
+        echo "${code:-000}"
+    fi
+}
+
 verify_health() {
-    local pid="$1" deadline=$((SECONDS + 60)) code body
+    local pid="$1" deadline=$((SECONDS + 60)) code
+    if [ -z "$HEALTH_TOOL" ]; then detect_health_tool || true; fi
     while [ "$SECONDS" -lt "$deadline" ]; do
         if ! kill -0 "$pid" 2>/dev/null; then
             echo "install: error: node process $pid exited during startup" >&2
@@ -367,9 +413,7 @@ verify_health() {
             return 1
         fi
         # Fresh connection per attempt: no keep-alive reuse.
-        body="$(curl -sk --noproxy '*' -o /tmp/.tinyweb-health.$$ -w '%{http_code}' \
-            "https://127.0.0.1:${API_PORT}/health" 2>/dev/null || echo 000)"
-        code="$body"
+        code="$(health_http_code /tmp/.tinyweb-health.$$)"
         if [ "$code" = "200" ]; then
             if grep -q '"healthy"' /tmp/.tinyweb-health.$$ 2>/dev/null; then
                 rm -f /tmp/.tinyweb-health.$$
@@ -397,6 +441,12 @@ main() {
 
     case "$API_PORT" in *[!0-9]*|'') die "--api-port must be a number, got: $API_PORT" ;; esac
     case "$GOSSIP_PORT" in *[!0-9]*|'') die "--gossip-port must be a number, got: $GOSSIP_PORT" ;; esac
+
+    # Before any work: the self-verify probe needs curl or wget.
+    # Stock Debian 12 ships neither; refuse here, not after the
+    # whole install has run and the node has started.
+    require_health_tool
+    info "download tool: $HEALTH_TOOL (for the /health self-check)"
 
     local bin
     bin="$(find_binary)"

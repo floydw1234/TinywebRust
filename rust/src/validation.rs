@@ -737,6 +737,32 @@ mod tests {
     // -- Primitive byte compatibility -------------------------------------
 
     #[test]
+    fn envelope_digest_matches_bench_js_vector() {
+        // Cross-implementation vector: the bench JS
+        // `envelopeDigest` (client/web-ui/src/utils/chatMedia.js)
+        // produced bb5aa2… for this header + payload "hello".
+        let envelope = Envelope {
+            header: Some(EnvelopeHeader {
+                version: 1,
+                content_type: 165,
+                schema_version: 1,
+                timestamp: 1_700_000_000,
+                sender_pubkey: vec![0x22; 32],
+                recipients_pubkey: Vec::new(),
+                group_id: Vec::new(),
+            }),
+            payload_ciphertext: b"hello".to_vec(),
+            ..Default::default()
+        };
+        let digest = compute_envelope_signing_digest(&envelope).expect("digest");
+        let hex: String = digest.iter().map(|b| format!("{b:02x}")).collect();
+        assert_eq!(
+            hex,
+            "bb5aa2fedacab923175f4323f7a264390f54c8c70e2ae5688882561e6a323dfd"
+        );
+    }
+
+    #[test]
     fn sha256_matches_openssl_known_vector() {
         // SHA256("abc") as produced by OpenSSL.
         let expected: [u8; 32] = [

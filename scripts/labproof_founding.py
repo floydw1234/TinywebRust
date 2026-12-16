@@ -17,8 +17,26 @@ Flow proven: founder creates on A; family on B is invited by box
 URL (direct delivery into B's Front Door inbox), sees the pending
 join, declines -> nothing in the clan; re-invited, accepts ->
 bulletin (hood event) on A appears on B; a third household never
-invited gets 401; B withdraws, rejoins, then the neighborhood
-founder removes B -> tombstone replicates and replication stops.
+invited gets 401; B withdraws ITSELF -> B keeps its hood copy
+flagged withdrawn (the member row's withdrawn status is the flag:
+record present and readable locally on B by its founder, hood
+access refused as for a non-member) -> rejoin approved through the
+ordinary invite/admit/accept path clears the flag and restores
+access; then the neighborhood founder removes B -> tombstone at
+its owner (A), B's copy purges, and replication stops. At
+found/accept each founder supplies a founder-signed family_roster
+(same record as scripts/labproof_serverpurge.py), so the roster
+copies replicate — the peer merge refuses unsigned box-derived
+placeholders by design.
+
+Current model (CB-1): primary founder setup only (hood founder
+setup retired Dec 16); found/admit/accept run before pairing.
+Pair approval on B's still-empty hood store goes through the
+box-local home founder bootstrap (FB approves; FA, a non-local
+founder on B, must be refused); if neither approver succeeds the
+script stops there with an explicit bootstrap message (exit 2)
+instead of seeding any workaround. The replication steps after
+pairing run only when pairing approves on both boxes.
 """
 import hashlib, json, os, struct, sys, time
 from urllib.parse import urlparse
@@ -60,6 +78,17 @@ def clan_sigs(name, household_name, at):
     accept = FA.member.sign(sha(b"TWNBHACCEPT\0" + FA.member_pk + FA.member_pk + le64(at) + sha(household_name.encode()))).signature.hex()
     return found, admit, accept
 
+def roster_body(founder_ident, members, at):
+    # Founder-signed family roster: same record, same digest, same
+    # signing owner (the founder member key) as
+    # scripts/labproof_serverpurge.py roster_body. The box verifies it
+    # (parse_family_roster_body) and records it signed; peer sync then
+    # stores the copy through the unchanged replicated merge.
+    sorted_pks = sorted(members)
+    digest = sha(b"TWNBHROSTER\0" + founder_ident.member_pk + le64(len(sorted_pks)) + b"".join(sorted_pks) + le64(at))
+    sig = founder_ident.member.sign(digest).signature.hex()
+    return {"member_pubkeys": [p.hex() for p in sorted_pks], "updated_at": at, "signature": sig}
+
 def make_invite(label, expires):
     id_bytes = hashlib.sha256(("founding-invite-" + label).encode()).digest()[:16]
     word_key = sha(b"TWREMOTEWORDS1\0" + id_bytes + b"maple river stone")
@@ -92,22 +121,37 @@ def admit_b(at):
                     "admit_signature": sig})
 
 def members(base, ident=FA):
+    # HTTP status is explicit: a non-200 (or a 200 without a members
+    # list) is never presented as an empty roster. Returns
+    # (http_status, rows_or_None, raw_body); rows is None unless a
+    # 200 roster was actually observed. http_status 0 means a 200
+    # response carried no valid roster (malformed), so callers'
+    # `http == 200` checks still fail closed.
     s, v = h.req(ident, "GET", base, "/d/hood/neighborhood/members")
-    return s, (v.get("members", []) if isinstance(v, dict) else [])
+    if not isinstance(v, dict) or not isinstance(v.get("members"), list):
+        return (s if s != 200 else 0), None, v
+    if s != 200:
+        return s, None, v
+    return s, v["members"], v
 
 def member_status(base, founder_pk, ident=FA):
-    _, ms = members(base, ident)
+    # Returns (http_status, member_status_or_None). Callers must check
+    # the HTTP status: (404, None) means "no roster observed", which
+    # differs from (200, None) "row absent from an observed roster".
+    s, ms, _v = members(base, ident)
+    if ms is None:
+        return s, None
     for m in ms:
         if m.get("household_founder_pubkey") == founder_pk:
-            return m.get("status")
-    return None
+            return s, m.get("status")
+    return s, None
 
 def wait_status(base, founder_pk, want, timeout=240):
     deadline = time.time() + timeout
     last = None
     while time.time() < deadline:
         last = member_status(base, founder_pk)
-        if last == want: return True, last
+        if last[0] == 200 and last[1] == want: return True, last
         time.sleep(5)
     return False, last
 
@@ -120,59 +164,52 @@ def pair_hood():
                       {"node_pubkey": a_pk, "address": A_HOST, "api_port": A_PORT,
                        "gossip_port": 19021, "tls_cert_sha256": ha.get("tls_cert_sha256")})
     report("pair: A->B hood pair request", s == 200, f"{s} {v}")
+    b_results = []
     rid = v.get("request_id")
     if rid:
+        # FA is a non-local founder on B and must be refused (401);
+        # FB is B's box-local home founder and approves on B's
+        # still-empty hood store through the pair bootstrap. Both
+        # outcomes are checked exactly; neither is a pass-by-default.
         s2, v2 = h.req(FA, "POST", B, "/d/hood/sync/pair/approve", {"request_id": rid})
-        report("pair: B approves A (hood)", s2 == 200, f"{s2} {v2}")
+        b_results.append(("FA", s2))
+        report("pair: B refuses FA approver (non-local founder, by design)", s2 == 401, f"{s2} {v2}")
+        s2, v2 = h.req(FB, "POST", B, "/d/hood/sync/pair/approve", {"request_id": rid})
+        b_results.append(("FB", s2))
+        report("pair: B approves A (hood, by FB)", s2 == 200, f"{s2} {v2}")
     s, v = h.node_req(B_NODE_KEY, "POST", A, "/d/hood/sync/pair/request",
                       {"node_pubkey": b_pk, "address": B_HOST, "api_port": B_PORT,
                        "gossip_port": 19022, "tls_cert_sha256": hb.get("tls_cert_sha256")})
     report("pair: B->A hood pair request", s == 200, f"{s} {v}")
+    a_ok = False
     rid = v.get("request_id")
     if rid:
         s2, v2 = h.req(FA, "POST", A, "/d/hood/sync/pair/approve", {"request_id": rid})
-        report("pair: A approves B (hood)", s2 == 200, f"{s2} {v2}")
-    return hb
+        a_ok = s2 == 200
+        report("pair: A approves B (hood, by FA)", a_ok, f"{s2} {v2}")
+    b_ok = any(s2 == 200 for _, s2 in b_results)
+    return hb, a_ok, b_ok, b_results
 
 def main():
-    # Setup: FA founds home + hood on A, home on B, hood replica on B.
+    # Setup (current model, CB-1): primary founder setup only, on A and
+    # B. Hood datasets hold families, not seeded founder rows; hood
+    # authority comes from founding below, never from founder setup.
     s, v = h.setup_founder(A, "", FA, "Founder A")
     report("setup: home founded on A", s in (200, 409), f"-> {s}")
-    s, v = h.setup_founder(A, "/d/hood", FA, "Founder A")
-    report("setup: hood founded on A", s in (200, 409), f"-> {s}")
     s, v = h.setup_founder(B, "", FB, "Founder B")
     report("setup: home founded on B", s in (200, 409), f"-> {s}")
-    s, v = h.setup_founder(B, "/d/hood", FA, "Founder A")
-    report("setup: hood replica seeded on B", s in (200, 409), f"-> {s}")
 
-    # Pair hood datasets before founding so replication can start as soon as the clan exists.
-    hb_health = pair_hood()
-    time.sleep(8)
-
-    # Create: FA founds the clan on A's hood.
+    # Create: FA founds the clan on A's hood (before any pairing).
     at = h.now()
     found, admit, accept = clan_sigs(CLAN, "Founding Household", at)
     s, v = h.req(FA, "POST", A, "/d/hood/neighborhood/found",
                  {"neighborhood_name": CLAN, "household_id": HOUSEHOLD_ID,
                   "founding_household_name": "Founding Household", "founded_at": at,
-                  "signature": found, "admit_signature": admit, "accept_signature": accept})
+                  "signature": found, "admit_signature": admit, "accept_signature": accept,
+                  "family_roster": roster_body(FA, [FA.member_pk], at)})
     ok = s == 200 and v.get("clan_config", {}).get("neighborhood_name") == CLAN \
         and v.get("member", {}).get("status") == "active"
     report("create: clan founded on A (config + founding household active)", ok, f"-> {s} {v}")
-
-    # Let the first hood roster round replicate before asserting clan view.
-    time.sleep(12)
-
-    # Clan-config replicates to B's hood.
-    clan_ok, last = False, None
-    deadline = time.time() + 240
-    while time.time() < deadline:
-        s, v = h.req(FA, "GET", B, "/d/hood/neighborhood/clan")
-        last = (s, v)
-        if s == 200 and (v.get("clan_config") or {}).get("neighborhood_name") == CLAN:
-            clan_ok = True; break
-        time.sleep(5)
-    report("create: clan-config replicated to B hood", clan_ok, f"last={last}")
 
     # Invite #1 by box URL -> direct delivery into B's inbox.
     expires = h.now() + 24 * 3600
@@ -201,8 +238,8 @@ def main():
         and v.get("cleanup", {}).get("hood_pending_deleted") is True \
         and v.get("cleanup", {}).get("founder_inbox_marked") is True
     report("decline: B declines from inbox (cleanup forwarded)", ok, f"-> {s} {v}")
-    st = member_status(A, FB.member_pk.hex())
-    report("decline: nothing about B persists in the clan on A", st is None, f"members status for B={st}")
+    hs, st = member_status(A, FB.member_pk.hex())
+    report("decline: nothing about B persists in the clan on A", hs == 200 and st is None, f"members HTTP {hs} status for B={st}")
     s, v = h.req(FA, "GET", A, "/frontdoor/inbox")
     out = v.get("outgoing", []) if isinstance(v, dict) else []
     report("decline: founder sent-state shows declined",
@@ -217,9 +254,42 @@ def main():
     aat = h.now()
     asig = FB.member.sign(sha(b"TWNBHACCEPT\0" + FA.member_pk + FB.member_pk + le64(aat) + sha(b"Household B"))).signature.hex()
     s, v = h.req(FB, "POST", B, "/frontdoor/inbox/accept",
-                 {"invite_id": inv2["invite_id"], "accepted_at": aat, "accept_signature": asig})
+                 {"invite_id": inv2["invite_id"], "accepted_at": aat, "accept_signature": asig,
+                  "family_roster": roster_body(FB, [FB.member_pk], aat)})
     ok = s == 200 and v.get("status") == "accepted" and v.get("member", {}).get("status") == "active"
     report("accept: B buys in from inbox, active on founding hood", ok, f"-> {s} {v}")
+    hs, st = member_status(A, FB.member_pk.hex())
+    report("accept: B active on founding hood (A)", hs == 200 and st == "active", f"members HTTP {hs} status for B on A={st}")
+
+    # Pair hood datasets only after found/admit/accept (current model).
+    # On B's still-empty hood store the box-local home founder (FB)
+    # approves through the pair bootstrap; if both approvers refuse,
+    # stop explicitly there, with no seeded workaround and no silent
+    # pass. Replication steps below run only when pairing approves
+    # on both boxes.
+    hb_health, a_ok, b_ok, b_results = pair_hood()
+    b_both_401 = len(b_results) == 2 and all(s2 == 401 for _, s2 in b_results)
+    if not b_ok and b_both_401:
+        print("STOP bootstrap: POST /d/hood/sync/pair/approve on B (empty hood store) has no authorized pair-approver: FA and FB both 401 User not registered. Pairing bootstrap missing on this server; replication-dependent founding steps not run.", flush=True)
+        print("FOUNDING LIVE: STOPPED at pair-approve bootstrap (exit 2; not a pass)", flush=True)
+        return 2
+    if not (a_ok and b_ok):
+        failed = [n for n, ok in RESULTS if not ok]
+        print(f"FOUNDING LIVE: {len(RESULTS) - len(failed)}/{len(RESULTS)} passed")
+        return 1
+    time.sleep(8)
+
+    # Clan-config replicates to B's hood.
+    clan_ok, last = False, None
+    deadline = time.time() + 240
+    while time.time() < deadline:
+        s, v = h.req(FA, "GET", B, "/d/hood/neighborhood/clan")
+        last = (s, v)
+        if s == 200 and (v.get("clan_config") or {}).get("neighborhood_name") == CLAN:
+            clan_ok = True; break
+        time.sleep(5)
+    report("create: clan-config replicated to B hood", clan_ok, f"last={last}")
+
     ok, last = wait_status(B, FB.member_pk.hex(), "active")
     report("accept: active membership replicated to B hood", ok, f"last={last}")
     s, v = h.create_event(A, "/d/hood", FA, "founding-bulletin-1", "founding-b1")
@@ -229,7 +299,11 @@ def main():
     s, v = h.req(GHOST, "GET", A, "/d/hood/users")
     report("isolation: third household never invited gets 401 in hood", s == 401, f"-> {s}")
 
-    # Withdraw (own founder), then rejoin via a third invite.
+    # Withdraw (own founder; executed on A, so A's roster is the tombstone
+    # owner view). Self-withdrawal KEEPS B's hood copy flagged withdrawn:
+    # the withdrawn row is present at HTTP 200 on B, the record stays
+    # readable locally by the withdrawn founder, and every other hood
+    # route refuses exactly as for a non-member. No purge, no auto-rejoin.
     wat = h.now()
     wsig = FB.member.sign(sha(b"TWNBHWITHDR\0" + FA.member_pk + FB.member_pk + le64(wat))).signature.hex()
     s, v = h.jhttp("POST", A, "/d/hood/neighborhood/withdraw",
@@ -237,8 +311,21 @@ def main():
                     "household_founder_pubkey": FB.member_pk.hex(),
                     "removed_at": wat, "signature": wsig})
     report("withdraw: B's founder withdraws B", s == 200 and v.get("status") == "withdrawn", f"-> {s} {v}")
+    ok, last = wait_status(A, FB.member_pk.hex(), "withdrawn")
+    report("withdraw: tombstone at owner (A roster/members view)", ok, f"last=(http, member_status)={last}")
     ok, last = wait_status(B, FB.member_pk.hex(), "withdrawn")
-    report("withdraw: tombstone replicated to B hood", ok, f"last={last}")
+    report("withdraw: B keeps flagged copy (withdrawn row present on B hood)", ok, f"last=(http, member_status)={last}")
+    s, v = h.req(FB, "GET", B, "/d/hood/neighborhood/clan")
+    clan_members = v.get("members", []) if isinstance(v, dict) else []
+    ok = s == 200 and (v.get("clan_config") or {}).get("neighborhood_name") == CLAN \
+        and any(m.get("household_founder_pubkey") == FB.member_pk.hex()
+                and m.get("status") == "withdrawn" for m in clan_members)
+    report("withdraw: clan record readable locally on B by withdrawn founder, flagged withdrawn", ok, f"-> {s} {v}")
+    s, v = h.req(FB, "GET", B, "/d/hood/users")
+    report("withdraw: hood access refused for withdrawn founder (users 401)", s == 401, f"-> {s}")
+
+    # Rejoin via the existing invite/admit/accept path: approval
+    # clears the flag (no auto-rejoin on replication alone).
     inv3, _wk3 = make_invite("three", h.now() + 24 * 3600)
     s, v = admit_b(h.now())
     report("rejoin: hood admission pending (third invite)", s == 200 and v.get("status") == "pending", f"-> {s}")
@@ -247,10 +334,19 @@ def main():
     aat = h.now()
     asig = FB.member.sign(sha(b"TWNBHACCEPT\0" + FA.member_pk + FB.member_pk + le64(aat) + sha(b"Household B"))).signature.hex()
     s, v = h.req(FB, "POST", B, "/frontdoor/inbox/accept",
-                 {"invite_id": inv3["invite_id"], "accepted_at": aat, "accept_signature": asig})
-    report("rejoin: B accepts again", s == 200 and v.get("status") == "accepted", f"-> {s} {v}")
+                 {"invite_id": inv3["invite_id"], "accepted_at": aat, "accept_signature": asig,
+                  "family_roster": roster_body(FB, [FB.member_pk], aat)})
+    ok = s == 200 and v.get("status") == "accepted" and v.get("member", {}).get("status") == "active"
+    report("rejoin: B accepts again, active on founding hood", ok, f"-> {s} {v}")
     ok, last = wait_status(B, FB.member_pk.hex(), "active")
-    report("rejoin: active again on B hood", ok, f"last={last}")
+    report("rejoin: flag cleared, active again on B hood", ok, f"last=(http, member_status)={last}")
+    s, v = h.req(FB, "GET", B, "/d/hood/neighborhood/clan")
+    clan_members = v.get("members", []) if isinstance(v, dict) else []
+    ok = s == 200 and any(m.get("household_founder_pubkey") == FB.member_pk.hex()
+                          and m.get("status") == "active" for m in clan_members)
+    report("rejoin: access restored on B hood (clan 200, member active)", ok, f"-> {s} {v}")
+    s, v = h.req(FB, "GET", B, "/d/hood/users")
+    report("rejoin: hood access restored for withdrawn-turned-active founder (users 200)", s == 200, f"-> {s}")
 
     # Removal by the neighborhood founder stops replication.
     rat = h.now()
@@ -261,12 +357,16 @@ def main():
                     "removed_at": rat, "signature": rsig,
                     "peer_node_pubkey": hb_health.get("node_pubkey")})
     report("remove: neighborhood founder removes B", s == 200 and v.get("status") == "removed", f"-> {s} {v}")
-    ok, last = wait_status(B, FB.member_pk.hex(), "removed")
-    report("remove: tombstone replicated to B, dropped from member list", ok, f"last={last}")
-    s, ms = members(A)
-    active = [m for m in ms if m.get("status") == "active"]
+    # Same owner rule as withdraw: retirement fires on `removed` too,
+    # before B's next GET is served, so B's members endpoint can never
+    # return the removed row. Observe the tombstone at its owner (A);
+    # the replication-stopped bulletin check below still covers B.
+    ok, last = wait_status(A, FB.member_pk.hex(), "removed")
+    report("remove: tombstone at owner (A roster/members view)", ok, f"last=(http, member_status)={last}")
+    hs, ms, _v = members(A)
+    active = [m for m in ms if m.get("status") == "active"] if hs == 200 else []
     report("remove: A member list has only the founding household active",
-           len(active) == 1 and active[0].get("household_founder_pubkey") == HOUSEHOLD_ID, f"-> {ms}")
+           hs == 200 and len(active) == 1 and active[0].get("household_founder_pubkey") == HOUSEHOLD_ID, f"members HTTP {hs} -> {ms}")
     s, v = h.create_event(A, "/d/hood", FA, "founding-after-remove", "founding-ar")
     report("remove: new bulletin post on A", s in (200, 202), f"-> {s}")
     time.sleep(90)

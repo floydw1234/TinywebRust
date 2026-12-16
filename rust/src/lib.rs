@@ -5,6 +5,7 @@ pub mod discovery;
 pub mod encryption;
 pub mod events;
 pub mod gossip;
+pub mod hood_homes;
 pub mod identity;
 pub mod keystore;
 pub mod locations;
@@ -58,6 +59,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use ed25519_dalek::{Signer, SigningKey};
 use prost::Message as _;
 
+use crate::api::DatasetPosture;
 use crate::discovery::{discover_peers, DiscoveryConfig};
 use crate::gossip::GossipService;
 use crate::proto::{Envelope, EnvelopeHeader, NodeRegistration};
@@ -92,6 +94,10 @@ pub struct NodeConfig {
     /// Shared secret for the wake endpoint
     /// (`TINYWEB_WAKE_SECRET`); `None` disables wake-ups.
     pub wake_secret: Option<String>,
+    /// Control-plane TURN credentials endpoint
+    /// (`TINYWEB_TURN_URL`); shares `wake_secret`, so `None`
+    /// there disables TURN credentials too.
+    pub turn_url: String,
     /// Box classifier / auto-scan switch (`TINYWEB_CLASSIFIER`);
     /// `false` skips scanner construction entirely (no ONNX init).
     pub classifier_enabled: bool,
@@ -127,6 +133,12 @@ pub struct NodeConfig {
     /// `TINYWEB_DATASETS` entries rejected by
     /// [`parse_datasets`], kept so startup can log each one.
     pub datasets_rejected: Vec<String>,
+    /// Dev bench dir (`TINYWEB_BENCH_DIR`, `--bench-dir`);
+    /// `None` disables bench serving + the dev gate entirely.
+    pub bench_dir: Option<PathBuf>,
+    /// Dev gate key (`TINYWEB_DEV_KEY`, env only — never a flag);
+    /// `None` with a bench dir fails closed.
+    pub dev_key: Option<String>,
 }
 
 impl Default for NodeConfig {
@@ -149,6 +161,7 @@ impl Default for NodeConfig {
             log_level: "INFO".to_string(),
             wake_url: push::DEFAULT_WAKE_URL.to_string(),
             wake_secret: None,
+            turn_url: turn::DEFAULT_TURN_URL.to_string(),
             classifier_enabled: true,
             light_datasets: Vec::new(),
             full_datasets: Vec::new(),
@@ -157,6 +170,8 @@ impl Default for NodeConfig {
             validator_off_datasets: Vec::new(),
             validator_off_rejected: Vec::new(),
             datasets_rejected: Vec::new(),
+            bench_dir: None,
+            dev_key: None,
         }
     }
 }
@@ -247,80 +262,22 @@ fn parse_datasets(value: Option<&str>) -> (Vec<String>, Vec<String>) {
     (valid, rejected)
 }
 
-/// Per-dataset serving posture: the single decision gating both
-/// classification and box-share acceptance on this box.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-enum DatasetPosture {
-    Full,
-    Light,
-}
-
-/// Posture for one dataset: `TINYWEB_CLASSIFIER=off` forces the
-/// node's own dataset Light; otherwise a dataset listed in
-/// `TINYWEB_LIGHT_DATASETS` runs Light; everything else is Full.
-/// Posture for an ADDITIONAL dataset (P2): like
-/// [`dataset_posture`], plus the neighborhood default — a
-/// dataset founded by a different household than this box's
-/// primary (a joined neighborhood, replicated here) runs LIGHT
-/// unless this box was granted FULL for it via
-/// `TINYWEB_FULL_DATASETS` (the neighborhood key-holding grant,
-/// off by default). A dataset founded by the primary household
-/// (hosted home) keeps the default FULL posture.
-fn extra_dataset_posture(
-    config: &NodeConfig,
-    dataset_id: Option<&str>,
-    primary_id: Option<&str>,
-) -> (DatasetPosture, &'static str) {
-    if !config.classifier_enabled {
-        return (DatasetPosture::Light, "TINYWEB_CLASSIFIER=off");
-    }
-    if let Some(id) = dataset_id {
-        if config.light_datasets.iter().any(|d| d == id) {
-            return (DatasetPosture::Light, "TINYWEB_LIGHT_DATASETS");
-        }
-        if config.full_datasets.iter().any(|d| d == id) {
-            return (DatasetPosture::Full, "TINYWEB_FULL_DATASETS");
-        }
-        if let Some(primary) = primary_id {
-            if id != primary {
-                return (DatasetPosture::Light, "neighborhood default (foreign-founded)");
-            }
-        }
-    }
-    (DatasetPosture::Full, "default")
-}
-
-fn dataset_posture(
-    config: &NodeConfig,
-    dataset_id: Option<&str>,
-) -> (DatasetPosture, &'static str) {
-    if !config.classifier_enabled {
-        return (DatasetPosture::Light, "TINYWEB_CLASSIFIER=off");
-    }
-    if let Some(id) = dataset_id {
-        if config.light_datasets.iter().any(|d| d == id) {
-            return (DatasetPosture::Light, "TINYWEB_LIGHT_DATASETS");
-        }
-    }
-    (DatasetPosture::Full, "default")
-}
-
 /// Whether this box validates `dataset_name`: ON by default for
 /// every neighborhood dataset, OFF only when the owner listed the
 /// name in `TINYWEB_VALIDATOR_OFF_DATASETS`. Non-neighborhood
 /// datasets are never opted out (the primary home always serves).
+/// The rule itself lives in `api.rs` next to dataset-state
+/// construction; this wrapper only reads the names out of config.
 pub fn validator_enabled_for(config: &NodeConfig, dataset_name: &str) -> bool {
-    if !config
+    let is_neighborhood = config
         .neighborhood_datasets
         .iter()
-        .any(|n| n == dataset_name)
-    {
-        return true;
-    }
-    !config
-        .validator_off_datasets
-        .iter()
-        .any(|n| n == dataset_name)
+        .any(|n| n == dataset_name);
+    api::validator_enabled_for_dataset(
+        is_neighborhood,
+        dataset_name,
+        &config.validator_off_datasets,
+    )
 }
 
 /// Opt-out names that match no served neighborhood dataset: a
@@ -468,6 +425,11 @@ pub fn apply_env_overrides(config: &mut NodeConfig) {
             config.wake_secret = Some(v);
         }
     }
+    if let Ok(v) = std::env::var("TINYWEB_TURN_URL") {
+        if !v.is_empty() {
+            config.turn_url = v;
+        }
+    }
     if let Ok(v) = std::env::var("TINYWEB_CLASSIFIER") {
         config.classifier_enabled = classifier_setting_enabled(Some(&v));
     }
@@ -490,6 +452,16 @@ pub fn apply_env_overrides(config: &mut NodeConfig) {
         let (valid, rejected) = parse_datasets(Some(&v));
         config.validator_off_datasets = valid;
         config.validator_off_rejected = rejected;
+    }
+    if let Ok(v) = std::env::var("TINYWEB_BENCH_DIR") {
+        if !v.is_empty() {
+            config.bench_dir = Some(PathBuf::from(v));
+        }
+    }
+    if let Ok(v) = std::env::var("TINYWEB_DEV_KEY") {
+        if !v.is_empty() {
+            config.dev_key = Some(v);
+        }
     }
     if let Ok(v) = std::env::var("TINYWEB_LOG_LEVEL") {
         if v.eq_ignore_ascii_case("ERROR") {
@@ -522,6 +494,7 @@ fn print_usage(program: &str) {
     println!("  -g, --gossip-port <port> Gossip UDP port (default: 9000)");
     println!("  -p, --api-port <port>    HTTP API port (default: 8000)");
     println!("  -d, --debug              Enable debug logging");
+    println!("  --bench-dir <path>       Serve the dev bench from <path> (or TINYWEB_BENCH_DIR)");
     println!("  -h, --help               Show this help message");
     println!();
     println!("Subcommands:");
@@ -573,6 +546,16 @@ pub fn parse_args(args: &[String], mut config: NodeConfig) -> Result<ParseResult
             "-d" | "--debug" => {
                 config.debug_mode = true;
                 i += 1;
+            }
+            "--bench-dir" => {
+                let Some(value) = args.get(i + 1) else {
+                    return Err(format!("Unknown option: {arg}"));
+                };
+                if value.is_empty() {
+                    return Err("--bench-dir requires a non-empty path".to_string());
+                }
+                config.bench_dir = Some(PathBuf::from(value));
+                i += 2;
             }
             "-h" | "--help" => return Ok(ParseResult::Help),
             _ => return Err(format!("Unknown option: {arg}")),
@@ -823,7 +806,10 @@ pub fn merge_created_neighborhood_datasets(config: &mut NodeConfig, created: &[S
 }
 
 /// Founder member pubkey (lowercase hex) of the household in
-/// `store`, or `None` when no founder row exists yet.
+/// `store`, or `None` when no founder row exists yet. Primary
+/// dataset only; additional datasets derive their posture founder
+/// via `api::dataset_founder_id` (the Store founder resolver for
+/// neighborhoods, the home founder row otherwise).
 fn founder_pubkey_hex(store: &Store) -> Option<String> {
     match store.roster_users_list() {
         Ok(rows) => rows
@@ -910,9 +896,10 @@ pub struct FounderBootstrap {
 /// Create the founding member, their first device, and the
 /// household recovery key record directly in `store`
 /// (DESIGN.md §3.2 first-boot: the setup path is the
-/// authorization. The phone-driven HTTP counterpart,
-/// `POST /setup/founder`, writes exactly these records from
-/// client-supplied keys.)
+/// authorization. This CLI and the phone-driven HTTP counterpart,
+/// `POST /setup/founder`, share the one writer,
+/// `Store::founder_setup`; this function only generates the keys
+/// and prints the secrets.)
 /// Refuses when the household already has any member — after
 /// the founder exists, every join goes through the pairing
 /// flow with an approver's signature.
@@ -922,12 +909,6 @@ pub fn bootstrap_founder_in_store(
     device_label: &str,
     now: u64,
 ) -> Result<FounderBootstrap, String> {
-    let count = store.user_count().map_err(|e| e.to_string())?;
-    if count > 0 {
-        return Err(format!(
-            "household already has {count} member(s); founding bootstrap only runs on an empty node"
-        ));
-    }
     let mut member = keystore::MemberKeystore::new();
     member.generate_member_key().map_err(|e| e.to_string())?;
     let device_pubkey = member.add_device_key(device_label).map_err(|e| e.to_string())?;
@@ -938,32 +919,24 @@ pub fn bootstrap_founder_in_store(
     recovery.generate_keypair().map_err(|e| e.to_string())?;
     let recovery_pubkey = recovery.get_public_key().map_err(|e| e.to_string())?;
 
+    let cert_bytes = cert.encode_to_vec();
+    let cert_hash: [u8; 32] = Sha256::digest(&cert_bytes).into();
     store
-        .user_register_with_role(
+        .founder_setup(
             &member_pubkey,
             display_name,
-            crate::store::HouseholdMemberRole::Founder,
+            &cert,
+            &cert_bytes,
+            &cert_hash,
+            Some(&recovery_pubkey),
+            now,
         )
-        .map_err(|e| e.to_string())?;
-    store.device_add(&cert, now).map_err(|e| e.to_string())?;
-    store
-        .recovery_approver_add(&recovery_pubkey, "backup card", now)
-        .map_err(|e| e.to_string())?;
-    let cert_hash: [u8; 32] = Sha256::digest(cert.encode_to_vec()).into();
-    store
-        .enrollment_insert(&store::EnrollmentRecord {
-            id: 0,
-            member_pubkey,
-            device_pubkey,
-            cert_hash,
-            approver_kind: "founder".to_string(),
-            approver_member_pubkey: None,
-            approver_device_pubkey: None,
-            approval_signature: Vec::new(),
-            approval_timestamp: now,
-            created_at: now,
-        })
-        .map_err(|e| e.to_string())?;
+        .map_err(|e| match e {
+            crate::store::Error::FounderHouseholdNotEmpty { count } => format!(
+                "household already has {count} member(s); founding bootstrap only runs on an empty node"
+            ),
+            other => other.to_string(),
+        })?;
 
     let member_secret = member
         .member_keystore()
@@ -1179,6 +1152,7 @@ fn install_signal_handlers() {
 
 /// An additional dataset opened at startup, awaiting its
 /// `ApiState` (built once the shared services exist).
+#[derive(Clone)]
 struct ExtraDataset {
     name: String,
     store: Arc<Mutex<Store>>,
@@ -1187,51 +1161,22 @@ struct ExtraDataset {
     validator_off: bool,
 }
 
-/// Box-global services shared by every dataset's `ApiState`:
-/// wake/TURN Arcs, the box reader pubkey, node identity fields
-/// and the TLS fingerprint (one physical box = one identity).
+/// Box-owned values startup hands to dataset construction:
+/// wake/TURN Arcs, node identity fields and the TLS fingerprint
+/// (box identity — one physical box, one listener, one cert;
+/// recorded on every dataset from this record, never copied from
+/// a sibling dataset), plus the **primary** dataset's own reader
+/// pubkey. Extra datasets never read that field: the one builder
+/// derives each extra's own reader identity (shim-pin-lifecycle).
 struct SharedApiServices {
     wake_service: Option<Arc<push::WakeService>>,
     turn_service: Option<Arc<turn::TurnService>>,
-    reader_pubkey: Option<[u8; 32]>,
+    primary_reader_pubkey: Option<[u8; 32]>,
     node_address: String,
     api_port: u16,
     gossip_port: u16,
     node_pubkey: Option<[u8; 32]>,
     tls_cert_sha256: String,
-}
-
-/// Build one dataset's `ApiState` from its own store/blob dir,
-/// the shared box services, and its posture-gated scanner.
-fn build_dataset_api_state(
-    shared: &SharedApiServices,
-    store: Arc<Mutex<Store>>,
-    gossip: Option<Arc<Mutex<GossipService>>>,
-    validation_config: GossipValidationConfig,
-    blob_dir: PathBuf,
-    scanner: Option<Arc<scanner::BoxScanner>>,
-    posture: DatasetPosture,
-    is_neighborhood: bool,
-    validator_off: bool,
-    home_store: Option<Arc<Mutex<Store>>>,
-    home_scanner: Option<Arc<scanner::BoxScanner>>,
-) -> api::ApiState {
-    api::ApiState::with_blob_dir(store, gossip, validation_config, blob_dir)
-        .with_wake_service(shared.wake_service.clone())
-        .with_turn_service(shared.turn_service.clone())
-        .with_reader_pubkey(shared.reader_pubkey)
-        .with_node_identity(
-            shared.node_address.clone(),
-            shared.api_port,
-            shared.gossip_port,
-            shared.node_pubkey,
-        )
-        .with_tls_cert_sha256(Some(shared.tls_cert_sha256.clone()))
-        .with_scanner(scanner)
-        .with_dataset_light(posture == DatasetPosture::Light)
-        .with_neighborhood(is_neighborhood)
-        .with_validator_off(validator_off)
-        .with_home_carry(home_store, home_scanner)
 }
 
 fn posture_label(posture: DatasetPosture) -> &'static str {
@@ -1257,6 +1202,15 @@ fn log_dataset_line(name: &str, db_path: &std::path::Path, founder_id: Option<&s
 /// Because `config` has passed through
 /// [`ensure_structural_hood_dataset`] by this point, the `hood`
 /// dataset is always among the extras on a normally started box.
+/// The primary state is built here (it is the only dataset with a
+/// gossip service; its reader identity is the designated keys
+/// directory keypair); every extra is built by the one
+/// [`api::DatasetRouter::build_dataset_state`] — the same builder
+/// runtime hood creation uses — which derives the extra's own
+/// reader keypair/scanner and records box identity from the
+/// router's box record, never from the primary sibling
+/// (shim-pin-lifecycle). A dataset identity failure is fatal:
+/// startup must not serve half-configured.
 #[allow(clippy::too_many_arguments)]
 fn build_dataset_router(
     shared: &SharedApiServices,
@@ -1266,48 +1220,75 @@ fn build_dataset_router(
     validation_config: GossipValidationConfig,
     primary_posture: DatasetPosture,
     primary_scanner: Option<Arc<scanner::BoxScanner>>,
-    shared_scanner: Option<Arc<scanner::BoxScanner>>,
+    box_signing_key: Option<ed25519_dalek::SigningKey>,
+    shared_classifier: Option<Arc<dyn scanner::TextClassifier>>,
+    dataset_keys_root: Option<PathBuf>,
     extra_datasets: Vec<ExtraDataset>,
-) -> api::DatasetRouter {
-    let api_state = build_dataset_api_state(
-        shared,
-        primary_store.clone(),
-        gossip,
-        validation_config,
-        blob_dir(),
-        primary_scanner,
-        primary_posture,
-        false,
-        false,
-        None,
-        None,
-    );
-    let mut router = api::DatasetRouter::new(api_state);
+) -> Result<api::DatasetRouter, String> {
+    let hood_homes =
+        hood_homes::HoodHomeStores::register(primary_store.clone(), primary_scanner.clone());
+    let tls_pin = if shared.tls_cert_sha256.is_empty() {
+        None
+    } else {
+        Some(shared.tls_cert_sha256.clone())
+    };
+    let api_state = api::ApiState::with_blob_dir(primary_store, gossip, validation_config, blob_dir())
+        .with_wake_service(shared.wake_service.clone())
+        .with_turn_service(shared.turn_service.clone())
+        .with_reader_pubkey(shared.primary_reader_pubkey)
+        .with_node_identity(
+            shared.node_address.clone(),
+            shared.api_port,
+            shared.gossip_port,
+            shared.node_pubkey,
+        )
+        .with_tls_cert_sha256(tls_pin.clone())
+        .with_scanner(primary_scanner)
+        .with_dataset_light(primary_posture == DatasetPosture::Light)
+        .with_neighborhood(false)
+        .with_validator_off(false);
+    let box_identity = api::BoxIdentity {
+        tls_cert_sha256: tls_pin,
+        node_address: shared.node_address.clone(),
+        node_api_port: shared.api_port,
+        node_gossip_port: shared.gossip_port,
+        node_pubkey: shared.node_pubkey,
+        wake_service: shared.wake_service.clone(),
+        turn_service: shared.turn_service.clone(),
+    };
+    let dataset_policy = api::DatasetBuildPolicy {
+        classifier_enabled: config.classifier_enabled,
+        light_datasets: config.light_datasets.clone(),
+        full_datasets: config.full_datasets.clone(),
+        validator_off_datasets: config.validator_off_datasets.clone(),
+        box_signing_key,
+        shared_classifier,
+        dataset_keys_root,
+    };
+    let mut router = api::DatasetRouter::new(api_state)
+        .with_hood_homes(hood_homes)
+        .with_dataset_policy(dataset_policy)
+        .with_box_identity(box_identity);
     for extra in extra_datasets {
-        let extra_scanner = if extra.posture == DatasetPosture::Full {
-            shared_scanner.clone()
-        } else {
-            None
-        };
-        let extra_state = build_dataset_api_state(
-            shared,
+        let is_neighborhood = config
+            .neighborhood_datasets
+            .iter()
+            .any(|n| n == &extra.name);
+        let extra_state = router.build_dataset_state(
+            &extra.name,
             extra.store,
-            None,
-            validation_config,
             extra.blob_dir,
-            extra_scanner,
-            extra.posture,
-            config.neighborhood_datasets.iter().any(|n| n == &extra.name),
-            extra.validator_off,
-            Some(primary_store.clone()),
-            shared_scanner.clone(),
-        );
+            is_neighborhood,
+            None,
+        )?;
         router = router.with_dataset(extra.name, extra_state);
     }
-    router.with_neighborhood_storage(
-        PathBuf::from("state/datasets"),
-        neighborhood_manifest_path(),
-    )
+    Ok(router
+        .with_neighborhood_storage(
+            PathBuf::from("state/datasets"),
+            neighborhood_manifest_path(),
+        )
+        .with_dev_bench(config.bench_dir.clone(), config.dev_key.clone()))
 }
 
 /// STUN is optional (calls fall back to TURN/direct): try to start
@@ -1375,6 +1356,21 @@ pub fn run() -> i32 {
     if let Err(e) = config.validate() {
         eprintln!("error: configuration validation failed: {e}");
         return 1;
+    }
+    if let Some(dir) = &config.bench_dir {
+        if let Err(e) = api::validate_dev_bench_dir(dir) {
+            eprintln!("error: {e}");
+            return 1;
+        }
+        println!(
+            "bench: serving {} (gate: {})",
+            dir.display(),
+            if config.dev_key.is_some() {
+                "enabled"
+            } else {
+                "fail-closed (no key)"
+            }
+        );
     }
     println!(
         "dataset \"{}\": structural neighborhood dataset always-on (served under /d/{}/)",
@@ -1476,10 +1472,19 @@ pub fn run() -> i32 {
         };
         let founder_id = {
             let s = extra_store.lock().unwrap();
-            founder_pubkey_hex(&s)
+            let is_neighborhood = config
+                .neighborhood_datasets
+                .iter()
+                .any(|n| n == name);
+            api::dataset_founder_id(&s, is_neighborhood)
         };
-        let (posture, posture_reason) =
-            extra_dataset_posture(&config, founder_id.as_deref(), primary_founder_id.as_deref());
+        let (posture, posture_reason) = api::extra_dataset_posture(
+            config.classifier_enabled,
+            &config.light_datasets,
+            &config.full_datasets,
+            founder_id.as_deref(),
+            primary_founder_id.as_deref(),
+        );
         log_dataset_line(name, &extra_db_path, founder_id.as_deref(), posture, posture_reason);
         let validator_off = !validator_enabled_for(&config, name);
         if validator_off {
@@ -1575,7 +1580,11 @@ pub fn run() -> i32 {
         let s = store.lock().unwrap();
         founder_pubkey_hex(&s)
     };
-    let (posture, posture_reason) = dataset_posture(&config, dataset_id.as_deref());
+    let (posture, posture_reason) = api::dataset_posture(
+        config.classifier_enabled,
+        &config.light_datasets,
+        dataset_id.as_deref(),
+    );
     log_dataset_line("primary", &db_path, dataset_id.as_deref(), posture, posture_reason);
     match (&dataset_id, posture) {
         (Some(id), DatasetPosture::Light) => {
@@ -1594,68 +1603,81 @@ pub fn run() -> i32 {
         }
     }
 
-    // Box auto-scan (Brief S3): with a node signing key loaded,
-    // build the scanner (node key signs flag records; the reader
-    // keypair opens the box's session shares). Without a node key
-    // there is nothing to sign flags with, so scanning stays off
-    // and the node says so once, plainly. The classifier path
-    // taken (ONNX or wordlist fallback) is named in the log line;
-    // no message content is ever logged. A LIGHT posture never
-    // constructs the scanner (no ONNX init).
-    // One scanner is shared by every Full dataset: BoxScanner
-    // holds no store (it takes `&Store` per call, and callers
-    // pass the handling dataset's store), so a shared Arc scans
-    // each dataset against its own store. It is built only when
-    // at least one dataset runs Full (a Light-only box, e.g.
-    // TINYWEB_CLASSIFIER=off, never pays ONNX init).
+    // Box auto-scan inputs (Brief S3, shim-pin-lifecycle): each
+    // Full dataset gets its OWN scanner — its own reader keypair
+    // (dataset identity) plus the box node signing key (box
+    // identity, cloned per scanner; it signs flag records) over
+    // ONE shared classifier instance. The classifier is box
+    // compute; sharing it moves no key material. It is built only
+    // when at least one dataset runs Full (a Light-only box, e.g.
+    // TINYWEB_CLASSIFIER=off, never pays ONNX init). Without a node
+    // key there is nothing to sign flags with, so scanning stays
+    // off and the node says so once, plainly. No message content
+    // is ever logged.
     let any_full = posture == DatasetPosture::Full
         || extra_datasets.iter().any(|d| d.posture == DatasetPosture::Full);
-    let shared_scanner: Option<Arc<scanner::BoxScanner>> = if !any_full {
+    let mut box_signing_key: Option<SigningKey> = None;
+    let mut shared_classifier: Option<Arc<dyn scanner::TextClassifier>> = None;
+    if !any_full {
         if posture_reason == "TINYWEB_CLASSIFIER=off" {
             println!("classifier: disabled by config");
         } else {
             println!("classifier: disabled for light dataset");
         }
-        None
     } else if key_loaded {
         match keystore::keystore_get_private_key() {
             Ok(secret) => {
                 let mut seed = [0u8; 32];
                 seed.copy_from_slice(&secret[..32]);
-                let node_signing = SigningKey::from_bytes(&seed);
-                match scanner::BoxScanner::new(node_signing, reader_keystore) {
-                    Ok(scanner) => {
-                        println!(
-                            "Box auto-scan ready (classifier={})",
-                            scanner.classifier_name()
-                        );
-                        Some(Arc::new(scanner))
-                    }
-                    Err(e) => {
-                        eprintln!("error: box auto-scan unavailable: {e}");
-                        None
-                    }
-                }
+                let classifier: Arc<dyn scanner::TextClassifier> =
+                    Arc::from(scanner::default_classifier());
+                println!(
+                    "Box auto-scan ready (classifier={})",
+                    classifier.name()
+                );
+                box_signing_key = Some(SigningKey::from_bytes(&seed));
+                shared_classifier = Some(classifier);
             }
             Err(e) => {
                 eprintln!("error: box auto-scan unavailable: node key not loaded: {e}");
-                None
             }
         }
     } else {
         println!("Box auto-scan disabled (no node keypair loaded)");
-        None
-    };
-    // The primary dataset's scanner slot (gossip pipeline + its
-    // ApiState): the shared scanner, only when primary is Full.
-    let box_scanner: Option<Arc<scanner::BoxScanner>> = if posture == DatasetPosture::Full {
-        shared_scanner.clone()
-    } else {
-        None
-    };
+    }
+    // The primary dataset's own scanner (gossip pipeline + its
+    // ApiState): primary reader keypair + box signing key over the
+    // shared classifier, only when primary is Full. Extra datasets'
+    // scanners are built by `DatasetRouter::build_dataset_state`
+    // from the same box signing key + classifier over each extra's
+    // own reader keypair.
+    let box_scanner: Option<Arc<scanner::BoxScanner>> =
+        if posture == DatasetPosture::Full {
+            match (&box_signing_key, &shared_classifier) {
+                (Some(signing), Some(classifier)) => {
+                    match scanner::BoxScanner::with_shared_classifier(
+                        signing.clone(),
+                        reader_keystore,
+                        classifier.clone(),
+                    ) {
+                        Ok(scanner) => Some(Arc::new(scanner)),
+                        Err(e) => {
+                            eprintln!("error: box auto-scan unavailable: {e}");
+                            None
+                        }
+                    }
+                }
+                _ => None,
+            }
+        } else {
+            None
+        };
 
-    // Self-assert this box's reader pubkey in its own
-    // box_capabilities entry (founder controls only key_holder).
+    // Self-assert the primary dataset's own reader pubkey in its
+    // own box_capabilities entry (founder controls only
+    // key_holder). Extra datasets self-assert their own reader
+    // pubkeys inside `build_dataset_state` — no startup loop
+    // stamps one dataset's key into another's store.
     if key_loaded {
         if let (Ok(node_pubkey), Some(reader_pk)) =
             (keystore::keystore_get_public_key(), reader_pubkey)
@@ -1667,24 +1689,6 @@ pub fn run() -> i32 {
                 now_epoch(),
             ) {
                 eprintln!("error: failed to record own reader pubkey: {e}");
-            }
-            drop(s);
-            // Extra datasets hold their own box_capabilities rows:
-            // without the same self-assert, a neighborhood box share
-            // addressed to this box is never recognised as a box share
-            // on the dataset that would receive it.
-            for extra in &extra_datasets {
-                let s = extra.store.lock().unwrap();
-                if let Err(e) = s.household_record_own_reader_pubkey(
-                    &node_pubkey,
-                    &reader_pk,
-                    now_epoch(),
-                ) {
-                    eprintln!(
-                        "error: failed to record own reader pubkey for dataset \"{}\": {e}",
-                        extra.name
-                    );
-                }
             }
         }
     }
@@ -1713,6 +1717,71 @@ pub fn run() -> i32 {
             return 1;
         }
     }
+
+    // Push wake-ups: without a wake secret they are disabled
+    // (registration endpoints still work); say so once, plainly.
+    let wake_config = push::WakeConfig {
+        url: config.wake_url.clone(),
+        secret: config.wake_secret.clone(),
+    };
+    let wake_service = wake_config.service();
+    if wake_service.is_none() {
+        println!("push: wake-ups disabled (TINYWEB_WAKE_SECRET not set); push token registration still available");
+    }
+    // TURN credentials share the wake secret; without it the
+    // endpoint replies 503 (not configured).
+    let turn_config = turn::TurnConfig {
+        url: config.turn_url.clone(),
+        secret: config.wake_secret.clone(),
+    };
+    let turn_service = turn_config.service();
+    if turn_service.is_none() {
+        println!("turn: credentials disabled (TINYWEB_WAKE_SECRET not set)");
+    }
+
+    // HTTP API state (C `start_http_api` / `gossip_api_start`): one
+    // ApiState per dataset over the box-owned record. Built before
+    // the sync loops below so each extra dataset's ingest pipeline
+    // takes that dataset's own scanner from its built state
+    // (`build_dataset_state` derives it); extras get no gossip
+    // service (P1: API only). The sync loops iterate a clone of the
+    // extras opened above.
+    let shared_api = SharedApiServices {
+        wake_service,
+        turn_service,
+        primary_reader_pubkey: reader_pubkey,
+        node_address: if !config.hostname.is_empty() {
+            config.hostname.clone()
+        } else if !config.node_id.is_empty() {
+            config.node_id.clone()
+        } else {
+            String::new()
+        },
+        api_port: config.api_port,
+        gossip_port: config.gossip_port,
+        node_pubkey: keystore::keystore_get_public_key().ok(),
+        tls_cert_sha256: tls_identity.cert_sha256.clone(),
+    };
+    let sync_extras = extra_datasets.clone();
+    let router = match build_dataset_router(
+        &shared_api,
+        &config,
+        store.clone(),
+        Some(service.clone()),
+        validation_config,
+        posture,
+        box_scanner.clone(),
+        box_signing_key,
+        shared_classifier,
+        Some(keystore::designated_keys_dir().join("datasets")),
+        extra_datasets,
+    ) {
+        Ok(router) => router,
+        Err(e) => {
+            eprintln!("error: failed to build dataset router: {e}");
+            return 1;
+        }
+    };
 
     // Discovery (C `discover_peers` inside `start_gossip_service`,
     // mode from config, default static). For static mode C first
@@ -1847,7 +1916,9 @@ pub fn run() -> i32 {
         // gets its own ingest pipeline (no UDP gossip) and sync
         // loop over its own store/blob dir under its `/d/<name>`
         // prefix. LIGHT datasets sync without a scanner.
-        for extra in &extra_datasets {
+        let box_hood_homes =
+            hood_homes::HoodHomeStores::register(store.clone(), box_scanner.clone());
+        for extra in &sync_extras {
             if extra.validator_off {
                 println!(
                     "sync: dataset \"{}\" sync loop skipped (validator off on this box)",
@@ -1863,13 +1934,17 @@ pub fn run() -> i32 {
             );
             arm_dataset_pipeline(&ds_pipeline, extra.validator_off);
             let ds_validator_enabled = !extra.validator_off;
+            // This dataset's own scanner, built by
+            // `build_dataset_state` on its own reader keypair.
             if extra.posture == DatasetPosture::Full {
-                if let Some(scanner) = &shared_scanner {
-                    ds_pipeline.set_scanner(scanner.clone());
+                if let Some(scanner) =
+                    router.dataset_state(&extra.name).and_then(|s| s.scanner.clone())
+                {
+                    ds_pipeline.set_scanner(scanner);
                 }
             }
             let ds_store = extra.store.clone();
-            let ds_home = store.clone();
+            let ds_hood_homes = box_hood_homes.clone();
             let ds_running = cleanup_running.clone();
             let ds_hostname = config.hostname.clone();
             let ds_blob_dir = extra.blob_dir.clone();
@@ -1889,7 +1964,7 @@ pub fn run() -> i32 {
                         waited = 0;
                         crate::sync::run_dataset_sync_rounds_with_home_validator(
                             &ds_store,
-                            Some(ds_home.clone()),
+                            ds_hood_homes.clone(),
                             &ds_pipeline,
                             &ds_hostname,
                             ds_blob_dir.clone(),
@@ -1903,56 +1978,9 @@ pub fn run() -> i32 {
         }
     }
 
-    // Push wake-ups: without a wake secret they are disabled
-    // (registration endpoints still work); say so once, plainly.
-    let wake_config = push::WakeConfig {
-        url: config.wake_url.clone(),
-        secret: config.wake_secret.clone(),
-    };
-    let wake_service = wake_config.service();
-    if wake_service.is_none() {
-        println!("push: wake-ups disabled (TINYWEB_WAKE_SECRET not set); push token registration still available");
-    }
-    // TURN credentials share the wake secret; without it the
-    // endpoint replies 503 (not configured).
-    let turn_service = config
-        .wake_secret
-        .as_ref()
-        .map(|secret| Arc::new(turn::TurnService::new(turn::DEFAULT_TURN_URL, secret.clone())));
-    if turn_service.is_none() {
-        println!("turn: credentials disabled (TINYWEB_WAKE_SECRET not set)");
-    }
-
-    // HTTP API (C `start_http_api` / `gossip_api_start`): one
-    // ApiState per dataset over the shared box services. Extras
-    // get no gossip service (P1: API only).
-    let shared_api = SharedApiServices {
-        wake_service,
-        turn_service,
-        reader_pubkey,
-        node_address: if !config.hostname.is_empty() {
-            config.hostname.clone()
-        } else if !config.node_id.is_empty() {
-            config.node_id.clone()
-        } else {
-            String::new()
-        },
-        api_port: config.api_port,
-        gossip_port: config.gossip_port,
-        node_pubkey: keystore::keystore_get_public_key().ok(),
-        tls_cert_sha256: tls_identity.cert_sha256.clone(),
-    };
-    let router = build_dataset_router(
-        &shared_api,
-        &config,
-        store.clone(),
-        Some(service.clone()),
-        validation_config,
-        posture,
-        box_scanner.clone(),
-        shared_scanner.clone(),
-        extra_datasets,
-    );
+    // HTTP API (C `start_http_api` / `gossip_api_start`): the
+    // router built above, serving the primary at the root and each
+    // extra dataset under `/d/<name>/`.
     let mut api_server = match api::ApiServer::start_with_router(
         config.api_port,
         router,
@@ -2086,6 +2114,23 @@ mod tests {
     }
 
     #[test]
+    fn bench_config_disabled_by_default_and_flag_sets_dir() {
+        let cfg = NodeConfig::default();
+        assert_eq!(cfg.bench_dir, None);
+        assert_eq!(cfg.dev_key, None);
+        let cfg = match parse_args(&args(&["--bench-dir", "state/bench"]), NodeConfig::default())
+            .unwrap()
+        {
+            ParseResult::Run(c) => c,
+            ParseResult::Help => panic!("unexpected help"),
+        };
+        assert_eq!(cfg.bench_dir, Some(PathBuf::from("state/bench")));
+        // No CLI flag supplies the dev key (flags leak via ps/history).
+        assert!(parse_args(&args(&["--dev-key", "x"]), NodeConfig::default()).is_err());
+        assert!(parse_args(&args(&["--bench-dir"]), NodeConfig::default()).is_err());
+    }
+
+    #[test]
     fn wake_config_defaults_to_hosted_endpoint_without_secret() {
         let cfg = NodeConfig::default();
         assert_eq!(cfg.wake_url, "https://tinyweb.win/v1/wake");
@@ -2101,6 +2146,110 @@ mod tests {
             secret: Some("test-secret".to_string()),
         };
         assert!(wake.service().is_some());
+    }
+
+    #[test]
+    fn turn_url_env_override_replaces_default_only_when_non_empty() {
+        // This single test owns the TINYWEB_TURN_URL mutation
+        // and restores the ambient value afterwards.
+        let previous = std::env::var("TINYWEB_TURN_URL").ok();
+        // Unset: default unchanged.
+        std::env::remove_var("TINYWEB_TURN_URL");
+        let mut cfg = NodeConfig::default();
+        apply_env_overrides(&mut cfg);
+        assert_eq!(cfg.turn_url, turn::DEFAULT_TURN_URL);
+        // Set: the override replaces the default.
+        std::env::set_var(
+            "TINYWEB_TURN_URL",
+            "https://relay.example.test/v1/turn/credentials",
+        );
+        let mut cfg = NodeConfig::default();
+        apply_env_overrides(&mut cfg);
+        assert_eq!(
+            cfg.turn_url,
+            "https://relay.example.test/v1/turn/credentials"
+        );
+        // Empty: same non-empty rule as TINYWEB_WAKE_URL, so the
+        // default is unchanged.
+        std::env::set_var("TINYWEB_TURN_URL", "");
+        let mut cfg = NodeConfig::default();
+        apply_env_overrides(&mut cfg);
+        assert_eq!(cfg.turn_url, turn::DEFAULT_TURN_URL);
+        match previous {
+            Some(v) => std::env::set_var("TINYWEB_TURN_URL", v),
+            None => std::env::remove_var("TINYWEB_TURN_URL"),
+        }
+    }
+
+    #[test]
+    fn turn_url_defaults_to_hosted_endpoint_without_secret() {
+        let cfg = NodeConfig::default();
+        assert_eq!(cfg.turn_url, "https://tinyweb.win/v1/turn/credentials");
+        assert_eq!(cfg.turn_url, turn::DEFAULT_TURN_URL);
+        assert_eq!(cfg.wake_secret, None);
+        // No shared secret -> no service (credentials disabled:
+        // the startup condition for the
+        // `turn: credentials disabled (TINYWEB_WAKE_SECRET not
+        // set)` line, exactly as the wake path gates on None).
+        let turn_config = turn::TurnConfig {
+            url: cfg.turn_url.clone(),
+            secret: cfg.wake_secret.clone(),
+        };
+        assert!(turn_config.service().is_none());
+        // An override alone does not enable the service.
+        let turn_config = turn::TurnConfig {
+            url: "https://relay.example.test/v1/turn/credentials".to_string(),
+            secret: cfg.wake_secret.clone(),
+        };
+        assert!(turn_config.service().is_none());
+        let turn_config = turn::TurnConfig {
+            url: cfg.turn_url.clone(),
+            secret: Some("test-secret".to_string()),
+        };
+        assert!(turn_config.service().is_some());
+    }
+
+    #[test]
+    fn turn_service_fetches_from_configured_turn_url() {
+        struct CapturingFetcher {
+            url: Mutex<Option<String>>,
+        }
+
+        impl turn::TurnFetcher for CapturingFetcher {
+            fn fetch_turn_credentials(
+                &self,
+                url: &str,
+                _secret: &str,
+            ) -> Result<turn::TurnFetchResult, String> {
+                *self.url.lock().unwrap() = Some(url.to_string());
+                Ok(turn::TurnFetchResult {
+                    ice_servers: vec![
+                        serde_json::json!({"urls": "turn:example.invalid:3478"}),
+                    ],
+                    upstream_ttl_seconds: None,
+                })
+            }
+        }
+
+        let mut cfg = NodeConfig::default();
+        cfg.turn_url = "https://relay.example.test/v1/turn/credentials".to_string();
+        cfg.wake_secret = Some("test-secret".to_string());
+        let fetcher = Arc::new(CapturingFetcher {
+            url: Mutex::new(None),
+        });
+        // The construction TurnConfig::service() performs (via
+        // TurnService::new), with the fetcher seam it delegates
+        // to so the fetch URL is observable.
+        let service = turn::TurnService::with_fetcher(
+            cfg.turn_url.clone(),
+            cfg.wake_secret.clone().unwrap(),
+            fetcher.clone(),
+        );
+        service.credentials(1_700_000_000).unwrap();
+        assert_eq!(
+            fetcher.url.lock().unwrap().as_deref(),
+            Some("https://relay.example.test/v1/turn/credentials")
+        );
     }
 
     #[test]
@@ -2190,7 +2339,7 @@ mod tests {
         let shared = SharedApiServices {
             wake_service: None,
             turn_service: None,
-            reader_pubkey: None,
+            primary_reader_pubkey: None,
             node_address: String::new(),
             api_port: 8000,
             gossip_port: 9000,
@@ -2226,8 +2375,11 @@ mod tests {
             DatasetPosture::Full,
             None,
             None,
+            None,
+            None,
             extras,
         )
+        .expect("test router builds (ephemeral dataset identities)")
     }
 
     fn datasets_listing(router: &api::DatasetRouter) -> serde_json::Value {
@@ -2431,23 +2583,23 @@ mod tests {
         // Default -> Full.
         let cfg = NodeConfig::default();
         assert_eq!(
-            dataset_posture(&cfg, Some(&id)),
+            api::dataset_posture(cfg.classifier_enabled, &cfg.light_datasets, Some(&id)),
             (DatasetPosture::Full, "default")
         );
         assert_eq!(
-            dataset_posture(&cfg, None),
+            api::dataset_posture(cfg.classifier_enabled, &cfg.light_datasets, None),
             (DatasetPosture::Full, "default")
         );
         // Listed id -> Light with the list reason.
         let mut cfg = NodeConfig::default();
         cfg.light_datasets = vec![id.clone()];
         assert_eq!(
-            dataset_posture(&cfg, Some(&id)),
+            api::dataset_posture(cfg.classifier_enabled, &cfg.light_datasets, Some(&id)),
             (DatasetPosture::Light, "TINYWEB_LIGHT_DATASETS")
         );
         // Unlisted id -> Full.
         assert_eq!(
-            dataset_posture(&cfg, Some(&other)),
+            api::dataset_posture(cfg.classifier_enabled, &cfg.light_datasets, Some(&other)),
             (DatasetPosture::Full, "default")
         );
         // Classifier off -> Light with the flag reason, even
@@ -2455,11 +2607,11 @@ mod tests {
         let mut cfg = NodeConfig::default();
         cfg.classifier_enabled = false;
         assert_eq!(
-            dataset_posture(&cfg, Some(&id)),
+            api::dataset_posture(cfg.classifier_enabled, &cfg.light_datasets, Some(&id)),
             (DatasetPosture::Light, "TINYWEB_CLASSIFIER=off")
         );
         assert_eq!(
-            dataset_posture(&cfg, None),
+            api::dataset_posture(cfg.classifier_enabled, &cfg.light_datasets, None),
             (DatasetPosture::Light, "TINYWEB_CLASSIFIER=off")
         );
     }
@@ -2471,31 +2623,61 @@ mod tests {
         let cfg = NodeConfig::default();
         // Foreign-founded (joined neighborhood) -> Light by default.
         assert_eq!(
-            extra_dataset_posture(&cfg, Some(&foreign), Some(&primary)),
+            api::extra_dataset_posture(
+                cfg.classifier_enabled,
+                &cfg.light_datasets,
+                &cfg.full_datasets,
+                Some(&foreign),
+                Some(&primary),
+            ),
             (DatasetPosture::Light, "neighborhood default (foreign-founded)")
         );
         // Same founder as primary (hosted home) -> Full.
         assert_eq!(
-            extra_dataset_posture(&cfg, Some(&primary), Some(&primary)),
+            api::extra_dataset_posture(
+                cfg.classifier_enabled,
+                &cfg.light_datasets,
+                &cfg.full_datasets,
+                Some(&primary),
+                Some(&primary),
+            ),
             (DatasetPosture::Full, "default")
         );
         // No primary yet -> Full default.
         assert_eq!(
-            extra_dataset_posture(&cfg, Some(&foreign), None),
+            api::extra_dataset_posture(
+                cfg.classifier_enabled,
+                &cfg.light_datasets,
+                &cfg.full_datasets,
+                Some(&foreign),
+                None,
+            ),
             (DatasetPosture::Full, "default")
         );
         // FULL grant overrides the neighborhood default.
         let mut cfg = NodeConfig::default();
         cfg.full_datasets = vec![foreign.clone()];
         assert_eq!(
-            extra_dataset_posture(&cfg, Some(&foreign), Some(&primary)),
+            api::extra_dataset_posture(
+                cfg.classifier_enabled,
+                &cfg.light_datasets,
+                &cfg.full_datasets,
+                Some(&foreign),
+                Some(&primary),
+            ),
             (DatasetPosture::Full, "TINYWEB_FULL_DATASETS")
         );
         // LIGHT list still forces Light even for the primary founder.
         let mut cfg = NodeConfig::default();
         cfg.light_datasets = vec![primary.clone()];
         assert_eq!(
-            extra_dataset_posture(&cfg, Some(&primary), Some(&primary)),
+            api::extra_dataset_posture(
+                cfg.classifier_enabled,
+                &cfg.light_datasets,
+                &cfg.full_datasets,
+                Some(&primary),
+                Some(&primary),
+            ),
             (DatasetPosture::Light, "TINYWEB_LIGHT_DATASETS")
         );
     }
@@ -2546,6 +2728,34 @@ mod tests {
             .find(|e| e["id"] == STRUCTURAL_HOOD_DATASET)
             .expect("hood must be listed");
         assert_eq!(hood["kind"], "neighborhood");
+    }
+
+    #[test]
+    fn startup_hood_state_carries_policy_light_and_validator_off() {
+        // Startup extras are built by the one
+        // `DatasetRouter::build_dataset_state` from the router
+        // policy seeded from this config: classifier off makes the
+        // hood LIGHT (listing posture agrees) and the name opt-out
+        // makes it validator-off, exactly as a runtime-created hood
+        // with the same policy is built.
+        let mut cfg = NodeConfig::default();
+        ensure_structural_hood_dataset(&mut cfg);
+        cfg.classifier_enabled = false;
+        cfg.validator_off_datasets = vec![STRUCTURAL_HOOD_DATASET.to_string()];
+        let router = built_router(&cfg);
+        let hood = router.dataset_state(STRUCTURAL_HOOD_DATASET).unwrap();
+        assert!(hood.is_neighborhood);
+        assert!(hood.dataset_light, "classifier off must build the hood LIGHT");
+        assert!(hood.scanner.is_none(), "LIGHT hood carries no scanner");
+        assert!(hood.validator_off, "listed hood name must be validator-off");
+        let listing = datasets_listing(&router);
+        let entry = listing
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|e| e["id"] == STRUCTURAL_HOOD_DATASET)
+            .expect("hood must be listed");
+        assert_eq!(entry["posture"], "light");
     }
 
     #[test]
@@ -2664,7 +2874,7 @@ mod tests {
         let boot = bootstrap_founder_in_store(&store, "Founder", "phone", now).unwrap();
         // The founder is fully enrolled: active member, trusted
         // device, recovery key registered, audit record written.
-        assert!(store.user_exists(&boot.member_pubkey));
+        assert!(store.user_exists(&boot.member_pubkey).unwrap());
         assert!(store
             .device_is_trusted(&boot.member_pubkey, &boot.device_pubkey, now)
             .unwrap());

@@ -55,6 +55,11 @@ pub const COUCH_CHAT_MAX_CHARS: usize = 500;
 pub const COUCH_SEAT_FRESH_SECONDS: u64 = 120;
 /// The TV playback statuses a client may publish.
 pub const TV_STATUSES: [&str; 3] = ["playing", "paused", "off"];
+/// Inclusive playback-rate bounds for [`TvState::playback_rate`].
+pub const TV_PLAYBACK_RATE_MIN: f64 = 0.25;
+pub const TV_PLAYBACK_RATE_MAX: f64 = 4.0;
+/// Effective rate when the proto field is unset (0.0).
+pub const TV_PLAYBACK_RATE_DEFAULT: f64 = 1.0;
 /// The couch-chat kinds a client may send.
 pub const COUCH_CHAT_KINDS: [&str; 2] = ["text", "remote_request"];
 
@@ -109,8 +114,12 @@ fn put_str(h: &mut Sha256, s: &str) { put_lp(h, s.as_bytes()); }
 /// 4 stamped_at u64 LE, 5 remote_member raw 32,
 /// 6 remote_device raw 32, 7 session_id raw,
 /// 8 updated_at u64 LE, 9 actor_member raw 32,
-/// 10 actor_device raw 32.
+/// 10 actor_device raw 32, 12 playback_rate f64 LE (0/absent = 1.0).
 /// (lp = u32 LE length prefix + bytes.)
+pub fn tv_playback_rate_effective(rate: f64) -> f64 {
+    if rate == 0.0 { TV_PLAYBACK_RATE_DEFAULT } else { rate }
+}
+
 pub fn tv_state_digest(state: &TvState) -> [u8; 32] {
     let mut h = Sha256::new();
     h.update(TV_STATE_DOMAIN);
@@ -124,6 +133,7 @@ pub fn tv_state_digest(state: &TvState) -> [u8; 32] {
     h.update(state.updated_at.to_le_bytes());
     h.update(&state.actor_member_pubkey);
     h.update(&state.actor_device_pubkey);
+    h.update(tv_playback_rate_effective(state.playback_rate).to_le_bytes());
     h.finalize().into()
 }
 
@@ -192,6 +202,11 @@ pub fn build_tv_state_envelope_with_keys(actor_member_pubkey: &[u8; PUBKEY_SIZE]
     // holder when the caller left the remote pair empty.
     if record.remote_member_pubkey.is_empty() { record.remote_member_pubkey = actor_member_pubkey.to_vec(); }
     if record.remote_device_pubkey.is_empty() { record.remote_device_pubkey = device_pk.to_vec(); }
+    let effective = tv_playback_rate_effective(record.playback_rate);
+    if effective < TV_PLAYBACK_RATE_MIN || effective > TV_PLAYBACK_RATE_MAX {
+        return Err(malformed(&format!("playback_rate must be between {TV_PLAYBACK_RATE_MIN} and {TV_PLAYBACK_RATE_MAX}")));
+    }
+    record.playback_rate = effective;
     let digest = tv_state_digest(&record);
     record.signature = sign_digest_with(device_signing, &digest);
     build_envelope(CONTENT_TV_STATE, record.updated_at, device_pk, device_signing, record.encode_to_vec())
@@ -241,12 +256,6 @@ fn check_envelope_common(envelope: &Envelope, content_type: u32, timestamp: u64,
     Ok(())
 }
 
-fn check_actor(store: &Store, member: &[u8; 32], device: &[u8; 32], now: u64) -> Result<()> {
-    if !store.user_exists(member) { return Err(Error::ActorNotEnrolled(format!("member={} is not registered", hex(member)))); }
-    if !store.device_is_trusted(member, device, now)? { return Err(Error::ActorNotEnrolled(format!("member={} device={}", hex(member), hex(device)))); }
-    Ok(())
-}
-
 fn log_reject(kind: &str, envelope: &Envelope, e: &Error) {
     let s = envelope.header.as_ref().map(|h| hex(&h.sender_pubkey)).unwrap_or_else(|| "none".into());
     eprintln!("tv: rejected {kind} sender={s}: {e}");
@@ -267,6 +276,10 @@ fn verify_tv_state_inner(store: &Store, envelope: &Envelope, now: u64) -> Result
     let state = TvState::decode(envelope.payload_ciphertext.as_slice()).map_err(|e| malformed(&format!("tv state payload does not decode: {e}")))?;
     if !state.item_id.is_empty() && state.item_id.len() != ID_SIZE { return Err(malformed("item_id is neither empty nor 16 bytes")); }
     if !TV_STATUSES.contains(&state.status.as_str()) { return Err(malformed("status is not playing|paused|off")); }
+    let effective_rate = tv_playback_rate_effective(state.playback_rate);
+    if effective_rate < TV_PLAYBACK_RATE_MIN || effective_rate > TV_PLAYBACK_RATE_MAX {
+        return Err(malformed(&format!("playback_rate must be between {TV_PLAYBACK_RATE_MIN} and {TV_PLAYBACK_RATE_MAX}")));
+    }
     if state.status == "off" {
         if !state.item_id.is_empty() { return Err(malformed("off state must have an empty item_id")); }
     } else {
@@ -282,7 +295,9 @@ fn verify_tv_state_inner(store: &Store, envelope: &Envelope, now: u64) -> Result
     check_envelope_common(envelope, CONTENT_TV_STATE, state.updated_at, &state.actor_device_pubkey)?;
     let digest = tv_state_digest(&state);
     verify_digest_signature(actor_device, &digest, &state.signature)?;
-    check_actor(store, actor_member, actor_device, now)?;
+    store
+        .check_actor(actor_member, actor_device, now)
+        .map_err(|e| Error::ActorNotEnrolled(crate::store::actor_gate_message(e)))?;
 
     // Version rule + control authority, against the held
     // (single-row) state.
@@ -325,8 +340,9 @@ fn verify_tv_state_inner(store: &Store, envelope: &Envelope, now: u64) -> Result
     // while the TV is on (a pass must land on a member's
     // actual device).
     if state.status != "off" {
-        if !store.user_exists(remote_member) { return Err(Error::NotAuthorized(format!("remote member={} is not registered", hex(remote_member)))); }
-        if !store.device_is_trusted(remote_member, remote_device, now)? { return Err(Error::NotAuthorized(format!("remote member={} device={} is not enrolled/trusted", hex(remote_member), hex(remote_device)))); }
+        store
+            .check_actor(remote_member, remote_device, now)
+            .map_err(|e| Error::NotAuthorized(crate::store::actor_gate_message(e)))?;
     }
     Ok(state)
 }
@@ -347,10 +363,13 @@ fn tv_state_would_change_playback(state: &TvState, current: &Option<TvStateRecor
     if state.session_id != current.session_id {
         return true;
     }
-  if state.remote_member_pubkey != current.remote_member_pubkey {
+    if state.remote_member_pubkey != current.remote_member_pubkey {
         return true;
     }
-    state.remote_device_pubkey != current.remote_device_pubkey
+    if state.remote_device_pubkey != current.remote_device_pubkey {
+        return true;
+    }
+    tv_playback_rate_effective(state.playback_rate) != tv_playback_rate_effective(current.playback_rate)
 }
 
 fn check_fledgling_tv_state(
@@ -396,7 +415,9 @@ fn verify_couch_seat_inner(store: &Store, envelope: &Envelope, now: u64) -> Resu
     check_envelope_common(envelope, CONTENT_COUCH_SEAT, seat.updated_at, &seat.actor_device_pubkey)?;
     let digest = couch_seat_digest(&seat);
     verify_digest_signature(actor_device, &digest, &seat.signature)?;
-    check_actor(store, actor_member, actor_device, now)?;
+    store
+        .check_actor(actor_member, actor_device, now)
+        .map_err(|e| Error::ActorNotEnrolled(crate::store::actor_gate_message(e)))?;
     store.couch_seats_project_pending()?;
     if let Some(current) = store.couch_seat_get(&seat.actor_member_pubkey, &seat.session_id)? {
         if seat.updated_at < current.updated_at { return Err(Error::StaleVersion(format!("couch seat at {} older than held {}", seat.updated_at, current.updated_at))); }
@@ -428,7 +449,9 @@ fn verify_couch_chat_inner(store: &Store, envelope: &Envelope, now: u64) -> Resu
     check_envelope_common(envelope, CONTENT_COUCH_CHAT, chat.created_at, &chat.actor_device_pubkey)?;
     let digest = couch_chat_digest(&chat);
     verify_digest_signature(actor_device, &digest, &chat.signature)?;
-    check_actor(store, actor_member, actor_device, now)?;
+    store
+        .check_actor(actor_member, actor_device, now)
+        .map_err(|e| Error::ActorNotEnrolled(crate::store::actor_gate_message(e)))?;
     Ok(chat)
 }
 
@@ -461,6 +484,7 @@ mod tests {
             remote_device_pubkey: remote.map(|r| dpk(r).to_vec()).unwrap_or_default(),
             session_id: vec![session; 16], updated_at: at,
             actor_member_pubkey: Vec::new(), actor_device_pubkey: Vec::new(), signature: Vec::new(),
+            playback_rate: 0.0,
         }
     }
     fn seat(session: u8, seated: bool, at: u64) -> CouchSeat {
@@ -659,6 +683,30 @@ mod tests {
         )
         .unwrap();
         verify_tv_state_envelope(&store, &e1, now).unwrap();
+    }
+
+    #[test]
+    fn playback_rate_validated_and_persisted() {
+        let store = test_store();
+        let bob = make_member(&store, "Bob");
+        let now = 1_700_001_000;
+
+        let mut fast = tv(7, "playing", 0, 1, Some(&bob), 1_700_000_100);
+        fast.playback_rate = 1.5;
+        let e = build_tv_state_envelope(&bob, "phone", &fast).unwrap();
+        verify_tv_state_envelope(&store, &e, now).unwrap();
+        save(&store, &e);
+        let held = store.tv_state_get().unwrap().unwrap();
+        assert!((held.playback_rate - 1.5).abs() < f64::EPSILON);
+
+        let mut slow = tv(7, "playing", 0, 1, Some(&bob), 1_700_000_200);
+        slow.playback_rate = 0.5;
+        let e = build_tv_state_envelope(&bob, "phone", &slow).unwrap();
+        verify_tv_state_envelope(&store, &e, now).unwrap();
+
+        let mut bad = tv(7, "playing", 0, 1, Some(&bob), 1_700_000_300);
+        bad.playback_rate = 0.1;
+        assert!(matches!(build_tv_state_envelope(&bob, "phone", &bad), Err(Error::Malformed(_))));
     }
 
     #[test]

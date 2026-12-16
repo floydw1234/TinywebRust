@@ -52,3 +52,6 @@ __pycache__/
 # Environment variables (contains sensitive API keys)
 .env
 docker_configs/.env.test
+
+# Per-platform installer artifacts (built, never committed)
+artifacts/

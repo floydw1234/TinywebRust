@@ -73,6 +73,19 @@ pub enum Error {
     /// More than 32 distinct permission groups for one role
     /// (`permissions.c` caps `PermissionGroup groups[32]`).
     TooManyPermissionGroups,
+    /// Neighborhood removal gate called with a status other
+    /// than `removed`/`withdrawn`.
+    NeighborhoodInvalidEndStatus,
+    /// Removal tombstone refused by timestamp precedence: it
+    /// predates the local live row's admission (a stale snapshot
+    /// must not kill a re-admitted household).
+    NeighborhoodStaleTombstone,
+    /// Local member row has a status that is neither live nor
+    /// tombstoned, so the removal gate cannot end it.
+    NeighborhoodHouseholdNotLive,
+    /// Founder setup called on a household that already has
+    /// members; founding runs exactly once, on an empty household.
+    FounderHouseholdNotEmpty { count: u64 },
 }
 
 impl fmt::Display for Error {
@@ -85,6 +98,18 @@ impl fmt::Display for Error {
             }
             Error::TooManyPermissionGroups => {
                 write!(f, "too many permission groups for one role")
+            }
+            Error::NeighborhoodInvalidEndStatus => {
+                write!(f, "invalid neighborhood membership end status")
+            }
+            Error::NeighborhoodStaleTombstone => {
+                write!(f, "stale neighborhood tombstone")
+            }
+            Error::NeighborhoodHouseholdNotLive => {
+                write!(f, "household membership is not live")
+            }
+            Error::FounderHouseholdNotEmpty { count } => {
+                write!(f, "household already has {count} member(s)")
             }
         }
     }
@@ -105,8 +130,27 @@ impl From<rusqlite::Error> for Error {
     }
 }
 
+/// Map [`Store::check_actor`] failures into feature-module
+/// `ActorNotEnrolled` text.
+pub fn actor_gate_message(err: Error) -> String {
+    match err {
+        Error::InvalidArgument(m) => m,
+        other => other.to_string(),
+    }
+}
+
 /// Store result alias.
 pub type Result<T> = std::result::Result<T, Error>;
+
+/// Which membership table [`Store::check_actor`] consults on this
+/// dataset: home stores use `users`; neighborhood stores use hood
+/// roster tables only (no hood `users` rows).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum DatasetKind {
+    #[default]
+    Home,
+    Neighborhood,
+}
 
 fn invalid(msg: &str) -> Error {
     Error::InvalidArgument(msg.to_string())
@@ -121,23 +165,45 @@ fn now_epoch() -> u64 {
 
 /// Lowercase hex encoding of a 32-byte pubkey (`hex_encode_pubkey`
 /// in `permissions.c`; users are keyed by hex text in the DB).
+/// Byte-wise via [`hex_text_to_bytes`]: never slice a `&str` at byte
+/// offsets (that panics on non-ASCII peer input, e.g. a crafted
+/// clan-config founder), and never `from_str_radix` a pair (that
+/// accepts a leading `+`). Any malformed input is `None`.
 fn hex_text_to_pubkey(hex: &str) -> Option<[u8; PUBKEY_SIZE]> {
     if hex.len() != PUBKEY_SIZE * 2 {
         return None;
     }
-    let mut out = [0u8; PUBKEY_SIZE];
-    for (i, byte) in out.iter_mut().enumerate() {
-        *byte = u8::from_str_radix(&hex[i * 2..i * 2 + 2], 16).ok()?;
+    let bytes = hex_text_to_bytes(hex)?;
+    <[u8; PUBKEY_SIZE]>::try_from(bytes.as_slice()).ok()
+}
+
+/// Strict hex decoding to bytes (odd length or a non-hex digit
+/// is an error) — the variable-length companion of
+/// [`hex_text_to_pubkey`], for hex-encoded signature fields.
+fn hex_text_to_bytes(hex: &str) -> Option<Vec<u8>> {
+    let bytes = hex.as_bytes();
+    if bytes.len() % 2 != 0 {
+        return None;
+    }
+    let mut out = Vec::with_capacity(bytes.len() / 2);
+    for pair in bytes.chunks_exact(2) {
+        let hi = char::from(pair[0]).to_digit(16)?;
+        let lo = char::from(pair[1]).to_digit(16)?;
+        out.push((hi * 16 + lo) as u8);
     }
     Some(out)
 }
 
-fn hex_encode_pubkey(pubkey: &[u8; PUBKEY_SIZE]) -> String {
-    let mut out = String::with_capacity(64);
-    for b in pubkey {
+fn hex_encode_bytes(bytes: &[u8]) -> String {
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for b in bytes {
         out.push_str(&format!("{b:02x}"));
     }
     out
+}
+
+fn hex_encode_pubkey(pubkey: &[u8; PUBKEY_SIZE]) -> String {
+    hex_encode_bytes(pubkey)
 }
 // ---------------------------------------------------------------------------
 // SHA-256 (minimal equivalent of OpenSSL `SHA256()`, used by the C
@@ -418,6 +484,16 @@ pub struct RosterUserRow {
     pub removed_at: Option<u64>,
     /// Member who removed this member, when removed.
     pub removed_by: Option<[u8; PUBKEY_SIZE]>,
+}
+
+/// One active member row for directory listings
+/// (`GET /users`, `GET /household/devices`): pubkey decoded
+/// from its stored hex text, display name, and optional age.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ActiveUserRow {
+    pub pubkey: [u8; PUBKEY_SIZE],
+    pub username: String,
+    pub age: Option<i64>,
 }
 
 /// Removal record for one member (`users.removed_at/removed_by`).
@@ -864,11 +940,12 @@ pub struct MissedNoteRecord {
 /// version of the living-room TV state (Watch Together).
 /// Derived from `CONTENT_TV_STATE` envelopes; only the
 /// newest version is ever held (single row).
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct TvStateRecord {
     pub item_id: Vec<u8>,
     pub status: String,
     pub position_seconds: u64,
+    pub playback_rate: f64,
     pub stamped_at: u64,
     pub remote_member_pubkey: Vec<u8>,
     pub remote_device_pubkey: Vec<u8>,
@@ -1383,6 +1460,19 @@ pub struct NeighborhoodMember {
     pub removed_signature: Vec<u8>,
 }
 
+/// Store-side effects of safely ending one member household on
+/// this hood dataset (`neighborhood_household_remove_safe`).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct NeighborhoodHouseholdRemovalReport {
+    /// This call landed the tombstone: the row was live
+    /// (`pending`/`active`) or absent before the call.
+    pub member_tombstoned: bool,
+    pub roster_deleted: bool,
+    pub visits_closed: usize,
+    /// Legacy hood `users` rows deleted (never role/kind UPDATE).
+    pub hood_users_deleted: usize,
+}
+
 /// One family's member roster as recorded in a neighborhood
 /// (hood) dataset (William, Dec 14, 2026): a neighborhood holds
 /// families, not individual users, so the hood store keeps, per
@@ -1493,6 +1583,78 @@ pub struct ClanConfig {
     /// Neighborhood founder member signature over
     /// `identity::clan_founding_digest` (hex at the JSON layer).
     pub signature: Vec<u8>,
+}
+
+impl ClanConfig {
+    /// THE clan-config JSON parse — the only one, owned by Store.
+    /// The stored blob ([`Store::clan_config_get`]), the sync wire
+    /// value, and neighborhood-founder resolution all read through
+    /// here, so a blob is a full valid `ClanConfig` everywhere or
+    /// nowhere: there is no founder-only scrape that can diverge
+    /// from the handlers' read. Required fields:
+    /// `neighborhood_name`, `neighborhood_founder_pubkey`
+    /// (32-byte hex), `household_id`, `founded_at`, and `signature`
+    /// (hex); `founding_household_name` defaults to empty.
+    pub fn from_json_value(v: &serde_json::Value) -> Option<ClanConfig> {
+        Some(ClanConfig {
+            neighborhood_name: v.get("neighborhood_name")?.as_str()?.to_string(),
+            neighborhood_founder_pubkey: v
+                .get("neighborhood_founder_pubkey")
+                .and_then(|x| x.as_str())
+                .and_then(hex_text_to_pubkey)?,
+            household_id: v.get("household_id")?.as_str()?.to_string(),
+            founding_household_name: v
+                .get("founding_household_name")
+                .and_then(|x| x.as_str())
+                .unwrap_or("")
+                .to_string(),
+            founded_at: v.get("founded_at")?.as_u64()?,
+            signature: v
+                .get("signature")
+                .and_then(|x| x.as_str())
+                .and_then(hex_text_to_bytes)?,
+        })
+    }
+
+    /// [`Self::from_json_value`] over a raw JSON string.
+    pub fn from_json_str(raw: &str) -> Option<ClanConfig> {
+        let v: serde_json::Value = serde_json::from_str(raw).ok()?;
+        Self::from_json_value(&v)
+    }
+
+    /// THE clan-config JSON serialization — the only one, owned by
+    /// Store alongside [`Self::from_json_value`]. The stored blob
+    /// ([`Store::clan_config_set`]), the sync wire value, and the
+    /// founding/clan API responses all read through here, so the
+    /// record has exactly one JSON shape in both directions.
+    pub fn to_json_value(&self) -> serde_json::Value {
+        serde_json::json!({
+            "neighborhood_name": self.neighborhood_name,
+            "neighborhood_founder_pubkey": hex_encode_pubkey(&self.neighborhood_founder_pubkey),
+            "household_id": self.household_id,
+            "founding_household_name": self.founding_household_name,
+            "founded_at": self.founded_at,
+            "signature": hex_encode_bytes(&self.signature),
+        })
+    }
+
+    /// Whether `signature` verifies as the neighborhood founder's
+    /// founding signature over this record's own fields — the one
+    /// mapping from typed fields to
+    /// `identity::verify_clan_founding`. Ingest gates (founding
+    /// handlers, sync apply) call this before persisting; like the
+    /// sibling typed setters, `clan_config_set` itself stores
+    /// without re-verifying.
+    pub fn signature_valid(&self) -> bool {
+        crate::identity::verify_clan_founding(
+            &self.neighborhood_founder_pubkey,
+            &self.household_id,
+            &self.neighborhood_name,
+            self.founded_at,
+            &self.signature,
+        )
+        .is_ok()
+    }
 }
 
 /// One durable Front Door founding invitation (founding flow):
@@ -1934,7 +2096,8 @@ const CREATE_WATCH_PROGRESS_META: &str = "CREATE TABLE IF NOT EXISTS watch_progr
 const CREATE_CALL_SIGNALS: &str = "CREATE TABLE IF NOT EXISTS call_signals ( id INTEGER PRIMARY KEY AUTOINCREMENT, call_id BLOB NOT NULL, kind TEXT NOT NULL DEFAULT '', from_member_pubkey BLOB NOT NULL, from_device_pubkey BLOB NOT NULL, to_member_pubkey BLOB NOT NULL, to_device_pubkey BLOB NOT NULL, media_fingerprint TEXT NOT NULL DEFAULT '', payload TEXT NOT NULL DEFAULT '', created_at INTEGER NOT NULL DEFAULT 0, envelope_digest BLOB NOT NULL, payload_bytes BLOB NOT NULL);";
 const CREATE_CALL_SIGNALS_META: &str = "CREATE TABLE IF NOT EXISTS call_signals_meta ( key TEXT PRIMARY KEY, value INTEGER NOT NULL);";
 const CREATE_IDX_CALL_SIGNALS_TO: &str = "CREATE INDEX IF NOT EXISTS idx_call_signals_to ON call_signals(to_device_pubkey, created_at);";
-const CREATE_TV_STATE: &str = "CREATE TABLE IF NOT EXISTS tv_state ( id INTEGER PRIMARY KEY CHECK (id = 1), item_id BLOB, status TEXT NOT NULL DEFAULT 'off', position_seconds INTEGER NOT NULL DEFAULT 0, stamped_at INTEGER NOT NULL DEFAULT 0, remote_member_pubkey BLOB, remote_device_pubkey BLOB, session_id BLOB, updated_at INTEGER NOT NULL DEFAULT 0, actor_member_pubkey BLOB, actor_device_pubkey BLOB, envelope_digest BLOB NOT NULL, payload BLOB NOT NULL);";
+const CREATE_TV_STATE: &str = "CREATE TABLE IF NOT EXISTS tv_state ( id INTEGER PRIMARY KEY CHECK (id = 1), item_id BLOB, status TEXT NOT NULL DEFAULT 'off', position_seconds INTEGER NOT NULL DEFAULT 0, playback_rate REAL NOT NULL DEFAULT 1.0, stamped_at INTEGER NOT NULL DEFAULT 0, remote_member_pubkey BLOB, remote_device_pubkey BLOB, session_id BLOB, updated_at INTEGER NOT NULL DEFAULT 0, actor_member_pubkey BLOB, actor_device_pubkey BLOB, envelope_digest BLOB NOT NULL, payload BLOB NOT NULL);";
+const ADD_TV_STATE_PLAYBACK_RATE: &str = "ALTER TABLE tv_state ADD COLUMN playback_rate REAL NOT NULL DEFAULT 1.0;";
 const CREATE_TV_STATE_META: &str = "CREATE TABLE IF NOT EXISTS tv_state_meta ( key TEXT PRIMARY KEY, value INTEGER NOT NULL);";
 const CREATE_COUCH_SEATS: &str = "CREATE TABLE IF NOT EXISTS couch_seats ( actor_member_pubkey BLOB NOT NULL, session_id BLOB NOT NULL, seated INTEGER NOT NULL DEFAULT 0, updated_at INTEGER NOT NULL DEFAULT 0, actor_device_pubkey BLOB NOT NULL, envelope_digest BLOB NOT NULL, payload BLOB NOT NULL, PRIMARY KEY (actor_member_pubkey, session_id));";
 const CREATE_COUCH_SEATS_META: &str = "CREATE TABLE IF NOT EXISTS couch_seats_meta ( key TEXT PRIMARY KEY, value INTEGER NOT NULL);";
@@ -2063,6 +2226,7 @@ const LOCATION_SCHEMA: &[&str] = &[
 /// `db_init_gossip`, dropping the store is `db_close`.
 pub struct Store {
     conn: Connection,
+    dataset_kind: DatasetKind,
 }
 
 impl Store {
@@ -2074,7 +2238,10 @@ impl Store {
         // C: `PRAGMA journal_mode=WAL;` via sqlite3_exec, fatal on error.
         let _: String = conn.query_row("PRAGMA journal_mode=WAL;", [], |row| row.get(0))?;
         conn.execute_batch("PRAGMA foreign_keys=ON; PRAGMA busy_timeout=5000;")?;
-        Ok(Store { conn })
+        Ok(Store {
+            conn,
+            dataset_kind: DatasetKind::Home,
+        })
     }
 
     /// In-memory database, for tests. No WAL pragma (meaningless for
@@ -2082,12 +2249,59 @@ impl Store {
     pub fn open_in_memory() -> Result<Self> {
         let conn = Connection::open_in_memory()?;
         conn.execute_batch("PRAGMA foreign_keys=ON; PRAGMA busy_timeout=5000;")?;
-        Ok(Store { conn })
+        Ok(Store {
+            conn,
+            dataset_kind: DatasetKind::Home,
+        })
     }
 
-    /// Borrow the raw connection (`db_get_handle`). Mainly so callers
-    /// (and tests) can seed/query tables this module only reads,
-    /// such as `users`/`roles` for the permission checks.
+    /// Membership gate dataset kind for this store (set on
+    /// neighborhood datasets at router construction).
+    pub fn dataset_kind(&self) -> DatasetKind {
+        self.dataset_kind
+    }
+
+    pub fn set_dataset_kind(&mut self, kind: DatasetKind) {
+        self.dataset_kind = kind;
+    }
+
+    /// Whether `member` may act on this dataset per
+    /// [`Self::dataset_kind`]: `users` on home; hood roster or an
+    /// active guest visit on neighborhood (never hood `users`).
+    /// A storage failure is `Err`, never a read as `Ok(false)`
+    /// (error taxonomy: genuine absence only is `Ok(false)`).
+    pub fn actor_member_enrolled_at(
+        &self,
+        member: &[u8; PUBKEY_SIZE],
+        now: u64,
+    ) -> Result<bool> {
+        match self.dataset_kind {
+            DatasetKind::Home => self.user_exists(member),
+            DatasetKind::Neighborhood => {
+                Ok(self.hood_family_member_authorized(member)?
+                    || self.hood_guest_authorized(member, now)?)
+            }
+        }
+    }
+
+    /// Parent-class authority on this dataset: household admin on
+    /// home, household/neighborhood founder on hood roster.
+    pub fn is_parent_class_member(&self, member: &[u8; PUBKEY_SIZE]) -> Result<bool> {
+        match self.dataset_kind {
+            DatasetKind::Home => self.is_household_parent(member),
+            DatasetKind::Neighborhood => Ok(matches!(
+                self.hood_member_role(member)?,
+                Some(role) if role.is_admin()
+            )),
+        }
+    }
+
+    /// Borrow the raw connection (`db_get_handle`) — test
+    /// fixtures only, so they can seed/query tables this module
+    /// only reads, such as `users`/`roles` for the permission
+    /// checks. Production code goes through Store methods,
+    /// which own all SQL.
+    #[cfg(test)]
     pub fn connection(&self) -> &Connection {
         &self.conn
     }
@@ -2152,8 +2366,105 @@ impl Store {
         self.conn.execute_batch(CREATE_NODES)?;
         self.conn.execute_batch(CREATE_IDX_NODES_ID)?;
         self.users_member_role_bootstrap()?;
+        self.heal_blob_pubkeys()?;
         self.schema_set_version(CURRENT_SCHEMA_VERSION)?;
         Ok(())
+    }
+
+    /// Heal pubkeys stored in the wrong SQLite storage class.
+    ///
+    /// `users.pubkey` (and the `fledgling_sponsor_pubkey` /
+    /// `removed_by` columns) are hex TEXT by the primary-dataset
+    /// convention every reader uses (`user_exists` binds hex text),
+    /// but rows written into a neighborhood (hood) dataset by the
+    /// founding/admission path landed as raw-byte BLOBs, so a
+    /// blob-typed row is invisible to those readers even though it
+    /// exists. Rewrite any 32-byte BLOB in those columns to its
+    /// lowercase hex text form. Idempotent: correctly-typed rows
+    /// are never touched, and running it again rewrites nothing.
+    /// A blob row whose hex form already exists as a text row is a
+    /// duplicate of that row and is dropped. Blobs that are not
+    /// 32 bytes cannot be a pubkey and are left alone.
+    ///
+    /// The other founding-written pubkey columns were audited and
+    /// already match their tables' conventions, so they need no
+    /// heal: `devices.member_pubkey`/`device_pubkey`,
+    /// `neighborhood_members.household_founder_pubkey`/
+    /// `neighborhood_founder_pubkey`, and
+    /// `neighborhood_family_rosters.household_founder_pubkey`/
+    /// `member_pubkeys` are BLOB columns written with raw bytes,
+    /// exactly as the primary dataset writes them.
+    ///
+    /// Returns how many values were rewritten (duplicates dropped
+    /// count as rewritten: they no longer sit in the wrong class).
+    pub fn heal_blob_pubkeys(&self) -> Result<usize> {
+        self.users_fledgling_columns_init()?;
+        self.users_member_role_init()?;
+        let mut healed = 0usize;
+        // users.pubkey is UNIQUE: if the hex text row already
+        // exists, the blob row is a duplicate and is deleted
+        // instead of updated into a constraint violation.
+        let blob_pubkeys: Vec<(i64, Vec<u8>)> = {
+            let mut stmt = self
+                .conn
+                .prepare("SELECT id, pubkey FROM users WHERE typeof(pubkey) = 'blob'")?;
+            let rows = stmt.query_map([], |row| {
+                Ok((row.get::<_, i64>(0)?, row.get::<_, Vec<u8>>(1)?))
+            })?;
+            let mut out = Vec::new();
+            for r in rows {
+                out.push(r?);
+            }
+            out
+        };
+        for (id, blob) in blob_pubkeys {
+            let Some(pubkey) = <[u8; PUBKEY_SIZE]>::try_from(blob.as_slice()).ok() else {
+                continue;
+            };
+            let hex = hex_encode_pubkey(&pubkey);
+            let text_exists: i64 = self.conn.query_row(
+                "SELECT COUNT(*) FROM users WHERE pubkey = ? AND typeof(pubkey) = 'text'",
+                params![hex],
+                |row| row.get(0),
+            )?;
+            if text_exists > 0 {
+                self.conn
+                    .execute("DELETE FROM users WHERE id = ?", params![id])?;
+            } else {
+                self.conn.execute(
+                    "UPDATE users SET pubkey = ? WHERE id = ?",
+                    params![hex, id],
+                )?;
+            }
+            healed += 1;
+        }
+        for column in ["fledgling_sponsor_pubkey", "removed_by"] {
+            let sql = format!(
+                "SELECT id, {column} FROM users WHERE typeof({column}) = 'blob'"
+            );
+            let blob_values: Vec<(i64, Vec<u8>)> = {
+                let mut stmt = self.conn.prepare(&sql)?;
+                let rows = stmt.query_map([], |row| {
+                    Ok((row.get::<_, i64>(0)?, row.get::<_, Vec<u8>>(1)?))
+                })?;
+                let mut out = Vec::new();
+                for r in rows {
+                    out.push(r?);
+                }
+                out
+            };
+            for (id, blob) in blob_values {
+                let Some(pubkey) = <[u8; PUBKEY_SIZE]>::try_from(blob.as_slice()).ok()
+                else {
+                    continue;
+                };
+                let sql = format!("UPDATE users SET {column} = ? WHERE id = ?");
+                self.conn
+                    .execute(&sql, params![hex_encode_pubkey(&pubkey), id])?;
+                healed += 1;
+            }
+        }
+        Ok(healed)
     }
 
     // -- schema.c: gossip store -------------------------------------
@@ -3930,7 +4241,7 @@ impl Store {
         sender_pubkey: &[u8; PUBKEY_SIZE],
     ) -> Result<bool> {
         self.gossip_peers_init()?;
-        if self.user_exists(sender_pubkey) {
+        if self.user_exists(sender_pubkey)? {
             return Ok(true);
         }
         if self.member_for_device_pubkey(sender_pubkey)?.is_some() {
@@ -4257,27 +4568,27 @@ impl Store {
         Ok(changed > 0)
     }
 
-    /// Merge one replicated member row: a tombstone
-    /// (`removed`/`withdrawn`) at or after the local row's
-    /// timestamps wins; otherwise active beats pending and the
-    /// newest admission wins. Used by roster sync.
+    /// Merge one replicated member row. Live rows: active
+    /// beats pending and the newest admission wins, and a stale
+    /// live row never resurrects a tombstone. Tombstone rows
+    /// (`removed`/`withdrawn`) are never written here: they
+    /// delegate to [`Self::neighborhood_household_remove_safe`],
+    /// the single owner of the tombstone write, its timestamp
+    /// precedence, and the cleanup around it. Used by roster
+    /// sync. A precedence refusal is a normal merge outcome
+    /// (`Ok`), matching this function's historical contract.
     pub fn neighborhood_member_merge(&self, m: &NeighborhoodMember) -> Result<()> {
         self.neighborhood_members_init()?;
+        if m.status == "removed" || m.status == "withdrawn" {
+            return match self.neighborhood_household_remove_safe(m) {
+                Ok(_) => Ok(()),
+                Err(Error::NeighborhoodStaleTombstone) => Ok(()),
+                Err(e) => Err(e),
+            };
+        }
         if let Some(local) = self.neighborhood_member_get(&m.household_founder_pubkey)? {
-            let incoming_tombstone = m.status == "removed" || m.status == "withdrawn";
             let local_tombstone = local.status == "removed" || local.status == "withdrawn";
-            if incoming_tombstone {
-                let incoming_at = m.removed_at.unwrap_or(0);
-                let local_at = local
-                    .removed_at
-                    .unwrap_or(local.accepted_at.unwrap_or(local.admitted_at));
-                if local_tombstone && incoming_at < local_at {
-                    return Ok(());
-                }
-                if !local_tombstone && incoming_at < local.admitted_at {
-                    return Ok(());
-                }
-            } else if local_tombstone {
+            if local_tombstone {
                 // A stale non-tombstone never resurrects a removed
                 // household; compare against the incoming row's
                 // buy-in time (accept when present, else admit).
@@ -4301,31 +4612,96 @@ impl Store {
         Ok(())
     }
 
-    /// Tombstone a member row (`removed` by the neighborhood
-    /// founder or `withdrawn` by the household founder).
-    /// Returns `false` when no live (pending/active) row exists.
-    pub fn neighborhood_member_remove(
+    /// Single gate for ending one member household on this hood
+    /// copy, and the only writer of tombstone
+    /// (`removed`/`withdrawn`) member rows. `member` is the
+    /// tombstone row to land: the hood household id is
+    /// `member.household_founder_pubkey`, and the admission
+    /// fields travel with it so a tombstone can land on a copy
+    /// that never saw the household live. Callers must verify
+    /// the tombstone signature before invoking (the API handler
+    /// verifies the signed call; roster sync's parser verifies
+    /// replicated rows).
+    ///
+    /// Timestamp precedence (the one tombstone rule, formerly
+    /// duplicated in `neighborhood_member_merge`): against a
+    /// live local row the tombstone wins only at or after the
+    /// local `admitted_at` — an older tombstone is refused with
+    /// [`Error::NeighborhoodStaleTombstone`] and nothing is
+    /// written or cleaned up, so a stale snapshot cannot kill a
+    /// re-admitted household. Against an already-tombstoned
+    /// local row the newer tombstone wins (older keeps the
+    /// local fields); either way cleanup still runs. With no
+    /// local row the tombstone row is inserted as-is.
+    ///
+    /// On the success paths: lands the winning tombstone, then
+    /// drops the family roster, closes guest visits, and
+    /// deletes legacy hood `users` rows for that household
+    /// (DELETE only — never in-place role/`membership_kind`
+    /// mutation). Idempotent when the row is already
+    /// tombstoned. Surfaces store errors; callers match the
+    /// typed [`Error`] variants, never message text.
+    pub fn neighborhood_household_remove_safe(
         &self,
-        household_founder: &[u8; PUBKEY_SIZE],
-        status: &str,
-        removed_at: u64,
-        removed_signature: &[u8],
-    ) -> Result<bool> {
-        self.neighborhood_members_init()?;
-        let changed = self.conn.execute(
-            "UPDATE neighborhood_members SET status=?, removed_at=?, removed_signature=? WHERE household_founder_pubkey=? AND status IN ('pending','active')",
-            params![status, removed_at as i64, removed_signature, &household_founder[..]],
-        )?;
-        if changed > 0 {
-            // Membership ending closes every live visit that
-            // touches this household, on either side.
-            let _ = self.neighborhood_guest_visits_close_for_household(
-                household_founder,
-                removed_at,
-                None,
-            );
+        member: &NeighborhoodMember,
+    ) -> Result<NeighborhoodHouseholdRemovalReport> {
+        if member.status != "removed" && member.status != "withdrawn" {
+            return Err(Error::NeighborhoodInvalidEndStatus);
         }
-        Ok(changed > 0)
+        let Some(removed_at) = member.removed_at else {
+            return Err(invalid("neighborhood tombstone missing removed_at"));
+        };
+        let household_id = &member.household_founder_pubkey;
+        self.neighborhood_members_init()?;
+        let mut report = NeighborhoodHouseholdRemovalReport::default();
+        let write_tombstone = |store: &Self| -> Result<()> {
+            store.conn.execute(
+                "INSERT OR REPLACE INTO neighborhood_members (household_founder_pubkey, household_name, neighborhood_founder_pubkey, status, admitted_at, admit_signature, accepted_at, accept_signature, removed_at, removed_signature) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                params![&member.household_founder_pubkey[..], member.household_name, &member.neighborhood_founder_pubkey[..], member.status, member.admitted_at as i64, &member.admit_signature[..], member.accepted_at.map(|v| v as i64), &member.accept_signature[..], member.removed_at.map(|v| v as i64), &member.removed_signature[..]],
+            )?;
+            Ok(())
+        };
+        match self.neighborhood_member_get(household_id)? {
+            None => {
+                write_tombstone(self)?;
+                report.member_tombstoned = true;
+            }
+            Some(row) if row.status == "pending" || row.status == "active" => {
+                if removed_at < row.admitted_at {
+                    return Err(Error::NeighborhoodStaleTombstone);
+                }
+                write_tombstone(self)?;
+                report.member_tombstoned = true;
+            }
+            Some(row) if row.status == "removed" || row.status == "withdrawn" => {
+                let local_at = row
+                    .removed_at
+                    .unwrap_or(row.accepted_at.unwrap_or(row.admitted_at));
+                if removed_at >= local_at {
+                    write_tombstone(self)?;
+                }
+            }
+            Some(_) => return Err(Error::NeighborhoodHouseholdNotLive),
+        }
+        let mut user_pubkeys = vec![*household_id];
+        if let Some(roster) = self.neighborhood_family_roster_get(household_id)? {
+            for pk in roster.member_pubkeys {
+                if !user_pubkeys.contains(&pk) {
+                    user_pubkeys.push(pk);
+                }
+            }
+        }
+        report.roster_deleted = self.neighborhood_family_roster_delete(household_id)?;
+        report.visits_closed =
+            self.neighborhood_guest_visits_close_for_household(household_id, removed_at, None)?;
+        for pk in user_pubkeys {
+            let hex = hex_encode_pubkey(&pk);
+            report.hood_users_deleted += self.conn.execute(
+                "DELETE FROM users WHERE pubkey = ?",
+                params![hex],
+            )?;
+        }
+        Ok(report)
     }
 
     /// Delete a still-`pending` admission (decline cleanup:
@@ -4343,18 +4719,63 @@ impl Store {
         Ok(changed > 0)
     }
 
-    /// Drop every hood mesh peer (pairing trust + gossip row).
-    /// Used when this box's household is removed/withdrawn from
-    /// the neighborhood so replication stops.
-    pub fn neighborhood_drop_mesh_peers(&self) -> Result<()> {
-        let peers = self.gossip_peers_fetch_all()?;
-        for peer in peers {
-            if peer.node_pubkey.iter().any(|b| *b != 0) {
-                let _ = self.node_trust_remove(&peer.node_pubkey);
-            }
-            let _ = self.gossip_peers_remove(&peer.hostname);
+    /// Drop one hood mesh peer by node pubkey: its pairing
+    /// trust row plus every gossip row recorded for that key.
+    /// The single per-peer drop owner (whole-mesh drop below
+    /// loops over it; founder-initiated remove unpairs one
+    /// peer through it). Returns rows dropped. Surfaces store
+    /// errors to the caller.
+    pub fn neighborhood_drop_mesh_peer(
+        &self,
+        node_pubkey: &[u8; PUBKEY_SIZE],
+    ) -> Result<usize> {
+        // Capture the gossip rows for this key BEFORE removing
+        // its trust row: fetch_all resolves a row's node_pubkey
+        // through the trust map, so after the trust removal the
+        // same rows read as keyless and would survive the drop.
+        let hostnames: Vec<String> = self
+            .gossip_peers_fetch_all()?
+            .iter()
+            .filter(|p| p.node_pubkey == *node_pubkey)
+            .map(|p| p.hostname.clone())
+            .collect();
+        let mut dropped = 0usize;
+        if self.node_trust_remove(node_pubkey)? {
+            dropped += 1;
         }
-        Ok(())
+        for hostname in &hostnames {
+            if self.gossip_peers_remove(hostname)? {
+                dropped += 1;
+            }
+        }
+        Ok(dropped)
+    }
+
+    /// Drop every hood mesh peer (pairing trust + gossip row).
+    /// Used when this hood copy is purge-due (see
+    /// [`Self::hood_purge_due`]: a local household `removed` by
+    /// the neighborhood, or the founding household tombstoned
+    /// on a non-founder box) so replication stops. A local
+    /// self-withdrawal keeps its mesh peers: rejoin approval
+    /// still lands by replication.
+    pub fn neighborhood_drop_mesh_peers(&self) -> Result<usize> {
+        let peers = self.gossip_peers_fetch_all()?;
+        let mut dropped = 0usize;
+        for peer in &peers {
+            if peer.node_pubkey.iter().any(|b| *b != 0) {
+                dropped += self.neighborhood_drop_mesh_peer(&peer.node_pubkey)?;
+            }
+        }
+        // Legacy gossip rows with no trusted key are keyed by
+        // hostname only; drop those by hostname here.
+        for peer in &peers {
+            if peer.node_pubkey.iter().all(|b| *b == 0)
+                && self.gossip_peers_remove(&peer.hostname)?
+            {
+                dropped += 1;
+            }
+        }
+        Ok(dropped)
     }
 
     pub fn neighborhood_member_get(
@@ -4492,6 +4913,138 @@ impl Store {
         Ok(out)
     }
 
+    /// Whether this hood copy must purge (hood-removal purge):
+    /// the one store-owned predicate every retirement caller
+    /// reads (router dispatch, remove/withdraw handler tail,
+    /// sync replication stop). Purge is due, at the tombstone
+    /// time, when a household this box hosts was `removed` by
+    /// the neighborhood, or when the founding household is
+    /// tombstoned (`removed`/`withdrawn` — the founder-side
+    /// dissolve) and the founder household is not local here.
+    /// A household this box hosts that withdrew ITSELF
+    /// (`withdrawn`) is never purge-due: the local copy keeps
+    /// the neighborhood record flagged withdrawn (the member
+    /// row's `withdrawn` status is the flag, written by
+    /// [`Self::neighborhood_household_remove_safe`], the same
+    /// single tombstone writer) until rejoin approval clears
+    /// it through the ordinary admit/accept path.
+    pub fn hood_purge_due(
+        &self,
+        local_household_founders: &[[u8; PUBKEY_SIZE]],
+    ) -> Result<Option<u64>> {
+        let members = self.neighborhood_members_list()?;
+        for local in local_household_founders {
+            if let Some(row) = members.iter().find(|m| m.household_founder_pubkey == *local) {
+                if row.status == "removed" {
+                    return Ok(Some(row.removed_at.unwrap_or(0)));
+                }
+            }
+        }
+        if let Some(founder) = self.hood_neighborhood_founder_pubkey_checked()? {
+            if !local_household_founders.contains(&founder) {
+                if let Some(row) =
+                    members.iter().find(|m| m.household_founder_pubkey == founder)
+                {
+                    if row.status == "removed" || row.status == "withdrawn" {
+                        return Ok(Some(row.removed_at.unwrap_or(0)));
+                    }
+                }
+            }
+        }
+        Ok(None)
+    }
+
+    /// Whether `pubkey` founds a household whose member row on
+    /// this hood copy is `withdrawn` (self-withdrawal flag).
+    /// The withdrawn-founder read exemption in request auth
+    /// reads through here; every other gate treats the
+    /// household as not-a-member.
+    pub fn hood_withdrawn_household_founder(
+        &self,
+        pubkey: &[u8; PUBKEY_SIZE],
+    ) -> Result<bool> {
+        Ok(matches!(
+            self.neighborhood_member_get(pubkey)?,
+            Some(row) if row.status == "withdrawn"
+        ))
+    }
+
+    /// Verified replicated household founder: `pubkey` heads a
+    /// family whose only hood evidence on this box is a signed
+    /// `neighborhood_family_rosters` row naming `pubkey` as its
+    /// household founder and as a member, with a signature that
+    /// verifies under that founder key. A tombstoned
+    /// (`removed`/`withdrawn`) member row for `pubkey` refuses
+    /// regardless of any roster copy still held (e.g. a stale
+    /// copy re-landed after the tombstone): withdrawn and
+    /// removed households grant no access.
+    pub fn hood_replicated_household_founder_authorized(
+        &self,
+        pubkey: &[u8; PUBKEY_SIZE],
+    ) -> Result<bool> {
+        if let Some(row) = self.neighborhood_member_get(pubkey)? {
+            if row.status == "removed" || row.status == "withdrawn" {
+                return Ok(false);
+            }
+        }
+        let rosters = self.neighborhood_family_rosters_list()?;
+        Ok(rosters.iter().any(|roster| {
+            roster.household_founder_pubkey == *pubkey
+                && roster.member_pubkeys.contains(pubkey)
+                && !roster.signature.is_empty()
+                && crate::identity::verify_neighborhood_roster(
+                    &roster.household_founder_pubkey,
+                    &roster.member_pubkeys,
+                    roster.updated_at,
+                    &roster.signature,
+                )
+                .is_ok()
+        }))
+    }
+
+    /// The neighborhood (clan) founder member key for this hood
+    /// dataset: the founder of [`Self::clan_config_get`] when the
+    /// stored blob parses as a full `ClanConfig` (the single
+    /// Store-owned parse — a partial blob is unfounded here
+    /// exactly as it is for the handlers), else the shared
+    /// `neighborhood_founder_pubkey` on `active` member rows
+    /// (replication stage before clan lands). Hood authority
+    /// never comes from a hood `users` row: hood datasets hold
+    /// no home-style users (CB-1 / roster-only actor gate), so
+    /// this resolver reads only the clan config and member rows.
+    pub fn hood_neighborhood_founder_pubkey(&self) -> Option<[u8; PUBKEY_SIZE]> {
+        self.hood_neighborhood_founder_pubkey_checked().ok().flatten()
+    }
+
+    /// Checked form of [`Self::hood_neighborhood_founder_pubkey`]:
+    /// the one founder-resolver body. A storage failure on the
+    /// clan-config or member-rows read propagates as `Err` here
+    /// (CS-4 taxonomy for touched membership reads such as
+    /// `hood_member_role`); the `Option` facade above keeps the
+    /// founding/discovery callers' unfounded-is-`None` contract.
+    /// The clan source still reads through the single parse
+    /// ([`ClanConfig::from_json_str`]): absent or malformed blob
+    /// attests nothing from the config source and the member-rows
+    /// fallback applies, exactly as in the facade.
+    fn hood_neighborhood_founder_pubkey_checked(
+        &self,
+    ) -> Result<Option<[u8; PUBKEY_SIZE]>> {
+        if let Some(raw) = self.clan_config_raw_get()? {
+            if let Some(config) = ClanConfig::from_json_str(&raw) {
+                return Ok(Some(config.neighborhood_founder_pubkey));
+            }
+        }
+        let members = self.neighborhood_members_list()?;
+        let mut neighborhood_founder: Option<[u8; PUBKEY_SIZE]> = None;
+        for row in &members {
+            if row.status != "active" {
+                continue;
+            }
+            neighborhood_founder = Some(row.neighborhood_founder_pubkey);
+        }
+        Ok(neighborhood_founder)
+    }
+
     /// Hood family-membership check (William, Dec 14, 2026):
     /// `pubkey` may use this neighborhood when it founds an
     /// `active` member household, appears in the stored roster
@@ -4499,8 +5052,11 @@ impl Store {
     /// founder named by the clan config (or by an active member
     /// row's neighborhood founder). There are no hood users:
     /// the `users` table of a hood store is never consulted.
-    pub fn hood_family_member_authorized(&self, pubkey: &[u8; PUBKEY_SIZE]) -> bool {
-        self.hood_member_role(pubkey).is_some()
+    pub fn hood_family_member_authorized(
+        &self,
+        pubkey: &[u8; PUBKEY_SIZE],
+    ) -> Result<bool> {
+        Ok(self.hood_member_role(pubkey)?.is_some())
     }
 
     /// The role `pubkey` holds by family membership on this
@@ -4517,10 +5073,22 @@ impl Store {
     pub fn hood_member_role(
         &self,
         pubkey: &[u8; PUBKEY_SIZE],
-    ) -> Option<HouseholdMemberRole> {
+    ) -> Result<Option<HouseholdMemberRole>> {
         let run = (|| -> Result<Option<HouseholdMemberRole>> {
             let members = self.neighborhood_members_list()?;
-            let mut neighborhood_founder: Option<[u8; PUBKEY_SIZE]> = None;
+            // A tombstoned household (`removed`/`withdrawn`)
+            // grants no access here — including the clan-founder
+            // and replicated-founder paths below, which would
+            // otherwise authorize a withdrawn founder (its own
+            // household row is the flag; roster gates read it
+            // through this owner, never a reconstruction).
+            for row in &members {
+                if row.household_founder_pubkey == *pubkey
+                    && (row.status == "removed" || row.status == "withdrawn")
+                {
+                    return Ok(None);
+                }
+            }
             for row in &members {
                 if row.status != "active" {
                     continue;
@@ -4528,42 +5096,45 @@ impl Store {
                 if row.household_founder_pubkey == *pubkey {
                     return Ok(Some(HouseholdMemberRole::Founder));
                 }
-                neighborhood_founder = Some(row.neighborhood_founder_pubkey);
             }
-            if neighborhood_founder == Some(*pubkey) {
+            if self.hood_neighborhood_founder_pubkey_checked()? == Some(*pubkey) {
                 return Ok(Some(HouseholdMemberRole::Founder));
             }
-            if let Some(raw) = self.clan_config_raw_get()? {
-                if let Some(hex) = serde_json::from_str::<serde_json::Value>(&raw)
-                    .ok()
-                    .and_then(|v| {
-                        v.get("neighborhood_founder_pubkey")
-                            .and_then(|x| x.as_str())
-                            .map(|s| s.to_string())
-                    })
-                {
-                    if hex_text_to_pubkey(&hex) == Some(*pubkey) {
-                        return Ok(Some(HouseholdMemberRole::Founder));
-                    }
-                }
-            }
             for roster in self.neighborhood_family_rosters_list()? {
-                let active = members.iter().any(|row| {
-                    row.status == "active"
-                        && row.household_founder_pubkey == roster.household_founder_pubkey
-                });
-                if !active || !roster.member_pubkeys.contains(pubkey) {
+                if !roster.member_pubkeys.contains(pubkey) {
                     continue;
                 }
-                if !roster.signature.is_empty()
+                let verified = !roster.signature.is_empty()
                     && crate::identity::verify_neighborhood_roster(
                         &roster.household_founder_pubkey,
                         &roster.member_pubkeys,
                         roster.updated_at,
                         &roster.signature,
                     )
-                    .is_err()
+                    .is_ok();
+                // Replicated founder: a founder-signed roster copy
+                // is self-attesting for its own household founder,
+                // even when no `active` member row has landed on
+                // this box (membership by roster replication, not
+                // local seeding). Without this, lobby presence
+                // verification (`hood_family_member_authorized`) and
+                // every hood auth gate refused that founder.
+                // Ordinary members still require an active row.
+                // The rule itself is owned by
+                // `hood_replicated_household_founder_authorized`.
+                if roster.household_founder_pubkey == *pubkey
+                    && self.hood_replicated_household_founder_authorized(pubkey)?
                 {
+                    return Ok(Some(HouseholdMemberRole::Founder));
+                }
+                let active = members.iter().any(|row| {
+                    row.status == "active"
+                        && row.household_founder_pubkey == roster.household_founder_pubkey
+                });
+                if !active {
+                    continue;
+                }
+                if !roster.signature.is_empty() && !verified {
                     continue;
                 }
                 return Ok(Some(if roster.household_founder_pubkey == *pubkey {
@@ -4574,79 +5145,120 @@ impl Store {
             }
             Ok(None)
         })();
-        run.unwrap_or(None)
+        run
+    }
+
+    /// Household founder for `member` on this hood dataset, from
+    /// the membership graph (`neighborhood_members` and verified
+    /// family rosters). Returns `None` when the member belongs to
+    /// no `active` household here.
+    pub fn hood_household_founder_for_member(
+        &self,
+        member: &[u8; PUBKEY_SIZE],
+    ) -> Result<Option<[u8; PUBKEY_SIZE]>> {
+        let members = self.neighborhood_members_list()?;
+        for row in &members {
+            if row.status != "active" {
+                continue;
+            }
+            if row.household_founder_pubkey == *member {
+                return Ok(Some(*member));
+            }
+        }
+        for roster in self.neighborhood_family_rosters_list()? {
+            if !roster.member_pubkeys.contains(member) {
+                continue;
+            }
+            let active = members.iter().any(|row| {
+                row.status == "active"
+                    && row.household_founder_pubkey == roster.household_founder_pubkey
+            });
+            if active {
+                return Ok(Some(roster.household_founder_pubkey));
+            }
+        }
+        Ok(None)
     }
 
     /// Whether this dataset holds at least one `active` hood
     /// member family (a family with a home here).
-    pub fn has_active_hood_families(&self) -> bool {
-        self.neighborhood_members_list()
-            .map(|rows| rows.iter().any(|r| r.status == "active"))
-            .unwrap_or(false)
+    pub fn has_active_hood_families(&self) -> Result<bool> {
+        Ok(self
+            .neighborhood_members_list()?
+            .iter()
+            .any(|r| r.status == "active"))
     }
 
-    /// Registered in this dataset's `users` table, or a family
-    /// member by hood roster (see [`Self::hood_member_role`]).
-    /// On a home dataset the roster half can only fire for a key
-    /// a family actually registered there, so home behavior is
-    /// unchanged.
-    pub fn registered_or_hood_member(&self, pubkey: &[u8; PUBKEY_SIZE]) -> bool {
-        self.user_exists(pubkey) || self.hood_family_member_authorized(pubkey)
-    }
-
-    /// Currently trusted device for `member`, resolving hood
-    /// family membership when this dataset holds no device row:
-    /// on a hood dataset the member/device binding of a signed
-    /// record is attested by the founder-signed roster naming the
-    /// member plus the record and envelope signatures under the
-    /// device key (verified by the caller), so a roster member's
-    /// device is trusted here. Home datasets keep the
-    /// certificate-based check exactly, because the roster half
-    /// can only fire for a registered family member of this store.
+    /// Certificate-based device trust for `member` on this dataset.
+    /// Hood datasets hold replicated `devices` rows (roster sync or
+    /// family-home replication); there is no roster membership
+    /// fallback that ignores `device_pubkey`.
     pub fn device_trusted_for_member(
         &self,
         member_pubkey: &[u8; PUBKEY_SIZE],
         device_pubkey: &[u8; PUBKEY_SIZE],
         now: u64,
     ) -> Result<bool> {
-        if self.device_is_trusted(member_pubkey, device_pubkey, now)? {
-            return Ok(true);
-        }
-        Ok(self.hood_family_member_authorized(member_pubkey))
+        self.device_is_trusted(member_pubkey, device_pubkey, now)
     }
 
-    /// The member that owns `device_pubkey` on this dataset: an
-    /// enrolled device row, or — on a hood dataset, where no
-    /// device rows exist — the device key itself when it is a
-    /// roster member key (the member key is what the roster
-    /// attests). `None` when neither holds.
-    pub fn member_for_device_or_hood(
+    /// Single feature-ingest actor gate for this dataset:
+    /// membership per [`Self::dataset_kind`] plus enrolled,
+    /// trusted device on this store's `devices` table.
+    pub fn check_actor(
         &self,
+        member_pubkey: &[u8; PUBKEY_SIZE],
         device_pubkey: &[u8; PUBKEY_SIZE],
-    ) -> Result<Option<[u8; PUBKEY_SIZE]>> {
-        if let Some(member) = self.member_for_device_pubkey(device_pubkey)? {
-            return Ok(Some(member));
+        now: u64,
+    ) -> Result<()> {
+        if !self.actor_member_enrolled_at(member_pubkey, now)? {
+            return Err(Error::InvalidArgument(format!(
+                "member={} is not registered",
+                hex_encode_pubkey(member_pubkey)
+            )));
         }
-        if self.hood_family_member_authorized(device_pubkey) {
-            return Ok(Some(*device_pubkey));
+        if !self.device_is_trusted(member_pubkey, device_pubkey, now)? {
+            return Err(Error::InvalidArgument(format!(
+                "member={} device={}",
+                hex_encode_pubkey(member_pubkey),
+                hex_encode_pubkey(device_pubkey),
+            )));
         }
-        Ok(None)
+        Ok(())
     }
 
-    /// Household-parent check resolving hood family membership:
-    /// a hood household founder (or the neighborhood founder) is
-    /// a parent-class member of their family in the neighborhood.
-    pub fn is_parent_or_hood_founder(
-        &self,
-        member: &[u8; PUBKEY_SIZE],
-    ) -> Result<bool> {
-        if self.is_household_parent(member)? {
-            return Ok(true);
+    /// Member-only half of [`Self::check_actor`] (e.g. call peer
+    /// that is named without a device on the record).
+    pub fn check_actor_member(&self, member_pubkey: &[u8; PUBKEY_SIZE]) -> Result<()> {
+        let now = now_epoch();
+        if !self.actor_member_enrolled_at(member_pubkey, now)? {
+            return Err(Error::InvalidArgument(format!(
+                "member={} is not registered",
+                hex_encode_pubkey(member_pubkey)
+            )));
         }
-        Ok(matches!(
-            self.hood_member_role(member),
-            Some(role) if role.is_admin()
-        ))
+        Ok(())
+    }
+
+    /// Copy active device rows for one member from `source` onto
+    /// this dataset (hood replication from the family's home
+    /// store or roster sync).
+    pub fn replicate_member_devices_from(
+        &self,
+        source: &Store,
+        member_pubkey: &[u8; PUBKEY_SIZE],
+        now: u64,
+    ) -> Result<usize> {
+        let mut applied = 0usize;
+        for entry in source.device_list(member_pubkey)? {
+            if entry.status != DeviceStatus::Active {
+                continue;
+            }
+            if self.roster_merge_device(&entry, now)? {
+                applied += 1;
+            }
+        }
+        Ok(applied)
     }
 
     // -- neighborhood guest visits (Dec 15 brief) -----------------
@@ -4813,7 +5425,11 @@ impl Store {
     /// This is deliberately separate from
     /// `hood_family_member_authorized`; callers apply it only to
     /// shared-space routes.
-    pub fn hood_guest_authorized(&self, pubkey: &[u8; PUBKEY_SIZE], now: u64) -> bool {
+    pub fn hood_guest_authorized(
+        &self,
+        pubkey: &[u8; PUBKEY_SIZE],
+        now: u64,
+    ) -> Result<bool> {
         let run = (|| -> Result<bool> {
             let members = self.neighborhood_members_list()?;
             let active_family = |founder: &[u8; PUBKEY_SIZE]| {
@@ -4832,7 +5448,7 @@ impl Store {
             }
             Ok(false)
         })();
-        run.unwrap_or(false)
+        run
     }
 
     /// The active visit that authorizes `pubkey` as a guest, if any.
@@ -4870,26 +5486,30 @@ impl Store {
         &self,
         host_founder: &[u8; PUBKEY_SIZE],
         key: &[u8; PUBKEY_SIZE],
-    ) -> bool {
+    ) -> Result<bool> {
         if key == host_founder {
-            return true;
+            return Ok(true);
         }
         let in_roster = matches!(
-            self.neighborhood_family_roster_get(host_founder),
-            Ok(Some(r)) if r.member_pubkeys.contains(key)
+            self.neighborhood_family_roster_get(host_founder)?,
+            Some(r) if r.member_pubkeys.contains(key)
         );
-        in_roster
-            && matches!(
-                self.member_role_get(key),
-                Ok(HouseholdMemberRole::Founder | HouseholdMemberRole::SuperUser)
-            )
+        if !in_roster {
+            return Ok(false);
+        }
+        Ok(matches!(
+            self.member_role_get(key)?,
+            HouseholdMemberRole::Founder | HouseholdMemberRole::SuperUser
+        ))
     }
 
     // -- clan config + Front Door founding invites ---------------
 
-    /// Raw clan-config JSON (`household_config` key
-    /// `clan_config` on the neighborhood dataset), if founded.
-    pub fn clan_config_raw_get(&self) -> Result<Option<String>> {
+    /// Raw stored clan-config blob (`household_config` key
+    /// `clan_config` on the neighborhood dataset), if present.
+    /// Private: the only reader is [`Self::clan_config_get`], so no
+    /// caller outside Store parses or forwards the raw blob.
+    fn clan_config_raw_get(&self) -> Result<Option<String>> {
         self.household_config_init()?;
         let mut stmt = self
             .conn
@@ -4901,18 +5521,91 @@ impl Store {
         }
     }
 
-    pub fn clan_config_raw_set(
-        &self,
-        raw_json: &str,
-        updated_by: &[u8; PUBKEY_SIZE],
-        now: u64,
-    ) -> Result<()> {
+    /// Parsed clan config via the single Store-owned parse
+    /// ([`ClanConfig::from_json_value`]), or `None` when this
+    /// dataset is unfounded or the stored blob is not a full
+    /// valid `ClanConfig`. Handlers and founder resolution read
+    /// only through here — no second clan parse exists.
+    pub fn clan_config_get(&self) -> Option<ClanConfig> {
+        let raw = self.clan_config_raw_get().ok().flatten()?;
+        ClanConfig::from_json_str(&raw)
+    }
+
+    /// Persist `config` — the sole writer of the `clan_config`
+    /// row. The stored blob is `config.to_json_value()` serialized
+    /// here, so what is stored is exactly the typed record (no
+    /// caller-supplied raw string, no second format). Signature
+    /// verification is the ingest gates' job (see
+    /// [`ClanConfig::signature_valid`]), as for the sibling typed
+    /// setters.
+    pub fn clan_config_set(&self, config: &ClanConfig) -> Result<()> {
         self.household_config_init()?;
+        let raw = config.to_json_value().to_string();
         self.conn.execute(
             "INSERT INTO household_config (key, value, updated_by, updated_at) VALUES ('clan_config', ?, ?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_by = excluded.updated_by, updated_at = excluded.updated_at",
-            params![raw_json, &updated_by[..], now as i64],
+            params![
+                raw,
+                &config.neighborhood_founder_pubkey[..],
+                config.founded_at as i64
+            ],
         )?;
         Ok(())
+    }
+
+    /// Remove the `clan_config` row (founding rollback of a failed
+    /// founding in an already-served dataset). The sole deleter of
+    /// the record; callers must not SQL-delete the key themselves.
+    pub fn clan_config_clear(&self) -> Result<()> {
+        self.household_config_init()?;
+        self.conn.execute(
+            "DELETE FROM household_config WHERE key = 'clan_config'",
+            [],
+        )?;
+        Ok(())
+    }
+
+    /// Undo a partial founding in this neighborhood dataset:
+    /// delete the clan config and `founder`'s member and
+    /// family-roster rows, leaving the dataset unfounded
+    /// again. The single writer for unfound rollback — a
+    /// failed founding must not leave a half-founded dataset
+    /// behind. Each delete is an independent compensation:
+    /// every one is attempted even when an earlier one fails
+    /// (the failure that aborted founding may itself be a
+    /// broken table, and abandoning the remaining undo would
+    /// keep the half-founded artifact that did write), and
+    /// the first error is surfaced to the caller — never
+    /// discarded.
+    pub fn neighborhood_rollback_unfounded(
+        &self,
+        founder: &[u8; PUBKEY_SIZE],
+    ) -> Result<()> {
+        let mut failure: Option<Error> = None;
+        macro_rules! attempt {
+            ($result:expr) => {
+                if let Err(e) = $result {
+                    if failure.is_none() {
+                        failure = Some(e.into());
+                    }
+                }
+            };
+        }
+        attempt!(self.household_config_init());
+        attempt!(self.neighborhood_members_init());
+        attempt!(self.neighborhood_family_rosters_init());
+        attempt!(self.clan_config_clear());
+        attempt!(self.conn.execute(
+            "DELETE FROM neighborhood_members WHERE household_founder_pubkey = ?1",
+            params![&founder[..]],
+        ));
+        attempt!(self.conn.execute(
+            "DELETE FROM neighborhood_family_rosters WHERE household_founder_pubkey = ?1",
+            params![&founder[..]],
+        ));
+        match failure {
+            None => Ok(()),
+            Some(e) => Err(e),
+        }
     }
 
     pub fn frontdoor_invites_init(&self) -> Result<()> {
@@ -5047,6 +5740,35 @@ impl Store {
                 membership_kind: MembershipKind::from_db(&kind_text).unwrap_or_default(),
                 removed_at: removed_at.map(|v| v as u64),
                 removed_by: removed_by_hex.as_deref().and_then(hex_text_to_pubkey),
+            })
+        })?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r?);
+        }
+        Ok(out)
+    }
+
+    /// Active users ordered by username, for directory
+    /// listings. `include_helpers=false` gives the resident
+    /// list (`GET /users`: helpers excluded);
+    /// `include_helpers=true` gives the whole household
+    /// directory (`GET /household/devices`). One listing, one
+    /// SQL statement — the flag is the only difference between
+    /// the two routes.
+    pub fn active_users_list(&self, include_helpers: bool) -> Result<Vec<ActiveUserRow>> {
+        self.users_member_role_init()?;
+        let mut stmt = self.conn.prepare(
+            "SELECT pubkey, username, age FROM users WHERE is_active = 1 AND (?1 = 1 OR COALESCE(membership_kind, 'resident') != 'helper') ORDER BY username",
+        )?;
+        let rows = stmt.query_map(params![include_helpers as i64], |row| {
+            let hex: String = row.get(0)?;
+            let pubkey = hex_text_to_pubkey(&hex)
+                .ok_or_else(|| rusqlite::Error::InvalidQuery)?;
+            Ok(ActiveUserRow {
+                pubkey,
+                username: row.get(1)?,
+                age: row.get(2)?,
             })
         })?;
         let mut out = Vec::new();
@@ -6265,11 +6987,20 @@ impl Store {
         Ok(out)
     }
 
+    /// The household founder's member pubkey: the first
+    /// founder-role row by pubkey. Founder means the derived
+    /// role (see `roster_users_list`): stored role `'founder'`
+    /// and not fledgling — a fledgling row's derived role is
+    /// `Fledgling` whatever its stored role text. The
+    /// roster-merge writers enforce a single founder, so
+    /// "first" only decides corrupt multi-founder stores
+    /// deterministically. This is the one home-founder
+    /// derivation; handlers must not re-derive it by listing.
     pub fn member_role_founders_pubkey(&self) -> Result<Option<[u8; PUBKEY_SIZE]>> {
-        self.users_member_role_init()?;
-        let mut stmt = self
-            .conn
-            .prepare("SELECT pubkey FROM users WHERE role = 'founder' LIMIT 1")?;
+        self.users_fledgling_columns_init()?;
+        let mut stmt = self.conn.prepare(
+            "SELECT pubkey FROM users WHERE role = 'founder' AND is_fledgling = 0 ORDER BY pubkey ASC LIMIT 1",
+        )?;
         let mut rows = stmt.query([])?;
         match rows.next()? {
             Some(row) => {
@@ -6278,6 +7009,21 @@ impl Store {
             }
             None => Ok(None),
         }
+    }
+
+    /// Whether `member_pubkey`'s derived role is founder
+    /// (see [`Self::member_role_founders_pubkey`]).
+    pub fn member_role_is_founder(
+        &self,
+        member_pubkey: &[u8; PUBKEY_SIZE],
+    ) -> Result<bool> {
+        self.users_fledgling_columns_init()?;
+        let hex = hex_encode_pubkey(member_pubkey);
+        let mut stmt = self.conn.prepare(
+            "SELECT 1 FROM users WHERE pubkey = ? AND role = 'founder' AND is_fledgling = 0 LIMIT 1",
+        )?;
+        let mut rows = stmt.query(params![hex])?;
+        Ok(rows.next()?.is_some())
     }
 
     /// Whether `member_pubkey` is a fledgling (limited) member.
@@ -6970,6 +7716,11 @@ impl Store {
             ));
         }
         let role = enroll_role.role;
+        if role == HouseholdMemberRole::Founder {
+            return Err(invalid(
+                "founder cannot be created by enrollment completion; Store::founder_setup is the only founder writer",
+            ));
+        }
         let sponsor = enroll_role.fledgling_sponsor_member_pubkey;
         let is_fledgling = role == HouseholdMemberRole::Fledgling;
         if is_fledgling && enroll_role.membership_kind.is_helper() {
@@ -7083,18 +7834,14 @@ impl Store {
         Ok(PairingCompleteOutcome::Completed)
     }
 
-    /// Write an enrollment audit record outside a pairing
-    /// completion — the founding bootstrap's path (its
-    /// enrollments have no pairing and no approver). Returns
-    /// the new row id.
-    pub fn enrollment_insert(&self, record: &EnrollmentRecord) -> Result<i64> {
-        self.enrollments_init()?;
-        insert_enrollment_row(&self.conn, record)
-    }
-
-    /// Atomic founder setup for `POST /setup/founder`: user, device,
-    /// optional recovery approver, and enrollment audit row commit together.
-    pub fn founder_setup_from_request(
+    /// The single founding writer, shared by `POST /setup/founder`
+    /// and the `bootstrap-founder` CLI: founder user, first device,
+    /// optional recovery approver, and the `founder` enrollment audit
+    /// row commit together — and only on an empty household (checked
+    /// inside the transaction). Enrollment completion
+    /// (`pairing_complete_*`) refuses the Founder role outright, so no
+    /// other path can write these records.
+    pub fn founder_setup(
         &self,
         member_pubkey: &[u8; PUBKEY_SIZE],
         display_name: &str,
@@ -7104,11 +7851,24 @@ impl Store {
         recovery_pubkey: Option<&[u8; PUBKEY_SIZE]>,
         now: u64,
     ) -> Result<()> {
+        if cert.member_pubkey != member_pubkey[..] {
+            return Err(invalid(
+                "device certificate names a different member than the founder",
+            ));
+        }
+        crate::identity::verify_device_certificate(cert, now)
+            .map_err(|e| invalid(&format!("device certificate rejected: {e}")))?;
         self.users_member_role_init()?;
         self.devices_init()?;
         self.recovery_approvers_init()?;
         self.enrollments_init()?;
         let tx = self.conn.unchecked_transaction()?;
+        let existing: i64 = tx.query_row("SELECT COUNT(*) FROM users", [], |row| row.get(0))?;
+        if existing > 0 {
+            return Err(Error::FounderHouseholdNotEmpty {
+                count: existing as u64,
+            });
+        }
         tx.execute(
             "INSERT INTO users (pubkey, username, is_active, role) VALUES (?, ?, 1, ?)",
             params![
@@ -7909,7 +8669,7 @@ impl Store {
                     );
                     return Ok(false);
                 }
-                if !self.user_exists(&row.member_pubkey) {
+                if !self.user_exists(&row.member_pubkey)? {
                     eprintln!(
                         "roster merge: refused backup key for unregistered member {}",
                         hex_encode_pubkey(&row.member_pubkey)
@@ -9785,6 +10545,19 @@ impl Store {
         Ok(out)
     }
 
+    /// Whether any missed note references `voice_blob_id`
+    /// (pending envelopes are projected first, as in
+    /// [`Self::missed_notes_for_callee`]). Callers deciding
+    /// blob-byte reclamation fail closed on `Err`.
+    pub fn missed_notes_any_voice_blob(&self, voice_blob_id: &[u8]) -> Result<bool> {
+        self.missed_notes_project_pending()?;
+        let mut stmt = self.conn.prepare(
+            "SELECT 1 FROM missed_notes WHERE voice_blob_id = ? LIMIT 1",
+        )?;
+        let mut rows = stmt.query(params![voice_blob_id])?;
+        Ok(rows.next()?.is_some())
+    }
+
     // -- games: records and match chat ----------------------
 
     pub fn games_init(&self) -> Result<()> {
@@ -10307,7 +11080,7 @@ impl Store {
                     // The API layer accepted this envelope under a
                     // member-bound hood verification; project it
                     // with its signing key as actor.
-                    Some(r) if self.has_active_hood_families() => r,
+                    Some(r) if self.has_active_hood_families()? => r,
                     _ => {
                         eprintln!("house_announcements: projection skipped envelope {id}: {e}");
                         continue;
@@ -10651,17 +11424,9 @@ impl Store {
                     continue;
                 }
             };
-            let actor_member = match self.member_for_device_or_hood(&actor_device)? {
-                Some(m) => m,
-                None => match crate::rsvp::hood_event_rsvp_record(&envelope) {
-                    Some(record) if self.has_active_hood_families() => {
-                        record.actor_member_pubkey
-                    }
-                    _ => {
-                        eprintln!("rsvp: projection skipped envelope {id}: unknown device");
-                        continue;
-                    }
-                },
+            let Some(actor_member) = self.member_for_device_pubkey(&actor_device)? else {
+                eprintln!("rsvp: projection skipped envelope {id}: unknown device");
+                continue;
             };
             let record = crate::rsvp::EventRsvpRecord {
                 event_id,
@@ -11434,10 +12199,65 @@ impl Store {
         Ok(out)
     }
 
+    /// Pending lobby signals addressed to a member on any of
+    /// their devices. Hood datasets hold no device rows by
+    /// design, so the per-device fetch can never run there;
+    /// signals are addressed to member+device, and a hood
+    /// member authenticated by family roster polls by member
+    /// key alone. Home datasets keep the per-device fetch.
+    pub fn lobby_signals_for_member(
+        &self,
+        to_member: &[u8; 32],
+        since: u64,
+        now: u64,
+    ) -> Result<Vec<LobbySignalRow>> {
+        self.lobby_signals_project_pending()?;
+        let cutoff = now.saturating_sub(crate::lobby::LOBBY_SIGNAL_RETENTION_SECONDS) as i64;
+        self.conn.execute(
+            "DELETE FROM lobby_signals WHERE ts < ?",
+            params![cutoff],
+        )?;
+        let mut stmt = self.conn.prepare(
+            "SELECT room, kind, to_device_pubkey, to_member_pubkey, from_member_pubkey, from_device_pubkey, data, ts, envelope_digest, payload FROM lobby_signals WHERE to_member_pubkey = ? AND ts > ? ORDER BY ts ASC, id ASC",
+        )?;
+        let rows = stmt.query_map(
+            params![&to_member[..], since as i64],
+            |row| {
+                let mut digest = [0u8; GOSSIP_SEEN_DIGEST_SIZE];
+                let blob: Vec<u8> = row.get(8)?;
+                if blob.len() == GOSSIP_SEEN_DIGEST_SIZE {
+                    digest.copy_from_slice(&blob);
+                }
+                Ok(LobbySignalRow {
+                    room: row.get(0)?,
+                    kind: row.get(1)?,
+                    to_device_pubkey: row.get(2)?,
+                    to_member_pubkey: row.get(3)?,
+                    from_member_pubkey: row.get(4)?,
+                    from_device_pubkey: row.get(5)?,
+                    data: row.get(6)?,
+                    ts: row.get::<_, i64>(7)? as u64,
+                    envelope_digest: digest,
+                    payload: row.get(9)?,
+                })
+            },
+        )?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r?);
+        }
+        Ok(out)
+    }
+
     // -- Watch Together: TV state, couch seats, couch chat --
 
     pub fn tv_init(&self) -> Result<()> {
         self.conn.execute_batch(CREATE_TV_STATE)?;
+        match self.conn.execute_batch(ADD_TV_STATE_PLAYBACK_RATE) {
+            Ok(()) => {}
+            Err(e) if e.to_string().contains("duplicate column name") => {}
+            Err(e) => return Err(e.into()),
+        }
         self.conn.execute_batch(CREATE_TV_STATE_META)?;
         self.conn.execute_batch(CREATE_COUCH_SEATS)?;
         self.conn.execute_batch(CREATE_COUCH_SEATS_META)?;
@@ -11481,15 +12301,15 @@ impl Store {
             }
         }
         self.conn.execute(
-            "INSERT INTO tv_state (id, item_id, status, position_seconds, stamped_at, remote_member_pubkey, remote_device_pubkey, session_id, updated_at, actor_member_pubkey, actor_device_pubkey, envelope_digest, payload) VALUES (1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(id) DO UPDATE SET item_id=excluded.item_id, status=excluded.status, position_seconds=excluded.position_seconds, stamped_at=excluded.stamped_at, remote_member_pubkey=excluded.remote_member_pubkey, remote_device_pubkey=excluded.remote_device_pubkey, session_id=excluded.session_id, updated_at=excluded.updated_at, actor_member_pubkey=excluded.actor_member_pubkey, actor_device_pubkey=excluded.actor_device_pubkey, envelope_digest=excluded.envelope_digest, payload=excluded.payload",
-            params![&record.item_id[..], record.status, record.position_seconds as i64, record.stamped_at as i64, &record.remote_member_pubkey[..], &record.remote_device_pubkey[..], &record.session_id[..], record.updated_at as i64, &record.actor_member_pubkey[..], &record.actor_device_pubkey[..], &envelope_digest[..], record.encode_to_vec()],
+            "INSERT INTO tv_state (id, item_id, status, position_seconds, playback_rate, stamped_at, remote_member_pubkey, remote_device_pubkey, session_id, updated_at, actor_member_pubkey, actor_device_pubkey, envelope_digest, payload) VALUES (1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(id) DO UPDATE SET item_id=excluded.item_id, status=excluded.status, position_seconds=excluded.position_seconds, playback_rate=excluded.playback_rate, stamped_at=excluded.stamped_at, remote_member_pubkey=excluded.remote_member_pubkey, remote_device_pubkey=excluded.remote_device_pubkey, session_id=excluded.session_id, updated_at=excluded.updated_at, actor_member_pubkey=excluded.actor_member_pubkey, actor_device_pubkey=excluded.actor_device_pubkey, envelope_digest=excluded.envelope_digest, payload=excluded.payload",
+            params![&record.item_id[..], record.status, record.position_seconds as i64, crate::tv::tv_playback_rate_effective(record.playback_rate), record.stamped_at as i64, &record.remote_member_pubkey[..], &record.remote_device_pubkey[..], &record.session_id[..], record.updated_at as i64, &record.actor_member_pubkey[..], &record.actor_device_pubkey[..], &envelope_digest[..], record.encode_to_vec()],
         )?;
         Ok(true)
     }
 
     fn tv_state_row(&self) -> Result<Option<TvStateRecord>> {
         self.tv_init()?;
-        let mut stmt = self.conn.prepare("SELECT item_id, status, position_seconds, stamped_at, remote_member_pubkey, remote_device_pubkey, session_id, updated_at, actor_member_pubkey, actor_device_pubkey, envelope_digest, payload FROM tv_state WHERE id = 1")?;
+        let mut stmt = self.conn.prepare("SELECT item_id, status, position_seconds, playback_rate, stamped_at, remote_member_pubkey, remote_device_pubkey, session_id, updated_at, actor_member_pubkey, actor_device_pubkey, envelope_digest, payload FROM tv_state WHERE id = 1")?;
         let mut rows = stmt.query(params![])?;
         match rows.next()? { Some(row) => Ok(Some(tv_state_from_row(row)?)), None => Ok(None) }
     }
@@ -11584,7 +12404,9 @@ impl Store {
 
     /// The household's enabled Apps: the parent-set list
     /// when one is stored, otherwise every base App
-    /// ([`DEFAULT_ENABLED_APPS`]).
+    /// ([`DEFAULT_ENABLED_APPS`], the pre-publish state only).
+    /// A stored value that does not parse is `Err` (fail closed),
+    /// never the defaults.
     pub fn household_enabled_apps(&self) -> Result<Vec<String>> {
         self.household_config_init()?;
         let mut stmt = self
@@ -11594,10 +12416,15 @@ impl Store {
         match rows.next()? {
             Some(row) => {
                 let raw: String = row.get(0)?;
-                let apps: Vec<String> = serde_json::from_str(&raw).unwrap_or_else(|e| {
-                    eprintln!("household config: stored enabled_apps does not parse ({e}); using defaults");
-                    DEFAULT_ENABLED_APPS.iter().map(|s| s.to_string()).collect()
-                });
+                // Fail closed (CS-4): a stored value that does not
+                // parse is a config error, never the unrestricted
+                // defaults. Only an absent row (no config ever
+                // published) reads as the defaults, below.
+                let apps: Vec<String> = serde_json::from_str(&raw).map_err(|e| {
+                    Error::InvalidArgument(format!(
+                        "stored enabled_apps does not parse: {e}"
+                    ))
+                })?;
                 Ok(apps)
             }
             None => Ok(DEFAULT_ENABLED_APPS.iter().map(|s| s.to_string()).collect()),
@@ -11922,20 +12749,18 @@ impl Store {
         }
     }
 
-    /// `user_exists`: registered and `is_active = 1`. Like the C
-    /// `bool` function, any failure reads as `false`.
-    pub fn user_exists(&self, user_pubkey: &[u8; PUBKEY_SIZE]) -> bool {
+    /// `user_exists`: registered and `is_active = 1`. `Ok(false)`
+    /// is genuine absence only; a storage failure is `Err`, never
+    /// read as not-a-member (error taxonomy, CS-4).
+    pub fn user_exists(&self, user_pubkey: &[u8; PUBKEY_SIZE]) -> Result<bool> {
         let hex = hex_encode_pubkey(user_pubkey);
-        let run = (|| -> Result<bool> {
-            let mut stmt = self.conn.prepare(SQL_SELECT_USER_BY_PUBKEY)?;
-            let mut rows = stmt.query(params![hex])?;
-            match rows.next()? {
-                // Column 6 is is_active in SQL_SELECT_USER_BY_PUBKEY.
-                Some(row) => Ok(row.get::<_, i64>(6)? == 1),
-                None => Ok(false),
-            }
-        })();
-        run.unwrap_or(false)
+        let mut stmt = self.conn.prepare(SQL_SELECT_USER_BY_PUBKEY)?;
+        let mut rows = stmt.query(params![hex])?;
+        match rows.next()? {
+            // Column 6 is is_active in SQL_SELECT_USER_BY_PUBKEY.
+            Some(row) => Ok(row.get::<_, i64>(6)? == 1),
+            None => Ok(false),
+        }
     }
 
     /// `load_role_permission_sets`: permission rows of a role,
@@ -12120,8 +12945,8 @@ fn insert_device_row_with_backup(
 }
 
 /// Insert one enrollment audit row; returns its row id. Shared
-/// by [`Store::pairing_complete`] (inside its transaction) and
-/// [`Store::enrollment_insert`] (the founding bootstrap).
+/// by [`Store::pairing_complete`] and [`Store::founder_setup`]
+/// (each inside its own transaction).
 fn insert_enrollment_row(conn: &Connection, record: &EnrollmentRecord) -> Result<i64> {
     conn.execute(
         "INSERT INTO enrollments (member_pubkey, device_pubkey, cert_hash, approver_kind, approver_member_pubkey, approver_device_pubkey, approval_signature, approval_timestamp, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
@@ -12536,19 +13361,21 @@ fn call_signal_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<CallSignalR
 }
 
 fn tv_state_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<TvStateRecord> {
-    let digest_blob: Vec<u8> = row.get(10)?;
+    let digest_blob: Vec<u8> = row.get(11)?;
     let mut envelope_digest = [0u8; GOSSIP_SEEN_DIGEST_SIZE];
     if digest_blob.len() == GOSSIP_SEEN_DIGEST_SIZE { envelope_digest.copy_from_slice(&digest_blob); }
     Ok(TvStateRecord {
         item_id: row.get::<_, Option<Vec<u8>>>(0)?.unwrap_or_default(), status: row.get(1)?,
-        position_seconds: row.get::<_, i64>(2)? as u64, stamped_at: row.get::<_, i64>(3)? as u64,
-        remote_member_pubkey: row.get::<_, Option<Vec<u8>>>(4)?.unwrap_or_default(),
-        remote_device_pubkey: row.get::<_, Option<Vec<u8>>>(5)?.unwrap_or_default(),
-        session_id: row.get::<_, Option<Vec<u8>>>(6)?.unwrap_or_default(),
-        updated_at: row.get::<_, i64>(7)? as u64,
-        actor_member_pubkey: row.get::<_, Option<Vec<u8>>>(8)?.unwrap_or_default(),
-        actor_device_pubkey: row.get::<_, Option<Vec<u8>>>(9)?.unwrap_or_default(),
-        envelope_digest, payload: row.get(11)?,
+        position_seconds: row.get::<_, i64>(2)? as u64,
+        playback_rate: crate::tv::tv_playback_rate_effective(row.get::<_, f64>(3)?),
+        stamped_at: row.get::<_, i64>(4)? as u64,
+        remote_member_pubkey: row.get::<_, Option<Vec<u8>>>(5)?.unwrap_or_default(),
+        remote_device_pubkey: row.get::<_, Option<Vec<u8>>>(6)?.unwrap_or_default(),
+        session_id: row.get::<_, Option<Vec<u8>>>(7)?.unwrap_or_default(),
+        updated_at: row.get::<_, i64>(8)? as u64,
+        actor_member_pubkey: row.get::<_, Option<Vec<u8>>>(9)?.unwrap_or_default(),
+        actor_device_pubkey: row.get::<_, Option<Vec<u8>>>(10)?.unwrap_or_default(),
+        envelope_digest, payload: row.get(12)?,
     })
 }
 
@@ -12699,6 +13526,110 @@ mod tests {
         let store = Store::open_in_memory().expect("open in-memory");
         store.init_schema().expect("init schema");
         store
+    }
+
+    #[test]
+    fn clan_config_parse_rejects_malformed_founder_hex_without_panicking() {
+        // B3: `neighborhood_founder_pubkey` arrives from a paired
+        // peer's signed roster snapshot (`ClanConfig::from_json_value`
+        // in sync), so a crafted value must fail closed to `None`,
+        // never panic the sync round and never be accepted under a
+        // looser rule than the byte-wise decoders it replaced.
+        let clan_with_founder = |founder: &str| {
+            serde_json::json!({
+                "neighborhood_name": "Maple Clan",
+                "neighborhood_founder_pubkey": founder,
+                "household_id": "household-1",
+                "founding_household_name": "Founding Household",
+                "founded_at": 1_700_000_000u64,
+                "signature": ""
+            })
+        };
+        // Valid lowercase and uppercase hex still parse.
+        assert_eq!(
+            ClanConfig::from_json_value(&clan_with_founder(&"ab".repeat(32))),
+            Some(ClanConfig {
+                neighborhood_name: "Maple Clan".to_string(),
+                neighborhood_founder_pubkey: [0xab; PUBKEY_SIZE],
+                household_id: "household-1".to_string(),
+                founding_household_name: "Founding Household".to_string(),
+                founded_at: 1_700_000_000,
+                signature: Vec::new(),
+            })
+        );
+        assert_eq!(
+            ClanConfig::from_json_value(&clan_with_founder(&"AB".repeat(32)))
+                .map(|c| c.neighborhood_founder_pubkey),
+            Some([0xab; PUBKEY_SIZE])
+        );
+        // 64-byte non-ASCII founder strings (€ is 3 bytes): the old
+        // string-slicing decoder panicked on these char boundaries.
+        for founder in [
+            format!("€{}", "a".repeat(61)),
+            format!("{}€", "a".repeat(61)),
+            format!("{}€{}", "a".repeat(30), "b".repeat(31)),
+        ] {
+            assert_eq!(
+                founder.len(),
+                PUBKEY_SIZE * 2,
+                "fixture must be 64 bytes: {founder:?}"
+            );
+            assert_eq!(
+                hex_text_to_pubkey(&founder),
+                None,
+                "helper must not panic/accept: {founder:?}"
+            );
+            assert_eq!(
+                ClanConfig::from_json_value(&clan_with_founder(&founder)),
+                None,
+                "clan parse must fail closed: {founder:?}"
+            );
+        }
+        // `+f` pairs: `u8::from_str_radix` accepts a leading `+`;
+        // strict hex decoding must reject them.
+        let plus = "+f".repeat(32);
+        assert_eq!(hex_text_to_pubkey(&plus), None);
+        assert_eq!(ClanConfig::from_json_value(&clan_with_founder(&plus)), None);
+        // Other malformed shapes fail closed at the same owner.
+        for founder in ["".to_string(), "ab".repeat(31), "ab".repeat(33), "zz".repeat(32)] {
+            assert_eq!(hex_text_to_pubkey(&founder), None, "{founder:?}");
+            assert_eq!(
+                ClanConfig::from_json_value(&clan_with_founder(&founder)),
+                None,
+                "{founder:?}"
+            );
+        }
+        assert_eq!(hex_text_to_pubkey(&"ab".repeat(32)), Some([0xab; PUBKEY_SIZE]));
+    }
+
+    #[test]
+    fn clan_config_json_round_trips_through_the_one_serializer_and_parser() {
+        // `to_json_value` (the sole serializer) and
+        // `from_json_value`/`from_json_str` (the sole parse) are
+        // exact inverses over the typed record: what
+        // `clan_config_set` stores is what `clan_config_get`,
+        // sync emission, and the founding responses all read.
+        let config = ClanConfig {
+            neighborhood_name: "Maple Clan".to_string(),
+            neighborhood_founder_pubkey: [0xab; PUBKEY_SIZE],
+            household_id: "household-1".to_string(),
+            founding_household_name: "Founding Household".to_string(),
+            founded_at: 1_700_000_000,
+            signature: vec![7u8; 64],
+        };
+        let value = config.to_json_value();
+        assert_eq!(ClanConfig::from_json_value(&value), Some(config.clone()));
+        assert_eq!(
+            ClanConfig::from_json_str(&value.to_string()),
+            Some(config.clone())
+        );
+        // The stored row round-trips through the typed writer/reader.
+        let store = test_store();
+        assert_eq!(store.clan_config_get(), None);
+        store.clan_config_set(&config).unwrap();
+        assert_eq!(store.clan_config_get(), Some(config.clone()));
+        store.clan_config_clear().unwrap();
+        assert_eq!(store.clan_config_get(), None);
     }
 
     fn make_message(sender: &[u8; 32], recipient: &[u8; 32], timestamp: u64) -> Message {
@@ -12874,6 +13805,318 @@ mod tests {
         assert!(store.nodes_get_by_id("nope").unwrap().is_none());
         let digests = store.gossip_store_envelope_digests().unwrap();
         assert!(digests.is_empty());
+    }
+
+    #[test]
+    fn membership_storage_failure_is_not_not_a_member() {
+        // CS-4 taxonomy: a backend failure surfaces as its own
+        // error (Error::Sqlite), never as genuine absence.
+        let home = Store::open_in_memory().unwrap();
+        home.init_schema().unwrap();
+        home.connection().execute_batch("DROP TABLE users;").unwrap();
+        let key = [0xAAu8; PUBKEY_SIZE];
+        assert!(
+            matches!(home.user_exists(&key), Err(Error::Sqlite(_))),
+            "home storage failure must be Err(Sqlite), not Ok(false)"
+        );
+        assert!(matches!(
+            home.actor_member_enrolled_at(&key, 100),
+            Err(Error::Sqlite(_))
+        ));
+        assert!(
+            matches!(home.check_actor(&key, &key, 100), Err(Error::Sqlite(_))),
+            "check_actor must not report a storage failure as not registered"
+        );
+        assert!(matches!(
+            home.check_actor_member(&key),
+            Err(Error::Sqlite(_))
+        ));
+
+        let mut hood = Store::open_in_memory().unwrap();
+        hood.init_schema().unwrap();
+        hood.set_dataset_kind(DatasetKind::Neighborhood);
+        // Replace the members table with an incompatible view so
+        // the self-healing init cannot recreate it.
+        hood.connection()
+            .execute_batch(
+                "DROP TABLE neighborhood_members;\
+                 CREATE VIEW neighborhood_members AS SELECT 1 AS x;",
+            )
+            .unwrap();
+        assert!(
+            matches!(hood.hood_member_role(&key), Err(Error::Sqlite(_))),
+            "hood storage failure must be Err(Sqlite), not Ok(None)"
+        );
+        assert!(matches!(
+            hood.hood_family_member_authorized(&key),
+            Err(Error::Sqlite(_))
+        ));
+        assert!(matches!(
+            hood.actor_member_enrolled_at(&key, 100),
+            Err(Error::Sqlite(_))
+        ));
+        assert!(matches!(
+            hood.check_actor(&key, &key, 100),
+            Err(Error::Sqlite(_))
+        ));
+    }
+
+    #[test]
+    fn config_read_failure_fails_closed_not_unrestricted() {
+        // CS-4 taxonomy: malformed stored config is Err, never the
+        // unrestricted defaults. Only an absent row (no config ever
+        // published) reads as the defaults.
+        let store = Store::open_in_memory().unwrap();
+        store.init_schema().unwrap();
+        let defaults: Vec<String> =
+            DEFAULT_ENABLED_APPS.iter().map(|s| s.to_string()).collect();
+        assert_eq!(store.household_enabled_apps().unwrap(), defaults);
+        store
+            .connection()
+            .execute(
+                "INSERT INTO household_config (key, value, updated_by, updated_at) VALUES ('enabled_apps', 'not [[json', NULL, 0)",
+                [],
+            )
+            .unwrap();
+        match store.household_enabled_apps() {
+            Err(Error::InvalidArgument(m)) => {
+                assert!(m.contains("does not parse"), "unexpected message: {m}");
+            }
+            other => panic!("malformed enabled_apps must fail closed with Err, got {other:?}"),
+        }
+
+        // Malformed clan config attests no founder (restrictive):
+        // with no members or rosters, the role read is genuine None.
+        let mut hood = Store::open_in_memory().unwrap();
+        hood.init_schema().unwrap();
+        hood.set_dataset_kind(DatasetKind::Neighborhood);
+        // Corruption injection (disk-state simulation, not a
+        // production writer): the raw clan writer is retired, so
+        // plant the malformed blob with direct SQL.
+        hood.connection()
+            .execute(
+                "INSERT INTO household_config (key, value, updated_by, updated_at) VALUES ('clan_config', 'not json', NULL, 0)",
+                [],
+            )
+            .unwrap();
+        assert_eq!(
+            hood.hood_member_role(&[0xBB; PUBKEY_SIZE]).unwrap(),
+            None,
+            "malformed clan config must grant no role"
+        );
+    }
+
+    #[test]
+    fn genuine_not_a_member_stays_not_a_member() {
+        // CS-4 taxonomy: on a healthy store, absence is absence.
+        let store = Store::open_in_memory().unwrap();
+        store.init_schema().unwrap();
+        let alice = [0xA1u8; PUBKEY_SIZE];
+        store.user_register(&alice, "alice").unwrap();
+        let mallory = [0xCDu8; PUBKEY_SIZE];
+        assert_eq!(store.user_exists(&alice).unwrap(), true);
+        assert_eq!(store.user_exists(&mallory).unwrap(), false);
+        assert_eq!(store.actor_member_enrolled_at(&mallory, 100).unwrap(), false);
+        match store.check_actor(&mallory, &mallory, 100) {
+            Err(Error::InvalidArgument(m)) => {
+                assert!(m.contains("is not registered"), "unexpected message: {m}");
+            }
+            other => panic!("genuine absence must stay not-registered, got {other:?}"),
+        }
+        match store.check_actor_member(&mallory) {
+            Err(Error::InvalidArgument(m)) => {
+                assert!(m.contains("is not registered"), "unexpected message: {m}");
+            }
+            other => panic!("genuine absence must stay not-registered, got {other:?}"),
+        }
+
+        let mut hood = Store::open_in_memory().unwrap();
+        hood.init_schema().unwrap();
+        hood.set_dataset_kind(DatasetKind::Neighborhood);
+        let founder = [0xF0u8; PUBKEY_SIZE];
+        let nfounder = [0x1Fu8; PUBKEY_SIZE];
+        hood.neighborhood_member_admit(&founder, "Household", &nfounder, 100, b"sig")
+            .unwrap();
+        assert!(hood
+            .neighborhood_member_accept(&founder, 100, b"sig")
+            .unwrap());
+        assert_eq!(
+            hood.hood_member_role(&founder).unwrap(),
+            Some(HouseholdMemberRole::Founder)
+        );
+        assert_eq!(hood.hood_family_member_authorized(&founder).unwrap(), true);
+        assert_eq!(hood.hood_member_role(&mallory).unwrap(), None);
+        assert_eq!(hood.hood_family_member_authorized(&mallory).unwrap(), false);
+        assert_eq!(
+            hood.hood_household_founder_for_member(&founder).unwrap(),
+            Some(founder)
+        );
+        assert_eq!(hood.hood_household_founder_for_member(&mallory).unwrap(), None);
+    }
+
+    #[test]
+    fn hood_withdrawn_flag_gates_and_purge_predicate() {
+        use ed25519_dalek::Signer as _;
+        // Real keys: the signed-roster gate verifies under them.
+        let nf = ed25519_dalek::SigningKey::from_bytes(&[0x1F; 32]);
+        let nf_pk = nf.verifying_key().to_bytes();
+        let hf = ed25519_dalek::SigningKey::from_bytes(&[0xF0; 32]);
+        let hf_pk = hf.verifying_key().to_bytes();
+        let member_pk = ed25519_dalek::SigningKey::from_bytes(&[0xF1; 32])
+            .verifying_key()
+            .to_bytes();
+        let mut hood = Store::open_in_memory().unwrap();
+        hood.init_schema().unwrap();
+        hood.set_dataset_kind(DatasetKind::Neighborhood);
+        // Clan names nf as neighborhood founder.
+        hood.clan_config_set(&ClanConfig {
+            neighborhood_name: "Maple Clan".to_string(),
+            neighborhood_founder_pubkey: nf_pk,
+            household_id: hex_encode_pubkey(&nf_pk),
+            founding_household_name: "Founding Household".to_string(),
+            founded_at: 90,
+            signature: vec![1u8; 64],
+        })
+        .unwrap();
+        hood.neighborhood_member_admit(&hf_pk, "Household B", &nf_pk, 100, b"sig")
+            .unwrap();
+        assert!(hood.neighborhood_member_accept(&hf_pk, 101, b"sig").unwrap());
+        let roster_sig = hf
+            .sign(&crate::identity::neighborhood_roster_digest(
+                &hf_pk,
+                &[hf_pk, member_pk],
+                102,
+            ))
+            .to_bytes()
+            .to_vec();
+        let signed_roster = NeighborhoodFamilyRoster {
+            household_founder_pubkey: hf_pk,
+            member_pubkeys: vec![hf_pk, member_pk],
+            updated_at: 102,
+            signature: roster_sig,
+        };
+        hood.neighborhood_family_roster_set(&signed_roster).unwrap();
+        assert_eq!(hood.hood_member_role(&hf_pk).unwrap(), Some(HouseholdMemberRole::Founder));
+        assert_eq!(hood.hood_member_role(&member_pk).unwrap(), Some(HouseholdMemberRole::User));
+        // Self-withdrawal lands through the single tombstone
+        // writer: member row flagged withdrawn, roster copy
+        // deleted by the same gate.
+        let mut tomb = hood.neighborhood_member_get(&hf_pk).unwrap().unwrap();
+        tomb.status = "withdrawn".to_string();
+        tomb.removed_at = Some(110);
+        tomb.removed_signature = vec![2u8; 64];
+        assert!(hood.neighborhood_household_remove_safe(&tomb).unwrap().member_tombstoned);
+        assert!(hood.hood_withdrawn_household_founder(&hf_pk).unwrap());
+        assert!(!hood.hood_withdrawn_household_founder(&nf_pk).unwrap());
+        // Withdrawn grants no access — even if a stale signed
+        // roster copy re-lands after the tombstone, both roster
+        // gates refuse the founder and its roster member.
+        hood.neighborhood_family_roster_set(&signed_roster).unwrap();
+        assert!(!hood.hood_replicated_household_founder_authorized(&hf_pk).unwrap());
+        assert_eq!(hood.hood_member_role(&hf_pk).unwrap(), None);
+        assert_eq!(hood.hood_member_role(&member_pk).unwrap(), None);
+        assert!(!hood.hood_family_member_authorized(&hf_pk).unwrap());
+        // Purge predicate: local self-withdrawal never purges.
+        assert_eq!(hood.hood_purge_due(&[hf_pk]).unwrap(), None);
+        // Clan-founder path: nf's own household row withdrawn
+        // refuses nf too, despite the clan config naming it.
+        hood.neighborhood_member_admit(&nf_pk, "Founding Household", &nf_pk, 100, b"sig")
+            .unwrap();
+        assert!(hood.neighborhood_member_accept(&nf_pk, 100, b"sig").unwrap());
+        assert_eq!(hood.hood_member_role(&nf_pk).unwrap(), Some(HouseholdMemberRole::Founder));
+        let mut ftomb = hood.neighborhood_member_get(&nf_pk).unwrap().unwrap();
+        ftomb.status = "withdrawn".to_string();
+        ftomb.removed_at = Some(115);
+        assert!(hood.neighborhood_household_remove_safe(&ftomb).unwrap().member_tombstoned);
+        assert_eq!(hood.hood_member_role(&nf_pk).unwrap(), None);
+        // Founder tombstoned on a non-founder box purges; on the
+        // founder's own box the self-withdrawal keeps the copy.
+        assert_eq!(hood.hood_purge_due(&[hf_pk]).unwrap(), Some(115));
+        assert_eq!(hood.hood_purge_due(&[nf_pk]).unwrap(), None);
+        // Removal of the local household purges (untouched path).
+        let mut rtomb = hood.neighborhood_member_get(&hf_pk).unwrap().unwrap();
+        rtomb.status = "removed".to_string();
+        rtomb.removed_at = Some(120);
+        // Newer tombstone over an already-tombstoned row lands
+        // (member_tombstoned stays false: that flag means the
+        // row was live/absent before the call).
+        hood.neighborhood_household_remove_safe(&rtomb).unwrap();
+        assert_eq!(
+            hood.neighborhood_member_get(&hf_pk).unwrap().unwrap().status,
+            "removed"
+        );
+        assert_eq!(hood.hood_purge_due(&[hf_pk]).unwrap(), Some(120));
+        assert!(!hood.hood_withdrawn_household_founder(&hf_pk).unwrap());
+    }
+
+    #[test]
+    fn b1_touched_reads_storage_failure_is_err_not_absent() {
+        // B1 taxonomy at the Store owner: every read a handler
+        // gate touches surfaces a backend failure as
+        // Err(Error::Sqlite), never as the genuine-absent value
+        // (User/false/empty/None) an `unwrap_or` would collapse
+        // it into. Each table is replaced by an incompatible
+        // view on a fresh store so the self-healing init cannot
+        // recreate it (the hood-members pattern above).
+        fn broken_store(table: &str) -> Store {
+            let store = Store::open_in_memory().unwrap();
+            store.init_schema().unwrap();
+            store
+                .connection()
+                .execute_batch(&format!(
+                    "DROP TABLE {table}; CREATE VIEW {table} AS SELECT 1 AS x;"
+                ))
+                .unwrap();
+            store
+        }
+        let key = [0xAAu8; PUBKEY_SIZE];
+        // Genuine absence on a healthy store first (the Ok side
+        // of every gate this test breaks).
+        let healthy = Store::open_in_memory().unwrap();
+        healthy.init_schema().unwrap();
+        assert_eq!(healthy.member_role_get(&key).unwrap(), HouseholdMemberRole::User);
+        assert_eq!(healthy.remote_add_enabled().unwrap(), false);
+        assert!(healthy.device_list(&key).unwrap().is_empty());
+        assert_eq!(healthy.device_is_trusted(&key, &key, 100).unwrap(), false);
+        assert!(healthy.parents_of(&key).unwrap().is_empty());
+        assert_eq!(healthy.visibility_effective_get(&key).unwrap(), VisibilityLevel::None);
+        assert_eq!(healthy.message_store_has_seen(&[7u8; 32]).unwrap(), false);
+        // Storage failure on each touched read.
+        assert!(
+            matches!(broken_store("users").member_role_get(&key), Err(Error::Sqlite(_))),
+            "member_role_get storage failure must be Err, not Ok(User)"
+        );
+        assert!(
+            matches!(broken_store("household_config").remote_add_enabled(), Err(Error::Sqlite(_))),
+            "remote_add_enabled storage failure must be Err, not Ok(false)"
+        );
+        let devices_down = broken_store("devices");
+        assert!(
+            matches!(devices_down.device_list(&key), Err(Error::Sqlite(_))),
+            "device_list storage failure must be Err, not Ok(empty)"
+        );
+        assert!(
+            matches!(devices_down.device_is_trusted(&key, &key, 100), Err(Error::Sqlite(_))),
+            "device_is_trusted storage failure must be Err, not Ok(false)"
+        );
+        assert!(
+            matches!(broken_store("parent_links").parents_of(&key), Err(Error::Sqlite(_))),
+            "parents_of storage failure must be Err, not Ok(empty)"
+        );
+        // visibility_effective_get reads the settings table only
+        // past the master monitoring switch, so switch it on
+        // before breaking the table.
+        let visibility_down = broken_store("visibility_settings");
+        visibility_down.monitoring_set(true, &key, 100).unwrap();
+        assert!(visibility_down.monitoring_enabled().unwrap());
+        assert!(
+            matches!(visibility_down.visibility_effective_get(&key), Err(Error::Sqlite(_))),
+            "visibility_effective_get storage failure must be Err, not Ok(None)"
+        );
+        assert!(
+            matches!(broken_store("gossip_seen").message_store_has_seen(&[7u8; 32]), Err(Error::Sqlite(_))),
+            "message_store_has_seen storage failure must be Err, not Ok(false)"
+        );
     }
 
     #[test]
@@ -14172,8 +15415,8 @@ mod tests {
         )
         .unwrap();
 
-        assert!(store.user_exists(&alice));
-        assert!(!store.user_exists(&[0xCDu8; 32]));
+        assert!(store.user_exists(&alice).unwrap());
+        assert!(!store.user_exists(&[0xCDu8; 32]).unwrap());
 
         let roles = store.load_user_roles(&alice).unwrap();
         assert_eq!(roles.len(), 1);
@@ -14218,7 +15461,69 @@ mod tests {
             params![hex_encode_pubkey(&mallory)],
         )
         .unwrap();
-        assert!(!store.user_exists(&mallory));
+        assert!(!store.user_exists(&mallory).unwrap());
+    }
+
+    #[test]
+    fn heal_blob_pubkeys_rewrites_blob_users_to_hex_text() {
+        let store = test_store();
+        let founder = [0x51u8; 32];
+        let sponsor = [0x52u8; 32];
+        let correct = [0x53u8; 32];
+        let conn = store.connection();
+        // A founding-written hood row: raw bytes bound into the
+        // TEXT pubkey column, so SQLite stores a blob.
+        conn.execute(
+            "INSERT INTO users (pubkey, username, is_active) VALUES (?1, 'founder', 1)",
+            params![&founder[..]],
+        )
+        .unwrap();
+        // A correctly-typed primary-style row that must not move.
+        conn.execute(
+            "INSERT INTO users (pubkey, username, is_active) VALUES (?1, 'correct', 1)",
+            params![hex_encode_pubkey(&correct)],
+        )
+        .unwrap();
+        // A blob sponsor on the blob-pubkey row.
+        conn.execute(
+            "UPDATE users SET fledgling_sponsor_pubkey = ?1 WHERE username = 'founder'",
+            params![&sponsor[..]],
+        )
+        .unwrap();
+        let typeof_of = |username: &str| -> String {
+            conn.query_row(
+                "SELECT typeof(pubkey) FROM users WHERE username = ?1",
+                params![username],
+                |row| row.get(0),
+            )
+            .unwrap()
+        };
+        assert_eq!(typeof_of("founder"), "blob");
+        assert_eq!(typeof_of("correct"), "text");
+        assert!(!store.user_exists(&founder).unwrap(), "blob row is invisible before heal");
+        assert!(store.user_exists(&correct).unwrap());
+
+        // The load-time heal (also run by init_schema) rewrites it.
+        assert_eq!(store.heal_blob_pubkeys().unwrap(), 2);
+        assert_eq!(typeof_of("founder"), "text");
+        assert_eq!(typeof_of("correct"), "text");
+        assert!(store.user_exists(&founder).unwrap());
+        let sponsor_type: String = conn
+            .query_row(
+                "SELECT typeof(fledgling_sponsor_pubkey) FROM users WHERE username = 'founder'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(sponsor_type, "text");
+
+        // Idempotent: a second heal (and a full schema re-init, the
+        // load path) rewrites nothing and keeps the rows.
+        assert_eq!(store.heal_blob_pubkeys().unwrap(), 0);
+        store.init_schema().unwrap();
+        assert!(store.user_exists(&founder).unwrap());
+        assert!(store.user_exists(&correct).unwrap());
+        assert_eq!(store.user_count().unwrap(), 2);
     }
 
     #[test]
@@ -14384,7 +15689,7 @@ mod tests {
                 .unwrap(),
             PairingCompleteOutcome::UnknownCode
         );
-        assert!(!store.user_exists(&member_pk));
+        assert!(!store.user_exists(&member_pk).unwrap());
 
         assert_eq!(
             store
@@ -14394,7 +15699,7 @@ mod tests {
         );
         // Everything landed together: user row, trusted device,
         // audit record, pairing marked used.
-        assert!(store.user_exists(&member_pk));
+        assert!(store.user_exists(&member_pk).unwrap());
         assert!(store.device_is_trusted(&member_pk, &device_pk, NOW + 1).unwrap());
         let record = store.pairing_get(&code_hash).unwrap().unwrap();
         assert_eq!(record.status, "used");
@@ -14480,12 +15785,159 @@ mod tests {
                 .unwrap(),
             PairingCompleteOutcome::Expired
         );
-        assert!(!store.user_exists(&member_pk));
+        assert!(!store.user_exists(&member_pk).unwrap());
         assert!(!store.device_is_trusted(&member_pk, &device_pk, NOW).unwrap());
         assert!(store.enrollments_for_member(&member_pk).unwrap().is_empty());
         assert_eq!(
             store.pairing_get(&code_hash).unwrap().unwrap().status,
             "expired"
+        );
+    }
+
+    #[test]
+    fn founder_setup_refuses_nonempty_household_and_writes_nothing() {
+        const NOW: u64 = 1_700_000_000;
+        let store = test_store();
+        let existing = [0xEE; 32];
+        store
+            .user_register_with_role(&existing, "Existing", HouseholdMemberRole::User)
+            .unwrap();
+        let (_member, cert, member_pk, device_pk) = member_with_cert("phone", NOW);
+        let cert_bytes = cert.encode_to_vec();
+        let cert_hash: [u8; 32] = Sha256::digest(&cert_bytes).into();
+        let recovery_pk = [0x42; 32];
+        let err = store
+            .founder_setup(
+                &member_pk,
+                "Founder",
+                &cert,
+                &cert_bytes,
+                &cert_hash,
+                Some(&recovery_pk),
+                NOW,
+            )
+            .unwrap_err();
+        assert!(
+            matches!(err, Error::FounderHouseholdNotEmpty { count: 1 }),
+            "expected FounderHouseholdNotEmpty, got {err:?}"
+        );
+        // Nothing of the refused founding landed.
+        assert_eq!(store.user_count().unwrap(), 1);
+        assert!(!store.user_exists(&member_pk).unwrap());
+        assert!(store.device_get(&member_pk, &device_pk).unwrap().is_none());
+        assert!(store.enrollments_for_member(&member_pk).unwrap().is_empty());
+        let recovery_rows: i64 = store
+            .connection()
+            .query_row("SELECT COUNT(*) FROM recovery_approvers", [], |row| {
+                row.get(0)
+            })
+            .unwrap();
+        assert_eq!(recovery_rows, 0);
+    }
+
+    #[test]
+    fn founder_setup_rolls_back_when_recovery_insert_conflicts() {
+        const NOW: u64 = 1_700_000_000;
+        let store = test_store();
+        // A pre-existing recovery row (e.g. left by a legacy
+        // partial founding) makes the writer's recovery insert
+        // conflict; the whole founding must roll back with it.
+        let recovery_pk = [0x42; 32];
+        store.recovery_approver_add(&recovery_pk, "backup card", NOW).unwrap();
+        let (_member, cert, member_pk, device_pk) = member_with_cert("phone", NOW);
+        let cert_bytes = cert.encode_to_vec();
+        let cert_hash: [u8; 32] = Sha256::digest(&cert_bytes).into();
+        assert!(store
+            .founder_setup(
+                &member_pk,
+                "Founder",
+                &cert,
+                &cert_bytes,
+                &cert_hash,
+                Some(&recovery_pk),
+                NOW,
+            )
+            .is_err());
+        assert_eq!(store.user_count().unwrap(), 0);
+        assert!(store.device_get(&member_pk, &device_pk).unwrap().is_none());
+        assert!(store.enrollments_for_member(&member_pk).unwrap().is_empty());
+        // The pre-existing row is untouched.
+        let recovery_rows: i64 = store
+            .connection()
+            .query_row("SELECT COUNT(*) FROM recovery_approvers", [], |row| {
+                row.get(0)
+            })
+            .unwrap();
+        assert_eq!(recovery_rows, 1);
+    }
+
+    #[test]
+    fn founder_setup_refuses_cert_for_another_member() {
+        const NOW: u64 = 1_700_000_000;
+        let store = test_store();
+        let (_member, cert, member_pk, _device_pk) = member_with_cert("phone", NOW);
+        let cert_bytes = cert.encode_to_vec();
+        let cert_hash: [u8; 32] = Sha256::digest(&cert_bytes).into();
+        let other_member = [0x99; 32];
+        let err = store
+            .founder_setup(
+                &other_member,
+                "Founder",
+                &cert,
+                &cert_bytes,
+                &cert_hash,
+                None,
+                NOW,
+            )
+            .unwrap_err();
+        assert!(
+            matches!(err, Error::InvalidArgument(_)),
+            "expected InvalidArgument, got {err:?}"
+        );
+        assert_eq!(store.user_count().unwrap(), 0);
+        assert!(!store.user_exists(&member_pk).unwrap());
+        assert!(store.enrollments_for_member(&member_pk).unwrap().is_empty());
+    }
+
+    #[test]
+    fn pairing_complete_refuses_founder_role_and_leaves_pairing_pending() {
+        const NOW: u64 = 1_700_000_000;
+        let store = test_store();
+        let (_member, cert, member_pk, device_pk) = member_with_cert("phone", NOW);
+        let code_hash = [0xE6; 32];
+        store
+            .pairing_create(&code_hash, &cert, "New Member", NOW, NOW + 600, None, false, None)
+            .unwrap();
+        let founder_role = EnrollMemberRole {
+            role: HouseholdMemberRole::Founder,
+            membership_kind: MembershipKind::Resident,
+            fledgling_sponsor_member_pubkey: None,
+        };
+        let err = store
+            .pairing_complete(&code_hash, &parent_approval(), founder_role, NOW + 1)
+            .unwrap_err();
+        assert!(
+            matches!(err, Error::InvalidArgument(_)),
+            "expected InvalidArgument, got {err:?}"
+        );
+        // The refusal wrote nothing and did not burn the pairing:
+        // the same code still completes as a plain user.
+        assert!(!store.user_exists(&member_pk).unwrap());
+        assert!(store.device_get(&member_pk, &device_pk).unwrap().is_none());
+        assert!(store.enrollments_for_member(&member_pk).unwrap().is_empty());
+        assert_eq!(
+            store.pairing_get(&code_hash).unwrap().unwrap().status,
+            "pending"
+        );
+        assert_eq!(
+            store
+                .pairing_complete(&code_hash, &parent_approval(), default_enroll_role(), NOW + 2)
+                .unwrap(),
+            PairingCompleteOutcome::Completed
+        );
+        assert_eq!(
+            store.member_role_get(&member_pk).unwrap(),
+            HouseholdMemberRole::User
         );
     }
 
@@ -14805,20 +16257,20 @@ mod tests {
         };
         // An older removal still applies to an active local member.
         assert!(store.roster_merge_user(&row(false, 50, Some(50))).unwrap());
-        assert!(!store.user_exists(&victim));
+        assert!(!store.user_exists(&victim).unwrap());
         let removal = store.member_removal_get(&victim).unwrap().unwrap();
         assert_eq!(removal.removed_at, 50);
         assert_eq!(removal.removed_by, founder);
         // A stale (even newer-stamped) active row never resurrects.
         assert!(!store.roster_merge_user(&row(true, 999_999, None)).unwrap());
-        assert!(!store.user_exists(&victim));
+        assert!(!store.user_exists(&victim).unwrap());
         assert!(store.member_is_removed(&victim).unwrap());
         // Direct removal records the tombstone and drops devices.
         let other = [0xD3u8; 32];
         store.user_register(&other, "Other").unwrap();
         let rec = store.member_remove(&other, &founder, 700).unwrap();
         assert_eq!(rec.removed_at, 700);
-        assert!(!store.user_exists(&other));
+        assert!(!store.user_exists(&other).unwrap());
         // Idempotent: the first removal stands.
         let again = store.member_remove(&other, &founder, 800).unwrap();
         assert_eq!(again.removed_at, 700);
@@ -15179,6 +16631,118 @@ mod tests {
     }
 
     #[test]
+    fn neighborhood_household_remove_safe_drops_roster_and_hood_users() {
+        let store = test_store();
+        let founder: [u8; 32] = [0xF1; 32];
+        let member: [u8; 32] = [0xF2; 32];
+        store
+            .user_register_with_role(&member, "Kid", HouseholdMemberRole::User)
+            .unwrap();
+        assert!(store.user_exists(&member).unwrap());
+        store
+            .neighborhood_member_admit(&founder, "Family B", &founder, 100, &[])
+            .unwrap();
+        store.neighborhood_member_accept(&founder, 101, &[]).unwrap();
+        store
+            .neighborhood_family_roster_set(&NeighborhoodFamilyRoster {
+                household_founder_pubkey: founder,
+                member_pubkeys: vec![founder, member],
+                updated_at: 102,
+                signature: Vec::new(),
+            })
+            .unwrap();
+        let mut tomb = store.neighborhood_member_get(&founder).unwrap().unwrap();
+        tomb.status = "removed".to_string();
+        tomb.removed_at = Some(200);
+        let report = store.neighborhood_household_remove_safe(&tomb).unwrap();
+        assert!(report.member_tombstoned);
+        assert!(report.roster_deleted);
+        assert_eq!(report.hood_users_deleted, 1);
+        assert!(!store.user_exists(&member).unwrap());
+        let row = store.neighborhood_member_get(&founder).unwrap().unwrap();
+        assert_eq!(row.status, "removed");
+        assert!(store.neighborhood_family_roster_get(&founder).unwrap().is_none());
+        let again = store.neighborhood_household_remove_safe(&tomb).unwrap();
+        assert!(!again.member_tombstoned);
+        assert!(!again.roster_deleted);
+    }
+
+    #[test]
+    fn neighborhood_household_remove_safe_refuses_stale_tombstone_after_readmission() {
+        let store = test_store();
+        let founder: [u8; 32] = [0xF3; 32];
+        let member: [u8; 32] = [0xF4; 32];
+        store
+            .user_register_with_role(&member, "Kid", HouseholdMemberRole::User)
+            .unwrap();
+        store
+            .neighborhood_member_admit(&founder, "Family C", &founder, 100, &[])
+            .unwrap();
+        store.neighborhood_member_accept(&founder, 101, &[]).unwrap();
+        store
+            .neighborhood_family_roster_set(&NeighborhoodFamilyRoster {
+                household_founder_pubkey: founder,
+                member_pubkeys: vec![founder, member],
+                updated_at: 102,
+                signature: Vec::new(),
+            })
+            .unwrap();
+        let mut tomb = store.neighborhood_member_get(&founder).unwrap().unwrap();
+        tomb.status = "removed".to_string();
+        tomb.removed_at = Some(200);
+        assert!(store
+            .neighborhood_household_remove_safe(&tomb)
+            .unwrap()
+            .member_tombstoned);
+        assert!(!store.user_exists(&member).unwrap());
+        // Re-admission: a fresh pending row (admitted_at reset),
+        // roster and hood user re-established.
+        store
+            .neighborhood_member_admit(&founder, "Family C", &founder, 300, &[])
+            .unwrap();
+        store
+            .user_register_with_role(&member, "Kid", HouseholdMemberRole::User)
+            .unwrap();
+        store
+            .neighborhood_family_roster_set(&NeighborhoodFamilyRoster {
+                household_founder_pubkey: founder,
+                member_pubkeys: vec![founder, member],
+                updated_at: 301,
+                signature: Vec::new(),
+            })
+            .unwrap();
+        // The pre-readmission tombstone (removed_at 200 < 300) is
+        // stale: typed refusal, and nothing written or cleaned.
+        let err = store.neighborhood_household_remove_safe(&tomb).unwrap_err();
+        assert!(
+            matches!(err, Error::NeighborhoodStaleTombstone),
+            "stale tombstone must be the typed error, got {err:?}"
+        );
+        let row = store.neighborhood_member_get(&founder).unwrap().unwrap();
+        assert_eq!(row.status, "pending");
+        assert_eq!(row.admitted_at, 300);
+        assert!(store.neighborhood_family_roster_get(&founder).unwrap().is_some());
+        assert!(store.user_exists(&member).unwrap());
+        // A fresh tombstone at/after the new admission lands and
+        // cleans up, and a non-tombstone status is the typed
+        // invalid-end-status error (no message-text contract).
+        let mut fresh = store.neighborhood_member_get(&founder).unwrap().unwrap();
+        fresh.status = "removed".to_string();
+        fresh.removed_at = Some(400);
+        let report = store.neighborhood_household_remove_safe(&fresh).unwrap();
+        assert!(report.member_tombstoned);
+        assert!(report.roster_deleted);
+        assert!(!store.user_exists(&member).unwrap());
+        let mut bad = fresh.clone();
+        bad.status = "active".to_string();
+        let err = store.neighborhood_household_remove_safe(&bad).unwrap_err();
+        assert!(
+            matches!(err, Error::NeighborhoodInvalidEndStatus),
+            "invalid end status must be the typed error, got {err:?}"
+        );
+    }
+
+    #[test]
     fn events_range_boundaries_and_recurring() {
         let store = test_store();
         let alice = event_test_member(&store, "Alice");
@@ -15199,6 +16763,140 @@ mod tests {
         assert_eq!(later.len(), 1);
         assert_eq!(later[0].title, "Weekly standup");
         assert_eq!(later[0].rrule, "FREQ=WEEKLY");
+    }
+
+    #[test]
+    fn active_users_list_filters_helpers_and_inactive() {
+        let store = test_store();
+        let insert = |pk: u8, name: &str, age: Option<i64>, active: i64, kind: &str| {
+            store
+                .connection()
+                .execute(
+                    "INSERT INTO users (pubkey, username, age, is_active, membership_kind) VALUES (?1, ?2, ?3, ?4, ?5)",
+                    params![hex_encode_pubkey(&[pk; 32]), name, age, active, kind],
+                )
+                .unwrap();
+        };
+        insert(0xA1, "zoe", None, 1, "resident");
+        insert(0xA2, "amy", Some(9), 1, "resident");
+        insert(0xA3, "hal", Some(40), 1, "helper");
+        insert(0xA4, "ivy", Some(7), 0, "resident");
+        let residents = store.active_users_list(false).unwrap();
+        assert_eq!(
+            residents.iter().map(|u| u.username.as_str()).collect::<Vec<_>>(),
+            vec!["amy", "zoe"],
+            "residents only, by username; inactive and helpers excluded"
+        );
+        assert_eq!(residents[0].pubkey, [0xA2; 32]);
+        assert_eq!(residents[0].age, Some(9));
+        assert_eq!(residents[1].age, None);
+        let everyone = store.active_users_list(true).unwrap();
+        assert_eq!(
+            everyone.iter().map(|u| u.username.as_str()).collect::<Vec<_>>(),
+            vec!["amy", "hal", "zoe"],
+            "whole-household directory includes helpers, still no inactive"
+        );
+    }
+
+    #[test]
+    fn neighborhood_rollback_unfounded_clears_clan_member_and_roster() {
+        let store = test_store();
+        let founder: [u8; 32] = [0xB1; 32];
+        let other: [u8; 32] = [0xB2; 32];
+        store
+            .clan_config_set(&ClanConfig {
+                neighborhood_name: "Maple".to_string(),
+                neighborhood_founder_pubkey: founder,
+                household_id: hex_encode_pubkey(&founder),
+                founding_household_name: "Family A".to_string(),
+                founded_at: 100,
+                signature: vec![0u8; 64],
+            })
+            .unwrap();
+        store
+            .neighborhood_member_admit(&founder, "Family A", &founder, 100, &[])
+            .unwrap();
+        store
+            .neighborhood_family_roster_set(&NeighborhoodFamilyRoster {
+                household_founder_pubkey: founder,
+                member_pubkeys: vec![founder],
+                updated_at: 101,
+                signature: Vec::new(),
+            })
+            .unwrap();
+        store
+            .neighborhood_member_admit(&other, "Family B", &founder, 100, &[])
+            .unwrap();
+        assert!(store.clan_config_get().is_some());
+
+        store.neighborhood_rollback_unfounded(&founder).unwrap();
+
+        assert!(store.clan_config_get().is_none());
+        assert!(store.neighborhood_member_get(&founder).unwrap().is_none());
+        assert!(store
+            .neighborhood_family_roster_get(&founder)
+            .unwrap()
+            .is_none());
+        assert!(
+            store.neighborhood_member_get(&other).unwrap().is_some(),
+            "another household's member row is untouched"
+        );
+        // Idempotent: a second rollback is a no-op success.
+        store.neighborhood_rollback_unfounded(&founder).unwrap();
+    }
+
+    #[test]
+    fn missed_notes_any_voice_blob_tracks_references() {
+        let store = test_store();
+        let blob: [u8; 32] = [0xC1; 32];
+        assert!(!store.missed_notes_any_voice_blob(&blob).unwrap());
+        let call_id: [u8; 32] = [0xC2; 32];
+        let caller: [u8; 32] = [0xC3; 32];
+        let callee: [u8; 32] = [0xC4; 32];
+        let digest: [u8; 32] = [0xC5; 32];
+        store.missed_notes_init().unwrap();
+        store
+            .connection()
+            .execute(
+                "INSERT INTO missed_notes (call_id, caller_member_pubkey, caller_device_pubkey, callee_member_pubkey, created_at, voice_blob_id, envelope_digest, payload_bytes) VALUES (?1, ?2, ?3, ?4, 1, ?5, ?6, X'')",
+                params![
+                    &call_id[..],
+                    &caller[..],
+                    &caller[..],
+                    &callee[..],
+                    &blob[..],
+                    &digest[..]
+                ],
+            )
+            .unwrap();
+        assert!(store.missed_notes_any_voice_blob(&blob).unwrap());
+        assert!(!store.missed_notes_any_voice_blob(&[0xC9; 32]).unwrap());
+    }
+
+    #[test]
+    fn member_role_founder_derivation_uses_derived_role() {
+        let store = test_store();
+        let fledgling_founder: [u8; 32] = [0xD1; 32];
+        let founder: [u8; 32] = [0xD2; 32];
+        let insert = |pk: &[u8; 32], name: &str, role: &str, fledgling: i64| {
+            store
+                .connection()
+                .execute(
+                    "INSERT INTO users (pubkey, username, is_active, role, is_fledgling) VALUES (?1, ?2, 1, ?3, ?4)",
+                    params![hex_encode_pubkey(pk), name, role, fledgling],
+                )
+                .unwrap();
+        };
+        insert(&fledgling_founder, "Fled", "founder", 1);
+        insert(&founder, "Real", "founder", 0);
+        assert_eq!(
+            store.member_role_founders_pubkey().unwrap(),
+            Some(founder),
+            "a fledgling row's derived role is never founder"
+        );
+        assert!(store.member_role_is_founder(&founder).unwrap());
+        assert!(!store.member_role_is_founder(&fledgling_founder).unwrap());
+        assert!(!store.member_role_is_founder(&[0xD9; 32]).unwrap());
     }
 }
 

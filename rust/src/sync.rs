@@ -489,16 +489,24 @@ fn ingest_pulled_message(store: &Mutex<Store>, message: &Message) -> std::result
     let digest = crate::store::message_store_compute_digest(message);
     let expires_at = crate::validation::message_validation_get_expiration(message);
     let mut store = lock_store(store);
-    if !store.user_exists(&sender) {
-        return Err(format!("sender {} not registered", hex_encode(&sender)));
+    match store.user_exists(&sender) {
+        Ok(true) => {}
+        Ok(false) => {
+            return Err(format!("sender {} not registered", hex_encode(&sender)))
+        }
+        Err(e) => return Err(format!("store error: {e:?}")),
     }
     for recipient in &header.recipients_pubkey {
         let key: [u8; 32] = recipient
             .as_slice()
             .try_into()
             .map_err(|_| "recipient pubkey malformed".to_string())?;
-        if !store.user_exists(&key) {
-            return Err(format!("recipient {} not registered", hex_encode(&key)));
+        match store.user_exists(&key) {
+            Ok(true) => {}
+            Ok(false) => {
+                return Err(format!("recipient {} not registered", hex_encode(&key)))
+            }
+            Err(e) => return Err(format!("store error: {e:?}")),
         }
     }
     match store.message_store_has_seen(&digest) {
@@ -887,11 +895,13 @@ pub fn roster_body_json(
             })
         })
         .collect();
+    // Typed emission through the one Store-owned record: a stored
+    // blob that is not a full valid `ClanConfig` emits `Null`
+    // (unfounded), exactly as every reader sees it — never the raw
+    // blob passed through unparsed.
     let clan_config: serde_json::Value = store
-        .clan_config_raw_get()
-        .ok()
-        .flatten()
-        .and_then(|raw| serde_json::from_str(&raw).ok())
+        .clan_config_get()
+        .map(|config| config.to_json_value())
         .unwrap_or(serde_json::Value::Null);
     Ok(serde_json::json!({
         "version": ROSTER_SNAPSHOT_VERSION,
@@ -1299,18 +1309,18 @@ pub fn apply_peer_roster_snapshot_from_wire(
     store: &Store,
     wire: &[u8],
 ) -> std::result::Result<crate::store::RosterMergeReport, String> {
-    apply_peer_roster_snapshot_from_wire_with_home(store, wire, None)
+    apply_peer_roster_snapshot_from_wire_with_home(store, wire, &crate::hood_homes::HoodHomeStores::default())
 }
 
 pub fn apply_peer_roster_snapshot_from_wire_with_home(
     store: &Store,
     wire: &[u8],
-    home_store: Option<&std::sync::Mutex<Store>>,
+    hood_homes: &crate::hood_homes::HoodHomeStores,
 ) -> std::result::Result<crate::store::RosterMergeReport, String> {
     let snapshot: serde_json::Value =
         serde_json::from_slice(wire).map_err(|e| format!("roster snapshot json: {e}"))?;
     let body_bytes = roster_unsigned_body_from_wire(wire)?;
-    apply_peer_roster_snapshot_verified(store, &snapshot, &body_bytes, home_store)
+    apply_peer_roster_snapshot_verified(store, &snapshot, &body_bytes, hood_homes)
 }
 
 /// Parse, verify, and merge a peer roster snapshot (parsed JSON).
@@ -1318,65 +1328,51 @@ pub fn apply_peer_roster_snapshot(
     store: &Store,
     snapshot: &serde_json::Value,
 ) -> std::result::Result<crate::store::RosterMergeReport, String> {
-    apply_peer_roster_snapshot_with_home(store, snapshot, None)
+    apply_peer_roster_snapshot_with_home(store, snapshot, &crate::hood_homes::HoodHomeStores::default())
 }
 
 pub fn apply_peer_roster_snapshot_with_home(
     store: &Store,
     snapshot: &serde_json::Value,
-    home_store: Option<&std::sync::Mutex<Store>>,
+    hood_homes: &crate::hood_homes::HoodHomeStores,
 ) -> std::result::Result<crate::store::RosterMergeReport, String> {
     let mut body = snapshot.clone();
     body.as_object_mut()
         .ok_or_else(|| "roster snapshot is not an object".to_string())?
         .remove("signature");
     let body_bytes = serde_json::to_vec(&body).map_err(|e| format!("roster body encode: {e}"))?;
-    apply_peer_roster_snapshot_verified(store, snapshot, &body_bytes, home_store)
+    apply_peer_roster_snapshot_verified(store, snapshot, &body_bytes, hood_homes)
 }
 
 fn maybe_stop_hood_replication_for_local_household(
     hood: &Store,
-    home_store: Option<&std::sync::Mutex<Store>>,
+    hood_homes: &crate::hood_homes::HoodHomeStores,
 ) {
-    let Some(home) = home_store else {
-        return;
-    };
-    let Ok(home_guard) = home.lock() else {
-        return;
-    };
-    let Ok(Some(household_founder)) = home_guard.member_role_founders_pubkey() else {
-        return;
-    };
-    drop(home_guard);
-    // Hood-removal purge: a tombstone for this box's own household
-    // (removed or withdrawn), or for the founding household (the
-    // founder-side dissolve, which retires it for everyone), stops
-    // replication here. Serving stops when the router retires the
-    // dataset copy on its next request (see api::DatasetRouter).
-    let founder_dissolved = hood
-        .clan_config_raw_get()
-        .ok()
-        .flatten()
-        .and_then(|raw| {
-            let v: serde_json::Value = serde_json::from_str(&raw).ok()?;
-            v.get("neighborhood_founder_pubkey")
-                .and_then(|x| x.as_str())
-                .and_then(hex_decode_32)
-        })
-        .and_then(|founder| {
-            hood.neighborhood_member_get(&founder).ok().flatten()
-        })
-        .map(|row| row.status == "removed" || row.status == "withdrawn")
-        .unwrap_or(false);
-    if founder_dissolved {
-        let _ = hood.neighborhood_drop_mesh_peers();
+    let local_founders = hood_homes.local_household_founders();
+    if local_founders.is_empty() {
         return;
     }
-    let Ok(Some(row)) = hood.neighborhood_member_get(&household_founder) else {
-        return;
-    };
-    if row.status == "removed" || row.status == "withdrawn" {
-        let _ = hood.neighborhood_drop_mesh_peers();
+    // Hood-removal purge, read through the one store-owned
+    // predicate (`hood_purge_due`): a local household `removed`
+    // by the neighborhood, or the founding household
+    // tombstoned on a non-founder box (the founder-side
+    // dissolve), stops replication here; serving stops when
+    // the router retires the dataset copy on its next request
+    // (see api::DatasetRouter). A local household that
+    // withdrew ITSELF keeps its mesh peers and keeps
+    // replicating — the flagged copy stays current and a
+    // later rejoin approval lands by replication — while the
+    // roster gates refuse it access exactly as a non-member.
+    match hood.hood_purge_due(&local_founders) {
+        Ok(Some(_)) => {
+            if let Err(e) = hood.neighborhood_drop_mesh_peers() {
+                eprintln!("sync roster: hood mesh peer drop failed (purge due): {e}");
+            }
+        }
+        Ok(None) => {}
+        Err(e) => {
+            eprintln!("sync roster: hood purge check failed: {e}");
+        }
     }
 }
 
@@ -1384,7 +1380,7 @@ fn apply_peer_roster_snapshot_verified(
     store: &Store,
     snapshot: &serde_json::Value,
     body_bytes: &[u8],
-    home_store: Option<&std::sync::Mutex<Store>>,
+    hood_homes: &crate::hood_homes::HoodHomeStores,
 ) -> std::result::Result<crate::store::RosterMergeReport, String> {
     let version = snapshot
         .get("version")
@@ -1496,6 +1492,13 @@ fn apply_peer_roster_snapshot_verified(
         snapshot.get("neighborhood_members").unwrap_or(&serde_json::Value::Null),
     );
     for member in &parsed_members {
+        // Tombstones are owned solely by the removal gate
+        // below (single tombstone writer, timestamp precedence
+        // inside it); merging one here would also run its
+        // cleanup before the roster merge underneath it.
+        if member.status == "removed" || member.status == "withdrawn" {
+            continue;
+        }
         store
             .neighborhood_member_merge(member)
             .map_err(|e| format!("roster merge store error: {e:?}"))?;
@@ -1503,6 +1506,7 @@ fn apply_peer_roster_snapshot_verified(
     // Family rosters are copies only: each is stored only on a
     // verified household-founder signature and only when newer
     // than the copy already held (see the store merge).
+    let mut snapshot_family_founders: Vec<[u8; 32]> = Vec::new();
     for roster in parse_roster_neighborhood_family_rosters(
         snapshot
             .get("neighborhood_family_rosters")
@@ -1511,113 +1515,94 @@ fn apply_peer_roster_snapshot_verified(
         store
             .neighborhood_family_roster_merge_replicated(&roster)
             .map_err(|e| format!("roster merge store error: {e:?}"))?;
+        if !snapshot_family_founders.contains(&roster.household_founder_pubkey) {
+            snapshot_family_founders.push(roster.household_founder_pubkey);
+        }
     }
-    // A tombstoned household drops its roster copy, so its keys
-    // stop passing hood auth on this peer.
+    // A tombstoned household: the single store gate owns the
+    // tombstone write, its timestamp precedence, and the
+    // cleanup (roster, legacy hood users, visits). A stale
+    // tombstone refused by precedence (typed store error) is a
+    // normal replication outcome — the local live row was
+    // re-admitted after it — not an apply failure; every other
+    // store error aborts the apply.
     for member in &parsed_members {
         if member.status == "removed" || member.status == "withdrawn" {
-            let tombstoned = store
-                .neighborhood_member_get(&member.household_founder_pubkey)
-                .ok()
-                .flatten()
-                .map(|row| row.status == "removed" || row.status == "withdrawn")
-                .unwrap_or(false);
-            if tombstoned {
-                store
-                    .neighborhood_family_roster_delete(&member.household_founder_pubkey)
-                    .map_err(|e| format!("roster merge store error: {e:?}"))?;
+            match store.neighborhood_household_remove_safe(member) {
+                Ok(_) => {}
+                Err(crate::store::Error::NeighborhoodStaleTombstone) => {
+                    eprintln!(
+                        "sync roster: stale tombstone for {} refused by precedence (local row re-admitted after it)",
+                        hex_encode(&member.household_founder_pubkey)
+                    );
+                }
+                Err(e) => return Err(format!("roster merge store error: {e:?}")),
             }
+        }
+    }
+    // Family-home device carry (third roster-ingest caller, with
+    // found/accept and roster-push): for each verified snapshot
+    // family this box hosts at home, adopt its active home-device
+    // rows onto this hood store, keyed to the *stored* roster so
+    // newer-wins stays coherent and a tombstone-deleted roster
+    // adopts nothing. Level-triggered: the single device writer
+    // already no-ops on non-newer rows, so re-adoption heals a
+    // round that landed the roster but not the devices. Families
+    // hosted elsewhere resolve to the owner's no-op; their devices
+    // keep arriving via the snapshot leg above.
+    for household_founder in &snapshot_family_founders {
+        let stored = store
+            .neighborhood_family_roster_get(household_founder)
+            .map_err(|e| format!("roster merge store error: {e:?}"))?;
+        if let Some(stored) = stored {
+            hood_homes
+                .adopt_family_devices_from_home(
+                    store,
+                    household_founder,
+                    &stored.member_pubkeys,
+                    stored.updated_at,
+                )
+                .map_err(|e| format!("roster merge store error: {e:?}"))?;
         }
     }
     // Clan-config (founding flow): first verified founding wins;
     // a conflicting founder is refused and logged.
     if let Some(clan) = snapshot.get("clan_config").filter(|v| !v.is_null()) {
-        let parsed = (|| -> Option<(crate::store::ClanConfig, String)> {
-            let founder = clan
-                .get("neighborhood_founder_pubkey")
-                .and_then(|v| v.as_str())
-                .and_then(hex_decode_32)?;
-            let name = clan.get("neighborhood_name")?.as_str()?.to_string();
-            let household_id = clan.get("household_id")?.as_str()?.to_string();
-            let founding_name = clan
-                .get("founding_household_name")
-                .and_then(|v| v.as_str())
-                .unwrap_or("")
-                .to_string();
-            let founded_at = clan.get("founded_at")?.as_u64()?;
-            let signature = clan
-                .get("signature")
-                .and_then(|v| v.as_str())
-                .and_then(hex_decode)?;
-            if crate::identity::verify_clan_founding(&founder, &household_id, &name, founded_at, &signature).is_err() {
+        let parsed = (|| -> Option<crate::store::ClanConfig> {
+            // The single Store-owned clan parse, over the wire value.
+            let config = crate::store::ClanConfig::from_json_value(clan)?;
+            if !config.signature_valid() {
                 eprintln!("sync roster: refused clan config: founding signature invalid");
                 return None;
             }
-            Some((
-                crate::store::ClanConfig {
-                    neighborhood_name: name,
-                    neighborhood_founder_pubkey: founder,
-                    household_id,
-                    founding_household_name: founding_name,
-                    founded_at,
-                    signature,
-                },
-                serde_json::to_string(clan).ok()?,
-            ))
+            Some(config)
         })();
-        if let Some((config, raw)) = parsed {
-            let local = store
-                .clan_config_raw_get()
-                .ok()
-                .flatten()
-                .and_then(|existing| {
-                    let v: serde_json::Value = serde_json::from_str(&existing).ok()?;
-                    let founder = v
-                        .get("neighborhood_founder_pubkey")
-                        .and_then(|x| x.as_str())
-                        .and_then(hex_decode_32)?;
-                    let household_id = v.get("household_id")?.as_str()?;
-                    let name = v.get("neighborhood_name")?.as_str()?;
-                    let founded_at = v.get("founded_at")?.as_u64()?;
-                    let signature = v
-                        .get("signature")
-                        .and_then(|x| x.as_str())
-                        .and_then(hex_decode)?;
-                    if crate::identity::verify_clan_founding(
-                        &founder,
-                        household_id,
-                        name,
-                        founded_at,
-                        &signature,
-                    )
-                    .is_ok()
-                    {
-                        Some((founder, founded_at, existing))
-                    } else {
-                        None
-                    }
-                });
+        if let Some(config) = parsed {
+            let local = store.clan_config_get().and_then(|existing| {
+                existing
+                    .signature_valid()
+                    .then_some((existing.neighborhood_founder_pubkey, existing.founded_at))
+            });
             let apply = match local {
                 None => true,
-                Some((founder, founded_at, _)) => {
+                Some((founder, founded_at)) => {
                     founder == config.neighborhood_founder_pubkey
                         && config.founded_at >= founded_at
                 }
             };
             if apply {
-                let _ = store.clan_config_raw_set(
-                    &raw,
-                    &config.neighborhood_founder_pubkey,
-                    config.founded_at,
-                );
-            } else if let Some((founder, _, _)) = local {
+                // Persist the typed record through the sole writer —
+                // the stored blob is the canonical serialization,
+                // not the peer's wire bytes verbatim.
+                let _ = store.clan_config_set(&config);
+            } else if let Some((founder, _)) = local {
                 if founder != config.neighborhood_founder_pubkey {
                     eprintln!("sync roster: refused clan config from a different neighborhood founder");
                 }
             }
         }
     }
-    maybe_stop_hood_replication_for_local_household(store, home_store);
+    maybe_stop_hood_replication_for_local_household(store, hood_homes);
     Ok(report)
 }
 
@@ -1767,17 +1752,17 @@ pub fn sync_with_peer<T: SyncTransport, I: FnMut(&Envelope) -> std::result::Resu
     ingest: &mut I,
     blobs: &dyn SyncBlobStore,
 ) -> std::result::Result<PeerSyncReport, String> {
-    sync_with_peer_and_home(store, None, transport, ingest, blobs)
+    sync_with_peer_and_home(store, &crate::hood_homes::HoodHomeStores::default(), transport, ingest, blobs)
 }
 
 pub fn sync_with_peer_and_home<T: SyncTransport, I: FnMut(&Envelope) -> std::result::Result<(), String>>(
     store: &Mutex<Store>,
-    home_store: Option<&Mutex<Store>>,
+    hood_homes: &crate::hood_homes::HoodHomeStores,
     transport: &T,
     ingest: &mut I,
     blobs: &dyn SyncBlobStore,
 ) -> std::result::Result<PeerSyncReport, String> {
-    sync_with_peer_and_home_validator(store, home_store, transport, ingest, blobs, true)
+    sync_with_peer_and_home_validator(store, hood_homes, transport, ingest, blobs, true)
 }
 
 /// [`sync_with_peer_and_home`] with the box's validator posture
@@ -1786,7 +1771,7 @@ pub fn sync_with_peer_and_home<T: SyncTransport, I: FnMut(&Envelope) -> std::res
 /// no peer and moves no records.
 pub fn sync_with_peer_and_home_validator<T: SyncTransport, I: FnMut(&Envelope) -> std::result::Result<(), String>>(
     store: &Mutex<Store>,
-    home_store: Option<&Mutex<Store>>,
+    hood_homes: &crate::hood_homes::HoodHomeStores,
     transport: &T,
     ingest: &mut I,
     blobs: &dyn SyncBlobStore,
@@ -1810,7 +1795,7 @@ pub fn sync_with_peer_and_home_validator<T: SyncTransport, I: FnMut(&Envelope) -
     match transport.get_bytes("/sync/roster") {
         Ok(wire) => {
             let store = lock_store(store);
-            match apply_peer_roster_snapshot_from_wire_with_home(&store, &wire, home_store) {
+            match apply_peer_roster_snapshot_from_wire_with_home(&store, &wire, hood_homes) {
                 Ok(_) => roster_merged = true,
                 Err(_) => roster_refused = true,
             }
@@ -2304,12 +2289,19 @@ pub fn run_dataset_sync_rounds(
     blob_dir: std::path::PathBuf,
     path_prefix: &str,
 ) {
-    run_dataset_sync_rounds_with_home(store, None, pipeline, own_hostname, blob_dir, path_prefix);
+    run_dataset_sync_rounds_with_home(
+        store,
+        crate::hood_homes::HoodHomeStores::default(),
+        pipeline,
+        own_hostname,
+        blob_dir,
+        path_prefix,
+    );
 }
 
 pub fn run_dataset_sync_rounds_with_home(
     store: &std::sync::Arc<Mutex<Store>>,
-    home_store: Option<std::sync::Arc<Mutex<Store>>>,
+    hood_homes: crate::hood_homes::HoodHomeStores,
     pipeline: &std::sync::Arc<crate::gossip::IngestPipeline>,
     own_hostname: &str,
     blob_dir: std::path::PathBuf,
@@ -2317,7 +2309,7 @@ pub fn run_dataset_sync_rounds_with_home(
 ) {
     run_dataset_sync_rounds_with_home_validator(
         store,
-        home_store,
+        hood_homes,
         pipeline,
         own_hostname,
         blob_dir,
@@ -2332,7 +2324,7 @@ pub fn run_dataset_sync_rounds_with_home(
 #[allow(clippy::too_many_arguments)]
 pub fn run_dataset_sync_rounds_with_home_validator(
     store: &std::sync::Arc<Mutex<Store>>,
-    home_store: Option<std::sync::Arc<Mutex<Store>>>,
+    hood_homes: crate::hood_homes::HoodHomeStores,
     pipeline: &std::sync::Arc<crate::gossip::IngestPipeline>,
     own_hostname: &str,
     blob_dir: std::path::PathBuf,
@@ -2436,10 +2428,9 @@ pub fn run_dataset_sync_rounds_with_home_validator(
                 .ingest_envelope(env, None)
                 .map_err(|e| format!("{e}"))
         };
-        let home_ref = home_store.as_deref();
         match sync_with_peer_and_home_validator(
             store,
-            home_ref,
+            &hood_homes,
             &transport,
             &mut ingest,
             &blob_store,
@@ -2978,7 +2969,7 @@ mod tests {
         // OFF: the round contacts no peer and stores nothing.
         let off = sync_with_peer_and_home_validator(
             &a,
-            None,
+            &crate::hood_homes::HoodHomeStores::default(),
             &transport,
             &mut ingest,
             &MemBlobStore::default(),
@@ -2992,7 +2983,7 @@ mod tests {
         // Back ON: one round catches up on everything missed.
         let on = sync_with_peer_and_home_validator(
             &a,
-            None,
+            &crate::hood_homes::HoodHomeStores::default(),
             &transport,
             &mut ingest,
             &MemBlobStore::default(),
@@ -3021,7 +3012,7 @@ mod tests {
         };
         let other = sync_with_peer_and_home_validator(
             &other_a,
-            None,
+            &crate::hood_homes::HoodHomeStores::default(),
             &other_transport,
             &mut other_ingest,
             &MemBlobStore::default(),
@@ -3060,7 +3051,7 @@ mod tests {
         // the store stays empty and no keystore access is needed.
         run_dataset_sync_rounds_with_home_validator(
             &store,
-            None,
+            crate::hood_homes::HoodHomeStores::default(),
             &pipeline,
             "test-node",
             std::path::PathBuf::from("/tmp/tinyweb-valoptout-test-blobs"),
@@ -3570,7 +3561,7 @@ mod tests {
         assert_eq!(report.pulled, 1);
         assert_eq!(report.failed, 0);
         let store = b.lock().unwrap();
-        assert!(store.user_exists(&alice_pk));
+        assert!(store.user_exists(&alice_pk).unwrap());
         assert!(store
             .device_list(&alice_pk)
             .unwrap()
@@ -3696,9 +3687,9 @@ mod tests {
         let copy = peer.neighborhood_family_roster_get(&hf_pk).unwrap().unwrap();
         assert_eq!(copy.updated_at, now + 2);
         assert!(copy.member_pubkeys.contains(&m1_pk));
-        assert!(peer.hood_family_member_authorized(&m1_pk));
-        assert!(peer.hood_family_member_authorized(&hf_pk));
-        assert!(!peer.hood_family_member_authorized(&stranger_pk));
+        assert!(peer.hood_family_member_authorized(&m1_pk).unwrap());
+        assert!(peer.hood_family_member_authorized(&hf_pk).unwrap());
+        assert!(!peer.hood_family_member_authorized(&stranger_pk).unwrap());
         // An updated roster supersedes the copy.
         source
             .neighborhood_family_roster_set(&signed_roster(&[hf_pk, m2_pk], now + 3))
@@ -3707,24 +3698,277 @@ mod tests {
         apply_peer_roster_snapshot(&peer, &snapshot2).unwrap();
         let copy2 = peer.neighborhood_family_roster_get(&hf_pk).unwrap().unwrap();
         assert_eq!(copy2.updated_at, now + 3);
-        assert!(peer.hood_family_member_authorized(&m2_pk));
-        assert!(!peer.hood_family_member_authorized(&m1_pk));
+        assert!(peer.hood_family_member_authorized(&m2_pk).unwrap());
+        assert!(!peer.hood_family_member_authorized(&m1_pk).unwrap());
         // A stale older snapshot does not roll the copy back.
         apply_peer_roster_snapshot(&peer, &snapshot).unwrap();
         let copy3 = peer.neighborhood_family_roster_get(&hf_pk).unwrap().unwrap();
         assert_eq!(copy3.updated_at, now + 3);
-        assert!(peer.hood_family_member_authorized(&m2_pk));
+        assert!(peer.hood_family_member_authorized(&m2_pk).unwrap());
         // Removal drops the roster copy on the peer.
         let remove_sig = nf
             .sign(&crate::identity::neighborhood_remove_digest(&nf_pk, &hf_pk, now + 10))
             .to_bytes()
             .to_vec();
-        assert!(source.neighborhood_member_remove(&hf_pk, "removed", now + 10, &remove_sig).unwrap());
-        assert!(source.neighborhood_family_roster_delete(&hf_pk).unwrap());
+        let mut tomb = source.neighborhood_member_get(&hf_pk).unwrap().unwrap();
+        tomb.status = "removed".to_string();
+        tomb.removed_at = Some(now + 10);
+        tomb.removed_signature = remove_sig.clone();
+        let removed = source.neighborhood_household_remove_safe(&tomb).unwrap();
+        assert!(removed.member_tombstoned);
+        assert!(removed.roster_deleted);
         let snapshot3 = roster_snapshot_response_json(&source, &node_pk, &node, now + 10).unwrap();
         apply_peer_roster_snapshot(&peer, &snapshot3).unwrap();
         assert!(peer.neighborhood_family_roster_get(&hf_pk).unwrap().is_none());
-        assert!(!peer.hood_family_member_authorized(&m2_pk));
+        assert!(!peer.hood_family_member_authorized(&m2_pk).unwrap());
+    }
+
+    #[test]
+    fn roster_snapshot_sync_apply_adopts_local_family_home_devices() {
+        use crate::keystore::MemberKeystore;
+        use ed25519_dalek::Signer as _;
+        // Local founder identity: a real keystore, so the home
+        // store holds a cert-verified enrolled device for the same
+        // key that signs the family roster.
+        let mut founder_ks = MemberKeystore::new();
+        founder_ks.generate_member_key().unwrap();
+        founder_ks.add_device_key("phone").unwrap();
+        let hf_pk = founder_ks.member_public_key().unwrap();
+        let hf_device_pk = founder_ks.device_public_key("phone").unwrap();
+        let hf_signing =
+            SigningKey::from_keypair_bytes(&founder_ks.member_keystore().get_private_key().unwrap()).unwrap();
+        assert_eq!(hf_signing.verifying_key().to_bytes(), hf_pk);
+        let node = SigningKey::from_bytes(&[0xAD; 32]);
+        let node_pk = node.verifying_key().to_bytes();
+        let nf = SigningKey::from_bytes(&[0x61; 32]);
+        let nf_pk = nf.verifying_key().to_bytes();
+        let m1 = SigningKey::from_bytes(&[0x72; 32]);
+        let m1_pk = m1.verifying_key().to_bytes();
+        let now = now_unix();
+        // Home store (this box's primary): founder role + enrolled
+        // device — the origin rows adoption copies from.
+        let home = test_store();
+        home.user_register_with_role(
+            &hf_pk,
+            "Founder B",
+            crate::store::HouseholdMemberRole::Founder,
+        )
+        .unwrap();
+        assert!(home.member_role_is_founder(&hf_pk).unwrap());
+        let cert = crate::identity::issue_device_certificate(&founder_ks, "phone", now, 0).unwrap();
+        home.device_add(&cert, now).unwrap();
+        assert!(home.device_is_trusted(&hf_pk, &hf_device_pk, now).unwrap());
+        let homes = crate::hood_homes::HoodHomeStores::with_entry(
+            hf_pk,
+            std::sync::Arc::new(Mutex::new(home)),
+            None,
+        );
+        // Source hood store (sender box): active household +
+        // founder-signed roster, but NO device row for the local
+        // founder — the snapshot leg structurally cannot carry it.
+        let source = test_store();
+        let admit_sig = nf.sign(&crate::identity::neighborhood_admit_digest(&nf_pk, &hf_pk, "Household B", now)).to_bytes().to_vec();
+        let accept_sig = hf_signing.sign(&crate::identity::neighborhood_accept_digest(&nf_pk, &hf_pk, "Household B", now + 1)).to_bytes().to_vec();
+        source.neighborhood_member_admit(&hf_pk, "Household B", &nf_pk, now, &admit_sig).unwrap();
+        assert!(source.neighborhood_member_accept(&hf_pk, now + 1, &accept_sig).unwrap());
+        let roster_sig = hf_signing.sign(&crate::identity::neighborhood_roster_digest(&hf_pk, &[hf_pk, m1_pk], now + 2)).to_bytes().to_vec();
+        source
+            .neighborhood_family_roster_set(&crate::store::NeighborhoodFamilyRoster {
+                household_founder_pubkey: hf_pk,
+                member_pubkeys: vec![hf_pk, m1_pk],
+                updated_at: now + 2,
+                signature: roster_sig,
+            })
+            .unwrap();
+        assert!(
+            !source.device_is_trusted(&hf_pk, &hf_device_pk, now).unwrap(),
+            "sender hood store must not hold the local founder device"
+        );
+        let snapshot = roster_snapshot_response_json(&source, &node_pk, &node, now).unwrap();
+        // No-home apply first: roster lands, device cannot (the
+        // snapshot leg carries only sender hood rows).
+        let mut peer = test_store();
+        peer.set_dataset_kind(crate::store::DatasetKind::Neighborhood);
+        wire_paired_peer(&peer, "box-a", &node_pk);
+        apply_peer_roster_snapshot(&peer, &snapshot).unwrap();
+        assert!(peer.neighborhood_family_roster_get(&hf_pk).unwrap().is_some());
+        assert!(peer.hood_family_member_authorized(&hf_pk).unwrap());
+        assert!(!peer.device_is_trusted(&hf_pk, &hf_device_pk, now).unwrap());
+        // Sync-apply with the home carry: level-triggered adoption
+        // on the stored roster heals the device even though the
+        // replicated merge stores nothing new this round.
+        apply_peer_roster_snapshot_with_home(&peer, &snapshot, &homes).unwrap();
+        assert!(
+            peer.device_is_trusted(&hf_pk, &hf_device_pk, now).unwrap(),
+            "replicated founder devices must be adopted from the local home via sync-apply"
+        );
+        peer.check_actor(&hf_pk, &hf_device_pk, now).unwrap();
+        // Direct first-apply path on a fresh hood store.
+        let mut fresh = test_store();
+        fresh.set_dataset_kind(crate::store::DatasetKind::Neighborhood);
+        wire_paired_peer(&fresh, "box-a", &node_pk);
+        apply_peer_roster_snapshot_with_home(&fresh, &snapshot, &homes).unwrap();
+        assert!(fresh.device_is_trusted(&hf_pk, &hf_device_pk, now).unwrap());
+        fresh.check_actor(&hf_pk, &hf_device_pk, now).unwrap();
+    }
+
+    #[test]
+    fn roster_snapshot_sync_apply_tombstoned_local_family_adopts_nothing() {
+        use crate::keystore::MemberKeystore;
+        use ed25519_dalek::Signer as _;
+        let mut founder_ks = MemberKeystore::new();
+        founder_ks.generate_member_key().unwrap();
+        founder_ks.add_device_key("phone").unwrap();
+        let hf_pk = founder_ks.member_public_key().unwrap();
+        let hf_device_pk = founder_ks.device_public_key("phone").unwrap();
+        let hf_signing =
+            SigningKey::from_keypair_bytes(&founder_ks.member_keystore().get_private_key().unwrap()).unwrap();
+        assert_eq!(hf_signing.verifying_key().to_bytes(), hf_pk);
+        let node = SigningKey::from_bytes(&[0xAD; 32]);
+        let node_pk = node.verifying_key().to_bytes();
+        let nf = SigningKey::from_bytes(&[0x61; 32]);
+        let nf_pk = nf.verifying_key().to_bytes();
+        let m1 = SigningKey::from_bytes(&[0x72; 32]);
+        let m1_pk = m1.verifying_key().to_bytes();
+        let now = now_unix();
+        let home = test_store();
+        home.user_register_with_role(
+            &hf_pk,
+            "Founder B",
+            crate::store::HouseholdMemberRole::Founder,
+        )
+        .unwrap();
+        let cert = crate::identity::issue_device_certificate(&founder_ks, "phone", now, 0).unwrap();
+        home.device_add(&cert, now).unwrap();
+        let homes = crate::hood_homes::HoodHomeStores::with_entry(
+            hf_pk,
+            std::sync::Arc::new(Mutex::new(home)),
+            None,
+        );
+        let source = test_store();
+        let admit_sig = nf.sign(&crate::identity::neighborhood_admit_digest(&nf_pk, &hf_pk, "Household B", now)).to_bytes().to_vec();
+        let accept_sig = hf_signing.sign(&crate::identity::neighborhood_accept_digest(&nf_pk, &hf_pk, "Household B", now + 1)).to_bytes().to_vec();
+        source.neighborhood_member_admit(&hf_pk, "Household B", &nf_pk, now, &admit_sig).unwrap();
+        assert!(source.neighborhood_member_accept(&hf_pk, now + 1, &accept_sig).unwrap());
+        let roster_sig = hf_signing.sign(&crate::identity::neighborhood_roster_digest(&hf_pk, &[hf_pk, m1_pk], now + 2)).to_bytes().to_vec();
+        let signed_roster = crate::store::NeighborhoodFamilyRoster {
+            household_founder_pubkey: hf_pk,
+            member_pubkeys: vec![hf_pk, m1_pk],
+            updated_at: now + 2,
+            signature: roster_sig,
+        };
+        source.neighborhood_family_roster_set(&signed_roster).unwrap();
+        let snapshot = roster_snapshot_response_json(&source, &node_pk, &node, now).unwrap();
+        // Roster landed without the home carry: no device yet.
+        let mut peer = test_store();
+        peer.set_dataset_kind(crate::store::DatasetKind::Neighborhood);
+        wire_paired_peer(&peer, "box-a", &node_pk);
+        apply_peer_roster_snapshot(&peer, &snapshot).unwrap();
+        assert!(peer.neighborhood_family_roster_get(&hf_pk).unwrap().is_some());
+        assert!(!peer.device_is_trusted(&hf_pk, &hf_device_pk, now).unwrap());
+        // Sender tombstones the household. The store-level roster
+        // set below re-adds the signed copy so one wire snapshot
+        // names both the roster and the removal — proving the
+        // adoption leg keys off the post-tombstone stored roster
+        // (deleted → adopt nothing), not the snapshot copy.
+        let remove_sig = nf.sign(&crate::identity::neighborhood_remove_digest(&nf_pk, &hf_pk, now + 10)).to_bytes().to_vec();
+        let mut tomb = source.neighborhood_member_get(&hf_pk).unwrap().unwrap();
+        tomb.status = "removed".to_string();
+        tomb.removed_at = Some(now + 10);
+        tomb.removed_signature = remove_sig;
+        assert!(source.neighborhood_household_remove_safe(&tomb).unwrap().member_tombstoned);
+        source.neighborhood_family_roster_set(&signed_roster).unwrap();
+        let combined = roster_snapshot_response_json(&source, &node_pk, &node, now + 10).unwrap();
+        assert_eq!(combined["neighborhood_family_rosters"].as_array().unwrap().len(), 1);
+        assert_eq!(
+            combined["neighborhood_members"].as_array().unwrap()[0]["status"],
+            "removed"
+        );
+        apply_peer_roster_snapshot_with_home(&peer, &combined, &homes).unwrap();
+        assert!(peer.neighborhood_family_roster_get(&hf_pk).unwrap().is_none());
+        assert!(!peer.hood_family_member_authorized(&hf_pk).unwrap());
+        assert!(!peer.device_is_trusted(&hf_pk, &hf_device_pk, now).unwrap());
+    }
+
+    #[test]
+    fn roster_apply_withdrawn_local_keeps_mesh_removed_local_drops_mesh() {
+        use ed25519_dalek::Signer as _;
+        let node = SigningKey::from_bytes(&[0xAD; 32]);
+        let node_pk = node.verifying_key().to_bytes();
+        let nf = SigningKey::from_bytes(&[0x61; 32]);
+        let nf_pk = nf.verifying_key().to_bytes();
+        let hf = SigningKey::from_bytes(&[0x71; 32]);
+        let hf_pk = hf.verifying_key().to_bytes();
+        let now = now_unix();
+        // This box hosts household hf at home.
+        let home = test_store();
+        let homes = crate::hood_homes::HoodHomeStores::with_entry(
+            hf_pk,
+            std::sync::Arc::new(Mutex::new(home)),
+            None,
+        );
+        // Sender hood: hf active, then self-withdrawn.
+        let source = test_store();
+        let admit_sig = nf
+            .sign(&crate::identity::neighborhood_admit_digest(
+                &nf_pk, &hf_pk, "Household B", now,
+            ))
+            .to_bytes()
+            .to_vec();
+        let accept_sig = hf
+            .sign(&crate::identity::neighborhood_accept_digest(
+                &nf_pk, &hf_pk, "Household B", now + 1,
+            ))
+            .to_bytes()
+            .to_vec();
+        source
+            .neighborhood_member_admit(&hf_pk, "Household B", &nf_pk, now, &admit_sig)
+            .unwrap();
+        assert!(source.neighborhood_member_accept(&hf_pk, now + 1, &accept_sig).unwrap());
+        let withdraw_sig = hf
+            .sign(&crate::identity::neighborhood_withdraw_digest(&nf_pk, &hf_pk, now + 10))
+            .to_bytes()
+            .to_vec();
+        let mut tomb = source.neighborhood_member_get(&hf_pk).unwrap().unwrap();
+        tomb.status = "withdrawn".to_string();
+        tomb.removed_at = Some(now + 10);
+        tomb.removed_signature = withdraw_sig;
+        assert!(source.neighborhood_household_remove_safe(&tomb).unwrap().member_tombstoned);
+        let snapshot = roster_snapshot_response_json(&source, &node_pk, &node, now + 10).unwrap();
+        // Peer hood (this box) with the sender paired as mesh.
+        let mut peer = test_store();
+        peer.set_dataset_kind(crate::store::DatasetKind::Neighborhood);
+        wire_paired_peer(&peer, "box-a", &node_pk);
+        apply_peer_roster_snapshot_with_home(&peer, &snapshot, &homes).unwrap();
+        let row = peer.neighborhood_member_get(&hf_pk).unwrap().unwrap();
+        assert_eq!(row.status, "withdrawn");
+        // Self-withdrawal keeps replication: mesh peers survive,
+        // so a later rejoin approval can still land by sync.
+        assert!(peer.node_trust_is_trusted(&node_pk).unwrap());
+        assert_eq!(peer.gossip_peers_fetch_all().unwrap().len(), 1);
+        assert_eq!(peer.hood_purge_due(&[hf_pk]).unwrap(), None);
+        // Removal by the neighborhood (untouched path): the
+        // newer removed tombstone lands and replication stops.
+        let remove_sig = nf
+            .sign(&crate::identity::neighborhood_remove_digest(&nf_pk, &hf_pk, now + 20))
+            .to_bytes()
+            .to_vec();
+        let mut rtomb = source.neighborhood_member_get(&hf_pk).unwrap().unwrap();
+        rtomb.status = "removed".to_string();
+        rtomb.removed_at = Some(now + 20);
+        rtomb.removed_signature = remove_sig;
+        source.neighborhood_household_remove_safe(&rtomb).unwrap();
+        assert_eq!(
+            source.neighborhood_member_get(&hf_pk).unwrap().unwrap().status,
+            "removed"
+        );
+        let snapshot2 = roster_snapshot_response_json(&source, &node_pk, &node, now + 20).unwrap();
+        apply_peer_roster_snapshot_with_home(&peer, &snapshot2, &homes).unwrap();
+        let row = peer.neighborhood_member_get(&hf_pk).unwrap().unwrap();
+        assert_eq!(row.status, "removed");
+        assert_eq!(peer.hood_purge_due(&[hf_pk]).unwrap(), Some(now + 20));
+        assert!(!peer.node_trust_is_trusted(&node_pk).unwrap());
+        assert!(peer.gossip_peers_fetch_all().unwrap().is_empty());
     }
 
     #[test]
@@ -3764,10 +4008,10 @@ mod tests {
             wire_paired_peer(&peer, "box-a", &node_pk);
             apply_peer_roster_snapshot(&peer, &snapshot).unwrap();
             assert!(peer.neighborhood_family_roster_get(&hf_pk).unwrap().is_none());
-            assert!(!peer.hood_family_member_authorized(&m1_pk));
+            assert!(!peer.hood_family_member_authorized(&m1_pk).unwrap());
             // The member household itself still replicates, so the
             // founder passes even though the forged roster did not.
-            assert!(peer.hood_family_member_authorized(&hf_pk));
+            assert!(peer.hood_family_member_authorized(&hf_pk).unwrap());
         }
     }
 
@@ -3788,16 +4032,15 @@ mod tests {
             .sign(&crate::identity::clan_founding_digest(&nf_pk, &household_id, "Maple Clan", now))
             .to_bytes()
             .to_vec();
-        let clan_json = serde_json::json!({
-            "neighborhood_name": "Maple Clan",
-            "neighborhood_founder_pubkey": hex_encode(&nf_pk),
-            "household_id": household_id,
-            "founding_household_name": "Founding Household",
-            "founded_at": now,
-            "signature": hex_encode(&found_sig),
-        })
-        .to_string();
-        source.clan_config_raw_set(&clan_json, &nf_pk, now).unwrap();
+        let clan = crate::store::ClanConfig {
+            neighborhood_name: "Maple Clan".to_string(),
+            neighborhood_founder_pubkey: nf_pk,
+            household_id: household_id.clone(),
+            founding_household_name: "Founding Household".to_string(),
+            founded_at: now,
+            signature: found_sig.clone(),
+        };
+        source.clan_config_set(&clan).unwrap();
         let admit_sig = nf.sign(&crate::identity::neighborhood_admit_digest(&nf_pk, &hf_pk, "Household A", now)).to_bytes().to_vec();
         let accept_sig = hf.sign(&crate::identity::neighborhood_accept_digest(&nf_pk, &hf_pk, "Household A", now + 1)).to_bytes().to_vec();
         source.neighborhood_member_admit(&hf_pk, "Household A", &nf_pk, now, &admit_sig).unwrap();
@@ -3807,16 +4050,22 @@ mod tests {
         let peer = test_store();
         wire_paired_peer(&peer, "box-a", &node_pk);
         apply_peer_roster_snapshot(&peer, &snapshot).unwrap();
-        let carried: serde_json::Value =
-            serde_json::from_str(&peer.clan_config_raw_get().unwrap().unwrap()).unwrap();
-        assert_eq!(carried["neighborhood_name"], "Maple Clan");
-        assert_eq!(carried["signature"], hex_encode(&found_sig));
+        let carried = peer.clan_config_get().expect("clan carried by snapshot");
+        assert_eq!(carried.neighborhood_name, "Maple Clan");
+        assert_eq!(carried.signature, found_sig);
         // Removal tombstone replicates and wins over the active row.
         let remove_sig = nf
             .sign(&crate::identity::neighborhood_remove_digest(&nf_pk, &hf_pk, now + 10))
             .to_bytes()
             .to_vec();
-        assert!(source.neighborhood_member_remove(&hf_pk, "removed", now + 10, &remove_sig).unwrap());
+        let mut tomb = source.neighborhood_member_get(&hf_pk).unwrap().unwrap();
+        tomb.status = "removed".to_string();
+        tomb.removed_at = Some(now + 10);
+        tomb.removed_signature = remove_sig.clone();
+        assert!(source
+            .neighborhood_household_remove_safe(&tomb)
+            .unwrap()
+            .member_tombstoned);
         let snapshot2 = roster_snapshot_response_json(&source, &node_pk, &node, now + 10).unwrap();
         apply_peer_roster_snapshot(&peer, &snapshot2).unwrap();
         let rows = peer.neighborhood_members_list().unwrap();
@@ -3826,21 +4075,105 @@ mod tests {
         assert_eq!(rows[0].removed_signature, remove_sig);
         // A forged founding signature is refused: no clan lands.
         let forged = test_store();
-        let bad_json = serde_json::json!({
-            "neighborhood_name": "Forged Clan",
-            "neighborhood_founder_pubkey": hex_encode(&nf_pk),
-            "household_id": household_id,
-            "founding_household_name": "Founding Household",
-            "founded_at": now,
-            "signature": hex_encode(&[0u8; 64]),
-        })
-        .to_string();
-        forged.clan_config_raw_set(&bad_json, &nf_pk, now).unwrap();
+        let bad = crate::store::ClanConfig {
+            neighborhood_name: "Forged Clan".to_string(),
+            neighborhood_founder_pubkey: nf_pk,
+            household_id: household_id.clone(),
+            founding_household_name: "Founding Household".to_string(),
+            founded_at: now,
+            signature: vec![0u8; 64],
+        };
+        forged.clan_config_set(&bad).unwrap();
         let forged_snapshot = roster_snapshot_response_json(&forged, &node_pk, &node, now).unwrap();
         let peer3 = test_store();
         wire_paired_peer(&peer3, "box-a", &node_pk);
         apply_peer_roster_snapshot(&peer3, &forged_snapshot).unwrap();
-        assert!(peer3.clan_config_raw_get().unwrap().is_none());
+        assert!(peer3.clan_config_get().is_none());
+    }
+
+    #[test]
+    fn roster_snapshot_partial_clan_blob_emits_null() {
+        // A partial stored blob (only the founder field) is
+        // unfounded at the one Store parse; snapshot emission must
+        // agree (`Null`) instead of passing the raw blob through
+        // unparsed to peers.
+        let node = SigningKey::from_bytes(&[0xAD; 32]);
+        let node_pk = node.verifying_key().to_bytes();
+        let nf_pk = SigningKey::from_bytes(&[0x61; 32]).verifying_key().to_bytes();
+        let source = test_store();
+        let now = now_unix();
+        let partial =
+            serde_json::json!({"neighborhood_founder_pubkey": hex_encode(&nf_pk)}).to_string();
+        source.household_config_init().unwrap();
+        source.connection().execute(
+            "INSERT INTO household_config (key, value, updated_by, updated_at) VALUES ('clan_config', ?1, ?2, ?3)",
+            rusqlite::params![partial, &nf_pk[..], now as i64],
+        ).unwrap();
+        assert!(source.clan_config_get().is_none());
+        let snapshot = roster_snapshot_response_json(&source, &node_pk, &node, now).unwrap();
+        assert!(
+            snapshot["clan_config"].is_null(),
+            "partial blob must emit Null, got: {}",
+            snapshot["clan_config"]
+        );
+    }
+
+    #[test]
+    fn roster_snapshot_stale_tombstone_does_not_kill_readmitted_household() {
+        use ed25519_dalek::Signer as _;
+        let node = SigningKey::from_bytes(&[0xAF; 32]);
+        let node_pk = node.verifying_key().to_bytes();
+        let nf = SigningKey::from_bytes(&[0x61; 32]);
+        let nf_pk = nf.verifying_key().to_bytes();
+        let hf = SigningKey::from_bytes(&[0x71; 32]);
+        let hf_pk = hf.verifying_key().to_bytes();
+        let m1 = SigningKey::from_bytes(&[0x72; 32]);
+        let m1_pk = m1.verifying_key().to_bytes();
+        let base = now_unix();
+        // Source: admitted, accepted, then removed at base+10.
+        let source = test_store();
+        let admit_sig = nf.sign(&crate::identity::neighborhood_admit_digest(&nf_pk, &hf_pk, "Household A", base)).to_bytes().to_vec();
+        let accept_sig = hf.sign(&crate::identity::neighborhood_accept_digest(&nf_pk, &hf_pk, "Household A", base + 1)).to_bytes().to_vec();
+        source.neighborhood_member_admit(&hf_pk, "Household A", &nf_pk, base, &admit_sig).unwrap();
+        assert!(source.neighborhood_member_accept(&hf_pk, base + 1, &accept_sig).unwrap());
+        let remove_sig = nf
+            .sign(&crate::identity::neighborhood_remove_digest(&nf_pk, &hf_pk, base + 10))
+            .to_bytes()
+            .to_vec();
+        let mut tomb = source.neighborhood_member_get(&hf_pk).unwrap().unwrap();
+        tomb.status = "removed".to_string();
+        tomb.removed_at = Some(base + 10);
+        tomb.removed_signature = remove_sig.clone();
+        assert!(source
+            .neighborhood_household_remove_safe(&tomb)
+            .unwrap()
+            .member_tombstoned);
+        let snapshot = roster_snapshot_response_json(&source, &node_pk, &node, base).unwrap();
+        // Peer: the household was removed, then re-admitted
+        // (pending at base+20) with its roster copy restored.
+        let peer = test_store();
+        wire_paired_peer(&peer, "box-a", &node_pk);
+        let admit_sig2 = nf.sign(&crate::identity::neighborhood_admit_digest(&nf_pk, &hf_pk, "Household A", base + 20)).to_bytes().to_vec();
+        peer.neighborhood_member_admit(&hf_pk, "Household A", &nf_pk, base + 20, &admit_sig2).unwrap();
+        let roster_sig = hf
+            .sign(&crate::identity::neighborhood_roster_digest(&hf_pk, &[hf_pk, m1_pk], base + 21))
+            .to_bytes()
+            .to_vec();
+        peer.neighborhood_family_roster_set(&crate::store::NeighborhoodFamilyRoster {
+            household_founder_pubkey: hf_pk,
+            member_pubkeys: vec![hf_pk, m1_pk],
+            updated_at: base + 21,
+            signature: roster_sig,
+        })
+        .unwrap();
+        // The stale snapshot tombstone (base+10 < base+20) must
+        // not kill the re-admitted household, and the apply
+        // itself succeeds (precedence refusal, not a failure).
+        apply_peer_roster_snapshot(&peer, &snapshot).unwrap();
+        let row = peer.neighborhood_member_get(&hf_pk).unwrap().unwrap();
+        assert_eq!(row.status, "pending");
+        assert_eq!(row.admitted_at, base + 20);
+        assert!(peer.neighborhood_family_roster_get(&hf_pk).unwrap().is_some());
     }
 
     #[test]
@@ -4172,7 +4505,7 @@ mod tests {
         };
         sync_with_peer(&b, &transport, &mut ingest, &MemBlobStore::default()).unwrap();
         let store = b.lock().unwrap();
-        assert!(store.user_exists(&local_only));
+        assert!(store.user_exists(&local_only).unwrap());
         assert_eq!(store.user_count().unwrap(), 2);
     }
 

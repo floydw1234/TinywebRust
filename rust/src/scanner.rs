@@ -38,6 +38,7 @@
 //! on two boxes produces one flag per flagged kid.
 
 use std::fmt;
+#[cfg(feature = "onnx")]
 use std::sync::Mutex;
 
 use ed25519_dalek::{Signer, SigningKey};
@@ -436,8 +437,10 @@ impl TextClassifier for WordlistClassifier {
 /// Mean pooling + L2 normalization happen here, matching the
 /// model's `1_Pooling/config.json` (mean tokens, no CLS pooling)
 /// and the `:9009` embedding service's `normalize: true`.
+#[cfg(feature = "onnx")]
 const MODEL_BYTES: &[u8] = include_bytes!("../assets/minilm/model.onnx");
 /// The model's `tokenizer.json` from the same snapshot.
+#[cfg(feature = "onnx")]
 const TOKENIZER_BYTES: &[u8] = include_bytes!("../assets/minilm/tokenizer.json");
 
 /// The vid_splitter embedding classifier, ported in-process:
@@ -448,6 +451,7 @@ const TOKENIZER_BYTES: &[u8] = include_bytes!("../assets/minilm/tokenizer.json")
 /// the ported margin + near-tie rule, merged with the profanity
 /// keyword channel. Inference is ONNX via `ort` — no Python
 /// sidecar, no shelling out, no network.
+#[cfg(feature = "onnx")]
 pub struct OnnxClassifier {
     session: Mutex<ort::session::Session>,
     tokenizer: tokenizers::Tokenizer,
@@ -455,6 +459,7 @@ pub struct OnnxClassifier {
     none: Vec<f32>,
 }
 
+#[cfg(feature = "onnx")]
 fn cosine(a: &[f32], b: &[f32]) -> f64 {
     if a.len() != b.len() || a.is_empty() {
         return 0.0;
@@ -465,6 +470,7 @@ fn cosine(a: &[f32], b: &[f32]) -> f64 {
         .sum()
 }
 
+#[cfg(feature = "onnx")]
 impl OnnxClassifier {
     /// Build the ONNX session from the embedded model and embed
     /// the taxonomy labels. Any failure (runtime missing, model
@@ -583,6 +589,7 @@ impl OnnxClassifier {
     }
 }
 
+#[cfg(feature = "onnx")]
 impl TextClassifier for OnnxClassifier {
     fn classify(&self, text: &str) -> Vec<CategoryScore> {
         let vector = match self.embed(text) {
@@ -627,6 +634,7 @@ impl TextClassifier for OnnxClassifier {
 /// taxonomy-seeded wordlist behind the same interface when it
 /// genuinely cannot. Which path was taken is stated in the
 /// returned classifier's `name()` and logged by the caller.
+#[cfg(feature = "onnx")]
 pub fn default_classifier() -> Box<dyn TextClassifier> {
     match OnnxClassifier::new() {
         Ok(classifier) => Box::new(classifier),
@@ -637,6 +645,14 @@ pub fn default_classifier() -> Box<dyn TextClassifier> {
             Box::new(WordlistClassifier)
         }
     }
+}
+
+/// Without the `onnx` feature (bookworm-class builds) the shipped
+/// classifier is the wordlist classifier itself — the same
+/// fallback the ONNX build degrades to, behind the same interface.
+#[cfg(not(feature = "onnx"))]
+pub fn default_classifier() -> Box<dyn TextClassifier> {
+    Box::new(WordlistClassifier)
 }
 
 // ---------------------------------------------------------------------------
@@ -868,12 +884,16 @@ fn verify_flag_envelope_inner(envelope: &Envelope) -> Result<FlagRecord> {
 // Box scanner (gates, open, score, flag)
 // ---------------------------------------------------------------------------
 
-/// The box's auto-scanner: the node signing key (flag creation),
-/// the box reader keypair (the key session shares are wrapped
-/// to), and the text classifier. Construct once at startup; the
-/// classifier in use is reported by [`BoxScanner::classifier_name`].
+/// One dataset's auto-scanner: the box node signing key (flag
+/// creation, box identity cloned per dataset), this dataset's own
+/// reader keypair (the key session shares for this dataset are
+/// wrapped to — dataset identity, never shared across datasets),
+/// and the text classifier. The classifier is a box compute
+/// resource shared as an `Arc` (one ONNX session per box); sharing
+/// it moves no key material. The classifier in use is reported by
+/// [`BoxScanner::classifier_name`].
 pub struct BoxScanner {
-    classifier: Box<dyn TextClassifier>,
+    classifier: std::sync::Arc<dyn TextClassifier>,
     node_signing: SigningKey,
     node_pubkey: [u8; PUBKEY_SIZE],
     reader_pubkey: [u8; PUBKEY_SIZE],
@@ -892,6 +912,17 @@ impl BoxScanner {
         node_signing: SigningKey,
         reader: Keystore,
         classifier: Box<dyn TextClassifier>,
+    ) -> Result<Self> {
+        Self::with_shared_classifier(node_signing, reader, std::sync::Arc::from(classifier))
+    }
+
+    /// A scanner over a shared classifier instance: the classifier
+    /// (box compute) is shared across datasets, the reader
+    /// keystore (dataset identity) is this scanner's own.
+    pub fn with_shared_classifier(
+        node_signing: SigningKey,
+        reader: Keystore,
+        classifier: std::sync::Arc<dyn TextClassifier>,
     ) -> Result<Self> {
         let reader_pubkey = reader.get_public_key()?;
         Ok(BoxScanner {
@@ -1272,6 +1303,7 @@ mod tests {
         assert!(cats("the cat is sleeping on the sofa all afternoon").is_empty());
     }
 
+    #[cfg(feature = "onnx")]
     #[test]
     fn onnx_classifier_fixtures() {
         // The shipped model must build and score in-process.

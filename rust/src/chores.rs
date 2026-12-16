@@ -379,13 +379,9 @@ fn actor_from_envelope(
             hex(&actor_device)
         )));
     };
-    if !store.device_is_trusted(&actor_member, &actor_device, now)? {
-        return Err(Error::ActorNotEnrolled(format!(
-            "member={} device={}",
-            hex(&actor_member),
-            hex(&actor_device)
-        )));
-    }
+    store
+        .check_actor(&actor_member, &actor_device, now)
+        .map_err(|e| Error::ActorNotEnrolled(crate::store::actor_gate_message(e)))?;
     Ok((actor_member, actor_device))
 }
 
@@ -422,7 +418,7 @@ fn verify_chore_definition_envelope_inner(
             hex(&actor_member)
         )));
     }
-    if !store.user_exists(&kid) {
+    if !store.user_exists(&kid)? {
         return Err(malformed("assigned kid is not a registered member"));
     }
     Ok(ChoreDefinitionRecord {
