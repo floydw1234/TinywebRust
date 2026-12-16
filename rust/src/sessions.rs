@@ -552,19 +552,13 @@ fn verify_share_envelope_inner_checked(
     // devices (DESIGN.md §9 hard rule). Box shares skip this:
     // their recipient is a key-holder box reader key, gated by
     // `household_box_reader_pubkeys` in `accept_box_share`.
-    if !store.device_trusted_for_member(sender_member, sender_device, now)? {
-        return Err(Error::SenderNotEnrolled(format!(
-            "member={} device={}",
-            hex(sender_member),
-            hex(sender_device)
-        )));
-    }
-    if check_enrollment && !store.device_trusted_for_member(recipient_member, recipient_device, now)? {
-        return Err(Error::RecipientNotEnrolled(format!(
-            "member={} device={}",
-            hex(recipient_member),
-            hex(recipient_device)
-        )));
+    store
+        .check_actor(sender_member, sender_device, now)
+        .map_err(|e| Error::SenderNotEnrolled(crate::store::actor_gate_message(e)))?;
+    if check_enrollment {
+        store
+            .check_actor(recipient_member, recipient_device, now)
+            .map_err(|e| Error::RecipientNotEnrolled(crate::store::actor_gate_message(e)))?;
     }
     Ok(share)
 }

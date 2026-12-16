@@ -265,19 +265,9 @@ fn verify_group_call_note_envelope_inner(
     }
     let digest = group_call_note_digest(&note);
     verify_digest_signature(actor_device, &digest, &note.signature)?;
-    if !store.user_exists(actor_member) {
-        return Err(Error::ActorNotEnrolled(format!(
-            "acting member={} is not registered",
-            hex(actor_member)
-        )));
-    }
-    if !store.device_is_trusted(actor_member, actor_device, now)? {
-        return Err(Error::ActorNotEnrolled(format!(
-            "member={} device={}",
-            hex(actor_member),
-            hex(actor_device)
-        )));
-    }
+    store
+        .check_actor(actor_member, actor_device, now)
+        .map_err(|e| Error::ActorNotEnrolled(crate::store::actor_gate_message(e)))?;
     Ok(note)
 }
 

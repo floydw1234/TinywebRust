@@ -371,19 +371,12 @@ fn verify_event_envelope_inner(
     // The creator must be a registered member and the acting
     // device must be an enrolled, currently trusted device of
     // the acting member.
-    if !store.registered_or_hood_member(created_by) {
-        return Err(Error::ActorNotEnrolled(format!(
-            "creator member={} is not registered",
-            hex(created_by)
-        )));
-    }
-    if !store.device_trusted_for_member(actor_member, actor_device, now)? {
-        return Err(Error::ActorNotEnrolled(format!(
-            "member={} device={}",
-            hex(actor_member),
-            hex(actor_device)
-        )));
-    }
+    store
+        .check_actor_member(created_by)
+        .map_err(|e| Error::ActorNotEnrolled(crate::store::actor_gate_message(e)))?;
+    store
+        .check_actor(actor_member, actor_device, now)
+        .map_err(|e| Error::ActorNotEnrolled(crate::store::actor_gate_message(e)))?;
 
     // Authorization + version rule, against the projection of
     // what this node already holds (brought current first —
