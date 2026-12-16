@@ -13301,6 +13301,76 @@ mod tests {
     }
 
     #[test]
+    fn b1_touched_reads_storage_failure_is_err_not_absent() {
+        // B1 taxonomy at the Store owner: every read a handler
+        // gate touches surfaces a backend failure as
+        // Err(Error::Sqlite), never as the genuine-absent value
+        // (User/false/empty/None) an `unwrap_or` would collapse
+        // it into. Each table is replaced by an incompatible
+        // view on a fresh store so the self-healing init cannot
+        // recreate it (the hood-members pattern above).
+        fn broken_store(table: &str) -> Store {
+            let store = Store::open_in_memory().unwrap();
+            store.init_schema().unwrap();
+            store
+                .connection()
+                .execute_batch(&format!(
+                    "DROP TABLE {table}; CREATE VIEW {table} AS SELECT 1 AS x;"
+                ))
+                .unwrap();
+            store
+        }
+        let key = [0xAAu8; PUBKEY_SIZE];
+        // Genuine absence on a healthy store first (the Ok side
+        // of every gate this test breaks).
+        let healthy = Store::open_in_memory().unwrap();
+        healthy.init_schema().unwrap();
+        assert_eq!(healthy.member_role_get(&key).unwrap(), HouseholdMemberRole::User);
+        assert_eq!(healthy.remote_add_enabled().unwrap(), false);
+        assert!(healthy.device_list(&key).unwrap().is_empty());
+        assert_eq!(healthy.device_is_trusted(&key, &key, 100).unwrap(), false);
+        assert!(healthy.parents_of(&key).unwrap().is_empty());
+        assert_eq!(healthy.visibility_effective_get(&key).unwrap(), VisibilityLevel::None);
+        assert_eq!(healthy.message_store_has_seen(&[7u8; 32]).unwrap(), false);
+        // Storage failure on each touched read.
+        assert!(
+            matches!(broken_store("users").member_role_get(&key), Err(Error::Sqlite(_))),
+            "member_role_get storage failure must be Err, not Ok(User)"
+        );
+        assert!(
+            matches!(broken_store("household_config").remote_add_enabled(), Err(Error::Sqlite(_))),
+            "remote_add_enabled storage failure must be Err, not Ok(false)"
+        );
+        let devices_down = broken_store("devices");
+        assert!(
+            matches!(devices_down.device_list(&key), Err(Error::Sqlite(_))),
+            "device_list storage failure must be Err, not Ok(empty)"
+        );
+        assert!(
+            matches!(devices_down.device_is_trusted(&key, &key, 100), Err(Error::Sqlite(_))),
+            "device_is_trusted storage failure must be Err, not Ok(false)"
+        );
+        assert!(
+            matches!(broken_store("parent_links").parents_of(&key), Err(Error::Sqlite(_))),
+            "parents_of storage failure must be Err, not Ok(empty)"
+        );
+        // visibility_effective_get reads the settings table only
+        // past the master monitoring switch, so switch it on
+        // before breaking the table.
+        let visibility_down = broken_store("visibility_settings");
+        visibility_down.monitoring_set(true, &key, 100).unwrap();
+        assert!(visibility_down.monitoring_enabled().unwrap());
+        assert!(
+            matches!(visibility_down.visibility_effective_get(&key), Err(Error::Sqlite(_))),
+            "visibility_effective_get storage failure must be Err, not Ok(None)"
+        );
+        assert!(
+            matches!(broken_store("gossip_seen").message_store_has_seen(&[7u8; 32]), Err(Error::Sqlite(_))),
+            "message_store_has_seen storage failure must be Err, not Ok(false)"
+        );
+    }
+
+    #[test]
     fn box_capabilities_default_empty_and_round_trip() {
         let store = Store::open_in_memory().unwrap();
         store.init_schema().unwrap();

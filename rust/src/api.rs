@@ -3744,18 +3744,43 @@ fn carry_neighborhood_message_to_home(state: &ApiState, msg: &Message) {
     let digest = crate::store::message_store_compute_digest(msg);
     {
         let mut home = home_store.lock().unwrap();
-        let effective = home.visibility_effective_get(&sender).unwrap_or(crate::store::VisibilityLevel::None);
+        // Storage failures are logged as storage failures (the
+        // hood-side read above does the same), never collapsed
+        // into the genuine-skip outcomes below.
+        let effective = match home.visibility_effective_get(&sender) {
+            Ok(v) => v,
+            Err(e) => {
+                eprintln!(
+                    "neighborhood carry: visibility read failed for sender {}; skipping home copy: {e}",
+                    hex_encode(&sender)
+                );
+                return;
+            }
+        };
         if effective != crate::store::VisibilityLevel::Full {
             return;
         }
-        if home.member_role_get(&sender).unwrap_or(crate::store::HouseholdMemberRole::Founder)
-            != crate::store::HouseholdMemberRole::User
-        {
-            return;
+        match home.member_role_get(&sender) {
+            Ok(crate::store::HouseholdMemberRole::User) => {}
+            Ok(_) => return,
+            Err(e) => {
+                eprintln!(
+                    "neighborhood carry: member role read failed for sender {}; skipping home copy: {e}",
+                    hex_encode(&sender)
+                );
+                return;
+            }
         }
         match home.message_store_has_seen(&digest) {
             Ok(true) => return,
-            _ => {}
+            Ok(false) => {}
+            Err(e) => {
+                eprintln!(
+                    "neighborhood carry: seen check failed for sender {}; skipping home copy: {e}",
+                    hex_encode(&sender)
+                );
+                return;
+            }
         }
         if let Err(e) = home.message_store_save(msg, expires_at) {
             eprintln!("api neighborhood carry-over: home save failed: {e}");
@@ -5575,15 +5600,38 @@ fn handle_enroll_presence_challenge(state: &ApiState, request: &Request) -> Resp
             "Only household admins may create presence challenges",
         );
     }
-    let has_trusted_device = store
-        .device_list(&requester)
-        .unwrap_or_default()
-        .iter()
-        .any(|d| {
-            store
-                .device_is_trusted(&requester, &d.device_pubkey, now)
-                .unwrap_or(false)
-        });
+    // The same device-trust rule `is_enrolled` applies,
+    // propagated: a storage failure is a 500, never the
+    // genuine no-trusted-device denial below.
+    let has_trusted_device = match store.device_list(&requester) {
+        Ok(devices) => {
+            let mut trusted = false;
+            for d in &devices {
+                match store.device_is_trusted(&requester, &d.device_pubkey, now) {
+                    Ok(true) => {
+                        trusted = true;
+                        break;
+                    }
+                    Ok(false) => {}
+                    Err(e) => {
+                        enroll_reject(
+                            "presence-challenge",
+                            &format!("store error checking device trust: {e}"),
+                        );
+                        return Response::json_error(500, "Store error");
+                    }
+                }
+            }
+            trusted
+        }
+        Err(e) => {
+            enroll_reject(
+                "presence-challenge",
+                &format!("store error listing devices: {e}"),
+            );
+            return Response::json_error(500, "Store error");
+        }
+    };
     if !has_trusted_device {
         enroll_reject(
             "presence-challenge",
@@ -6254,16 +6302,19 @@ fn handle_backup_key_delete(state: &ApiState, request: &Request) -> Response {
     }
     let store = state.store.lock().unwrap();
     if target != requester {
-        let is_founder = store
-            .member_role_get(&requester)
-            .unwrap_or(crate::store::HouseholdMemberRole::User)
-            == crate::store::HouseholdMemberRole::Founder;
-        if !is_founder {
-            backup_key_reject("delete", "only the founder may clear another member's backup key");
-            return Response::json_error(
-                403,
-                "Only the founder may clear another member's backup key",
-            );
+        match store.member_role_get(&requester) {
+            Ok(crate::store::HouseholdMemberRole::Founder) => {}
+            Ok(_) => {
+                backup_key_reject("delete", "only the founder may clear another member's backup key");
+                return Response::json_error(
+                    403,
+                    "Only the founder may clear another member's backup key",
+                );
+            }
+            Err(e) => {
+                backup_key_reject("delete", &format!("store error reading founder standing: {e}"));
+                return Response::json_error(500, "Store error");
+            }
         }
     }
     let now = now_epoch();
@@ -7285,11 +7336,17 @@ fn handle_list_devices(state: &ApiState, request: &Request) -> Response {
         return Response::json_error(400, "Missing member");
     };
     let store = state.store.lock().unwrap();
-    let allowed = requester == member
-        || store
-            .parents_of(&member)
-            .map(|parents| parents.contains(&requester))
-            .unwrap_or(false);
+    let allowed = if requester == member {
+        true
+    } else {
+        match store.parents_of(&member) {
+            Ok(parents) => parents.contains(&requester),
+            Err(e) => {
+                devices_reject("list", &format!("store error reading parents: {e}"));
+                return Response::json_error(500, "Store error");
+            }
+        }
+    };
     if !allowed {
         devices_reject(
             "list",
@@ -7456,10 +7513,13 @@ fn handle_revoke_device(state: &ApiState, request: &Request) -> Response {
     // authorization or device-existence check.
     {
         let store = state.store.lock().unwrap();
-        let target_is_founder = store
-            .member_role_get(&member)
-            .map(|role| role == crate::store::HouseholdMemberRole::Founder)
-            .unwrap_or(false);
+        let target_is_founder = match store.member_role_get(&member) {
+            Ok(role) => role == crate::store::HouseholdMemberRole::Founder,
+            Err(e) => {
+                devices_reject("revoke", &format!("store error reading target role: {e}"));
+                return Response::json_error(500, "Store error");
+            }
+        };
         if target_is_founder {
             devices_reject(
                 "revoke",
@@ -7499,10 +7559,13 @@ fn handle_revoke_device(state: &ApiState, request: &Request) -> Response {
             return Response::json_error(403, "Missing or invalid signature");
         };
         let store = state.store.lock().unwrap();
-        let is_founder = store
-            .member_role_get(&founder_member)
-            .map(|role| role == crate::store::HouseholdMemberRole::Founder)
-            .unwrap_or(false);
+        let is_founder = match store.member_role_get(&founder_member) {
+            Ok(role) => role == crate::store::HouseholdMemberRole::Founder,
+            Err(e) => {
+                devices_reject("revoke", &format!("store error reading founder standing: {e}"));
+                return Response::json_error(500, "Store error");
+            }
+        };
         if !is_founder {
             devices_reject(
                 "revoke",
@@ -11615,15 +11678,17 @@ fn require_primary_founder(
 ) -> std::result::Result<[u8; PUBKEY_SIZE], Response> {
     let requester = authenticate_enrolled(state, request, context)?;
     let store = state.store.lock().unwrap();
-    if store
-        .member_role_get(&requester)
-        .unwrap_or(crate::store::HouseholdMemberRole::User)
-        != crate::store::HouseholdMemberRole::Founder
-    {
-        founding_reject(&format!("{context}: requester is not the founder"));
-        return Err(Response::json_error(403, "Only the founder may do this"));
+    match store.member_role_get(&requester) {
+        Ok(crate::store::HouseholdMemberRole::Founder) => Ok(requester),
+        Ok(_) => {
+            founding_reject(&format!("{context}: requester is not the founder"));
+            Err(Response::json_error(403, "Only the founder may do this"))
+        }
+        Err(e) => {
+            founding_reject(&format!("{context}: store error reading founder standing: {e}"));
+            Err(Response::json_error(500, "Store error"))
+        }
     }
-    Ok(requester)
 }
 
 /// Neighborhood-founder gate for the founding invite (William,
@@ -14369,9 +14434,16 @@ fn handle_remote_redeem(state: &ApiState, request: &Request) -> Response {
     // Compute before locking the store: the helper locks it itself.
     let household_id = remote_household_id(state);
     let store = state.store.lock().unwrap();
-    if !store.remote_add_enabled().unwrap_or(false) {
-        remote_reject(&context, "remote enrollment refused: remote-add switch is OFF");
-        return Response::json_error(403, "Remote add is disabled");
+    match store.remote_add_enabled() {
+        Ok(true) => {}
+        Ok(false) => {
+            remote_reject(&context, "remote enrollment refused: remote-add switch is OFF");
+            return Response::json_error(403, "Remote add is disabled");
+        }
+        Err(e) => {
+            remote_reject(&context, &format!("store error reading remote-add switch: {e}"));
+            return Response::json_error(500, "Store error");
+        }
     }
     let invite = match store.remote_invite_get(&invite_id) {
         Ok(Some(inv)) => inv,
@@ -14547,7 +14619,13 @@ fn handle_remote_invite_get(state: &ApiState, request: &Request) -> Response {
     }
     let outstanding = store.remote_invite_outstanding(now).ok().flatten();
     let used_today = store.remote_invite_used_count_since(now.saturating_sub(24 * 60 * 60)).unwrap_or(0);
-    let enabled = store.remote_add_enabled().unwrap_or(false);
+    let enabled = match store.remote_add_enabled() {
+        Ok(v) => v,
+        Err(e) => {
+            remote_reject("invite get", &format!("store error reading remote-add switch: {e}"));
+            return Response::json_error(500, "Store error");
+        }
+    };
     let household_id = {
         let rows = store.roster_users_list().unwrap_or_default();
         rows.iter().find(|r| r.role == crate::store::HouseholdMemberRole::Founder).map(|r| hex_encode(&r.pubkey)).unwrap_or_else(|| "unfounded".to_string())
@@ -14717,19 +14795,23 @@ fn handle_family_box_capabilities_put(state: &ApiState, request: &Request) -> Re
     };
     {
         let store = state.store.lock().unwrap();
-        let role = store
-            .member_role_get(&requester)
-            .unwrap_or(crate::store::HouseholdMemberRole::User);
-        if role != crate::store::HouseholdMemberRole::Founder {
-            box_capabilities_reject(
-                "put",
-                &format!(
-                    "requester {} with role {} is not the founder",
-                    hex_encode(&requester),
-                    role.as_str()
-                ),
-            );
-            return Response::json_error(403, "Only the founder may change box capabilities");
+        match store.member_role_get(&requester) {
+            Ok(crate::store::HouseholdMemberRole::Founder) => {}
+            Ok(role) => {
+                box_capabilities_reject(
+                    "put",
+                    &format!(
+                        "requester {} with role {} is not the founder",
+                        hex_encode(&requester),
+                        role.as_str()
+                    ),
+                );
+                return Response::json_error(403, "Only the founder may change box capabilities");
+            }
+            Err(e) => {
+                box_capabilities_reject("put", &format!("store error reading founder standing: {e}"));
+                return Response::json_error(500, "Store error");
+            }
         }
     }
     let Some(body) = json_body(request) else {
@@ -16115,11 +16197,17 @@ fn handle_content_recent(state: &ApiState, request: &Request) -> Response {
     let limit = query_limit(request, 100);
     {
         let store = state.store.lock().unwrap();
-        let allowed = for_key == requester
-            || store
-                .device_list(&requester)
-                .map(|devices| devices.iter().any(|d| d.device_pubkey == for_key))
-                .unwrap_or(false);
+        let allowed = if for_key == requester {
+            true
+        } else {
+            match store.device_list(&requester) {
+                Ok(devices) => devices.iter().any(|d| d.device_pubkey == for_key),
+                Err(e) => {
+                    content_reject("recent", &format!("store error listing devices: {e}"));
+                    return Response::json_error(500, "Store error");
+                }
+            }
+        };
         if !allowed {
             content_reject(
                 "recent",
@@ -16267,10 +16355,13 @@ fn handle_group_share_recipients(
         return Response::json_error(403, "Not a group member");
     }
     if sender_device != [0u8; PUBKEY_SIZE] {
-        let owns = store
-            .device_list(&requester)
-            .map(|devices| devices.iter().any(|d| d.device_pubkey == sender_device))
-            .unwrap_or(false);
+        let owns = match store.device_list(&requester) {
+            Ok(devices) => devices.iter().any(|d| d.device_pubkey == sender_device),
+            Err(e) => {
+                groups_reject("share-recipients", &format!("store error listing devices: {e}"));
+                return Response::json_error(500, "Store error");
+            }
+        };
         if !owns {
             groups_reject(
                 "share-recipients",
@@ -30914,6 +31005,353 @@ mod tests {
             &signed_json(&member, "DELETE", "/members/backup-key", json!({})),
         );
         assert_eq!(resp.status, 200, "self clear: {}", String::from_utf8_lossy(&resp.body));
+    }
+
+    // -- B1: storage Err at a gate is 500 "Store error", ----
+    // -- genuine absence keeps the pre-existing denial. -----
+    // Tables are replaced by incompatible views (the hood test
+    // pattern in store.rs) so the self-healing inits cannot
+    // recreate them; each test asserts the genuine Ok outcome
+    // on the healthy store before breaking the read.
+
+    fn b1_break_table(state: &ApiState, table: &str) {
+        let store = state.store.lock().unwrap();
+        store
+            .connection()
+            .execute_batch(&format!("DROP TABLE {table}; CREATE VIEW {table} AS SELECT 1 AS x;"))
+            .unwrap();
+    }
+
+    /// Break only the `role` read of `users`: a view carrying
+    /// every column the auth path reads (`user_exists`,
+    /// enrollment) but no `role`, so `member_role_get` fails at
+    /// its column init while request auth still passes.
+    fn b1_break_users_role(state: &ApiState) {
+        let store = state.store.lock().unwrap();
+        store
+            .connection()
+            .execute_batch(
+                "ALTER TABLE users RENAME TO users_b1_hidden;\
+                 CREATE VIEW users AS SELECT id, pubkey, username, age, registration_transaction_id, created_at, updated_at, is_active, is_fledgling, fledgling_sponsor_pubkey, membership_kind, removed_at, removed_by FROM users_b1_hidden;",
+            )
+            .unwrap();
+    }
+
+    fn b1_body(resp: &Response) -> String {
+        String::from_utf8_lossy(&resp.body).into_owned()
+    }
+
+    #[test]
+    fn b1_presence_challenge_device_read_failure_is_store_error_not_denial() {
+        let (state, founder, _recovery) = founder_and_state();
+        let now = now_epoch();
+        let newcomer = make_identity(21, 22, "phone", now);
+        let (status, begin) = enroll_begin(&state, &newcomer, "New Member");
+        assert_eq!(status, 200);
+        let code = begin["code"].as_str().unwrap().to_string();
+        let newcomer2 = make_identity(23, 24, "phone", now);
+        let (status, begin2) = enroll_begin(&state, &newcomer2, "Second Member");
+        assert_eq!(status, 200);
+        let code2 = begin2["code"].as_str().unwrap().to_string();
+        // Genuine: the founder (admin with a trusted device) mints.
+        let (status, body) = mint_presence_challenge(&state, &founder, &code);
+        assert_eq!(status, 200, "healthy mint: {body}");
+        // Storage failure listing/checking devices: 500, never
+        // the 403 "no trusted device" denial.
+        b1_break_table(&state, "devices");
+        let (status, body) = mint_presence_challenge(&state, &founder, &code2);
+        assert_eq!(status, 500, "device-read failure must be 500: {body}");
+        assert!(body["error"].as_str().unwrap_or("").contains("Store error"), "{body}");
+    }
+
+    #[test]
+    fn b1_backup_key_delete_and_box_capabilities_role_read_failure_is_store_error() {
+        let state = empty_state();
+        let founder = group_test_member(&state, "Founder");
+        let member = group_test_member(&state, "Member");
+        {
+            let store = state.store.lock().unwrap();
+            store
+                .member_role_set(&founder.member_pk, crate::store::HouseholdMemberRole::Founder, None, now_epoch())
+                .unwrap();
+        }
+        let backup = SigningKey::from_bytes(&[0xB8; 32]);
+        assert_eq!(backup_register(&state, &member, &backup).status, 200);
+        // Genuine: a non-founder may not clear another member's key.
+        let resp = handle_request(
+            &state,
+            &signed_json(&member, "DELETE", "/members/backup-key", json!({
+                "member_pubkey": hex_encode(&founder.member_pk),
+            })),
+        );
+        assert_eq!(resp.status, 403, "non-founder clear: {}", b1_body(&resp));
+        // Genuine: non-founder box-capabilities PUT refused.
+        let box_a = hex_encode(&[0xAAu8; 32]);
+        let resp = handle_request(
+            &state,
+            &signed_json(&member, "PUT", "/family/box-capabilities", json!({
+                box_a.clone(): { "key_holder": true },
+            })),
+        );
+        assert_eq!(resp.status, 403, "non-founder put: {}", b1_body(&resp));
+        // Storage failure on the role read: both founder gates
+        // surface 500 "Store error", never the 403 denial.
+        b1_break_users_role(&state);
+        let resp = handle_request(
+            &state,
+            &signed_json(&founder, "DELETE", "/members/backup-key", json!({
+                "member_pubkey": hex_encode(&member.member_pk),
+            })),
+        );
+        assert_eq!(resp.status, 500, "role-read failure delete: {}", b1_body(&resp));
+        assert!(b1_body(&resp).contains("Store error"));
+        let resp = handle_request(
+            &state,
+            &signed_json(&founder, "PUT", "/family/box-capabilities", json!({
+                box_a.clone(): { "key_holder": true },
+            })),
+        );
+        assert_eq!(resp.status, 500, "role-read failure put: {}", b1_body(&resp));
+        assert!(b1_body(&resp).contains("Store error"));
+    }
+
+    #[test]
+    fn b1_devices_list_parents_read_failure_is_store_error_not_denial() {
+        let state = empty_state();
+        let parent = group_test_member(&state, "Parent");
+        let child = group_test_member(&state, "Child");
+        let stranger = group_test_member(&state, "Stranger");
+        {
+            let store = state.store.lock().unwrap();
+            store.parent_link_add(&parent.member_pk, &child.member_pk).unwrap();
+        }
+        let query = format!("member={}", hex_encode(&child.member_pk));
+        // Genuine: stranger refused, recorded parent allowed.
+        assert_eq!(handle_request(&state, &signed_get(&stranger, "/devices", &query)).status, 403);
+        assert_eq!(handle_request(&state, &signed_get(&parent, "/devices", &query)).status, 200);
+        // Storage failure reading parents: 500 for the parent
+        // path (was 403 "Forbidden"); the self path reads no
+        // parents and stays 200.
+        b1_break_table(&state, "parent_links");
+        let resp = handle_request(&state, &signed_get(&parent, "/devices", &query));
+        assert_eq!(resp.status, 500, "parents-read failure: {}", b1_body(&resp));
+        assert!(b1_body(&resp).contains("Store error"));
+        assert_eq!(handle_request(&state, &signed_get(&child, "/devices", &query)).status, 200);
+    }
+
+    #[test]
+    fn b1_device_revoke_role_read_failure_is_store_error_not_denial() {
+        let state = empty_state();
+        let founder = group_test_member(&state, "Founder");
+        let child = group_test_member(&state, "Child");
+        {
+            let store = state.store.lock().unwrap();
+            store
+                .member_role_set(&founder.member_pk, crate::store::HouseholdMemberRole::Founder, None, now_epoch())
+                .unwrap();
+        }
+        let founder_revoke = |signer: &GroupTestMember,
+                              member: &[u8; PUBKEY_SIZE],
+                              device: &[u8; PUBKEY_SIZE],
+                              ts: u64|
+         -> Response {
+            let digest = crate::identity::device_revocation_digest(member, device, ts, "");
+            let sig = device_signing(signer).sign(&digest).to_bytes();
+            let mut req = bare_request("POST", "/devices/revoke");
+            req.body = json!({
+                "member_pubkey": hex_encode(member),
+                "device_pubkey": hex_encode(device),
+                "reason": "",
+                "founder_member_pubkey": hex_encode(&signer.member_pk),
+                "founder_device_pubkey": hex_encode(&signer.device_pk),
+                "timestamp": ts,
+                "signature": hex_encode(&sig),
+            })
+            .to_string()
+            .into_bytes();
+            handle_request(&state, &req)
+        };
+        // Genuine: the founder is never a revocable target, and
+        // a non-founder signer is refused. Both denials stay
+        // byte-identical on the healthy store.
+        let resp = founder_revoke(&founder, &founder.member_pk, &founder.device_pk, now_epoch());
+        assert_eq!(resp.status, 403, "founder target: {}", b1_body(&resp));
+        assert!(b1_body(&resp).contains("Founder cannot be revoked"));
+        let resp = founder_revoke(&child, &child.member_pk, &child.device_pk, now_epoch());
+        assert_eq!(resp.status, 403, "non-founder signer: {}", b1_body(&resp));
+        assert!(b1_body(&resp).contains("Not the household founder"));
+        // Storage failure on the role read: 500 "Store error"
+        // at the target gate (the actor gate reads the same
+        // role column and converts identically; see report),
+        // and nothing is revoked.
+        b1_break_users_role(&state);
+        let resp = founder_revoke(&founder, &child.member_pk, &child.device_pk, now_epoch());
+        assert_eq!(resp.status, 500, "role-read failure revoke: {}", b1_body(&resp));
+        assert!(b1_body(&resp).contains("Store error"));
+        let store = state.store.lock().unwrap();
+        assert!(store
+            .device_is_trusted(&child.member_pk, &child.device_pk, now_epoch())
+            .unwrap());
+    }
+
+    #[test]
+    fn b1_require_primary_founder_role_read_failure_is_store_error_not_denial() {
+        let state = empty_state();
+        let founder = group_test_member(&state, "Founder");
+        let member = group_test_member(&state, "Member");
+        {
+            let store = state.store.lock().unwrap();
+            store
+                .member_role_set(&founder.member_pk, crate::store::HouseholdMemberRole::Founder, None, now_epoch())
+                .unwrap();
+        }
+        // Genuine: non-founder refused 403, founder reads inbox.
+        let resp = handle_request(&state, &signed_get(&member, "/frontdoor/inbox", ""));
+        assert_eq!(resp.status, 403, "non-founder inbox: {}", b1_body(&resp));
+        assert_eq!(handle_request(&state, &signed_get(&founder, "/frontdoor/inbox", "")).status, 200);
+        // Storage failure on the role read: 500, never 403.
+        b1_break_users_role(&state);
+        let resp = handle_request(&state, &signed_get(&founder, "/frontdoor/inbox", ""));
+        assert_eq!(resp.status, 500, "role-read failure inbox: {}", b1_body(&resp));
+        assert!(b1_body(&resp).contains("Store error"));
+    }
+
+    #[test]
+    fn b1_remote_redeem_and_invite_get_switch_read_failure_is_store_error() {
+        let (state, founder, _recovery) = founder_and_state();
+        let now = now_epoch();
+        assert_eq!(remote_switch(&state, &founder, true).status, 200);
+        let (s, invite) = issue_invite(&state, &founder, 0xC7, now + REMOTE_INVITE_TTL_SECONDS);
+        assert_eq!(s, 200, "issue: {invite}");
+        let invite_id = invite["invite_id"].as_str().unwrap().to_string();
+        let joiner = make_identity(53, 54, "phone", now);
+        // Genuine switch-off at redemption: the pre-existing 403.
+        assert_eq!(remote_switch(&state, &founder, false).status, 200);
+        let (s, v) = redeem_remote(&state, &joiner, "Switch Off", &invite_id, &test_word_key(0xC7, TEST_WORDS));
+        assert_eq!(s, 403, "switch-off redeem: {v}");
+        assert!(v["error"].as_str().unwrap_or("").contains("Remote add is disabled"), "{v}");
+        assert_eq!(remote_switch(&state, &founder, true).status, 200);
+        // Genuine invite-get reports the switch honestly.
+        let resp = handle_request(&state, &signed_request(&founder.member, &founder.member_pk, "GET", "/enroll/remote-invite", "", now_epoch()));
+        assert_eq!(resp.status, 200, "invite get: {}", b1_body(&resp));
+        let v: serde_json::Value = serde_json::from_slice(&resp.body).unwrap();
+        assert_eq!(v["remote_add_enabled"], true);
+        // Storage failure reading the switch: both surfaces are
+        // 500 "Store error" (redeem was 403 "disabled", the
+        // invite-get body a false `remote_add_enabled:false`).
+        b1_break_table(&state, "household_config");
+        let (s, v) = redeem_remote(&state, &joiner, "Switch Broken", &invite_id, &test_word_key(0xC7, TEST_WORDS));
+        assert_eq!(s, 500, "switch-read failure redeem: {v}");
+        assert!(v["error"].as_str().unwrap_or("").contains("Store error"), "{v}");
+        let resp = handle_request(&state, &signed_request(&founder.member, &founder.member_pk, "GET", "/enroll/remote-invite", "", now_epoch()));
+        assert_eq!(resp.status, 500, "switch-read failure invite get: {}", b1_body(&resp));
+        assert!(b1_body(&resp).contains("Store error"));
+    }
+
+    #[test]
+    fn b1_content_recent_and_share_recipients_device_read_failure_is_store_error() {
+        let state = empty_state();
+        let a = group_test_member(&state, "A");
+        let b = group_test_member(&state, "B");
+        let c = group_test_member(&state, "C");
+        let (status, created) = create_group(&state, &a, "Shares", &[&b, &c]);
+        assert_eq!(status, 200);
+        let (_group_id, group_id_hex) = group_id_of(&created);
+        let share_type = crate::sessions::CONTENT_GROUP_KEY_SHARE;
+        // Genuine: an unknown `for` key is refused; the member
+        // themself and their own sender device are allowed.
+        let (s, _) = fetch_content(&state, &a, &[0xEEu8; 32], share_type);
+        assert_eq!(s, 403);
+        let (s, _) = fetch_content(&state, &a, &a.member_pk, share_type);
+        assert_eq!(s, 200);
+        let good_query = format!("sender_device={}", hex_encode(&a.device_pk));
+        let resp = handle_request(&state, &signed_get(&a, &format!("/groups/{group_id_hex}/share-recipients"), &good_query));
+        assert_eq!(resp.status, 200, "genuine share-recipients: {}", b1_body(&resp));
+        let bad_query = format!("sender_device={}", hex_encode(&b.device_pk));
+        let resp = handle_request(&state, &signed_get(&a, &format!("/groups/{group_id_hex}/share-recipients"), &bad_query));
+        assert_eq!(resp.status, 403, "foreign sender_device: {}", b1_body(&resp));
+        // Storage failure listing devices: 500 "Store error" at
+        // both gates (share-recipients reaches its gate behind
+        // header auth only; content-recent's same read is also
+        // in its enrollment check, which already surfaces 500 —
+        // the handler-level Err-vs-absent outcome is what is
+        // asserted here).
+        b1_break_table(&state, "devices");
+        let (s, v) = fetch_content(&state, &a, &a.device_pk, share_type);
+        assert_eq!(s, 500, "device-read failure recent: {v}");
+        assert!(v["error"].as_str().unwrap_or("").contains("Store error"), "{v}");
+        let resp = handle_request(&state, &signed_get(&a, &format!("/groups/{group_id_hex}/share-recipients"), &good_query));
+        assert_eq!(resp.status, 500, "device-read failure recipients: {}", b1_body(&resp));
+        assert!(b1_body(&resp).contains("Store error"));
+    }
+
+    #[test]
+    fn b1_carry_home_read_failures_skip_copy_and_genuine_copy_lands() {
+        use crate::store::{HouseholdMemberRole, VisibilityLevel};
+        let home = empty_state();
+        let founder = group_test_member(&home, "Founder");
+        let now = now_epoch();
+        let kid_pk = [0x37u8; PUBKEY_SIZE];
+        {
+            let store = home.store.lock().unwrap();
+            store.member_role_set(&founder.member_pk, HouseholdMemberRole::Founder, None, now).unwrap();
+            store.user_register_with_role(&kid_pk, "Kid", HouseholdMemberRole::User).unwrap();
+            store.monitoring_set(true, &founder.member_pk, now).unwrap();
+            store.visibility_set(&kid_pk, VisibilityLevel::Full, true, &founder.member_pk, now).unwrap();
+        }
+        let hood = empty_state()
+            .with_neighborhood(true)
+            .with_home_carry(Some(home.store.clone()), None);
+        seed_hood_family(&hood, &founder.member_pk, &founder.member_pk, &[founder.member_pk, kid_pk]);
+        let mkmsg = |n: u8| Message {
+            header: Some(crate::proto::MessageHeader {
+                version: 1,
+                timestamp: now,
+                sender_pubkey: kid_pk.to_vec(),
+                recipients_pubkey: vec![founder.member_pk.to_vec()],
+                group_id: Vec::new(),
+            }),
+            payload_nonce: vec![n; 24],
+            ephemeral_pubkey: vec![2u8; 32],
+            payload_ciphertext: vec![n; 8],
+            keywraps: Vec::new(),
+            signature: vec![6u8; 64],
+            session_id: Vec::new(),
+            message_index: 0,
+        };
+        let home_count = |home: &ApiState| -> i64 {
+            let store = home.store.lock().unwrap();
+            store
+                .connection()
+                .query_row("SELECT COUNT(*) FROM user_messages", [], |r| r.get(0))
+                .unwrap()
+        };
+        // Genuine Full-at-home kid: the copy lands.
+        carry_neighborhood_message_to_home(&hood, &mkmsg(1));
+        assert_eq!(home_count(&home), 1, "genuine carry must land");
+        // Seen-check storage failure: the copy is skipped (the
+        // old `_ => {}` fell through and saved it anyway).
+        {
+            let store = home.store.lock().unwrap();
+            store
+                .connection()
+                .execute_batch("ALTER TABLE gossip_seen RENAME TO gossip_seen_b1; CREATE VIEW gossip_seen AS SELECT 1 AS x;")
+                .unwrap();
+        }
+        carry_neighborhood_message_to_home(&hood, &mkmsg(2));
+        assert_eq!(home_count(&home), 1, "seen-check storage failure must skip the copy");
+        // Visibility storage failure: skipped and logged as a
+        // storage failure (outcome: no copy, no panic), never
+        // treated as a genuine level read.
+        {
+            let store = home.store.lock().unwrap();
+            store
+                .connection()
+                .execute_batch("DROP VIEW gossip_seen; ALTER TABLE gossip_seen_b1 RENAME TO gossip_seen; ALTER TABLE visibility_settings RENAME TO visibility_settings_b1; CREATE VIEW visibility_settings AS SELECT 1 AS x;")
+                .unwrap();
+        }
+        carry_neighborhood_message_to_home(&hood, &mkmsg(3));
+        assert_eq!(home_count(&home), 1, "visibility storage failure must skip the copy");
     }
 
     #[test]
