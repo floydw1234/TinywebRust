@@ -59,6 +59,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use ed25519_dalek::{Signer, SigningKey};
 use prost::Message as _;
 
+use crate::api::DatasetPosture;
 use crate::discovery::{discover_peers, DiscoveryConfig};
 use crate::gossip::GossipService;
 use crate::proto::{Envelope, EnvelopeHeader, NodeRegistration};
@@ -256,80 +257,22 @@ fn parse_datasets(value: Option<&str>) -> (Vec<String>, Vec<String>) {
     (valid, rejected)
 }
 
-/// Per-dataset serving posture: the single decision gating both
-/// classification and box-share acceptance on this box.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-enum DatasetPosture {
-    Full,
-    Light,
-}
-
-/// Posture for one dataset: `TINYWEB_CLASSIFIER=off` forces the
-/// node's own dataset Light; otherwise a dataset listed in
-/// `TINYWEB_LIGHT_DATASETS` runs Light; everything else is Full.
-/// Posture for an ADDITIONAL dataset (P2): like
-/// [`dataset_posture`], plus the neighborhood default — a
-/// dataset founded by a different household than this box's
-/// primary (a joined neighborhood, replicated here) runs LIGHT
-/// unless this box was granted FULL for it via
-/// `TINYWEB_FULL_DATASETS` (the neighborhood key-holding grant,
-/// off by default). A dataset founded by the primary household
-/// (hosted home) keeps the default FULL posture.
-fn extra_dataset_posture(
-    config: &NodeConfig,
-    dataset_id: Option<&str>,
-    primary_id: Option<&str>,
-) -> (DatasetPosture, &'static str) {
-    if !config.classifier_enabled {
-        return (DatasetPosture::Light, "TINYWEB_CLASSIFIER=off");
-    }
-    if let Some(id) = dataset_id {
-        if config.light_datasets.iter().any(|d| d == id) {
-            return (DatasetPosture::Light, "TINYWEB_LIGHT_DATASETS");
-        }
-        if config.full_datasets.iter().any(|d| d == id) {
-            return (DatasetPosture::Full, "TINYWEB_FULL_DATASETS");
-        }
-        if let Some(primary) = primary_id {
-            if id != primary {
-                return (DatasetPosture::Light, "neighborhood default (foreign-founded)");
-            }
-        }
-    }
-    (DatasetPosture::Full, "default")
-}
-
-fn dataset_posture(
-    config: &NodeConfig,
-    dataset_id: Option<&str>,
-) -> (DatasetPosture, &'static str) {
-    if !config.classifier_enabled {
-        return (DatasetPosture::Light, "TINYWEB_CLASSIFIER=off");
-    }
-    if let Some(id) = dataset_id {
-        if config.light_datasets.iter().any(|d| d == id) {
-            return (DatasetPosture::Light, "TINYWEB_LIGHT_DATASETS");
-        }
-    }
-    (DatasetPosture::Full, "default")
-}
-
 /// Whether this box validates `dataset_name`: ON by default for
 /// every neighborhood dataset, OFF only when the owner listed the
 /// name in `TINYWEB_VALIDATOR_OFF_DATASETS`. Non-neighborhood
 /// datasets are never opted out (the primary home always serves).
+/// The rule itself lives in `api.rs` next to dataset-state
+/// construction; this wrapper only reads the names out of config.
 pub fn validator_enabled_for(config: &NodeConfig, dataset_name: &str) -> bool {
-    if !config
+    let is_neighborhood = config
         .neighborhood_datasets
         .iter()
-        .any(|n| n == dataset_name)
-    {
-        return true;
-    }
-    !config
-        .validator_off_datasets
-        .iter()
-        .any(|n| n == dataset_name)
+        .any(|n| n == dataset_name);
+    api::validator_enabled_for_dataset(
+        is_neighborhood,
+        dataset_name,
+        &config.validator_off_datasets,
+    )
 }
 
 /// Opt-out names that match no served neighborhood dataset: a
@@ -853,7 +796,9 @@ pub fn merge_created_neighborhood_datasets(config: &mut NodeConfig, created: &[S
 }
 
 /// Founder member pubkey (lowercase hex) of the household in
-/// `store`, or `None` when no founder row exists yet.
+/// `store`, or `None` when no founder row exists yet. Primary
+/// dataset only; additional datasets derive their posture founder
+/// via `api::dataset_founder_id` (clan founder else home row).
 fn founder_pubkey_hex(store: &Store) -> Option<String> {
     match store.roster_users_list() {
         Ok(rows) => rows
@@ -1231,41 +1176,6 @@ struct SharedApiServices {
     tls_cert_sha256: String,
 }
 
-/// Build one dataset's `ApiState` from its own store/blob dir,
-/// the shared box services, and its posture-gated scanner.
-fn build_dataset_api_state(
-    shared: &SharedApiServices,
-    store: Arc<Mutex<Store>>,
-    gossip: Option<Arc<Mutex<GossipService>>>,
-    validation_config: GossipValidationConfig,
-    blob_dir: PathBuf,
-    scanner: Option<Arc<scanner::BoxScanner>>,
-    posture: DatasetPosture,
-    is_neighborhood: bool,
-    validator_off: bool,
-    hood_homes: hood_homes::HoodHomeStores,
-) -> api::ApiState {
-    let mut state = api::ApiState::with_blob_dir(store, gossip, validation_config, blob_dir)
-        .with_wake_service(shared.wake_service.clone())
-        .with_turn_service(shared.turn_service.clone())
-        .with_reader_pubkey(shared.reader_pubkey)
-        .with_node_identity(
-            shared.node_address.clone(),
-            shared.api_port,
-            shared.gossip_port,
-            shared.node_pubkey,
-        )
-        .with_tls_cert_sha256(Some(shared.tls_cert_sha256.clone()))
-        .with_scanner(scanner)
-        .with_dataset_light(posture == DatasetPosture::Light)
-        .with_neighborhood(is_neighborhood)
-        .with_validator_off(validator_off);
-    if is_neighborhood {
-        state = state.with_hood_homes(hood_homes);
-    }
-    state
-}
-
 fn posture_label(posture: DatasetPosture) -> &'static str {
     match posture {
         DatasetPosture::Full => "full",
@@ -1289,6 +1199,10 @@ fn log_dataset_line(name: &str, db_path: &std::path::Path, founder_id: Option<&s
 /// Because `config` has passed through
 /// [`ensure_structural_hood_dataset`] by this point, the `hood`
 /// dataset is always among the extras on a normally started box.
+/// The primary state is built here (it is the box-global template
+/// and the only dataset with a gossip service); every extra is
+/// built by the one [`api::DatasetRouter::build_dataset_state`],
+/// the same builder runtime hood creation uses.
 #[allow(clippy::too_many_arguments)]
 fn build_dataset_router(
     shared: &SharedApiServices,
@@ -1303,36 +1217,42 @@ fn build_dataset_router(
 ) -> api::DatasetRouter {
     let hood_homes =
         hood_homes::HoodHomeStores::register(primary_store.clone(), shared_scanner.clone());
-    let api_state = build_dataset_api_state(
-        shared,
-        primary_store.clone(),
-        gossip,
-        validation_config,
-        blob_dir(),
-        primary_scanner,
-        primary_posture,
-        false,
-        false,
-        hood_homes.clone(),
-    );
-    let mut router = api::DatasetRouter::new(api_state).with_hood_homes(hood_homes.clone());
+    let api_state = api::ApiState::with_blob_dir(primary_store, gossip, validation_config, blob_dir())
+        .with_wake_service(shared.wake_service.clone())
+        .with_turn_service(shared.turn_service.clone())
+        .with_reader_pubkey(shared.reader_pubkey)
+        .with_node_identity(
+            shared.node_address.clone(),
+            shared.api_port,
+            shared.gossip_port,
+            shared.node_pubkey,
+        )
+        .with_tls_cert_sha256(Some(shared.tls_cert_sha256.clone()))
+        .with_scanner(primary_scanner)
+        .with_dataset_light(primary_posture == DatasetPosture::Light)
+        .with_neighborhood(false)
+        .with_validator_off(false);
+    let dataset_policy = api::DatasetBuildPolicy {
+        classifier_enabled: config.classifier_enabled,
+        light_datasets: config.light_datasets.clone(),
+        full_datasets: config.full_datasets.clone(),
+        validator_off_datasets: config.validator_off_datasets.clone(),
+        shared_scanner: shared_scanner.clone(),
+    };
+    let mut router = api::DatasetRouter::new(api_state)
+        .with_hood_homes(hood_homes)
+        .with_dataset_policy(dataset_policy);
     for extra in extra_datasets {
-        let extra_scanner = if extra.posture == DatasetPosture::Full {
-            shared_scanner.clone()
-        } else {
-            None
-        };
-        let extra_state = build_dataset_api_state(
-            shared,
+        let is_neighborhood = config
+            .neighborhood_datasets
+            .iter()
+            .any(|n| n == &extra.name);
+        let extra_state = router.build_dataset_state(
+            &extra.name,
             extra.store,
-            None,
-            validation_config,
             extra.blob_dir,
-            extra_scanner,
-            extra.posture,
-            config.neighborhood_datasets.iter().any(|n| n == &extra.name),
-            extra.validator_off,
-            hood_homes.clone(),
+            is_neighborhood,
+            None,
         );
         router = router.with_dataset(extra.name, extra_state);
     }
@@ -1525,10 +1445,15 @@ pub fn run() -> i32 {
         };
         let founder_id = {
             let s = extra_store.lock().unwrap();
-            founder_pubkey_hex(&s)
+            api::dataset_founder_id(&s)
         };
-        let (posture, posture_reason) =
-            extra_dataset_posture(&config, founder_id.as_deref(), primary_founder_id.as_deref());
+        let (posture, posture_reason) = api::extra_dataset_posture(
+            config.classifier_enabled,
+            &config.light_datasets,
+            &config.full_datasets,
+            founder_id.as_deref(),
+            primary_founder_id.as_deref(),
+        );
         log_dataset_line(name, &extra_db_path, founder_id.as_deref(), posture, posture_reason);
         let validator_off = !validator_enabled_for(&config, name);
         if validator_off {
@@ -1624,7 +1549,11 @@ pub fn run() -> i32 {
         let s = store.lock().unwrap();
         founder_pubkey_hex(&s)
     };
-    let (posture, posture_reason) = dataset_posture(&config, dataset_id.as_deref());
+    let (posture, posture_reason) = api::dataset_posture(
+        config.classifier_enabled,
+        &config.light_datasets,
+        dataset_id.as_deref(),
+    );
     log_dataset_line("primary", &db_path, dataset_id.as_deref(), posture, posture_reason);
     match (&dataset_id, posture) {
         (Some(id), DatasetPosture::Light) => {
@@ -2499,23 +2428,23 @@ mod tests {
         // Default -> Full.
         let cfg = NodeConfig::default();
         assert_eq!(
-            dataset_posture(&cfg, Some(&id)),
+            api::dataset_posture(cfg.classifier_enabled, &cfg.light_datasets, Some(&id)),
             (DatasetPosture::Full, "default")
         );
         assert_eq!(
-            dataset_posture(&cfg, None),
+            api::dataset_posture(cfg.classifier_enabled, &cfg.light_datasets, None),
             (DatasetPosture::Full, "default")
         );
         // Listed id -> Light with the list reason.
         let mut cfg = NodeConfig::default();
         cfg.light_datasets = vec![id.clone()];
         assert_eq!(
-            dataset_posture(&cfg, Some(&id)),
+            api::dataset_posture(cfg.classifier_enabled, &cfg.light_datasets, Some(&id)),
             (DatasetPosture::Light, "TINYWEB_LIGHT_DATASETS")
         );
         // Unlisted id -> Full.
         assert_eq!(
-            dataset_posture(&cfg, Some(&other)),
+            api::dataset_posture(cfg.classifier_enabled, &cfg.light_datasets, Some(&other)),
             (DatasetPosture::Full, "default")
         );
         // Classifier off -> Light with the flag reason, even
@@ -2523,11 +2452,11 @@ mod tests {
         let mut cfg = NodeConfig::default();
         cfg.classifier_enabled = false;
         assert_eq!(
-            dataset_posture(&cfg, Some(&id)),
+            api::dataset_posture(cfg.classifier_enabled, &cfg.light_datasets, Some(&id)),
             (DatasetPosture::Light, "TINYWEB_CLASSIFIER=off")
         );
         assert_eq!(
-            dataset_posture(&cfg, None),
+            api::dataset_posture(cfg.classifier_enabled, &cfg.light_datasets, None),
             (DatasetPosture::Light, "TINYWEB_CLASSIFIER=off")
         );
     }
@@ -2539,31 +2468,61 @@ mod tests {
         let cfg = NodeConfig::default();
         // Foreign-founded (joined neighborhood) -> Light by default.
         assert_eq!(
-            extra_dataset_posture(&cfg, Some(&foreign), Some(&primary)),
+            api::extra_dataset_posture(
+                cfg.classifier_enabled,
+                &cfg.light_datasets,
+                &cfg.full_datasets,
+                Some(&foreign),
+                Some(&primary),
+            ),
             (DatasetPosture::Light, "neighborhood default (foreign-founded)")
         );
         // Same founder as primary (hosted home) -> Full.
         assert_eq!(
-            extra_dataset_posture(&cfg, Some(&primary), Some(&primary)),
+            api::extra_dataset_posture(
+                cfg.classifier_enabled,
+                &cfg.light_datasets,
+                &cfg.full_datasets,
+                Some(&primary),
+                Some(&primary),
+            ),
             (DatasetPosture::Full, "default")
         );
         // No primary yet -> Full default.
         assert_eq!(
-            extra_dataset_posture(&cfg, Some(&foreign), None),
+            api::extra_dataset_posture(
+                cfg.classifier_enabled,
+                &cfg.light_datasets,
+                &cfg.full_datasets,
+                Some(&foreign),
+                None,
+            ),
             (DatasetPosture::Full, "default")
         );
         // FULL grant overrides the neighborhood default.
         let mut cfg = NodeConfig::default();
         cfg.full_datasets = vec![foreign.clone()];
         assert_eq!(
-            extra_dataset_posture(&cfg, Some(&foreign), Some(&primary)),
+            api::extra_dataset_posture(
+                cfg.classifier_enabled,
+                &cfg.light_datasets,
+                &cfg.full_datasets,
+                Some(&foreign),
+                Some(&primary),
+            ),
             (DatasetPosture::Full, "TINYWEB_FULL_DATASETS")
         );
         // LIGHT list still forces Light even for the primary founder.
         let mut cfg = NodeConfig::default();
         cfg.light_datasets = vec![primary.clone()];
         assert_eq!(
-            extra_dataset_posture(&cfg, Some(&primary), Some(&primary)),
+            api::extra_dataset_posture(
+                cfg.classifier_enabled,
+                &cfg.light_datasets,
+                &cfg.full_datasets,
+                Some(&primary),
+                Some(&primary),
+            ),
             (DatasetPosture::Light, "TINYWEB_LIGHT_DATASETS")
         );
     }
@@ -2614,6 +2573,34 @@ mod tests {
             .find(|e| e["id"] == STRUCTURAL_HOOD_DATASET)
             .expect("hood must be listed");
         assert_eq!(hood["kind"], "neighborhood");
+    }
+
+    #[test]
+    fn startup_hood_state_carries_policy_light_and_validator_off() {
+        // Startup extras are built by the one
+        // `DatasetRouter::build_dataset_state` from the router
+        // policy seeded from this config: classifier off makes the
+        // hood LIGHT (listing posture agrees) and the name opt-out
+        // makes it validator-off, exactly as a runtime-created hood
+        // with the same policy is built.
+        let mut cfg = NodeConfig::default();
+        ensure_structural_hood_dataset(&mut cfg);
+        cfg.classifier_enabled = false;
+        cfg.validator_off_datasets = vec![STRUCTURAL_HOOD_DATASET.to_string()];
+        let router = built_router(&cfg);
+        let hood = router.dataset_state(STRUCTURAL_HOOD_DATASET).unwrap();
+        assert!(hood.is_neighborhood);
+        assert!(hood.dataset_light, "classifier off must build the hood LIGHT");
+        assert!(hood.scanner.is_none(), "LIGHT hood carries no scanner");
+        assert!(hood.validator_off, "listed hood name must be validator-off");
+        let listing = datasets_listing(&router);
+        let entry = listing
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|e| e["id"] == STRUCTURAL_HOOD_DATASET)
+            .expect("hood must be listed");
+        assert_eq!(entry["posture"], "light");
     }
 
     #[test]

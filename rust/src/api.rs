@@ -2273,6 +2273,122 @@ fn bench_serve(bench_dir: &std::path::Path, request: &Request) -> BenchServe {
     BenchServe::Fallback
 }
 
+/// Per-dataset serving posture: the single decision gating both
+/// classification and box-share acceptance on this box.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum DatasetPosture {
+    Full,
+    Light,
+}
+
+/// Posture for one dataset: classifier off forces Light; otherwise a
+/// dataset listed in `light_datasets` runs Light; everything else Full.
+pub fn dataset_posture(
+    classifier_enabled: bool,
+    light_datasets: &[String],
+    dataset_id: Option<&str>,
+) -> (DatasetPosture, &'static str) {
+    if !classifier_enabled {
+        return (DatasetPosture::Light, "TINYWEB_CLASSIFIER=off");
+    }
+    if let Some(id) = dataset_id {
+        if light_datasets.iter().any(|d| d == id) {
+            return (DatasetPosture::Light, "TINYWEB_LIGHT_DATASETS");
+        }
+    }
+    (DatasetPosture::Full, "default")
+}
+
+/// Posture for an additional dataset: like [`dataset_posture`], plus
+/// the neighborhood default — a dataset founded by a different
+/// household than this box's primary (a joined neighborhood,
+/// replicated here) runs LIGHT unless this box was granted FULL for
+/// it via `full_datasets` (the neighborhood key-holding grant, off by
+/// default). A dataset founded by the primary household (hosted home)
+/// keeps the default FULL posture.
+pub fn extra_dataset_posture(
+    classifier_enabled: bool,
+    light_datasets: &[String],
+    full_datasets: &[String],
+    dataset_id: Option<&str>,
+    primary_id: Option<&str>,
+) -> (DatasetPosture, &'static str) {
+    if !classifier_enabled {
+        return (DatasetPosture::Light, "TINYWEB_CLASSIFIER=off");
+    }
+    if let Some(id) = dataset_id {
+        if light_datasets.iter().any(|d| d == id) {
+            return (DatasetPosture::Light, "TINYWEB_LIGHT_DATASETS");
+        }
+        if full_datasets.iter().any(|d| d == id) {
+            return (DatasetPosture::Full, "TINYWEB_FULL_DATASETS");
+        }
+        if let Some(primary) = primary_id {
+            if id != primary {
+                return (DatasetPosture::Light, "neighborhood default (foreign-founded)");
+            }
+        }
+    }
+    (DatasetPosture::Full, "default")
+}
+
+/// Whether this box validates a dataset: ON by default for every
+/// neighborhood dataset, OFF only when the owner listed the name in
+/// `validator_off_datasets`. Non-neighborhood datasets are never
+/// opted out (the primary home always serves).
+pub fn validator_enabled_for_dataset(
+    is_neighborhood: bool,
+    dataset_name: &str,
+    validator_off_datasets: &[String],
+) -> bool {
+    if !is_neighborhood {
+        return true;
+    }
+    !validator_off_datasets.iter().any(|n| n == dataset_name)
+}
+
+/// Founder member pubkey (lowercase hex) identifying a dataset for
+/// posture: the clan founder when the dataset holds a `clan_config`,
+/// else the home founder row, else `None`. The one derivation shared
+/// by the startup restore path and [`DatasetRouter::build_dataset_state`].
+pub fn dataset_founder_id(store: &Store) -> Option<String> {
+    if let Some(clan) = clan_config_get(store) {
+        return Some(hex_encode(&clan.neighborhood_founder_pubkey));
+    }
+    match store.roster_users_list() {
+        Ok(rows) => rows
+            .iter()
+            .find(|r| r.role == crate::store::HouseholdMemberRole::Founder)
+            .map(|r| hex_encode(&r.pubkey)),
+        Err(_) => None,
+    }
+}
+
+/// Box dataset policy: the posture inputs every dataset state built
+/// by a [`DatasetRouter`] is derived from. Set once at startup from
+/// node config + the shared scanner; default policy (classifier on,
+/// no lists, no scanner) serves routers built without startup wiring.
+#[derive(Clone)]
+pub struct DatasetBuildPolicy {
+    pub classifier_enabled: bool,
+    pub light_datasets: Vec<String>,
+    pub full_datasets: Vec<String>,
+    pub validator_off_datasets: Vec<String>,
+    pub shared_scanner: Option<Arc<crate::scanner::BoxScanner>>,
+}
+
+impl Default for DatasetBuildPolicy {
+    fn default() -> Self {
+        DatasetBuildPolicy {
+            classifier_enabled: true,
+            light_datasets: Vec::new(),
+            full_datasets: Vec::new(),
+            validator_off_datasets: Vec::new(),
+            shared_scanner: None,
+        }
+    }
+}
+
 #[derive(Clone)]
 pub struct DatasetRouter {
     primary: ApiState,
@@ -2280,6 +2396,7 @@ pub struct DatasetRouter {
     neighborhood_storage: NeighborhoodStorage,
     bench: Option<BenchConfig>,
     hood_homes: crate::hood_homes::HoodHomeStores,
+    dataset_policy: DatasetBuildPolicy,
 }
 
 impl DatasetRouter {
@@ -2290,7 +2407,83 @@ impl DatasetRouter {
             extras: Arc::new(RwLock::new(Vec::new())),
             neighborhood_storage: NeighborhoodStorage::default(),
             bench: None,
+            dataset_policy: DatasetBuildPolicy::default(),
         }
+    }
+
+    /// Box dataset policy (posture inputs + shared scanner) every
+    /// dataset state built by this router is derived from.
+    pub fn with_dataset_policy(mut self, policy: DatasetBuildPolicy) -> Self {
+        self.dataset_policy = policy;
+        self
+    }
+
+    /// The one dataset-state construction: build an additional
+    /// dataset's `ApiState` from its own store/blob dir, the primary
+    /// template's box-global fields, and this router's dataset
+    /// policy. Used for startup-restored datasets and for hoods
+    /// created at runtime (`POST /neighborhoods/create`) alike, so a
+    /// hood's validator posture, scanner, and LIGHT posture cannot
+    /// differ across a restart. `dataset_founder` is the founding
+    /// household founder (hex) when the caller has it from the
+    /// authenticated founding act; `None` derives it from the store
+    /// via [`dataset_founder_id`]. Extras never carry a gossip
+    /// service in `ApiState` (per-dataset sync pipelines are startup
+    /// wiring in `lib.rs`, not API state).
+    pub fn build_dataset_state(
+        &self,
+        name: &str,
+        store: Arc<Mutex<Store>>,
+        blob_dir: std::path::PathBuf,
+        is_neighborhood: bool,
+        dataset_founder: Option<&str>,
+    ) -> ApiState {
+        let policy = &self.dataset_policy;
+        let founder_id = dataset_founder.map(|f| f.to_string()).or_else(|| {
+            store
+                .lock()
+                .ok()
+                .and_then(|guard| dataset_founder_id(&guard))
+        });
+        let primary_founder = dataset_founder_pubkey(&self.primary);
+        let (posture, _) = extra_dataset_posture(
+            policy.classifier_enabled,
+            &policy.light_datasets,
+            &policy.full_datasets,
+            founder_id.as_deref(),
+            primary_founder.as_deref(),
+        );
+        let scanner = if posture == DatasetPosture::Full {
+            policy.shared_scanner.clone()
+        } else {
+            None
+        };
+        let validator_off =
+            !validator_enabled_for_dataset(is_neighborhood, name, &policy.validator_off_datasets);
+        let mut state = ApiState::with_blob_dir(
+            store,
+            None,
+            self.primary.validation_config,
+            blob_dir,
+        )
+        .with_wake_service(self.primary.wake_service.clone())
+        .with_turn_service(self.primary.turn_service.clone())
+        .with_reader_pubkey(self.primary.reader_pubkey)
+        .with_node_identity(
+            self.primary.node_address.clone(),
+            self.primary.node_api_port,
+            self.primary.node_gossip_port,
+            self.primary.node_pubkey,
+        )
+        .with_tls_cert_sha256(self.primary.tls_cert_sha256.clone())
+        .with_scanner(scanner)
+        .with_dataset_light(posture == DatasetPosture::Light)
+        .with_neighborhood(is_neighborhood)
+        .with_validator_off(validator_off);
+        if is_neighborhood {
+            state = state.with_hood_homes(self.effective_hood_homes());
+        }
+        state
     }
 
     /// Box-local home stores for hood membership resolution on every
@@ -2327,7 +2520,7 @@ impl DatasetRouter {
         }
         crate::hood_homes::HoodHomeStores::register(
             self.primary.store.clone(),
-            self.primary.scanner.clone(),
+            self.dataset_policy.shared_scanner.clone(),
         )
     }
 
@@ -2631,8 +2824,15 @@ impl DatasetRouter {
         Response::json(200, serde_json::Value::Array(out).to_string())
     }
 
-    fn build_neighborhood_state(&self, name: &str) -> Result<ApiState, Response> {
-        let (store, blob_dir) = match &self.neighborhood_storage.datasets_root {
+    /// Open (creating if needed) the store + blob dir for a hood
+    /// created at runtime. File creation only — the `ApiState` is
+    /// built by [`Self::build_dataset_state`], the same builder the
+    /// startup restore path uses.
+    fn open_created_neighborhood_store(
+        &self,
+        name: &str,
+    ) -> Result<(Arc<Mutex<Store>>, std::path::PathBuf), Response> {
+        match &self.neighborhood_storage.datasets_root {
             Some(root) => {
                 let dataset_root = root.join(name);
                 let storage = dataset_root.join("storage");
@@ -2649,7 +2849,7 @@ impl DatasetRouter {
                 store.init_schema().map_err(|e| {
                     Response::json_error(500, &format!("dataset schema failed: {e}"))
                 })?;
-                (Arc::new(Mutex::new(store)), blobs)
+                Ok((Arc::new(Mutex::new(store)), blobs))
             }
             None => {
                 let store = Store::open_in_memory()
@@ -2657,29 +2857,12 @@ impl DatasetRouter {
                 store.init_schema().map_err(|e| {
                     Response::json_error(500, &format!("dataset schema failed: {e}"))
                 })?;
-                (
+                Ok((
                     Arc::new(Mutex::new(store)),
                     std::env::temp_dir().join(format!("tinyweb-blobs-{name}-{}", std::process::id())),
-                )
+                ))
             }
-        };
-        let mut state = ApiState::with_blob_dir(
-            store,
-            None,
-            self.primary.validation_config,
-            blob_dir,
-        )
-        .with_neighborhood(true)
-        .with_hood_homes(self.effective_hood_homes());
-        state.node_address = self.primary.node_address.clone();
-        state.node_api_port = self.primary.node_api_port;
-        state.node_gossip_port = self.primary.node_gossip_port;
-        state.node_pubkey = self.primary.node_pubkey;
-        state.reader_pubkey = self.primary.reader_pubkey;
-        state.tls_cert_sha256 = self.primary.tls_cert_sha256.clone();
-        state.wake_service = self.primary.wake_service.clone();
-        state.turn_service = self.primary.turn_service.clone();
-        Ok(state)
+        }
     }
 
     fn persist_created(&self, name: &str) {
@@ -2937,8 +3120,14 @@ impl DatasetRouter {
                             // name is unclaimed: found into it.
                             (name, existing, false)
                         } else {
-                            match self.build_neighborhood_state(&name) {
-                                Ok(state) => (name, state, true),
+                            match self.open_created_neighborhood_store(&name) {
+                                Ok((store, blob_dir)) => {
+                                    let founder = hex_encode(requester);
+                                    let state = self.build_dataset_state(
+                                        &name, store, blob_dir, true, Some(&founder),
+                                    );
+                                    (name, state, true)
+                                }
                                 Err(r) => return r,
                             }
                         }
@@ -2946,8 +3135,14 @@ impl DatasetRouter {
                 }
                 None => {
                     let name = crate::STRUCTURAL_HOOD_DATASET.to_string();
-                    match self.build_neighborhood_state(&name) {
-                        Ok(state) => (name, state, true),
+                    match self.open_created_neighborhood_store(&name) {
+                        Ok((store, blob_dir)) => {
+                            let founder = hex_encode(requester);
+                            let state = self.build_dataset_state(
+                                &name, store, blob_dir, true, Some(&founder),
+                            );
+                            (name, state, true)
+                        }
                         Err(r) => return r,
                     }
                 }
@@ -3139,10 +3334,13 @@ impl DatasetRouter {
                 }
             };
         }
-        let state = match self.build_neighborhood_state(&local_name) {
-            Ok(state) => state,
+        let (store, blob_dir) = match self.open_created_neighborhood_store(&local_name) {
+            Ok(opened) => opened,
             Err(r) => return r,
         };
+        let founder = hex_encode(&neighborhood_founder);
+        let state =
+            self.build_dataset_state(&local_name, store, blob_dir, true, Some(&founder));
         if !self.register_dataset(local_name.clone(), state) {
             self.discard_neighborhood_files(&local_name);
             return Response::json_error(409, "Neighborhood dataset already exists");
@@ -20593,6 +20791,143 @@ mod tests {
         let held = router.dataset_state(&derived).unwrap();
         let store = held.store.lock().unwrap();
         assert_eq!(clan_config_get(&store).unwrap().neighborhood_name, "Other Clan");
+    }
+
+    #[test]
+    fn build_dataset_state_one_builder_for_startup_and_runtime_hoods() {
+        let now = now_epoch();
+        let recovery_pk = SigningKey::from_bytes(&[99u8; 32]).verifying_key().to_bytes();
+        let fa = make_identity(31, 32, "phone", now);
+        let hb = make_identity(41, 42, "phone", now);
+        let mut reader = crate::keystore::Keystore::new();
+        reader.generate_keypair().unwrap();
+        let reader_pk = reader.get_public_key().unwrap();
+        let node_signing = SigningKey::from_bytes(&[0x5Au8; 32]);
+        let node_pk = node_signing.verifying_key().to_bytes();
+        let scanner = Arc::new(
+            crate::scanner::BoxScanner::with_classifier(
+                node_signing,
+                reader,
+                Box::new(crate::scanner::WordlistClassifier),
+            )
+            .unwrap(),
+        );
+        let primary = empty_state()
+            .with_node_identity("box.local".to_string(), 8000, 9000, Some(node_pk))
+            .with_tls_cert_sha256(Some("aabbcc".to_string()))
+            .with_reader_pubkey(Some(reader_pk));
+        seed_founder(&primary, &fa, &recovery_pk, now);
+        let router = DatasetRouter::new(primary).with_dataset_policy(DatasetBuildPolicy {
+            classifier_enabled: true,
+            light_datasets: Vec::new(),
+            full_datasets: Vec::new(),
+            validator_off_datasets: vec!["hood-off".to_string()],
+            shared_scanner: Some(scanner.clone()),
+        });
+        let fresh_store = || {
+            let s = Store::open_in_memory().unwrap();
+            s.init_schema().unwrap();
+            Arc::new(Mutex::new(s))
+        };
+        let blobs = std::path::PathBuf::from("/tmp/tw-build-dataset-state-test");
+        // Runtime-created shape (founding founder hint, as
+        // POST /neighborhoods/create passes it): primary-founded
+        // hood is Full with the shared scanner; the listed name is
+        // validator-off; box-global fields come from the primary.
+        let runtime = router.build_dataset_state(
+            "hood-off",
+            fresh_store(),
+            blobs.clone(),
+            true,
+            Some(&hex_encode(&fa.member_pk)),
+        );
+        assert!(runtime.is_neighborhood);
+        assert!(runtime.validator_off, "listed hood name must be validator-off");
+        assert!(!runtime.dataset_light, "primary-founded hood stays Full");
+        assert!(
+            runtime.scanner.as_ref().is_some_and(|s| Arc::ptr_eq(s, &scanner)),
+            "Full hood carries the shared scanner"
+        );
+        assert_eq!(runtime.node_address, "box.local");
+        assert_eq!(runtime.node_api_port, 8000);
+        assert_eq!(runtime.node_gossip_port, 9000);
+        assert_eq!(runtime.node_pubkey, Some(node_pk));
+        assert_eq!(runtime.reader_pubkey, Some(reader_pk));
+        assert_eq!(runtime.tls_cert_sha256.as_deref(), Some("aabbcc"));
+        assert!(runtime.hood_homes.hosts_household(&fa.member_pk));
+        // Foreign-founded hood (join hint): LIGHT, no scanner.
+        let foreign = router.build_dataset_state(
+            "hood-foreign",
+            fresh_store(),
+            blobs.clone(),
+            true,
+            Some(&hex_encode(&hb.member_pk)),
+        );
+        assert!(foreign.dataset_light, "foreign-founded hood runs LIGHT");
+        assert!(foreign.scanner.is_none(), "LIGHT hood carries no scanner");
+        assert!(!foreign.validator_off, "unlisted hood name stays validator-ON");
+        // Non-neighborhood datasets are never opted out, even when
+        // the name is listed.
+        let home = router.build_dataset_state(
+            "hood-off",
+            fresh_store(),
+            blobs.clone(),
+            false,
+            Some(&hex_encode(&fa.member_pk)),
+        );
+        assert!(!home.validator_off);
+        // Startup-restored shape (no hint; founder derived from the
+        // persisted clan_config) derives the identical posture for
+        // the identical founding founder.
+        let restored_store = fresh_store();
+        let restored_seed = ApiState::new(
+            restored_store.clone(),
+            None,
+            GossipValidationConfig {
+                max_clock_skew_seconds: 300,
+                message_ttl_seconds: 30 * 24 * 60 * 60,
+                max_payload_bytes: 1024 * 1024,
+            },
+        );
+        multi_hood_seed_clan(&restored_seed, &hb.member_pk, "Birch Clan", now);
+        let restored = router.build_dataset_state("hood-foreign", restored_store, blobs, true, None);
+        assert_eq!(restored.dataset_light, foreign.dataset_light);
+        assert_eq!(restored.scanner.is_none(), foreign.scanner.is_none());
+        assert_eq!(restored.validator_off, foreign.validator_off);
+    }
+
+    #[test]
+    fn runtime_created_hood_honors_validator_off_and_light_posture() {
+        let now = now_epoch();
+        let (router, fa, _ma, hb, _mb) = multi_hood_router();
+        let derived = crate::derive_neighborhood_dataset_name(&fa.member_pk, "Birch Clan", now + 100);
+        let router = router.with_dataset_policy(DatasetBuildPolicy {
+            classifier_enabled: true,
+            light_datasets: Vec::new(),
+            full_datasets: Vec::new(),
+            validator_off_datasets: vec![derived.clone()],
+            shared_scanner: None,
+        });
+        // Found-create at runtime: the created hood honors the
+        // box validator opt-out for its (derived) name.
+        let resp = multi_hood_found_hood(&router, &fa, "Maple Clan", now);
+        assert_eq!(resp.status, 200, "found structural hood: {}", String::from_utf8_lossy(&resp.body));
+        let resp = multi_hood_create(&router, &fa, "Birch Clan", now + 100);
+        assert_eq!(resp.status, 200, "create: {}", String::from_utf8_lossy(&resp.body));
+        let held = router.dataset_state(&derived).unwrap();
+        assert!(held.is_neighborhood);
+        assert!(held.validator_off, "runtime hood must honor validator opt-out");
+        assert!(!held.dataset_light, "primary-founded hood stays Full");
+        let resp = multi_hood_clan(&router, &derived, &fa);
+        assert_eq!(resp.status, 403, "validator-off hood refuses: {}", String::from_utf8_lossy(&resp.body));
+        // Join-create at runtime for a foreign neighborhood: LIGHT
+        // by the same neighborhood-default rule startup applies.
+        let body = multi_hood_join_body("Cedar Clan", "hood-joinlight", &hb, &hex_encode(&hb.member_pk));
+        let resp = multi_hood_join(&router, &fa, &body);
+        assert_eq!(resp.status, 200, "join: {}", String::from_utf8_lossy(&resp.body));
+        let joined = router.dataset_state("hood-joinlight").unwrap();
+        assert!(joined.dataset_light, "foreign joined hood runs LIGHT at runtime creation");
+        assert!(!joined.validator_off);
     }
 
     fn router_datasets_listing_null_founder_and_light_posture() {
