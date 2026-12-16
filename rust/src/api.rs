@@ -4506,7 +4506,7 @@ fn handle_gossip_message(state: &ApiState, request: &Request) -> Response {
         match store.message_store_has_seen(&digest) {
             Ok(true) => return Response::json(200, "{\"status\":\"duplicate\"}"),
             Ok(false) => {}
-            Err(_) => {}
+            Err(_) => return Response::json_error(500, "Internal error"),
         }
         if store.message_store_save(&msg, expires_at).is_err() {
             return Response::json_error(500, "Storage failed");
@@ -7580,7 +7580,7 @@ fn handle_revoke_device(state: &ApiState, request: &Request) -> Response {
         }
         match store.device_is_trusted(&founder_member, &founder_device, now) {
             Ok(true) => {}
-            _ => {
+            Ok(false) => {
                 devices_reject(
                     "revoke",
                     &format!(
@@ -7590,6 +7590,10 @@ fn handle_revoke_device(state: &ApiState, request: &Request) -> Response {
                     ),
                 );
                 return Response::json_error(403, "Founder device not trusted");
+            }
+            Err(e) => {
+                devices_reject("revoke", &format!("store error checking founder device: {e}"));
+                return Response::json_error(500, "Store error");
             }
         }
         if timestamp > now.saturating_add(REQUEST_FUTURE_SKEW)
@@ -31188,6 +31192,89 @@ mod tests {
         let resp = founder_revoke(&founder, &child.member_pk, &child.device_pk, now_epoch());
         assert_eq!(resp.status, 500, "role-read failure revoke: {}", b1_body(&resp));
         assert!(b1_body(&resp).contains("Store error"));
+        let store = state.store.lock().unwrap();
+        assert!(store
+            .device_is_trusted(&child.member_pk, &child.device_pk, now_epoch())
+            .unwrap());
+    }
+
+    #[test]
+    fn b1_device_revoke_device_trust_read_failure_is_store_error_not_denial() {
+        let state = empty_state();
+        let founder = group_test_member(&state, "Founder");
+        let child = group_test_member(&state, "Child");
+        {
+            let store = state.store.lock().unwrap();
+            store
+                .member_role_set(&founder.member_pk, crate::store::HouseholdMemberRole::Founder, None, now_epoch())
+                .unwrap();
+        }
+        let founder_revoke = |signer: &GroupTestMember,
+                              member: &[u8; PUBKEY_SIZE],
+                              device: &[u8; PUBKEY_SIZE],
+                              founder_device: &[u8; PUBKEY_SIZE],
+                              ts: u64|
+         -> Response {
+            let digest = crate::identity::device_revocation_digest(member, device, ts, "");
+            let sig = device_signing(signer).sign(&digest).to_bytes();
+            let mut req = bare_request("POST", "/devices/revoke");
+            req.body = json!({
+                "member_pubkey": hex_encode(member),
+                "device_pubkey": hex_encode(device),
+                "reason": "",
+                "founder_member_pubkey": hex_encode(&signer.member_pk),
+                "founder_device_pubkey": hex_encode(founder_device),
+                "timestamp": ts,
+                "signature": hex_encode(&sig),
+            })
+            .to_string()
+            .into_bytes();
+            handle_request(&state, &req)
+        };
+        // Genuine: a founder member presenting an unenrolled
+        // (hence untrusted) founder device is refused 403
+        // "Founder device not trusted" on the healthy store.
+        // This gate reads `devices`, distinctly from the role
+        // gates above it (which read `users`).
+        let untrusted_device = [0xEEu8; PUBKEY_SIZE];
+        let resp = founder_revoke(
+            &founder,
+            &child.member_pk,
+            &child.device_pk,
+            &untrusted_device,
+            now_epoch(),
+        );
+        assert_eq!(resp.status, 403, "untrusted founder device: {}", b1_body(&resp));
+        assert!(b1_body(&resp).contains("Founder device not trusted"));
+        // Storage failure checking device trust: the signed
+        // founder revoke of a non-founder target is 500
+        // "Store error", never the 403 above, and nothing is
+        // revoked. The table is hidden behind a view (the
+        // carry-test pattern) and restored afterwards so the
+        // still-trusted outcome is directly observable.
+        {
+            let store = state.store.lock().unwrap();
+            store
+                .connection()
+                .execute_batch("ALTER TABLE devices RENAME TO devices_b1_hidden; CREATE VIEW devices AS SELECT 1 AS x;")
+                .unwrap();
+        }
+        let resp = founder_revoke(
+            &founder,
+            &child.member_pk,
+            &child.device_pk,
+            &founder.device_pk,
+            now_epoch(),
+        );
+        assert_eq!(resp.status, 500, "device-trust-read failure revoke: {}", b1_body(&resp));
+        assert!(b1_body(&resp).contains("Store error"));
+        {
+            let store = state.store.lock().unwrap();
+            store
+                .connection()
+                .execute_batch("DROP VIEW devices; ALTER TABLE devices_b1_hidden RENAME TO devices;")
+                .unwrap();
+        }
         let store = state.store.lock().unwrap();
         assert!(store
             .device_is_trusted(&child.member_pk, &child.device_pk, now_epoch())
