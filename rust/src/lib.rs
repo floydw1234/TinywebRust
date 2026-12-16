@@ -744,6 +744,46 @@ pub fn persist_created_neighborhood_dataset(
     Ok(())
 }
 
+/// Remove one created neighborhood dataset from the manifest.
+/// Missing manifest / absent name is a no-op success.
+pub fn remove_created_neighborhood_dataset(
+    path: &std::path::Path,
+    name: &str,
+) -> std::io::Result<()> {
+    let name = name.trim().to_ascii_lowercase();
+    let names: Vec<String> = load_created_neighborhood_datasets(path)
+        .into_iter()
+        .filter(|n| n != &name)
+        .collect();
+    save_created_neighborhood_datasets(path, &names)
+}
+
+/// Move a neighborhood dataset directory aside, recoverably:
+/// `root/<name>` becomes `root/<name>.retired-<retired_at>` (with a
+/// numeric suffix on collision). Never deletes. The retired name
+/// contains a dot, so it fails `dataset_name_valid` /
+/// `is_neighborhood_dataset_name` and a restart scan cannot revive
+/// it. Returns the retired path, or `None` when there was no
+/// directory to move (in-memory dataset).
+pub fn retire_neighborhood_dataset_dir(
+    root: &std::path::Path,
+    name: &str,
+    retired_at: u64,
+) -> Option<std::path::PathBuf> {
+    let src = root.join(name);
+    if !src.is_dir() {
+        return None;
+    }
+    let mut dest = root.join(format!("{name}.retired-{retired_at}"));
+    let mut n = 1u32;
+    while dest.exists() {
+        dest = root.join(format!("{name}.retired-{retired_at}-{n}"));
+        n += 1;
+    }
+    std::fs::rename(&src, &dest).ok()?;
+    Some(dest)
+}
+
 /// Scan a datasets root (`state/datasets/`) for neighborhood
 /// dataset directories, as restart recovery alongside the manifest.
 pub fn discover_neighborhood_dataset_dirs(root: &std::path::Path) -> Vec<String> {

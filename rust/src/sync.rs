@@ -1348,10 +1348,34 @@ fn maybe_stop_hood_replication_for_local_household(
         return;
     };
     drop(home_guard);
+    // Hood-removal purge: a tombstone for this box's own household
+    // (removed or withdrawn), or for the founding household (the
+    // founder-side dissolve, which retires it for everyone), stops
+    // replication here. Serving stops when the router retires the
+    // dataset copy on its next request (see api::DatasetRouter).
+    let founder_dissolved = hood
+        .clan_config_raw_get()
+        .ok()
+        .flatten()
+        .and_then(|raw| {
+            let v: serde_json::Value = serde_json::from_str(&raw).ok()?;
+            v.get("neighborhood_founder_pubkey")
+                .and_then(|x| x.as_str())
+                .and_then(hex_decode_32)
+        })
+        .and_then(|founder| {
+            hood.neighborhood_member_get(&founder).ok().flatten()
+        })
+        .map(|row| row.status == "removed" || row.status == "withdrawn")
+        .unwrap_or(false);
+    if founder_dissolved {
+        let _ = hood.neighborhood_drop_mesh_peers();
+        return;
+    }
     let Ok(Some(row)) = hood.neighborhood_member_get(&household_founder) else {
         return;
     };
-    if row.status == "removed" {
+    if row.status == "removed" || row.status == "withdrawn" {
         let _ = hood.neighborhood_drop_mesh_peers();
     }
 }
