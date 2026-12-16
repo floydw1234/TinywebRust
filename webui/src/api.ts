@@ -1306,6 +1306,7 @@ export interface TvStateRow {
   item_id: string // hex, 16 bytes; '' when off
   status: string // 'playing' | 'paused' | 'off'
   position_seconds: number
+  playback_rate: number
   stamped_at: number
   remote_member_pubkey: string // hex; '' when never on
   remote_device_pubkey: string // hex; '' when never on

@@ -304,6 +304,7 @@ const PROTO_DEFINITION = `
     bytes actor_member_pubkey = 9;
     bytes actor_device_pubkey = 10;
     bytes signature = 11;
+    double playback_rate = 12;
   }
 
   message CouchSeat {
@@ -1182,6 +1183,7 @@ export interface TvStateData {
   actorMemberPubkey: Uint8Array
   actorDevicePubkey: Uint8Array
   signature: Uint8Array
+  playbackRate?: number
 }
 
 export function serializeTvState(s: TvStateData): Uint8Array {
@@ -1198,6 +1200,7 @@ export function serializeTvState(s: TvStateData): Uint8Array {
     actor_member_pubkey: s.actorMemberPubkey,
     actor_device_pubkey: s.actorDevicePubkey,
     signature: s.signature,
+    playback_rate: s.playbackRate ?? 0,
   }
   const err = t.TvState.verify(proto)
   if (err) throw new Error(`Invalid TvState: ${err}`)

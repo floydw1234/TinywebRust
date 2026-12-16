@@ -661,7 +661,7 @@ message CallSignal {
 // The record is the payload of a CONTENT_TV_STATE (169)
 // envelope, carried in the clear (signed but NOT encrypted —
 // the events/reactions/locations precedent). The signature
-// covers a domain-separated digest ("TWTV") of fields 1-10
+// covers a domain-separated digest ("TWTV") of fields 1-10 and 12
 // (see rust/src/tv.rs tv_state_digest) and is made by the
 // acting member's device key (field 10). The remote pair
 // (fields 5-6) is who currently holds the remote; the actor
@@ -683,6 +683,7 @@ message TvState {
   bytes actor_member_pubkey = 9;   // 32 bytes: member issuing this version
   bytes actor_device_pubkey = 10;  // 32 bytes: that member's device (signer)
   bytes signature = 11;            // 64 bytes Ed25519, by the actor device key
+  double playback_rate = 12;       // Speed multiplier while playing; default 1.0 (0/absent = 1.0 on wire)
 }
 
 // Watch Together couch seat: a member sits down / leaves
