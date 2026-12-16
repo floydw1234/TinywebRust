@@ -11107,9 +11107,10 @@ fn neighborhood_remove_common(
         founding_reject("remove/withdraw neighborhood founder mismatch");
         return Response::json_error(400, "neighborhood_founder_pubkey does not match the member row");
     }
-    if row.status == "removed" || row.status == "withdrawn" {
-        return Response::json(200, neighborhood_member_json(&row).to_string());
-    }
+    // No already-tombstoned fast path: every call is
+    // signature-verified first, then routed through the store
+    // gate, whose idempotent arm completes any leftover
+    // roster/visit/hood-user cleanup on a duplicate remove.
     let verified = if withdrawn {
         crate::identity::verify_neighborhood_withdraw(&neighborhood_founder, &household_founder, removed_at, signature)
     } else {
@@ -11120,16 +11121,12 @@ fn neighborhood_remove_common(
         return Response::json_error(401, "Invalid signature");
     }
     let status = if withdrawn { "withdrawn" } else { "removed" };
-    match store.neighborhood_household_remove_safe(
-        &household_founder,
-        status,
-        removed_at,
-        signature,
-    ) {
-        Ok(report) => {
-            if !report.member_tombstoned {
-                return Response::json_error(409, "Household membership is not live");
-            }
+    let mut tomb = row.clone();
+    tomb.status = status.to_string();
+    tomb.removed_at = Some(removed_at);
+    tomb.removed_signature = signature.to_vec();
+    match store.neighborhood_household_remove_safe(&tomb) {
+        Ok(_report) => {
             // Removal drops the family's roster copy here too, so
             // it stops being advertised to peer boxes; peers drop
             // their copies when the tombstone replicates.
@@ -11156,14 +11153,16 @@ fn neighborhood_remove_common(
                 state.mark_retired();
             }
             // Unpair the removed household's box on founder-initiated
-            // removal only (withdrawal may be followed by rejoin).
+            // removal only (withdrawal may be followed by rejoin),
+            // through the store's single per-peer drop owner;
+            // failures surface as 500, never swallowed.
             if !withdrawn {
                 if let Some(peer_key) = peer_node_pubkey {
-                    let _ = store.node_trust_remove(&peer_key);
-                    if let Ok(peers) = store.gossip_peers_fetch_all() {
-                        for peer in peers.iter().filter(|p| p.node_pubkey == peer_key) {
-                            let _ = store.gossip_peers_remove(&peer.hostname);
-                        }
+                    if let Err(e) = store.neighborhood_drop_mesh_peer(&peer_key) {
+                        eprintln!(
+                            "api neighborhood remove: peer unpair failed: {e}"
+                        );
+                        return Response::json_error(500, "Internal error");
                     }
                 }
             }
@@ -11172,13 +11171,18 @@ fn neighborhood_remove_common(
                 _ => Response::json_error(500, "Internal error"),
             }
         }
-        Err(e) => {
-            let msg = e.to_string();
-            if msg.contains("not live") || msg.contains("no member household") {
-                return Response::json_error(409, "Household membership is not live");
-            }
-            Response::json_error(500, "Internal error")
+        // Typed store errors only — never match message text:
+        // precedence/not-live refusals are conflicts, malformed
+        // end requests are client errors, the rest are 500s.
+        Err(crate::store::Error::NeighborhoodStaleTombstone)
+        | Err(crate::store::Error::NeighborhoodHouseholdNotLive) => {
+            Response::json_error(409, "Household membership is not live")
         }
+        Err(crate::store::Error::NeighborhoodInvalidEndStatus)
+        | Err(crate::store::Error::InvalidArgument(_)) => {
+            Response::json_error(400, "Invalid neighborhood membership end")
+        }
+        Err(_) => Response::json_error(500, "Internal error"),
     }
 }
 
@@ -18103,7 +18107,10 @@ mod tests {
         assert_eq!(s, 200);
         {
             let store = hood.store.lock().unwrap();
-            store.neighborhood_member_remove(&sc.host_founder.member_pk, "removed", now_epoch(), &[]).unwrap();
+            let mut tomb = store.neighborhood_member_get(&sc.host_founder.member_pk).unwrap().unwrap();
+            tomb.status = "removed".to_string();
+            tomb.removed_at = Some(now_epoch());
+            store.neighborhood_household_remove_safe(&tomb).unwrap();
             let visit = store.neighborhood_guest_visit_get(&kid_visit).unwrap().unwrap();
             assert_eq!(visit.status, "closed_membership");
             assert!(!store.hood_guest_authorized(&sc.guest.member_pk, now_epoch()));
@@ -19041,6 +19048,56 @@ mod tests {
     }
 
     #[test]
+    fn hood_remove_duplicate_is_verified_and_gated() {
+        use ed25519_dalek::Signer as _;
+        let now = now_epoch();
+        let (router_a, _router_b, fa, _ma, hb, mb, hood_a, _hood_b) = purge_found_and_join(now);
+        let remove_at = now + 60;
+        let sig = fa.member.sign(&crate::identity::neighborhood_remove_digest(&fa.member_pk, &hb.member_pk, remove_at)).to_bytes();
+        let remove_body = |signature: &[u8]| {
+            json!({"neighborhood_founder_pubkey": hex_encode(&fa.member_pk), "household_founder_pubkey": hex_encode(&hb.member_pk), "removed_at": remove_at, "signature": hex_encode(signature)}).to_string()
+        };
+        let mut req = bare_request("POST", "/neighborhood/remove");
+        req.body = remove_body(&sig).into_bytes();
+        let resp = router_a.handle(&prefixed(req, "/d/hood"));
+        assert_eq!(resp.status, 200, "remove: {}", String::from_utf8_lossy(&resp.body));
+        // Leftover roster copy (e.g. from a partial/pre-upgrade
+        // tombstone) that the first removal did not clean.
+        {
+            let store = hood_a.lock().unwrap();
+            store
+                .neighborhood_family_roster_set(&crate::store::NeighborhoodFamilyRoster {
+                    household_founder_pubkey: hb.member_pk,
+                    member_pubkeys: vec![hb.member_pk, mb.member_pk],
+                    updated_at: now + 61,
+                    signature: Vec::new(),
+                })
+                .unwrap();
+        }
+        // A forged duplicate is refused at signature verification
+        // (401), before the gate: no cleanup on unverified calls.
+        let mut req = bare_request("POST", "/neighborhood/remove");
+        req.body = remove_body(&[0u8; 64]).into_bytes();
+        let resp = router_a.handle(&prefixed(req, "/d/hood"));
+        assert_eq!(resp.status, 401, "forged duplicate remove: {}", String::from_utf8_lossy(&resp.body));
+        {
+            let store = hood_a.lock().unwrap();
+            assert!(store.neighborhood_family_roster_get(&hb.member_pk).unwrap().is_some());
+        }
+        // A verified duplicate routes through the gate and
+        // completes the leftover cleanup, returning 200.
+        let mut req = bare_request("POST", "/neighborhood/remove");
+        req.body = remove_body(&sig).into_bytes();
+        let resp = router_a.handle(&prefixed(req, "/d/hood"));
+        assert_eq!(resp.status, 200, "duplicate remove: {}", String::from_utf8_lossy(&resp.body));
+        assert_eq!(serde_json::from_slice::<serde_json::Value>(&resp.body).unwrap()["status"], "removed");
+        {
+            let store = hood_a.lock().unwrap();
+            assert!(store.neighborhood_family_roster_get(&hb.member_pk).unwrap().is_none());
+        }
+    }
+
+    #[test]
     fn hood_purge_withdraw_on_own_box_retires_local_copy() {
         use ed25519_dalek::Signer as _;
         let now = now_epoch();
@@ -19874,9 +19931,11 @@ mod tests {
         let poll = handle_request(&hood_b, &signed_request(&fa2.member, &fa2.member_pk, "GET", "/lobby/presence", "room=game-room", now));
         assert_eq!(poll.status, 200, "B poll before tombstone: {}", String::from_utf8_lossy(&poll.body));
         // Tombstone replication effect, mirroring
-        // `apply_peer_roster_snapshot_verified` in sync.rs: the
-        // removed member row merges first, then the roster copy is
-        // deleted, so the founder stops passing hood auth.
+        // `apply_peer_roster_snapshot_verified` in sync.rs: sync
+        // routes tombstone rows through the single removal gate
+        // (merge delegates to it), which lands the tombstone and
+        // deletes the roster copy, so the founder stops passing
+        // hood auth.
         {
             let dst = hood_b.store.lock().unwrap();
             dst.neighborhood_member_merge(&crate::store::NeighborhoodMember {
@@ -19894,7 +19953,7 @@ mod tests {
             let tombstoned = dst.neighborhood_member_get(&fa.member_pk).unwrap()
                 .map(|row| row.status == "removed" || row.status == "withdrawn").unwrap_or(false);
             assert!(tombstoned);
-            assert!(dst.neighborhood_family_roster_delete(&fa.member_pk).unwrap());
+            // The gate's cleanup already deleted the roster copy.
             assert_eq!(dst.neighborhood_family_rosters_list().unwrap().len(), 0);
             assert!(!hood_replicated_founder_authorized(&dst, &fa.member_pk));
             assert_eq!(dst.hood_member_role(&fa.member_pk), None);

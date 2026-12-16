@@ -73,6 +73,16 @@ pub enum Error {
     /// More than 32 distinct permission groups for one role
     /// (`permissions.c` caps `PermissionGroup groups[32]`).
     TooManyPermissionGroups,
+    /// Neighborhood removal gate called with a status other
+    /// than `removed`/`withdrawn`.
+    NeighborhoodInvalidEndStatus,
+    /// Removal tombstone refused by timestamp precedence: it
+    /// predates the local live row's admission (a stale snapshot
+    /// must not kill a re-admitted household).
+    NeighborhoodStaleTombstone,
+    /// Local member row has a status that is neither live nor
+    /// tombstoned, so the removal gate cannot end it.
+    NeighborhoodHouseholdNotLive,
 }
 
 impl fmt::Display for Error {
@@ -85,6 +95,15 @@ impl fmt::Display for Error {
             }
             Error::TooManyPermissionGroups => {
                 write!(f, "too many permission groups for one role")
+            }
+            Error::NeighborhoodInvalidEndStatus => {
+                write!(f, "invalid neighborhood membership end status")
+            }
+            Error::NeighborhoodStaleTombstone => {
+                write!(f, "stale neighborhood tombstone")
+            }
+            Error::NeighborhoodHouseholdNotLive => {
+                write!(f, "household membership is not live")
             }
         }
     }
@@ -1388,7 +1407,8 @@ pub struct NeighborhoodMember {
 /// this hood dataset (`neighborhood_household_remove_safe`).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct NeighborhoodHouseholdRemovalReport {
-    /// A live (`pending`/`active`) row was tombstoned in this call.
+    /// This call landed the tombstone: the row was live
+    /// (`pending`/`active`) or absent before the call.
     pub member_tombstoned: bool,
     pub roster_deleted: bool,
     pub visits_closed: usize,
@@ -4368,27 +4388,27 @@ impl Store {
         Ok(changed > 0)
     }
 
-    /// Merge one replicated member row: a tombstone
-    /// (`removed`/`withdrawn`) at or after the local row's
-    /// timestamps wins; otherwise active beats pending and the
-    /// newest admission wins. Used by roster sync.
+    /// Merge one replicated member row. Live rows: active
+    /// beats pending and the newest admission wins, and a stale
+    /// live row never resurrects a tombstone. Tombstone rows
+    /// (`removed`/`withdrawn`) are never written here: they
+    /// delegate to [`Self::neighborhood_household_remove_safe`],
+    /// the single owner of the tombstone write, its timestamp
+    /// precedence, and the cleanup around it. Used by roster
+    /// sync. A precedence refusal is a normal merge outcome
+    /// (`Ok`), matching this function's historical contract.
     pub fn neighborhood_member_merge(&self, m: &NeighborhoodMember) -> Result<()> {
         self.neighborhood_members_init()?;
+        if m.status == "removed" || m.status == "withdrawn" {
+            return match self.neighborhood_household_remove_safe(m) {
+                Ok(_) => Ok(()),
+                Err(Error::NeighborhoodStaleTombstone) => Ok(()),
+                Err(e) => Err(e),
+            };
+        }
         if let Some(local) = self.neighborhood_member_get(&m.household_founder_pubkey)? {
-            let incoming_tombstone = m.status == "removed" || m.status == "withdrawn";
             let local_tombstone = local.status == "removed" || local.status == "withdrawn";
-            if incoming_tombstone {
-                let incoming_at = m.removed_at.unwrap_or(0);
-                let local_at = local
-                    .removed_at
-                    .unwrap_or(local.accepted_at.unwrap_or(local.admitted_at));
-                if local_tombstone && incoming_at < local_at {
-                    return Ok(());
-                }
-                if !local_tombstone && incoming_at < local.admitted_at {
-                    return Ok(());
-                }
-            } else if local_tombstone {
+            if local_tombstone {
                 // A stale non-tombstone never resurrects a removed
                 // household; compare against the incoming row's
                 // buy-in time (accept when present, else admit).
@@ -4413,46 +4433,75 @@ impl Store {
     }
 
     /// Single gate for ending one member household on this hood
-    /// copy. `household_id` is the hood household id (household
-    /// founder member pubkey). Tombstones when still live, then
-    /// drops roster, closes visits, and deletes legacy hood
-    /// `users` rows for that household (DELETE only — never
-    /// in-place role/`membership_kind` mutation). Idempotent
-    /// cleanup when the row is already tombstoned. Surfaces store
-    /// errors; callers must verify signatures before invoking.
+    /// copy, and the only writer of tombstone
+    /// (`removed`/`withdrawn`) member rows. `member` is the
+    /// tombstone row to land: the hood household id is
+    /// `member.household_founder_pubkey`, and the admission
+    /// fields travel with it so a tombstone can land on a copy
+    /// that never saw the household live. Callers must verify
+    /// the tombstone signature before invoking (the API handler
+    /// verifies the signed call; roster sync's parser verifies
+    /// replicated rows).
+    ///
+    /// Timestamp precedence (the one tombstone rule, formerly
+    /// duplicated in `neighborhood_member_merge`): against a
+    /// live local row the tombstone wins only at or after the
+    /// local `admitted_at` — an older tombstone is refused with
+    /// [`Error::NeighborhoodStaleTombstone`] and nothing is
+    /// written or cleaned up, so a stale snapshot cannot kill a
+    /// re-admitted household. Against an already-tombstoned
+    /// local row the newer tombstone wins (older keeps the
+    /// local fields); either way cleanup still runs. With no
+    /// local row the tombstone row is inserted as-is.
+    ///
+    /// On the success paths: lands the winning tombstone, then
+    /// drops the family roster, closes guest visits, and
+    /// deletes legacy hood `users` rows for that household
+    /// (DELETE only — never in-place role/`membership_kind`
+    /// mutation). Idempotent when the row is already
+    /// tombstoned. Surfaces store errors; callers match the
+    /// typed [`Error`] variants, never message text.
     pub fn neighborhood_household_remove_safe(
         &self,
-        household_id: &[u8; PUBKEY_SIZE],
-        status: &str,
-        removed_at: u64,
-        removed_signature: &[u8],
+        member: &NeighborhoodMember,
     ) -> Result<NeighborhoodHouseholdRemovalReport> {
-        if status != "removed" && status != "withdrawn" {
-            return Err(invalid("invalid neighborhood membership end status"));
+        if member.status != "removed" && member.status != "withdrawn" {
+            return Err(Error::NeighborhoodInvalidEndStatus);
         }
+        let Some(removed_at) = member.removed_at else {
+            return Err(invalid("neighborhood tombstone missing removed_at"));
+        };
+        let household_id = &member.household_founder_pubkey;
         self.neighborhood_members_init()?;
         let mut report = NeighborhoodHouseholdRemovalReport::default();
+        let write_tombstone = |store: &Self| -> Result<()> {
+            store.conn.execute(
+                "INSERT OR REPLACE INTO neighborhood_members (household_founder_pubkey, household_name, neighborhood_founder_pubkey, status, admitted_at, admit_signature, accepted_at, accept_signature, removed_at, removed_signature) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                params![&member.household_founder_pubkey[..], member.household_name, &member.neighborhood_founder_pubkey[..], member.status, member.admitted_at as i64, &member.admit_signature[..], member.accepted_at.map(|v| v as i64), &member.accept_signature[..], member.removed_at.map(|v| v as i64), &member.removed_signature[..]],
+            )?;
+            Ok(())
+        };
         match self.neighborhood_member_get(household_id)? {
-            None => return Err(invalid("no member household with that hood id")),
+            None => {
+                write_tombstone(self)?;
+                report.member_tombstoned = true;
+            }
             Some(row) if row.status == "pending" || row.status == "active" => {
-                let changed = self.conn.execute(
-                    "UPDATE neighborhood_members SET status=?, removed_at=?, removed_signature=? WHERE household_founder_pubkey=? AND status IN ('pending','active')",
-                    params![
-                        status,
-                        removed_at as i64,
-                        removed_signature,
-                        &household_id[..]
-                    ],
-                )?;
-                if changed == 0 {
-                    return Err(invalid("household membership is not live"));
+                if removed_at < row.admitted_at {
+                    return Err(Error::NeighborhoodStaleTombstone);
                 }
+                write_tombstone(self)?;
                 report.member_tombstoned = true;
             }
             Some(row) if row.status == "removed" || row.status == "withdrawn" => {
-                let _ = row;
+                let local_at = row
+                    .removed_at
+                    .unwrap_or(row.accepted_at.unwrap_or(row.admitted_at));
+                if removed_at >= local_at {
+                    write_tombstone(self)?;
+                }
             }
-            Some(_) => return Err(invalid("household membership is not live")),
+            Some(_) => return Err(Error::NeighborhoodHouseholdNotLive),
         }
         let mut user_pubkeys = vec![*household_id];
         if let Some(roster) = self.neighborhood_family_roster_get(household_id)? {
@@ -4475,27 +4524,6 @@ impl Store {
         Ok(report)
     }
 
-    /// Tombstone a member row (`removed` by the neighborhood
-    /// founder or `withdrawn` by the household founder).
-    /// Returns `false` when no live (pending/active) row exists.
-    /// Prefer [`Self::neighborhood_household_remove_safe`].
-    pub fn neighborhood_member_remove(
-        &self,
-        household_founder: &[u8; PUBKEY_SIZE],
-        status: &str,
-        removed_at: u64,
-        removed_signature: &[u8],
-    ) -> Result<bool> {
-        Ok(self
-            .neighborhood_household_remove_safe(
-                household_founder,
-                status,
-                removed_at,
-                removed_signature,
-            )?
-            .member_tombstoned)
-    }
-
     /// Delete a still-`pending` admission (decline cleanup:
     /// a declined family leaves nothing in the clan).
     /// Returns whether a row was deleted.
@@ -4511,19 +4539,49 @@ impl Store {
         Ok(changed > 0)
     }
 
+    /// Drop one hood mesh peer by node pubkey: its pairing
+    /// trust row plus every gossip row recorded for that key.
+    /// The single per-peer drop owner (whole-mesh drop below
+    /// loops over it; founder-initiated remove unpairs one
+    /// peer through it). Returns rows dropped. Surfaces store
+    /// errors to the caller.
+    pub fn neighborhood_drop_mesh_peer(
+        &self,
+        node_pubkey: &[u8; PUBKEY_SIZE],
+    ) -> Result<usize> {
+        let mut dropped = 0usize;
+        if self.node_trust_remove(node_pubkey)? {
+            dropped += 1;
+        }
+        for peer in self
+            .gossip_peers_fetch_all()?
+            .iter()
+            .filter(|p| p.node_pubkey == *node_pubkey)
+        {
+            if self.gossip_peers_remove(&peer.hostname)? {
+                dropped += 1;
+            }
+        }
+        Ok(dropped)
+    }
+
     /// Drop every hood mesh peer (pairing trust + gossip row).
     /// Used when this box's household is removed/withdrawn from
     /// the neighborhood so replication stops.
     pub fn neighborhood_drop_mesh_peers(&self) -> Result<usize> {
         let peers = self.gossip_peers_fetch_all()?;
         let mut dropped = 0usize;
-        for peer in peers {
+        for peer in &peers {
             if peer.node_pubkey.iter().any(|b| *b != 0) {
-                if self.node_trust_remove(&peer.node_pubkey)? {
-                    dropped += 1;
-                }
+                dropped += self.neighborhood_drop_mesh_peer(&peer.node_pubkey)?;
             }
-            if self.gossip_peers_remove(&peer.hostname)? {
+        }
+        // Legacy gossip rows with no trusted key are keyed by
+        // hostname only; drop those by hostname here.
+        for peer in &peers {
+            if peer.node_pubkey.iter().all(|b| *b == 0)
+                && self.gossip_peers_remove(&peer.hostname)?
+            {
                 dropped += 1;
             }
         }
@@ -15505,9 +15563,10 @@ mod tests {
                 signature: Vec::new(),
             })
             .unwrap();
-        let report = store
-            .neighborhood_household_remove_safe(&founder, "removed", 200, &[])
-            .unwrap();
+        let mut tomb = store.neighborhood_member_get(&founder).unwrap().unwrap();
+        tomb.status = "removed".to_string();
+        tomb.removed_at = Some(200);
+        let report = store.neighborhood_household_remove_safe(&tomb).unwrap();
         assert!(report.member_tombstoned);
         assert!(report.roster_deleted);
         assert_eq!(report.hood_users_deleted, 1);
@@ -15515,11 +15574,84 @@ mod tests {
         let row = store.neighborhood_member_get(&founder).unwrap().unwrap();
         assert_eq!(row.status, "removed");
         assert!(store.neighborhood_family_roster_get(&founder).unwrap().is_none());
-        let again = store
-            .neighborhood_household_remove_safe(&founder, "removed", 200, &[])
-            .unwrap();
+        let again = store.neighborhood_household_remove_safe(&tomb).unwrap();
         assert!(!again.member_tombstoned);
         assert!(!again.roster_deleted);
+    }
+
+    #[test]
+    fn neighborhood_household_remove_safe_refuses_stale_tombstone_after_readmission() {
+        let store = test_store();
+        let founder: [u8; 32] = [0xF3; 32];
+        let member: [u8; 32] = [0xF4; 32];
+        store
+            .user_register_with_role(&member, "Kid", HouseholdMemberRole::User)
+            .unwrap();
+        store
+            .neighborhood_member_admit(&founder, "Family C", &founder, 100, &[])
+            .unwrap();
+        store.neighborhood_member_accept(&founder, 101, &[]).unwrap();
+        store
+            .neighborhood_family_roster_set(&NeighborhoodFamilyRoster {
+                household_founder_pubkey: founder,
+                member_pubkeys: vec![founder, member],
+                updated_at: 102,
+                signature: Vec::new(),
+            })
+            .unwrap();
+        let mut tomb = store.neighborhood_member_get(&founder).unwrap().unwrap();
+        tomb.status = "removed".to_string();
+        tomb.removed_at = Some(200);
+        assert!(store
+            .neighborhood_household_remove_safe(&tomb)
+            .unwrap()
+            .member_tombstoned);
+        assert!(!store.user_exists(&member));
+        // Re-admission: a fresh pending row (admitted_at reset),
+        // roster and hood user re-established.
+        store
+            .neighborhood_member_admit(&founder, "Family C", &founder, 300, &[])
+            .unwrap();
+        store
+            .user_register_with_role(&member, "Kid", HouseholdMemberRole::User)
+            .unwrap();
+        store
+            .neighborhood_family_roster_set(&NeighborhoodFamilyRoster {
+                household_founder_pubkey: founder,
+                member_pubkeys: vec![founder, member],
+                updated_at: 301,
+                signature: Vec::new(),
+            })
+            .unwrap();
+        // The pre-readmission tombstone (removed_at 200 < 300) is
+        // stale: typed refusal, and nothing written or cleaned.
+        let err = store.neighborhood_household_remove_safe(&tomb).unwrap_err();
+        assert!(
+            matches!(err, Error::NeighborhoodStaleTombstone),
+            "stale tombstone must be the typed error, got {err:?}"
+        );
+        let row = store.neighborhood_member_get(&founder).unwrap().unwrap();
+        assert_eq!(row.status, "pending");
+        assert_eq!(row.admitted_at, 300);
+        assert!(store.neighborhood_family_roster_get(&founder).unwrap().is_some());
+        assert!(store.user_exists(&member));
+        // A fresh tombstone at/after the new admission lands and
+        // cleans up, and a non-tombstone status is the typed
+        // invalid-end-status error (no message-text contract).
+        let mut fresh = store.neighborhood_member_get(&founder).unwrap().unwrap();
+        fresh.status = "removed".to_string();
+        fresh.removed_at = Some(400);
+        let report = store.neighborhood_household_remove_safe(&fresh).unwrap();
+        assert!(report.member_tombstoned);
+        assert!(report.roster_deleted);
+        assert!(!store.user_exists(&member));
+        let mut bad = fresh.clone();
+        bad.status = "active".to_string();
+        let err = store.neighborhood_household_remove_safe(&bad).unwrap_err();
+        assert!(
+            matches!(err, Error::NeighborhoodInvalidEndStatus),
+            "invalid end status must be the typed error, got {err:?}"
+        );
     }
 
     #[test]

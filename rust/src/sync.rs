@@ -1500,6 +1500,13 @@ fn apply_peer_roster_snapshot_verified(
         snapshot.get("neighborhood_members").unwrap_or(&serde_json::Value::Null),
     );
     for member in &parsed_members {
+        // Tombstones are owned solely by the removal gate
+        // below (single tombstone writer, timestamp precedence
+        // inside it); merging one here would also run its
+        // cleanup before the roster merge underneath it.
+        if member.status == "removed" || member.status == "withdrawn" {
+            continue;
+        }
         store
             .neighborhood_member_merge(member)
             .map_err(|e| format!("roster merge store error: {e:?}"))?;
@@ -1516,21 +1523,25 @@ fn apply_peer_roster_snapshot_verified(
             .neighborhood_family_roster_merge_replicated(&roster)
             .map_err(|e| format!("roster merge store error: {e:?}"))?;
     }
-    // A tombstoned household: safe removal cleanup (roster, legacy
-    // hood users, visits) via the single store gate.
+    // A tombstoned household: the single store gate owns the
+    // tombstone write, its timestamp precedence, and the
+    // cleanup (roster, legacy hood users, visits). A stale
+    // tombstone refused by precedence (typed store error) is a
+    // normal replication outcome — the local live row was
+    // re-admitted after it — not an apply failure; every other
+    // store error aborts the apply.
     for member in &parsed_members {
         if member.status == "removed" || member.status == "withdrawn" {
-            let Some(removed_at) = member.removed_at else {
-                continue;
-            };
-            store
-                .neighborhood_household_remove_safe(
-                    &member.household_founder_pubkey,
-                    &member.status,
-                    removed_at,
-                    &member.removed_signature,
-                )
-                .map_err(|e| format!("roster merge store error: {e:?}"))?;
+            match store.neighborhood_household_remove_safe(member) {
+                Ok(_) => {}
+                Err(crate::store::Error::NeighborhoodStaleTombstone) => {
+                    eprintln!(
+                        "sync roster: stale tombstone for {} refused by precedence (local row re-admitted after it)",
+                        hex_encode(&member.household_founder_pubkey)
+                    );
+                }
+                Err(e) => return Err(format!("roster merge store error: {e:?}")),
+            }
         }
     }
     // Clan-config (founding flow): first verified founding wins;
@@ -3723,9 +3734,11 @@ mod tests {
             .sign(&crate::identity::neighborhood_remove_digest(&nf_pk, &hf_pk, now + 10))
             .to_bytes()
             .to_vec();
-        let removed = source
-            .neighborhood_household_remove_safe(&hf_pk, "removed", now + 10, &remove_sig)
-            .unwrap();
+        let mut tomb = source.neighborhood_member_get(&hf_pk).unwrap().unwrap();
+        tomb.status = "removed".to_string();
+        tomb.removed_at = Some(now + 10);
+        tomb.removed_signature = remove_sig.clone();
+        let removed = source.neighborhood_household_remove_safe(&tomb).unwrap();
         assert!(removed.member_tombstoned);
         assert!(removed.roster_deleted);
         let snapshot3 = roster_snapshot_response_json(&source, &node_pk, &node, now + 10).unwrap();
@@ -3823,7 +3836,14 @@ mod tests {
             .sign(&crate::identity::neighborhood_remove_digest(&nf_pk, &hf_pk, now + 10))
             .to_bytes()
             .to_vec();
-        assert!(source.neighborhood_member_remove(&hf_pk, "removed", now + 10, &remove_sig).unwrap());
+        let mut tomb = source.neighborhood_member_get(&hf_pk).unwrap().unwrap();
+        tomb.status = "removed".to_string();
+        tomb.removed_at = Some(now + 10);
+        tomb.removed_signature = remove_sig.clone();
+        assert!(source
+            .neighborhood_household_remove_safe(&tomb)
+            .unwrap()
+            .member_tombstoned);
         let snapshot2 = roster_snapshot_response_json(&source, &node_pk, &node, now + 10).unwrap();
         apply_peer_roster_snapshot(&peer, &snapshot2).unwrap();
         let rows = peer.neighborhood_members_list().unwrap();
@@ -3848,6 +3868,64 @@ mod tests {
         wire_paired_peer(&peer3, "box-a", &node_pk);
         apply_peer_roster_snapshot(&peer3, &forged_snapshot).unwrap();
         assert!(peer3.clan_config_raw_get().unwrap().is_none());
+    }
+
+    #[test]
+    fn roster_snapshot_stale_tombstone_does_not_kill_readmitted_household() {
+        use ed25519_dalek::Signer as _;
+        let node = SigningKey::from_bytes(&[0xAF; 32]);
+        let node_pk = node.verifying_key().to_bytes();
+        let nf = SigningKey::from_bytes(&[0x61; 32]);
+        let nf_pk = nf.verifying_key().to_bytes();
+        let hf = SigningKey::from_bytes(&[0x71; 32]);
+        let hf_pk = hf.verifying_key().to_bytes();
+        let m1 = SigningKey::from_bytes(&[0x72; 32]);
+        let m1_pk = m1.verifying_key().to_bytes();
+        let base = now_unix();
+        // Source: admitted, accepted, then removed at base+10.
+        let source = test_store();
+        let admit_sig = nf.sign(&crate::identity::neighborhood_admit_digest(&nf_pk, &hf_pk, "Household A", base)).to_bytes().to_vec();
+        let accept_sig = hf.sign(&crate::identity::neighborhood_accept_digest(&nf_pk, &hf_pk, "Household A", base + 1)).to_bytes().to_vec();
+        source.neighborhood_member_admit(&hf_pk, "Household A", &nf_pk, base, &admit_sig).unwrap();
+        assert!(source.neighborhood_member_accept(&hf_pk, base + 1, &accept_sig).unwrap());
+        let remove_sig = nf
+            .sign(&crate::identity::neighborhood_remove_digest(&nf_pk, &hf_pk, base + 10))
+            .to_bytes()
+            .to_vec();
+        let mut tomb = source.neighborhood_member_get(&hf_pk).unwrap().unwrap();
+        tomb.status = "removed".to_string();
+        tomb.removed_at = Some(base + 10);
+        tomb.removed_signature = remove_sig.clone();
+        assert!(source
+            .neighborhood_household_remove_safe(&tomb)
+            .unwrap()
+            .member_tombstoned);
+        let snapshot = roster_snapshot_response_json(&source, &node_pk, &node, base).unwrap();
+        // Peer: the household was removed, then re-admitted
+        // (pending at base+20) with its roster copy restored.
+        let peer = test_store();
+        wire_paired_peer(&peer, "box-a", &node_pk);
+        let admit_sig2 = nf.sign(&crate::identity::neighborhood_admit_digest(&nf_pk, &hf_pk, "Household A", base + 20)).to_bytes().to_vec();
+        peer.neighborhood_member_admit(&hf_pk, "Household A", &nf_pk, base + 20, &admit_sig2).unwrap();
+        let roster_sig = hf
+            .sign(&crate::identity::neighborhood_roster_digest(&hf_pk, &[hf_pk, m1_pk], base + 21))
+            .to_bytes()
+            .to_vec();
+        peer.neighborhood_family_roster_set(&crate::store::NeighborhoodFamilyRoster {
+            household_founder_pubkey: hf_pk,
+            member_pubkeys: vec![hf_pk, m1_pk],
+            updated_at: base + 21,
+            signature: roster_sig,
+        })
+        .unwrap();
+        // The stale snapshot tombstone (base+10 < base+20) must
+        // not kill the re-admitted household, and the apply
+        // itself succeeds (precedence refusal, not a failure).
+        apply_peer_roster_snapshot(&peer, &snapshot).unwrap();
+        let row = peer.neighborhood_member_get(&hf_pk).unwrap().unwrap();
+        assert_eq!(row.status, "pending");
+        assert_eq!(row.admitted_at, base + 20);
+        assert!(peer.neighborhood_family_roster_get(&hf_pk).unwrap().is_some());
     }
 
     #[test]
