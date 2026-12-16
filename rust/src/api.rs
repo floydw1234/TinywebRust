@@ -1695,13 +1695,11 @@ impl Drop for ApiServer {
 /// `state`'s store, or `None` when no founder row exists yet.
 fn dataset_founder_pubkey(state: &ApiState) -> Option<String> {
     let store = state.store.lock().unwrap();
-    match store.roster_users_list() {
-        Ok(rows) => rows
-            .iter()
-            .find(|r| r.role == crate::store::HouseholdMemberRole::Founder)
-            .map(|r| hex_encode(&r.pubkey)),
-        Err(_) => None,
-    }
+    store
+        .member_role_founders_pubkey()
+        .ok()
+        .flatten()
+        .map(|pk| hex_encode(&pk))
 }
 
 /// Founding authorization for `POST /neighborhood/found`: on an
@@ -1726,12 +1724,8 @@ fn founding_founder_authorized(state: &ApiState, requester: &[u8; PUBKEY_SIZE]) 
             continue;
         };
         let home = home_store.lock().unwrap();
-        if let Ok(rows) = home.roster_users_list() {
-            if rows.iter().any(|r| {
-                &r.pubkey == requester && r.role == crate::store::HouseholdMemberRole::Founder
-            }) {
-                return true;
-            }
+        if home.member_role_is_founder(requester).unwrap_or(false) {
+            return true;
         }
     }
     false
@@ -1900,14 +1894,7 @@ fn replicate_hood_family_devices_from_home(
     };
     let home = home_store.lock().unwrap();
     let home_is_family = home
-        .roster_users_list()
-        .ok()
-        .map(|rows| {
-            rows.iter().any(|r| {
-                r.pubkey == *household_founder
-                    && r.role == crate::store::HouseholdMemberRole::Founder
-            })
-        })
+        .member_role_is_founder(household_founder)
         .unwrap_or(false);
     if !home_is_family {
         return;
@@ -2355,13 +2342,11 @@ pub fn dataset_founder_id(store: &Store, is_neighborhood: bool) -> Option<String
             .hood_neighborhood_founder_pubkey()
             .map(|pk| hex_encode(&pk));
     }
-    match store.roster_users_list() {
-        Ok(rows) => rows
-            .iter()
-            .find(|r| r.role == crate::store::HouseholdMemberRole::Founder)
-            .map(|r| hex_encode(&r.pubkey)),
-        Err(_) => None,
-    }
+    store
+        .member_role_founders_pubkey()
+        .ok()
+        .flatten()
+        .map(|pk| hex_encode(&pk))
 }
 
 /// Box dataset policy: the posture inputs every dataset state built
@@ -2913,16 +2898,12 @@ impl DatasetRouter {
     /// failed founding leaves it unfounded again.
     fn rollback_unfounded(state: &ApiState, founder: &[u8; PUBKEY_SIZE]) {
         let store = state.store.lock().unwrap();
-        let conn = store.connection();
-        let _ = conn.execute("DELETE FROM household_config WHERE key = 'clan_config'", []);
-        let _ = conn.execute(
-            "DELETE FROM neighborhood_members WHERE household_founder_pubkey = ?1",
-            rusqlite::params![&founder[..]],
-        );
-        let _ = conn.execute(
-            "DELETE FROM neighborhood_family_rosters WHERE household_founder_pubkey = ?1",
-            rusqlite::params![&founder[..]],
-        );
+        if let Err(e) = store.neighborhood_rollback_unfounded(founder) {
+            eprintln!(
+                "api neighborhoods: unfound rollback failed for founder {}: {e}",
+                hex_encode(founder)
+            );
+        }
     }
 
     /// `POST /neighborhoods/create` — create a neighborhood
@@ -2958,13 +2939,7 @@ impl DatasetRouter {
         // dataset's founder (same gate founding uses on a fresh hood).
         {
             let store = self.primary.store.lock().unwrap();
-            let founder = match store.roster_users_list() {
-                Ok(rows) => rows
-                    .iter()
-                    .find(|r| r.role == crate::store::HouseholdMemberRole::Founder)
-                    .map(|r| r.pubkey),
-                Err(_) => None,
-            };
+            let founder = store.member_role_founders_pubkey().ok().flatten();
             if let Some(founder) = founder {
                 if founder != *requester {
                     return Response::json_error(
@@ -3233,13 +3208,7 @@ impl DatasetRouter {
         // The joining caller must be its own primary founder.
         {
             let store = self.primary.store.lock().unwrap();
-            let founder = match store.roster_users_list() {
-                Ok(rows) => rows
-                    .iter()
-                    .find(|r| r.role == crate::store::HouseholdMemberRole::Founder)
-                    .map(|r| r.pubkey),
-                Err(_) => None,
-            };
+            let founder = store.member_role_founders_pubkey().ok().flatten();
             if let Some(founder) = founder {
                 if founder != *requester {
                     return Response::json_error(403, "Only the founder may do this");
@@ -4933,44 +4902,24 @@ fn handle_get_users(state: &ApiState, request: &Request) -> Response {
         return r;
     }
     let store = state.store.lock().unwrap();
-    let conn = store.connection();
     // Resident list: helpers administer the house but do not live
     // there, so they are excluded from `/users`.
-    let _ = store.users_member_role_init();
-    let mut stmt = match conn
-        .prepare("SELECT pubkey, username, age FROM users WHERE is_active = 1 AND COALESCE(membership_kind, 'resident') != 'helper' ORDER BY username;")
-    {
-        Ok(s) => s,
-        Err(_) => return Response::json_error(500, "Prepare error"),
-    };
-    let rows = stmt.query_map([], |row| {
-        Ok((
-            row.get::<_, Option<String>>(0)?,
-            row.get::<_, Option<String>>(1)?,
-            row.get::<_, Option<i64>>(2)?,
-        ))
-    });
-    let rows = match rows {
+    let rows = match store.active_users_list(false) {
         Ok(r) => r,
-        Err(_) => return Response::json_error(500, "DB error"),
+        Err(_) => return Response::json_error(500, "Store error"),
     };
-    let mut users = Vec::new();
-    for row in rows {
-        let Ok((pubkey, username, age)) = row else {
-            continue;
-        };
-        let mut obj = json!({});
-        if let Some(pk) = pubkey {
-            obj["pubkey"] = json!(pk);
-        }
-        if let Some(name) = username {
-            obj["username"] = json!(name);
-        }
-        if let Some(age) = age {
-            obj["age"] = json!(age);
-        }
-        users.push(obj);
-    }
+    let users: Vec<serde_json::Value> = rows
+        .iter()
+        .map(|u| {
+            let mut obj = json!({});
+            obj["pubkey"] = json!(hex_encode(&u.pubkey));
+            obj["username"] = json!(u.username);
+            if let Some(age) = u.age {
+                obj["age"] = json!(age);
+            }
+            obj
+        })
+        .collect();
     Response::json(200, json!({ "users": users }).to_string())
 }
 
@@ -7404,43 +7353,26 @@ fn handle_household_devices(state: &ApiState, request: &Request) -> Response {
         );
         return Response::json_error(403, "Not enrolled");
     }
-    // The same member listing as `GET /users` (active users,
-    // by name); the users table stores the pubkey as hex text.
-    let rows: Vec<(Option<String>, Option<String>)> = {
-        let conn = store.connection();
-        let mut stmt = match conn.prepare(
-            "SELECT pubkey, username FROM users WHERE is_active = 1 ORDER BY username;",
-        ) {
-            Ok(s) => s,
-            Err(_) => return Response::json_error(500, "Prepare error"),
-        };
-        let mapped = stmt.query_map([], |row| {
-            Ok((
-                row.get::<_, Option<String>>(0)?,
-                row.get::<_, Option<String>>(1)?,
-            ))
-        });
-        match mapped {
-            Ok(rows) => rows.filter_map(|r| r.ok()).collect(),
-            Err(_) => return Response::json_error(500, "DB error"),
-        }
+    // The whole-household member listing (helpers included):
+    // the one Store listing shared with `GET /users`.
+    let rows = match store.active_users_list(true) {
+        Ok(r) => r,
+        Err(_) => return Response::json_error(500, "Store error"),
     };
     let founder_member_pubkey = store
         .member_role_founders_pubkey()
         .map(|f| f.map(|pk| hex_encode(&pk)))
         .unwrap_or_default();
     let mut members = Vec::new();
-    for (pubkey_hex, username) in &rows {
-        let Some(member) = pubkey_hex.as_deref().and_then(hex_decode_32) else {
-            continue; // a row without a usable pubkey has no devices to show
-        };
+    for row in &rows {
+        let member = row.pubkey;
         let devices = match store.device_list(&member) {
             Ok(d) => d.iter().map(device_json).collect::<Vec<_>>(),
             Err(_) => return Response::json_error(500, "Store error"),
         };
         members.push(json!({
             "member": hex_encode(&member),
-            "username": username,
+            "username": row.username,
             // Compat stopgap: the parent-links model is gone and
             // `parents` is always empty, but shipped app decoders
             // (iOS HouseholdMember) still require the key - an
@@ -9267,20 +9199,10 @@ fn blob_still_referenced(store: &Store, blob_id: &[u8; 32], exclude_item_id: &[u
         Ok(_) => {}
         Err(_) => return true,
     }
-    if store.missed_notes_project_pending().is_err() {
-        return true;
-    }
-    {
-        let conn = store.connection();
-        match conn.query_row(
-            "SELECT COUNT(*) FROM missed_notes WHERE voice_blob_id = ?1",
-            rusqlite::params![&blob_id[..]],
-            |r| r.get::<_, i64>(0),
-        ) {
-            Ok(n) if n > 0 => return true,
-            Ok(_) => {}
-            Err(_) => return true,
-        }
+    match store.missed_notes_any_voice_blob(blob_id) {
+        Ok(true) => return true,
+        Ok(false) => {}
+        Err(_) => return true,
     }
     match store.blob_get(blob_id) {
         Ok(Some(rec)) if !rec.deleted && !rec.library => return true,
@@ -14312,10 +14234,12 @@ fn handle_remote_invite_get(state: &ApiState, request: &Request) -> Response {
     let outstanding = store.remote_invite_outstanding(now).ok().flatten();
     let used_today = store.remote_invite_used_count_since(now.saturating_sub(24 * 60 * 60)).unwrap_or(0);
     let enabled = store.remote_add_enabled().unwrap_or(false);
-    let household_id = {
-        let rows = store.roster_users_list().unwrap_or_default();
-        rows.iter().find(|r| r.role == crate::store::HouseholdMemberRole::Founder).map(|r| hex_encode(&r.pubkey)).unwrap_or_else(|| "unfounded".to_string())
-    };
+    let household_id = store
+        .member_role_founders_pubkey()
+        .ok()
+        .flatten()
+        .map(|pk| hex_encode(&pk))
+        .unwrap_or_else(|| "unfounded".to_string());
     Response::json(200, json!({
         "invite": outstanding.as_ref().map(remote_invite_json),
         "remote_add_enabled": enabled,
