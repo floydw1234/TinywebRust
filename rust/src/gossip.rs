@@ -2119,8 +2119,9 @@ mod tests {
             ks.generate_member_key().unwrap();
             let device_pk = ks.add_device_key("phone").unwrap();
             let cert = crate::identity::issue_device_certificate(&ks, "phone", now, 0).unwrap();
-            store.device_add(&cert, now).unwrap();
             let member_pk = ks.member_public_key().unwrap();
+            store.user_register(&member_pk, "Member").unwrap();
+            store.device_add(&cert, now).unwrap();
             store.conversation_member_add(&group_id, &member_pk, now).unwrap();
             (ks, member_pk, device_pk)
         };

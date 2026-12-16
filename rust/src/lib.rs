@@ -798,7 +798,8 @@ pub fn merge_created_neighborhood_datasets(config: &mut NodeConfig, created: &[S
 /// Founder member pubkey (lowercase hex) of the household in
 /// `store`, or `None` when no founder row exists yet. Primary
 /// dataset only; additional datasets derive their posture founder
-/// via `api::dataset_founder_id` (clan founder else home row).
+/// via `api::dataset_founder_id` (the Store founder resolver for
+/// neighborhoods, the home founder row otherwise).
 fn founder_pubkey_hex(store: &Store) -> Option<String> {
     match store.roster_users_list() {
         Ok(rows) => rows
@@ -1445,7 +1446,11 @@ pub fn run() -> i32 {
         };
         let founder_id = {
             let s = extra_store.lock().unwrap();
-            api::dataset_founder_id(&s)
+            let is_neighborhood = config
+                .neighborhood_datasets
+                .iter()
+                .any(|n| n == name);
+            api::dataset_founder_id(&s, is_neighborhood)
         };
         let (posture, posture_reason) = api::extra_dataset_posture(
             config.classifier_enabled,
