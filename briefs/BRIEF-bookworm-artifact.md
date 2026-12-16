@@ -93,6 +93,25 @@ run into one dead end):
   Touch `/tmp/bookworm-artifact.done` once the report is
   written and verified on disk.
 
+## Verdict (Dec 15, 2026 — filled in by the worker)
+
+**Bookworm artifact ACHIEVED via the feature-flag route.**
+`rust/Cargo.toml` gained a default-on `onnx` feature gating
+`ort`/`tokenizers`; `cargo build --release --no-default-features`
+in a stock `debian:bookworm` container links cleanly (max
+`GLIBC_2.34`, no `GLIBCXX_`), and the binary bootstraps a
+founder, starts, and answers `/health` 200 on stock bookworm.
+Full suite on bookworm: 575 passed, 0 failed. Default (ONNX)
+build regression-checked on trixie: builds, scanner tests 12/12
+including real ONNX inference. Reproduce with
+`scripts/build-bookworm.sh`; full evidence in
+`docs/bookworm-artifact.md` and
+`~/worker-logs/bookworm-artifact-report.md`. Tradeoff: bookworm
+boxes run the shipped wordlist classifier, not ONNX MiniLM —
+the open decision is whether that is accepted for the class or
+an ONNX-from-source sysroot pipeline is funded. `x86_64-debian-12`
+remains never-live-proven.
+
 ## Hard rules
 
 - Containers only for builds; no toolchain installs on the host.
