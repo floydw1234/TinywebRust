@@ -7977,12 +7977,48 @@ fn hood_seeded_founder_authorized(store: &Store, pubkey: &[u8; PUBKEY_SIZE]) -> 
             return true;
         }
     }
+    if hood_replicated_founder_authorized(store, pubkey) {
+        return true;
+    }
     match store.roster_users_list() {
         Ok(rows) => rows.iter().any(|r| {
             &r.pubkey == pubkey && r.role == crate::store::HouseholdMemberRole::Founder
         }),
         Err(_) => false,
     }
+}
+
+/// Replicated founder: `pubkey` heads a family whose only hood
+/// evidence on this box is a replicated roster copy — a signed
+/// `neighborhood_family_rosters` row naming `pubkey` as its
+/// household founder and as a member, with a signature that
+/// verifies under that founder key. The locally seeded founder
+/// (clan config / `/setup/founder` user row) passes the checks
+/// above; a founder whose membership reaches this box only by
+/// roster replication has neither, so without this check every
+/// enrolled/presence gate (`validate_request_auth_at_for_dataset`
+/// step 6, `dataset_is_enrolled`) refused them with
+/// `User not registered`, including lobby presence (177/178) and
+/// `GET /lobby/presence`. Founder-only and signature-required:
+/// an unsigned, forged, or ordinary-member roster attests
+/// nothing here, and a removed household's copy is deleted when
+/// its tombstone replicates, so its founder stops passing.
+fn hood_replicated_founder_authorized(store: &Store, pubkey: &[u8; PUBKEY_SIZE]) -> bool {
+    let Ok(rosters) = store.neighborhood_family_rosters_list() else {
+        return false;
+    };
+    rosters.iter().any(|roster| {
+        roster.household_founder_pubkey == *pubkey
+            && roster.member_pubkeys.contains(pubkey)
+            && !roster.signature.is_empty()
+            && crate::identity::verify_neighborhood_roster(
+                &roster.household_founder_pubkey,
+                &roster.member_pubkeys,
+                roster.updated_at,
+                &roster.signature,
+            )
+            .is_ok()
+    })
 }
 
 fn dataset_is_enrolled(state: &ApiState, store: &Store, member: &[u8; PUBKEY_SIZE]) -> bool {
@@ -18333,6 +18369,163 @@ mod tests {
         assert_eq!(store.user_count().unwrap(), 0);
         assert!(!store.user_exists(&mb.member_pk));
         assert!(!store.user_exists(&hb.member_pk));
+    }
+
+    #[test]
+    fn hood_replicated_founder_lobby_presence() {
+        use prost::Message as _;
+        let now = now_epoch();
+        // Founder device 1 on box A; a second founder device (same
+        // member key, new device key) acts on box B, where the
+        // founder's membership arrives only by roster replication.
+        let fa = make_identity(31, 32, "phone", now);
+        let fa2 = make_identity(31, 99, "tablet", now);
+        let ma = make_identity(33, 34, "phone", now);
+        let stranger = make_identity(71, 72, "phone", now);
+        assert_eq!(fa.member_pk, fa2.member_pk);
+        assert_ne!(fa.device_pk, fa2.device_pk);
+        let hood_a = empty_state().with_neighborhood(true);
+        let mut found_body: serde_json::Value =
+            serde_json::from_slice(&multi_hood_found_body(&fa, "Maple Clan", "Founding Household", now)).unwrap();
+        found_body["family_roster"] = multi_hood_signed_roster(&fa, &[fa.member_pk, ma.member_pk], now);
+        let resp = handle_request(
+            &hood_a,
+            &signed_request_with_body(&fa.member, &fa.member_pk, "POST", "/neighborhood/found", "", now, found_body.to_string().as_bytes()),
+        );
+        assert_eq!(resp.status, 200, "found A: {}", String::from_utf8_lossy(&resp.body));
+        let poll_a = handle_request(&hood_a, &signed_request(&fa.member, &fa.member_pk, "GET", "/lobby/presence", "room=game-room", now));
+        assert_eq!(poll_a.status, 200, "A poll: {}", String::from_utf8_lossy(&poll_a.body));
+
+        for variant in ["full", "roster-only"] {
+            let hood_b = empty_state().with_neighborhood(true);
+            {
+                let src = hood_a.store.lock().unwrap();
+                let dst = hood_b.store.lock().unwrap();
+                if variant == "full" {
+                    let raw = src.clan_config_raw_get().unwrap().expect("clan raw");
+                    dst.clan_config_raw_set(&raw, &fa.member_pk, now).unwrap();
+                    for m in src.neighborhood_members_list().unwrap() {
+                        dst.neighborhood_member_merge(&m).unwrap();
+                    }
+                } else {
+                    // Roster replication only: no clan config, no
+                    // member rows, no hood users on B.
+                    assert!(dst.clan_config_raw_get().unwrap().is_none());
+                    assert_eq!(dst.neighborhood_members_list().unwrap().len(), 0);
+                    assert_eq!(dst.roster_users_list().unwrap().len(), 0);
+                }
+                for roster in src.neighborhood_family_rosters_list().unwrap() {
+                    assert!(dst.neighborhood_family_roster_merge_replicated(&roster).unwrap());
+                }
+                if variant == "roster-only" {
+                    assert_eq!(dst.neighborhood_members_list().unwrap().len(), 0);
+                    assert_eq!(dst.roster_users_list().unwrap().len(), 0);
+                    assert!(hood_replicated_founder_authorized(&dst, &fa.member_pk));
+                    assert!(!hood_replicated_founder_authorized(&dst, &ma.member_pk));
+                    assert!(!hood_replicated_founder_authorized(&dst, &stranger.member_pk));
+                }
+            }
+            // Second founder device polls presence on B.
+            let poll = handle_request(&hood_b, &signed_request(&fa2.member, &fa2.member_pk, "GET", "/lobby/presence", "room=game-room", now));
+            assert_eq!(poll.status, 200, "{variant} B poll: {}", String::from_utf8_lossy(&poll.body));
+            // Lobby presence (177) and signal (178) from device 2.
+            let env177 = crate::lobby::build_lobby_presence_envelope_with_keys(&fa.member_pk, &fa2.device, "game-room", "join", now).unwrap();
+            let submit177 = handle_request(&hood_b, &signed_request_with_body(&fa2.member, &fa2.member_pk, "POST", "/content/submit", "", now, &env177.encode_to_vec()));
+            assert_eq!(submit177.status, 202, "{variant} B 177: {}", String::from_utf8_lossy(&submit177.body));
+            let env178 = crate::lobby::build_lobby_signal_envelope_with_keys(&fa.member_pk, &fa2.device, "game-room", fa2.device_pk, fa.member_pk, "offer", "sdp", now).unwrap();
+            let submit178 = handle_request(&hood_b, &signed_request_with_body(&fa2.member, &fa2.member_pk, "POST", "/content/submit", "", now, &env178.encode_to_vec()));
+            assert_eq!(submit178.status, 202, "{variant} B 178: {}", String::from_utf8_lossy(&submit178.body));
+            let poll2 = handle_request(&hood_b, &signed_request(&fa2.member, &fa2.member_pk, "GET", "/lobby/presence", "room=game-room", now));
+            assert_eq!(poll2.status, 200, "{variant} B poll-after: {}", String::from_utf8_lossy(&poll2.body));
+            let v: serde_json::Value = serde_json::from_slice(&poll2.body).unwrap();
+            assert_eq!(v["count"], 1, "{variant} presence visible: {v}");
+            assert_eq!(v["members"][0]["member_pubkey"], hex_encode(&fa.member_pk));
+            assert_eq!(v["members"][0]["device_pubkey"], hex_encode(&fa2.device_pk));
+            // Non-founders gain nothing from the roster copy alone.
+            let poll_stranger = handle_request(&hood_b, &signed_request(&stranger.member, &stranger.member_pk, "GET", "/lobby/presence", "room=game-room", now));
+            assert_eq!(poll_stranger.status, 401, "{variant} stranger poll");
+            if variant == "roster-only" {
+                // Ordinary roster members still need an active
+                // member row; only the founder is self-attesting.
+                let poll_ma = handle_request(&hood_b, &signed_request(&ma.member, &ma.member_pk, "GET", "/lobby/presence", "room=game-room", now));
+                assert_eq!(poll_ma.status, 401, "roster-only ordinary member poll");
+            }
+        }
+
+        // A forged or unsigned roster copy attests nothing, even
+        // when written directly to the store (merge would refuse).
+        for (sig, label) in [(vec![0u8; 64], "forged"), (Vec::new(), "unsigned")] {
+            let hood_c = empty_state().with_neighborhood(true);
+            {
+                let dst = hood_c.store.lock().unwrap();
+                dst.neighborhood_family_roster_set(&crate::store::NeighborhoodFamilyRoster {
+                    household_founder_pubkey: fa.member_pk,
+                    member_pubkeys: vec![fa.member_pk],
+                    updated_at: now,
+                    signature: sig,
+                }).unwrap();
+                assert!(!hood_replicated_founder_authorized(&dst, &fa.member_pk), "{label}");
+                assert_eq!(dst.hood_member_role(&fa.member_pk), None, "{label}");
+            }
+            let poll = handle_request(&hood_c, &signed_request(&fa2.member, &fa2.member_pk, "GET", "/lobby/presence", "room=game-room", now));
+            assert_eq!(poll.status, 401, "{label} roster poll");
+        }
+    }
+
+    #[test]
+    fn hood_replicated_founder_refused_after_tombstone_roster_delete() {
+        let now = now_epoch();
+        let fa = make_identity(31, 32, "phone", now);
+        let fa2 = make_identity(31, 99, "tablet", now);
+        let hood_a = empty_state().with_neighborhood(true);
+        let mut found_body: serde_json::Value =
+            serde_json::from_slice(&multi_hood_found_body(&fa, "Maple Clan", "Founding Household", now)).unwrap();
+        found_body["family_roster"] = multi_hood_signed_roster(&fa, &[fa.member_pk], now);
+        let resp = handle_request(
+            &hood_a,
+            &signed_request_with_body(&fa.member, &fa.member_pk, "POST", "/neighborhood/found", "", now, found_body.to_string().as_bytes()),
+        );
+        assert_eq!(resp.status, 200, "found A: {}", String::from_utf8_lossy(&resp.body));
+        // Box B: membership arrives only by roster replication.
+        let hood_b = empty_state().with_neighborhood(true);
+        {
+            let src = hood_a.store.lock().unwrap();
+            let dst = hood_b.store.lock().unwrap();
+            for roster in src.neighborhood_family_rosters_list().unwrap() {
+                assert!(dst.neighborhood_family_roster_merge_replicated(&roster).unwrap());
+            }
+            assert!(hood_replicated_founder_authorized(&dst, &fa.member_pk));
+        }
+        let poll = handle_request(&hood_b, &signed_request(&fa2.member, &fa2.member_pk, "GET", "/lobby/presence", "room=game-room", now));
+        assert_eq!(poll.status, 200, "B poll before tombstone: {}", String::from_utf8_lossy(&poll.body));
+        // Tombstone replication effect, mirroring
+        // `apply_peer_roster_snapshot_verified` in sync.rs: the
+        // removed member row merges first, then the roster copy is
+        // deleted, so the founder stops passing hood auth.
+        {
+            let dst = hood_b.store.lock().unwrap();
+            dst.neighborhood_member_merge(&crate::store::NeighborhoodMember {
+                household_founder_pubkey: fa.member_pk,
+                household_name: "Founding Household".to_string(),
+                neighborhood_founder_pubkey: fa.member_pk,
+                status: "removed".to_string(),
+                admitted_at: now,
+                admit_signature: Vec::new(),
+                accepted_at: Some(now),
+                accept_signature: Vec::new(),
+                removed_at: Some(now + 10),
+                removed_signature: Vec::new(),
+            }).unwrap();
+            let tombstoned = dst.neighborhood_member_get(&fa.member_pk).unwrap()
+                .map(|row| row.status == "removed" || row.status == "withdrawn").unwrap_or(false);
+            assert!(tombstoned);
+            assert!(dst.neighborhood_family_roster_delete(&fa.member_pk).unwrap());
+            assert_eq!(dst.neighborhood_family_rosters_list().unwrap().len(), 0);
+            assert!(!hood_replicated_founder_authorized(&dst, &fa.member_pk));
+            assert_eq!(dst.hood_member_role(&fa.member_pk), None);
+        }
+        let poll_after = handle_request(&hood_b, &signed_request(&fa2.member, &fa2.member_pk, "GET", "/lobby/presence", "room=game-room", now));
+        assert_eq!(poll_after.status, 401, "B poll after tombstone");
     }
 
     // -- multiple neighborhoods per family (server slice) --------
