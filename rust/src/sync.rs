@@ -1299,18 +1299,18 @@ pub fn apply_peer_roster_snapshot_from_wire(
     store: &Store,
     wire: &[u8],
 ) -> std::result::Result<crate::store::RosterMergeReport, String> {
-    apply_peer_roster_snapshot_from_wire_with_home(store, wire, None)
+    apply_peer_roster_snapshot_from_wire_with_home(store, wire, &crate::hood_homes::HoodHomeStores::default())
 }
 
 pub fn apply_peer_roster_snapshot_from_wire_with_home(
     store: &Store,
     wire: &[u8],
-    home_store: Option<&std::sync::Mutex<Store>>,
+    hood_homes: &crate::hood_homes::HoodHomeStores,
 ) -> std::result::Result<crate::store::RosterMergeReport, String> {
     let snapshot: serde_json::Value =
         serde_json::from_slice(wire).map_err(|e| format!("roster snapshot json: {e}"))?;
     let body_bytes = roster_unsigned_body_from_wire(wire)?;
-    apply_peer_roster_snapshot_verified(store, &snapshot, &body_bytes, home_store)
+    apply_peer_roster_snapshot_verified(store, &snapshot, &body_bytes, hood_homes)
 }
 
 /// Parse, verify, and merge a peer roster snapshot (parsed JSON).
@@ -1318,36 +1318,29 @@ pub fn apply_peer_roster_snapshot(
     store: &Store,
     snapshot: &serde_json::Value,
 ) -> std::result::Result<crate::store::RosterMergeReport, String> {
-    apply_peer_roster_snapshot_with_home(store, snapshot, None)
+    apply_peer_roster_snapshot_with_home(store, snapshot, &crate::hood_homes::HoodHomeStores::default())
 }
 
 pub fn apply_peer_roster_snapshot_with_home(
     store: &Store,
     snapshot: &serde_json::Value,
-    home_store: Option<&std::sync::Mutex<Store>>,
+    hood_homes: &crate::hood_homes::HoodHomeStores,
 ) -> std::result::Result<crate::store::RosterMergeReport, String> {
     let mut body = snapshot.clone();
     body.as_object_mut()
         .ok_or_else(|| "roster snapshot is not an object".to_string())?
         .remove("signature");
     let body_bytes = serde_json::to_vec(&body).map_err(|e| format!("roster body encode: {e}"))?;
-    apply_peer_roster_snapshot_verified(store, snapshot, &body_bytes, home_store)
+    apply_peer_roster_snapshot_verified(store, snapshot, &body_bytes, hood_homes)
 }
 
 fn maybe_stop_hood_replication_for_local_household(
     hood: &Store,
-    home_store: Option<&std::sync::Mutex<Store>>,
+    hood_homes: &crate::hood_homes::HoodHomeStores,
 ) {
-    let Some(home) = home_store else {
+    if hood_homes.local_household_founders().is_empty() {
         return;
-    };
-    let Ok(home_guard) = home.lock() else {
-        return;
-    };
-    let Ok(Some(household_founder)) = home_guard.member_role_founders_pubkey() else {
-        return;
-    };
-    drop(home_guard);
+    }
     // Hood-removal purge: a tombstone for this box's own household
     // (removed or withdrawn), or for the founding household (the
     // founder-side dissolve, which retires it for everyone), stops
@@ -1372,11 +1365,14 @@ fn maybe_stop_hood_replication_for_local_household(
         let _ = hood.neighborhood_drop_mesh_peers();
         return;
     }
-    let Ok(Some(row)) = hood.neighborhood_member_get(&household_founder) else {
-        return;
-    };
-    if row.status == "removed" || row.status == "withdrawn" {
-        let _ = hood.neighborhood_drop_mesh_peers();
+    for household_founder in hood_homes.local_household_founders() {
+        let Ok(Some(row)) = hood.neighborhood_member_get(&household_founder) else {
+            continue;
+        };
+        if row.status == "removed" || row.status == "withdrawn" {
+            let _ = hood.neighborhood_drop_mesh_peers();
+            return;
+        }
     }
 }
 
@@ -1384,7 +1380,7 @@ fn apply_peer_roster_snapshot_verified(
     store: &Store,
     snapshot: &serde_json::Value,
     body_bytes: &[u8],
-    home_store: Option<&std::sync::Mutex<Store>>,
+    hood_homes: &crate::hood_homes::HoodHomeStores,
 ) -> std::result::Result<crate::store::RosterMergeReport, String> {
     let version = snapshot
         .get("version")
@@ -1617,7 +1613,7 @@ fn apply_peer_roster_snapshot_verified(
             }
         }
     }
-    maybe_stop_hood_replication_for_local_household(store, home_store);
+    maybe_stop_hood_replication_for_local_household(store, hood_homes);
     Ok(report)
 }
 
@@ -1767,17 +1763,17 @@ pub fn sync_with_peer<T: SyncTransport, I: FnMut(&Envelope) -> std::result::Resu
     ingest: &mut I,
     blobs: &dyn SyncBlobStore,
 ) -> std::result::Result<PeerSyncReport, String> {
-    sync_with_peer_and_home(store, None, transport, ingest, blobs)
+    sync_with_peer_and_home(store, &crate::hood_homes::HoodHomeStores::default(), transport, ingest, blobs)
 }
 
 pub fn sync_with_peer_and_home<T: SyncTransport, I: FnMut(&Envelope) -> std::result::Result<(), String>>(
     store: &Mutex<Store>,
-    home_store: Option<&Mutex<Store>>,
+    hood_homes: &crate::hood_homes::HoodHomeStores,
     transport: &T,
     ingest: &mut I,
     blobs: &dyn SyncBlobStore,
 ) -> std::result::Result<PeerSyncReport, String> {
-    sync_with_peer_and_home_validator(store, home_store, transport, ingest, blobs, true)
+    sync_with_peer_and_home_validator(store, hood_homes, transport, ingest, blobs, true)
 }
 
 /// [`sync_with_peer_and_home`] with the box's validator posture
@@ -1786,7 +1782,7 @@ pub fn sync_with_peer_and_home<T: SyncTransport, I: FnMut(&Envelope) -> std::res
 /// no peer and moves no records.
 pub fn sync_with_peer_and_home_validator<T: SyncTransport, I: FnMut(&Envelope) -> std::result::Result<(), String>>(
     store: &Mutex<Store>,
-    home_store: Option<&Mutex<Store>>,
+    hood_homes: &crate::hood_homes::HoodHomeStores,
     transport: &T,
     ingest: &mut I,
     blobs: &dyn SyncBlobStore,
@@ -1810,7 +1806,7 @@ pub fn sync_with_peer_and_home_validator<T: SyncTransport, I: FnMut(&Envelope) -
     match transport.get_bytes("/sync/roster") {
         Ok(wire) => {
             let store = lock_store(store);
-            match apply_peer_roster_snapshot_from_wire_with_home(&store, &wire, home_store) {
+            match apply_peer_roster_snapshot_from_wire_with_home(&store, &wire, hood_homes) {
                 Ok(_) => roster_merged = true,
                 Err(_) => roster_refused = true,
             }
@@ -2304,12 +2300,19 @@ pub fn run_dataset_sync_rounds(
     blob_dir: std::path::PathBuf,
     path_prefix: &str,
 ) {
-    run_dataset_sync_rounds_with_home(store, None, pipeline, own_hostname, blob_dir, path_prefix);
+    run_dataset_sync_rounds_with_home(
+        store,
+        crate::hood_homes::HoodHomeStores::default(),
+        pipeline,
+        own_hostname,
+        blob_dir,
+        path_prefix,
+    );
 }
 
 pub fn run_dataset_sync_rounds_with_home(
     store: &std::sync::Arc<Mutex<Store>>,
-    home_store: Option<std::sync::Arc<Mutex<Store>>>,
+    hood_homes: crate::hood_homes::HoodHomeStores,
     pipeline: &std::sync::Arc<crate::gossip::IngestPipeline>,
     own_hostname: &str,
     blob_dir: std::path::PathBuf,
@@ -2317,7 +2320,7 @@ pub fn run_dataset_sync_rounds_with_home(
 ) {
     run_dataset_sync_rounds_with_home_validator(
         store,
-        home_store,
+        hood_homes,
         pipeline,
         own_hostname,
         blob_dir,
@@ -2332,7 +2335,7 @@ pub fn run_dataset_sync_rounds_with_home(
 #[allow(clippy::too_many_arguments)]
 pub fn run_dataset_sync_rounds_with_home_validator(
     store: &std::sync::Arc<Mutex<Store>>,
-    home_store: Option<std::sync::Arc<Mutex<Store>>>,
+    hood_homes: crate::hood_homes::HoodHomeStores,
     pipeline: &std::sync::Arc<crate::gossip::IngestPipeline>,
     own_hostname: &str,
     blob_dir: std::path::PathBuf,
@@ -2436,10 +2439,9 @@ pub fn run_dataset_sync_rounds_with_home_validator(
                 .ingest_envelope(env, None)
                 .map_err(|e| format!("{e}"))
         };
-        let home_ref = home_store.as_deref();
         match sync_with_peer_and_home_validator(
             store,
-            home_ref,
+            &hood_homes,
             &transport,
             &mut ingest,
             &blob_store,
@@ -2978,7 +2980,7 @@ mod tests {
         // OFF: the round contacts no peer and stores nothing.
         let off = sync_with_peer_and_home_validator(
             &a,
-            None,
+            &crate::hood_homes::HoodHomeStores::default(),
             &transport,
             &mut ingest,
             &MemBlobStore::default(),
@@ -2992,7 +2994,7 @@ mod tests {
         // Back ON: one round catches up on everything missed.
         let on = sync_with_peer_and_home_validator(
             &a,
-            None,
+            &crate::hood_homes::HoodHomeStores::default(),
             &transport,
             &mut ingest,
             &MemBlobStore::default(),
@@ -3021,7 +3023,7 @@ mod tests {
         };
         let other = sync_with_peer_and_home_validator(
             &other_a,
-            None,
+            &crate::hood_homes::HoodHomeStores::default(),
             &other_transport,
             &mut other_ingest,
             &MemBlobStore::default(),
@@ -3060,7 +3062,7 @@ mod tests {
         // the store stays empty and no keystore access is needed.
         run_dataset_sync_rounds_with_home_validator(
             &store,
-            None,
+            crate::hood_homes::HoodHomeStores::default(),
             &pipeline,
             "test-node",
             std::path::PathBuf::from("/tmp/tinyweb-valoptout-test-blobs"),
