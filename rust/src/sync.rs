@@ -1512,6 +1512,7 @@ fn apply_peer_roster_snapshot_verified(
     // Family rosters are copies only: each is stored only on a
     // verified household-founder signature and only when newer
     // than the copy already held (see the store merge).
+    let mut snapshot_family_founders: Vec<[u8; 32]> = Vec::new();
     for roster in parse_roster_neighborhood_family_rosters(
         snapshot
             .get("neighborhood_family_rosters")
@@ -1520,6 +1521,9 @@ fn apply_peer_roster_snapshot_verified(
         store
             .neighborhood_family_roster_merge_replicated(&roster)
             .map_err(|e| format!("roster merge store error: {e:?}"))?;
+        if !snapshot_family_founders.contains(&roster.household_founder_pubkey) {
+            snapshot_family_founders.push(roster.household_founder_pubkey);
+        }
     }
     // A tombstoned household: the single store gate owns the
     // tombstone write, its timestamp precedence, and the
@@ -1540,6 +1544,31 @@ fn apply_peer_roster_snapshot_verified(
                 }
                 Err(e) => return Err(format!("roster merge store error: {e:?}")),
             }
+        }
+    }
+    // Family-home device carry (third roster-ingest caller, with
+    // found/accept and roster-push): for each verified snapshot
+    // family this box hosts at home, adopt its active home-device
+    // rows onto this hood store, keyed to the *stored* roster so
+    // newer-wins stays coherent and a tombstone-deleted roster
+    // adopts nothing. Level-triggered: the single device writer
+    // already no-ops on non-newer rows, so re-adoption heals a
+    // round that landed the roster but not the devices. Families
+    // hosted elsewhere resolve to the owner's no-op; their devices
+    // keep arriving via the snapshot leg above.
+    for household_founder in &snapshot_family_founders {
+        let stored = store
+            .neighborhood_family_roster_get(household_founder)
+            .map_err(|e| format!("roster merge store error: {e:?}"))?;
+        if let Some(stored) = stored {
+            hood_homes
+                .adopt_family_devices_from_home(
+                    store,
+                    household_founder,
+                    &stored.member_pubkeys,
+                    stored.updated_at,
+                )
+                .map_err(|e| format!("roster merge store error: {e:?}"))?;
         }
     }
     // Clan-config (founding flow): first verified founding wins;
@@ -3698,6 +3727,173 @@ mod tests {
         apply_peer_roster_snapshot(&peer, &snapshot3).unwrap();
         assert!(peer.neighborhood_family_roster_get(&hf_pk).unwrap().is_none());
         assert!(!peer.hood_family_member_authorized(&m2_pk).unwrap());
+    }
+
+    #[test]
+    fn roster_snapshot_sync_apply_adopts_local_family_home_devices() {
+        use crate::keystore::MemberKeystore;
+        use ed25519_dalek::Signer as _;
+        // Local founder identity: a real keystore, so the home
+        // store holds a cert-verified enrolled device for the same
+        // key that signs the family roster.
+        let mut founder_ks = MemberKeystore::new();
+        founder_ks.generate_member_key().unwrap();
+        founder_ks.add_device_key("phone").unwrap();
+        let hf_pk = founder_ks.member_public_key().unwrap();
+        let hf_device_pk = founder_ks.device_public_key("phone").unwrap();
+        let hf_signing =
+            SigningKey::from_keypair_bytes(&founder_ks.member_keystore().get_private_key().unwrap()).unwrap();
+        assert_eq!(hf_signing.verifying_key().to_bytes(), hf_pk);
+        let node = SigningKey::from_bytes(&[0xAD; 32]);
+        let node_pk = node.verifying_key().to_bytes();
+        let nf = SigningKey::from_bytes(&[0x61; 32]);
+        let nf_pk = nf.verifying_key().to_bytes();
+        let m1 = SigningKey::from_bytes(&[0x72; 32]);
+        let m1_pk = m1.verifying_key().to_bytes();
+        let now = now_unix();
+        // Home store (this box's primary): founder role + enrolled
+        // device — the origin rows adoption copies from.
+        let home = test_store();
+        home.user_register_with_role(
+            &hf_pk,
+            "Founder B",
+            crate::store::HouseholdMemberRole::Founder,
+        )
+        .unwrap();
+        assert!(home.member_role_is_founder(&hf_pk).unwrap());
+        let cert = crate::identity::issue_device_certificate(&founder_ks, "phone", now, 0).unwrap();
+        home.device_add(&cert, now).unwrap();
+        assert!(home.device_is_trusted(&hf_pk, &hf_device_pk, now).unwrap());
+        let homes = crate::hood_homes::HoodHomeStores::with_entry(
+            hf_pk,
+            std::sync::Arc::new(Mutex::new(home)),
+            None,
+        );
+        // Source hood store (sender box): active household +
+        // founder-signed roster, but NO device row for the local
+        // founder — the snapshot leg structurally cannot carry it.
+        let source = test_store();
+        let admit_sig = nf.sign(&crate::identity::neighborhood_admit_digest(&nf_pk, &hf_pk, "Household B", now)).to_bytes().to_vec();
+        let accept_sig = hf_signing.sign(&crate::identity::neighborhood_accept_digest(&nf_pk, &hf_pk, "Household B", now + 1)).to_bytes().to_vec();
+        source.neighborhood_member_admit(&hf_pk, "Household B", &nf_pk, now, &admit_sig).unwrap();
+        assert!(source.neighborhood_member_accept(&hf_pk, now + 1, &accept_sig).unwrap());
+        let roster_sig = hf_signing.sign(&crate::identity::neighborhood_roster_digest(&hf_pk, &[hf_pk, m1_pk], now + 2)).to_bytes().to_vec();
+        source
+            .neighborhood_family_roster_set(&crate::store::NeighborhoodFamilyRoster {
+                household_founder_pubkey: hf_pk,
+                member_pubkeys: vec![hf_pk, m1_pk],
+                updated_at: now + 2,
+                signature: roster_sig,
+            })
+            .unwrap();
+        assert!(
+            !source.device_is_trusted(&hf_pk, &hf_device_pk, now).unwrap(),
+            "sender hood store must not hold the local founder device"
+        );
+        let snapshot = roster_snapshot_response_json(&source, &node_pk, &node, now).unwrap();
+        // No-home apply first: roster lands, device cannot (the
+        // snapshot leg carries only sender hood rows).
+        let mut peer = test_store();
+        peer.set_dataset_kind(crate::store::DatasetKind::Neighborhood);
+        wire_paired_peer(&peer, "box-a", &node_pk);
+        apply_peer_roster_snapshot(&peer, &snapshot).unwrap();
+        assert!(peer.neighborhood_family_roster_get(&hf_pk).unwrap().is_some());
+        assert!(peer.hood_family_member_authorized(&hf_pk).unwrap());
+        assert!(!peer.device_is_trusted(&hf_pk, &hf_device_pk, now).unwrap());
+        // Sync-apply with the home carry: level-triggered adoption
+        // on the stored roster heals the device even though the
+        // replicated merge stores nothing new this round.
+        apply_peer_roster_snapshot_with_home(&peer, &snapshot, &homes).unwrap();
+        assert!(
+            peer.device_is_trusted(&hf_pk, &hf_device_pk, now).unwrap(),
+            "replicated founder devices must be adopted from the local home via sync-apply"
+        );
+        peer.check_actor(&hf_pk, &hf_device_pk, now).unwrap();
+        // Direct first-apply path on a fresh hood store.
+        let mut fresh = test_store();
+        fresh.set_dataset_kind(crate::store::DatasetKind::Neighborhood);
+        wire_paired_peer(&fresh, "box-a", &node_pk);
+        apply_peer_roster_snapshot_with_home(&fresh, &snapshot, &homes).unwrap();
+        assert!(fresh.device_is_trusted(&hf_pk, &hf_device_pk, now).unwrap());
+        fresh.check_actor(&hf_pk, &hf_device_pk, now).unwrap();
+    }
+
+    #[test]
+    fn roster_snapshot_sync_apply_tombstoned_local_family_adopts_nothing() {
+        use crate::keystore::MemberKeystore;
+        use ed25519_dalek::Signer as _;
+        let mut founder_ks = MemberKeystore::new();
+        founder_ks.generate_member_key().unwrap();
+        founder_ks.add_device_key("phone").unwrap();
+        let hf_pk = founder_ks.member_public_key().unwrap();
+        let hf_device_pk = founder_ks.device_public_key("phone").unwrap();
+        let hf_signing =
+            SigningKey::from_keypair_bytes(&founder_ks.member_keystore().get_private_key().unwrap()).unwrap();
+        assert_eq!(hf_signing.verifying_key().to_bytes(), hf_pk);
+        let node = SigningKey::from_bytes(&[0xAD; 32]);
+        let node_pk = node.verifying_key().to_bytes();
+        let nf = SigningKey::from_bytes(&[0x61; 32]);
+        let nf_pk = nf.verifying_key().to_bytes();
+        let m1 = SigningKey::from_bytes(&[0x72; 32]);
+        let m1_pk = m1.verifying_key().to_bytes();
+        let now = now_unix();
+        let home = test_store();
+        home.user_register_with_role(
+            &hf_pk,
+            "Founder B",
+            crate::store::HouseholdMemberRole::Founder,
+        )
+        .unwrap();
+        let cert = crate::identity::issue_device_certificate(&founder_ks, "phone", now, 0).unwrap();
+        home.device_add(&cert, now).unwrap();
+        let homes = crate::hood_homes::HoodHomeStores::with_entry(
+            hf_pk,
+            std::sync::Arc::new(Mutex::new(home)),
+            None,
+        );
+        let source = test_store();
+        let admit_sig = nf.sign(&crate::identity::neighborhood_admit_digest(&nf_pk, &hf_pk, "Household B", now)).to_bytes().to_vec();
+        let accept_sig = hf_signing.sign(&crate::identity::neighborhood_accept_digest(&nf_pk, &hf_pk, "Household B", now + 1)).to_bytes().to_vec();
+        source.neighborhood_member_admit(&hf_pk, "Household B", &nf_pk, now, &admit_sig).unwrap();
+        assert!(source.neighborhood_member_accept(&hf_pk, now + 1, &accept_sig).unwrap());
+        let roster_sig = hf_signing.sign(&crate::identity::neighborhood_roster_digest(&hf_pk, &[hf_pk, m1_pk], now + 2)).to_bytes().to_vec();
+        let signed_roster = crate::store::NeighborhoodFamilyRoster {
+            household_founder_pubkey: hf_pk,
+            member_pubkeys: vec![hf_pk, m1_pk],
+            updated_at: now + 2,
+            signature: roster_sig,
+        };
+        source.neighborhood_family_roster_set(&signed_roster).unwrap();
+        let snapshot = roster_snapshot_response_json(&source, &node_pk, &node, now).unwrap();
+        // Roster landed without the home carry: no device yet.
+        let mut peer = test_store();
+        peer.set_dataset_kind(crate::store::DatasetKind::Neighborhood);
+        wire_paired_peer(&peer, "box-a", &node_pk);
+        apply_peer_roster_snapshot(&peer, &snapshot).unwrap();
+        assert!(peer.neighborhood_family_roster_get(&hf_pk).unwrap().is_some());
+        assert!(!peer.device_is_trusted(&hf_pk, &hf_device_pk, now).unwrap());
+        // Sender tombstones the household. The store-level roster
+        // set below re-adds the signed copy so one wire snapshot
+        // names both the roster and the removal — proving the
+        // adoption leg keys off the post-tombstone stored roster
+        // (deleted → adopt nothing), not the snapshot copy.
+        let remove_sig = nf.sign(&crate::identity::neighborhood_remove_digest(&nf_pk, &hf_pk, now + 10)).to_bytes().to_vec();
+        let mut tomb = source.neighborhood_member_get(&hf_pk).unwrap().unwrap();
+        tomb.status = "removed".to_string();
+        tomb.removed_at = Some(now + 10);
+        tomb.removed_signature = remove_sig;
+        assert!(source.neighborhood_household_remove_safe(&tomb).unwrap().member_tombstoned);
+        source.neighborhood_family_roster_set(&signed_roster).unwrap();
+        let combined = roster_snapshot_response_json(&source, &node_pk, &node, now + 10).unwrap();
+        assert_eq!(combined["neighborhood_family_rosters"].as_array().unwrap().len(), 1);
+        assert_eq!(
+            combined["neighborhood_members"].as_array().unwrap()[0]["status"],
+            "removed"
+        );
+        apply_peer_roster_snapshot_with_home(&peer, &combined, &homes).unwrap();
+        assert!(peer.neighborhood_family_roster_get(&hf_pk).unwrap().is_none());
+        assert!(!peer.hood_family_member_authorized(&hf_pk).unwrap());
+        assert!(!peer.device_is_trusted(&hf_pk, &hf_device_pk, now).unwrap());
     }
 
     #[test]
