@@ -347,12 +347,9 @@ write_environ() {
         if [ -n "$CLASSIFIER" ]; then
             echo "TINYWEB_CLASSIFIER=$(shell_quote "$CLASSIFIER")"
         fi
-        if [ -n "$HOUSEHOLD" ]; then
-            echo "TINYWEB_HOUSEHOLD_NAME=$(shell_quote "$HOUSEHOLD")"
-        fi
-        if [ -n "$FOUNDER" ]; then
-            echo "TINYWEB_FOUNDER_NAME=$(shell_quote "$FOUNDER")"
-        fi
+        # G7: no TINYWEB_HOUSEHOLD_NAME / TINYWEB_FOUNDER_NAME lines.
+        # Nothing in the repo reads them; the founder name reaches
+        # the node via `bootstrap-founder --name`, its one real path.
     } > "$f"
     chmod 644 "$f"
 }
