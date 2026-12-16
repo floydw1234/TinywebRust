@@ -19,11 +19,15 @@ join, declines -> nothing in the clan; re-invited, accepts ->
 bulletin (hood event) on A appears on B; a third household never
 invited gets 401; B withdraws -> tombstone observed at its owner
 (A, where the withdraw is executed; B retires its hood copy by
-design, so B's members endpoint 404s and is never polled for the
-tombstone row); rejoin-on-B is EXPECTED-FAIL pending William's
+design, so the tombstone row is read at A, then the harness waits
+until B's members endpoint shows the retirement (404) before
+attempting rejoin); rejoin-on-B is EXPECTED-FAIL pending William's
 model decision (purge-on-withdraw vs visible withdrawn tombstone);
 then the neighborhood founder removes B -> tombstone at owner (A)
-and replication stops.
+and replication stops. At found/accept each founder supplies a
+founder-signed family_roster (same record as
+scripts/labproof_serverpurge.py), so the roster copies replicate —
+the peer merge refuses unsigned box-derived placeholders by design.
 
 Current model (CB-1): primary founder setup only (hood founder
 setup retired Dec 16); found/admit/accept run before pairing.
@@ -37,6 +41,10 @@ briefs/BRIEF-labproof-founding-refresh.md.
 Withdraw harness (Dec 16): the founding proof script is a harness,
 not a product writer — it observes the tombstone at its owner (A's
 roster/members view). See briefs/BRIEF-withdraw-harness.md.
+Harness-fix (Dec 16): after the owner observation, wait until B has
+applied the withdraw (B members retirement) before rejoin, and supply
+founder-signed rosters at found/accept. See
+briefs/BRIEF-harness-fix.md.
 """
 import hashlib, json, os, struct, sys, time
 from urllib.parse import urlparse
@@ -84,6 +92,17 @@ def clan_sigs(name, household_name, at):
     admit = FA.member.sign(sha(b"TWNBHADMIT\0" + FA.member_pk + FA.member_pk + le64(at) + sha(household_name.encode()))).signature.hex()
     accept = FA.member.sign(sha(b"TWNBHACCEPT\0" + FA.member_pk + FA.member_pk + le64(at) + sha(household_name.encode()))).signature.hex()
     return found, admit, accept
+
+def roster_body(founder_ident, members, at):
+    # Founder-signed family roster: same record, same digest, same
+    # signing owner (the founder member key) as
+    # scripts/labproof_serverpurge.py roster_body. The box verifies it
+    # (parse_family_roster_body) and records it signed; peer sync then
+    # stores the copy through the unchanged replicated merge.
+    sorted_pks = sorted(members)
+    digest = sha(b"TWNBHROSTER\0" + founder_ident.member_pk + le64(len(sorted_pks)) + b"".join(sorted_pks) + le64(at))
+    sig = founder_ident.member.sign(digest).signature.hex()
+    return {"member_pubkeys": [p.hex() for p in sorted_pks], "updated_at": at, "signature": sig}
 
 def make_invite(label, expires):
     id_bytes = hashlib.sha256(("founding-invite-" + label).encode()).digest()[:16]
@@ -151,6 +170,21 @@ def wait_status(base, founder_pk, want, timeout=240):
         time.sleep(5)
     return False, last
 
+def wait_retired(base, founder_pk, timeout=240):
+    # B-applied evidence for a tombstone: the retired copy's explicit
+    # HTTP 404, or a visible withdrawn/removed row at HTTP 200. The
+    # stale pre-tombstone (200, 'active') row, a (200, None) absent
+    # row, and every other HTTP status are not applied evidence, so
+    # no error response is ever read as retirement.
+    deadline = time.time() + timeout
+    last = None
+    while time.time() < deadline:
+        last = member_status(base, founder_pk)
+        if last[0] == 404 or (last[0] == 200 and last[1] in ("withdrawn", "removed")):
+            return True, last
+        time.sleep(5)
+    return False, last
+
 def pair_hood():
     _, ha = h.jhttp("GET", A, "/health"); _, hb = h.jhttp("GET", B, "/health")
     from nacl.signing import SigningKey
@@ -195,7 +229,8 @@ def main():
     s, v = h.req(FA, "POST", A, "/d/hood/neighborhood/found",
                  {"neighborhood_name": CLAN, "household_id": HOUSEHOLD_ID,
                   "founding_household_name": "Founding Household", "founded_at": at,
-                  "signature": found, "admit_signature": admit, "accept_signature": accept})
+                  "signature": found, "admit_signature": admit, "accept_signature": accept,
+                  "family_roster": roster_body(FA, [FA.member_pk], at)})
     ok = s == 200 and v.get("clan_config", {}).get("neighborhood_name") == CLAN \
         and v.get("member", {}).get("status") == "active"
     report("create: clan founded on A (config + founding household active)", ok, f"-> {s} {v}")
@@ -243,7 +278,8 @@ def main():
     aat = h.now()
     asig = FB.member.sign(sha(b"TWNBHACCEPT\0" + FA.member_pk + FB.member_pk + le64(aat) + sha(b"Household B"))).signature.hex()
     s, v = h.req(FB, "POST", B, "/frontdoor/inbox/accept",
-                 {"invite_id": inv2["invite_id"], "accepted_at": aat, "accept_signature": asig})
+                 {"invite_id": inv2["invite_id"], "accepted_at": aat, "accept_signature": asig,
+                  "family_roster": roster_body(FB, [FB.member_pk], aat)})
     ok = s == 200 and v.get("status") == "accepted" and v.get("member", {}).get("status") == "active"
     report("accept: B buys in from inbox, active on founding hood", ok, f"-> {s} {v}")
     hs, st = member_status(A, FB.member_pk.hex())
@@ -288,8 +324,10 @@ def main():
 
     # Withdraw (own founder; executed on A, so A's roster is the tombstone
     # owner view), then rejoin via a third invite. B retires its hood copy
-    # when the tombstone applies (purge-on-withdraw), so B's members
-    # endpoint 404s afterwards and is never polled for the tombstone row.
+    # when the tombstone applies (purge-on-withdraw), so the tombstone row
+    # is read at A; the harness then waits until B's members endpoint
+    # shows the retirement (404) before attempting rejoin, so the rejoin
+    # poll can never credit B's stale pre-withdraw active row.
     wat = h.now()
     wsig = FB.member.sign(sha(b"TWNBHWITHDR\0" + FA.member_pk + FB.member_pk + le64(wat))).signature.hex()
     s, v = h.jhttp("POST", A, "/d/hood/neighborhood/withdraw",
@@ -299,6 +337,16 @@ def main():
     report("withdraw: B's founder withdraws B", s == 200 and v.get("status") == "withdrawn", f"-> {s} {v}")
     ok, last = wait_status(A, FB.member_pk.hex(), "withdrawn")
     report("withdraw: tombstone at owner (A roster/members view)", ok, f"last=(http, member_status)={last}")
+    ok_r, last_r = wait_retired(B, FB.member_pk.hex())
+    report("withdraw: B applied tombstone (B members shows retirement)", ok_r, f"last=(http, member_status)={last_r}")
+    if not ok_r:
+        # Fail closed: without B-applied evidence the rejoin poll could
+        # credit B's stale pre-withdraw active row. Stop the tail here.
+        failed = [n for n, ok in RESULTS if not ok]
+        print(f"FOUNDING LIVE: {len(RESULTS) - len(failed)}/{len(RESULTS)} passed")
+        if EXPECTED_FAILS:
+            print(f"FOUNDING LIVE: {len(EXPECTED_FAILS)} EXPECTED-FAIL pending model decision (purge-on-withdraw vs visible withdrawn tombstone): {EXPECTED_FAILS}")
+        return 1
     inv3, _wk3 = make_invite("three", h.now() + 24 * 3600)
     s, v = admit_b(h.now())
     report("rejoin: hood admission pending (third invite)", s == 200 and v.get("status") == "pending", f"-> {s}")
@@ -307,7 +355,8 @@ def main():
     aat = h.now()
     asig = FB.member.sign(sha(b"TWNBHACCEPT\0" + FA.member_pk + FB.member_pk + le64(aat) + sha(b"Household B"))).signature.hex()
     s, v = h.req(FB, "POST", B, "/frontdoor/inbox/accept",
-                 {"invite_id": inv3["invite_id"], "accepted_at": aat, "accept_signature": asig})
+                 {"invite_id": inv3["invite_id"], "accepted_at": aat, "accept_signature": asig,
+                  "family_roster": roster_body(FB, [FB.member_pk], aat)})
     report("rejoin: B accepts again", s == 200 and v.get("status") == "accepted", f"-> {s} {v}")
     ok, last = wait_status(B, FB.member_pk.hex(), "active")
     if ok:
