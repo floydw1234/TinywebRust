@@ -318,23 +318,54 @@ export function encodeDirectMessagePayload(text, mediaRef) {
   return DirectMessage.encode(msg).finish();
 }
 
+/** Proto3 minimal wire (omits zero defaults), matching Android/iPhone ProtoWriter. */
+export function encodeDirectMessagePayloadMinimal(text, mediaRef) {
+  const { DirectMessage } = mediaTypes();
+  const obj = { text: text || '' };
+  if (mediaRef && mediaRef.length) obj.media_ref = new Uint8Array(mediaRef);
+  return DirectMessage.encode(DirectMessage.create(obj)).finish();
+}
+
+function normalizedDirectMessage(decoded) {
+  const mediaRef = decoded.media_ref && decoded.media_ref.length > 0
+    ? new Uint8Array(decoded.media_ref) : null;
+  const replyToTimestamp = decoded.reply_to_timestamp ? Number(decoded.reply_to_timestamp) : 0;
+  return { text: decoded.text || '', mediaRef, replyToTimestamp };
+}
+
+function directMessageWireForms(norm) {
+  const { DirectMessage } = mediaTypes();
+  const minimalObj = { text: norm.text };
+  if (norm.mediaRef) minimalObj.media_ref = norm.mediaRef;
+  if (norm.replyToTimestamp) minimalObj.reply_to_timestamp = norm.replyToTimestamp;
+  const minimal = DirectMessage.encode(DirectMessage.create(minimalObj)).finish();
+  const explicitDefaults = DirectMessage.encode(DirectMessage.create({
+    text: norm.text,
+    media_ref: norm.mediaRef || new Uint8Array(0),
+    reply_to_timestamp: norm.replyToTimestamp,
+  })).finish();
+  return [minimal, explicitDefaults];
+}
+
+function bytesEqual(a, b) {
+  return a.length === b.length && a.every((byte, i) => byte === b[i]);
+}
+
 /**
  * Decode a decrypted chat payload. Media payloads are DirectMessage
  * protobuf; legacy bench payloads are raw UTF-8 text. A protobuf
- * reading is accepted only when it re-encodes to the same bytes.
+ * reading is accepted when wire bytes match either proto3-minimal
+ * encoding (zero defaults omitted) or explicit-default encoding
+ * (protobufjs bench send path), so cross-client payloads stay valid.
  */
 export function decodeChatPayload(plaintext) {
   const bytes = new Uint8Array(plaintext);
   try {
     const { DirectMessage } = mediaTypes();
     const decoded = DirectMessage.decode(bytes);
-    const mediaRef = decoded.media_ref && decoded.media_ref.length > 0 ? new Uint8Array(decoded.media_ref) : null;
-    const reencoded = DirectMessage.encode(DirectMessage.create({
-      text: decoded.text || '', media_ref: mediaRef || new Uint8Array(0),
-      reply_to_timestamp: decoded.reply_to_timestamp || 0,
-    })).finish();
-    if (reencoded.length === bytes.length && reencoded.every((b, i) => b === bytes[i])) {
-      return { text: decoded.text || '', mediaRef, isMedia: !!mediaRef };
+    const norm = normalizedDirectMessage(decoded);
+    if (directMessageWireForms(norm).some((wire) => bytesEqual(wire, bytes))) {
+      return { text: norm.text, mediaRef: norm.mediaRef, isMedia: !!norm.mediaRef };
     }
   } catch (e) { /* fall through to raw text */ }
   return { text: new TextDecoder().decode(bytes), mediaRef: null, isMedia: false };

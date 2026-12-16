@@ -7,7 +7,8 @@ import {
   validateChatMediaFile, assertCiphertextWithinCap, encryptBlob, decryptBlob,
   wrapBlobKey, unwrapBlobKey, buildBlobAnnouncementEnvelope,
   parseBlobAnnouncementEnvelope, blobDigest, encodeDirectMessagePayload,
-  decodeChatPayload, resolveMediaState, sha256Bytes, MAX_CHAT_PHOTO_BYTES, MAX_CHAT_VIDEO_BYTES,
+  encodeDirectMessagePayloadMinimal, decodeChatPayload, resolveMediaState, sha256Bytes,
+  MAX_CHAT_PHOTO_BYTES, MAX_CHAT_VIDEO_BYTES,
 } from './chatMedia';
 
 beforeAll(async () => { await sodium.ready; });
@@ -86,6 +87,28 @@ test('chat payload: media protobuf round-trips, legacy text stays text', () => {
   const emptyCaption = decodeChatPayload(encodeDirectMessagePayload('', blobId));
   expect(emptyCaption.isMedia).toBe(true);
   expect(emptyCaption.text).toBe('');
+});
+
+test('chat payload: Android-shaped minimal protobuf decodes as media', () => {
+  const blobId = sha256Bytes(new Uint8Array([7, 7, 7]));
+  const caption = 'crossproof bench photo caption';
+  const androidPayload = encodeDirectMessagePayloadMinimal(caption, blobId);
+  const benchPayload = encodeDirectMessagePayload(caption, blobId);
+  expect(androidPayload.length).toBeLessThan(benchPayload.length);
+  const fromAndroid = decodeChatPayload(androidPayload);
+  expect(fromAndroid.isMedia).toBe(true);
+  expect(fromAndroid.text).toBe(caption);
+  expect(fromAndroid.mediaRef).toEqual(blobId);
+  const fromBench = decodeChatPayload(benchPayload);
+  expect(fromBench.isMedia).toBe(true);
+  expect(fromBench.mediaRef).toEqual(blobId);
+});
+
+test('chat payload: non-protobuf bytes stay legacy text', () => {
+  const garbage = new Uint8Array([0xff, 0xfe, 0xfd]);
+  const decoded = decodeChatPayload(garbage);
+  expect(decoded.isMedia).toBe(false);
+  expect(decoded.mediaRef).toBe(null);
 });
 
 test('four media states resolve from facts', () => {
