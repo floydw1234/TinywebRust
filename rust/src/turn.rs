@@ -5,9 +5,13 @@
 //! it POSTs to the control plane with the same wake secret the
 //! push wake client uses (`TINYWEB_WAKE_SECRET`, sent as
 //! `X-Tinyweb-Wake-Secret`), and the control plane mints the
-//! short-lived Cloudflare credentials. A successful response is
-//! cached for up to one hour. The secret and the credential
-//! material are never logged; only `turn:` outcome lines are.
+//! short-lived Cloudflare credentials. The endpoint defaults
+//! to [`DEFAULT_TURN_URL`] and is overridable with
+//! `TINYWEB_TURN_URL`, read once by the node-config layer
+//! (`NodeConfig::turn_url`) like `TINYWEB_WAKE_URL`. A
+//! successful response is cached for up to one hour. The
+//! secret and the credential material are never logged; only
+//! `turn:` outcome lines are.
 
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -162,6 +166,28 @@ impl TurnService {
             valid_until,
         });
         Ok((fetched.ice_servers, now, false))
+    }
+}
+
+/// TURN configuration: where credentials are fetched from and
+/// the shared wake secret proving this box may fetch them.
+/// Built from `NodeConfig` at startup — the one config owner,
+/// like `push::WakeConfig` — never read from the environment
+/// again here.
+#[derive(Clone, PartialEq, Eq)]
+pub struct TurnConfig {
+    pub url: String,
+    pub secret: Option<String>,
+}
+
+impl TurnConfig {
+    /// Build the TURN service, or `None` when no wake secret
+    /// is configured (credentials disabled; the endpoint
+    /// replies 503).
+    pub fn service(&self) -> Option<Arc<TurnService>> {
+        self.secret
+            .as_ref()
+            .map(|secret| Arc::new(TurnService::new(self.url.clone(), secret.clone())))
     }
 }
 

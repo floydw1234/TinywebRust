@@ -94,6 +94,10 @@ pub struct NodeConfig {
     /// Shared secret for the wake endpoint
     /// (`TINYWEB_WAKE_SECRET`); `None` disables wake-ups.
     pub wake_secret: Option<String>,
+    /// Control-plane TURN credentials endpoint
+    /// (`TINYWEB_TURN_URL`); shares `wake_secret`, so `None`
+    /// there disables TURN credentials too.
+    pub turn_url: String,
     /// Box classifier / auto-scan switch (`TINYWEB_CLASSIFIER`);
     /// `false` skips scanner construction entirely (no ONNX init).
     pub classifier_enabled: bool,
@@ -157,6 +161,7 @@ impl Default for NodeConfig {
             log_level: "INFO".to_string(),
             wake_url: push::DEFAULT_WAKE_URL.to_string(),
             wake_secret: None,
+            turn_url: turn::DEFAULT_TURN_URL.to_string(),
             classifier_enabled: true,
             light_datasets: Vec::new(),
             full_datasets: Vec::new(),
@@ -418,6 +423,11 @@ pub fn apply_env_overrides(config: &mut NodeConfig) {
     if let Ok(v) = std::env::var("TINYWEB_WAKE_SECRET") {
         if !v.is_empty() {
             config.wake_secret = Some(v);
+        }
+    }
+    if let Ok(v) = std::env::var("TINYWEB_TURN_URL") {
+        if !v.is_empty() {
+            config.turn_url = v;
         }
     }
     if let Ok(v) = std::env::var("TINYWEB_CLASSIFIER") {
@@ -1887,10 +1897,11 @@ pub fn run() -> i32 {
     }
     // TURN credentials share the wake secret; without it the
     // endpoint replies 503 (not configured).
-    let turn_service = config
-        .wake_secret
-        .as_ref()
-        .map(|secret| Arc::new(turn::TurnService::new(turn::DEFAULT_TURN_URL, secret.clone())));
+    let turn_config = turn::TurnConfig {
+        url: config.turn_url.clone(),
+        secret: config.wake_secret.clone(),
+    };
+    let turn_service = turn_config.service();
     if turn_service.is_none() {
         println!("turn: credentials disabled (TINYWEB_WAKE_SECRET not set)");
     }
@@ -2090,6 +2101,110 @@ mod tests {
             secret: Some("test-secret".to_string()),
         };
         assert!(wake.service().is_some());
+    }
+
+    #[test]
+    fn turn_url_env_override_replaces_default_only_when_non_empty() {
+        // This single test owns the TINYWEB_TURN_URL mutation
+        // and restores the ambient value afterwards.
+        let previous = std::env::var("TINYWEB_TURN_URL").ok();
+        // Unset: default unchanged.
+        std::env::remove_var("TINYWEB_TURN_URL");
+        let mut cfg = NodeConfig::default();
+        apply_env_overrides(&mut cfg);
+        assert_eq!(cfg.turn_url, turn::DEFAULT_TURN_URL);
+        // Set: the override replaces the default.
+        std::env::set_var(
+            "TINYWEB_TURN_URL",
+            "https://relay.example.test/v1/turn/credentials",
+        );
+        let mut cfg = NodeConfig::default();
+        apply_env_overrides(&mut cfg);
+        assert_eq!(
+            cfg.turn_url,
+            "https://relay.example.test/v1/turn/credentials"
+        );
+        // Empty: same non-empty rule as TINYWEB_WAKE_URL, so the
+        // default is unchanged.
+        std::env::set_var("TINYWEB_TURN_URL", "");
+        let mut cfg = NodeConfig::default();
+        apply_env_overrides(&mut cfg);
+        assert_eq!(cfg.turn_url, turn::DEFAULT_TURN_URL);
+        match previous {
+            Some(v) => std::env::set_var("TINYWEB_TURN_URL", v),
+            None => std::env::remove_var("TINYWEB_TURN_URL"),
+        }
+    }
+
+    #[test]
+    fn turn_url_defaults_to_hosted_endpoint_without_secret() {
+        let cfg = NodeConfig::default();
+        assert_eq!(cfg.turn_url, "https://tinyweb.win/v1/turn/credentials");
+        assert_eq!(cfg.turn_url, turn::DEFAULT_TURN_URL);
+        assert_eq!(cfg.wake_secret, None);
+        // No shared secret -> no service (credentials disabled:
+        // the startup condition for the
+        // `turn: credentials disabled (TINYWEB_WAKE_SECRET not
+        // set)` line, exactly as the wake path gates on None).
+        let turn_config = turn::TurnConfig {
+            url: cfg.turn_url.clone(),
+            secret: cfg.wake_secret.clone(),
+        };
+        assert!(turn_config.service().is_none());
+        // An override alone does not enable the service.
+        let turn_config = turn::TurnConfig {
+            url: "https://relay.example.test/v1/turn/credentials".to_string(),
+            secret: cfg.wake_secret.clone(),
+        };
+        assert!(turn_config.service().is_none());
+        let turn_config = turn::TurnConfig {
+            url: cfg.turn_url.clone(),
+            secret: Some("test-secret".to_string()),
+        };
+        assert!(turn_config.service().is_some());
+    }
+
+    #[test]
+    fn turn_service_fetches_from_configured_turn_url() {
+        struct CapturingFetcher {
+            url: Mutex<Option<String>>,
+        }
+
+        impl turn::TurnFetcher for CapturingFetcher {
+            fn fetch_turn_credentials(
+                &self,
+                url: &str,
+                _secret: &str,
+            ) -> Result<turn::TurnFetchResult, String> {
+                *self.url.lock().unwrap() = Some(url.to_string());
+                Ok(turn::TurnFetchResult {
+                    ice_servers: vec![
+                        serde_json::json!({"urls": "turn:example.invalid:3478"}),
+                    ],
+                    upstream_ttl_seconds: None,
+                })
+            }
+        }
+
+        let mut cfg = NodeConfig::default();
+        cfg.turn_url = "https://relay.example.test/v1/turn/credentials".to_string();
+        cfg.wake_secret = Some("test-secret".to_string());
+        let fetcher = Arc::new(CapturingFetcher {
+            url: Mutex::new(None),
+        });
+        // The construction TurnConfig::service() performs (via
+        // TurnService::new), with the fetcher seam it delegates
+        // to so the fetch URL is observable.
+        let service = turn::TurnService::with_fetcher(
+            cfg.turn_url.clone(),
+            cfg.wake_secret.clone().unwrap(),
+            fetcher.clone(),
+        );
+        service.credentials(1_700_000_000).unwrap();
+        assert_eq!(
+            fetcher.url.lock().unwrap().as_deref(),
+            Some("https://relay.example.test/v1/turn/credentials")
+        );
     }
 
     #[test]
