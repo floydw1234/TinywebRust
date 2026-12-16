@@ -4548,22 +4548,36 @@ impl Store {
                 }
             }
             for roster in self.neighborhood_family_rosters_list()? {
-                let active = members.iter().any(|row| {
-                    row.status == "active"
-                        && row.household_founder_pubkey == roster.household_founder_pubkey
-                });
-                if !active || !roster.member_pubkeys.contains(pubkey) {
+                if !roster.member_pubkeys.contains(pubkey) {
                     continue;
                 }
-                if !roster.signature.is_empty()
+                let verified = !roster.signature.is_empty()
                     && crate::identity::verify_neighborhood_roster(
                         &roster.household_founder_pubkey,
                         &roster.member_pubkeys,
                         roster.updated_at,
                         &roster.signature,
                     )
-                    .is_err()
-                {
+                    .is_ok();
+                // Replicated founder: a founder-signed roster copy
+                // is self-attesting for its own household founder,
+                // even when no `active` member row has landed on
+                // this box (membership by roster replication, not
+                // local seeding). Without this, lobby presence
+                // verification (`registered_or_hood_member`) and
+                // every hood auth gate refused that founder.
+                // Ordinary members still require an active row.
+                if roster.household_founder_pubkey == *pubkey && verified {
+                    return Ok(Some(HouseholdMemberRole::Founder));
+                }
+                let active = members.iter().any(|row| {
+                    row.status == "active"
+                        && row.household_founder_pubkey == roster.household_founder_pubkey
+                });
+                if !active {
+                    continue;
+                }
+                if !roster.signature.is_empty() && !verified {
                     continue;
                 }
                 return Ok(Some(if roster.household_founder_pubkey == *pubkey {
