@@ -14,6 +14,11 @@
 # binary (default /bin/true; override with TEST_ELF=/path). All
 # installs go to temp prefixes with --skip-founder --no-start, so
 # nothing is started and no state is founded.
+#
+# Cases E-G cover gap 1 (bookworm proof): stock Debian 12 ships
+# neither curl nor wget, and verify_health needs one of them. With
+# neither, the installer must refuse BEFORE doing any work, naming
+# curl and the apt-get fix; with wget only it must use wget.
 
 set -uo pipefail
 
@@ -154,6 +159,99 @@ RC_D=$?
 [ "$RC_D" -ne 0 ] && ok "wrong-arch binary is refused without binutils" \
     || bad "wrong-arch binary is refused without binutils"
 check "arch refusal names the mismatch" grep -q 'binary arch mismatch' "$OUT_D"
+
+# ---------------------------------------------------------------------------
+# Cases E-G: download-tool gate (gap 1). Farms exclude download
+# tools only, so these cases isolate that gate from the binutils one.
+# ---------------------------------------------------------------------------
+build_farm() { # build_farm <dir> <excluded name...>
+    local farm="$1"; shift
+    mkdir -p "$farm"
+    local excl=" $* " d f name
+    for d in /usr/bin /bin; do
+        [ -d "$d" ] || continue
+        for f in "$d"/*; do
+            name="$(basename "$f")"
+            case "$excl" in *" $name "*) continue ;; esac
+            [ -e "$farm/$name" ] || ln -s "$f" "$farm/$name" 2>/dev/null || true
+        done
+    done
+}
+run_farm() { # run_farm <farm> <args...>
+    local farm="$1"; shift
+    env -i PATH="$farm" HOME="$TMP/home" /bin/bash "$INSTALL_SH" "$@"
+}
+
+FARM_NODL="$TMP/farm-nodl"
+build_farm "$FARM_NODL" curl wget
+check "no-download-tool PATH has no curl" bash -c "! env -i PATH='$FARM_NODL' /bin/bash -c 'command -v curl'"
+check "no-download-tool PATH has no wget" bash -c "! env -i PATH='$FARM_NODL' /bin/bash -c 'command -v wget'"
+check "no-download-tool PATH still has grep" bash -c "env -i PATH='$FARM_NODL' /bin/bash -c 'command -v grep'"
+
+# Case E: neither curl nor wget -> refuse early, before any work.
+# No --no-start here: this is the stock-box customer command shape.
+OUT_E="$TMP/out-e.txt"
+run_farm "$FARM_NODL" --binary "$TEST_ELF" --prefix "$TMP/box-e" \
+    --skip-founder --api-port 18711 --gossip-port 19711 >"$OUT_E" 2>&1
+RC_E=$?
+[ "$RC_E" -ne 0 ] && ok "no curl/wget install refuses (exit $RC_E)" \
+    || bad "no curl/wget install refuses (got exit 0)"
+check "refusal says no download tool was found" grep -q 'no download tool found' "$OUT_E"
+check "refusal names curl" grep -q 'curl' "$OUT_E"
+check "refusal names the apt fix" grep -q 'apt-get install -y curl' "$OUT_E"
+check "refusal says nothing was installed yet" grep -q 'Nothing has been installed yet' "$OUT_E"
+check "refusal happens before binary verification" bash -c "! grep -q 'binary verified' '$OUT_E'"
+check "refusal does not blame the node health" bash -c "! grep -q '/health did not answer' '$OUT_E'"
+check "refusal creates no prefix" bash -c "! test -e '$TMP/box-e'"
+
+# --print-platform does no install work, so it stays exempt.
+OUT_E2="$TMP/out-e2.txt"
+run_farm "$FARM_NODL" --print-platform >"$OUT_E2" 2>&1
+RC_E2=$?
+[ "$RC_E2" -eq 0 ] && ok "--print-platform works without curl/wget" \
+    || bad "--print-platform works without curl/wget (got exit $RC_E2)"
+
+# Case F: wget but no curl -> early check passes and picks wget.
+if command -v wget >/dev/null 2>&1; then
+    FARM_WGET="$TMP/farm-wget"
+    build_farm "$FARM_WGET" curl
+    check "wget-only PATH has no curl" bash -c "! env -i PATH='$FARM_WGET' /bin/bash -c 'command -v curl'"
+    check "wget-only PATH has wget" bash -c "env -i PATH='$FARM_WGET' /bin/bash -c 'command -v wget'"
+    OUT_F="$TMP/out-f.txt"
+    run_farm "$FARM_WGET" --binary "$TEST_ELF" --prefix "$TMP/box-f" \
+        --skip-founder --no-start >"$OUT_F" 2>&1
+    RC_F=$?
+    [ "$RC_F" -eq 0 ] && ok "wget-only install exits 0" || bad "wget-only install exits 0 (got $RC_F)"
+    check "wget-only install selects wget" grep -q 'download tool: wget' "$OUT_F"
+    check "wget-only install lands the binary" test -f "$TMP/box-f/tinyweb"
+
+    # With start enabled it must get past the early gate too (the
+    # /bin/true stand-in then exits, which is a different failure).
+    OUT_F2="$TMP/out-f2.txt"
+    run_farm "$FARM_WGET" --binary "$TEST_ELF" --prefix "$TMP/box-f2" \
+        --skip-founder --api-port 18712 --gossip-port 19712 >"$OUT_F2" 2>&1
+    check "wget-only started install passes the download-tool gate" \
+        grep -q 'download tool: wget' "$OUT_F2"
+    check "wget-only started install is not refused for a missing tool" \
+        bash -c "! grep -q 'no download tool found' '$OUT_F2'"
+else
+    echo "skip - case F: no wget on the test host" >&2
+fi
+
+# Case G: curl but no wget -> early check passes and picks curl.
+if command -v curl >/dev/null 2>&1; then
+    FARM_CURL="$TMP/farm-curl"
+    build_farm "$FARM_CURL" wget
+    OUT_G="$TMP/out-g.txt"
+    run_farm "$FARM_CURL" --binary "$TEST_ELF" --prefix "$TMP/box-g" \
+        --skip-founder --no-start >"$OUT_G" 2>&1
+    RC_G=$?
+    [ "$RC_G" -eq 0 ] && ok "curl-only install exits 0" || bad "curl-only install exits 0 (got $RC_G)"
+    check "curl-only install selects curl" grep -q 'download tool: curl' "$OUT_G"
+    check "curl-only install lands the binary" test -f "$TMP/box-g/tinyweb"
+else
+    echo "skip - case G: no curl on the test host" >&2
+fi
 
 echo ""
 echo "test_install: $PASS passed, $FAIL failed"
