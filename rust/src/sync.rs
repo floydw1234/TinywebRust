@@ -887,11 +887,13 @@ pub fn roster_body_json(
             })
         })
         .collect();
+    // Typed emission through the one Store-owned record: a stored
+    // blob that is not a full valid `ClanConfig` emits `Null`
+    // (unfounded), exactly as every reader sees it — never the raw
+    // blob passed through unparsed.
     let clan_config: serde_json::Value = store
-        .clan_config_raw_get()
-        .ok()
-        .flatten()
-        .and_then(|raw| serde_json::from_str(&raw).ok())
+        .clan_config_get()
+        .map(|config| config.to_json_value())
         .unwrap_or(serde_json::Value::Null);
     Ok(serde_json::json!({
         "version": ROSTER_SNAPSHOT_VERSION,
@@ -1535,34 +1537,20 @@ fn apply_peer_roster_snapshot_verified(
     // Clan-config (founding flow): first verified founding wins;
     // a conflicting founder is refused and logged.
     if let Some(clan) = snapshot.get("clan_config").filter(|v| !v.is_null()) {
-        let parsed = (|| -> Option<(crate::store::ClanConfig, String)> {
+        let parsed = (|| -> Option<crate::store::ClanConfig> {
             // The single Store-owned clan parse, over the wire value.
             let config = crate::store::ClanConfig::from_json_value(clan)?;
-            if crate::identity::verify_clan_founding(
-                &config.neighborhood_founder_pubkey,
-                &config.household_id,
-                &config.neighborhood_name,
-                config.founded_at,
-                &config.signature,
-            )
-            .is_err()
-            {
+            if !config.signature_valid() {
                 eprintln!("sync roster: refused clan config: founding signature invalid");
                 return None;
             }
-            Some((config, serde_json::to_string(clan).ok()?))
+            Some(config)
         })();
-        if let Some((config, raw)) = parsed {
+        if let Some(config) = parsed {
             let local = store.clan_config_get().and_then(|existing| {
-                crate::identity::verify_clan_founding(
-                    &existing.neighborhood_founder_pubkey,
-                    &existing.household_id,
-                    &existing.neighborhood_name,
-                    existing.founded_at,
-                    &existing.signature,
-                )
-                .is_ok()
-                .then_some((existing.neighborhood_founder_pubkey, existing.founded_at))
+                existing
+                    .signature_valid()
+                    .then_some((existing.neighborhood_founder_pubkey, existing.founded_at))
             });
             let apply = match local {
                 None => true,
@@ -1572,11 +1560,10 @@ fn apply_peer_roster_snapshot_verified(
                 }
             };
             if apply {
-                let _ = store.clan_config_raw_set(
-                    &raw,
-                    &config.neighborhood_founder_pubkey,
-                    config.founded_at,
-                );
+                // Persist the typed record through the sole writer —
+                // the stored blob is the canonical serialization,
+                // not the peer's wire bytes verbatim.
+                let _ = store.clan_config_set(&config);
             } else if let Some((founder, _)) = local {
                 if founder != config.neighborhood_founder_pubkey {
                     eprintln!("sync roster: refused clan config from a different neighborhood founder");
@@ -3766,16 +3753,15 @@ mod tests {
             .sign(&crate::identity::clan_founding_digest(&nf_pk, &household_id, "Maple Clan", now))
             .to_bytes()
             .to_vec();
-        let clan_json = serde_json::json!({
-            "neighborhood_name": "Maple Clan",
-            "neighborhood_founder_pubkey": hex_encode(&nf_pk),
-            "household_id": household_id,
-            "founding_household_name": "Founding Household",
-            "founded_at": now,
-            "signature": hex_encode(&found_sig),
-        })
-        .to_string();
-        source.clan_config_raw_set(&clan_json, &nf_pk, now).unwrap();
+        let clan = crate::store::ClanConfig {
+            neighborhood_name: "Maple Clan".to_string(),
+            neighborhood_founder_pubkey: nf_pk,
+            household_id: household_id.clone(),
+            founding_household_name: "Founding Household".to_string(),
+            founded_at: now,
+            signature: found_sig.clone(),
+        };
+        source.clan_config_set(&clan).unwrap();
         let admit_sig = nf.sign(&crate::identity::neighborhood_admit_digest(&nf_pk, &hf_pk, "Household A", now)).to_bytes().to_vec();
         let accept_sig = hf.sign(&crate::identity::neighborhood_accept_digest(&nf_pk, &hf_pk, "Household A", now + 1)).to_bytes().to_vec();
         source.neighborhood_member_admit(&hf_pk, "Household A", &nf_pk, now, &admit_sig).unwrap();
@@ -3785,10 +3771,9 @@ mod tests {
         let peer = test_store();
         wire_paired_peer(&peer, "box-a", &node_pk);
         apply_peer_roster_snapshot(&peer, &snapshot).unwrap();
-        let carried: serde_json::Value =
-            serde_json::from_str(&peer.clan_config_raw_get().unwrap().unwrap()).unwrap();
-        assert_eq!(carried["neighborhood_name"], "Maple Clan");
-        assert_eq!(carried["signature"], hex_encode(&found_sig));
+        let carried = peer.clan_config_get().expect("clan carried by snapshot");
+        assert_eq!(carried.neighborhood_name, "Maple Clan");
+        assert_eq!(carried.signature, found_sig);
         // Removal tombstone replicates and wins over the active row.
         let remove_sig = nf
             .sign(&crate::identity::neighborhood_remove_digest(&nf_pk, &hf_pk, now + 10))
@@ -3811,21 +3796,47 @@ mod tests {
         assert_eq!(rows[0].removed_signature, remove_sig);
         // A forged founding signature is refused: no clan lands.
         let forged = test_store();
-        let bad_json = serde_json::json!({
-            "neighborhood_name": "Forged Clan",
-            "neighborhood_founder_pubkey": hex_encode(&nf_pk),
-            "household_id": household_id,
-            "founding_household_name": "Founding Household",
-            "founded_at": now,
-            "signature": hex_encode(&[0u8; 64]),
-        })
-        .to_string();
-        forged.clan_config_raw_set(&bad_json, &nf_pk, now).unwrap();
+        let bad = crate::store::ClanConfig {
+            neighborhood_name: "Forged Clan".to_string(),
+            neighborhood_founder_pubkey: nf_pk,
+            household_id: household_id.clone(),
+            founding_household_name: "Founding Household".to_string(),
+            founded_at: now,
+            signature: vec![0u8; 64],
+        };
+        forged.clan_config_set(&bad).unwrap();
         let forged_snapshot = roster_snapshot_response_json(&forged, &node_pk, &node, now).unwrap();
         let peer3 = test_store();
         wire_paired_peer(&peer3, "box-a", &node_pk);
         apply_peer_roster_snapshot(&peer3, &forged_snapshot).unwrap();
-        assert!(peer3.clan_config_raw_get().unwrap().is_none());
+        assert!(peer3.clan_config_get().is_none());
+    }
+
+    #[test]
+    fn roster_snapshot_partial_clan_blob_emits_null() {
+        // A partial stored blob (only the founder field) is
+        // unfounded at the one Store parse; snapshot emission must
+        // agree (`Null`) instead of passing the raw blob through
+        // unparsed to peers.
+        let node = SigningKey::from_bytes(&[0xAD; 32]);
+        let node_pk = node.verifying_key().to_bytes();
+        let nf_pk = SigningKey::from_bytes(&[0x61; 32]).verifying_key().to_bytes();
+        let source = test_store();
+        let now = now_unix();
+        let partial =
+            serde_json::json!({"neighborhood_founder_pubkey": hex_encode(&nf_pk)}).to_string();
+        source.household_config_init().unwrap();
+        source.connection().execute(
+            "INSERT INTO household_config (key, value, updated_by, updated_at) VALUES ('clan_config', ?1, ?2, ?3)",
+            rusqlite::params![partial, &nf_pk[..], now as i64],
+        ).unwrap();
+        assert!(source.clan_config_get().is_none());
+        let snapshot = roster_snapshot_response_json(&source, &node_pk, &node, now).unwrap();
+        assert!(
+            snapshot["clan_config"].is_null(),
+            "partial blob must emit Null, got: {}",
+            snapshot["clan_config"]
+        );
     }
 
     #[test]
