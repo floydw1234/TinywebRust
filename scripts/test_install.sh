@@ -19,6 +19,11 @@
 # neither curl nor wget, and verify_health needs one of them. With
 # neither, the installer must refuse BEFORE doing any work, naming
 # curl and the apt-get fix; with wget only it must use wget.
+#
+# Cases H-J cover gap G8 (stop path): the generated stop.sh must
+# treat a zombie pid (exited but unreaped, as under a PID 1 that
+# never reaps) as stopped, while keeping the SIGKILL escalation
+# for genuinely-running pids.
 
 set -uo pipefail
 
@@ -251,6 +256,135 @@ if command -v curl >/dev/null 2>&1; then
     check "curl-only install lands the binary" test -f "$TMP/box-g/tinyweb"
 else
     echo "skip - case G: no curl on the test host" >&2
+fi
+
+# ---------------------------------------------------------------------------
+# Cases H-J: stop.sh liveness probe (G8). Needs a generated prefix,
+# so like the cases above it needs a download tool on the host.
+# ---------------------------------------------------------------------------
+if command -v curl >/dev/null 2>&1 || command -v wget >/dev/null 2>&1; then
+    gen_stop_box() { # gen_stop_box <boxdir>
+        /bin/bash "$INSTALL_SH" --binary "$TEST_ELF" --prefix "$1" \
+            --skip-founder --no-start >/dev/null 2>&1
+    }
+    proc_state() { # proc_state <pid> -> single letter from /proc/pid/stat
+        local stat
+        stat="$(cat "/proc/$1/stat" 2>/dev/null || true)"
+        [ -n "$stat" ] || return 0
+        stat="${stat##*) }"
+        printf '%s' "${stat%% *}"
+    }
+    pid_dead() { # pid_dead <pid> -> true when gone or a zombie
+        # Fixtures are children of this shell, so after stop.sh kills
+        # one it lingers as OUR zombie until wait reaps it; kill -0
+        # still succeeds on it. Gone-or-Z is the honest dead check.
+        kill -0 "$1" 2>/dev/null || return 0
+        [ "$(proc_state "$1")" = "Z" ]
+    }
+
+    # Case H: zombie pid stops fast with no SIGKILL escalation.
+    # The holder subshell execs into sleep, so its quick-exiting
+    # first child is never reaped: a real zombie from pure shell.
+    BOX_H="$TMP/box-h"
+    if gen_stop_box "$BOX_H"; then
+        (sleep 0.05 & exec sleep 30) & HOLDER_H=$!
+        sleep 0.5
+        ZOMBIE_H="$(ps --ppid "$HOLDER_H" -o pid= 2>/dev/null | head -1 | tr -d ' ')"
+        if [ -n "$ZOMBIE_H" ] && kill -0 "$ZOMBIE_H" 2>/dev/null; then
+            [ "$(proc_state "$ZOMBIE_H")" = "Z" ] \
+                && ok "zombie fixture is really state Z" \
+                || bad "zombie fixture is really state Z"
+            echo "$ZOMBIE_H" > "$BOX_H/tinyweb.pid"
+            OUT_H="$TMP/out-h.txt"
+            START_H="$(date +%s)"
+            (cd "$BOX_H" && ./stop.sh >"$OUT_H" 2>&1)
+            RC_H=$?
+            ELAPSED_H=$(($(date +%s) - START_H))
+            [ "$RC_H" -eq 0 ] && ok "zombie pid stop exits 0" \
+                || bad "zombie pid stop exits 0 (got $RC_H)"
+            check "zombie pid stop is fast (took ${ELAPSED_H}s)" \
+                bash -c "[ '$ELAPSED_H' -le 5 ]"
+            check "zombie pid stop never escalates to SIGKILL" \
+                bash -c "! grep -q 'sending SIGKILL' '$OUT_H'"
+            check "zombie pid stop prints stopped" \
+                grep -q "stop: node $ZOMBIE_H stopped" "$OUT_H"
+            check "zombie pid stop removes the pidfile" \
+                bash -c "! test -e '$BOX_H/tinyweb.pid'"
+        else
+            bad "zombie fixture came up (holder $HOLDER_H)"
+        fi
+        kill "$HOLDER_H" 2>/dev/null || true
+        wait "$HOLDER_H" 2>/dev/null || true
+    else
+        bad "stop.sh fixture prefix generates (case H)"
+    fi
+
+    # Case I: normal running pid stops fast via SIGTERM, no SIGKILL.
+    BOX_I="$TMP/box-i"
+    if gen_stop_box "$BOX_I"; then
+        (cd "$BOX_I" && exec -a g8stopfixt sleep 30) & SLEEP_I=$!
+        sleep 0.3
+        if kill -0 "$SLEEP_I" 2>/dev/null && [ "$(proc_state "$SLEEP_I")" != "Z" ]; then
+            ok "running fixture is alive and not a zombie"
+            echo "$SLEEP_I" > "$BOX_I/tinyweb.pid"
+            OUT_I="$TMP/out-i.txt"
+            START_I="$(date +%s)"
+            (cd "$BOX_I" && ./stop.sh >"$OUT_I" 2>&1)
+            RC_I=$?
+            ELAPSED_I=$(($(date +%s) - START_I))
+            [ "$RC_I" -eq 0 ] && ok "running pid stop exits 0" \
+                || bad "running pid stop exits 0 (got $RC_I)"
+            check "running pid stop is fast (took ${ELAPSED_I}s)" \
+                bash -c "[ '$ELAPSED_I' -le 5 ]"
+            check "running pid stop needs no SIGKILL" \
+                bash -c "! grep -q 'sending SIGKILL' '$OUT_I'"
+            pid_dead "$SLEEP_I" \
+                && ok "running pid is dead after stop" \
+                || bad "running pid is dead after stop"
+        else
+            bad "running fixture came up alive"
+        fi
+        kill -9 "$SLEEP_I" 2>/dev/null || true
+        wait "$SLEEP_I" 2>/dev/null || true
+    else
+        bad "stop.sh fixture prefix generates (case I)"
+    fi
+
+    # Case J: SIGTERM-ignoring pid still gets the SIGKILL backstop.
+    # Burns the full grace by design; proves the escalation survives.
+    BOX_J="$TMP/box-j"
+    if gen_stop_box "$BOX_J"; then
+        (cd "$BOX_J"; trap '' TERM; exec -a g8stopign sleep 40) & IGNORE_J=$!
+        sleep 0.3
+        kill -TERM "$IGNORE_J" 2>/dev/null || true
+        sleep 0.3
+        if kill -0 "$IGNORE_J" 2>/dev/null; then
+            ok "ignorer fixture survives SIGTERM"
+            echo "$IGNORE_J" > "$BOX_J/tinyweb.pid"
+            OUT_J="$TMP/out-j.txt"
+            START_J="$(date +%s)"
+            (cd "$BOX_J" && ./stop.sh >"$OUT_J" 2>&1)
+            RC_J=$?
+            ELAPSED_J=$(($(date +%s) - START_J))
+            [ "$RC_J" -eq 0 ] && ok "ignorer stop exits 0" \
+                || bad "ignorer stop exits 0 (got $RC_J)"
+            check "ignorer stop waits the grace (took ${ELAPSED_J}s)" \
+                bash -c "[ '$ELAPSED_J' -ge 9 ]"
+            check "ignorer stop escalates to SIGKILL" \
+                grep -q 'sending SIGKILL' "$OUT_J"
+            pid_dead "$IGNORE_J" \
+                && ok "ignorer pid is dead after stop" \
+                || bad "ignorer pid is dead after stop"
+        else
+            bad "ignorer fixture came up TERM-proof"
+        fi
+        kill -9 "$IGNORE_J" 2>/dev/null || true
+        wait "$IGNORE_J" 2>/dev/null || true
+    else
+        bad "stop.sh fixture prefix generates (case J)"
+    fi
+else
+    echo "skip - cases H-J: no curl or wget on the test host" >&2
 fi
 
 echo ""
