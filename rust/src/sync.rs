@@ -1348,36 +1348,30 @@ fn maybe_stop_hood_replication_for_local_household(
     hood: &Store,
     hood_homes: &crate::hood_homes::HoodHomeStores,
 ) {
-    if hood_homes.local_household_founders().is_empty() {
+    let local_founders = hood_homes.local_household_founders();
+    if local_founders.is_empty() {
         return;
     }
-    // Hood-removal purge: a tombstone for this box's own household
-    // (removed or withdrawn), or for the founding household (the
-    // founder-side dissolve, which retires it for everyone), stops
-    // replication here. Serving stops when the router retires the
-    // dataset copy on its next request (see api::DatasetRouter).
-    let founder_dissolved = hood
-        .hood_neighborhood_founder_pubkey()
-        .and_then(|founder| {
-            hood.neighborhood_member_get(&founder).ok().flatten()
-        })
-        .map(|row| row.status == "removed" || row.status == "withdrawn")
-        .unwrap_or(false);
-    if founder_dissolved {
-        if let Err(e) = hood.neighborhood_drop_mesh_peers() {
-            eprintln!("sync roster: hood mesh peer drop failed (founder dissolve): {e}");
-        }
-        return;
-    }
-    for household_founder in hood_homes.local_household_founders() {
-        let Ok(Some(row)) = hood.neighborhood_member_get(&household_founder) else {
-            continue;
-        };
-        if row.status == "removed" || row.status == "withdrawn" {
+    // Hood-removal purge, read through the one store-owned
+    // predicate (`hood_purge_due`): a local household `removed`
+    // by the neighborhood, or the founding household
+    // tombstoned on a non-founder box (the founder-side
+    // dissolve), stops replication here; serving stops when
+    // the router retires the dataset copy on its next request
+    // (see api::DatasetRouter). A local household that
+    // withdrew ITSELF keeps its mesh peers and keeps
+    // replicating — the flagged copy stays current and a
+    // later rejoin approval lands by replication — while the
+    // roster gates refuse it access exactly as a non-member.
+    match hood.hood_purge_due(&local_founders) {
+        Ok(Some(_)) => {
             if let Err(e) = hood.neighborhood_drop_mesh_peers() {
-                eprintln!("sync roster: hood mesh peer drop failed (local household): {e}");
+                eprintln!("sync roster: hood mesh peer drop failed (purge due): {e}");
             }
-            return;
+        }
+        Ok(None) => {}
+        Err(e) => {
+            eprintln!("sync roster: hood purge check failed: {e}");
         }
     }
 }
@@ -3894,6 +3888,87 @@ mod tests {
         assert!(peer.neighborhood_family_roster_get(&hf_pk).unwrap().is_none());
         assert!(!peer.hood_family_member_authorized(&hf_pk).unwrap());
         assert!(!peer.device_is_trusted(&hf_pk, &hf_device_pk, now).unwrap());
+    }
+
+    #[test]
+    fn roster_apply_withdrawn_local_keeps_mesh_removed_local_drops_mesh() {
+        use ed25519_dalek::Signer as _;
+        let node = SigningKey::from_bytes(&[0xAD; 32]);
+        let node_pk = node.verifying_key().to_bytes();
+        let nf = SigningKey::from_bytes(&[0x61; 32]);
+        let nf_pk = nf.verifying_key().to_bytes();
+        let hf = SigningKey::from_bytes(&[0x71; 32]);
+        let hf_pk = hf.verifying_key().to_bytes();
+        let now = now_unix();
+        // This box hosts household hf at home.
+        let home = test_store();
+        let homes = crate::hood_homes::HoodHomeStores::with_entry(
+            hf_pk,
+            std::sync::Arc::new(Mutex::new(home)),
+            None,
+        );
+        // Sender hood: hf active, then self-withdrawn.
+        let source = test_store();
+        let admit_sig = nf
+            .sign(&crate::identity::neighborhood_admit_digest(
+                &nf_pk, &hf_pk, "Household B", now,
+            ))
+            .to_bytes()
+            .to_vec();
+        let accept_sig = hf
+            .sign(&crate::identity::neighborhood_accept_digest(
+                &nf_pk, &hf_pk, "Household B", now + 1,
+            ))
+            .to_bytes()
+            .to_vec();
+        source
+            .neighborhood_member_admit(&hf_pk, "Household B", &nf_pk, now, &admit_sig)
+            .unwrap();
+        assert!(source.neighborhood_member_accept(&hf_pk, now + 1, &accept_sig).unwrap());
+        let withdraw_sig = hf
+            .sign(&crate::identity::neighborhood_withdraw_digest(&nf_pk, &hf_pk, now + 10))
+            .to_bytes()
+            .to_vec();
+        let mut tomb = source.neighborhood_member_get(&hf_pk).unwrap().unwrap();
+        tomb.status = "withdrawn".to_string();
+        tomb.removed_at = Some(now + 10);
+        tomb.removed_signature = withdraw_sig;
+        assert!(source.neighborhood_household_remove_safe(&tomb).unwrap().member_tombstoned);
+        let snapshot = roster_snapshot_response_json(&source, &node_pk, &node, now + 10).unwrap();
+        // Peer hood (this box) with the sender paired as mesh.
+        let mut peer = test_store();
+        peer.set_dataset_kind(crate::store::DatasetKind::Neighborhood);
+        wire_paired_peer(&peer, "box-a", &node_pk);
+        apply_peer_roster_snapshot_with_home(&peer, &snapshot, &homes).unwrap();
+        let row = peer.neighborhood_member_get(&hf_pk).unwrap().unwrap();
+        assert_eq!(row.status, "withdrawn");
+        // Self-withdrawal keeps replication: mesh peers survive,
+        // so a later rejoin approval can still land by sync.
+        assert!(peer.node_trust_is_trusted(&node_pk).unwrap());
+        assert_eq!(peer.gossip_peers_fetch_all().unwrap().len(), 1);
+        assert_eq!(peer.hood_purge_due(&[hf_pk]).unwrap(), None);
+        // Removal by the neighborhood (untouched path): the
+        // newer removed tombstone lands and replication stops.
+        let remove_sig = nf
+            .sign(&crate::identity::neighborhood_remove_digest(&nf_pk, &hf_pk, now + 20))
+            .to_bytes()
+            .to_vec();
+        let mut rtomb = source.neighborhood_member_get(&hf_pk).unwrap().unwrap();
+        rtomb.status = "removed".to_string();
+        rtomb.removed_at = Some(now + 20);
+        rtomb.removed_signature = remove_sig;
+        source.neighborhood_household_remove_safe(&rtomb).unwrap();
+        assert_eq!(
+            source.neighborhood_member_get(&hf_pk).unwrap().unwrap().status,
+            "removed"
+        );
+        let snapshot2 = roster_snapshot_response_json(&source, &node_pk, &node, now + 20).unwrap();
+        apply_peer_roster_snapshot_with_home(&peer, &snapshot2, &homes).unwrap();
+        let row = peer.neighborhood_member_get(&hf_pk).unwrap().unwrap();
+        assert_eq!(row.status, "removed");
+        assert_eq!(peer.hood_purge_due(&[hf_pk]).unwrap(), Some(now + 20));
+        assert!(!peer.node_trust_is_trusted(&node_pk).unwrap());
+        assert!(peer.gossip_peers_fetch_all().unwrap().is_empty());
     }
 
     #[test]
