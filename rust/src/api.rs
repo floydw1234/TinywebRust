@@ -1363,6 +1363,10 @@ pub struct ApiState {
     /// SHA-256 fingerprint (hex) of this box's TLS certificate for
     /// client pinning; unset in unit tests that bypass the listener.
     pub tls_cert_sha256: Option<String>,
+    /// Hood-removal purge: this neighborhood dataset copy has been
+    /// retired on this box (removed/withdrawn household, or founder
+    /// dissolve). Once set, every request on this state refuses 404.
+    pub retired: Arc<AtomicBool>,
 }
 
 impl ApiState {
@@ -1395,6 +1399,7 @@ impl ApiState {
             node_auth_replay_cache: Arc::new(crate::sync::NodeAuthReplayCache::new()),
             enroll_begin_throttle: Arc::new(EnrollBeginThrottle::new()),
             tls_cert_sha256: None,
+            retired: Arc::new(AtomicBool::new(false)),
         }
     }
 
@@ -1429,6 +1434,7 @@ impl ApiState {
             node_auth_replay_cache: Arc::new(crate::sync::NodeAuthReplayCache::new()),
             enroll_begin_throttle: Arc::new(EnrollBeginThrottle::new()),
             tls_cert_sha256: None,
+            retired: Arc::new(AtomicBool::new(false)),
         }
     }
 
@@ -1520,6 +1526,60 @@ impl ApiState {
     pub fn with_tls_cert_sha256(mut self, fingerprint: Option<String>) -> Self {
         self.tls_cert_sha256 = fingerprint;
         self
+    }
+
+    pub fn is_retired(&self) -> bool {
+        self.retired.load(Ordering::SeqCst)
+    }
+
+    pub fn mark_retired(&self) {
+        self.retired.store(true, Ordering::SeqCst);
+    }
+}
+
+/// Whether this hood dataset copy must retire on this box: the
+/// box's own household (primary founder via the home store, falling
+/// back to the hood store's own founder lookup) is tombstoned
+/// (`removed`/`withdrawn`), or the founding household is tombstoned
+/// (founder-side dissolve, which retires it for everyone).
+/// Returns the tombstone time when retirement is due.
+fn hood_retirement_due(state: &ApiState, primary: Option<&ApiState>) -> Option<u64> {
+    if !state.is_neighborhood {
+        return None;
+    }
+    let store = state.store.lock().unwrap();
+    let members = store.neighborhood_members_list().ok()?;
+    let clan_founder = clan_config_get(&store).map(|c| c.neighborhood_founder_pubkey);
+    // Founder dissolve first: it applies to every box.
+    if let Some(founder) = clan_founder {
+        if let Some(row) = members.iter().find(|m| m.household_founder_pubkey == founder) {
+            if row.status == "removed" || row.status == "withdrawn" {
+                return Some(row.removed_at.unwrap_or(0));
+            }
+        }
+    }
+    let local = primary
+        .and_then(|p| {
+            p.store
+                .lock()
+                .ok()
+                .and_then(|g| g.member_role_founders_pubkey().ok().flatten())
+        })
+        .or_else(|| {
+        state
+            .home_store
+            .as_ref()
+            .and_then(|h| h.lock().ok())
+            .and_then(|g| g.member_role_founders_pubkey().ok().flatten())
+    });
+    let local = local?;
+    let row = members
+        .iter()
+        .find(|m| m.household_founder_pubkey == local)?;
+    if row.status == "removed" || row.status == "withdrawn" {
+        Some(row.removed_at.unwrap_or(0))
+    } else {
+        None
     }
 }
 
@@ -1899,6 +1959,54 @@ impl DatasetRouter {
         self.extras.read().unwrap().iter().any(|(n, _)| n == name)
     }
 
+    /// Unregister a dataset; returns its state when present.
+    pub fn unregister_dataset(&self, name: &str) -> Option<ApiState> {
+        let mut extras = self.extras.write().unwrap();
+        let pos = extras.iter().position(|(n, _)| n == name)?;
+        Some(extras.remove(pos).1)
+    }
+
+    /// Retire one neighborhood dataset copy on this box
+    /// (hood-removal purge): stop serving it, drop its mesh peers
+    /// so replication stops, remove its manifest entry, and move
+    /// its files aside recoverably (never hard-delete). Returns
+    /// `false` when no such dataset is served.
+    pub fn retire_neighborhood_dataset(&self, name: &str, retired_at: u64) -> bool {
+        let Some(state) = self.unregister_dataset(name) else {
+            // Already unregistered: still flag a held state if any.
+            return false;
+        };
+        state.mark_retired();
+        {
+            let store = state.store.lock().unwrap();
+            let _ = store.neighborhood_drop_mesh_peers();
+        }
+        if let Some(path) = &self.neighborhood_storage.manifest_path {
+            if let Err(e) = crate::remove_created_neighborhood_dataset(path, name) {
+                eprintln!("api neighborhoods: retire manifest removal failed for {name}: {e}");
+            }
+        }
+        if let Some(root) = &self.neighborhood_storage.datasets_root {
+            if let Some(dest) = crate::retire_neighborhood_dataset_dir(root, name, retired_at) {
+                eprintln!(
+                    "api neighborhoods: retired dataset {name} files moved aside to {}",
+                    dest.display()
+                );
+            }
+        }
+        true
+    }
+
+    /// Retire `name` when its hood copy is due (see
+    /// `hood_retirement_due`). Returns whether it retired.
+    fn maybe_retire_neighborhood(&self, name: &str, state: &ApiState) -> bool {
+        let Some(at) = hood_retirement_due(state, Some(&self.primary)) else {
+            return false;
+        };
+        eprintln!("api neighborhoods: retiring local copy of dataset {name} (tombstone at {at})");
+        self.retire_neighborhood_dataset(name, at)
+    }
+
     /// Remove a just-built dataset's files so a failed founding
     /// cannot be revived by the startup directory scan.
     fn discard_neighborhood_files(&self, name: &str) {
@@ -1971,11 +2079,34 @@ impl DatasetRouter {
             let state = self.dataset_state(name);
             return match state {
                 Some(state) => {
+                    // Hood-removal purge: a copy already due for
+                    // retirement (tombstone replicated earlier)
+                    // retires before serving anything further. The
+                    // remove/withdraw call that creates the
+                    // tombstone is exempt here so it can return
+                    // its 200; it retires just below instead.
+                    let is_remove_withdraw = matches!(
+                        route(&remainder),
+                        Route::NeighborhoodRemove | Route::NeighborhoodWithdraw
+                    );
+                    if state.is_neighborhood
+                        && !is_remove_withdraw
+                        && self.maybe_retire_neighborhood(name, &state)
+                    {
+                        return Response::json_error(404, "Not Found");
+                    }
                     // Query lives in its own field (see Request),
                     // so only the path is rewritten.
                     let mut routed = request.clone();
                     routed.path = remainder;
-                    handle_request(&state, &routed)
+                    let response = handle_request(&state, &routed);
+                    if state.is_neighborhood
+                        && response.status == 200
+                        && is_remove_withdraw
+                    {
+                        let _ = self.maybe_retire_neighborhood(name, &state);
+                    }
+                    response
                 }
                 None => Response::json_error(404, "Not Found"),
             };
@@ -1985,6 +2116,13 @@ impl DatasetRouter {
 
     /// `GET /datasets`: one object per dataset, primary first.
     fn handle_datasets(&self) -> Response {
+        // Retire any hood copy whose tombstone already replicated
+        // here, so the listing never advertises a retired hood.
+        for name in self.dataset_names() {
+            if let Some(state) = self.dataset_state(&name) {
+                let _ = self.maybe_retire_neighborhood(&name, &state);
+            }
+        }
         let mut out = vec![Self::dataset_entry("primary", &self.primary)];
         let extras = self.extras.read().unwrap();
         for (name, state) in extras.iter() {
@@ -3084,6 +3222,9 @@ fn carry_neighborhood_message_to_home(state: &ApiState, msg: &Message) {
 /// global OPTIONS first, then the gossipApi routes, then the
 /// messages, user-messages, location and auth modules in order.
 pub fn handle_request(state: &ApiState, request: &Request) -> Response {
+    if state.is_retired() {
+        return Response::json_error(404, "Not Found in the neighborhood");
+    }
     // Global CORS preflight (gossipApi.c, must be first).
     if request.method == "OPTIONS" {
         let mut response = Response::empty(200);
@@ -10518,6 +10659,23 @@ fn neighborhood_remove_common(
             // it stops being advertised to peer boxes; peers drop
             // their copies when the tombstone replicates.
             let _ = store.neighborhood_family_roster_delete(&household_founder);
+            // Hood-removal purge: if this box's own household was
+            // just tombstoned, or the founding household was (the
+            // dissolve, for everyone), this copy must retire. The
+            // router unregisters + moves files aside; flagging the
+            // state here also stops a directly held state serving.
+            let local_due = household_founder == neighborhood_founder
+                || state
+                    .home_store
+                    .as_ref()
+                    .and_then(|h| h.lock().ok())
+                    .and_then(|g| g.member_role_founders_pubkey().ok().flatten())
+                    .map(|f| f == household_founder)
+                    .unwrap_or(false);
+            if local_due {
+                let _ = store.neighborhood_drop_mesh_peers();
+                state.mark_retired();
+            }
             // Unpair the removed household's box on founder-initiated
             // removal only (withdrawal may be followed by rejoin).
             if !withdrawn {
@@ -17839,6 +17997,185 @@ mod tests {
         let v: serde_json::Value = serde_json::from_slice(&resp.body).unwrap();
         assert_eq!(v["status"], "removed");
         assert_eq!(v["removed_signature"], hex_encode(&remove_sig));
+    }
+
+    // -- hood-removal purge (server slice) ----------------------
+
+    fn purge_two_boxes(
+        now: u64,
+    ) -> (
+        DatasetRouter,
+        DatasetRouter,
+        TestIdentity,
+        TestIdentity,
+        TestIdentity,
+        TestIdentity,
+        Arc<Mutex<Store>>,
+        Arc<Mutex<Store>>,
+    ) {
+        let recovery_pk = SigningKey::from_bytes(&[99u8; 32]).verifying_key().to_bytes();
+        let fa = make_identity(31, 32, "phone", now);
+        let ma = make_identity(33, 34, "phone", now);
+        let hb = make_identity(41, 42, "phone", now);
+        let mb = make_identity(43, 44, "phone", now);
+        let primary_a = empty_state();
+        seed_founder(&primary_a, &fa, &recovery_pk, now);
+        {
+            let s = primary_a.store.lock().unwrap();
+            s.user_register_with_role(&ma.member_pk, "Member", crate::store::HouseholdMemberRole::User).unwrap();
+        }
+        let hood_a = empty_state().with_neighborhood(true).with_home_carry(Some(primary_a.store.clone()), None);
+        let hood_a_store = hood_a.store.clone();
+        let router_a = DatasetRouter::new(primary_a).with_dataset("hood", hood_a);
+        let primary_b = empty_state();
+        seed_founder(&primary_b, &hb, &recovery_pk, now);
+        {
+            let s = primary_b.store.lock().unwrap();
+            s.user_register_with_role(&mb.member_pk, "Member", crate::store::HouseholdMemberRole::User).unwrap();
+        }
+        let hood_b = empty_state().with_neighborhood(true).with_home_carry(Some(primary_b.store.clone()), None);
+        let hood_b_store = hood_b.store.clone();
+        let router_b = DatasetRouter::new(primary_b).with_dataset("hood", hood_b);
+        (router_a, router_b, fa, ma, hb, mb, hood_a_store, hood_b_store)
+    }
+
+    fn purge_replicate(src: &Arc<Mutex<Store>>, dst: &Arc<Mutex<Store>>, fa: &TestIdentity, now: u64) {
+        let src = src.lock().unwrap();
+        let dst = dst.lock().unwrap();
+        if let Some(raw) = src.clan_config_raw_get().unwrap() {
+            dst.clan_config_raw_set(&raw, &fa.member_pk, now).unwrap();
+        }
+        for m in src.neighborhood_members_list().unwrap() {
+            dst.neighborhood_member_merge(&m).unwrap();
+        }
+        for r in src.neighborhood_family_rosters_list().unwrap() {
+            let _ = dst.neighborhood_family_roster_set(&r);
+        }
+    }
+
+    fn purge_found_and_join(now: u64) -> (DatasetRouter, DatasetRouter, TestIdentity, TestIdentity, TestIdentity, TestIdentity, Arc<Mutex<Store>>, Arc<Mutex<Store>>) {
+        use ed25519_dalek::Signer as _;
+        let (router_a, router_b, fa, ma, hb, mb, hood_a, hood_b) = purge_two_boxes(now);
+        let resp = multi_hood_found_hood(&router_a, &fa, "Maple Clan", now);
+        assert_eq!(resp.status, 200, "found: {}", String::from_utf8_lossy(&resp.body));
+        let admit_at = now + 10;
+        let admit_sig = fa.member.sign(&crate::identity::neighborhood_admit_digest(&fa.member_pk, &hb.member_pk, "Household B", admit_at)).to_bytes();
+        let mut req = bare_request("POST", "/neighborhood/admit");
+        req.body = json!({"neighborhood_founder_pubkey": hex_encode(&fa.member_pk), "household_founder_pubkey": hex_encode(&hb.member_pk), "household_name": "Household B", "admitted_at": admit_at, "admit_signature": hex_encode(&admit_sig)}).to_string().into_bytes();
+        assert_eq!(router_a.handle(&prefixed(req, "/d/hood")).status, 200);
+        let accept_at = now + 11;
+        let accept_sig = hb.member.sign(&crate::identity::neighborhood_accept_digest(&fa.member_pk, &hb.member_pk, "Household B", accept_at)).to_bytes();
+        let mut req = bare_request("POST", "/neighborhood/accept");
+        req.body = json!({"neighborhood_founder_pubkey": hex_encode(&fa.member_pk), "household_founder_pubkey": hex_encode(&hb.member_pk), "household_name": "Household B", "accepted_at": accept_at, "accept_signature": hex_encode(&accept_sig), "family_roster": multi_hood_signed_roster(&hb, &[hb.member_pk, mb.member_pk], accept_at)}).to_string().into_bytes();
+        let resp = router_a.handle(&prefixed(req, "/d/hood"));
+        assert_eq!(resp.status, 200, "accept: {}", String::from_utf8_lossy(&resp.body));
+        purge_replicate(&hood_a, &hood_b, &fa, now);
+        (router_a, router_b, fa, ma, hb, mb, hood_a, hood_b)
+    }
+
+    fn purge_datasets(router: &DatasetRouter) -> Vec<String> {
+        let resp = router.handle(&bare_request("GET", "/datasets"));
+        assert_eq!(resp.status, 200);
+        let v: serde_json::Value = serde_json::from_slice(&resp.body).unwrap();
+        v.as_array().unwrap().iter().map(|e| e["id"].as_str().unwrap().to_string()).collect()
+    }
+
+    #[test]
+    fn hood_purge_removed_family_box_stops_serving_other_unaffected() {
+        use ed25519_dalek::Signer as _;
+        let now = now_epoch();
+        let (router_a, router_b, fa, _ma, hb, mb, hood_a, hood_b) = purge_found_and_join(now);
+        // Both boxes serve the hood before removal.
+        assert_eq!(multi_hood_clan(&router_a, "hood", &fa).status, 200);
+        assert_eq!(multi_hood_clan(&router_b, "hood", &mb).status, 200);
+        assert!(purge_datasets(&router_b).contains(&"hood".to_string()));
+        // Founder (box A) removes family B.
+        let remove_at = now + 60;
+        let sig = fa.member.sign(&crate::identity::neighborhood_remove_digest(&fa.member_pk, &hb.member_pk, remove_at)).to_bytes();
+        let mut req = bare_request("POST", "/neighborhood/remove");
+        req.body = json!({"neighborhood_founder_pubkey": hex_encode(&fa.member_pk), "household_founder_pubkey": hex_encode(&hb.member_pk), "removed_at": remove_at, "signature": hex_encode(&sig)}).to_string().into_bytes();
+        let resp = router_a.handle(&prefixed(req, "/d/hood"));
+        assert_eq!(resp.status, 200, "remove: {}", String::from_utf8_lossy(&resp.body));
+        // Removing box is unaffected: it still serves the hood.
+        assert_eq!(multi_hood_clan(&router_a, "hood", &fa).status, 200);
+        assert!(purge_datasets(&router_a).contains(&"hood".to_string()));
+        // Tombstone replicates to B's box (roster/member replication).
+        purge_replicate(&hood_a, &hood_b, &fa, now);
+        // B's box no longer serves the hood at all.
+        assert_eq!(multi_hood_clan(&router_b, "hood", &mb).status, 404, "removed box clan must 404");
+        assert_eq!(multi_hood_clan(&router_b, "hood", &hb).status, 404);
+        assert!(!purge_datasets(&router_b).contains(&"hood".to_string()), "datasets: {:?}", purge_datasets(&router_b));
+        assert!(!router_b.has_dataset("hood"));
+        // A is still unaffected after B retired.
+        assert_eq!(multi_hood_clan(&router_a, "hood", &fa).status, 200);
+    }
+
+    #[test]
+    fn hood_purge_withdraw_on_own_box_retires_local_copy() {
+        use ed25519_dalek::Signer as _;
+        let now = now_epoch();
+        let (router_a, router_b, fa, _ma, hb, mb, _hood_a, _hood_b) = purge_found_and_join(now);
+        assert_eq!(multi_hood_clan(&router_b, "hood", &mb).status, 200);
+        let at = now + 60;
+        let sig = hb.member.sign(&crate::identity::neighborhood_withdraw_digest(&fa.member_pk, &hb.member_pk, at)).to_bytes();
+        let mut req = bare_request("POST", "/neighborhood/withdraw");
+        req.body = json!({"neighborhood_founder_pubkey": hex_encode(&fa.member_pk), "household_founder_pubkey": hex_encode(&hb.member_pk), "removed_at": at, "signature": hex_encode(&sig)}).to_string().into_bytes();
+        let resp = router_b.handle(&prefixed(req, "/d/hood"));
+        assert_eq!(resp.status, 200, "withdraw: {}", String::from_utf8_lossy(&resp.body));
+        assert_eq!(serde_json::from_slice::<serde_json::Value>(&resp.body).unwrap()["status"], "withdrawn");
+        assert_eq!(multi_hood_clan(&router_b, "hood", &mb).status, 404);
+        assert!(!purge_datasets(&router_b).contains(&"hood".to_string()));
+        // Founder's box has not seen the withdraw and keeps serving.
+        assert_eq!(multi_hood_clan(&router_a, "hood", &fa).status, 200);
+    }
+
+    #[test]
+    fn hood_purge_founder_dissolve_retires_every_box() {
+        use ed25519_dalek::Signer as _;
+        let now = now_epoch();
+        let (router_a, router_b, fa, _ma, _hb, mb, hood_a, hood_b) = purge_found_and_join(now);
+        // Founder withdraws its own founding household on its box:
+        // the dissolve signal.
+        let at = now + 60;
+        let sig = fa.member.sign(&crate::identity::neighborhood_withdraw_digest(&fa.member_pk, &fa.member_pk, at)).to_bytes();
+        let mut req = bare_request("POST", "/neighborhood/withdraw");
+        req.body = json!({"neighborhood_founder_pubkey": hex_encode(&fa.member_pk), "household_founder_pubkey": hex_encode(&fa.member_pk), "removed_at": at, "signature": hex_encode(&sig)}).to_string().into_bytes();
+        let resp = router_a.handle(&prefixed(req, "/d/hood"));
+        assert_eq!(resp.status, 200, "dissolve withdraw: {}", String::from_utf8_lossy(&resp.body));
+        // Dissolve tombstone replicates to B; B retires too despite
+        // its own household still being active there.
+        purge_replicate(&hood_a, &hood_b, &fa, now);
+        assert_eq!(multi_hood_clan(&router_b, "hood", &mb).status, 404, "dissolve must retire member box");
+        assert!(!router_b.has_dataset("hood"));
+    }
+
+    #[test]
+    fn hood_purge_retire_moves_files_aside_recoverably() {
+        let now = now_epoch();
+        let base = std::env::temp_dir().join(format!("tinyweb-hoodpurge-{}-{}", std::process::id(), now));
+        let _ = std::fs::remove_dir_all(&base);
+        let datasets_root = base.join("state/datasets");
+        let manifest = base.join("state/neighborhood_datasets.json");
+        let name = "hood-abc123abc123";
+        let dir = datasets_root.join(name);
+        std::fs::create_dir_all(dir.join("storage")).unwrap();
+        std::fs::create_dir_all(dir.join("blobs")).unwrap();
+        std::fs::write(dir.join("storage/tinyweb.db"), b"hood-db-bytes").unwrap();
+        crate::persist_created_neighborhood_dataset(&manifest, name).unwrap();
+        assert!(crate::load_created_neighborhood_datasets(&manifest).contains(&name.to_string()));
+        let primary = empty_state();
+        let hood = empty_state().with_neighborhood(true).with_home_carry(Some(primary.store.clone()), None);
+        let router = DatasetRouter::new(primary).with_dataset(name, hood).with_neighborhood_storage(datasets_root.clone(), manifest.clone());
+        assert!(router.retire_neighborhood_dataset(name, now + 5));
+        assert!(!router.has_dataset(name));
+        assert!(!dir.exists(), "original dir must be moved, not left serving");
+        let retired = datasets_root.join(format!("{name}.retired-{}", now + 5));
+        assert_eq!(std::fs::read(retired.join("storage/tinyweb.db")).unwrap(), b"hood-db-bytes", "files must stay recoverable");
+        assert!(retired.join("blobs").is_dir());
+        assert!(!crate::is_neighborhood_dataset_name(&format!("{name}.retired-{}", now + 5)));
+        assert!(crate::discover_neighborhood_dataset_dirs(&datasets_root).is_empty(), "restart scan must not revive retired dir");
+        assert!(crate::load_created_neighborhood_datasets(&manifest).is_empty(), "manifest must drop retired dataset");
+        let _ = std::fs::remove_dir_all(&base);
     }
 
     #[test]
