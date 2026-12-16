@@ -489,16 +489,24 @@ fn ingest_pulled_message(store: &Mutex<Store>, message: &Message) -> std::result
     let digest = crate::store::message_store_compute_digest(message);
     let expires_at = crate::validation::message_validation_get_expiration(message);
     let mut store = lock_store(store);
-    if !store.user_exists(&sender) {
-        return Err(format!("sender {} not registered", hex_encode(&sender)));
+    match store.user_exists(&sender) {
+        Ok(true) => {}
+        Ok(false) => {
+            return Err(format!("sender {} not registered", hex_encode(&sender)))
+        }
+        Err(e) => return Err(format!("store error: {e:?}")),
     }
     for recipient in &header.recipients_pubkey {
         let key: [u8; 32] = recipient
             .as_slice()
             .try_into()
             .map_err(|_| "recipient pubkey malformed".to_string())?;
-        if !store.user_exists(&key) {
-            return Err(format!("recipient {} not registered", hex_encode(&key)));
+        match store.user_exists(&key) {
+            Ok(true) => {}
+            Ok(false) => {
+                return Err(format!("recipient {} not registered", hex_encode(&key)))
+            }
+            Err(e) => return Err(format!("store error: {e:?}")),
         }
     }
     match store.message_store_has_seen(&digest) {
@@ -3530,7 +3538,7 @@ mod tests {
         assert_eq!(report.pulled, 1);
         assert_eq!(report.failed, 0);
         let store = b.lock().unwrap();
-        assert!(store.user_exists(&alice_pk));
+        assert!(store.user_exists(&alice_pk).unwrap());
         assert!(store
             .device_list(&alice_pk)
             .unwrap()
@@ -3656,9 +3664,9 @@ mod tests {
         let copy = peer.neighborhood_family_roster_get(&hf_pk).unwrap().unwrap();
         assert_eq!(copy.updated_at, now + 2);
         assert!(copy.member_pubkeys.contains(&m1_pk));
-        assert!(peer.hood_family_member_authorized(&m1_pk));
-        assert!(peer.hood_family_member_authorized(&hf_pk));
-        assert!(!peer.hood_family_member_authorized(&stranger_pk));
+        assert!(peer.hood_family_member_authorized(&m1_pk).unwrap());
+        assert!(peer.hood_family_member_authorized(&hf_pk).unwrap());
+        assert!(!peer.hood_family_member_authorized(&stranger_pk).unwrap());
         // An updated roster supersedes the copy.
         source
             .neighborhood_family_roster_set(&signed_roster(&[hf_pk, m2_pk], now + 3))
@@ -3667,13 +3675,13 @@ mod tests {
         apply_peer_roster_snapshot(&peer, &snapshot2).unwrap();
         let copy2 = peer.neighborhood_family_roster_get(&hf_pk).unwrap().unwrap();
         assert_eq!(copy2.updated_at, now + 3);
-        assert!(peer.hood_family_member_authorized(&m2_pk));
-        assert!(!peer.hood_family_member_authorized(&m1_pk));
+        assert!(peer.hood_family_member_authorized(&m2_pk).unwrap());
+        assert!(!peer.hood_family_member_authorized(&m1_pk).unwrap());
         // A stale older snapshot does not roll the copy back.
         apply_peer_roster_snapshot(&peer, &snapshot).unwrap();
         let copy3 = peer.neighborhood_family_roster_get(&hf_pk).unwrap().unwrap();
         assert_eq!(copy3.updated_at, now + 3);
-        assert!(peer.hood_family_member_authorized(&m2_pk));
+        assert!(peer.hood_family_member_authorized(&m2_pk).unwrap());
         // Removal drops the roster copy on the peer.
         let remove_sig = nf
             .sign(&crate::identity::neighborhood_remove_digest(&nf_pk, &hf_pk, now + 10))
@@ -3689,7 +3697,7 @@ mod tests {
         let snapshot3 = roster_snapshot_response_json(&source, &node_pk, &node, now + 10).unwrap();
         apply_peer_roster_snapshot(&peer, &snapshot3).unwrap();
         assert!(peer.neighborhood_family_roster_get(&hf_pk).unwrap().is_none());
-        assert!(!peer.hood_family_member_authorized(&m2_pk));
+        assert!(!peer.hood_family_member_authorized(&m2_pk).unwrap());
     }
 
     #[test]
@@ -3729,10 +3737,10 @@ mod tests {
             wire_paired_peer(&peer, "box-a", &node_pk);
             apply_peer_roster_snapshot(&peer, &snapshot).unwrap();
             assert!(peer.neighborhood_family_roster_get(&hf_pk).unwrap().is_none());
-            assert!(!peer.hood_family_member_authorized(&m1_pk));
+            assert!(!peer.hood_family_member_authorized(&m1_pk).unwrap());
             // The member household itself still replicates, so the
             // founder passes even though the forged roster did not.
-            assert!(peer.hood_family_member_authorized(&hf_pk));
+            assert!(peer.hood_family_member_authorized(&hf_pk).unwrap());
         }
     }
 
@@ -4226,7 +4234,7 @@ mod tests {
         };
         sync_with_peer(&b, &transport, &mut ingest, &MemBlobStore::default()).unwrap();
         let store = b.lock().unwrap();
-        assert!(store.user_exists(&local_only));
+        assert!(store.user_exists(&local_only).unwrap());
         assert_eq!(store.user_count().unwrap(), 2);
     }
 

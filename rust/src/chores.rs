@@ -418,7 +418,7 @@ fn verify_chore_definition_envelope_inner(
             hex(&actor_member)
         )));
     }
-    if !store.user_exists(&kid) {
+    if !store.user_exists(&kid)? {
         return Err(malformed("assigned kid is not a registered member"));
     }
     Ok(ChoreDefinitionRecord {
