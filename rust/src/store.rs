@@ -11448,6 +11448,56 @@ impl Store {
         Ok(out)
     }
 
+    /// Pending lobby signals addressed to a member on any of
+    /// their devices. Hood datasets hold no device rows by
+    /// design, so the per-device fetch can never run there;
+    /// signals are addressed to member+device, and a hood
+    /// member authenticated by family roster polls by member
+    /// key alone. Home datasets keep the per-device fetch.
+    pub fn lobby_signals_for_member(
+        &self,
+        to_member: &[u8; 32],
+        since: u64,
+        now: u64,
+    ) -> Result<Vec<LobbySignalRow>> {
+        self.lobby_signals_project_pending()?;
+        let cutoff = now.saturating_sub(crate::lobby::LOBBY_SIGNAL_RETENTION_SECONDS) as i64;
+        self.conn.execute(
+            "DELETE FROM lobby_signals WHERE ts < ?",
+            params![cutoff],
+        )?;
+        let mut stmt = self.conn.prepare(
+            "SELECT room, kind, to_device_pubkey, to_member_pubkey, from_member_pubkey, from_device_pubkey, data, ts, envelope_digest, payload FROM lobby_signals WHERE to_member_pubkey = ? AND ts > ? ORDER BY ts ASC, id ASC",
+        )?;
+        let rows = stmt.query_map(
+            params![&to_member[..], since as i64],
+            |row| {
+                let mut digest = [0u8; GOSSIP_SEEN_DIGEST_SIZE];
+                let blob: Vec<u8> = row.get(8)?;
+                if blob.len() == GOSSIP_SEEN_DIGEST_SIZE {
+                    digest.copy_from_slice(&blob);
+                }
+                Ok(LobbySignalRow {
+                    room: row.get(0)?,
+                    kind: row.get(1)?,
+                    to_device_pubkey: row.get(2)?,
+                    to_member_pubkey: row.get(3)?,
+                    from_member_pubkey: row.get(4)?,
+                    from_device_pubkey: row.get(5)?,
+                    data: row.get(6)?,
+                    ts: row.get::<_, i64>(7)? as u64,
+                    envelope_digest: digest,
+                    payload: row.get(9)?,
+                })
+            },
+        )?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r?);
+        }
+        Ok(out)
+    }
+
     // -- Watch Together: TV state, couch seats, couch chat --
 
     pub fn tv_init(&self) -> Result<()> {
