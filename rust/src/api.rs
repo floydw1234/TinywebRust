@@ -6776,22 +6776,6 @@ fn handle_setup_founder(state: &ApiState, request: &Request) -> Response {
         return Response::json_error(400, "Invalid JSON body");
     };
     let store = state.store.lock().unwrap();
-    match store.user_count() {
-        Ok(0) => {}
-        Ok(count) => {
-            setup_reject(&format!(
-                "household already has {count} member(s); setup only runs on an empty node"
-            ));
-            return Response::json_error(
-                409,
-                "Household already has a member; founder setup is only available on a fresh node",
-            );
-        }
-        Err(e) => {
-            setup_reject(&format!("store error counting members: {e}"));
-            return Response::json_error(500, "Internal error");
-        }
-    }
     let Some(display_name) = body.get("display_name").and_then(|v| v.as_str()) else {
         setup_reject("missing or invalid display_name");
         return Response::json_error(400, "Missing or invalid display_name");
@@ -6873,10 +6857,11 @@ fn handle_setup_founder(state: &ApiState, request: &Request) -> Response {
         setup_reject(&format!("{context}: device certificate rejected: {e}"));
         return Response::json_error(400, "Device certificate rejected");
     }
-  // All validation is done before any write; the four bootstrap
-    // records commit in one store transaction.
+    // All validation is done before any write; the four bootstrap
+    // records commit in one store transaction (Store::founder_setup
+    // owns the empty-household guard, mapped to 409 here).
     let cert_hash: [u8; 32] = Sha256::digest(cert_bytes.as_slice()).into();
-    if let Err(e) = store.founder_setup_from_request(
+    if let Err(e) = store.founder_setup(
         &member_pubkey,
         &display_name,
         &cert,
@@ -6885,6 +6870,13 @@ fn handle_setup_founder(state: &ApiState, request: &Request) -> Response {
         recovery_pubkey.as_ref(),
         now,
     ) {
+        if matches!(e, crate::store::Error::FounderHouseholdNotEmpty { .. }) {
+            setup_reject(&format!("{context}: {e}; setup only runs on an empty node"));
+            return Response::json_error(
+                409,
+                "Household already has a member; founder setup is only available on a fresh node",
+            );
+        }
         setup_reject(&format!("{context}: founder setup failed: {e}"));
         return Response::json_error(500, "Internal error");
     }

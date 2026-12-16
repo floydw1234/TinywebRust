@@ -83,6 +83,9 @@ pub enum Error {
     /// Local member row has a status that is neither live nor
     /// tombstoned, so the removal gate cannot end it.
     NeighborhoodHouseholdNotLive,
+    /// Founder setup called on a household that already has
+    /// members; founding runs exactly once, on an empty household.
+    FounderHouseholdNotEmpty { count: u64 },
 }
 
 impl fmt::Display for Error {
@@ -104,6 +107,9 @@ impl fmt::Display for Error {
             }
             Error::NeighborhoodHouseholdNotLive => {
                 write!(f, "household membership is not live")
+            }
+            Error::FounderHouseholdNotEmpty { count } => {
+                write!(f, "household already has {count} member(s)")
             }
         }
     }
@@ -7538,6 +7544,11 @@ impl Store {
             ));
         }
         let role = enroll_role.role;
+        if role == HouseholdMemberRole::Founder {
+            return Err(invalid(
+                "founder cannot be created by enrollment completion; Store::founder_setup is the only founder writer",
+            ));
+        }
         let sponsor = enroll_role.fledgling_sponsor_member_pubkey;
         let is_fledgling = role == HouseholdMemberRole::Fledgling;
         if is_fledgling && enroll_role.membership_kind.is_helper() {
@@ -7651,18 +7662,14 @@ impl Store {
         Ok(PairingCompleteOutcome::Completed)
     }
 
-    /// Write an enrollment audit record outside a pairing
-    /// completion — the founding bootstrap's path (its
-    /// enrollments have no pairing and no approver). Returns
-    /// the new row id.
-    pub fn enrollment_insert(&self, record: &EnrollmentRecord) -> Result<i64> {
-        self.enrollments_init()?;
-        insert_enrollment_row(&self.conn, record)
-    }
-
-    /// Atomic founder setup for `POST /setup/founder`: user, device,
-    /// optional recovery approver, and enrollment audit row commit together.
-    pub fn founder_setup_from_request(
+    /// The single founding writer, shared by `POST /setup/founder`
+    /// and the `bootstrap-founder` CLI: founder user, first device,
+    /// optional recovery approver, and the `founder` enrollment audit
+    /// row commit together — and only on an empty household (checked
+    /// inside the transaction). Enrollment completion
+    /// (`pairing_complete_*`) refuses the Founder role outright, so no
+    /// other path can write these records.
+    pub fn founder_setup(
         &self,
         member_pubkey: &[u8; PUBKEY_SIZE],
         display_name: &str,
@@ -7672,11 +7679,24 @@ impl Store {
         recovery_pubkey: Option<&[u8; PUBKEY_SIZE]>,
         now: u64,
     ) -> Result<()> {
+        if cert.member_pubkey != member_pubkey[..] {
+            return Err(invalid(
+                "device certificate names a different member than the founder",
+            ));
+        }
+        crate::identity::verify_device_certificate(cert, now)
+            .map_err(|e| invalid(&format!("device certificate rejected: {e}")))?;
         self.users_member_role_init()?;
         self.devices_init()?;
         self.recovery_approvers_init()?;
         self.enrollments_init()?;
         let tx = self.conn.unchecked_transaction()?;
+        let existing: i64 = tx.query_row("SELECT COUNT(*) FROM users", [], |row| row.get(0))?;
+        if existing > 0 {
+            return Err(Error::FounderHouseholdNotEmpty {
+                count: existing as u64,
+            });
+        }
         tx.execute(
             "INSERT INTO users (pubkey, username, is_active, role) VALUES (?, ?, 1, ?)",
             params![
@@ -12748,8 +12768,8 @@ fn insert_device_row_with_backup(
 }
 
 /// Insert one enrollment audit row; returns its row id. Shared
-/// by [`Store::pairing_complete`] (inside its transaction) and
-/// [`Store::enrollment_insert`] (the founding bootstrap).
+/// by [`Store::pairing_complete`] and [`Store::founder_setup`]
+/// (each inside its own transaction).
 fn insert_enrollment_row(conn: &Connection, record: &EnrollmentRecord) -> Result<i64> {
     conn.execute(
         "INSERT INTO enrollments (member_pubkey, device_pubkey, cert_hash, approver_kind, approver_member_pubkey, approver_device_pubkey, approval_signature, approval_timestamp, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
@@ -15252,6 +15272,153 @@ mod tests {
         assert_eq!(
             store.pairing_get(&code_hash).unwrap().unwrap().status,
             "expired"
+        );
+    }
+
+    #[test]
+    fn founder_setup_refuses_nonempty_household_and_writes_nothing() {
+        const NOW: u64 = 1_700_000_000;
+        let store = test_store();
+        let existing = [0xEE; 32];
+        store
+            .user_register_with_role(&existing, "Existing", HouseholdMemberRole::User)
+            .unwrap();
+        let (_member, cert, member_pk, device_pk) = member_with_cert("phone", NOW);
+        let cert_bytes = cert.encode_to_vec();
+        let cert_hash: [u8; 32] = Sha256::digest(&cert_bytes).into();
+        let recovery_pk = [0x42; 32];
+        let err = store
+            .founder_setup(
+                &member_pk,
+                "Founder",
+                &cert,
+                &cert_bytes,
+                &cert_hash,
+                Some(&recovery_pk),
+                NOW,
+            )
+            .unwrap_err();
+        assert!(
+            matches!(err, Error::FounderHouseholdNotEmpty { count: 1 }),
+            "expected FounderHouseholdNotEmpty, got {err:?}"
+        );
+        // Nothing of the refused founding landed.
+        assert_eq!(store.user_count().unwrap(), 1);
+        assert!(!store.user_exists(&member_pk));
+        assert!(store.device_get(&member_pk, &device_pk).unwrap().is_none());
+        assert!(store.enrollments_for_member(&member_pk).unwrap().is_empty());
+        let recovery_rows: i64 = store
+            .connection()
+            .query_row("SELECT COUNT(*) FROM recovery_approvers", [], |row| {
+                row.get(0)
+            })
+            .unwrap();
+        assert_eq!(recovery_rows, 0);
+    }
+
+    #[test]
+    fn founder_setup_rolls_back_when_recovery_insert_conflicts() {
+        const NOW: u64 = 1_700_000_000;
+        let store = test_store();
+        // A pre-existing recovery row (e.g. left by a legacy
+        // partial founding) makes the writer's recovery insert
+        // conflict; the whole founding must roll back with it.
+        let recovery_pk = [0x42; 32];
+        store.recovery_approver_add(&recovery_pk, "backup card", NOW).unwrap();
+        let (_member, cert, member_pk, device_pk) = member_with_cert("phone", NOW);
+        let cert_bytes = cert.encode_to_vec();
+        let cert_hash: [u8; 32] = Sha256::digest(&cert_bytes).into();
+        assert!(store
+            .founder_setup(
+                &member_pk,
+                "Founder",
+                &cert,
+                &cert_bytes,
+                &cert_hash,
+                Some(&recovery_pk),
+                NOW,
+            )
+            .is_err());
+        assert_eq!(store.user_count().unwrap(), 0);
+        assert!(store.device_get(&member_pk, &device_pk).unwrap().is_none());
+        assert!(store.enrollments_for_member(&member_pk).unwrap().is_empty());
+        // The pre-existing row is untouched.
+        let recovery_rows: i64 = store
+            .connection()
+            .query_row("SELECT COUNT(*) FROM recovery_approvers", [], |row| {
+                row.get(0)
+            })
+            .unwrap();
+        assert_eq!(recovery_rows, 1);
+    }
+
+    #[test]
+    fn founder_setup_refuses_cert_for_another_member() {
+        const NOW: u64 = 1_700_000_000;
+        let store = test_store();
+        let (_member, cert, member_pk, _device_pk) = member_with_cert("phone", NOW);
+        let cert_bytes = cert.encode_to_vec();
+        let cert_hash: [u8; 32] = Sha256::digest(&cert_bytes).into();
+        let other_member = [0x99; 32];
+        let err = store
+            .founder_setup(
+                &other_member,
+                "Founder",
+                &cert,
+                &cert_bytes,
+                &cert_hash,
+                None,
+                NOW,
+            )
+            .unwrap_err();
+        assert!(
+            matches!(err, Error::InvalidArgument(_)),
+            "expected InvalidArgument, got {err:?}"
+        );
+        assert_eq!(store.user_count().unwrap(), 0);
+        assert!(!store.user_exists(&member_pk));
+        assert!(store.enrollments_for_member(&member_pk).unwrap().is_empty());
+    }
+
+    #[test]
+    fn pairing_complete_refuses_founder_role_and_leaves_pairing_pending() {
+        const NOW: u64 = 1_700_000_000;
+        let store = test_store();
+        let (_member, cert, member_pk, device_pk) = member_with_cert("phone", NOW);
+        let code_hash = [0xE6; 32];
+        store
+            .pairing_create(&code_hash, &cert, "New Member", NOW, NOW + 600, None, false, None)
+            .unwrap();
+        let founder_role = EnrollMemberRole {
+            role: HouseholdMemberRole::Founder,
+            membership_kind: MembershipKind::Resident,
+            fledgling_sponsor_member_pubkey: None,
+        };
+        let err = store
+            .pairing_complete(&code_hash, &parent_approval(), founder_role, NOW + 1)
+            .unwrap_err();
+        assert!(
+            matches!(err, Error::InvalidArgument(_)),
+            "expected InvalidArgument, got {err:?}"
+        );
+        // The refusal wrote nothing and did not burn the pairing:
+        // the same code still completes as a plain user.
+        assert!(!store.user_exists(&member_pk));
+        assert!(store.device_get(&member_pk, &device_pk).unwrap().is_none());
+        assert!(store.enrollments_for_member(&member_pk).unwrap().is_empty());
+        assert_eq!(
+            store.pairing_get(&code_hash).unwrap().unwrap().status,
+            "pending"
+        );
+        assert_eq!(
+            store
+                .pairing_complete(&code_hash, &parent_approval(), default_enroll_role(), NOW + 2)
+                .unwrap(),
+            PairingCompleteOutcome::Completed
+        );
+        assert_eq!(
+            store.member_role_get(&member_pk).unwrap(),
+            HouseholdMemberRole::User
         );
     }
 

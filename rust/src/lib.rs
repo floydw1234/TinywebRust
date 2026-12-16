@@ -886,9 +886,10 @@ pub struct FounderBootstrap {
 /// Create the founding member, their first device, and the
 /// household recovery key record directly in `store`
 /// (DESIGN.md §3.2 first-boot: the setup path is the
-/// authorization. The phone-driven HTTP counterpart,
-/// `POST /setup/founder`, writes exactly these records from
-/// client-supplied keys.)
+/// authorization. This CLI and the phone-driven HTTP counterpart,
+/// `POST /setup/founder`, share the one writer,
+/// `Store::founder_setup`; this function only generates the keys
+/// and prints the secrets.)
 /// Refuses when the household already has any member — after
 /// the founder exists, every join goes through the pairing
 /// flow with an approver's signature.
@@ -898,12 +899,6 @@ pub fn bootstrap_founder_in_store(
     device_label: &str,
     now: u64,
 ) -> Result<FounderBootstrap, String> {
-    let count = store.user_count().map_err(|e| e.to_string())?;
-    if count > 0 {
-        return Err(format!(
-            "household already has {count} member(s); founding bootstrap only runs on an empty node"
-        ));
-    }
     let mut member = keystore::MemberKeystore::new();
     member.generate_member_key().map_err(|e| e.to_string())?;
     let device_pubkey = member.add_device_key(device_label).map_err(|e| e.to_string())?;
@@ -914,32 +909,24 @@ pub fn bootstrap_founder_in_store(
     recovery.generate_keypair().map_err(|e| e.to_string())?;
     let recovery_pubkey = recovery.get_public_key().map_err(|e| e.to_string())?;
 
+    let cert_bytes = cert.encode_to_vec();
+    let cert_hash: [u8; 32] = Sha256::digest(&cert_bytes).into();
     store
-        .user_register_with_role(
+        .founder_setup(
             &member_pubkey,
             display_name,
-            crate::store::HouseholdMemberRole::Founder,
+            &cert,
+            &cert_bytes,
+            &cert_hash,
+            Some(&recovery_pubkey),
+            now,
         )
-        .map_err(|e| e.to_string())?;
-    store.device_add(&cert, now).map_err(|e| e.to_string())?;
-    store
-        .recovery_approver_add(&recovery_pubkey, "backup card", now)
-        .map_err(|e| e.to_string())?;
-    let cert_hash: [u8; 32] = Sha256::digest(cert.encode_to_vec()).into();
-    store
-        .enrollment_insert(&store::EnrollmentRecord {
-            id: 0,
-            member_pubkey,
-            device_pubkey,
-            cert_hash,
-            approver_kind: "founder".to_string(),
-            approver_member_pubkey: None,
-            approver_device_pubkey: None,
-            approval_signature: Vec::new(),
-            approval_timestamp: now,
-            created_at: now,
-        })
-        .map_err(|e| e.to_string())?;
+        .map_err(|e| match e {
+            crate::store::Error::FounderHouseholdNotEmpty { count } => format!(
+                "household already has {count} member(s); founding bootstrap only runs on an empty node"
+            ),
+            other => other.to_string(),
+        })?;
 
     let member_secret = member
         .member_keystore()
