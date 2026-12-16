@@ -19,6 +19,15 @@ join, declines -> nothing in the clan; re-invited, accepts ->
 bulletin (hood event) on A appears on B; a third household never
 invited gets 401; B withdraws, rejoins, then the neighborhood
 founder removes B -> tombstone replicates and replication stops.
+
+Current model (CB-1): primary founder setup only (hood founder
+setup retired Dec 16); found/admit/accept run before pairing.
+Pair approval on B's still-empty hood store has no authorized
+approver on this server, so the script stops there with an
+explicit bootstrap message (exit 2) instead of seeding any
+workaround; the replication steps after pairing run only when
+pairing approves on both boxes. See
+briefs/BRIEF-labproof-founding-refresh.md.
 """
 import hashlib, json, os, struct, sys, time
 from urllib.parse import urlparse
@@ -120,36 +129,36 @@ def pair_hood():
                       {"node_pubkey": a_pk, "address": A_HOST, "api_port": A_PORT,
                        "gossip_port": 19021, "tls_cert_sha256": ha.get("tls_cert_sha256")})
     report("pair: A->B hood pair request", s == 200, f"{s} {v}")
+    b_results = []
     rid = v.get("request_id")
     if rid:
-        s2, v2 = h.req(FA, "POST", B, "/d/hood/sync/pair/approve", {"request_id": rid})
-        report("pair: B approves A (hood)", s2 == 200, f"{s2} {v2}")
+        for who, ident in (("FA", FA), ("FB", FB)):
+            s2, v2 = h.req(ident, "POST", B, "/d/hood/sync/pair/approve", {"request_id": rid})
+            b_results.append((who, s2))
+            report(f"pair: B approves A (hood, by {who})", s2 == 200, f"{s2} {v2}")
     s, v = h.node_req(B_NODE_KEY, "POST", A, "/d/hood/sync/pair/request",
                       {"node_pubkey": b_pk, "address": B_HOST, "api_port": B_PORT,
                        "gossip_port": 19022, "tls_cert_sha256": hb.get("tls_cert_sha256")})
     report("pair: B->A hood pair request", s == 200, f"{s} {v}")
+    a_ok = False
     rid = v.get("request_id")
     if rid:
         s2, v2 = h.req(FA, "POST", A, "/d/hood/sync/pair/approve", {"request_id": rid})
-        report("pair: A approves B (hood)", s2 == 200, f"{s2} {v2}")
-    return hb
+        a_ok = s2 == 200
+        report("pair: A approves B (hood, by FA)", a_ok, f"{s2} {v2}")
+    b_ok = any(s2 == 200 for _, s2 in b_results)
+    return hb, a_ok, b_ok, b_results
 
 def main():
-    # Setup: FA founds home + hood on A, home on B, hood replica on B.
+    # Setup (current model, CB-1): primary founder setup only, on A and
+    # B. Hood datasets hold families, not seeded founder rows; hood
+    # authority comes from founding below, never from founder setup.
     s, v = h.setup_founder(A, "", FA, "Founder A")
     report("setup: home founded on A", s in (200, 409), f"-> {s}")
-    s, v = h.setup_founder(A, "/d/hood", FA, "Founder A")
-    report("setup: hood founded on A", s in (200, 409), f"-> {s}")
     s, v = h.setup_founder(B, "", FB, "Founder B")
     report("setup: home founded on B", s in (200, 409), f"-> {s}")
-    s, v = h.setup_founder(B, "/d/hood", FA, "Founder A")
-    report("setup: hood replica seeded on B", s in (200, 409), f"-> {s}")
 
-    # Pair hood datasets before founding so replication can start as soon as the clan exists.
-    hb_health = pair_hood()
-    time.sleep(8)
-
-    # Create: FA founds the clan on A's hood.
+    # Create: FA founds the clan on A's hood (before any pairing).
     at = h.now()
     found, admit, accept = clan_sigs(CLAN, "Founding Household", at)
     s, v = h.req(FA, "POST", A, "/d/hood/neighborhood/found",
@@ -159,20 +168,6 @@ def main():
     ok = s == 200 and v.get("clan_config", {}).get("neighborhood_name") == CLAN \
         and v.get("member", {}).get("status") == "active"
     report("create: clan founded on A (config + founding household active)", ok, f"-> {s} {v}")
-
-    # Let the first hood roster round replicate before asserting clan view.
-    time.sleep(12)
-
-    # Clan-config replicates to B's hood.
-    clan_ok, last = False, None
-    deadline = time.time() + 240
-    while time.time() < deadline:
-        s, v = h.req(FA, "GET", B, "/d/hood/neighborhood/clan")
-        last = (s, v)
-        if s == 200 and (v.get("clan_config") or {}).get("neighborhood_name") == CLAN:
-            clan_ok = True; break
-        time.sleep(5)
-    report("create: clan-config replicated to B hood", clan_ok, f"last={last}")
 
     # Invite #1 by box URL -> direct delivery into B's inbox.
     expires = h.now() + 24 * 3600
@@ -220,6 +215,37 @@ def main():
                  {"invite_id": inv2["invite_id"], "accepted_at": aat, "accept_signature": asig})
     ok = s == 200 and v.get("status") == "accepted" and v.get("member", {}).get("status") == "active"
     report("accept: B buys in from inbox, active on founding hood", ok, f"-> {s} {v}")
+    st = member_status(A, FB.member_pk.hex())
+    report("accept: B active on founding hood (A)", st == "active", f"members status for B on A={st}")
+
+    # Pair hood datasets only after found/admit/accept (current model).
+    # On B's still-empty hood store there is no authorized pair-approver
+    # on this server (see brief): stop explicitly there, with no seeded
+    # workaround and no silent pass. Replication steps below run only
+    # when pairing approves on both boxes.
+    hb_health, a_ok, b_ok, b_results = pair_hood()
+    b_both_401 = len(b_results) == 2 and all(s2 == 401 for _, s2 in b_results)
+    if not b_ok and b_both_401:
+        print("STOP bootstrap: POST /d/hood/sync/pair/approve on B (empty hood store) has no authorized pair-approver: FA and FB both 401 User not registered. Pairing bootstrap missing on this server; replication-dependent founding steps not run.", flush=True)
+        print("FOUNDING LIVE: STOPPED at pair-approve bootstrap (exit 2; not a pass)", flush=True)
+        return 2
+    if not (a_ok and b_ok):
+        failed = [n for n, ok in RESULTS if not ok]
+        print(f"FOUNDING LIVE: {len(RESULTS) - len(failed)}/{len(RESULTS)} passed")
+        return 1
+    time.sleep(8)
+
+    # Clan-config replicates to B's hood.
+    clan_ok, last = False, None
+    deadline = time.time() + 240
+    while time.time() < deadline:
+        s, v = h.req(FA, "GET", B, "/d/hood/neighborhood/clan")
+        last = (s, v)
+        if s == 200 and (v.get("clan_config") or {}).get("neighborhood_name") == CLAN:
+            clan_ok = True; break
+        time.sleep(5)
+    report("create: clan-config replicated to B hood", clan_ok, f"last={last}")
+
     ok, last = wait_status(B, FB.member_pk.hex(), "active")
     report("accept: active membership replicated to B hood", ok, f"last={last}")
     s, v = h.create_event(A, "/d/hood", FA, "founding-bulletin-1", "founding-b1")
