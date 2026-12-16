@@ -4729,16 +4729,22 @@ impl Store {
         &self,
         node_pubkey: &[u8; PUBKEY_SIZE],
     ) -> Result<usize> {
+        // Capture the gossip rows for this key BEFORE removing
+        // its trust row: fetch_all resolves a row's node_pubkey
+        // through the trust map, so after the trust removal the
+        // same rows read as keyless and would survive the drop.
+        let hostnames: Vec<String> = self
+            .gossip_peers_fetch_all()?
+            .iter()
+            .filter(|p| p.node_pubkey == *node_pubkey)
+            .map(|p| p.hostname.clone())
+            .collect();
         let mut dropped = 0usize;
         if self.node_trust_remove(node_pubkey)? {
             dropped += 1;
         }
-        for peer in self
-            .gossip_peers_fetch_all()?
-            .iter()
-            .filter(|p| p.node_pubkey == *node_pubkey)
-        {
-            if self.gossip_peers_remove(&peer.hostname)? {
+        for hostname in &hostnames {
+            if self.gossip_peers_remove(hostname)? {
                 dropped += 1;
             }
         }
@@ -4746,8 +4752,12 @@ impl Store {
     }
 
     /// Drop every hood mesh peer (pairing trust + gossip row).
-    /// Used when this box's household is removed/withdrawn from
-    /// the neighborhood so replication stops.
+    /// Used when this hood copy is purge-due (see
+    /// [`Self::hood_purge_due`]: a local household `removed` by
+    /// the neighborhood, or the founding household tombstoned
+    /// on a non-founder box) so replication stops. A local
+    /// self-withdrawal keeps its mesh peers: rejoin approval
+    /// still lands by replication.
     pub fn neighborhood_drop_mesh_peers(&self) -> Result<usize> {
         let peers = self.gossip_peers_fetch_all()?;
         let mut dropped = 0usize;
@@ -4903,15 +4913,80 @@ impl Store {
         Ok(out)
     }
 
+    /// Whether this hood copy must purge (hood-removal purge):
+    /// the one store-owned predicate every retirement caller
+    /// reads (router dispatch, remove/withdraw handler tail,
+    /// sync replication stop). Purge is due, at the tombstone
+    /// time, when a household this box hosts was `removed` by
+    /// the neighborhood, or when the founding household is
+    /// tombstoned (`removed`/`withdrawn` — the founder-side
+    /// dissolve) and the founder household is not local here.
+    /// A household this box hosts that withdrew ITSELF
+    /// (`withdrawn`) is never purge-due: the local copy keeps
+    /// the neighborhood record flagged withdrawn (the member
+    /// row's `withdrawn` status is the flag, written by
+    /// [`Self::neighborhood_household_remove_safe`], the same
+    /// single tombstone writer) until rejoin approval clears
+    /// it through the ordinary admit/accept path.
+    pub fn hood_purge_due(
+        &self,
+        local_household_founders: &[[u8; PUBKEY_SIZE]],
+    ) -> Result<Option<u64>> {
+        let members = self.neighborhood_members_list()?;
+        for local in local_household_founders {
+            if let Some(row) = members.iter().find(|m| m.household_founder_pubkey == *local) {
+                if row.status == "removed" {
+                    return Ok(Some(row.removed_at.unwrap_or(0)));
+                }
+            }
+        }
+        if let Some(founder) = self.hood_neighborhood_founder_pubkey_checked()? {
+            if !local_household_founders.contains(&founder) {
+                if let Some(row) =
+                    members.iter().find(|m| m.household_founder_pubkey == founder)
+                {
+                    if row.status == "removed" || row.status == "withdrawn" {
+                        return Ok(Some(row.removed_at.unwrap_or(0)));
+                    }
+                }
+            }
+        }
+        Ok(None)
+    }
+
+    /// Whether `pubkey` founds a household whose member row on
+    /// this hood copy is `withdrawn` (self-withdrawal flag).
+    /// The withdrawn-founder read exemption in request auth
+    /// reads through here; every other gate treats the
+    /// household as not-a-member.
+    pub fn hood_withdrawn_household_founder(
+        &self,
+        pubkey: &[u8; PUBKEY_SIZE],
+    ) -> Result<bool> {
+        Ok(matches!(
+            self.neighborhood_member_get(pubkey)?,
+            Some(row) if row.status == "withdrawn"
+        ))
+    }
+
     /// Verified replicated household founder: `pubkey` heads a
     /// family whose only hood evidence on this box is a signed
     /// `neighborhood_family_rosters` row naming `pubkey` as its
     /// household founder and as a member, with a signature that
-    /// verifies under that founder key.
+    /// verifies under that founder key. A tombstoned
+    /// (`removed`/`withdrawn`) member row for `pubkey` refuses
+    /// regardless of any roster copy still held (e.g. a stale
+    /// copy re-landed after the tombstone): withdrawn and
+    /// removed households grant no access.
     pub fn hood_replicated_household_founder_authorized(
         &self,
         pubkey: &[u8; PUBKEY_SIZE],
     ) -> Result<bool> {
+        if let Some(row) = self.neighborhood_member_get(pubkey)? {
+            if row.status == "removed" || row.status == "withdrawn" {
+                return Ok(false);
+            }
+        }
         let rosters = self.neighborhood_family_rosters_list()?;
         Ok(rosters.iter().any(|roster| {
             roster.household_founder_pubkey == *pubkey
@@ -5001,6 +5076,19 @@ impl Store {
     ) -> Result<Option<HouseholdMemberRole>> {
         let run = (|| -> Result<Option<HouseholdMemberRole>> {
             let members = self.neighborhood_members_list()?;
+            // A tombstoned household (`removed`/`withdrawn`)
+            // grants no access here — including the clan-founder
+            // and replicated-founder paths below, which would
+            // otherwise authorize a withdrawn founder (its own
+            // household row is the flag; roster gates read it
+            // through this owner, never a reconstruction).
+            for row in &members {
+                if row.household_founder_pubkey == *pubkey
+                    && (row.status == "removed" || row.status == "withdrawn")
+                {
+                    return Ok(None);
+                }
+            }
             for row in &members {
                 if row.status != "active" {
                     continue;
@@ -13864,6 +13952,101 @@ mod tests {
             Some(founder)
         );
         assert_eq!(hood.hood_household_founder_for_member(&mallory).unwrap(), None);
+    }
+
+    #[test]
+    fn hood_withdrawn_flag_gates_and_purge_predicate() {
+        use ed25519_dalek::Signer as _;
+        // Real keys: the signed-roster gate verifies under them.
+        let nf = ed25519_dalek::SigningKey::from_bytes(&[0x1F; 32]);
+        let nf_pk = nf.verifying_key().to_bytes();
+        let hf = ed25519_dalek::SigningKey::from_bytes(&[0xF0; 32]);
+        let hf_pk = hf.verifying_key().to_bytes();
+        let member_pk = ed25519_dalek::SigningKey::from_bytes(&[0xF1; 32])
+            .verifying_key()
+            .to_bytes();
+        let mut hood = Store::open_in_memory().unwrap();
+        hood.init_schema().unwrap();
+        hood.set_dataset_kind(DatasetKind::Neighborhood);
+        // Clan names nf as neighborhood founder.
+        hood.clan_config_set(&ClanConfig {
+            neighborhood_name: "Maple Clan".to_string(),
+            neighborhood_founder_pubkey: nf_pk,
+            household_id: hex_encode_pubkey(&nf_pk),
+            founding_household_name: "Founding Household".to_string(),
+            founded_at: 90,
+            signature: vec![1u8; 64],
+        })
+        .unwrap();
+        hood.neighborhood_member_admit(&hf_pk, "Household B", &nf_pk, 100, b"sig")
+            .unwrap();
+        assert!(hood.neighborhood_member_accept(&hf_pk, 101, b"sig").unwrap());
+        let roster_sig = hf
+            .sign(&crate::identity::neighborhood_roster_digest(
+                &hf_pk,
+                &[hf_pk, member_pk],
+                102,
+            ))
+            .to_bytes()
+            .to_vec();
+        let signed_roster = NeighborhoodFamilyRoster {
+            household_founder_pubkey: hf_pk,
+            member_pubkeys: vec![hf_pk, member_pk],
+            updated_at: 102,
+            signature: roster_sig,
+        };
+        hood.neighborhood_family_roster_set(&signed_roster).unwrap();
+        assert_eq!(hood.hood_member_role(&hf_pk).unwrap(), Some(HouseholdMemberRole::Founder));
+        assert_eq!(hood.hood_member_role(&member_pk).unwrap(), Some(HouseholdMemberRole::User));
+        // Self-withdrawal lands through the single tombstone
+        // writer: member row flagged withdrawn, roster copy
+        // deleted by the same gate.
+        let mut tomb = hood.neighborhood_member_get(&hf_pk).unwrap().unwrap();
+        tomb.status = "withdrawn".to_string();
+        tomb.removed_at = Some(110);
+        tomb.removed_signature = vec![2u8; 64];
+        assert!(hood.neighborhood_household_remove_safe(&tomb).unwrap().member_tombstoned);
+        assert!(hood.hood_withdrawn_household_founder(&hf_pk).unwrap());
+        assert!(!hood.hood_withdrawn_household_founder(&nf_pk).unwrap());
+        // Withdrawn grants no access — even if a stale signed
+        // roster copy re-lands after the tombstone, both roster
+        // gates refuse the founder and its roster member.
+        hood.neighborhood_family_roster_set(&signed_roster).unwrap();
+        assert!(!hood.hood_replicated_household_founder_authorized(&hf_pk).unwrap());
+        assert_eq!(hood.hood_member_role(&hf_pk).unwrap(), None);
+        assert_eq!(hood.hood_member_role(&member_pk).unwrap(), None);
+        assert!(!hood.hood_family_member_authorized(&hf_pk).unwrap());
+        // Purge predicate: local self-withdrawal never purges.
+        assert_eq!(hood.hood_purge_due(&[hf_pk]).unwrap(), None);
+        // Clan-founder path: nf's own household row withdrawn
+        // refuses nf too, despite the clan config naming it.
+        hood.neighborhood_member_admit(&nf_pk, "Founding Household", &nf_pk, 100, b"sig")
+            .unwrap();
+        assert!(hood.neighborhood_member_accept(&nf_pk, 100, b"sig").unwrap());
+        assert_eq!(hood.hood_member_role(&nf_pk).unwrap(), Some(HouseholdMemberRole::Founder));
+        let mut ftomb = hood.neighborhood_member_get(&nf_pk).unwrap().unwrap();
+        ftomb.status = "withdrawn".to_string();
+        ftomb.removed_at = Some(115);
+        assert!(hood.neighborhood_household_remove_safe(&ftomb).unwrap().member_tombstoned);
+        assert_eq!(hood.hood_member_role(&nf_pk).unwrap(), None);
+        // Founder tombstoned on a non-founder box purges; on the
+        // founder's own box the self-withdrawal keeps the copy.
+        assert_eq!(hood.hood_purge_due(&[hf_pk]).unwrap(), Some(115));
+        assert_eq!(hood.hood_purge_due(&[nf_pk]).unwrap(), None);
+        // Removal of the local household purges (untouched path).
+        let mut rtomb = hood.neighborhood_member_get(&hf_pk).unwrap().unwrap();
+        rtomb.status = "removed".to_string();
+        rtomb.removed_at = Some(120);
+        // Newer tombstone over an already-tombstoned row lands
+        // (member_tombstoned stays false: that flag means the
+        // row was live/absent before the call).
+        hood.neighborhood_household_remove_safe(&rtomb).unwrap();
+        assert_eq!(
+            hood.neighborhood_member_get(&hf_pk).unwrap().unwrap().status,
+            "removed"
+        );
+        assert_eq!(hood.hood_purge_due(&[hf_pk]).unwrap(), Some(120));
+        assert!(!hood.hood_withdrawn_household_founder(&hf_pk).unwrap());
     }
 
     #[test]

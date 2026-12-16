@@ -403,6 +403,16 @@ fn guest_shared_route(r: &Route, method: &str) -> bool {
     }
 }
 
+/// Hood reads a withdrawn household founder may still make:
+/// the neighborhood record itself (`clan`/`members`), so the
+/// app can show the neighborhood as withdrawn. Every other
+/// hood route stays member-gated for a withdrawn household —
+/// the step-6 check below refuses exactly as for a non-member.
+fn withdrawn_readable_route(r: &Route, method: &str) -> bool {
+    method == "GET"
+        && matches!(r, Route::NeighborhoodClan | Route::NeighborhoodMembers)
+}
+
 /// Whether `pubkey` passes hood auth only as a guest (not as a
 /// member-family key) at `now`.
 fn hood_guest_only(
@@ -544,7 +554,12 @@ pub fn validate_request_auth_at_for_dataset(
     // handler then carries its own authorization (the box-local home
     // founder through the hood-homes carry); signature/digest/replay
     // checks above stay intact, and the exemption closes as soon as
-    // the hood store holds a clan, member row, or roster. On a hood
+    // the hood store holds a clan, member row, or roster. A
+    // withdrawn household founder keeps step 6 for the two
+    // neighborhood-record reads only (`withdrawn_readable_route`:
+    // clan/members GET, via `hood_withdrawn_household_founder`),
+    // so the flagged record stays readable locally while every
+    // other route refuses as for a non-member. On a hood
     // dataset there are no hood users (William, Dec 14, 2026):
     // membership is family membership — a member household's founder
     // or a key in a member family's stored roster. Every other
@@ -583,17 +598,33 @@ pub fn validate_request_auth_at_for_dataset(
             }
             Ok(true) => true,
             Ok(false) => {
-                guest_shared_route(&route(&request.path), &request.method)
-                    && match store.hood_guest_authorized(&pubkey, now) {
+                // Withdrawn-founder local reads (clan/members
+                // GET) pass step 6 through the store flag
+                // predicate; signature/digest/replay checks
+                // above are unchanged. A storage failure is
+                // its own outcome, never a silent pass/refusal.
+                (withdrawn_readable_route(&route(&request.path), &request.method)
+                    && match store.hood_withdrawn_household_founder(&pubkey) {
                         Ok(v) => v,
                         Err(e) => {
                             eprintln!(
-                                "request_auth: guest read failed for {}: {e}",
+                                "request_auth: withdrawn read failed for {}: {e}",
                                 hex_encode(&pubkey)
                             );
                             return Err(RequestAuthResult::Error);
                         }
-                    }
+                    })
+                    || (guest_shared_route(&route(&request.path), &request.method)
+                        && match store.hood_guest_authorized(&pubkey, now) {
+                            Ok(v) => v,
+                            Err(e) => {
+                                eprintln!(
+                                    "request_auth: guest read failed for {}: {e}",
+                                    hex_encode(&pubkey)
+                                );
+                                return Err(RequestAuthResult::Error);
+                            }
+                        })
             }
         }
     } else {
@@ -1443,8 +1474,11 @@ pub struct ApiState {
     /// that bypass the listener.
     pub tls_cert_sha256: Option<String>,
     /// Hood-removal purge: this neighborhood dataset copy has been
-    /// retired on this box (removed/withdrawn household, or founder
-    /// dissolve). Once set, every request on this state refuses 404.
+    /// retired on this box (see `Store::hood_purge_due`: a local
+    /// household `removed` by the neighborhood, or the founding
+    /// household tombstoned on a non-founder box — never a local
+    /// self-withdrawal, whose flagged copy stays). Once set,
+    /// every request on this state refuses 404.
     pub retired: Arc<AtomicBool>,
 }
 
@@ -1625,35 +1659,27 @@ impl ApiState {
     }
 }
 
-/// Whether this hood dataset copy must retire on this box: any
-/// household this box hosts (via `hood_homes`) is tombstoned
-/// (`removed`/`withdrawn`), or the founding household is tombstoned
-/// (founder-side dissolve, which retires it for everyone).
-/// Returns the tombstone time when retirement is due.
+/// Whether this hood dataset copy must retire on this box.
+/// The rule itself is the store-owned
+/// [`crate::store::Store::hood_purge_due`] predicate (local
+/// household `removed`, or founding household tombstoned on a
+/// non-founder box); this router reads it through the store
+/// with the box-local households from `hood_homes`. A local
+/// household that withdrew ITSELF keeps its flagged copy and
+/// never retires here. Returns the tombstone time when
+/// retirement is due.
 fn hood_retirement_due(state: &ApiState, _primary: Option<&ApiState>) -> Option<u64> {
     if !state.is_neighborhood {
         return None;
     }
     let store = state.store.lock().unwrap();
-    let members = store.neighborhood_members_list().ok()?;
-    let clan_founder = store.hood_neighborhood_founder_pubkey();
-    // Founder dissolve first: it applies to every box.
-    if let Some(founder) = clan_founder {
-        if let Some(row) = members.iter().find(|m| m.household_founder_pubkey == founder) {
-            if row.status == "removed" || row.status == "withdrawn" {
-                return Some(row.removed_at.unwrap_or(0));
-            }
+    match store.hood_purge_due(&state.hood_homes.local_household_founders()) {
+        Ok(due) => due,
+        Err(e) => {
+            eprintln!("api neighborhoods: hood purge check failed: {e}");
+            None
         }
     }
-    for local in state.hood_homes.local_household_founders() {
-        let Some(row) = members.iter().find(|m| m.household_founder_pubkey == local) else {
-            continue;
-        };
-        if row.status == "removed" || row.status == "withdrawn" {
-            return Some(row.removed_at.unwrap_or(0));
-        }
-    }
-    None
 }
 
 fn tls_pin_field(state: &ApiState) -> serde_json::Value {
@@ -2973,11 +2999,14 @@ impl DatasetRouter {
             return match state {
                 Some(state) => {
                     // Hood-removal purge: a copy already due for
-                    // retirement (tombstone replicated earlier)
-                    // retires before serving anything further. The
+                    // retirement (`hood_purge_due`: local `removed`,
+                    // or founding household tombstoned elsewhere;
+                    // a local self-withdrawal is never due) retires
+                    // before serving anything further. The
                     // remove/withdraw call that creates the
                     // tombstone is exempt here so it can return
-                    // its 200; it retires just below instead.
+                    // its 200; a purge-due copy retires just below
+                    // instead, a withdrawn copy keeps serving.
                     let is_remove_withdraw = matches!(
                         route(&remainder),
                         Route::NeighborhoodRemove | Route::NeighborhoodWithdraw
@@ -11817,14 +11846,28 @@ fn neighborhood_remove_common(
             // Removal drops the family's roster copy here too, so
             // it stops being advertised to peer boxes; peers drop
             // their copies when the tombstone replicates.
-            // Hood-removal purge: if this box's own household was
-            // just tombstoned, or the founding household was (the
-            // dissolve, for everyone), this copy must retire. The
-            // router unregisters + moves files aside; flagging the
-            // state here also stops a directly held state serving.
-            let local_due = household_founder == neighborhood_founder
-                || state.hood_homes.hosts_household(&household_founder);
-            if local_due {
+            // Hood-removal purge, read through the one
+            // store-owned predicate: a `removed` tombstone for
+            // a household this box hosts (or the founding
+            // household on a non-founder box) retires this
+            // copy — the router unregisters + moves files
+            // aside; flagging the state here also stops a
+            // directly held state serving. A self-withdrawal
+            // (`withdrawn`) of a local household is never
+            // purge-due: the copy stays, flagged withdrawn on
+            // its member row, mesh peers kept so rejoin
+            // approval can still land by replication.
+            let purge_due = match store
+                .hood_purge_due(&state.hood_homes.local_household_founders())
+            {
+                Ok(Some(_)) => true,
+                Ok(None) => false,
+                Err(e) => {
+                    eprintln!("api neighborhood remove: hood purge check failed: {e}");
+                    return Response::json_error(500, "Internal error");
+                }
+            };
+            if purge_due {
                 if let Err(e) = store.neighborhood_drop_mesh_peers() {
                     eprintln!(
                         "api neighborhood remove: mesh peer drop failed for local household: {e}"
@@ -20082,11 +20125,14 @@ mod tests {
     }
 
     #[test]
-    fn hood_purge_withdraw_on_own_box_retires_local_copy() {
+    fn hood_withdraw_on_own_box_keeps_flagged_copy_then_rejoin_clears_it() {
         use ed25519_dalek::Signer as _;
         let now = now_epoch();
-        let (router_a, router_b, fa, _ma, hb, mb, _hood_a, _hood_b) = purge_found_and_join(now);
+        let (router_a, router_b, fa, _ma, hb, mb, _hood_a, hood_b) =
+            purge_found_and_join(now);
         assert_eq!(multi_hood_clan(&router_b, "hood", &mb).status, 200);
+        // Self-withdraw on its own box: the local copy is KEPT,
+        // flagged withdrawn on B's member row — never purged.
         let at = now + 60;
         let sig = hb.member.sign(&crate::identity::neighborhood_withdraw_digest(&fa.member_pk, &hb.member_pk, at)).to_bytes();
         let mut req = bare_request("POST", "/neighborhood/withdraw");
@@ -20094,27 +20140,115 @@ mod tests {
         let resp = router_b.handle(&prefixed(req, "/d/hood"));
         assert_eq!(resp.status, 200, "withdraw: {}", String::from_utf8_lossy(&resp.body));
         assert_eq!(serde_json::from_slice::<serde_json::Value>(&resp.body).unwrap()["status"], "withdrawn");
-        assert_eq!(multi_hood_clan(&router_b, "hood", &mb).status, 404);
-        assert!(!purge_datasets(&router_b).contains(&"hood".to_string()));
+        // Record still present and flagged: dataset still listed
+        // and clan_config retained; the withdrawn founder reads
+        // the record locally (200) and sees its own withdrawn row.
+        assert!(router_b.has_dataset("hood"));
+        assert!(purge_datasets(&router_b).contains(&"hood".to_string()));
+        let resp = multi_hood_clan(&router_b, "hood", &hb);
+        assert_eq!(resp.status, 200, "withdrawn clan read: {}", String::from_utf8_lossy(&resp.body));
+        let v: serde_json::Value = serde_json::from_slice(&resp.body).unwrap();
+        assert_eq!(v["clan_config"]["neighborhood_name"], "Maple Clan");
+        let row = v["members"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|m| m["household_founder_pubkey"] == hex_encode(&hb.member_pk))
+            .expect("withdrawn member row in clan read");
+        assert_eq!(row["status"], "withdrawn");
+        assert_eq!(row["removed_at"], at);
+        {
+            let store = hood_b.lock().unwrap();
+            assert_eq!(
+                store
+                    .neighborhood_member_get(&hb.member_pk)
+                    .unwrap()
+                    .unwrap()
+                    .status,
+                "withdrawn"
+            );
+            assert!(store.hood_withdrawn_household_founder(&hb.member_pk).unwrap());
+            assert_eq!(store.hood_purge_due(&[hb.member_pk]).unwrap(), None);
+        }
+        // Access refused exactly as a non-member: roster member
+        // and founder alike get 401 off the record reads, and
+        // the (deleted) family roster no longer authorizes MB.
+        assert_eq!(multi_hood_clan(&router_b, "hood", &mb).status, 401);
+        for id in [&hb, &mb] {
+            let resp = router_b.handle(&prefixed(
+                signed_request(&id.member, &id.member_pk, "GET", "/users", "", now_epoch()),
+                "/d/hood",
+            ));
+            assert_eq!(resp.status, 401, "withdrawn users read must refuse");
+        }
         // Founder's box has not seen the withdraw and keeps serving.
         assert_eq!(multi_hood_clan(&router_a, "hood", &fa).status, 200);
+        // Rejoin through the existing admit/accept path on this
+        // hood: admission pending, then acceptance active — the
+        // approval clears the flag and access is restored.
+        let admit_at = now + 70;
+        let admit_sig = fa.member.sign(&crate::identity::neighborhood_admit_digest(&fa.member_pk, &hb.member_pk, "Household B", admit_at)).to_bytes();
+        let mut req = bare_request("POST", "/neighborhood/admit");
+        req.body = json!({"neighborhood_founder_pubkey": hex_encode(&fa.member_pk), "household_founder_pubkey": hex_encode(&hb.member_pk), "household_name": "Household B", "admitted_at": admit_at, "admit_signature": hex_encode(&admit_sig)}).to_string().into_bytes();
+        let resp = router_b.handle(&prefixed(req, "/d/hood"));
+        assert_eq!(resp.status, 200, "rejoin admit: {}", String::from_utf8_lossy(&resp.body));
+        assert_eq!(serde_json::from_slice::<serde_json::Value>(&resp.body).unwrap()["status"], "pending");
+        let accept_at = now + 71;
+        let accept_sig = hb.member.sign(&crate::identity::neighborhood_accept_digest(&fa.member_pk, &hb.member_pk, "Household B", accept_at)).to_bytes();
+        let mut req = bare_request("POST", "/neighborhood/accept");
+        req.body = json!({"neighborhood_founder_pubkey": hex_encode(&fa.member_pk), "household_founder_pubkey": hex_encode(&hb.member_pk), "household_name": "Household B", "accepted_at": accept_at, "accept_signature": hex_encode(&accept_sig), "family_roster": multi_hood_signed_roster(&hb, &[hb.member_pk, mb.member_pk], accept_at)}).to_string().into_bytes();
+        let resp = router_b.handle(&prefixed(req, "/d/hood"));
+        assert_eq!(resp.status, 200, "rejoin accept: {}", String::from_utf8_lossy(&resp.body));
+        assert_eq!(serde_json::from_slice::<serde_json::Value>(&resp.body).unwrap()["status"], "active");
+        assert_eq!(multi_hood_clan(&router_b, "hood", &mb).status, 200);
+        {
+            let store = hood_b.lock().unwrap();
+            assert!(!store.hood_withdrawn_household_founder(&hb.member_pk).unwrap());
+            assert_eq!(
+                store
+                    .neighborhood_member_get(&hb.member_pk)
+                    .unwrap()
+                    .unwrap()
+                    .status,
+                "active"
+            );
+        }
     }
 
     #[test]
-    fn hood_purge_founder_dissolve_retires_every_box() {
+    fn hood_founder_withdraw_dissolve_keeps_founder_box_retires_member_box() {
         use ed25519_dalek::Signer as _;
         let now = now_epoch();
         let (router_a, router_b, fa, _ma, _hb, mb, hood_a, hood_b) = purge_found_and_join(now);
         // Founder withdraws its own founding household on its box:
-        // the dissolve signal.
+        // the dissolve signal. The founding household withdrew
+        // ITSELF, so the founder's own box keeps its flagged copy
+        // (uniform self-withdraw rule, read through the same
+        // store predicate); member boxes, whose local household
+        // did not withdraw, retire when the tombstone lands.
         let at = now + 60;
         let sig = fa.member.sign(&crate::identity::neighborhood_withdraw_digest(&fa.member_pk, &fa.member_pk, at)).to_bytes();
         let mut req = bare_request("POST", "/neighborhood/withdraw");
         req.body = json!({"neighborhood_founder_pubkey": hex_encode(&fa.member_pk), "household_founder_pubkey": hex_encode(&fa.member_pk), "removed_at": at, "signature": hex_encode(&sig)}).to_string().into_bytes();
         let resp = router_a.handle(&prefixed(req, "/d/hood"));
         assert_eq!(resp.status, 200, "dissolve withdraw: {}", String::from_utf8_lossy(&resp.body));
-        // Dissolve tombstone replicates to B; B retires too despite
-        // its own household still being active there.
+        assert!(router_a.has_dataset("hood"), "founder box keeps its flagged copy");
+        assert_eq!(multi_hood_clan(&router_a, "hood", &fa).status, 200);
+        {
+            let store = hood_a.lock().unwrap();
+            assert_eq!(
+                store
+                    .neighborhood_member_get(&fa.member_pk)
+                    .unwrap()
+                    .unwrap()
+                    .status,
+                "withdrawn"
+            );
+            assert_eq!(store.hood_purge_due(&[fa.member_pk]).unwrap(), None);
+        }
+        // Dissolve tombstone replicates to B; B retires despite
+        // its own household still being active there (removal of
+        // the neighborhood itself — purge path untouched).
         purge_replicate(&hood_a, &hood_b, &fa, now);
         assert_eq!(multi_hood_clan(&router_b, "hood", &mb).status, 404, "dissolve must retire member box");
         assert!(!router_b.has_dataset("hood"));
