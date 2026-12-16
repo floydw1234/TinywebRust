@@ -11950,15 +11950,26 @@ fn handle_lobby_signals(state: &ApiState, request: &Request) -> Response {
         None => 0,
     };
     let now = now_epoch();
-    let devices = {
+    let mut records = Vec::new();
+    if state.is_neighborhood {
+        // Hood datasets hold no device rows by design, so the
+        // per-device enumeration below never runs there and
+        // accepted 178 signals were never delivered. Signals
+        // are addressed to member+device; a hood member
+        // authenticated by family roster polls by member key.
         let store = state.store.lock().unwrap();
-        match store.device_list(&requester) {
-            Ok(d) => d,
+        match store.lobby_signals_for_member(&requester, since, now) {
+            Ok(rows) => records = rows,
             Err(_) => return Response::json_error(500, "Store error"),
         }
-    };
-    let mut records = Vec::new();
-    {
+    } else {
+        let devices = {
+            let store = state.store.lock().unwrap();
+            match store.device_list(&requester) {
+                Ok(d) => d,
+                Err(_) => return Response::json_error(500, "Store error"),
+            }
+        };
         let store = state.store.lock().unwrap();
         for device in &devices {
             match store.lobby_signals_for_device(
@@ -18333,6 +18344,101 @@ mod tests {
         assert_eq!(store.user_count().unwrap(), 0);
         assert!(!store.user_exists(&mb.member_pk));
         assert!(!store.user_exists(&hb.member_pk));
+    }
+
+    #[test]
+    fn hood_lobby_signals_delivered_to_roster_member() {
+        use prost::Message as _;
+        // Roster-only members: no hood users, no hood devices,
+        // only founder-signed rosters of active families.
+        let roster_only = || {
+            let mut ks = MemberKeystore::new();
+            ks.generate_member_key().unwrap();
+            let device_pk = ks.add_device_key("phone").unwrap();
+            let member_pk = ks.member_public_key().unwrap();
+            let secret = ks.member_keystore().get_private_key().unwrap();
+            let signing = SigningKey::from_keypair_bytes(&secret).unwrap();
+            GroupTestMember { ks, member_pk, device_pk, signing }
+        };
+        let fa = roster_only();
+        let ma = roster_only();
+        let stranger = roster_only();
+        let hood = empty_state().with_neighborhood(true);
+        let now = now_epoch();
+        {
+            use ed25519_dalek::Signer as _;
+            let store = hood.store.lock().unwrap();
+            let cfg = json!({
+                "neighborhood_name": "Maple",
+                "neighborhood_founder_pubkey": hex_encode(&fa.member_pk),
+                "household_id": hex_encode(&fa.member_pk),
+                "founding_household_name": "Founding",
+                "founded_at": now,
+                "signature": hex_encode(&[7u8; 64]),
+            });
+            store.clan_config_raw_set(&cfg.to_string(), &fa.member_pk, now).unwrap();
+            store.neighborhood_member_admit(&fa.member_pk, "Founding", &fa.member_pk, now, &[]).unwrap();
+            store.neighborhood_member_accept(&fa.member_pk, now, &[]).unwrap();
+            let sig = fa.signing.sign(&crate::identity::neighborhood_roster_digest(
+                &fa.member_pk, &[fa.member_pk, ma.member_pk], now,
+            )).to_bytes();
+            store.neighborhood_family_roster_set(&crate::store::NeighborhoodFamilyRoster {
+                household_founder_pubkey: fa.member_pk,
+                member_pubkeys: vec![fa.member_pk, ma.member_pk],
+                updated_at: now,
+                signature: sig.to_vec(),
+            }).unwrap();
+            assert_eq!(store.user_count().unwrap(), 0);
+            // The gap's precondition: no device rows on a hood store.
+            assert!(store.device_list(&ma.member_pk).unwrap().is_empty());
+        }
+        // Founder submits a 178 addressed to the roster member.
+        let env = crate::lobby::build_lobby_signal_envelope(
+            &fa.ks, "phone", "game-room", ma.device_pk, ma.member_pk, "offer", "sdp-hood", now,
+        ).unwrap();
+        let submit = handle_request(&hood, &signed_request_with_body(
+            &fa.signing, &fa.member_pk, "POST", "/content/submit", "", now, &env.encode_to_vec(),
+        ));
+        assert_eq!(submit.status, 202, "hood 178 submit: {}", String::from_utf8_lossy(&submit.body));
+        // Addressee polls and receives it (member-addressed fetch).
+        let poll = handle_request(&hood, &signed_get(&ma, "/lobby/signals", ""));
+        assert_eq!(poll.status, 200, "hood signals poll: {}", String::from_utf8_lossy(&poll.body));
+        let v: serde_json::Value = serde_json::from_slice(&poll.body).unwrap();
+        assert_eq!(v["count"], 1, "hood signals delivered: {v}");
+        assert_eq!(v["signals"][0]["room"], "game-room");
+        assert_eq!(v["signals"][0]["kind"], "offer");
+        assert_eq!(v["signals"][0]["data"], "sdp-hood");
+        assert_eq!(v["signals"][0]["to"], hex_encode(&ma.device_pk));
+        assert_eq!(v["signals"][0]["from_member_pubkey"], hex_encode(&fa.member_pk));
+        assert_eq!(v["signals"][0]["from_device_pubkey"], hex_encode(&fa.device_pk));
+        // A member who is not the addressee gets nothing.
+        let poll_fa = handle_request(&hood, &signed_get(&fa, "/lobby/signals", ""));
+        assert_eq!(poll_fa.status, 200, "hood non-addressee poll: {}", String::from_utf8_lossy(&poll_fa.body));
+        let v: serde_json::Value = serde_json::from_slice(&poll_fa.body).unwrap();
+        assert_eq!(v["count"], 0, "non-addressee must get nothing: {v}");
+        // A non-member is refused.
+        let poll_stranger = handle_request(&hood, &signed_get(&stranger, "/lobby/signals", ""));
+        assert!(matches!(poll_stranger.status, 401 | 403), "stranger poll refused: {}", poll_stranger.status);
+
+        // Primary dataset: unchanged per-device delivery.
+        let primary = empty_state();
+        let pa = group_test_member(&primary, "Primary A");
+        let pb = group_test_member(&primary, "Primary B");
+        let env = crate::lobby::build_lobby_signal_envelope(
+            &pa.ks, "phone", "game-room", pb.device_pk, pb.member_pk, "offer", "sdp-home", now,
+        ).unwrap();
+        let submit = handle_request(&primary, &signed_request_with_body(
+            &pa.signing, &pa.member_pk, "POST", "/content/submit", "", now, &env.encode_to_vec(),
+        ));
+        assert_eq!(submit.status, 202, "primary 178 submit: {}", String::from_utf8_lossy(&submit.body));
+        let poll = handle_request(&primary, &signed_get(&pb, "/lobby/signals", ""));
+        assert_eq!(poll.status, 200, "primary signals poll: {}", String::from_utf8_lossy(&poll.body));
+        let v: serde_json::Value = serde_json::from_slice(&poll.body).unwrap();
+        assert_eq!(v["count"], 1, "primary signals delivered: {v}");
+        assert_eq!(v["signals"][0]["data"], "sdp-home");
+        let poll_pa = handle_request(&primary, &signed_get(&pa, "/lobby/signals", ""));
+        let v: serde_json::Value = serde_json::from_slice(&poll_pa.body).unwrap();
+        assert_eq!(v["count"], 0, "primary non-addressee must get nothing: {v}");
     }
 
     // -- multiple neighborhoods per family (server slice) --------
