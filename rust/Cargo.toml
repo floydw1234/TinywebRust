@@ -5,6 +5,15 @@ edition = "2021"
 license = "MIT"
 description = "Rust port of TinyWeb (C edition) — skeleton"
 
+# `onnx` (default) builds the in-process ONNX box classifier.
+# Build with `--no-default-features` for platform classes whose
+# toolchain cannot link the prebuilt ONNX Runtime (Debian 12 /
+# bookworm, glibc 2.36 — see briefs/BRIEF-bookworm-artifact.md):
+# the scanner then ships its Rust-native wordlist classifier.
+[features]
+default = ["onnx"]
+onnx = ["dep:ort", "dep:tokenizers"]
+
 [dependencies]
 argon2 = "0.5"
 crypto_secretbox = "0.1"
@@ -30,8 +39,8 @@ rustls-pemfile = "2.2.0"
 # embedded all-MiniLM-L6-v2 text classifier. `download-binaries`
 # fetches the prebuilt aarch64 ONNX Runtime at build time and
 # links it statically, so the node stays one native program.
-ort = { version = "2.0.0-rc.15", default-features = false, features = ["std", "ndarray", "download-binaries", "tls-native"] }
-tokenizers = "0.22"
+ort = { version = "2.0.0-rc.15", default-features = false, features = ["std", "ndarray", "download-binaries", "tls-native"], optional = true }
+tokenizers = { version = "0.22", optional = true }
 
 [build-dependencies]
 prost-build = "0.13"
