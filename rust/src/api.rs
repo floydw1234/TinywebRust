@@ -2532,9 +2532,16 @@ impl DatasetRouter {
         let scanner = if posture == DatasetPosture::Full {
             match &policy.box_signing_key {
                 Some(signing) => {
-                    let classifier = policy.shared_classifier.clone().unwrap_or_else(|| {
-                        Arc::from(crate::scanner::default_classifier())
-                    });
+                    // The one shared classifier is built beside the
+                    // signing key in lib.rs; an unpaired policy is a
+                    // misconfiguration, never a licence to build a
+                    // second per-dataset classifier here.
+                    let classifier =
+                        policy.shared_classifier.clone().ok_or_else(|| {
+                            format!(
+                                "dataset \"{name}\" shared classifier: box signing key configured without the shared classifier"
+                            )
+                        })?;
                     Some(Arc::new(
                         crate::scanner::BoxScanner::with_shared_classifier(
                             signing.clone(),
@@ -21341,6 +21348,55 @@ mod tests {
         );
         drop(guard);
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn build_dataset_state_refuses_unpaired_signing_key_without_shared_classifier() {
+        // Shim-pin-lifecycle review blocker: a Full dataset whose
+        // policy carries a box signing key but no shared classifier
+        // must fail the build loudly. The builder owns per-dataset
+        // identity and must never invent a second classifier
+        // instance — lib.rs builds the one shared classifier beside
+        // the signing key. Callers surface this like every other
+        // identity failure (startup-fatal / runtime-500).
+        let now = now_epoch();
+        let recovery_pk = SigningKey::from_bytes(&[99u8; 32]).verifying_key().to_bytes();
+        let fa = make_identity(31, 32, "phone", now);
+        let node_signing = SigningKey::from_bytes(&[0x5Au8; 32]);
+        let primary = empty_state();
+        seed_founder(&primary, &fa, &recovery_pk, now);
+        let router = DatasetRouter::new(primary).with_dataset_policy(DatasetBuildPolicy {
+            classifier_enabled: true,
+            light_datasets: Vec::new(),
+            full_datasets: Vec::new(),
+            validator_off_datasets: Vec::new(),
+            box_signing_key: Some(node_signing),
+            shared_classifier: None,
+            dataset_keys_root: None,
+        });
+        let store = {
+            let s = Store::open_in_memory().unwrap();
+            s.init_schema().unwrap();
+            Arc::new(Mutex::new(s))
+        };
+        let blobs = std::path::PathBuf::from("/tmp/tw-build-dataset-state-test");
+        // Primary-founded hood hint => Full posture, the only path
+        // that builds a scanner from the signing key.
+        let result = router.build_dataset_state(
+            "hood-unpaired",
+            store,
+            blobs,
+            true,
+            Some(&hex_encode(&fa.member_pk)),
+        );
+        let err = match result {
+            Ok(_) => panic!("signing key without the shared classifier must refuse"),
+            Err(e) => e,
+        };
+        assert!(
+            err.contains("hood-unpaired") && err.contains("shared classifier"),
+            "refusal names the dataset and the missing shared classifier: {err}"
+        );
     }
 
     #[test]
