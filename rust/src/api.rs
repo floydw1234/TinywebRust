@@ -1877,7 +1877,6 @@ fn record_family_home(
     if !members.contains(household_founder) {
         members.push(*household_founder);
     }
-    }
     if let Ok(Some(existing)) = store.neighborhood_family_roster_get(household_founder) {
         if existing.updated_at > roster.updated_at {
             return;
@@ -1891,7 +1890,7 @@ fn record_family_home(
 
 /// Copy active home-device rows onto the hood store for one
 /// family's roster members when this box holds that family's
-/// home dataset (`home_store` carry). Roster ingest paths call
+/// home dataset (`hood_homes` carry). Roster ingest paths call
 /// this after the family roster lands; peers without the home
 /// dataset rely on roster snapshot device merge instead.
 fn replicate_hood_family_devices_from_home(
@@ -1901,7 +1900,7 @@ fn replicate_hood_family_devices_from_home(
     members: &[[u8; PUBKEY_SIZE]],
     at: u64,
 ) {
-    let Some(home_store) = &state.home_store else {
+    let Some((home_store, _)) = state.hood_homes.get(household_founder) else {
         return;
     };
     let home = home_store.lock().unwrap();
