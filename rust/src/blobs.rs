@@ -86,6 +86,28 @@ pub const BLOB_ID_SIZE: usize = 32;
 /// Hard cap on one blob's ciphertext size (2 GiB).
 pub const MAX_BLOB_BYTES: u64 = 2 * 1024 * 1024 * 1024;
 
+/// Chat-media ciphertext cap for `photo` announcements that name
+/// a conversation (`docs/chat-media-design.md` §5): 10 MiB.
+/// `MAX_BLOB_BYTES` stays 2 GiB for library/file blobs.
+pub const MAX_CHAT_PHOTO_BYTES: u64 = 10 * 1024 * 1024;
+
+/// Chat-media ciphertext cap for `video` announcements that name
+/// a conversation (`docs/chat-media-design.md` §5): 50 MiB.
+pub const MAX_CHAT_VIDEO_BYTES: u64 = 50 * 1024 * 1024;
+
+/// The chat-media announce cap for `kind`, or `None` when the
+/// kind carries no chat cap (the 2 GiB layer cap still applies).
+/// Only announcements whose `group_id` names a conversation are
+/// chat-referenced; the photo wall and direct sends with an empty
+/// `group_id` keep the layer cap (design §5).
+pub fn chat_media_cap(kind: &str) -> Option<u64> {
+    match kind {
+        "photo" => Some(MAX_CHAT_PHOTO_BYTES),
+        "video" => Some(MAX_CHAT_VIDEO_BYTES),
+        _ => None,
+    }
+}
+
 /// Error type for blob operations.
 #[derive(Debug)]
 pub enum Error {
@@ -365,6 +387,20 @@ fn verify_blob_envelope_inner(
     }
     if record.size > MAX_BLOB_BYTES {
         return Err(malformed("announced size exceeds the 2 GiB blob cap"));
+    }
+    // Chat-media cap (design §5): a live, non-library photo/video
+    // announcement naming a conversation is chat-referenced and
+    // gets the tighter cap. Tombstones keep the original size, so
+    // they are exempt — refusing one would break deletion.
+    if !record.deleted && !record.library && !record.group_id.is_empty() {
+        if let Some(cap) = chat_media_cap(&record.kind) {
+            if record.size > cap {
+                return Err(malformed(&format!(
+                    "announced chat {} size {} exceeds the {cap}-byte chat media cap",
+                    record.kind, record.size
+                )));
+            }
+        }
     }
     if record.kind.is_empty() {
         return Err(malformed("blob kind is empty"));
@@ -826,6 +862,54 @@ mod tests {
         bad.library = true;
         let env3 = build_blob_envelope(&alice, "phone", &bad).unwrap();
         assert!(verify_blob_envelope(&store, &env3, 1_700_000_200).is_err());
+    }
+
+    #[test]
+    fn chat_media_cap_refuses_oversize_conversation_announce() {
+        let store = test_store();
+        let alice = make_member(&store, "Alice");
+        // Oversize chat photo naming a conversation: refused.
+        let mut rec = base_announcement(&alice, b"ciphertext-bytes", 1_700_000_100);
+        rec.group_id = vec![3u8; 16];
+        rec.size = MAX_CHAT_PHOTO_BYTES + 1;
+        let env = build_blob_envelope(&alice, "phone", &rec).unwrap();
+        let err = verify_blob_envelope(&store, &env, 1_700_000_200).unwrap_err();
+        assert!(matches!(err, Error::Malformed(_)), "got {err}");
+        // Oversize chat video naming a conversation: refused.
+        let mut vid = base_announcement(&alice, b"ciphertext-bytes", 1_700_000_100);
+        vid.kind = "video".to_string();
+        vid.group_id = vec![3u8; 16];
+        vid.size = MAX_CHAT_VIDEO_BYTES + 1;
+        let env = build_blob_envelope(&alice, "phone", &vid).unwrap();
+        assert!(verify_blob_envelope(&store, &env, 1_700_000_200).is_err());
+        // At the cap exactly: accepted.
+        let mut at_cap = base_announcement(&alice, b"ciphertext-bytes", 1_700_000_100);
+        at_cap.group_id = vec![3u8; 16];
+        at_cap.size = MAX_CHAT_PHOTO_BYTES;
+        let env = build_blob_envelope(&alice, "phone", &at_cap).unwrap();
+        assert!(verify_blob_envelope(&store, &env, 1_700_000_200).is_ok());
+        // Same oversize photo with no conversation (photo-wall
+        // shape): the layer cap alone applies, so it verifies.
+        let mut wall = base_announcement(&alice, b"ciphertext-bytes", 1_700_000_100);
+        wall.size = MAX_CHAT_PHOTO_BYTES + 1;
+        let env = build_blob_envelope(&alice, "phone", &wall).unwrap();
+        assert!(verify_blob_envelope(&store, &env, 1_700_000_200).is_ok());
+        // A `file` announce naming a conversation has no chat cap.
+        let mut file = base_announcement(&alice, b"ciphertext-bytes", 1_700_000_100);
+        file.kind = "file".to_string();
+        file.group_id = vec![3u8; 16];
+        file.size = MAX_CHAT_VIDEO_BYTES + 1;
+        let env = build_blob_envelope(&alice, "phone", &file).unwrap();
+        assert!(verify_blob_envelope(&store, &env, 1_700_000_200).is_ok());
+        // A tombstone keeps the original oversize size and must
+        // still verify, or deletion would break.
+        let mut tomb = base_announcement(&alice, b"ciphertext-bytes", 1_700_000_100);
+        tomb.group_id = vec![3u8; 16];
+        tomb.size = MAX_CHAT_PHOTO_BYTES + 1;
+        tomb.deleted = true;
+        tomb.key_wraps = Vec::new();
+        let env = build_blob_envelope(&alice, "phone", &tomb).unwrap();
+        assert!(verify_blob_envelope(&store, &env, 1_700_000_200).is_ok());
     }
 
     #[test]
