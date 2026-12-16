@@ -2732,7 +2732,7 @@ mod tests {
         let boot = bootstrap_founder_in_store(&store, "Founder", "phone", now).unwrap();
         // The founder is fully enrolled: active member, trusted
         // device, recovery key registered, audit record written.
-        assert!(store.user_exists(&boot.member_pubkey));
+        assert!(store.user_exists(&boot.member_pubkey).unwrap());
         assert!(store
             .device_is_trusted(&boot.member_pubkey, &boot.device_pubkey, now)
             .unwrap());

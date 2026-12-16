@@ -2126,16 +2126,18 @@ impl Store {
     /// Whether `member` may act on this dataset per
     /// [`Self::dataset_kind`]: `users` on home; hood roster or an
     /// active guest visit on neighborhood (never hood `users`).
+    /// A storage failure is `Err`, never a read as `Ok(false)`
+    /// (error taxonomy: genuine absence only is `Ok(false)`).
     pub fn actor_member_enrolled_at(
         &self,
         member: &[u8; PUBKEY_SIZE],
         now: u64,
-    ) -> bool {
+    ) -> Result<bool> {
         match self.dataset_kind {
             DatasetKind::Home => self.user_exists(member),
             DatasetKind::Neighborhood => {
-                self.hood_family_member_authorized(member)
-                    || self.hood_guest_authorized(member, now)
+                Ok(self.hood_family_member_authorized(member)?
+                    || self.hood_guest_authorized(member, now)?)
             }
         }
     }
@@ -2146,7 +2148,7 @@ impl Store {
         match self.dataset_kind {
             DatasetKind::Home => self.is_household_parent(member),
             DatasetKind::Neighborhood => Ok(matches!(
-                self.hood_member_role(member),
+                self.hood_member_role(member)?,
                 Some(role) if role.is_admin()
             )),
         }
@@ -4094,7 +4096,7 @@ impl Store {
         sender_pubkey: &[u8; PUBKEY_SIZE],
     ) -> Result<bool> {
         self.gossip_peers_init()?;
-        if self.user_exists(sender_pubkey) {
+        if self.user_exists(sender_pubkey)? {
             return Ok(true);
         }
         if self.member_for_device_pubkey(sender_pubkey)?.is_some() {
@@ -4663,8 +4665,11 @@ impl Store {
     /// founder named by the clan config (or by an active member
     /// row's neighborhood founder). There are no hood users:
     /// the `users` table of a hood store is never consulted.
-    pub fn hood_family_member_authorized(&self, pubkey: &[u8; PUBKEY_SIZE]) -> bool {
-        self.hood_member_role(pubkey).is_some()
+    pub fn hood_family_member_authorized(
+        &self,
+        pubkey: &[u8; PUBKEY_SIZE],
+    ) -> Result<bool> {
+        Ok(self.hood_member_role(pubkey)?.is_some())
     }
 
     /// The role `pubkey` holds by family membership on this
@@ -4681,7 +4686,7 @@ impl Store {
     pub fn hood_member_role(
         &self,
         pubkey: &[u8; PUBKEY_SIZE],
-    ) -> Option<HouseholdMemberRole> {
+    ) -> Result<Option<HouseholdMemberRole>> {
         let run = (|| -> Result<Option<HouseholdMemberRole>> {
             let members = self.neighborhood_members_list()?;
             let mut neighborhood_founder: Option<[u8; PUBKEY_SIZE]> = None;
@@ -4752,7 +4757,7 @@ impl Store {
             }
             Ok(None)
         })();
-        run.unwrap_or(None)
+        run
     }
 
     /// Household founder for `member` on this hood dataset, from
@@ -4762,17 +4767,17 @@ impl Store {
     pub fn hood_household_founder_for_member(
         &self,
         member: &[u8; PUBKEY_SIZE],
-    ) -> Option<[u8; PUBKEY_SIZE]> {
-        let members = self.neighborhood_members_list().ok()?;
+    ) -> Result<Option<[u8; PUBKEY_SIZE]>> {
+        let members = self.neighborhood_members_list()?;
         for row in &members {
             if row.status != "active" {
                 continue;
             }
             if row.household_founder_pubkey == *member {
-                return Some(*member);
+                return Ok(Some(*member));
             }
         }
-        for roster in self.neighborhood_family_rosters_list().ok()? {
+        for roster in self.neighborhood_family_rosters_list()? {
             if !roster.member_pubkeys.contains(member) {
                 continue;
             }
@@ -4781,18 +4786,19 @@ impl Store {
                     && row.household_founder_pubkey == roster.household_founder_pubkey
             });
             if active {
-                return Some(roster.household_founder_pubkey);
+                return Ok(Some(roster.household_founder_pubkey));
             }
         }
-        None
+        Ok(None)
     }
 
     /// Whether this dataset holds at least one `active` hood
     /// member family (a family with a home here).
-    pub fn has_active_hood_families(&self) -> bool {
-        self.neighborhood_members_list()
-            .map(|rows| rows.iter().any(|r| r.status == "active"))
-            .unwrap_or(false)
+    pub fn has_active_hood_families(&self) -> Result<bool> {
+        Ok(self
+            .neighborhood_members_list()?
+            .iter()
+            .any(|r| r.status == "active"))
     }
 
     /// Certificate-based device trust for `member` on this dataset.
@@ -4817,7 +4823,7 @@ impl Store {
         device_pubkey: &[u8; PUBKEY_SIZE],
         now: u64,
     ) -> Result<()> {
-        if !self.actor_member_enrolled_at(member_pubkey, now) {
+        if !self.actor_member_enrolled_at(member_pubkey, now)? {
             return Err(Error::InvalidArgument(format!(
                 "member={} is not registered",
                 hex_encode_pubkey(member_pubkey)
@@ -4837,7 +4843,7 @@ impl Store {
     /// that is named without a device on the record).
     pub fn check_actor_member(&self, member_pubkey: &[u8; PUBKEY_SIZE]) -> Result<()> {
         let now = now_epoch();
-        if !self.actor_member_enrolled_at(member_pubkey, now) {
+        if !self.actor_member_enrolled_at(member_pubkey, now)? {
             return Err(Error::InvalidArgument(format!(
                 "member={} is not registered",
                 hex_encode_pubkey(member_pubkey)
@@ -5031,7 +5037,11 @@ impl Store {
     /// This is deliberately separate from
     /// `hood_family_member_authorized`; callers apply it only to
     /// shared-space routes.
-    pub fn hood_guest_authorized(&self, pubkey: &[u8; PUBKEY_SIZE], now: u64) -> bool {
+    pub fn hood_guest_authorized(
+        &self,
+        pubkey: &[u8; PUBKEY_SIZE],
+        now: u64,
+    ) -> Result<bool> {
         let run = (|| -> Result<bool> {
             let members = self.neighborhood_members_list()?;
             let active_family = |founder: &[u8; PUBKEY_SIZE]| {
@@ -5050,7 +5060,7 @@ impl Store {
             }
             Ok(false)
         })();
-        run.unwrap_or(false)
+        run
     }
 
     /// The active visit that authorizes `pubkey` as a guest, if any.
@@ -5088,19 +5098,21 @@ impl Store {
         &self,
         host_founder: &[u8; PUBKEY_SIZE],
         key: &[u8; PUBKEY_SIZE],
-    ) -> bool {
+    ) -> Result<bool> {
         if key == host_founder {
-            return true;
+            return Ok(true);
         }
         let in_roster = matches!(
-            self.neighborhood_family_roster_get(host_founder),
-            Ok(Some(r)) if r.member_pubkeys.contains(key)
+            self.neighborhood_family_roster_get(host_founder)?,
+            Some(r) if r.member_pubkeys.contains(key)
         );
-        in_roster
-            && matches!(
-                self.member_role_get(key),
-                Ok(HouseholdMemberRole::Founder | HouseholdMemberRole::SuperUser)
-            )
+        if !in_roster {
+            return Ok(false);
+        }
+        Ok(matches!(
+            self.member_role_get(key)?,
+            HouseholdMemberRole::Founder | HouseholdMemberRole::SuperUser
+        ))
     }
 
     // -- clan config + Front Door founding invites ---------------
@@ -8127,7 +8139,7 @@ impl Store {
                     );
                     return Ok(false);
                 }
-                if !self.user_exists(&row.member_pubkey) {
+                if !self.user_exists(&row.member_pubkey)? {
                     eprintln!(
                         "roster merge: refused backup key for unregistered member {}",
                         hex_encode_pubkey(&row.member_pubkey)
@@ -10525,7 +10537,7 @@ impl Store {
                     // The API layer accepted this envelope under a
                     // member-bound hood verification; project it
                     // with its signing key as actor.
-                    Some(r) if self.has_active_hood_families() => r,
+                    Some(r) if self.has_active_hood_families()? => r,
                     _ => {
                         eprintln!("house_announcements: projection skipped envelope {id}: {e}");
                         continue;
@@ -11849,7 +11861,9 @@ impl Store {
 
     /// The household's enabled Apps: the parent-set list
     /// when one is stored, otherwise every base App
-    /// ([`DEFAULT_ENABLED_APPS`]).
+    /// ([`DEFAULT_ENABLED_APPS`], the pre-publish state only).
+    /// A stored value that does not parse is `Err` (fail closed),
+    /// never the defaults.
     pub fn household_enabled_apps(&self) -> Result<Vec<String>> {
         self.household_config_init()?;
         let mut stmt = self
@@ -11859,10 +11873,15 @@ impl Store {
         match rows.next()? {
             Some(row) => {
                 let raw: String = row.get(0)?;
-                let apps: Vec<String> = serde_json::from_str(&raw).unwrap_or_else(|e| {
-                    eprintln!("household config: stored enabled_apps does not parse ({e}); using defaults");
-                    DEFAULT_ENABLED_APPS.iter().map(|s| s.to_string()).collect()
-                });
+                // Fail closed (CS-4): a stored value that does not
+                // parse is a config error, never the unrestricted
+                // defaults. Only an absent row (no config ever
+                // published) reads as the defaults, below.
+                let apps: Vec<String> = serde_json::from_str(&raw).map_err(|e| {
+                    Error::InvalidArgument(format!(
+                        "stored enabled_apps does not parse: {e}"
+                    ))
+                })?;
                 Ok(apps)
             }
             None => Ok(DEFAULT_ENABLED_APPS.iter().map(|s| s.to_string()).collect()),
@@ -12187,20 +12206,18 @@ impl Store {
         }
     }
 
-    /// `user_exists`: registered and `is_active = 1`. Like the C
-    /// `bool` function, any failure reads as `false`.
-    pub fn user_exists(&self, user_pubkey: &[u8; PUBKEY_SIZE]) -> bool {
+    /// `user_exists`: registered and `is_active = 1`. `Ok(false)`
+    /// is genuine absence only; a storage failure is `Err`, never
+    /// read as not-a-member (error taxonomy, CS-4).
+    pub fn user_exists(&self, user_pubkey: &[u8; PUBKEY_SIZE]) -> Result<bool> {
         let hex = hex_encode_pubkey(user_pubkey);
-        let run = (|| -> Result<bool> {
-            let mut stmt = self.conn.prepare(SQL_SELECT_USER_BY_PUBKEY)?;
-            let mut rows = stmt.query(params![hex])?;
-            match rows.next()? {
-                // Column 6 is is_active in SQL_SELECT_USER_BY_PUBKEY.
-                Some(row) => Ok(row.get::<_, i64>(6)? == 1),
-                None => Ok(false),
-            }
-        })();
-        run.unwrap_or(false)
+        let mut stmt = self.conn.prepare(SQL_SELECT_USER_BY_PUBKEY)?;
+        let mut rows = stmt.query(params![hex])?;
+        match rows.next()? {
+            // Column 6 is is_active in SQL_SELECT_USER_BY_PUBKEY.
+            Some(row) => Ok(row.get::<_, i64>(6)? == 1),
+            None => Ok(false),
+        }
     }
 
     /// `load_role_permission_sets`: permission rows of a role,
@@ -13141,6 +13158,146 @@ mod tests {
         assert!(store.nodes_get_by_id("nope").unwrap().is_none());
         let digests = store.gossip_store_envelope_digests().unwrap();
         assert!(digests.is_empty());
+    }
+
+    #[test]
+    fn membership_storage_failure_is_not_not_a_member() {
+        // CS-4 taxonomy: a backend failure surfaces as its own
+        // error (Error::Sqlite), never as genuine absence.
+        let home = Store::open_in_memory().unwrap();
+        home.init_schema().unwrap();
+        home.connection().execute_batch("DROP TABLE users;").unwrap();
+        let key = [0xAAu8; PUBKEY_SIZE];
+        assert!(
+            matches!(home.user_exists(&key), Err(Error::Sqlite(_))),
+            "home storage failure must be Err(Sqlite), not Ok(false)"
+        );
+        assert!(matches!(
+            home.actor_member_enrolled_at(&key, 100),
+            Err(Error::Sqlite(_))
+        ));
+        assert!(
+            matches!(home.check_actor(&key, &key, 100), Err(Error::Sqlite(_))),
+            "check_actor must not report a storage failure as not registered"
+        );
+        assert!(matches!(
+            home.check_actor_member(&key),
+            Err(Error::Sqlite(_))
+        ));
+
+        let mut hood = Store::open_in_memory().unwrap();
+        hood.init_schema().unwrap();
+        hood.set_dataset_kind(DatasetKind::Neighborhood);
+        // Replace the members table with an incompatible view so
+        // the self-healing init cannot recreate it.
+        hood.connection()
+            .execute_batch(
+                "DROP TABLE neighborhood_members;\
+                 CREATE VIEW neighborhood_members AS SELECT 1 AS x;",
+            )
+            .unwrap();
+        assert!(
+            matches!(hood.hood_member_role(&key), Err(Error::Sqlite(_))),
+            "hood storage failure must be Err(Sqlite), not Ok(None)"
+        );
+        assert!(matches!(
+            hood.hood_family_member_authorized(&key),
+            Err(Error::Sqlite(_))
+        ));
+        assert!(matches!(
+            hood.actor_member_enrolled_at(&key, 100),
+            Err(Error::Sqlite(_))
+        ));
+        assert!(matches!(
+            hood.check_actor(&key, &key, 100),
+            Err(Error::Sqlite(_))
+        ));
+    }
+
+    #[test]
+    fn config_read_failure_fails_closed_not_unrestricted() {
+        // CS-4 taxonomy: malformed stored config is Err, never the
+        // unrestricted defaults. Only an absent row (no config ever
+        // published) reads as the defaults.
+        let store = Store::open_in_memory().unwrap();
+        store.init_schema().unwrap();
+        let defaults: Vec<String> =
+            DEFAULT_ENABLED_APPS.iter().map(|s| s.to_string()).collect();
+        assert_eq!(store.household_enabled_apps().unwrap(), defaults);
+        store
+            .connection()
+            .execute(
+                "INSERT INTO household_config (key, value, updated_by, updated_at) VALUES ('enabled_apps', 'not [[json', NULL, 0)",
+                [],
+            )
+            .unwrap();
+        match store.household_enabled_apps() {
+            Err(Error::InvalidArgument(m)) => {
+                assert!(m.contains("does not parse"), "unexpected message: {m}");
+            }
+            other => panic!("malformed enabled_apps must fail closed with Err, got {other:?}"),
+        }
+
+        // Malformed clan config attests no founder (restrictive):
+        // with no members or rosters, the role read is genuine None.
+        let mut hood = Store::open_in_memory().unwrap();
+        hood.init_schema().unwrap();
+        hood.set_dataset_kind(DatasetKind::Neighborhood);
+        hood.clan_config_raw_set("not json", &[0xBB; PUBKEY_SIZE], 1)
+            .unwrap();
+        assert_eq!(
+            hood.hood_member_role(&[0xBB; PUBKEY_SIZE]).unwrap(),
+            None,
+            "malformed clan config must grant no role"
+        );
+    }
+
+    #[test]
+    fn genuine_not_a_member_stays_not_a_member() {
+        // CS-4 taxonomy: on a healthy store, absence is absence.
+        let store = Store::open_in_memory().unwrap();
+        store.init_schema().unwrap();
+        let alice = [0xA1u8; PUBKEY_SIZE];
+        store.user_register(&alice, "alice").unwrap();
+        let mallory = [0xCDu8; PUBKEY_SIZE];
+        assert_eq!(store.user_exists(&alice).unwrap(), true);
+        assert_eq!(store.user_exists(&mallory).unwrap(), false);
+        assert_eq!(store.actor_member_enrolled_at(&mallory, 100).unwrap(), false);
+        match store.check_actor(&mallory, &mallory, 100) {
+            Err(Error::InvalidArgument(m)) => {
+                assert!(m.contains("is not registered"), "unexpected message: {m}");
+            }
+            other => panic!("genuine absence must stay not-registered, got {other:?}"),
+        }
+        match store.check_actor_member(&mallory) {
+            Err(Error::InvalidArgument(m)) => {
+                assert!(m.contains("is not registered"), "unexpected message: {m}");
+            }
+            other => panic!("genuine absence must stay not-registered, got {other:?}"),
+        }
+
+        let mut hood = Store::open_in_memory().unwrap();
+        hood.init_schema().unwrap();
+        hood.set_dataset_kind(DatasetKind::Neighborhood);
+        let founder = [0xF0u8; PUBKEY_SIZE];
+        let nfounder = [0x1Fu8; PUBKEY_SIZE];
+        hood.neighborhood_member_admit(&founder, "Household", &nfounder, 100, b"sig")
+            .unwrap();
+        assert!(hood
+            .neighborhood_member_accept(&founder, 100, b"sig")
+            .unwrap());
+        assert_eq!(
+            hood.hood_member_role(&founder).unwrap(),
+            Some(HouseholdMemberRole::Founder)
+        );
+        assert_eq!(hood.hood_family_member_authorized(&founder).unwrap(), true);
+        assert_eq!(hood.hood_member_role(&mallory).unwrap(), None);
+        assert_eq!(hood.hood_family_member_authorized(&mallory).unwrap(), false);
+        assert_eq!(
+            hood.hood_household_founder_for_member(&founder).unwrap(),
+            Some(founder)
+        );
+        assert_eq!(hood.hood_household_founder_for_member(&mallory).unwrap(), None);
     }
 
     #[test]
@@ -14439,8 +14596,8 @@ mod tests {
         )
         .unwrap();
 
-        assert!(store.user_exists(&alice));
-        assert!(!store.user_exists(&[0xCDu8; 32]));
+        assert!(store.user_exists(&alice).unwrap());
+        assert!(!store.user_exists(&[0xCDu8; 32]).unwrap());
 
         let roles = store.load_user_roles(&alice).unwrap();
         assert_eq!(roles.len(), 1);
@@ -14485,7 +14642,7 @@ mod tests {
             params![hex_encode_pubkey(&mallory)],
         )
         .unwrap();
-        assert!(!store.user_exists(&mallory));
+        assert!(!store.user_exists(&mallory).unwrap());
     }
 
     #[test]
@@ -14524,14 +14681,14 @@ mod tests {
         };
         assert_eq!(typeof_of("founder"), "blob");
         assert_eq!(typeof_of("correct"), "text");
-        assert!(!store.user_exists(&founder), "blob row is invisible before heal");
-        assert!(store.user_exists(&correct));
+        assert!(!store.user_exists(&founder).unwrap(), "blob row is invisible before heal");
+        assert!(store.user_exists(&correct).unwrap());
 
         // The load-time heal (also run by init_schema) rewrites it.
         assert_eq!(store.heal_blob_pubkeys().unwrap(), 2);
         assert_eq!(typeof_of("founder"), "text");
         assert_eq!(typeof_of("correct"), "text");
-        assert!(store.user_exists(&founder));
+        assert!(store.user_exists(&founder).unwrap());
         let sponsor_type: String = conn
             .query_row(
                 "SELECT typeof(fledgling_sponsor_pubkey) FROM users WHERE username = 'founder'",
@@ -14545,8 +14702,8 @@ mod tests {
         // load path) rewrites nothing and keeps the rows.
         assert_eq!(store.heal_blob_pubkeys().unwrap(), 0);
         store.init_schema().unwrap();
-        assert!(store.user_exists(&founder));
-        assert!(store.user_exists(&correct));
+        assert!(store.user_exists(&founder).unwrap());
+        assert!(store.user_exists(&correct).unwrap());
         assert_eq!(store.user_count().unwrap(), 2);
     }
 
@@ -14713,7 +14870,7 @@ mod tests {
                 .unwrap(),
             PairingCompleteOutcome::UnknownCode
         );
-        assert!(!store.user_exists(&member_pk));
+        assert!(!store.user_exists(&member_pk).unwrap());
 
         assert_eq!(
             store
@@ -14723,7 +14880,7 @@ mod tests {
         );
         // Everything landed together: user row, trusted device,
         // audit record, pairing marked used.
-        assert!(store.user_exists(&member_pk));
+        assert!(store.user_exists(&member_pk).unwrap());
         assert!(store.device_is_trusted(&member_pk, &device_pk, NOW + 1).unwrap());
         let record = store.pairing_get(&code_hash).unwrap().unwrap();
         assert_eq!(record.status, "used");
@@ -14809,7 +14966,7 @@ mod tests {
                 .unwrap(),
             PairingCompleteOutcome::Expired
         );
-        assert!(!store.user_exists(&member_pk));
+        assert!(!store.user_exists(&member_pk).unwrap());
         assert!(!store.device_is_trusted(&member_pk, &device_pk, NOW).unwrap());
         assert!(store.enrollments_for_member(&member_pk).unwrap().is_empty());
         assert_eq!(
@@ -15134,20 +15291,20 @@ mod tests {
         };
         // An older removal still applies to an active local member.
         assert!(store.roster_merge_user(&row(false, 50, Some(50))).unwrap());
-        assert!(!store.user_exists(&victim));
+        assert!(!store.user_exists(&victim).unwrap());
         let removal = store.member_removal_get(&victim).unwrap().unwrap();
         assert_eq!(removal.removed_at, 50);
         assert_eq!(removal.removed_by, founder);
         // A stale (even newer-stamped) active row never resurrects.
         assert!(!store.roster_merge_user(&row(true, 999_999, None)).unwrap());
-        assert!(!store.user_exists(&victim));
+        assert!(!store.user_exists(&victim).unwrap());
         assert!(store.member_is_removed(&victim).unwrap());
         // Direct removal records the tombstone and drops devices.
         let other = [0xD3u8; 32];
         store.user_register(&other, "Other").unwrap();
         let rec = store.member_remove(&other, &founder, 700).unwrap();
         assert_eq!(rec.removed_at, 700);
-        assert!(!store.user_exists(&other));
+        assert!(!store.user_exists(&other).unwrap());
         // Idempotent: the first removal stands.
         let again = store.member_remove(&other, &founder, 800).unwrap();
         assert_eq!(again.removed_at, 700);

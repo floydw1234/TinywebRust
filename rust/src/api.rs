@@ -405,8 +405,13 @@ fn guest_shared_route(r: &Route, method: &str) -> bool {
 
 /// Whether `pubkey` passes hood auth only as a guest (not as a
 /// member-family key) at `now`.
-fn hood_guest_only(store: &Store, pubkey: &[u8; PUBKEY_SIZE], now: u64) -> bool {
-    !store.hood_family_member_authorized(pubkey) && store.hood_guest_authorized(pubkey, now)
+fn hood_guest_only(
+    store: &Store,
+    pubkey: &[u8; PUBKEY_SIZE],
+    now: u64,
+) -> crate::store::Result<bool> {
+    Ok(!store.hood_family_member_authorized(pubkey)?
+        && store.hood_guest_authorized(pubkey, now)?)
 }
 
 /// Shared-space content types a guest-only caller may submit
@@ -524,14 +529,46 @@ pub fn validate_request_auth_at_for_dataset(
         route(&request.path),
         Route::NeighborhoodFound | Route::NeighborhoodAccept
     );
-    let member_ok = bootstrap_route
-        || (if is_neighborhood {
-            store.hood_family_member_authorized(&pubkey)
-                || (guest_shared_route(&route(&request.path), &request.method)
-                    && store.hood_guest_authorized(&pubkey, now))
-        } else {
-            store.user_exists(&pubkey)
-        });
+    // Storage failure is its own outcome (CS-4 taxonomy): never
+    // collapsed to `UserNotRegistered`.
+    let member_ok = if bootstrap_route {
+        true
+    } else if is_neighborhood {
+        match store.hood_family_member_authorized(&pubkey) {
+            Err(e) => {
+                eprintln!(
+                    "request_auth: membership read failed for {}: {e}",
+                    hex_encode(&pubkey)
+                );
+                return Err(RequestAuthResult::Error);
+            }
+            Ok(true) => true,
+            Ok(false) => {
+                guest_shared_route(&route(&request.path), &request.method)
+                    && match store.hood_guest_authorized(&pubkey, now) {
+                        Ok(v) => v,
+                        Err(e) => {
+                            eprintln!(
+                                "request_auth: guest read failed for {}: {e}",
+                                hex_encode(&pubkey)
+                            );
+                            return Err(RequestAuthResult::Error);
+                        }
+                    }
+            }
+        }
+    } else {
+        match store.user_exists(&pubkey) {
+            Ok(v) => v,
+            Err(e) => {
+                eprintln!(
+                    "request_auth: membership read failed for {}: {e}",
+                    hex_encode(&pubkey)
+                );
+                return Err(RequestAuthResult::Error);
+            }
+        }
+    };
     if !member_ok {
         return Err(RequestAuthResult::UserNotRegistered);
     }
@@ -3688,7 +3725,16 @@ fn carry_neighborhood_message_to_home(state: &ApiState, msg: &Message) {
     let Ok(sender) = <[u8; PUBKEY_SIZE]>::try_from(header.sender_pubkey.as_slice()) else { return };
     let household_founder = {
         let hood = state.store.lock().unwrap();
-        hood.hood_household_founder_for_member(&sender)
+        match hood.hood_household_founder_for_member(&sender) {
+            Ok(v) => v,
+            Err(e) => {
+                eprintln!(
+                    "neighborhood carry: membership read failed for sender {}; skipping home copy: {e}",
+                    hex_encode(&sender)
+                );
+                return;
+            }
+        }
     };
     let Some(household_founder) = household_founder else { return };
     let Some((home_store, home_scanner)) = state.hood_homes.get(&household_founder) else {
@@ -4296,18 +4342,28 @@ fn authenticate(
         now_epoch(),
         state.is_neighborhood,
     )
-    .map_err(|e| Response::json_error(401, e.error_string()))
+    .map_err(|e| {
+        if matches!(e, RequestAuthResult::Error) {
+            Response::json_error(500, "Store error")
+        } else {
+            Response::json_error(401, e.error_string())
+        }
+    })
 }
 
 /// Whether a key is a member of this dataset for per-record
 /// checks: family membership on a hood dataset, the registered
 /// user check everywhere else.
-fn dataset_member_exists(state: &ApiState, store: &Store, pubkey: &[u8; PUBKEY_SIZE]) -> bool {
+fn dataset_member_exists(
+    state: &ApiState,
+    store: &Store,
+    pubkey: &[u8; PUBKEY_SIZE],
+) -> crate::store::Result<bool> {
     if state.is_neighborhood {
         // Message submit is a shared-space route: an active
         // guest counts as a sender/recipient here, nowhere else.
-        store.hood_family_member_authorized(pubkey)
-            || store.hood_guest_authorized(pubkey, now_epoch())
+        Ok(store.hood_family_member_authorized(pubkey)?
+            || store.hood_guest_authorized(pubkey, now_epoch())?)
     } else {
         store.user_exists(pubkey)
     }
@@ -4478,8 +4534,10 @@ fn handle_submit_message(state: &ApiState, request: &Request) -> Response {
     }
     {
         let store = state.store.lock().unwrap();
-        if !dataset_member_exists(state, &store, &sender) {
-            return Response::json_error(403, "Sender not registered");
+        match dataset_member_exists(state, &store, &sender) {
+            Ok(true) => {}
+            Ok(false) => return Response::json_error(403, "Sender not registered"),
+            Err(_) => return Response::json_error(500, "Store error"),
         }
         for recipient in &header.recipients_pubkey {
             let Ok(recipient_key) =
@@ -4487,8 +4545,10 @@ fn handle_submit_message(state: &ApiState, request: &Request) -> Response {
             else {
                 return Response::json_error(403, "Recipient not registered");
             };
-            if !dataset_member_exists(state, &store, &recipient_key) {
-                return Response::json_error(403, "Recipient not registered");
+            match dataset_member_exists(state, &store, &recipient_key) {
+                Ok(true) => {}
+                Ok(false) => return Response::json_error(403, "Recipient not registered"),
+                Err(_) => return Response::json_error(500, "Store error"),
             }
         }
     }
@@ -4676,11 +4736,17 @@ fn handle_get_conversation(state: &ApiState, request: &Request) -> Response {
     }
     {
         let store = state.store.lock().unwrap();
-        if !dataset_member_exists(state, &store, &user) {
-            return Response::json_error(403, "User not registered");
+        match dataset_member_exists(state, &store, &user) {
+            Ok(true) => {}
+            Ok(false) => return Response::json_error(403, "User not registered"),
+            Err(_) => return Response::json_error(500, "Store error"),
         }
-        if !dataset_member_exists(state, &store, &with) {
-            return Response::json_error(403, "Conversation partner not registered");
+        match dataset_member_exists(state, &store, &with) {
+            Ok(true) => {}
+            Ok(false) => {
+                return Response::json_error(403, "Conversation partner not registered")
+            }
+            Err(_) => return Response::json_error(500, "Store error"),
         }
     }
     let messages = {
@@ -4821,8 +4887,10 @@ fn handle_submit_location_update(state: &ApiState, request: &Request) -> Respons
         let store = state.store.lock().unwrap();
         // C `location_permissions_check_submit`: a registered user
         // may submit their own location updates.
-        if !store.user_exists(&sender) {
-            return Response::json_error(403, "Sender not registered");
+        match store.user_exists(&sender) {
+            Ok(true) => {}
+            Ok(false) => return Response::json_error(403, "Sender not registered"),
+            Err(_) => return Response::json_error(500, "Store error"),
         }
         for recipient in &header.recipients_pubkey {
             let Ok(recipient_key) =
@@ -4830,8 +4898,10 @@ fn handle_submit_location_update(state: &ApiState, request: &Request) -> Respons
             else {
                 return Response::json_error(403, "Recipient not registered");
             };
-            if !store.user_exists(&recipient_key) {
-                return Response::json_error(403, "Recipient not registered");
+            match store.user_exists(&recipient_key) {
+                Ok(true) => {}
+                Ok(false) => return Response::json_error(403, "Recipient not registered"),
+                Err(_) => return Response::json_error(500, "Store error"),
             }
         }
     }
@@ -4968,8 +5038,10 @@ fn handle_login(state: &ApiState, request: &Request) -> Response {
     // C re-checks registration after auth (auth already enforces it).
     {
         let store = state.store.lock().unwrap();
-        if !store.user_exists(&requester) {
-            return Response::json_error(403, "User not registered");
+        match store.user_exists(&requester) {
+            Ok(true) => {}
+            Ok(false) => return Response::json_error(403, "User not registered"),
+            Err(_) => return Response::json_error(500, "Store error"),
         }
     }
     Response::json(
@@ -5461,14 +5533,34 @@ fn handle_enroll_presence_challenge(state: &ApiState, request: &Request) -> Resp
                 "presence-challenge",
                 &format!("unauthenticated mint: {}", e.error_string()),
             );
+            if matches!(e, RequestAuthResult::Error) {
+                return Response::json_error(500, "Store error");
+            }
             return Response::json_error(401, e.error_string());
         }
     };
     let is_admin = if state.is_neighborhood {
-        store.hood_member_role(&requester)
-            == Some(crate::store::HouseholdMemberRole::Founder)
+        match store.hood_member_role(&requester) {
+            Ok(role) => role == Some(crate::store::HouseholdMemberRole::Founder),
+            Err(e) => {
+                enroll_reject(
+                    "presence-challenge",
+                    &format!("store error reading hood role: {e}"),
+                );
+                return Response::json_error(500, "Store error");
+            }
+        }
     } else {
-        store.member_is_admin(&requester).unwrap_or(false)
+        match store.member_is_admin(&requester) {
+            Ok(v) => v,
+            Err(e) => {
+                enroll_reject(
+                    "presence-challenge",
+                    &format!("store error reading admin standing: {e}"),
+                );
+                return Response::json_error(500, "Store error");
+            }
+        }
     };
     if !is_admin {
         enroll_reject(
@@ -5699,25 +5791,39 @@ fn handle_enroll_approve(state: &ApiState, request: &Request) -> Response {
         (Some(approver_member), Some(approver_device)) => {
             // The approver must be an enrolled, active member
             // standing behind a currently trusted device.
-            if !store.user_exists(&approver_member) {
-                enroll_reject(
-                    &context,
-                    &format!(
-                        "approver member={} is not an enrolled member",
-                        enroll_key_prefix(&approver_member)
-                    ),
-                );
-                return Response::json_error(403, "Approver is not an enrolled member");
+            match store.user_exists(&approver_member) {
+                Ok(true) => {}
+                Ok(false) => {
+                    enroll_reject(
+                        &context,
+                        &format!(
+                            "approver member={} is not an enrolled member",
+                            enroll_key_prefix(&approver_member)
+                        ),
+                    );
+                    return Response::json_error(403, "Approver is not an enrolled member");
+                }
+                Err(e) => {
+                    enroll_reject(&context, &format!("store error reading approver member: {e}"));
+                    return Response::json_error(500, "Store error");
+                }
             }
-            if !store.member_is_admin(&approver_member).unwrap_or(false) {
-                enroll_reject(
-                    &context,
-                    &format!(
-                        "approver member={} is not a household admin",
-                        enroll_key_prefix(&approver_member)
-                    ),
-                );
-                return Response::json_error(403, "Only an admin may approve enrollment");
+            match store.member_is_admin(&approver_member) {
+                Ok(true) => {}
+                Ok(false) => {
+                    enroll_reject(
+                        &context,
+                        &format!(
+                            "approver member={} is not a household admin",
+                            enroll_key_prefix(&approver_member)
+                        ),
+                    );
+                    return Response::json_error(403, "Only an admin may approve enrollment");
+                }
+                Err(e) => {
+                    enroll_reject(&context, &format!("store error reading approver admin: {e}"));
+                    return Response::json_error(500, "Store error");
+                }
             }
             match store.device_is_trusted(&approver_member, &approver_device, now) {
                 Ok(true) => {}
@@ -5888,15 +5994,22 @@ fn handle_enroll_approve(state: &ApiState, request: &Request) -> Response {
                 "fledgling enrollment requires fledgling_sponsor_member_pubkey",
             );
         };
-        if !store.user_exists(&sponsor) {
-            enroll_reject(
-                &context,
-                &format!(
-                    "fledgling sponsor member={} is not enrolled",
-                    enroll_key_prefix(&sponsor)
-                ),
-            );
-            return Response::json_error(400, "Fledgling sponsor is not an enrolled member");
+        match store.user_exists(&sponsor) {
+            Ok(true) => {}
+            Ok(false) => {
+                enroll_reject(
+                    &context,
+                    &format!(
+                        "fledgling sponsor member={} is not enrolled",
+                        enroll_key_prefix(&sponsor)
+                    ),
+                );
+                return Response::json_error(400, "Fledgling sponsor is not an enrolled member");
+            }
+            Err(e) => {
+                enroll_reject(&context, &format!("store error reading sponsor: {e}"));
+                return Response::json_error(500, "Store error");
+            }
         }
     }
 
@@ -6256,9 +6369,27 @@ fn handle_enroll_backup_approve(state: &ApiState, request: &Request) -> Response
         return Response::json_error(400, "Blessing timestamp outside window");
     }
     let store = state.store.lock().unwrap();
-    if !store.user_exists(&member_pubkey) || store.member_is_removed(&member_pubkey).unwrap_or(true) {
-        backup_key_reject(&context, "member is not an enrolled member");
-        return Response::json_error(403, "Member is not enrolled");
+    match store.user_exists(&member_pubkey) {
+        Ok(true) => {}
+        Ok(false) => {
+            backup_key_reject(&context, "member is not an enrolled member");
+            return Response::json_error(403, "Member is not enrolled");
+        }
+        Err(e) => {
+            backup_key_reject(&context, &format!("store error reading member: {e}"));
+            return Response::json_error(500, "Store error");
+        }
+    }
+    match store.member_is_removed(&member_pubkey) {
+        Ok(false) => {}
+        Ok(true) => {
+            backup_key_reject(&context, "member is not an enrolled member");
+            return Response::json_error(403, "Member is not enrolled");
+        }
+        Err(e) => {
+            backup_key_reject(&context, &format!("store error reading member removal: {e}"));
+            return Response::json_error(500, "Store error");
+        }
     }
     let Some(registration) = (match store.backup_key_get(&member_pubkey) {
         Ok(r) => r,
@@ -6435,15 +6566,25 @@ fn handle_enroll_pending(state: &ApiState, request: &Request) -> Response {
         Ok(k) => k,
         Err(e) => {
             enroll_reject("pending", &format!("unauthenticated lookup: {}", e.error_string()));
+            if matches!(e, RequestAuthResult::Error) {
+                return Response::json_error(500, "Store error");
+            }
             return Response::json_error(401, e.error_string());
         }
     };
-    if !dataset_is_enrolled(state, &store, &requester) {
-        enroll_reject(
-            "pending",
-            &format!("{} is registered but not enrolled", enroll_key_prefix(&requester)),
-        );
-        return Response::json_error(403, "Not enrolled");
+    match dataset_is_enrolled(state, &store, &requester) {
+        Ok(true) => {}
+        Ok(false) => {
+            enroll_reject(
+                "pending",
+                &format!("{} is registered but not enrolled", enroll_key_prefix(&requester)),
+            );
+            return Response::json_error(403, "Not enrolled");
+        }
+        Err(e) => {
+            enroll_reject("pending", &format!("store error reading enrollment: {e}"));
+            return Response::json_error(500, "Store error");
+        }
     }
     let caller_prefix = enroll_key_prefix(&requester);
     let Some(code) = request.query_var("code") else {
@@ -6778,20 +6919,17 @@ fn group_json(store: &Store, record: &GroupRecord) -> serde_json::Value {
 /// trusted device (active, unexpired, cert verifies). Revoked
 /// or expired devices do not count, so revoking a lost phone
 /// cuts off enrolled-gated endpoints.
-fn is_enrolled(store: &Store, member: &[u8; PUBKEY_SIZE]) -> bool {
-    if !store.user_exists(member) {
-        return false;
+fn is_enrolled(store: &Store, member: &[u8; PUBKEY_SIZE]) -> crate::store::Result<bool> {
+    if !store.user_exists(member)? {
+        return Ok(false);
     }
     let now = now_epoch();
-    match store.device_list(member) {
-        Ok(devices) => devices.iter().any(|d| {
-            matches!(
-                store.device_is_trusted(member, &d.device_pubkey, now),
-                Ok(true)
-            )
-        }),
-        Err(_) => false,
+    for device in store.device_list(member)? {
+        if store.device_is_trusted(member, &device.device_pubkey, now)? {
+            return Ok(true);
+        }
     }
+    Ok(false)
 }
 
 /// Fire the Phase B4 rotation trigger for one group after a
@@ -6886,15 +7024,24 @@ fn handle_create_group(state: &ApiState, request: &Request) -> Response {
     let now = now_epoch();
     let store = state.store.lock().unwrap();
     for pk in &members {
-        if *pk != requester && !dataset_is_enrolled(state, &store, pk) {
-            groups_reject(
-                "create",
-                &format!("member {} is not enrolled", hex_encode(pk)),
-            );
-            return Response::json_error(
-                403,
-                &format!("Member not enrolled: {}", hex_encode(pk)),
-            );
+        if *pk != requester {
+            match dataset_is_enrolled(state, &store, pk) {
+                Ok(true) => {}
+                Ok(false) => {
+                    groups_reject(
+                        "create",
+                        &format!("member {} is not enrolled", hex_encode(pk)),
+                    );
+                    return Response::json_error(
+                        403,
+                        &format!("Member not enrolled: {}", hex_encode(pk)),
+                    );
+                }
+                Err(e) => {
+                    groups_reject("create", &format!("store error reading member: {e}"));
+                    return Response::json_error(500, "Store error");
+                }
+            }
         }
     }
     if store
@@ -7001,15 +7148,22 @@ fn handle_add_group_member(
         out["status"] = json!("already_member");
         return Response::json(200, out.to_string());
     }
-    if !dataset_is_enrolled(state, &store, &target) {
-        groups_reject(
-            "add member",
-            &format!("member {} is not enrolled", hex_encode(&target)),
-        );
-        return Response::json_error(
-            403,
-            &format!("Member not enrolled: {}", hex_encode(&target)),
-        );
+    match dataset_is_enrolled(state, &store, &target) {
+        Ok(true) => {}
+        Ok(false) => {
+            groups_reject(
+                "add member",
+                &format!("member {} is not enrolled", hex_encode(&target)),
+            );
+            return Response::json_error(
+                403,
+                &format!("Member not enrolled: {}", hex_encode(&target)),
+            );
+        }
+        Err(e) => {
+            groups_reject("add member", &format!("store error reading member: {e}"));
+            return Response::json_error(500, "Store error");
+        }
     }
     if store
         .conversation_member_add(&group_id, &target, now)
@@ -7188,18 +7342,28 @@ fn handle_household_devices(state: &ApiState, request: &Request) -> Response {
                 "household",
                 &format!("unauthenticated overview request: {}", e.error_string()),
             );
+            if matches!(e, RequestAuthResult::Error) {
+                return Response::json_error(500, "Store error");
+            }
             return Response::json_error(401, e.error_string());
         }
     };
-    if !is_enrolled(&store, &requester) {
-        devices_reject(
-            "household",
-            &format!(
-                "{} is registered but not enrolled (no device on record)",
-                hex_encode(&requester)
-            ),
-        );
-        return Response::json_error(403, "Not enrolled");
+    match is_enrolled(&store, &requester) {
+        Ok(true) => {}
+        Ok(false) => {
+            devices_reject(
+                "household",
+                &format!(
+                    "{} is registered but not enrolled (no device on record)",
+                    hex_encode(&requester)
+                ),
+            );
+            return Response::json_error(403, "Not enrolled");
+        }
+        Err(e) => {
+            devices_reject("household", &format!("store error reading enrollment: {e}"));
+            return Response::json_error(500, "Store error");
+        }
     }
     // The same member listing as `GET /users` (active users,
     // by name); the users table stores the pubkey as hex text.
@@ -7582,7 +7746,16 @@ fn handle_content_submit(state: &ApiState, request: &Request) -> Response {
     if state.is_neighborhood {
         let guest_only = {
             let store = state.store.lock().unwrap();
-            hood_guest_only(&store, &requester, now_epoch())
+            match hood_guest_only(&store, &requester, now_epoch()) {
+                Ok(v) => v,
+                Err(e) => {
+                    content_reject(
+                        "submit",
+                        &format!("store error reading guest standing: {e}"),
+                    );
+                    return Response::json_error(500, "Store error");
+                }
+            }
         };
         if guest_only && !guest_shared_submit_content_type(content_type) {
             content_reject(
@@ -7869,12 +8042,25 @@ fn handle_content_submit(state: &ApiState, request: &Request) -> Response {
                     } else {
                         store.user_exists(&recipient_key)
                     };
-                    if !recipient_enrolled {
-                        content_reject(
-                            "submit metadata",
-                            &format!("recipient {} is not registered", hex_encode(&recipient_key)),
-                        );
-                        return Response::json_error(403, "Recipient not registered");
+                    match recipient_enrolled {
+                        Ok(true) => {}
+                        Ok(false) => {
+                            content_reject(
+                                "submit metadata",
+                                &format!(
+                                    "recipient {} is not registered",
+                                    hex_encode(&recipient_key)
+                                ),
+                            );
+                            return Response::json_error(403, "Recipient not registered");
+                        }
+                        Err(e) => {
+                            content_reject(
+                                "submit metadata",
+                                &format!("store error reading recipient: {e}"),
+                            );
+                            return Response::json_error(500, "Store error");
+                        }
                     }
                 }
                 None
@@ -8288,18 +8474,28 @@ fn handle_content_submit(state: &ApiState, request: &Request) -> Response {
                 None
             }
             crate::intercom::CONTENT_HOUSE_ANNOUNCEMENT => {
-                if !store.is_parent_class_member(&requester).unwrap_or(false) {
-                    content_reject(
-                        "submit house announcement",
-                        &format!(
-                            "{} is not a household parent",
-                            hex_encode(&requester)
-                        ),
-                    );
-                    return Response::json_error(
-                        403,
-                        "Only a parent may post a house announcement",
-                    );
+                match store.is_parent_class_member(&requester) {
+                    Ok(true) => {}
+                    Ok(false) => {
+                        content_reject(
+                            "submit house announcement",
+                            &format!(
+                                "{} is not a household parent",
+                                hex_encode(&requester)
+                            ),
+                        );
+                        return Response::json_error(
+                            403,
+                            "Only a parent may post a house announcement",
+                        );
+                    }
+                    Err(e) => {
+                        content_reject(
+                            "submit house announcement",
+                            &format!("store error reading parent standing: {e}"),
+                        );
+                        return Response::json_error(500, "Store error");
+                    }
                 }
                 let announcement = match if state.is_neighborhood {
                     crate::intercom::verify_house_announcement_envelope_for_member(
@@ -8637,11 +8833,12 @@ fn parse_blob_id(context: &str, blob_id_hex: &str) -> Result<[u8; 32], Response>
 /// an unsigned, forged, or ordinary-member roster attests
 /// nothing here, and a removed household's copy is deleted when
 /// its tombstone replicates, so its founder stops passing.
-fn hood_replicated_founder_authorized(store: &Store, pubkey: &[u8; PUBKEY_SIZE]) -> bool {
-    let Ok(rosters) = store.neighborhood_family_rosters_list() else {
-        return false;
-    };
-    rosters.iter().any(|roster| {
+fn hood_replicated_founder_authorized(
+    store: &Store,
+    pubkey: &[u8; PUBKEY_SIZE],
+) -> crate::store::Result<bool> {
+    let rosters = store.neighborhood_family_rosters_list()?;
+    Ok(rosters.iter().any(|roster| {
         roster.household_founder_pubkey == *pubkey
             && roster.member_pubkeys.contains(pubkey)
             && !roster.signature.is_empty()
@@ -8652,12 +8849,16 @@ fn hood_replicated_founder_authorized(store: &Store, pubkey: &[u8; PUBKEY_SIZE])
                 &roster.signature,
             )
             .is_ok()
-    })
+    }))
 }
 
-fn dataset_is_enrolled(state: &ApiState, store: &Store, member: &[u8; PUBKEY_SIZE]) -> bool {
-    if state.is_neighborhood && store.hood_family_member_authorized(member) {
-        return true;
+fn dataset_is_enrolled(
+    state: &ApiState,
+    store: &Store,
+    member: &[u8; PUBKEY_SIZE],
+) -> crate::store::Result<bool> {
+    if state.is_neighborhood && store.hood_family_member_authorized(member)? {
+        return Ok(true);
     }
     is_enrolled(store, member)
 }
@@ -8673,13 +8874,18 @@ fn authenticate_enrolled(
     // session, so the enrolled check does not apply to them.
     if state.is_neighborhood {
         let store = state.store.lock().unwrap();
-        if store.hood_guest_authorized(&requester, now_epoch()) {
-            return Ok(requester);
+        match store.hood_guest_authorized(&requester, now_epoch()) {
+            Ok(true) => return Ok(requester),
+            Ok(false) => {}
+            Err(_) => return Err(Response::json_error(500, "Store error")),
         }
     }
     let enrolled = {
         let store = state.store.lock().unwrap();
-        dataset_is_enrolled(state, &store, &requester)
+        match dataset_is_enrolled(state, &store, &requester) {
+            Ok(v) => v,
+            Err(_) => return Err(Response::json_error(500, "Store error")),
+        }
     };
     if !enrolled {
         blobs_reject(
@@ -8717,26 +8923,34 @@ fn stream_token_member(
     request: &Request,
     blob_id: &[u8; 32],
     now: u64,
-) -> Option<[u8; PUBKEY_SIZE]> {
-    let token_str = request.query_var("stream_token")?;
-    let raw = hex_decode(&token_str)?;
+) -> crate::store::Result<Option<[u8; PUBKEY_SIZE]>> {
+    let Some(token_str) = request.query_var("stream_token") else {
+        return Ok(None);
+    };
+    let Some(raw) = hex_decode(&token_str) else {
+        return Ok(None);
+    };
     if raw.len() != STREAM_TOKEN_BYTES {
-        return None;
+        return Ok(None);
     }
     let token_hash: [u8; 32] = Sha256::digest(&raw).into();
     let store = state.store.lock().unwrap();
-    let record = store.stream_token_get(&token_hash).ok()??;
+    let Some(record) = store.stream_token_get(&token_hash)? else {
+        return Ok(None);
+    };
     if now >= record.expires_at {
         let _ = store.stream_token_delete(&token_hash);
-        return None;
+        return Ok(None);
     }
     if record.blob_id != blob_id[..] {
-        return None;
+        return Ok(None);
     }
-    if !store.user_exists(&record.member_pubkey) || !is_enrolled(&store, &record.member_pubkey) {
-        return None;
+    if !store.user_exists(&record.member_pubkey)?
+        || !is_enrolled(&store, &record.member_pubkey)?
+    {
+        return Ok(None);
     }
-    Some(record.member_pubkey)
+    Ok(Some(record.member_pubkey))
 }
 
 /// `POST /watch/stream-token` — issue a short-lived playback
@@ -8910,8 +9124,9 @@ fn handle_blob_get(state: &ApiState, request: &Request, blob_id_hex: &str) -> Re
             Err(_) => return Response::json_error(401, "Invalid stream token"),
         };
         match stream_token_member(state, request, &blob_id, now_epoch()) {
-            Some(k) => (k, blob_id),
-            None => return Response::json_error(401, "Invalid stream token"),
+            Ok(Some(k)) => (k, blob_id),
+            Ok(None) => return Response::json_error(401, "Invalid stream token"),
+            Err(_) => return Response::json_error(500, "Store error"),
         }
     } else {
         let requester = match authenticate_enrolled(state, request, "get") {
@@ -9130,7 +9345,13 @@ fn handle_watch_item_delete(state: &ApiState, request: &Request, id_hex: &str) -
     };
     let is_parent = {
         let store = state.store.lock().unwrap();
-        store.is_household_parent(&requester).unwrap_or(false)
+        match store.is_household_parent(&requester) {
+            Ok(v) => v,
+            Err(e) => {
+                watch_reject("delete", &format!("store error reading parent standing: {e}"));
+                return Response::json_error(500, "Store error");
+            }
+        }
     };
     if !is_parent {
         watch_reject(
@@ -9786,11 +10007,19 @@ fn handle_sync_pair_approve(state: &ApiState, request: &Request) -> Response {
     };
     let is_parent = {
         let store = state.store.lock().unwrap();
-        if state.is_neighborhood {
-            store.hood_member_role(&requester)
-                == Some(crate::store::HouseholdMemberRole::Founder)
+        let result = if state.is_neighborhood {
+            store
+                .hood_member_role(&requester)
+                .map(|role| role == Some(crate::store::HouseholdMemberRole::Founder))
         } else {
-            store.is_household_parent(&requester).unwrap_or(false)
+            store.is_household_parent(&requester)
+        };
+        match result {
+            Ok(v) => v,
+            Err(e) => {
+                sync_pair_reject("approve", &format!("store error reading parent standing: {e}"));
+                return Response::json_error(500, "Store error");
+            }
         }
     };
     if !is_parent {
@@ -9837,7 +10066,13 @@ fn handle_sync_pair_deny(state: &ApiState, request: &Request) -> Response {
     };
     let is_parent = {
         let store = state.store.lock().unwrap();
-        store.is_household_parent(&requester).unwrap_or(false)
+        match store.is_household_parent(&requester) {
+            Ok(v) => v,
+            Err(e) => {
+                sync_pair_reject("deny", &format!("store error reading parent standing: {e}"));
+                return Response::json_error(500, "Store error");
+            }
+        }
     };
     if !is_parent {
         sync_pair_reject(
@@ -10667,17 +10902,24 @@ fn handle_neighborhood_clan(state: &ApiState, request: &Request) -> Response {
 }
 
 /// Whether `founder` heads an `active` member household here.
-fn hood_active_family(store: &Store, founder: &[u8; PUBKEY_SIZE]) -> bool {
-    matches!(store.neighborhood_member_get(founder), Ok(Some(row)) if row.status == "active")
+fn hood_active_family(
+    store: &Store,
+    founder: &[u8; PUBKEY_SIZE],
+) -> crate::store::Result<bool> {
+    Ok(matches!(store.neighborhood_member_get(founder)?, Some(row) if row.status == "active"))
 }
 
 /// Whether `key` belongs to `founder`'s family on the hood:
 /// the founder key itself or a key in its stored roster.
-fn hood_family_key(store: &Store, founder: &[u8; PUBKEY_SIZE], key: &[u8; PUBKEY_SIZE]) -> bool {
+fn hood_family_key(
+    store: &Store,
+    founder: &[u8; PUBKEY_SIZE],
+    key: &[u8; PUBKEY_SIZE],
+) -> crate::store::Result<bool> {
     if *founder == *key {
-        return true;
+        return Ok(true);
     }
-    matches!(store.neighborhood_family_roster_get(founder), Ok(Some(r)) if r.member_pubkeys.contains(key))
+    Ok(matches!(store.neighborhood_family_roster_get(founder)?, Some(r) if r.member_pubkeys.contains(key)))
 }
 
 /// Host approvers for a guest visit (FINAL knock model,
@@ -10695,22 +10937,25 @@ fn is_host_approver(
     store: &Store,
     visit: &crate::store::NeighborhoodGuestVisit,
     requester: &[u8; PUBKEY_SIZE],
-) -> bool {
-    if store.hood_host_approver(&visit.host_household_founder_pubkey, requester) {
-        return true;
+) -> Result<bool, Response> {
+    match store.hood_host_approver(&visit.host_household_founder_pubkey, requester) {
+        Ok(true) => return Ok(true),
+        Ok(false) => {}
+        Err(_) => return Err(Response::json_error(500, "Store error")),
     }
     if let Some((home_store, _)) = state
         .hood_homes
         .get(&visit.host_household_founder_pubkey)
     {
         let home = home_store.lock().unwrap();
-        return matches!(
-            home.member_role_get(requester),
+        return match home.member_role_get(requester) {
             Ok(crate::store::HouseholdMemberRole::Founder
-                | crate::store::HouseholdMemberRole::SuperUser)
-        );
+            | crate::store::HouseholdMemberRole::SuperUser) => Ok(true),
+            Ok(_) => Ok(false),
+            Err(_) => Err(Response::json_error(500, "Store error")),
+        };
     }
-    false
+    Ok(false)
 }
 
 fn require_host_approver(
@@ -10719,7 +10964,7 @@ fn require_host_approver(
     visit: &crate::store::NeighborhoodGuestVisit,
     requester: &[u8; PUBKEY_SIZE],
 ) -> Result<(), Response> {
-    if is_host_approver(state, store, visit, requester) {
+    if is_host_approver(state, store, visit, requester)? {
         Ok(())
     } else {
         neighborhood_reject("guest visit host action by a non-approver");
@@ -10798,7 +11043,21 @@ fn handle_neighborhood_visit_knock(state: &ApiState, request: &Request) -> Respo
         return Response::json_error(400, "Visitor and host families must differ");
     }
     let store = state.store.lock().unwrap();
-    if !hood_active_family(&store, &visitor_founder) || !hood_active_family(&store, &host_founder) {
+    let visitor_active = match hood_active_family(&store, &visitor_founder) {
+        Ok(v) => v,
+        Err(e) => {
+            neighborhood_reject(&format!("visit knock: store error reading visitor family: {e}"));
+            return Response::json_error(500, "Internal error");
+        }
+    };
+    let host_active = match hood_active_family(&store, &host_founder) {
+        Ok(v) => v,
+        Err(e) => {
+            neighborhood_reject(&format!("visit knock: store error reading host family: {e}"));
+            return Response::json_error(500, "Internal error");
+        }
+    };
+    if !visitor_active || !host_active {
         neighborhood_reject("visit knock naming a non-member or non-active family");
         return Response::json_error(
             403,
@@ -10807,8 +11066,14 @@ fn handle_neighborhood_visit_knock(state: &ApiState, request: &Request) -> Respo
     }
     // The signer is the visitor, or a sponsoring parent in the
     // visitor family's stored hood roster (kid/fledgling knock).
-    let signer_ok = signer == visitor && hood_family_key(&store, &visitor_founder, &visitor)
-        || signer != visitor && hood_family_key(&store, &visitor_founder, &signer);
+    let signer_key = if signer == visitor { &visitor } else { &signer };
+    let signer_ok = match hood_family_key(&store, &visitor_founder, signer_key) {
+        Ok(v) => v,
+        Err(e) => {
+            neighborhood_reject(&format!("visit knock: store error reading signer family: {e}"));
+            return Response::json_error(500, "Internal error");
+        }
+    };
     if !signer_ok {
         neighborhood_reject("visit knock signer is not the visitor or a sponsor in their family roster");
         return Response::json_error(
@@ -11041,13 +11306,26 @@ fn handle_neighborhood_visit_leave(state: &ApiState, request: &Request) -> Respo
         Ok(None) => return Response::json_error(404, "No guest visit with that id"),
         Err(_) => return Response::json_error(500, "Internal error"),
     };
-    let leaver_ok = requester == visit.visitor_member_pubkey
-        || hood_family_key(
+    let leaver_ok = requester == visit.visitor_member_pubkey || {
+        match hood_family_key(
             &store,
             &visit.visitor_household_founder_pubkey,
             &requester,
-        ) && requester != visit.visitor_member_pubkey
-            && store.hood_family_member_authorized(&requester);
+        ) {
+            Ok(false) => false,
+            Ok(true) => match store.hood_family_member_authorized(&requester) {
+                Ok(v) => v,
+                Err(e) => {
+                    neighborhood_reject(&format!("visit leave: store error reading membership: {e}"));
+                    return Response::json_error(500, "Internal error");
+                }
+            },
+            Err(e) => {
+                neighborhood_reject(&format!("visit leave: store error reading family roster: {e}"));
+                return Response::json_error(500, "Internal error");
+            }
+        }
+    };
     if !leaver_ok {
         neighborhood_reject("visit leave by someone other than the guest or their sponsor");
         return Response::json_error(
@@ -11084,7 +11362,13 @@ fn handle_neighborhood_visits(state: &ApiState, request: &Request) -> Response {
     let visitor = query_pubkey(request, "visitor_member_pubkey");
     let (rows, restricted) = {
         let store = state.store.lock().unwrap();
-        let guest_only = hood_guest_only(&store, &requester, now_epoch());
+        let guest_only = match hood_guest_only(&store, &requester, now_epoch()) {
+            Ok(v) => v,
+            Err(e) => {
+                neighborhood_reject(&format!("visits: store error reading guest standing: {e}"));
+                return Response::json_error(500, "Internal error");
+            }
+        };
         let rows = match (host, visitor) {
             (Some(h), None) => store.neighborhood_guest_visits_by_host(&h),
             (None, Some(v)) => store.neighborhood_guest_visits_by_visitor(&v),
@@ -13235,7 +13519,13 @@ fn handle_family_parent_links_add(state: &ApiState, request: &Request) -> Respon
     };
     let is_parent = {
         let store = state.store.lock().unwrap();
-        store.is_household_parent(&requester).unwrap_or(false)
+        match store.is_household_parent(&requester) {
+            Ok(v) => v,
+            Err(e) => {
+                parent_links_reject("add", &format!("store error reading parent standing: {e}"));
+                return Response::json_error(500, "Store error");
+            }
+        }
     };
     if !is_parent {
         parent_links_reject(
@@ -13257,23 +13547,44 @@ fn handle_family_parent_links_add(state: &ApiState, request: &Request) -> Respon
         return Response::json_error(400, "Parent and child must not be the same member");
     }
     let store = state.store.lock().unwrap();
-    if !store.user_exists(&parent) {
-        parent_links_reject(
-            "add",
-            &format!("parent {} is not enrolled", hex_encode(&parent)),
-        );
-        return Response::json_error(403, &format!("Member not enrolled: {}", hex_encode(&parent)));
+    match store.user_exists(&parent) {
+        Ok(true) => {}
+        Ok(false) => {
+            parent_links_reject(
+                "add",
+                &format!("parent {} is not enrolled", hex_encode(&parent)),
+            );
+            return Response::json_error(403, &format!("Member not enrolled: {}", hex_encode(&parent)));
+        }
+        Err(e) => {
+            parent_links_reject("add", &format!("store error reading parent: {e}"));
+            return Response::json_error(500, "Store error");
+        }
     }
-    if !store.user_exists(&child) {
-        parent_links_reject(
-            "add",
-            &format!("child {} is not enrolled", hex_encode(&child)),
-        );
-        return Response::json_error(403, &format!("Member not enrolled: {}", hex_encode(&child)));
+    match store.user_exists(&child) {
+        Ok(true) => {}
+        Ok(false) => {
+            parent_links_reject(
+                "add",
+                &format!("child {} is not enrolled", hex_encode(&child)),
+            );
+            return Response::json_error(403, &format!("Member not enrolled: {}", hex_encode(&child)));
+        }
+        Err(e) => {
+            parent_links_reject("add", &format!("store error reading child: {e}"));
+            return Response::json_error(500, "Store error");
+        }
     }
-    if store.member_is_helper(&child).unwrap_or(false) {
-        parent_links_reject("add", "child is a helper; helpers are admins, not kids");
-        return Response::json_error(403, "Helper members cannot be linked as children");
+    match store.member_is_helper(&child) {
+        Ok(true) => {
+            parent_links_reject("add", "child is a helper; helpers are admins, not kids");
+            return Response::json_error(403, "Helper members cannot be linked as children");
+        }
+        Ok(false) => {}
+        Err(e) => {
+            parent_links_reject("add", &format!("store error reading child kind: {e}"));
+            return Response::json_error(500, "Store error");
+        }
     }
     if store.parent_link_add(&parent, &child).is_err() {
         return Response::json_error(500, "Store error");
@@ -13298,7 +13609,13 @@ fn handle_family_parent_links_remove(state: &ApiState, request: &Request) -> Res
     };
     let is_parent = {
         let store = state.store.lock().unwrap();
-        store.is_household_parent(&requester).unwrap_or(false)
+        match store.is_household_parent(&requester) {
+            Ok(v) => v,
+            Err(e) => {
+                parent_links_reject("remove", &format!("store error reading parent standing: {e}"));
+                return Response::json_error(500, "Store error");
+            }
+        }
     };
     if !is_parent {
         parent_links_reject(
@@ -13320,19 +13637,33 @@ fn handle_family_parent_links_remove(state: &ApiState, request: &Request) -> Res
         return Response::json_error(400, "Parent and child must not be the same member");
     }
     let store = state.store.lock().unwrap();
-    if !store.user_exists(&parent) {
-        parent_links_reject(
-            "remove",
-            &format!("parent {} is not enrolled", hex_encode(&parent)),
-        );
-        return Response::json_error(403, &format!("Member not enrolled: {}", hex_encode(&parent)));
+    match store.user_exists(&parent) {
+        Ok(true) => {}
+        Ok(false) => {
+            parent_links_reject(
+                "remove",
+                &format!("parent {} is not enrolled", hex_encode(&parent)),
+            );
+            return Response::json_error(403, &format!("Member not enrolled: {}", hex_encode(&parent)));
+        }
+        Err(e) => {
+            parent_links_reject("remove", &format!("store error reading parent: {e}"));
+            return Response::json_error(500, "Store error");
+        }
     }
-    if !store.user_exists(&child) {
-        parent_links_reject(
-            "remove",
-            &format!("child {} is not enrolled", hex_encode(&child)),
-        );
-        return Response::json_error(403, &format!("Member not enrolled: {}", hex_encode(&child)));
+    match store.user_exists(&child) {
+        Ok(true) => {}
+        Ok(false) => {
+            parent_links_reject(
+                "remove",
+                &format!("child {} is not enrolled", hex_encode(&child)),
+            );
+            return Response::json_error(403, &format!("Member not enrolled: {}", hex_encode(&child)));
+        }
+        Err(e) => {
+            parent_links_reject("remove", &format!("store error reading child: {e}"));
+            return Response::json_error(500, "Store error");
+        }
     }
     if store.parent_link_remove(&parent, &child).is_err() {
         return Response::json_error(500, "Store error");
@@ -13362,10 +13693,24 @@ fn handle_family_roles_get(state: &ApiState, request: &Request) -> Response {
     let roles = {
         let store = state.store.lock().unwrap();
         match store.member_roles_list() {
-            Ok(rows) => Ok(rows
-                .into_iter()
-                .filter(|(pk, _, _, _, _, _)| store.user_exists(pk))
-                .collect::<Vec<_>>()),
+            Ok(rows) => {
+                let mut kept = Vec::new();
+                let mut failure = None;
+                for row in rows {
+                    match store.user_exists(&row.0) {
+                        Ok(true) => kept.push(row),
+                        Ok(false) => {}
+                        Err(e) => {
+                            failure = Some(e);
+                            break;
+                        }
+                    }
+                }
+                match failure {
+                    Some(e) => Err(e),
+                    None => Ok(kept),
+                }
+            }
             Err(e) => Err(e),
         }
     };
@@ -13482,9 +13827,16 @@ fn handle_family_roles_set(state: &ApiState, request: &Request) -> Response {
         return Response::json_error(400, "Helper members cannot be fledglings");
     }
     let store = state.store.lock().unwrap();
-    if !store.user_exists(&target) {
-        family_roles_reject("set", "target is not enrolled");
-        return Response::json_error(403, "Member not enrolled");
+    match store.user_exists(&target) {
+        Ok(true) => {}
+        Ok(false) => {
+            family_roles_reject("set", "target is not enrolled");
+            return Response::json_error(403, "Member not enrolled");
+        }
+        Err(e) => {
+            family_roles_reject("set", &format!("store error reading target: {e}"));
+            return Response::json_error(500, "Store error");
+        }
     }
   let actor_role = match store.member_role_get(&requester) {
         Ok(r) => r,
@@ -13498,9 +13850,18 @@ fn handle_family_roles_set(state: &ApiState, request: &Request) -> Response {
         family_roles_reject("set", "founder role is immutable");
         return Response::json_error(403, "Cannot change the founder's role");
     }
-    let actor_is_helper = store.member_is_helper(&requester).unwrap_or(false);
-    let target_is_helper = store.member_is_helper(&target).unwrap_or(false);
-    let target_kind = store.member_kind_get(&target).unwrap_or_default();
+    let actor_is_helper = match store.member_is_helper(&requester) {
+        Ok(v) => v,
+        Err(_) => return Response::json_error(500, "Store error"),
+    };
+    let target_is_helper = match store.member_is_helper(&target) {
+        Ok(v) => v,
+        Err(_) => return Response::json_error(500, "Store error"),
+    };
+    let target_kind = match store.member_kind_get(&target) {
+        Ok(v) => v,
+        Err(_) => return Response::json_error(500, "Store error"),
+    };
     if new_role == HouseholdMemberRole::Fledgling && target_is_helper && new_kind != Some(MembershipKind::Resident) {
         family_roles_reject("set", "helper target cannot become fledgling without becoming resident");
         return Response::json_error(400, "Helper members cannot be fledglings");
@@ -13540,9 +13901,16 @@ fn handle_family_roles_set(state: &ApiState, request: &Request) -> Response {
         let Some(sponsor) = sponsor else {
             return Response::json_error(400, "Missing fledgling_sponsor_member_pubkey");
         };
-        if !store.user_exists(&sponsor) {
-            family_roles_reject("set", "sponsor is not enrolled");
-            return Response::json_error(400, "Sponsor is not enrolled");
+        match store.user_exists(&sponsor) {
+            Ok(true) => {}
+            Ok(false) => {
+                family_roles_reject("set", "sponsor is not enrolled");
+                return Response::json_error(400, "Sponsor is not enrolled");
+            }
+            Err(e) => {
+                family_roles_reject("set", &format!("store error reading sponsor: {e}"));
+                return Response::json_error(500, "Store error");
+            }
         }
     }
     let now = now_epoch();
@@ -13558,7 +13926,10 @@ fn handle_family_roles_set(state: &ApiState, request: &Request) -> Response {
             }
         }
     }
-    let final_kind = store.member_kind_get(&target).unwrap_or_default();
+    let final_kind = match store.member_kind_get(&target) {
+        Ok(v) => v,
+        Err(_) => return Response::json_error(500, "Store error"),
+    };
     let sponsor_out = if new_role == HouseholdMemberRole::Fledgling {
         sponsor
     } else {
@@ -13586,10 +13957,12 @@ fn handle_family_monitoring_put(state: &ApiState, request: &Request) -> Response
         Err(r) => return r,
     };
     let store = state.store.lock().unwrap();
-    if store.member_role_get(&requester).unwrap_or(crate::store::HouseholdMemberRole::User)
-        != crate::store::HouseholdMemberRole::Founder
-    {
-        return Response::json_error(403, "Only the founder may change monitoring");
+    match store.member_role_get(&requester) {
+        Ok(crate::store::HouseholdMemberRole::Founder) => {}
+        Ok(_) => {
+            return Response::json_error(403, "Only the founder may change monitoring");
+        }
+        Err(_) => return Response::json_error(500, "Store error"),
     }
     let Some(body) = json_body(request) else {
         return Response::json_error(400, "Invalid JSON body");
@@ -13668,11 +14041,16 @@ fn handle_family_remote_add_put(state: &ApiState, request: &Request) -> Response
         Err(r) => return r,
     };
     let store = state.store.lock().unwrap();
-    if store.member_role_get(&requester).unwrap_or(crate::store::HouseholdMemberRole::User)
-        != crate::store::HouseholdMemberRole::Founder
-    {
-        remote_reject("switch", &format!("{} is not the founder", enroll_key_prefix(&requester)));
-        return Response::json_error(403, "Only the founder may change remote add");
+    match store.member_role_get(&requester) {
+        Ok(crate::store::HouseholdMemberRole::Founder) => {}
+        Ok(_) => {
+            remote_reject("switch", &format!("{} is not the founder", enroll_key_prefix(&requester)));
+            return Response::json_error(403, "Only the founder may change remote add");
+        }
+        Err(e) => {
+            remote_reject("switch", &format!("store error reading founder standing: {e}"));
+            return Response::json_error(500, "Store error");
+        }
     }
     let Some(body) = json_body(request) else {
         remote_reject("switch", "body is not valid JSON");
@@ -13725,15 +14103,27 @@ fn handle_remote_invite_issue(state: &ApiState, request: &Request) -> Response {
     let now = now_epoch();
     let household_id = remote_household_id(state);
     let store = state.store.lock().unwrap();
-    if store.member_role_get(&requester).unwrap_or(crate::store::HouseholdMemberRole::User)
-        != crate::store::HouseholdMemberRole::Founder
-    {
-        remote_reject("invite issue", &format!("{} is not the founder", enroll_key_prefix(&requester)));
-        return Response::json_error(403, "Only the founder may issue a remote invite");
+    match store.member_role_get(&requester) {
+        Ok(crate::store::HouseholdMemberRole::Founder) => {}
+        Ok(_) => {
+            remote_reject("invite issue", &format!("{} is not the founder", enroll_key_prefix(&requester)));
+            return Response::json_error(403, "Only the founder may issue a remote invite");
+        }
+        Err(e) => {
+            remote_reject("invite issue", &format!("store error reading founder standing: {e}"));
+            return Response::json_error(500, "Store error");
+        }
     }
-    if !store.remote_add_enabled().unwrap_or(false) {
-        remote_reject("invite issue", "remote-add switch is OFF");
-        return Response::json_error(403, "Remote add is disabled");
+    match store.remote_add_enabled() {
+        Ok(true) => {}
+        Ok(false) => {
+            remote_reject("invite issue", "remote-add switch is OFF");
+            return Response::json_error(403, "Remote add is disabled");
+        }
+        Err(e) => {
+            remote_reject("invite issue", &format!("store error reading remote-add switch: {e}"));
+            return Response::json_error(500, "Store error");
+        }
     }
     let Some(invite_id) = body.get("invite_id").and_then(|v| v.as_str()).filter(|s| is_valid_invite_id(s)) else {
         remote_reject("invite issue", "missing or invalid invite_id");
@@ -13815,9 +14205,16 @@ fn handle_remote_invite_issue(state: &ApiState, request: &Request) -> Response {
     // enrolled), or the issuing founder for other roles.
     let sponsor = match enroll_role.fledgling_sponsor_member_pubkey {
         Some(s) => {
-            if !store.user_exists(&s) {
-                remote_reject("invite issue", "fledgling sponsor is not enrolled");
-                return Response::json_error(400, "Fledgling sponsor is not an enrolled member");
+            match store.user_exists(&s) {
+                Ok(true) => {}
+                Ok(false) => {
+                    remote_reject("invite issue", "fledgling sponsor is not enrolled");
+                    return Response::json_error(400, "Fledgling sponsor is not an enrolled member");
+                }
+                Err(e) => {
+                    remote_reject("invite issue", &format!("store error reading sponsor: {e}"));
+                    return Response::json_error(500, "Store error");
+                }
             }
             s
         }
@@ -13865,11 +14262,16 @@ fn handle_remote_invite_cancel(state: &ApiState, request: &Request) -> Response 
         return Response::json_error(400, "Invalid JSON body");
     };
     let store = state.store.lock().unwrap();
-    if store.member_role_get(&requester).unwrap_or(crate::store::HouseholdMemberRole::User)
-        != crate::store::HouseholdMemberRole::Founder
-    {
-        remote_reject("invite cancel", &format!("{} is not the founder", enroll_key_prefix(&requester)));
-        return Response::json_error(403, "Only the founder may cancel a remote invite");
+    match store.member_role_get(&requester) {
+        Ok(crate::store::HouseholdMemberRole::Founder) => {}
+        Ok(_) => {
+            remote_reject("invite cancel", &format!("{} is not the founder", enroll_key_prefix(&requester)));
+            return Response::json_error(403, "Only the founder may cancel a remote invite");
+        }
+        Err(e) => {
+            remote_reject("invite cancel", &format!("store error reading founder standing: {e}"));
+            return Response::json_error(500, "Store error");
+        }
     }
     let Some(invite_id) = body.get("invite_id").and_then(|v| v.as_str()).filter(|s| is_valid_invite_id(s)) else {
         remote_reject("invite cancel", "missing or invalid invite_id");
@@ -14034,9 +14436,18 @@ fn handle_remote_redeem(state: &ApiState, request: &Request) -> Response {
         remote_reject(&context, "remote invite signature rejected at redemption");
         return Response::json_error(401, "Invalid remote invite signature");
     }
-    if invite.role == crate::store::HouseholdMemberRole::Fledgling && !store.user_exists(&invite.sponsor) {
-        remote_reject(&context, "remote invite fledgling sponsor is not enrolled");
-        return Response::json_error(400, "Fledgling sponsor is not an enrolled member");
+    if invite.role == crate::store::HouseholdMemberRole::Fledgling {
+        match store.user_exists(&invite.sponsor) {
+            Ok(true) => {}
+            Ok(false) => {
+                remote_reject(&context, "remote invite fledgling sponsor is not enrolled");
+                return Response::json_error(400, "Fledgling sponsor is not an enrolled member");
+            }
+            Err(e) => {
+                remote_reject(&context, &format!("store error reading sponsor: {e}"));
+                return Response::json_error(500, "Store error");
+            }
+        }
     }
     match store.device_is_trusted(&member_pubkey, &device_pubkey, now) {
         Ok(true) => {
@@ -14123,9 +14534,16 @@ fn handle_remote_invite_get(state: &ApiState, request: &Request) -> Response {
     };
     let now = now_epoch();
     let store = state.store.lock().unwrap();
-    if !store.member_is_admin(&requester).unwrap_or(false) {
-        remote_reject("invite get", &format!("{} is not a household admin", enroll_key_prefix(&requester)));
-        return Response::json_error(403, "Only a household admin may view remote invites");
+    match store.member_is_admin(&requester) {
+        Ok(true) => {}
+        Ok(false) => {
+            remote_reject("invite get", &format!("{} is not a household admin", enroll_key_prefix(&requester)));
+            return Response::json_error(403, "Only a household admin may view remote invites");
+        }
+        Err(e) => {
+            remote_reject("invite get", &format!("store error reading admin standing: {e}"));
+            return Response::json_error(500, "Store error");
+        }
     }
     let outstanding = store.remote_invite_outstanding(now).ok().flatten();
     let used_today = store.remote_invite_used_count_since(now.saturating_sub(24 * 60 * 60)).unwrap_or(0);
@@ -14171,10 +14589,21 @@ fn handle_neighborhood_organizer_put(state: &ApiState, request: &Request) -> Res
     };
     let store = state.store.lock().unwrap();
     let is_founder = if state.is_neighborhood {
-        store.hood_member_role(&requester) == Some(crate::store::HouseholdMemberRole::Founder)
+        match store.hood_member_role(&requester) {
+            Ok(role) => role == Some(crate::store::HouseholdMemberRole::Founder),
+            Err(e) => {
+                neighborhood_reject(&format!("organizer: store error reading hood role: {e}"));
+                return Response::json_error(500, "Store error");
+            }
+        }
     } else {
-        store.member_role_get(&requester).unwrap_or(crate::store::HouseholdMemberRole::User)
-            == crate::store::HouseholdMemberRole::Founder
+        match store.member_role_get(&requester) {
+            Ok(role) => role == crate::store::HouseholdMemberRole::Founder,
+            Err(e) => {
+                neighborhood_reject(&format!("organizer: store error reading founder standing: {e}"));
+                return Response::json_error(500, "Store error");
+            }
+        }
     };
     if !is_founder {
         neighborhood_reject("organizer set by non-founder");
@@ -14369,17 +14798,27 @@ fn handle_family_remove(state: &ApiState, request: &Request) -> Response {
     // their membership is dropped by the store write.
     let affected_groups: Vec<Vec<u8>> = {
         let store = state.store.lock().unwrap();
-        store
-            .groups_for_member(&target)
-            .map(|gs| gs.iter().map(|g| g.group_id.clone()).collect())
-            .unwrap_or_default()
+        match store.groups_for_member(&target) {
+            Ok(gs) => gs.iter().map(|g| g.group_id.clone()).collect(),
+            Err(e) => {
+                family_remove_reject(&format!("store error listing target groups: {e}"));
+                return Response::json_error(500, "Store error");
+            }
+        }
     };
     let now = now_epoch();
     let removal = {
         let store = state.store.lock().unwrap();
-        if !store.member_is_registered(&target).unwrap_or(false) {
-            family_remove_reject("target is not enrolled");
-            return Response::json_error(403, "Member not enrolled");
+        match store.member_is_registered(&target) {
+            Ok(true) => {}
+            Ok(false) => {
+                family_remove_reject("target is not enrolled");
+                return Response::json_error(403, "Member not enrolled");
+            }
+            Err(e) => {
+                family_remove_reject(&format!("store error reading target: {e}"));
+                return Response::json_error(500, "Store error");
+            }
         }
         if let Ok(Some(existing)) = store.member_removal_get(&target) {
             return Response::json(
@@ -14403,8 +14842,14 @@ fn handle_family_remove(state: &ApiState, request: &Request) -> Response {
         };
         // Helpers count as admins (super_user class) as actors, and
         // as admin-class targets: only the founder may remove one.
-        let actor_is_helper = store.member_is_helper(&requester).unwrap_or(false);
-        let target_is_helper = store.member_is_helper(&target).unwrap_or(false);
+        let actor_is_helper = match store.member_is_helper(&requester) {
+            Ok(v) => v,
+            Err(_) => return Response::json_error(500, "Store error"),
+        };
+        let target_is_helper = match store.member_is_helper(&target) {
+            Ok(v) => v,
+            Err(_) => return Response::json_error(500, "Store error"),
+        };
         let allowed = match actor_role {
             HouseholdMemberRole::Founder => true,
             _ if actor_role.is_admin() || actor_is_helper => {
@@ -14474,15 +14919,16 @@ fn handle_family_visibility_put(state: &ApiState, request: &Request) -> Response
         Ok(k) => k,
         Err(r) => return r,
     };
-    if !state
-        .store
-        .lock()
-        .unwrap()
-        .member_is_admin(&requester)
-        .unwrap_or(false)
-    {
-        family_visibility_reject("put", "requester is not an admin");
-        return Response::json_error(403, "Only an admin may set visibility");
+    match state.store.lock().unwrap().member_is_admin(&requester) {
+        Ok(true) => {}
+        Ok(false) => {
+            family_visibility_reject("put", "requester is not an admin");
+            return Response::json_error(403, "Only an admin may set visibility");
+        }
+        Err(e) => {
+            family_visibility_reject("put", &format!("store error reading admin standing: {e}"));
+            return Response::json_error(500, "Store error");
+        }
     }
     let Some(body) = json_body(request) else {
         family_visibility_reject("put", "body is not valid JSON");
@@ -14507,20 +14953,40 @@ fn handle_family_visibility_put(state: &ApiState, request: &Request) -> Response
         },
     };
     let store = state.store.lock().unwrap();
-    if (level != crate::store::VisibilityLevel::None || monitored_arg == Some(true))
-        && !store.monitoring_enabled().unwrap_or(false)
-    {
-        family_visibility_reject("put", "monitoring is disabled");
-        return Response::json_error(403, "Monitoring is disabled");
+    if level != crate::store::VisibilityLevel::None || monitored_arg == Some(true) {
+        match store.monitoring_enabled() {
+            Ok(true) => {}
+            Ok(false) => {
+                family_visibility_reject("put", "monitoring is disabled");
+                return Response::json_error(403, "Monitoring is disabled");
+            }
+            Err(e) => {
+                family_visibility_reject("put", &format!("store error reading monitoring switch: {e}"));
+                return Response::json_error(500, "Store error");
+            }
+        }
     }
-    if store.member_is_helper(&target).unwrap_or(false) {
-        family_visibility_reject("put", "helper target cannot be a monitoring target");
-        return Response::json_error(
-            403,
-            "Helper members cannot be monitoring targets",
-        );
+    match store.member_is_helper(&target) {
+        Ok(true) => {
+            family_visibility_reject("put", "helper target cannot be a monitoring target");
+            return Response::json_error(
+                403,
+                "Helper members cannot be monitoring targets",
+            );
+        }
+        Ok(false) => {}
+        Err(e) => {
+            family_visibility_reject("put", &format!("store error reading target kind: {e}"));
+            return Response::json_error(500, "Store error");
+        }
     }
-    let target_role = store.member_role_get(&target).unwrap_or(HouseholdMemberRole::User);
+    let target_role = match store.member_role_get(&target) {
+        Ok(v) => v,
+        Err(e) => {
+            family_visibility_reject("put", &format!("store error reading target role: {e}"));
+            return Response::json_error(500, "Store error");
+        }
+    };
     if target_role != HouseholdMemberRole::User {
         family_visibility_reject(
             "put",
@@ -14531,13 +14997,23 @@ fn handle_family_visibility_put(state: &ApiState, request: &Request) -> Response
             "Visibility applies only to user (kid) members; fledgling members cannot be monitored",
         );
     }
-    if !store.user_exists(&target) {
-        family_visibility_reject("put", "target is not enrolled");
-        return Response::json_error(403, "Member not enrolled");
+    match store.user_exists(&target) {
+        Ok(true) => {}
+        Ok(false) => {
+            family_visibility_reject("put", "target is not enrolled");
+            return Response::json_error(403, "Member not enrolled");
+        }
+        Err(e) => {
+            family_visibility_reject("put", &format!("store error reading target: {e}"));
+            return Response::json_error(500, "Store error");
+        }
     }
     let monitored = match monitored_arg {
         Some(flag) => flag,
-        None => store.visibility_monitored_get(&target).unwrap_or(false),
+        None => match store.visibility_monitored_get(&target) {
+            Ok(v) => v,
+            Err(_) => return Response::json_error(500, "Store error"),
+        },
     };
     let now = now_epoch();
     if store.visibility_set(&target, level, monitored, &requester, now).is_err() {
@@ -14562,7 +15038,13 @@ fn handle_family_visibility_get(state: &ApiState, request: &Request) -> Response
         Err(r) => return r,
     };
     let store = state.store.lock().unwrap();
-    let is_admin = store.member_is_admin(&requester).unwrap_or(false);
+    let is_admin = match store.member_is_admin(&requester) {
+        Ok(v) => v,
+        Err(e) => {
+            family_visibility_reject("get", &format!("store error reading admin standing: {e}"));
+            return Response::json_error(500, "Store error");
+        }
+    };
     if let Some(hex) = request.query_var("member") {
         let Some(target) = hex_decode(&hex)
             .filter(|b| b.len() == PUBKEY_SIZE)
@@ -14650,28 +15132,53 @@ fn monitoring_authorize(
     use crate::store::{HouseholdMemberRole, VisibilityLevel};
     let requester = authenticate_enrolled(state, request, "monitoring")?;
     let store = state.store.lock().unwrap();
-    if !store.member_is_admin(&requester).unwrap_or(false) {
-        monitoring_reject(endpoint, "caller is not an admin");
-        return Err(Response::json_error(403, "Only an admin may use monitoring"));
+    match store.member_is_admin(&requester) {
+        Ok(true) => {}
+        Ok(false) => {
+            monitoring_reject(endpoint, "caller is not an admin");
+            return Err(Response::json_error(403, "Only an admin may use monitoring"));
+        }
+        Err(e) => {
+            monitoring_reject(endpoint, &format!("store error reading admin standing: {e}"));
+            return Err(Response::json_error(500, "Store error"));
+        }
     }
     let Some(target) = query_pubkey(request, "member") else {
         monitoring_reject(endpoint, "missing or invalid member query");
         return Err(Response::json_error(400, "Missing or invalid member"));
     };
-    if !store.user_exists(&target) {
-        monitoring_reject(endpoint, "target is not enrolled");
-        return Err(Response::json_error(403, "Member not enrolled"));
+    match store.user_exists(&target) {
+        Ok(true) => {}
+        Ok(false) => {
+            monitoring_reject(endpoint, "target is not enrolled");
+            return Err(Response::json_error(403, "Member not enrolled"));
+        }
+        Err(e) => {
+            monitoring_reject(endpoint, &format!("store error reading target: {e}"));
+            return Err(Response::json_error(500, "Store error"));
+        }
     }
-    if store.member_is_helper(&target).unwrap_or(false) {
-        monitoring_reject(endpoint, "target is a helper; helpers cannot be monitoring targets");
-        return Err(Response::json_error(
-            403,
-            "Helper members cannot be monitoring targets",
-        ));
+    match store.member_is_helper(&target) {
+        Ok(true) => {
+            monitoring_reject(endpoint, "target is a helper; helpers cannot be monitoring targets");
+            return Err(Response::json_error(
+                403,
+                "Helper members cannot be monitoring targets",
+            ));
+        }
+        Ok(false) => {}
+        Err(e) => {
+            monitoring_reject(endpoint, &format!("store error reading target kind: {e}"));
+            return Err(Response::json_error(500, "Store error"));
+        }
     }
-    let role = store
-        .member_role_get(&target)
-        .unwrap_or(HouseholdMemberRole::Fledgling);
+    let role = match store.member_role_get(&target) {
+        Ok(v) => v,
+        Err(e) => {
+            monitoring_reject(endpoint, &format!("store error reading target role: {e}"));
+            return Err(Response::json_error(500, "Store error"));
+        }
+    };
     if role != HouseholdMemberRole::User {
         monitoring_reject(endpoint, "target is not a user (kid) member");
         return Err(Response::json_error(
@@ -14938,7 +15445,16 @@ fn handle_household_config_set(state: &ApiState, request: &Request) -> Response 
     };
     let is_parent = {
         let store = state.store.lock().unwrap();
-        store.is_household_parent(&requester).unwrap_or(false)
+        match store.is_household_parent(&requester) {
+            Ok(v) => v,
+            Err(e) => {
+                household_reject(
+                    "config set",
+                    &format!("store error reading admin standing: {e}"),
+                );
+                return Response::json_error(500, "Store error");
+            }
+        }
     };
     if !is_parent {
         household_reject(
@@ -15496,15 +16012,33 @@ fn handle_list_locations(state: &ApiState, request: &Request) -> Response {
     };
     let records = {
         let store = state.store.lock().unwrap();
-        store.locations_list().map(|records| {
-            records
-                .into_iter()
-                // Helpers do not live in the house: their location
-                // is never a resident location, for any viewer.
-                .filter(|r| !store.member_is_helper(&r.actor_member_pubkey).unwrap_or(false))
-                .filter(|r| location_can_view(&store, &requester, &r.actor_member_pubkey))
-                .collect::<Vec<_>>()
-        })
+        match store.locations_list() {
+            Ok(records) => {
+                let mut kept = Vec::new();
+                let mut failure = None;
+                for record in records {
+                    // Helpers do not live in the house: their
+                    // location is never a resident location.
+                    match store.member_is_helper(&record.actor_member_pubkey) {
+                        Ok(true) => continue,
+                        Ok(false) => {
+                            if location_can_view(&store, &requester, &record.actor_member_pubkey) {
+                                kept.push(record);
+                            }
+                        }
+                        Err(e) => {
+                            failure = Some(e);
+                            break;
+                        }
+                    }
+                }
+                match failure {
+                    Some(e) => Err(e),
+                    None => Ok(kept),
+                }
+            }
+            Err(e) => Err(e),
+        }
     };
     match records {
         Ok(records) => {
@@ -15602,15 +16136,24 @@ fn handle_content_recent(state: &ApiState, request: &Request) -> Response {
         // this fence the broadcast branch below would hand a
         // guest every watch/TV/game/call record on the hood
         // store, above the fledgling ceiling.
-        if state.is_neighborhood
-            && hood_guest_only(&store, &requester, now_epoch())
-            && !guest_shared_read_content_type(content_type)
-        {
-            content_reject(
-                "recent",
-                &format!("content type {content_type} is not a guest shared-space type"),
-            );
-            return Response::json_error(403, "Guests may only use shared spaces");
+        if state.is_neighborhood && !guest_shared_read_content_type(content_type) {
+            match hood_guest_only(&store, &requester, now_epoch()) {
+                Ok(true) => {
+                    content_reject(
+                        "recent",
+                        &format!("content type {content_type} is not a guest shared-space type"),
+                    );
+                    return Response::json_error(403, "Guests may only use shared spaces");
+                }
+                Ok(false) => {}
+                Err(e) => {
+                    content_reject(
+                        "recent",
+                        &format!("store error reading guest standing: {e}"),
+                    );
+                    return Response::json_error(500, "Store error");
+                }
+            }
         }
     }
     let stored = {
@@ -16343,13 +16886,13 @@ mod tests {
         let device = SigningKey::from_bytes(&[6u8; 32]).verifying_key().to_bytes();
         let device2 = SigningKey::from_bytes(&[8u8; 32]).verifying_key().to_bytes();
         let store = state.store.lock().unwrap();
-        assert!(!is_enrolled(&store, &pubkey));
+        assert!(!is_enrolled(&store, &pubkey).unwrap());
         insert_test_device(&store, &pubkey, &device, &signing);
-        assert!(is_enrolled(&store, &pubkey));
+        assert!(is_enrolled(&store, &pubkey).unwrap());
         store.device_revoke(&pubkey, &device, now_epoch()).unwrap();
-        assert!(!is_enrolled(&store, &pubkey), "revoked device must not count");
+        assert!(!is_enrolled(&store, &pubkey).unwrap(), "revoked device must not count");
         insert_test_device(&store, &pubkey, &device2, &signing);
-        assert!(is_enrolled(&store, &pubkey), "second trusted device counts");
+        assert!(is_enrolled(&store, &pubkey).unwrap(), "second trusted device counts");
     }
 
     #[test]
@@ -17791,8 +18334,8 @@ mod tests {
         seed_hood_family(&hood, &host_founder.member_pk, &visitor_founder.member_pk, &[visitor_founder.member_pk]);
         {
             let store = hood.store.lock().unwrap();
-            assert!(!store.hood_family_member_authorized(&guest.member_pk), "guest must not be a hood member key");
-            assert!(store.hood_family_member_authorized(&host_founder.member_pk));
+            assert!(!store.hood_family_member_authorized(&guest.member_pk).unwrap(), "guest must not be a hood member key");
+            assert!(store.hood_family_member_authorized(&host_founder.member_pk).unwrap());
         }
         GuestScenario { hood, host_founder, host_parent, host_member, visitor_founder, guest }
     }
@@ -17934,7 +18477,7 @@ mod tests {
         assert_eq!(again["status"], "active");
         {
             let store = hood.store.lock().unwrap();
-            assert!(store.hood_guest_authorized(&sc.guest.member_pk, now_epoch()));
+            assert!(store.hood_guest_authorized(&sc.guest.member_pk, now_epoch()).unwrap());
         }
 
         // Shared rooms only: reads and a group post work for the guest.
@@ -18014,7 +18557,7 @@ mod tests {
         assert_eq!(handle_request(hood, &signed_get(&sc.guest, "/groups", "")).status, 401, "revoked guest loses shared access at once");
         {
             let store = hood.store.lock().unwrap();
-            assert!(!store.hood_guest_authorized(&sc.guest.member_pk, now_epoch()));
+            assert!(!store.hood_guest_authorized(&sc.guest.member_pk, now_epoch()).unwrap());
         }
 
         // Nothing was written to the separate home store.
@@ -18069,7 +18612,7 @@ mod tests {
         assert_eq!(s, 200, "admit expired: {admitted}");
         {
             let store = hood.store.lock().unwrap();
-            assert!(!store.hood_guest_authorized(&sc.visitor_founder.member_pk, now_epoch()));
+            assert!(!store.hood_guest_authorized(&sc.visitor_founder.member_pk, now_epoch()).unwrap());
             // The visitor founder is a hood member via their own
             // family, so expiry is checked at the visit layer here.
             let visit = store.neighborhood_guest_visit_get(&visit_id).unwrap().unwrap();
@@ -18114,7 +18657,7 @@ mod tests {
             store.neighborhood_member_remove(&sc.host_founder.member_pk, "removed", now_epoch(), &[]).unwrap();
             let visit = store.neighborhood_guest_visit_get(&kid_visit).unwrap().unwrap();
             assert_eq!(visit.status, "closed_membership");
-            assert!(!store.hood_guest_authorized(&sc.guest.member_pk, now_epoch()));
+            assert!(!store.hood_guest_authorized(&sc.guest.member_pk, now_epoch()).unwrap());
         }
         assert_eq!(handle_request(hood, &signed_get(&sc.guest, "/groups", "")).status, 401);
     }
@@ -18222,8 +18765,8 @@ mod tests {
         assert!(stored_expires_at <= after + 25 * 60 * 60, "expiry stays within the server day");
         {
             let store = hood.store.lock().unwrap();
-            assert!(store.hood_guest_authorized(&sc.guest.member_pk, now_epoch()), "guest is active at server now");
-            assert!(!store.hood_guest_authorized(&sc.guest.member_pk, stored_expires_at), "guest is expired at the server day boundary");
+            assert!(store.hood_guest_authorized(&sc.guest.member_pk, now_epoch()).unwrap(), "guest is active at server now");
+            assert!(!store.hood_guest_authorized(&sc.guest.member_pk, stored_expires_at).unwrap(), "guest is expired at the server day boundary");
         }
     }
 
@@ -19182,10 +19725,10 @@ mod tests {
 
         let hood_store = hood_store_handle.lock().unwrap();
         assert_eq!(hood_store.user_count().unwrap(), 0, "hood store has no users table enrollment");
-        assert!(!hood_store.user_exists(&fa.member_pk));
-        assert!(!hood_store.user_exists(&ma.member_pk));
-        assert!(hood_store.hood_family_member_authorized(&fa.member_pk));
-        assert!(hood_store.hood_family_member_authorized(&ma.member_pk));
+        assert!(!hood_store.user_exists(&fa.member_pk).unwrap());
+        assert!(!hood_store.user_exists(&ma.member_pk).unwrap());
+        assert!(hood_store.hood_family_member_authorized(&fa.member_pk).unwrap());
+        assert!(hood_store.hood_family_member_authorized(&ma.member_pk).unwrap());
         assert!(
             hood_store
                 .device_is_trusted(&fa.member_pk, &fa.device_pk, now)
@@ -19274,7 +19817,7 @@ mod tests {
         {
             let hood_store = hood.store.lock().unwrap();
             assert_eq!(hood_store.user_count().unwrap(), 0);
-            assert!(!hood_store.user_exists(&fa.member_pk));
+            assert!(!hood_store.user_exists(&fa.member_pk).unwrap());
         }
         let router = DatasetRouter::new(primary)
             .with_dataset("hood", hood)
@@ -19383,8 +19926,8 @@ mod tests {
         {
             let hood_store = hood_store_handle.lock().unwrap();
             assert_eq!(hood_store.user_count().unwrap(), 0);
-            assert!(hood_store.hood_family_member_authorized(&fa.member_pk));
-            assert!(hood_store.hood_family_member_authorized(&ma.member_pk));
+            assert!(hood_store.hood_family_member_authorized(&fa.member_pk).unwrap());
+            assert!(hood_store.hood_family_member_authorized(&ma.member_pk).unwrap());
             let roster = hood_store
                 .neighborhood_family_roster_get(&fa.member_pk)
                 .unwrap()
@@ -19527,8 +20070,8 @@ mod tests {
         {
             let hood_store = hood_store_handle.lock().unwrap();
             assert_eq!(hood_store.user_count().unwrap(), 0);
-            assert!(hood_store.hood_family_member_authorized(&hb.member_pk));
-            assert!(hood_store.hood_family_member_authorized(&mb.member_pk));
+            assert!(hood_store.hood_family_member_authorized(&hb.member_pk).unwrap());
+            assert!(hood_store.hood_family_member_authorized(&mb.member_pk).unwrap());
             let roster = hood_store
                 .neighborhood_family_roster_get(&hb.member_pk)
                 .unwrap()
@@ -19634,7 +20177,7 @@ mod tests {
             store.neighborhood_member_accept(&hb.member_pk, now, &[]).unwrap();
             store.neighborhood_family_roster_set(&signed_roster(&hb, &[hb.member_pk, mb.member_pk])).unwrap();
             assert_eq!(store.user_count().unwrap(), 0);
-            assert!(!store.user_exists(&mb.member_pk));
+            assert!(!store.user_exists(&mb.member_pk).unwrap());
             let install_roster_device = |m: &GroupTestMember| {
                 let cert =
                     crate::identity::issue_device_certificate(&m.ks, "phone", now, 0).unwrap();
@@ -19745,8 +20288,8 @@ mod tests {
         // Still no hood users were written by any of this.
         let store = hood.store.lock().unwrap();
         assert_eq!(store.user_count().unwrap(), 0);
-        assert!(!store.user_exists(&mb.member_pk));
-        assert!(!store.user_exists(&hb.member_pk));
+        assert!(!store.user_exists(&mb.member_pk).unwrap());
+        assert!(!store.user_exists(&hb.member_pk).unwrap());
     }
 
     #[test]
@@ -19807,9 +20350,9 @@ mod tests {
                 if variant == "roster-only" {
                     assert_eq!(dst.neighborhood_members_list().unwrap().len(), 0);
                     assert_eq!(dst.roster_users_list().unwrap().len(), 0);
-                    assert!(hood_replicated_founder_authorized(&dst, &fa.member_pk));
-                    assert!(!hood_replicated_founder_authorized(&dst, &ma.member_pk));
-                    assert!(!hood_replicated_founder_authorized(&dst, &stranger.member_pk));
+                    assert!(hood_replicated_founder_authorized(&dst, &fa.member_pk).unwrap());
+                    assert!(!hood_replicated_founder_authorized(&dst, &ma.member_pk).unwrap());
+                    assert!(!hood_replicated_founder_authorized(&dst, &stranger.member_pk).unwrap());
                 }
             }
             // Second founder device polls presence on B.
@@ -19851,8 +20394,8 @@ mod tests {
                     updated_at: now,
                     signature: sig,
                 }).unwrap();
-                assert!(!hood_replicated_founder_authorized(&dst, &fa.member_pk), "{label}");
-                assert_eq!(dst.hood_member_role(&fa.member_pk), None, "{label}");
+                assert!(!hood_replicated_founder_authorized(&dst, &fa.member_pk).unwrap(), "{label}");
+                assert_eq!(dst.hood_member_role(&fa.member_pk).unwrap(), None, "{label}");
             }
             let poll = handle_request(&hood_c, &signed_request(&fa2.member, &fa2.member_pk, "GET", "/lobby/presence", "room=game-room", now));
             assert_eq!(poll.status, 401, "{label} roster poll");
@@ -19881,7 +20424,7 @@ mod tests {
             for roster in src.neighborhood_family_rosters_list().unwrap() {
                 assert!(dst.neighborhood_family_roster_merge_replicated(&roster).unwrap());
             }
-            assert!(hood_replicated_founder_authorized(&dst, &fa.member_pk));
+            assert!(hood_replicated_founder_authorized(&dst, &fa.member_pk).unwrap());
         }
         let poll = handle_request(&hood_b, &signed_request(&fa2.member, &fa2.member_pk, "GET", "/lobby/presence", "room=game-room", now));
         assert_eq!(poll.status, 200, "B poll before tombstone: {}", String::from_utf8_lossy(&poll.body));
@@ -19908,8 +20451,8 @@ mod tests {
             assert!(tombstoned);
             assert!(dst.neighborhood_family_roster_delete(&fa.member_pk).unwrap());
             assert_eq!(dst.neighborhood_family_rosters_list().unwrap().len(), 0);
-            assert!(!hood_replicated_founder_authorized(&dst, &fa.member_pk));
-            assert_eq!(dst.hood_member_role(&fa.member_pk), None);
+            assert!(!hood_replicated_founder_authorized(&dst, &fa.member_pk).unwrap());
+            assert_eq!(dst.hood_member_role(&fa.member_pk).unwrap(), None);
         }
         let poll_after = handle_request(&hood_b, &signed_request(&fa2.member, &fa2.member_pk, "GET", "/lobby/presence", "room=game-room", now));
         assert_eq!(poll_after.status, 401, "B poll after tombstone");
@@ -20860,7 +21403,7 @@ mod tests {
             .unwrap()
             .contains("Pairing code expired"));
         let store = state.store.lock().unwrap();
-        assert!(!store.user_exists(&newcomer.member_pk));
+        assert!(!store.user_exists(&newcomer.member_pk).unwrap());
     }
 
     #[test]
@@ -20908,7 +21451,7 @@ mod tests {
             .unwrap()
             .contains("Approver is not an enrolled member"));
         let store = state.store.lock().unwrap();
-        assert!(!store.user_exists(&newcomer.member_pk));
+        assert!(!store.user_exists(&newcomer.member_pk).unwrap());
     }
 
     #[test]
@@ -20933,7 +21476,7 @@ mod tests {
             .unwrap()
             .contains("Approver device not trusted"));
         let store = state.store.lock().unwrap();
-        assert!(!store.user_exists(&newcomer.member_pk));
+        assert!(!store.user_exists(&newcomer.member_pk).unwrap());
     }
 
     #[test]
@@ -20956,7 +21499,7 @@ mod tests {
         assert_eq!(enroll_status(&state, &code), "pending");
         {
             let store = state.store.lock().unwrap();
-            assert!(!store.user_exists(&replacement.member_pk));
+            assert!(!store.user_exists(&replacement.member_pk).unwrap());
         }
 
         // Carrying presence fields does not resurrect the recovery
@@ -20989,7 +21532,7 @@ mod tests {
         assert!(String::from_utf8_lossy(&resp.body).contains("Provide approver keys"));
         {
             let store = state.store.lock().unwrap();
-            assert!(!store.user_exists(&with_presence.member_pk));
+            assert!(!store.user_exists(&with_presence.member_pk).unwrap());
         }
 
         // An unregistered "recovery" key approves nothing either.
@@ -21037,7 +21580,7 @@ mod tests {
         );
         assert_eq!(resp.status, 401);
         let store = state.store.lock().unwrap();
-        assert!(!store.user_exists(&newcomer.member_pk));
+        assert!(!store.user_exists(&newcomer.member_pk).unwrap());
     }
 
     fn enroll_pending(
@@ -21490,7 +22033,7 @@ mod tests {
         let code = begin["code"].as_str().unwrap().to_string();
         assert_eq!(enroll_status(&state, &code), "pending");
         let store = state.store.lock().unwrap();
-        assert!(!store.user_exists(&newcomer.member_pk));
+        assert!(!store.user_exists(&newcomer.member_pk).unwrap());
     }
 
     #[test]
@@ -21505,7 +22048,7 @@ mod tests {
         assert_eq!(enroll_status(&state, &code), "pending");
         {
             let store = state.store.lock().unwrap();
-            assert!(!store.user_exists(&newcomer.member_pk));
+            assert!(!store.user_exists(&newcomer.member_pk).unwrap());
         }
         let resp = approve_as_parent(&state, &code, &founder, &newcomer, now_epoch());
         assert_eq!(resp.status, 200);
@@ -21800,7 +22343,7 @@ mod tests {
         let resp = approve_as_parent(&state, &code, &helper, &resident, now_epoch());
         assert_eq!(resp.status, 200, "helper approve: {}", String::from_utf8_lossy(&resp.body));
         let store = state.store.lock().unwrap();
-        assert!(store.user_exists(&resident.member_pk));
+        assert!(store.user_exists(&resident.member_pk).unwrap());
         assert_eq!(
             store.member_kind_get(&resident.member_pk).unwrap(),
             crate::store::MembershipKind::Resident
@@ -21847,7 +22390,7 @@ mod tests {
             }),
         );
         assert_eq!(resp.status, 400, "body: {}", String::from_utf8_lossy(&resp.body));
-        assert!(!state.store.lock().unwrap().user_exists(&newcomer.member_pk));
+        assert!(!state.store.lock().unwrap().user_exists(&newcomer.member_pk).unwrap());
         // Helper + fledgling is contradictory and refused at v3 too.
         let kid = make_identity(71, 72, "phone", now_epoch());
         let (status, begin) = enroll_begin(&state, &kid, "Kid");
@@ -21857,7 +22400,7 @@ mod tests {
             &state, &code, &founder, &kid, now_epoch(), "fledgling", "helper",
         );
         assert_eq!(resp.status, 400, "body: {}", String::from_utf8_lossy(&resp.body));
-        assert!(!state.store.lock().unwrap().user_exists(&kid.member_pk));
+        assert!(!state.store.lock().unwrap().user_exists(&kid.member_pk).unwrap());
         // Invalid kind values are refused, never silently resident.
         assert_eq!(
             parse_membership_kind(&json!({"membership_kind": "ghost"})),
@@ -21989,7 +22532,7 @@ mod tests {
         );
         assert_eq!(resp.status, 401, "body: {}", String::from_utf8_lossy(&resp.body));
         let store = state.store.lock().unwrap();
-        assert!(!store.user_exists(&newcomer.member_pk));
+        assert!(!store.user_exists(&newcomer.member_pk).unwrap());
     }
 
     #[test]
@@ -22016,7 +22559,7 @@ mod tests {
         assert_eq!(resp.status, 403, "body: {}", String::from_utf8_lossy(&resp.body));
         assert!(String::from_utf8_lossy(&resp.body).contains("Only the founder"));
         let store = state.store.lock().unwrap();
-        assert!(!store.user_exists(&newcomer.member_pk));
+        assert!(!store.user_exists(&newcomer.member_pk).unwrap());
     }
 
     #[test]
@@ -22154,7 +22697,7 @@ mod tests {
         );
         assert_eq!(enroll_status(&state, &code), "approved");
         let store = state.store.lock().unwrap();
-        assert!(store.user_exists(&newcomer.member_pk));
+        assert!(store.user_exists(&newcomer.member_pk).unwrap());
         let challenge = store
             .presence_challenge_get(&pairing_code_hash(&code))
             .unwrap()
@@ -22302,7 +22845,7 @@ mod tests {
         );
         assert_eq!(enroll_status(&state, &code), "approved");
         let store = state.store.lock().unwrap();
-        assert!(store.user_exists(&newcomer.member_pk));
+        assert!(store.user_exists(&newcomer.member_pk).unwrap());
         let challenge = store
             .presence_challenge_get(&pairing_code_hash(&code))
             .unwrap()
@@ -22335,7 +22878,7 @@ mod tests {
         assert_eq!(resp.status, 200, "body: {}", String::from_utf8_lossy(&resp.body));
         assert_eq!(enroll_status(&state, &code), "approved");
         let store = state.store.lock().unwrap();
-        assert!(store.user_exists(&newcomer.member_pk));
+        assert!(store.user_exists(&newcomer.member_pk).unwrap());
     }
 
     #[test]
@@ -22392,7 +22935,7 @@ mod tests {
             assert_eq!(resp.status, 400, "approve code_hash {bad} should be 400");
         }
         let store = state.store.lock().unwrap();
-        assert!(!store.user_exists(&newcomer.member_pk));
+        assert!(!store.user_exists(&newcomer.member_pk).unwrap());
         drop(store);
         assert_eq!(enroll_status(&state, &code), "pending");
         // No challenge was minted by the malformed attempts.
@@ -22447,7 +22990,7 @@ mod tests {
         );
         assert_eq!(resp.status, 400);
         let store = state.store.lock().unwrap();
-        assert!(!store.user_exists(&newcomer.member_pk));
+        assert!(!store.user_exists(&newcomer.member_pk).unwrap());
     }
 
     #[test]
@@ -22486,7 +23029,7 @@ mod tests {
         assert!((400..500).contains(&resp.status), "status {}", resp.status);
         assert!(String::from_utf8_lossy(&resp.body).contains("presence"));
         let store = state.store.lock().unwrap();
-        assert!(!store.user_exists(&newcomer.member_pk));
+        assert!(!store.user_exists(&newcomer.member_pk).unwrap());
         drop(store);
         assert_eq!(enroll_status(&state, &code), "pending");
     }
@@ -22523,7 +23066,7 @@ mod tests {
         assert!((400..500).contains(&resp.status), "status {}", resp.status);
         assert!(String::from_utf8_lossy(&resp.body).contains("Presence challenge expired"));
         let store = state.store.lock().unwrap();
-        assert!(!store.user_exists(&newcomer.member_pk));
+        assert!(!store.user_exists(&newcomer.member_pk).unwrap());
     }
 
     #[test]
@@ -22601,7 +23144,7 @@ mod tests {
         );
         assert!((400..500).contains(&resp.status), "status {}", resp.status);
         let store = state.store.lock().unwrap();
-        assert!(!store.user_exists(&second.member_pk));
+        assert!(!store.user_exists(&second.member_pk).unwrap());
         drop(store);
         assert_eq!(enroll_status(&state, &code_second), "pending");
         assert_eq!(enroll_status(&state, &code_first), "pending");
@@ -22629,7 +23172,7 @@ mod tests {
         assert!(String::from_utf8_lossy(&resp.body).contains("Missing presence proof"));
         {
             let store = state.store.lock().unwrap();
-            assert!(!store.user_exists(&newcomer.member_pk));
+            assert!(!store.user_exists(&newcomer.member_pk).unwrap());
         }
         assert_eq!(enroll_status(&state, &code), "pending");
 
@@ -22660,7 +23203,7 @@ mod tests {
         assert_eq!(resp.status, 400);
         assert!(String::from_utf8_lossy(&resp.body).contains("presence"));
         let store = state.store.lock().unwrap();
-        assert!(!store.user_exists(&newcomer.member_pk));
+        assert!(!store.user_exists(&newcomer.member_pk).unwrap());
     }
 
     // -- first-run setup -------------------------------------------
@@ -22700,7 +23243,7 @@ mod tests {
 
         let store = state.store.lock().unwrap();
         assert_eq!(store.user_count().unwrap(), 1);
-        assert!(store.user_exists(&founder.member_pk));
+        assert!(store.user_exists(&founder.member_pk).unwrap());
         let (username, is_active): (String, i64) = store
             .connection()
             .query_row(
@@ -22779,7 +23322,7 @@ mod tests {
             .contains("already has a member"));
         let store = state.store.lock().unwrap();
         assert_eq!(store.user_count().unwrap(), 1);
-        assert!(!store.user_exists(&second.member_pk));
+        assert!(!store.user_exists(&second.member_pk).unwrap());
     }
 
     #[test]
@@ -22882,7 +23425,7 @@ mod tests {
         );
         assert_eq!(enroll_status(&state, &code), "approved");
         let store = state.store.lock().unwrap();
-        assert!(store.user_exists(&newcomer.member_pk));
+        assert!(store.user_exists(&newcomer.member_pk).unwrap());
         assert!(store
             .device_is_trusted(&newcomer.member_pk, &newcomer.device_pk, now_epoch())
             .unwrap());
@@ -22912,7 +23455,7 @@ mod tests {
             .unwrap();
         assert_eq!(count, 0);
         assert_eq!(store.user_count().unwrap(), 1);
-        assert!(store.user_exists(&founder.member_pk));
+        assert!(store.user_exists(&founder.member_pk).unwrap());
     }
 
     #[test]
@@ -28714,7 +29257,7 @@ mod tests {
 
         {
             let store = state.store.lock().unwrap();
-            assert!(!store.user_exists(&victim.member_pk));
+            assert!(!store.user_exists(&victim.member_pk).unwrap());
             let removal = store.member_removal_get(&victim.member_pk).unwrap().unwrap();
             assert_eq!(removal.removed_by, founder.member_pk);
             // Devices dropped (revoked, rows kept).
@@ -28809,8 +29352,8 @@ mod tests {
         // super_user removes fledglings only, not a user.
         assert_eq!(remove(&super_u, &kid.member_pk).status, 403);
         assert_eq!(remove(&super_u, &guest.member_pk).status, 200);
-        assert!(!state.store.lock().unwrap().user_exists(&guest.member_pk));
-        assert!(state.store.lock().unwrap().user_exists(&kid.member_pk));
+        assert!(!state.store.lock().unwrap().user_exists(&guest.member_pk).unwrap());
+        assert!(state.store.lock().unwrap().user_exists(&kid.member_pk).unwrap());
     }
 
     #[test]
@@ -28840,7 +29383,7 @@ mod tests {
         );
         assert_eq!(resp.status, 403);
         // Founder is untouched and still authenticates.
-        assert!(state.store.lock().unwrap().user_exists(&founder.member_pk));
+        assert!(state.store.lock().unwrap().user_exists(&founder.member_pk).unwrap());
         assert!(state
             .store
             .lock()
@@ -28887,9 +29430,9 @@ mod tests {
         );
         assert_eq!(resp.status, 200);
         let store = state.store.lock().unwrap();
-        assert!(!store.user_exists(&sponsor.member_pk));
+        assert!(!store.user_exists(&sponsor.member_pk).unwrap());
         // No cascade: the fledgling is neither removed nor deactivated.
-        assert!(store.user_exists(&guest.member_pk));
+        assert!(store.user_exists(&guest.member_pk).unwrap());
         assert!(store.member_removal_get(&guest.member_pk).unwrap().is_none());
     }
 
@@ -28953,11 +29496,11 @@ mod tests {
         peer.node_trust_add(&node_pk, Some("peer-a"), "seed").unwrap();
         // Removal replicates to the peer...
         crate::sync::apply_peer_roster_snapshot(&peer, &removed_snapshot).unwrap();
-        assert!(!peer.user_exists(&victim.member_pk));
+        assert!(!peer.user_exists(&victim.member_pk).unwrap());
         assert!(peer.member_removal_get(&victim.member_pk).unwrap().is_some());
         // ...and a stale active roster never resurrects them.
         crate::sync::apply_peer_roster_snapshot(&peer, &stale).unwrap();
-        assert!(!peer.user_exists(&victim.member_pk));
+        assert!(!peer.user_exists(&victim.member_pk).unwrap());
         assert!(peer.member_removal_get(&victim.member_pk).unwrap().is_some());
         assert!(!peer
             .device_is_trusted(&victim.member_pk, &victim.device_pk, now_epoch())
