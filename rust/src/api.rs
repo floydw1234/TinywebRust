@@ -18472,6 +18472,62 @@ mod tests {
         }
     }
 
+    #[test]
+    fn hood_replicated_founder_refused_after_tombstone_roster_delete() {
+        let now = now_epoch();
+        let fa = make_identity(31, 32, "phone", now);
+        let fa2 = make_identity(31, 99, "tablet", now);
+        let hood_a = empty_state().with_neighborhood(true);
+        let mut found_body: serde_json::Value =
+            serde_json::from_slice(&multi_hood_found_body(&fa, "Maple Clan", "Founding Household", now)).unwrap();
+        found_body["family_roster"] = multi_hood_signed_roster(&fa, &[fa.member_pk], now);
+        let resp = handle_request(
+            &hood_a,
+            &signed_request_with_body(&fa.member, &fa.member_pk, "POST", "/neighborhood/found", "", now, found_body.to_string().as_bytes()),
+        );
+        assert_eq!(resp.status, 200, "found A: {}", String::from_utf8_lossy(&resp.body));
+        // Box B: membership arrives only by roster replication.
+        let hood_b = empty_state().with_neighborhood(true);
+        {
+            let src = hood_a.store.lock().unwrap();
+            let dst = hood_b.store.lock().unwrap();
+            for roster in src.neighborhood_family_rosters_list().unwrap() {
+                assert!(dst.neighborhood_family_roster_merge_replicated(&roster).unwrap());
+            }
+            assert!(hood_replicated_founder_authorized(&dst, &fa.member_pk));
+        }
+        let poll = handle_request(&hood_b, &signed_request(&fa2.member, &fa2.member_pk, "GET", "/lobby/presence", "room=game-room", now));
+        assert_eq!(poll.status, 200, "B poll before tombstone: {}", String::from_utf8_lossy(&poll.body));
+        // Tombstone replication effect, mirroring
+        // `apply_peer_roster_snapshot_verified` in sync.rs: the
+        // removed member row merges first, then the roster copy is
+        // deleted, so the founder stops passing hood auth.
+        {
+            let dst = hood_b.store.lock().unwrap();
+            dst.neighborhood_member_merge(&crate::store::NeighborhoodMember {
+                household_founder_pubkey: fa.member_pk,
+                household_name: "Founding Household".to_string(),
+                neighborhood_founder_pubkey: fa.member_pk,
+                status: "removed".to_string(),
+                admitted_at: now,
+                admit_signature: Vec::new(),
+                accepted_at: Some(now),
+                accept_signature: Vec::new(),
+                removed_at: Some(now + 10),
+                removed_signature: Vec::new(),
+            }).unwrap();
+            let tombstoned = dst.neighborhood_member_get(&fa.member_pk).unwrap()
+                .map(|row| row.status == "removed" || row.status == "withdrawn").unwrap_or(false);
+            assert!(tombstoned);
+            assert!(dst.neighborhood_family_roster_delete(&fa.member_pk).unwrap());
+            assert_eq!(dst.neighborhood_family_rosters_list().unwrap().len(), 0);
+            assert!(!hood_replicated_founder_authorized(&dst, &fa.member_pk));
+            assert_eq!(dst.hood_member_role(&fa.member_pk), None);
+        }
+        let poll_after = handle_request(&hood_b, &signed_request(&fa2.member, &fa2.member_pk, "GET", "/lobby/presence", "room=game-room", now));
+        assert_eq!(poll_after.status, 401, "B poll after tombstone");
+    }
+
     // -- multiple neighborhoods per family (server slice) --------
 
     fn multi_hood_found_body(
