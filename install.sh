@@ -171,14 +171,26 @@ binary_arch() {
 # names are plain ASCII in the ELF string tables, and grep is a
 # base tool the installer already needs (same class as the od ELF
 # check above). No extra package is ever required to install.
+#
+# G6: count version NEEDS (.gnu.version_r), not DEFINITIONS
+# (.gnu.version_d). A compat-shimmed binary may need max 2.34 while
+# defining 2.38; grepping all GLIBC_ strings refuses it as
+# "requires 2.38". When binutils can parse sections, scope to needs:
+# readelf to the Version needs section, objdump -T to undefined
+# (*UND*) symbols. The strings/grep fallbacks cannot be scoped —
+# raw strings carry no section info — so they keep today's
+# over-count loudly (proven mismatch still refuses; undeterminable
+# still warns and continues), never a silent pass.
 binary_required_glibc() {
     local path="$1" versions=""
     if command -v readelf >/dev/null 2>&1; then
         versions="$(readelf --version-info "$path" 2>/dev/null \
+            | sed -n '/Version needs section/,$p' \
             | grep -oE 'GLIBC_[0-9]+\.[0-9]+' || true)"
     fi
     if [ -z "$versions" ] && command -v objdump >/dev/null 2>&1; then
         versions="$(objdump -T "$path" 2>/dev/null \
+            | grep -F '*UND*' \
             | grep -oE 'GLIBC_[0-9]+\.[0-9]+' || true)"
     fi
     if [ -z "$versions" ] && command -v strings >/dev/null 2>&1; then
