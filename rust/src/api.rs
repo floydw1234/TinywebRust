@@ -441,6 +441,22 @@ fn guest_shared_read_content_type(content_type: u32) -> bool {
         || content_type == crate::intercom::CONTENT_HOUSE_ANNOUNCEMENT
 }
 
+/// Whether a hood store is still empty for pair-approval bootstrap:
+/// no clan config, no member rows (any status), and no family rosters.
+/// While this holds, no principal can be a hood member yet, so pairing
+/// approval resolves its approver through the box-local home carry
+/// instead (see `handle_sync_pair_approve`). Reads stay on the
+/// membership owners above; a storage failure propagates as `Err`.
+fn hood_pair_bootstrap_open(store: &Store) -> crate::store::Result<bool> {
+    if !store.neighborhood_members_list()?.is_empty() {
+        return Ok(false);
+    }
+    if !store.neighborhood_family_rosters_list()?.is_empty() {
+        return Ok(false);
+    }
+    Ok(store.clan_config_get().is_none())
+}
+
 /// [`validate_request_auth_at`] with the dataset kind: on a
 /// neighborhood (hood) dataset the step-6 membership check is
 /// family membership in the hood store (see
@@ -520,15 +536,38 @@ pub fn validate_request_auth_at_for_dataset(
     // box, and both handlers carry their own signed authorization,
     // so no caller could ever be a member first. Signature/digest/
     // replay checks above stay intact for them; every other route
-    // stays member-gated. On a hood dataset there are no hood
-    // users (William, Dec 14, 2026): membership is family
-    // membership — a member household's founder or a key in a
-    // member family's stored roster. Every other dataset keeps
-    // the per-person `user_exists` check exactly as before.
-    let bootstrap_route = matches!(
-        route(&request.path),
-        Route::NeighborhoodFound | Route::NeighborhoodAccept
-    );
+    // stays member-gated. Pairing bootstrap (same shape): on a
+    // neighborhood dataset whose store is still empty
+    // (`hood_pair_bootstrap_open`), `SyncPairApprove` is exempt too —
+    // replication cannot create the membership a pair approver would
+    // need before the pairing that admits replication exists. The
+    // handler then carries its own authorization (the box-local home
+    // founder through the hood-homes carry); signature/digest/replay
+    // checks above stay intact, and the exemption closes as soon as
+    // the hood store holds a clan, member row, or roster. On a hood
+    // dataset there are no hood users (William, Dec 14, 2026):
+    // membership is family membership — a member household's founder
+    // or a key in a member family's stored roster. Every other
+    // dataset keeps the per-person `user_exists` check exactly as
+    // before.
+    let pair_bootstrap_route = if is_neighborhood
+        && matches!(route(&request.path), Route::SyncPairApprove)
+    {
+        match hood_pair_bootstrap_open(store) {
+            Ok(v) => v,
+            Err(e) => {
+                eprintln!("request_auth: pair-bootstrap read failed for {}: {e}", hex_encode(&pubkey));
+                return Err(RequestAuthResult::Error);
+            }
+        }
+    } else {
+        false
+    };
+    let bootstrap_route = pair_bootstrap_route
+        || matches!(
+            route(&request.path),
+            Route::NeighborhoodFound | Route::NeighborhoodAccept
+        );
     // Storage failure is its own outcome (CS-4 taxonomy): never
     // collapsed to `UserNotRegistered`.
     let member_ok = if bootstrap_route {
@@ -1764,6 +1803,20 @@ fn founding_founder_authorized(
     if state.hood_homes.local_household_founders().is_empty() {
         return Ok(true);
     }
+    hood_home_founder_authorized(state, requester)
+}
+
+/// Whether `requester` is a founder in any box-local home store this
+/// hood state carries (`member_role_is_founder` in the home store that
+/// hosts the household; founders resolve live — see
+/// `HoodHomeStores`). Strict: no fallback for an absent carry.
+/// Callers with their own signed proofs (founding) decide what an
+/// absent carry means; pair-approval bootstrap has no such proof and
+/// requires this check outright.
+fn hood_home_founder_authorized(
+    state: &ApiState,
+    requester: &[u8; PUBKEY_SIZE],
+) -> crate::store::Result<bool> {
     for founder in state.hood_homes.local_household_founders() {
         let Some((home_store, _)) = state.hood_homes.get(&founder) else {
             continue;
@@ -10307,27 +10360,76 @@ fn handle_sync_pair_pending(state: &ApiState, request: &Request) -> Response {
 }
 
 /// `POST /sync/pair/approve` — parent approves a pending request.
+///
+/// Pairing bootstrap: while a neighborhood dataset's store is still
+/// empty (`hood_pair_bootstrap_open`), step 6 is exempt for this route
+/// and the enrolled/parent gates are replaced by the box-local home
+/// founder check — the same principal `founding_founder_authorized`
+/// resolves through the hood-homes carry on a fresh box. No hood
+/// membership is created or consulted there; pair trust is still
+/// written only below, into this dataset's own pair table. A caller
+/// who is not that local founder gets the gate's own answer (401
+/// `User not registered`). Once the store holds a clan, member row, or
+/// roster the bootstrap closes and the enrolled hood-founder path
+/// below is the only way in.
 fn handle_sync_pair_approve(state: &ApiState, request: &Request) -> Response {
-    let requester = match authenticate_enrolled(state, request, "pair approve") {
-        Ok(k) => k,
-        Err(r) => return r,
-    };
-    let is_parent = {
+    let bootstrap_open = if state.is_neighborhood {
         let store = state.store.lock().unwrap();
-        let result = if state.is_neighborhood {
-            store
-                .hood_member_role(&requester)
-                .map(|role| role == Some(crate::store::HouseholdMemberRole::Founder))
-        } else {
-            store.is_household_parent(&requester)
-        };
-        match result {
+        match hood_pair_bootstrap_open(&store) {
             Ok(v) => v,
             Err(e) => {
-                sync_pair_reject("approve", &format!("store error reading parent standing: {e}"));
+                sync_pair_reject("approve", &format!("store error reading hood state: {e}"));
                 return Response::json_error(500, "Store error");
             }
         }
+    } else {
+        false
+    };
+    let (requester, is_parent) = if bootstrap_open {
+        let requester = match authenticate(state, request) {
+            Ok(k) => k,
+            Err(r) => return r,
+        };
+        match hood_home_founder_authorized(state, &requester) {
+            Ok(true) => (requester, true),
+            Ok(false) => {
+                sync_pair_reject(
+                    "approve",
+                    &format!(
+                        "{} is not a box-local home founder (hood pair bootstrap)",
+                        hex_encode(&requester)
+                    ),
+                );
+                return Response::json_error(401, "User not registered");
+            }
+            Err(e) => {
+                sync_pair_reject("approve", &format!("store error reading home founder standing: {e}"));
+                return Response::json_error(500, "Store error");
+            }
+        }
+    } else {
+        let requester = match authenticate_enrolled(state, request, "pair approve") {
+            Ok(k) => k,
+            Err(r) => return r,
+        };
+        let is_parent = {
+            let store = state.store.lock().unwrap();
+            let result = if state.is_neighborhood {
+                store
+                    .hood_member_role(&requester)
+                    .map(|role| role == Some(crate::store::HouseholdMemberRole::Founder))
+            } else {
+                store.is_household_parent(&requester)
+            };
+            match result {
+                Ok(v) => v,
+                Err(e) => {
+                    sync_pair_reject("approve", &format!("store error reading parent standing: {e}"));
+                    return Response::json_error(500, "Store error");
+                }
+            }
+        };
+        (requester, is_parent)
     };
     if !is_parent {
         sync_pair_reject(
@@ -20951,6 +21053,124 @@ mod tests {
     }
 
     #[test]
+    fn hood_pair_bootstrap_replicated_founder_sequence_proceeds() {
+        // (c) Dec 15 two-box sequence past the Dec 16 stop: A founds and
+        // admits family B; B's empty hood store accepts A's pairing via
+        // B's local primary founder (bootstrap); clan/member/roster
+        // replication A->B then lands and the replicated founder acts
+        // on B (clan, lobby presence/signals) with no seeded hood row.
+        use ed25519_dalek::Signer as _;
+        let now = now_epoch();
+        let recovery_pk = SigningKey::from_bytes(&[99u8; 32]).verifying_key().to_bytes();
+        let fa = make_identity(31, 32, "phone", now);
+        let ma = make_identity(33, 34, "phone", now);
+        let fb = make_identity(41, 42, "phone", now);
+        let mb = make_identity(43, 44, "phone", now);
+
+        // Box A: primary founder seeded; hood founds, admits B, B accepts
+        // with a founder-signed roster (proof run 2 order).
+        let primary_a = empty_state();
+        seed_founder(&primary_a, &fa, &recovery_pk, now);
+        let hood_a = empty_state().with_neighborhood(true);
+        let mut found_body: serde_json::Value =
+            serde_json::from_slice(&multi_hood_found_body(&fa, "Hood Presence Clan", "Founding Household", now)).unwrap();
+        found_body["family_roster"] = multi_hood_signed_roster(&fa, &[fa.member_pk, ma.member_pk], now);
+        let resp = handle_request(
+            &hood_a,
+            &signed_request_with_body(&fa.member, &fa.member_pk, "POST", "/neighborhood/found", "", now, found_body.to_string().as_bytes()),
+        );
+        assert_eq!(resp.status, 200, "found A: {}", String::from_utf8_lossy(&resp.body));
+        let admit_at = now + 10;
+        let admit_sig = fa.member.sign(&crate::identity::neighborhood_admit_digest(&fa.member_pk, &fb.member_pk, "Household B", admit_at)).to_bytes();
+        let mut req = bare_request("POST", "/neighborhood/admit");
+        req.body = json!({"neighborhood_founder_pubkey": hex_encode(&fa.member_pk), "household_founder_pubkey": hex_encode(&fb.member_pk), "household_name": "Household B", "admitted_at": admit_at, "admit_signature": hex_encode(&admit_sig)}).to_string().into_bytes();
+        assert_eq!(handle_request(&hood_a, &req).status, 200);
+        let accept_at = now + 11;
+        let accept_sig = fb.member.sign(&crate::identity::neighborhood_accept_digest(&fa.member_pk, &fb.member_pk, "Household B", accept_at)).to_bytes();
+        let mut req = bare_request("POST", "/neighborhood/accept");
+        req.body = json!({"neighborhood_founder_pubkey": hex_encode(&fa.member_pk), "household_founder_pubkey": hex_encode(&fb.member_pk), "household_name": "Household B", "accepted_at": accept_at, "accept_signature": hex_encode(&accept_sig), "family_roster": multi_hood_signed_roster(&fb, &[fb.member_pk, mb.member_pk], accept_at)}).to_string().into_bytes();
+        let resp = handle_request(&hood_a, &req);
+        assert_eq!(resp.status, 200, "accept B on A: {}", String::from_utf8_lossy(&resp.body));
+        {
+            let store = hood_a.store.lock().unwrap();
+            store.device_add(&fa.cert, now).unwrap();
+            store.device_add(&ma.cert, now).unwrap();
+            store.device_add(&fb.cert, now).unwrap();
+        }
+
+        // Box B: home carry registered before B's primary founder is
+        // seeded (fresh-boot order); hood store empty.
+        let primary_b = empty_state();
+        let hood_b = empty_state()
+            .with_neighborhood(true)
+            .with_home_carry(Some(primary_b.store.clone()), None);
+        seed_founder(&primary_b, &fb, &recovery_pk, now);
+        {
+            let s = primary_b.store.lock().unwrap();
+            s.user_register_with_role(&mb.member_pk, "Member", crate::store::HouseholdMemberRole::User).unwrap();
+        }
+        // Pre-pairing, FB has no hood standing on B yet.
+        let poll = handle_request(&hood_b, &signed_request(&fb.member, &fb.member_pk, "GET", "/lobby/presence", "room=game-room", now));
+        assert_eq!(poll.status, 401, "pre-pairing B poll: {}", String::from_utf8_lossy(&poll.body));
+
+        // A introduces itself to B's hood; FB bootstraps the approval.
+        let a_node = SigningKey::from_bytes(&[0xA6; 32]);
+        let a_pk = a_node.verifying_key().to_bytes();
+        let body = json!({"node_pubkey": hex_encode(&a_pk), "address": "a-box", "api_port": 19347, "gossip_port": 20347}).to_string().into_bytes();
+        let resp = handle_request(&hood_b, &signed_node_request(&a_node, "POST", "/sync/pair/request", body));
+        assert_eq!(resp.status, 200, "A->B pair request: {}", String::from_utf8_lossy(&resp.body));
+        let request_id = serde_json::from_slice::<serde_json::Value>(&resp.body).unwrap()["request_id"].as_i64().unwrap();
+        let approve_body = json!({ "request_id": request_id }).to_string().into_bytes();
+        let resp = handle_request(
+            &hood_b,
+            &signed_request_with_body(&fb.member, &fb.member_pk, "POST", "/sync/pair/approve", "", now, &approve_body),
+        );
+        assert_eq!(resp.status, 200, "B bootstrap approve A: {}", String::from_utf8_lossy(&resp.body));
+        {
+            let store = hood_b.store.lock().unwrap();
+            assert!(store.node_trust_is_pairing_trusted(&a_pk).unwrap(), "B must now trust A node for hood sync");
+        }
+
+        // Replication A->B lands (clan config, member rows, verified
+        // family rosters, member devices) — the records sync node-auth
+        // admits once pairing trust exists on B.
+        {
+            let src = hood_a.store.lock().unwrap();
+            let dst = hood_b.store.lock().unwrap();
+            let config = src.clan_config_get().expect("clan config on A");
+            dst.clan_config_set(&config).unwrap();
+            for m in src.neighborhood_members_list().unwrap() {
+                dst.neighborhood_member_merge(&m).unwrap();
+            }
+            for roster in src.neighborhood_family_rosters_list().unwrap() {
+                assert!(dst.neighborhood_family_roster_merge_replicated(&roster).unwrap());
+                for member in &roster.member_pubkeys {
+                    dst.replicate_member_devices_from(&src, member, now).unwrap();
+                }
+            }
+        }
+
+        // Replicated (non-seeded) founder FB now acts on B.
+        let clan = handle_request(&hood_b, &signed_request(&fb.member, &fb.member_pk, "GET", "/neighborhood/clan", "", now));
+        assert_eq!(clan.status, 200, "B clan as FB: {}", String::from_utf8_lossy(&clan.body));
+        let poll = handle_request(&hood_b, &signed_request(&fb.member, &fb.member_pk, "GET", "/lobby/presence", "room=game-room", now));
+        assert_eq!(poll.status, 200, "B presence as FB: {}", String::from_utf8_lossy(&poll.body));
+        let env177 = crate::lobby::build_lobby_presence_envelope_with_keys(&fb.member_pk, &fb.device, "game-room", "join", now).unwrap();
+        let submit177 = handle_request(&hood_b, &signed_request_with_body(&fb.member, &fb.member_pk, "POST", "/content/submit", "", now, &env177.encode_to_vec()));
+        assert_eq!(submit177.status, 202, "B 177: {}", String::from_utf8_lossy(&submit177.body));
+        let env178 = crate::lobby::build_lobby_signal_envelope_with_keys(&fb.member_pk, &fb.device, "game-room", fa.device_pk, fa.member_pk, "offer", "sdp", now).unwrap();
+        let submit178 = handle_request(&hood_b, &signed_request_with_body(&fb.member, &fb.member_pk, "POST", "/content/submit", "", now, &env178.encode_to_vec()));
+        assert_eq!(submit178.status, 202, "B 178: {}", String::from_utf8_lossy(&submit178.body));
+        let poll2 = handle_request(&hood_b, &signed_request(&fb.member, &fb.member_pk, "GET", "/lobby/presence", "room=game-room", now));
+        assert_eq!(poll2.status, 200, "B presence-after as FB: {}", String::from_utf8_lossy(&poll2.body));
+        let v: serde_json::Value = serde_json::from_slice(&poll2.body).unwrap();
+        assert_eq!(v["count"], 1, "{v}");
+        assert_eq!(v["members"][0]["member_pubkey"], hex_encode(&fb.member_pk));
+        let signals = handle_request(&hood_b, &signed_request(&fb.member, &fb.member_pk, "GET", "/lobby/signals", "", now));
+        assert_eq!(signals.status, 200, "B signals as FB: {}", String::from_utf8_lossy(&signals.body));
+    }
+
+    #[test]
     fn hood_lobby_signals_delivered_to_roster_member() {
         use prost::Message as _;
         // Roster-only members: no hood users, no hood devices,
@@ -28017,6 +28237,146 @@ mod tests {
 
         let store = state.store.lock().unwrap();
         assert!(!store.node_trust_is_trusted(&new_pk).unwrap());
+    }
+
+    #[test]
+    fn hood_pair_approve_bootstrap_empty_store_local_founder_only() {
+        // (a) On an empty hood store the legitimate bootstrap approver is
+        // box B's own primary founder, resolved through the hood state's
+        // home carry. The carry is registered BEFORE the founder row
+        // exists (fresh-boot order: router built, founder seeded after),
+        // so it must resolve the founder live, not from a boot snapshot.
+        let now = now_epoch();
+        let recovery_pk = SigningKey::from_bytes(&[99u8; 32]).verifying_key().to_bytes();
+        let fb = make_identity(41, 42, "phone", now);
+        let mb = make_identity(43, 44, "phone", now);
+        let fa = make_identity(31, 32, "phone", now);
+        let stranger = make_identity(71, 72, "phone", now);
+        let primary_b = empty_state();
+        let b_node_pk = SigningKey::from_bytes(&[0xB0; 32]).verifying_key().to_bytes();
+        let hood_b = empty_state()
+            .with_neighborhood(true)
+            .with_node_identity("b-box".to_string(), 19447, 20447, Some(b_node_pk))
+            .with_home_carry(Some(primary_b.store.clone()), None);
+        assert!(hood_b.hood_homes.local_household_founders().is_empty());
+        seed_founder(&primary_b, &fb, &recovery_pk, now);
+        {
+            let s = primary_b.store.lock().unwrap();
+            s.user_register_with_role(
+                &mb.member_pk,
+                "Member",
+                crate::store::HouseholdMemberRole::User,
+            )
+            .unwrap();
+        }
+        assert_eq!(
+            hood_b.hood_homes.local_household_founders(),
+            vec![fb.member_pk],
+            "carry registered before founder seeding must resolve live"
+        );
+
+        let peer_node = SigningKey::from_bytes(&[0xA6; 32]);
+        let peer_pk = peer_node.verifying_key().to_bytes();
+        let body = json!({
+            "node_pubkey": hex_encode(&peer_pk),
+            "address": "peer-box",
+            "api_port": 19447,
+            "gossip_port": 20447,
+        })
+        .to_string()
+        .into_bytes();
+        let resp = handle_request(
+            &hood_b,
+            &signed_node_request(&peer_node, "POST", "/sync/pair/request", body),
+        );
+        assert_eq!(resp.status, 200, "pair request: {}", String::from_utf8_lossy(&resp.body));
+        let request_id = serde_json::from_slice::<serde_json::Value>(&resp.body).unwrap()["request_id"]
+            .as_i64()
+            .unwrap();
+        let approve_body = json!({ "request_id": request_id }).to_string().into_bytes();
+
+        // (b) A stranger, and a founder of a different box, both stay
+        // 401 at the shared gate; no trust is granted and the request
+        // stays pending.
+        for who in [&stranger, &fa] {
+            let resp = handle_request(
+                &hood_b,
+                &signed_request_with_body(&who.member, &who.member_pk, "POST", "/sync/pair/approve", "", now, &approve_body),
+            );
+            assert_eq!(resp.status, 401, "stranger approve: {}", String::from_utf8_lossy(&resp.body));
+            assert!(
+                String::from_utf8_lossy(&resp.body).contains("User not registered"),
+                "{}",
+                String::from_utf8_lossy(&resp.body)
+            );
+        }
+        {
+            let store = hood_b.store.lock().unwrap();
+            assert!(!store.node_trust_is_pairing_trusted(&peer_pk).unwrap());
+        }
+        let st = handle_request(
+            &hood_b,
+            &signed_node_request(&peer_node, "GET", "/sync/pair/status", Vec::new()),
+        );
+        assert_eq!(st.status, 200);
+        assert_eq!(serde_json::from_slice::<serde_json::Value>(&st.body).unwrap()["status"], "pending");
+
+        // (a) B's local founder approves pairing on the empty hood store.
+        let resp = handle_request(
+            &hood_b,
+            &signed_request_with_body(&fb.member, &fb.member_pk, "POST", "/sync/pair/approve", "", now, &approve_body),
+        );
+        assert_eq!(resp.status, 200, "bootstrap approve: {}", String::from_utf8_lossy(&resp.body));
+        {
+            let store = hood_b.store.lock().unwrap();
+            assert!(store.node_trust_is_pairing_trusted(&peer_pk).unwrap());
+        }
+        let st = handle_request(
+            &hood_b,
+            &signed_node_request(&peer_node, "GET", "/sync/pair/status", Vec::new()),
+        );
+        assert_eq!(st.status, 200);
+        assert_eq!(serde_json::from_slice::<serde_json::Value>(&st.body).unwrap()["status"], "approved");
+
+        // Boundary: once the hood store holds a clan, the bootstrap is
+        // closed. The same local founder (not a hood member there) is
+        // 401 again; the hood founder's existing path still approves.
+        let hood_c = empty_state().with_neighborhood(true);
+        let found = handle_request(
+            &hood_c,
+            &signed_request_with_body(&fa.member, &fa.member_pk, "POST", "/neighborhood/found", "", now, &multi_hood_found_body(&fa, "Maple Clan", "Founding Household", now)),
+        );
+        assert_eq!(found.status, 200, "found hood_c: {}", String::from_utf8_lossy(&found.body));
+        let hood_c = hood_c.with_home_carry(Some(primary_b.store.clone()), None);
+        let peer2_node = SigningKey::from_bytes(&[0xA7; 32]);
+        let peer2_pk = peer2_node.verifying_key().to_bytes();
+        let body2 = json!({
+            "node_pubkey": hex_encode(&peer2_pk),
+            "address": "peer2-box",
+            "api_port": 19448,
+            "gossip_port": 20448,
+        })
+        .to_string()
+        .into_bytes();
+        let resp = handle_request(
+            &hood_c,
+            &signed_node_request(&peer2_node, "POST", "/sync/pair/request", body2),
+        );
+        assert_eq!(resp.status, 200, "pair request2: {}", String::from_utf8_lossy(&resp.body));
+        let request_id2 = serde_json::from_slice::<serde_json::Value>(&resp.body).unwrap()["request_id"]
+            .as_i64()
+            .unwrap();
+        let approve_body2 = json!({ "request_id": request_id2 }).to_string().into_bytes();
+        let resp = handle_request(
+            &hood_c,
+            &signed_request_with_body(&fb.member, &fb.member_pk, "POST", "/sync/pair/approve", "", now, &approve_body2),
+        );
+        assert_eq!(resp.status, 401, "bootstrap closed on founded hood: {}", String::from_utf8_lossy(&resp.body));
+        let resp = handle_request(
+            &hood_c,
+            &signed_request_with_body(&fa.member, &fa.member_pk, "POST", "/sync/pair/approve", "", now, &approve_body2),
+        );
+        assert_eq!(resp.status, 200, "hood founder approve: {}", String::from_utf8_lossy(&resp.body));
     }
 
     #[test]
