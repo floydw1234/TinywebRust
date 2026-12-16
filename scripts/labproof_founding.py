@@ -17,8 +17,13 @@ Flow proven: founder creates on A; family on B is invited by box
 URL (direct delivery into B's Front Door inbox), sees the pending
 join, declines -> nothing in the clan; re-invited, accepts ->
 bulletin (hood event) on A appears on B; a third household never
-invited gets 401; B withdraws, rejoins, then the neighborhood
-founder removes B -> tombstone replicates and replication stops.
+invited gets 401; B withdraws -> tombstone observed at its owner
+(A, where the withdraw is executed; B retires its hood copy by
+design, so B's members endpoint 404s and is never polled for the
+tombstone row); rejoin-on-B is EXPECTED-FAIL pending William's
+model decision (purge-on-withdraw vs visible withdrawn tombstone);
+then the neighborhood founder removes B -> tombstone at owner (A)
+and replication stops.
 
 Current model (CB-1): primary founder setup only (hood founder
 setup retired Dec 16); found/admit/accept run before pairing.
@@ -28,6 +33,10 @@ explicit bootstrap message (exit 2) instead of seeding any
 workaround; the replication steps after pairing run only when
 pairing approves on both boxes. See
 briefs/BRIEF-labproof-founding-refresh.md.
+
+Withdraw harness (Dec 16): the founding proof script is a harness,
+not a product writer — it observes the tombstone at its owner (A's
+roster/members view). See briefs/BRIEF-withdraw-harness.md.
 """
 import hashlib, json, os, struct, sys, time
 from urllib.parse import urlparse
@@ -50,9 +59,16 @@ A_PORT = int(A.rsplit(":", 1)[1])
 B_PORT = int(B.rsplit(":", 1)[1])
 
 RESULTS = []
+EXPECTED_FAILS = []
 def report(name, ok, detail=""):
     RESULTS.append((name, ok))
     print(f"{'PASS' if ok else 'FAIL'}  {name}  {detail}", flush=True)
+
+def report_expected_fail(name, detail=""):
+    # Named EXPECTED-FAIL: never a pass. Tallied separately and keeps
+    # the overall exit nonzero while it stands (see final tally).
+    EXPECTED_FAILS.append(name)
+    print(f"EXPECTED-FAIL  {name}  {detail}", flush=True)
 
 FA = h.Ident("founding-founder-a")
 FB = h.Ident("founding-household-b")
@@ -101,22 +117,37 @@ def admit_b(at):
                     "admit_signature": sig})
 
 def members(base, ident=FA):
+    # HTTP status is explicit: a non-200 (or a 200 without a members
+    # list) is never presented as an empty roster. Returns
+    # (http_status, rows_or_None, raw_body); rows is None unless a
+    # 200 roster was actually observed. http_status 0 means a 200
+    # response carried no valid roster (malformed), so callers'
+    # `http == 200` checks still fail closed.
     s, v = h.req(ident, "GET", base, "/d/hood/neighborhood/members")
-    return s, (v.get("members", []) if isinstance(v, dict) else [])
+    if not isinstance(v, dict) or not isinstance(v.get("members"), list):
+        return (s if s != 200 else 0), None, v
+    if s != 200:
+        return s, None, v
+    return s, v["members"], v
 
 def member_status(base, founder_pk, ident=FA):
-    _, ms = members(base, ident)
+    # Returns (http_status, member_status_or_None). Callers must check
+    # the HTTP status: (404, None) means "no roster observed", which
+    # differs from (200, None) "row absent from an observed roster".
+    s, ms, _v = members(base, ident)
+    if ms is None:
+        return s, None
     for m in ms:
         if m.get("household_founder_pubkey") == founder_pk:
-            return m.get("status")
-    return None
+            return s, m.get("status")
+    return s, None
 
 def wait_status(base, founder_pk, want, timeout=240):
     deadline = time.time() + timeout
     last = None
     while time.time() < deadline:
         last = member_status(base, founder_pk)
-        if last == want: return True, last
+        if last[0] == 200 and last[1] == want: return True, last
         time.sleep(5)
     return False, last
 
@@ -196,8 +227,8 @@ def main():
         and v.get("cleanup", {}).get("hood_pending_deleted") is True \
         and v.get("cleanup", {}).get("founder_inbox_marked") is True
     report("decline: B declines from inbox (cleanup forwarded)", ok, f"-> {s} {v}")
-    st = member_status(A, FB.member_pk.hex())
-    report("decline: nothing about B persists in the clan on A", st is None, f"members status for B={st}")
+    hs, st = member_status(A, FB.member_pk.hex())
+    report("decline: nothing about B persists in the clan on A", hs == 200 and st is None, f"members HTTP {hs} status for B={st}")
     s, v = h.req(FA, "GET", A, "/frontdoor/inbox")
     out = v.get("outgoing", []) if isinstance(v, dict) else []
     report("decline: founder sent-state shows declined",
@@ -215,8 +246,8 @@ def main():
                  {"invite_id": inv2["invite_id"], "accepted_at": aat, "accept_signature": asig})
     ok = s == 200 and v.get("status") == "accepted" and v.get("member", {}).get("status") == "active"
     report("accept: B buys in from inbox, active on founding hood", ok, f"-> {s} {v}")
-    st = member_status(A, FB.member_pk.hex())
-    report("accept: B active on founding hood (A)", st == "active", f"members status for B on A={st}")
+    hs, st = member_status(A, FB.member_pk.hex())
+    report("accept: B active on founding hood (A)", hs == 200 and st == "active", f"members HTTP {hs} status for B on A={st}")
 
     # Pair hood datasets only after found/admit/accept (current model).
     # On B's still-empty hood store there is no authorized pair-approver
@@ -255,7 +286,10 @@ def main():
     s, v = h.req(GHOST, "GET", A, "/d/hood/users")
     report("isolation: third household never invited gets 401 in hood", s == 401, f"-> {s}")
 
-    # Withdraw (own founder), then rejoin via a third invite.
+    # Withdraw (own founder; executed on A, so A's roster is the tombstone
+    # owner view), then rejoin via a third invite. B retires its hood copy
+    # when the tombstone applies (purge-on-withdraw), so B's members
+    # endpoint 404s afterwards and is never polled for the tombstone row.
     wat = h.now()
     wsig = FB.member.sign(sha(b"TWNBHWITHDR\0" + FA.member_pk + FB.member_pk + le64(wat))).signature.hex()
     s, v = h.jhttp("POST", A, "/d/hood/neighborhood/withdraw",
@@ -263,8 +297,8 @@ def main():
                     "household_founder_pubkey": FB.member_pk.hex(),
                     "removed_at": wat, "signature": wsig})
     report("withdraw: B's founder withdraws B", s == 200 and v.get("status") == "withdrawn", f"-> {s} {v}")
-    ok, last = wait_status(B, FB.member_pk.hex(), "withdrawn")
-    report("withdraw: tombstone replicated to B hood", ok, f"last={last}")
+    ok, last = wait_status(A, FB.member_pk.hex(), "withdrawn")
+    report("withdraw: tombstone at owner (A roster/members view)", ok, f"last=(http, member_status)={last}")
     inv3, _wk3 = make_invite("three", h.now() + 24 * 3600)
     s, v = admit_b(h.now())
     report("rejoin: hood admission pending (third invite)", s == 200 and v.get("status") == "pending", f"-> {s}")
@@ -276,7 +310,15 @@ def main():
                  {"invite_id": inv3["invite_id"], "accepted_at": aat, "accept_signature": asig})
     report("rejoin: B accepts again", s == 200 and v.get("status") == "accepted", f"-> {s} {v}")
     ok, last = wait_status(B, FB.member_pk.hex(), "active")
-    report("rejoin: active again on B hood", ok, f"last={last}")
+    if ok:
+        report("rejoin: active again on B hood", True, f"last=(http, member_status)={last}")
+    else:
+        # Under current purge-on-withdraw semantics B's hood is retired
+        # (members endpoint 404), so this poll is expected to time out.
+        # Named EXPECTED-FAIL pending William's model decision
+        # (purge-on-withdraw vs visible withdrawn tombstone); never a
+        # pass, and no other check is weakened because of it.
+        report_expected_fail("rejoin: active again on B hood (pending model decision: purge-on-withdraw vs visible withdrawn tombstone)", f"last=(http, member_status)={last}")
 
     # Removal by the neighborhood founder stops replication.
     rat = h.now()
@@ -287,12 +329,16 @@ def main():
                     "removed_at": rat, "signature": rsig,
                     "peer_node_pubkey": hb_health.get("node_pubkey")})
     report("remove: neighborhood founder removes B", s == 200 and v.get("status") == "removed", f"-> {s} {v}")
-    ok, last = wait_status(B, FB.member_pk.hex(), "removed")
-    report("remove: tombstone replicated to B, dropped from member list", ok, f"last={last}")
-    s, ms = members(A)
-    active = [m for m in ms if m.get("status") == "active"]
+    # Same owner rule as withdraw: retirement fires on `removed` too,
+    # before B's next GET is served, so B's members endpoint can never
+    # return the removed row. Observe the tombstone at its owner (A);
+    # the replication-stopped bulletin check below still covers B.
+    ok, last = wait_status(A, FB.member_pk.hex(), "removed")
+    report("remove: tombstone at owner (A roster/members view)", ok, f"last=(http, member_status)={last}")
+    hs, ms, _v = members(A)
+    active = [m for m in ms if m.get("status") == "active"] if hs == 200 else []
     report("remove: A member list has only the founding household active",
-           len(active) == 1 and active[0].get("household_founder_pubkey") == HOUSEHOLD_ID, f"-> {ms}")
+           hs == 200 and len(active) == 1 and active[0].get("household_founder_pubkey") == HOUSEHOLD_ID, f"members HTTP {hs} -> {ms}")
     s, v = h.create_event(A, "/d/hood", FA, "founding-after-remove", "founding-ar")
     report("remove: new bulletin post on A", s in (200, 202), f"-> {s}")
     time.sleep(90)
@@ -302,7 +348,9 @@ def main():
 
     failed = [n for n, ok in RESULTS if not ok]
     print(f"FOUNDING LIVE: {len(RESULTS) - len(failed)}/{len(RESULTS)} passed")
-    return 1 if failed else 0
+    if EXPECTED_FAILS:
+        print(f"FOUNDING LIVE: {len(EXPECTED_FAILS)} EXPECTED-FAIL pending model decision (purge-on-withdraw vs visible withdrawn tombstone): {EXPECTED_FAILS}")
+    return 1 if (failed or EXPECTED_FAILS) else 0
 
 if __name__ == "__main__":
     raise SystemExit(main())
