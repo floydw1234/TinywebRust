@@ -1,0 +1,5 @@
+# Brief: Watch slice 3 foundation - playback rate on TvState (server + bench only)
+watch-slice3 next (backlog): "Needs a rate field on TvState (server + all clients, same route/shape everywhere)." This slice does SERVER + BENCH only; phone clients follow in later slices mirroring this shape.
+Task: add a playback-rate field to the TV state with the same route/shape the existing TV state uses, default 1.0, validated range (e.g. 0.25-4.0, reject out-of-range plainly), persisted with the TV session, and reflected in the bench TV controls. Keep every existing TV field and behavior unchanged.
+ROUTES: copy the TV rows you touch from rust/src/api.rs route() (types 169/170/171 and the TV HTTP routes) into the report and verify the new field field-by-field against the parser/proto definitions in this repo before coding.
+Run cargo test --lib foreground plus bench tests. No live node deploys. Commit on wt-watchslice3. Report to ~/worker-logs/watchslice3-server-report.md and write /tmp/watchslice3-server.done only when verified complete.
