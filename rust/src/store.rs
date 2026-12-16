@@ -121,15 +121,16 @@ fn now_epoch() -> u64 {
 
 /// Lowercase hex encoding of a 32-byte pubkey (`hex_encode_pubkey`
 /// in `permissions.c`; users are keyed by hex text in the DB).
+/// Byte-wise via [`hex_text_to_bytes`]: never slice a `&str` at byte
+/// offsets (that panics on non-ASCII peer input, e.g. a crafted
+/// clan-config founder), and never `from_str_radix` a pair (that
+/// accepts a leading `+`). Any malformed input is `None`.
 fn hex_text_to_pubkey(hex: &str) -> Option<[u8; PUBKEY_SIZE]> {
     if hex.len() != PUBKEY_SIZE * 2 {
         return None;
     }
-    let mut out = [0u8; PUBKEY_SIZE];
-    for (i, byte) in out.iter_mut().enumerate() {
-        *byte = u8::from_str_radix(&hex[i * 2..i * 2 + 2], 16).ok()?;
-    }
-    Some(out)
+    let bytes = hex_text_to_bytes(hex)?;
+    <[u8; PUBKEY_SIZE]>::try_from(bytes.as_slice()).ok()
 }
 
 /// Strict hex decoding to bytes (odd length or a non-hex digit
@@ -12985,6 +12986,80 @@ mod tests {
         let store = Store::open_in_memory().expect("open in-memory");
         store.init_schema().expect("init schema");
         store
+    }
+
+    #[test]
+    fn clan_config_parse_rejects_malformed_founder_hex_without_panicking() {
+        // B3: `neighborhood_founder_pubkey` arrives from a paired
+        // peer's signed roster snapshot (`ClanConfig::from_json_value`
+        // in sync), so a crafted value must fail closed to `None`,
+        // never panic the sync round and never be accepted under a
+        // looser rule than the byte-wise decoders it replaced.
+        let clan_with_founder = |founder: &str| {
+            serde_json::json!({
+                "neighborhood_name": "Maple Clan",
+                "neighborhood_founder_pubkey": founder,
+                "household_id": "household-1",
+                "founding_household_name": "Founding Household",
+                "founded_at": 1_700_000_000u64,
+                "signature": ""
+            })
+        };
+        // Valid lowercase and uppercase hex still parse.
+        assert_eq!(
+            ClanConfig::from_json_value(&clan_with_founder(&"ab".repeat(32))),
+            Some(ClanConfig {
+                neighborhood_name: "Maple Clan".to_string(),
+                neighborhood_founder_pubkey: [0xab; PUBKEY_SIZE],
+                household_id: "household-1".to_string(),
+                founding_household_name: "Founding Household".to_string(),
+                founded_at: 1_700_000_000,
+                signature: Vec::new(),
+            })
+        );
+        assert_eq!(
+            ClanConfig::from_json_value(&clan_with_founder(&"AB".repeat(32)))
+                .map(|c| c.neighborhood_founder_pubkey),
+            Some([0xab; PUBKEY_SIZE])
+        );
+        // 64-byte non-ASCII founder strings (€ is 3 bytes): the old
+        // string-slicing decoder panicked on these char boundaries.
+        for founder in [
+            format!("€{}", "a".repeat(61)),
+            format!("{}€", "a".repeat(61)),
+            format!("{}€{}", "a".repeat(30), "b".repeat(31)),
+        ] {
+            assert_eq!(
+                founder.len(),
+                PUBKEY_SIZE * 2,
+                "fixture must be 64 bytes: {founder:?}"
+            );
+            assert_eq!(
+                hex_text_to_pubkey(&founder),
+                None,
+                "helper must not panic/accept: {founder:?}"
+            );
+            assert_eq!(
+                ClanConfig::from_json_value(&clan_with_founder(&founder)),
+                None,
+                "clan parse must fail closed: {founder:?}"
+            );
+        }
+        // `+f` pairs: `u8::from_str_radix` accepts a leading `+`;
+        // strict hex decoding must reject them.
+        let plus = "+f".repeat(32);
+        assert_eq!(hex_text_to_pubkey(&plus), None);
+        assert_eq!(ClanConfig::from_json_value(&clan_with_founder(&plus)), None);
+        // Other malformed shapes fail closed at the same owner.
+        for founder in ["".to_string(), "ab".repeat(31), "ab".repeat(33), "zz".repeat(32)] {
+            assert_eq!(hex_text_to_pubkey(&founder), None, "{founder:?}");
+            assert_eq!(
+                ClanConfig::from_json_value(&clan_with_founder(&founder)),
+                None,
+                "{founder:?}"
+            );
+        }
+        assert_eq!(hex_text_to_pubkey(&"ab".repeat(32)), Some([0xab; PUBKEY_SIZE]));
     }
 
     fn make_message(sender: &[u8; 32], recipient: &[u8; 32], timestamp: u64) -> Message {
