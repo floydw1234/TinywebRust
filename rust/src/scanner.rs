@@ -884,12 +884,16 @@ fn verify_flag_envelope_inner(envelope: &Envelope) -> Result<FlagRecord> {
 // Box scanner (gates, open, score, flag)
 // ---------------------------------------------------------------------------
 
-/// The box's auto-scanner: the node signing key (flag creation),
-/// the box reader keypair (the key session shares are wrapped
-/// to), and the text classifier. Construct once at startup; the
-/// classifier in use is reported by [`BoxScanner::classifier_name`].
+/// One dataset's auto-scanner: the box node signing key (flag
+/// creation, box identity cloned per dataset), this dataset's own
+/// reader keypair (the key session shares for this dataset are
+/// wrapped to — dataset identity, never shared across datasets),
+/// and the text classifier. The classifier is a box compute
+/// resource shared as an `Arc` (one ONNX session per box); sharing
+/// it moves no key material. The classifier in use is reported by
+/// [`BoxScanner::classifier_name`].
 pub struct BoxScanner {
-    classifier: Box<dyn TextClassifier>,
+    classifier: std::sync::Arc<dyn TextClassifier>,
     node_signing: SigningKey,
     node_pubkey: [u8; PUBKEY_SIZE],
     reader_pubkey: [u8; PUBKEY_SIZE],
@@ -908,6 +912,17 @@ impl BoxScanner {
         node_signing: SigningKey,
         reader: Keystore,
         classifier: Box<dyn TextClassifier>,
+    ) -> Result<Self> {
+        Self::with_shared_classifier(node_signing, reader, std::sync::Arc::from(classifier))
+    }
+
+    /// A scanner over a shared classifier instance: the classifier
+    /// (box compute) is shared across datasets, the reader
+    /// keystore (dataset identity) is this scanner's own.
+    pub fn with_shared_classifier(
+        node_signing: SigningKey,
+        reader: Keystore,
+        classifier: std::sync::Arc<dyn TextClassifier>,
     ) -> Result<Self> {
         let reader_pubkey = reader.get_public_key()?;
         Ok(BoxScanner {
