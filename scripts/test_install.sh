@@ -19,6 +19,10 @@
 # neither curl nor wget, and verify_health needs one of them. With
 # neither, the installer must refuse BEFORE doing any work, naming
 # curl and the apt-get fix; with wget only it must use wget.
+#
+# Case H covers gap G7 (phase-2 audit): .node-environ must not
+# contain TINYWEB_HOUSEHOLD_NAME / TINYWEB_FOUNDER_NAME, which
+# nothing in the repo reads.
 
 set -uo pipefail
 
@@ -252,6 +256,25 @@ if command -v curl >/dev/null 2>&1; then
 else
     echo "skip - case G: no curl on the test host" >&2
 fi
+
+# ---------------------------------------------------------------------------
+# Case H: G7 — .node-environ carries no dead vars. Run the real
+# installer WITH --household/--founder set: the environ file must
+# still carry the live vars but neither TINYWEB_HOUSEHOLD_NAME nor
+# TINYWEB_FOUNDER_NAME (nothing in the repo reads them; the founder
+# name reaches the node via bootstrap-founder --name).
+# ---------------------------------------------------------------------------
+OUT_H="$TMP/out-h.txt"
+run_nobinutils --binary "$TEST_ELF" --prefix "$TMP/box-h" \
+    --household "The Example Family" --founder "Example Founder" \
+    --skip-founder --no-start >"$OUT_H" 2>&1
+RC_H=$?
+[ "$RC_H" -eq 0 ] && ok "G7 install with names exits 0" || bad "G7 install with names exits 0 (got $RC_H)"
+check "G7 .node-environ is written" test -f "$TMP/box-h/.node-environ"
+check "G7 environ keeps TINYWEB_API_PORT" grep -q '^TINYWEB_API_PORT=' "$TMP/box-h/.node-environ"
+check "G7 environ keeps TINYWEB_GOSSIP_PORT" grep -q '^TINYWEB_GOSSIP_PORT=' "$TMP/box-h/.node-environ"
+check "G7 environ has no TINYWEB_HOUSEHOLD_NAME" bash -c "! grep -q 'TINYWEB_HOUSEHOLD_NAME' '$TMP/box-h/.node-environ'"
+check "G7 environ has no TINYWEB_FOUNDER_NAME" bash -c "! grep -q 'TINYWEB_FOUNDER_NAME' '$TMP/box-h/.node-environ'"
 
 # ---------------------------------------------------------------------------
 # Cases H-J: G6 defs-above-needs (needs, not definitions).
