@@ -2418,7 +2418,7 @@ impl DatasetRouter {
         neighborhood_name: &str,
     ) -> Option<bool> {
         let store = state.store.lock().unwrap();
-        clan_config_get(&store).map(|config| {
+        store.clan_config_get().map(|config| {
             config.neighborhood_founder_pubkey == *founder
                 && config.neighborhood_name == neighborhood_name
         })
@@ -2689,7 +2689,7 @@ impl DatasetRouter {
                 continue;
             }
             let store = state.store.lock().unwrap();
-            if let Some(config) = clan_config_get(&store) {
+            if let Some(config) = store.clan_config_get() {
                 if config.neighborhood_founder_pubkey == *founder
                     && config.neighborhood_name == neighborhood_name
                     && config.household_id == household_id
@@ -2868,7 +2868,7 @@ impl DatasetRouter {
             &signature,
         ) {
             let store = state.store.lock().unwrap();
-            let config = clan_config_get(&store);
+            let config = store.clan_config_get();
             return match store.neighborhood_member_get(requester) {
                 Ok(Some(row)) => Response::json(
                     200,
@@ -2892,7 +2892,7 @@ impl DatasetRouter {
                 Some(hood) => {
                     let unfounded = {
                         let store = hood.store.lock().unwrap();
-                        clan_config_get(&store).is_none()
+                        store.clan_config_get().is_none()
                     };
                     if unfounded {
                         (crate::STRUCTURAL_HOOD_DATASET.to_string(), hood, false)
@@ -2905,7 +2905,7 @@ impl DatasetRouter {
                         if let Some(existing) = self.dataset_state(&name) {
                             let has_clan = {
                                 let store = existing.store.lock().unwrap();
-                                clan_config_get(&store).is_some()
+                                store.clan_config_get().is_some()
                             };
                             if has_clan {
                                 return Response::json_error(
@@ -2944,7 +2944,7 @@ impl DatasetRouter {
         let founded_member = {
             let store = state.store.lock().unwrap();
             let result = (|| -> Result<crate::store::NeighborhoodMember, Response> {
-                if clan_config_get(&store).is_some() {
+                if store.clan_config_get().is_some() {
                     return Err(Response::json_error(409, "Neighborhood is already founded"));
                 }
                 store
@@ -9907,30 +9907,6 @@ fn clan_config_json(c: &crate::store::ClanConfig) -> serde_json::Value {
     })
 }
 
-/// Parse the stored clan-config JSON (`None` when unfounded).
-fn clan_config_get(store: &crate::store::Store) -> Option<crate::store::ClanConfig> {
-    let raw = store.clan_config_raw_get().ok().flatten()?;
-    let v: serde_json::Value = serde_json::from_str(&raw).ok()?;
-    Some(crate::store::ClanConfig {
-        neighborhood_name: v.get("neighborhood_name")?.as_str()?.to_string(),
-        neighborhood_founder_pubkey: v
-            .get("neighborhood_founder_pubkey")
-            .and_then(|x| x.as_str())
-            .and_then(hex_decode_32)?,
-        household_id: v.get("household_id")?.as_str()?.to_string(),
-        founding_household_name: v
-            .get("founding_household_name")
-            .and_then(|x| x.as_str())
-            .unwrap_or("")
-            .to_string(),
-        founded_at: v.get("founded_at")?.as_u64()?,
-        signature: v
-            .get("signature")
-            .and_then(|x| x.as_str())
-            .and_then(hex_decode)?,
-    })
-}
-
 fn founding_invite_json(invite: &crate::store::FoundingInvite) -> serde_json::Value {
     json!({
         "invite_id": invite.invite_id,
@@ -10481,7 +10457,7 @@ fn handle_neighborhood_found(state: &ApiState, request: &Request) -> Response {
         signature,
     };
     let store = state.store.lock().unwrap();
-    if let Some(existing) = clan_config_get(&store) {
+    if let Some(existing) = store.clan_config_get() {
         if existing.neighborhood_founder_pubkey == requester
             && existing.neighborhood_name == neighborhood_name
         {
@@ -10592,7 +10568,7 @@ fn handle_neighborhood_clan(state: &ApiState, request: &Request) -> Response {
         return r;
     }
     let store = state.store.lock().unwrap();
-    let clan = clan_config_get(&store);
+    let clan = store.clan_config_get();
     match store.neighborhood_members_list() {
         Ok(rows) => {
             let members: Vec<serde_json::Value> =
@@ -18989,6 +18965,50 @@ mod tests {
     }
 
     #[test]
+    fn hood_partial_clan_blob_is_unfounded_in_parse_and_resolver() {
+        use ed25519_dalek::Signer as _;
+        let now = now_epoch();
+        let (router_a, _router_b, fa, _ma, hb, _mb, hood_a, _hood_b) = purge_found_and_join(now);
+        // A partial blob naming the WRONG founder: founder field
+        // present, every other required field missing. The one
+        // Store parse rejects it (handlers see unfounded) and the
+        // founder resolver falls through to active member rows —
+        // it must NOT scrape the partial founder (CB-8/B2).
+        let partial =
+            json!({"neighborhood_founder_pubkey": hex_encode(&hb.member_pk)}).to_string();
+        {
+            let s = hood_a.lock().unwrap();
+            s.clan_config_raw_set(&partial, &fa.member_pk, now).unwrap();
+            assert!(s.clan_config_get().is_none(), "partial blob must not parse as a ClanConfig");
+            assert_eq!(s.hood_neighborhood_founder_pubkey(), Some(fa.member_pk));
+        }
+        // Handlers agree: the clan read is unfounded.
+        let resp = multi_hood_clan(&router_a, "hood", &fa);
+        assert_eq!(resp.status, 200, "clan: {}", String::from_utf8_lossy(&resp.body));
+        let v: serde_json::Value = serde_json::from_slice(&resp.body).unwrap();
+        assert!(v["clan_config"].is_null(), "clan_config must be null for partial blob: {v}");
+        // The founder gate follows the resolver, not the scrape:
+        // fa (member rows) may remove hb; the partial blob's
+        // named founder hb may not.
+        let at = now + 60;
+        let bad_sig = hb
+            .member
+            .sign(&crate::identity::neighborhood_remove_digest(&hb.member_pk, &hb.member_pk, at))
+            .to_bytes();
+        let mut req = bare_request("POST", "/neighborhood/remove");
+        req.body = json!({"neighborhood_founder_pubkey": hex_encode(&hb.member_pk), "household_founder_pubkey": hex_encode(&hb.member_pk), "removed_at": at, "signature": hex_encode(&bad_sig)}).to_string().into_bytes();
+        assert_eq!(router_a.handle(&prefixed(req, "/d/hood")).status, 403);
+        let sig = fa
+            .member
+            .sign(&crate::identity::neighborhood_remove_digest(&fa.member_pk, &hb.member_pk, at))
+            .to_bytes();
+        let mut req = bare_request("POST", "/neighborhood/remove");
+        req.body = json!({"neighborhood_founder_pubkey": hex_encode(&fa.member_pk), "household_founder_pubkey": hex_encode(&hb.member_pk), "removed_at": at, "signature": hex_encode(&sig)}).to_string().into_bytes();
+        let resp = router_a.handle(&prefixed(req, "/d/hood"));
+        assert_eq!(resp.status, 200, "remove over partial blob: {}", String::from_utf8_lossy(&resp.body));
+    }
+
+    #[test]
     fn hood_purge_retire_moves_files_aside_recoverably() {
         let now = now_epoch();
         let base = std::env::temp_dir().join(format!("tinyweb-hoodpurge-{}-{}", std::process::id(), now));
@@ -20414,7 +20434,7 @@ mod tests {
         assert_eq!(router.dataset_names(), names_before);
         let held = router.dataset_state(&derived).unwrap();
         let store = held.store.lock().unwrap();
-        assert_eq!(clan_config_get(&store).unwrap().neighborhood_name, "Other Clan");
+        assert_eq!(store.clan_config_get().unwrap().neighborhood_name, "Other Clan");
         drop(store);
         // Joining the SAME neighborhood twice stays idempotent.
         let body = multi_hood_join_body("Birch Clan", "hood-111aaa222bbb", &hb, &household_id);
@@ -20458,7 +20478,7 @@ mod tests {
         assert_eq!(renewed["clan_config"]["founded_at"], now + 999);
         let held = router.dataset_state(&first).unwrap();
         let store = held.store.lock().unwrap();
-        assert_eq!(clan_config_get(&store).unwrap().founded_at, now + 100, "first founding stays untouched");
+        assert_eq!(store.clan_config_get().unwrap().founded_at, now + 100, "first founding stays untouched");
     }
 
     #[test]
@@ -20480,7 +20500,7 @@ mod tests {
         {
             let hood = router.dataset_state("hood").unwrap();
             let store = hood.store.lock().unwrap();
-            assert!(clan_config_get(&store).is_none(), "failed founding must leave no clan behind");
+            assert!(store.clan_config_get().is_none(), "failed founding must leave no clan behind");
         }
         // Repair and retry the same founding: it now succeeds whole.
         {
@@ -20503,7 +20523,7 @@ mod tests {
         assert_eq!(router.dataset_names(), names_before);
         let held = router.dataset_state(&derived).unwrap();
         let store = held.store.lock().unwrap();
-        assert_eq!(clan_config_get(&store).unwrap().neighborhood_name, "Other Clan");
+        assert_eq!(store.clan_config_get().unwrap().neighborhood_name, "Other Clan");
     }
 
     fn router_datasets_listing_null_founder_and_light_posture() {

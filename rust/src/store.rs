@@ -132,6 +132,23 @@ fn hex_text_to_pubkey(hex: &str) -> Option<[u8; PUBKEY_SIZE]> {
     Some(out)
 }
 
+/// Strict hex decoding to bytes (odd length or a non-hex digit
+/// is an error) — the variable-length companion of
+/// [`hex_text_to_pubkey`], for hex-encoded signature fields.
+fn hex_text_to_bytes(hex: &str) -> Option<Vec<u8>> {
+    let bytes = hex.as_bytes();
+    if bytes.len() % 2 != 0 {
+        return None;
+    }
+    let mut out = Vec::with_capacity(bytes.len() / 2);
+    for pair in bytes.chunks_exact(2) {
+        let hi = char::from(pair[0]).to_digit(16)?;
+        let lo = char::from(pair[1]).to_digit(16)?;
+        out.push((hi * 16 + lo) as u8);
+    }
+    Some(out)
+}
+
 fn hex_encode_pubkey(pubkey: &[u8; PUBKEY_SIZE]) -> String {
     let mut out = String::with_capacity(64);
     for b in pubkey {
@@ -1494,6 +1511,44 @@ pub struct ClanConfig {
     /// Neighborhood founder member signature over
     /// `identity::clan_founding_digest` (hex at the JSON layer).
     pub signature: Vec<u8>,
+}
+
+impl ClanConfig {
+    /// THE clan-config JSON parse — the only one, owned by Store.
+    /// The stored blob ([`Store::clan_config_get`]), the sync wire
+    /// value, and neighborhood-founder resolution all read through
+    /// here, so a blob is a full valid `ClanConfig` everywhere or
+    /// nowhere: there is no founder-only scrape that can diverge
+    /// from the handlers' read. Required fields:
+    /// `neighborhood_name`, `neighborhood_founder_pubkey`
+    /// (32-byte hex), `household_id`, `founded_at`, and `signature`
+    /// (hex); `founding_household_name` defaults to empty.
+    pub fn from_json_value(v: &serde_json::Value) -> Option<ClanConfig> {
+        Some(ClanConfig {
+            neighborhood_name: v.get("neighborhood_name")?.as_str()?.to_string(),
+            neighborhood_founder_pubkey: v
+                .get("neighborhood_founder_pubkey")
+                .and_then(|x| x.as_str())
+                .and_then(hex_text_to_pubkey)?,
+            household_id: v.get("household_id")?.as_str()?.to_string(),
+            founding_household_name: v
+                .get("founding_household_name")
+                .and_then(|x| x.as_str())
+                .unwrap_or("")
+                .to_string(),
+            founded_at: v.get("founded_at")?.as_u64()?,
+            signature: v
+                .get("signature")
+                .and_then(|x| x.as_str())
+                .and_then(hex_text_to_bytes)?,
+        })
+    }
+
+    /// [`Self::from_json_value`] over a raw JSON string.
+    pub fn from_json_str(raw: &str) -> Option<ClanConfig> {
+        let v: serde_json::Value = serde_json::from_str(raw).ok()?;
+        Self::from_json_value(&v)
+    }
 }
 
 /// One durable Front Door founding invitation (founding flow):
@@ -4618,25 +4673,17 @@ impl Store {
     }
 
     /// The neighborhood (clan) founder member key for this hood
-    /// dataset: `clan_config` when present, else the shared
+    /// dataset: the founder of [`Self::clan_config_get`] when the
+    /// stored blob parses as a full `ClanConfig` (the single
+    /// Store-owned parse — a partial blob is unfounded here
+    /// exactly as it is for the handlers), else the shared
     /// `neighborhood_founder_pubkey` on `active` member rows
     /// (replication stage before clan lands), else a legacy
     /// founder row in the hood `users` table (`/setup/founder`
     /// test bootstrap only).
     pub fn hood_neighborhood_founder_pubkey(&self) -> Option<[u8; PUBKEY_SIZE]> {
-        if let Some(raw) = self.clan_config_raw_get().ok().flatten() {
-            if let Some(hex) = serde_json::from_str::<serde_json::Value>(&raw)
-                .ok()
-                .and_then(|v| {
-                    v.get("neighborhood_founder_pubkey")
-                        .and_then(|x| x.as_str())
-                        .map(|s| s.to_string())
-                })
-            {
-                if let Some(pk) = hex_text_to_pubkey(&hex) {
-                    return Some(pk);
-                }
-            }
+        if let Some(config) = self.clan_config_get() {
+            return Some(config.neighborhood_founder_pubkey);
         }
         if let Ok(members) = self.neighborhood_members_list() {
             let mut neighborhood_founder: Option<[u8; PUBKEY_SIZE]> = None;
@@ -5071,6 +5118,16 @@ impl Store {
             Some(row) => Ok(Some(row.get(0)?)),
             None => Ok(None),
         }
+    }
+
+    /// Parsed clan config via the single Store-owned parse
+    /// ([`ClanConfig::from_json_value`]), or `None` when this
+    /// dataset is unfounded or the stored blob is not a full
+    /// valid `ClanConfig`. Handlers and founder resolution read
+    /// only through here — no second clan parse exists.
+    pub fn clan_config_get(&self) -> Option<ClanConfig> {
+        let raw = self.clan_config_raw_get().ok().flatten()?;
+        ClanConfig::from_json_str(&raw)
     }
 
     pub fn clan_config_raw_set(
