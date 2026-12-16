@@ -83,6 +83,9 @@ pub enum Error {
     /// Local member row has a status that is neither live nor
     /// tombstoned, so the removal gate cannot end it.
     NeighborhoodHouseholdNotLive,
+    /// Founder setup called on a household that already has
+    /// members; founding runs exactly once, on an empty household.
+    FounderHouseholdNotEmpty { count: u64 },
 }
 
 impl fmt::Display for Error {
@@ -104,6 +107,9 @@ impl fmt::Display for Error {
             }
             Error::NeighborhoodHouseholdNotLive => {
                 write!(f, "household membership is not live")
+            }
+            Error::FounderHouseholdNotEmpty { count } => {
+                write!(f, "household already has {count} member(s)")
             }
         }
     }
@@ -478,6 +484,16 @@ pub struct RosterUserRow {
     pub removed_at: Option<u64>,
     /// Member who removed this member, when removed.
     pub removed_by: Option<[u8; PUBKEY_SIZE]>,
+}
+
+/// One active member row for directory listings
+/// (`GET /users`, `GET /household/devices`): pubkey decoded
+/// from its stored hex text, display name, and optional age.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ActiveUserRow {
+    pub pubkey: [u8; PUBKEY_SIZE],
+    pub username: String,
+    pub age: Option<i64>,
 }
 
 /// Removal record for one member (`users.removed_at/removed_by`).
@@ -2278,9 +2294,12 @@ impl Store {
         }
     }
 
-    /// Borrow the raw connection (`db_get_handle`). Mainly so callers
-    /// (and tests) can seed/query tables this module only reads,
-    /// such as `users`/`roles` for the permission checks.
+    /// Borrow the raw connection (`db_get_handle`) — test
+    /// fixtures only, so they can seed/query tables this module
+    /// only reads, such as `users`/`roles` for the permission
+    /// checks. Production code goes through Store methods,
+    /// which own all SQL.
+    #[cfg(test)]
     pub fn connection(&self) -> &Connection {
         &self.conn
     }
@@ -5429,6 +5448,50 @@ impl Store {
         Ok(())
     }
 
+    /// Undo a partial founding in this neighborhood dataset:
+    /// delete the clan config and `founder`'s member and
+    /// family-roster rows, leaving the dataset unfounded
+    /// again. The single writer for unfound rollback — a
+    /// failed founding must not leave a half-founded dataset
+    /// behind. Each delete is an independent compensation:
+    /// every one is attempted even when an earlier one fails
+    /// (the failure that aborted founding may itself be a
+    /// broken table, and abandoning the remaining undo would
+    /// keep the half-founded artifact that did write), and
+    /// the first error is surfaced to the caller — never
+    /// discarded.
+    pub fn neighborhood_rollback_unfounded(
+        &self,
+        founder: &[u8; PUBKEY_SIZE],
+    ) -> Result<()> {
+        let mut failure: Option<Error> = None;
+        macro_rules! attempt {
+            ($result:expr) => {
+                if let Err(e) = $result {
+                    if failure.is_none() {
+                        failure = Some(e.into());
+                    }
+                }
+            };
+        }
+        attempt!(self.household_config_init());
+        attempt!(self.neighborhood_members_init());
+        attempt!(self.neighborhood_family_rosters_init());
+        attempt!(self.clan_config_clear());
+        attempt!(self.conn.execute(
+            "DELETE FROM neighborhood_members WHERE household_founder_pubkey = ?1",
+            params![&founder[..]],
+        ));
+        attempt!(self.conn.execute(
+            "DELETE FROM neighborhood_family_rosters WHERE household_founder_pubkey = ?1",
+            params![&founder[..]],
+        ));
+        match failure {
+            None => Ok(()),
+            Some(e) => Err(e),
+        }
+    }
+
     pub fn frontdoor_invites_init(&self) -> Result<()> {
         self.conn.execute_batch(CREATE_FRONTDOOR_INVITES)?;
         Ok(())
@@ -5561,6 +5624,35 @@ impl Store {
                 membership_kind: MembershipKind::from_db(&kind_text).unwrap_or_default(),
                 removed_at: removed_at.map(|v| v as u64),
                 removed_by: removed_by_hex.as_deref().and_then(hex_text_to_pubkey),
+            })
+        })?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r?);
+        }
+        Ok(out)
+    }
+
+    /// Active users ordered by username, for directory
+    /// listings. `include_helpers=false` gives the resident
+    /// list (`GET /users`: helpers excluded);
+    /// `include_helpers=true` gives the whole household
+    /// directory (`GET /household/devices`). One listing, one
+    /// SQL statement — the flag is the only difference between
+    /// the two routes.
+    pub fn active_users_list(&self, include_helpers: bool) -> Result<Vec<ActiveUserRow>> {
+        self.users_member_role_init()?;
+        let mut stmt = self.conn.prepare(
+            "SELECT pubkey, username, age FROM users WHERE is_active = 1 AND (?1 = 1 OR COALESCE(membership_kind, 'resident') != 'helper') ORDER BY username",
+        )?;
+        let rows = stmt.query_map(params![include_helpers as i64], |row| {
+            let hex: String = row.get(0)?;
+            let pubkey = hex_text_to_pubkey(&hex)
+                .ok_or_else(|| rusqlite::Error::InvalidQuery)?;
+            Ok(ActiveUserRow {
+                pubkey,
+                username: row.get(1)?,
+                age: row.get(2)?,
             })
         })?;
         let mut out = Vec::new();
@@ -6779,11 +6871,20 @@ impl Store {
         Ok(out)
     }
 
+    /// The household founder's member pubkey: the first
+    /// founder-role row by pubkey. Founder means the derived
+    /// role (see `roster_users_list`): stored role `'founder'`
+    /// and not fledgling — a fledgling row's derived role is
+    /// `Fledgling` whatever its stored role text. The
+    /// roster-merge writers enforce a single founder, so
+    /// "first" only decides corrupt multi-founder stores
+    /// deterministically. This is the one home-founder
+    /// derivation; handlers must not re-derive it by listing.
     pub fn member_role_founders_pubkey(&self) -> Result<Option<[u8; PUBKEY_SIZE]>> {
-        self.users_member_role_init()?;
-        let mut stmt = self
-            .conn
-            .prepare("SELECT pubkey FROM users WHERE role = 'founder' LIMIT 1")?;
+        self.users_fledgling_columns_init()?;
+        let mut stmt = self.conn.prepare(
+            "SELECT pubkey FROM users WHERE role = 'founder' AND is_fledgling = 0 ORDER BY pubkey ASC LIMIT 1",
+        )?;
         let mut rows = stmt.query([])?;
         match rows.next()? {
             Some(row) => {
@@ -6792,6 +6893,21 @@ impl Store {
             }
             None => Ok(None),
         }
+    }
+
+    /// Whether `member_pubkey`'s derived role is founder
+    /// (see [`Self::member_role_founders_pubkey`]).
+    pub fn member_role_is_founder(
+        &self,
+        member_pubkey: &[u8; PUBKEY_SIZE],
+    ) -> Result<bool> {
+        self.users_fledgling_columns_init()?;
+        let hex = hex_encode_pubkey(member_pubkey);
+        let mut stmt = self.conn.prepare(
+            "SELECT 1 FROM users WHERE pubkey = ? AND role = 'founder' AND is_fledgling = 0 LIMIT 1",
+        )?;
+        let mut rows = stmt.query(params![hex])?;
+        Ok(rows.next()?.is_some())
     }
 
     /// Whether `member_pubkey` is a fledgling (limited) member.
@@ -7484,6 +7600,11 @@ impl Store {
             ));
         }
         let role = enroll_role.role;
+        if role == HouseholdMemberRole::Founder {
+            return Err(invalid(
+                "founder cannot be created by enrollment completion; Store::founder_setup is the only founder writer",
+            ));
+        }
         let sponsor = enroll_role.fledgling_sponsor_member_pubkey;
         let is_fledgling = role == HouseholdMemberRole::Fledgling;
         if is_fledgling && enroll_role.membership_kind.is_helper() {
@@ -7597,18 +7718,14 @@ impl Store {
         Ok(PairingCompleteOutcome::Completed)
     }
 
-    /// Write an enrollment audit record outside a pairing
-    /// completion — the founding bootstrap's path (its
-    /// enrollments have no pairing and no approver). Returns
-    /// the new row id.
-    pub fn enrollment_insert(&self, record: &EnrollmentRecord) -> Result<i64> {
-        self.enrollments_init()?;
-        insert_enrollment_row(&self.conn, record)
-    }
-
-    /// Atomic founder setup for `POST /setup/founder`: user, device,
-    /// optional recovery approver, and enrollment audit row commit together.
-    pub fn founder_setup_from_request(
+    /// The single founding writer, shared by `POST /setup/founder`
+    /// and the `bootstrap-founder` CLI: founder user, first device,
+    /// optional recovery approver, and the `founder` enrollment audit
+    /// row commit together — and only on an empty household (checked
+    /// inside the transaction). Enrollment completion
+    /// (`pairing_complete_*`) refuses the Founder role outright, so no
+    /// other path can write these records.
+    pub fn founder_setup(
         &self,
         member_pubkey: &[u8; PUBKEY_SIZE],
         display_name: &str,
@@ -7618,11 +7735,24 @@ impl Store {
         recovery_pubkey: Option<&[u8; PUBKEY_SIZE]>,
         now: u64,
     ) -> Result<()> {
+        if cert.member_pubkey != member_pubkey[..] {
+            return Err(invalid(
+                "device certificate names a different member than the founder",
+            ));
+        }
+        crate::identity::verify_device_certificate(cert, now)
+            .map_err(|e| invalid(&format!("device certificate rejected: {e}")))?;
         self.users_member_role_init()?;
         self.devices_init()?;
         self.recovery_approvers_init()?;
         self.enrollments_init()?;
         let tx = self.conn.unchecked_transaction()?;
+        let existing: i64 = tx.query_row("SELECT COUNT(*) FROM users", [], |row| row.get(0))?;
+        if existing > 0 {
+            return Err(Error::FounderHouseholdNotEmpty {
+                count: existing as u64,
+            });
+        }
         tx.execute(
             "INSERT INTO users (pubkey, username, is_active, role) VALUES (?, ?, 1, ?)",
             params![
@@ -10299,6 +10429,19 @@ impl Store {
         Ok(out)
     }
 
+    /// Whether any missed note references `voice_blob_id`
+    /// (pending envelopes are projected first, as in
+    /// [`Self::missed_notes_for_callee`]). Callers deciding
+    /// blob-byte reclamation fail closed on `Err`.
+    pub fn missed_notes_any_voice_blob(&self, voice_blob_id: &[u8]) -> Result<bool> {
+        self.missed_notes_project_pending()?;
+        let mut stmt = self.conn.prepare(
+            "SELECT 1 FROM missed_notes WHERE voice_blob_id = ? LIMIT 1",
+        )?;
+        let mut rows = stmt.query(params![voice_blob_id])?;
+        Ok(rows.next()?.is_some())
+    }
+
     // -- games: records and match chat ----------------------
 
     pub fn games_init(&self) -> Result<()> {
@@ -12681,8 +12824,8 @@ fn insert_device_row_with_backup(
 }
 
 /// Insert one enrollment audit row; returns its row id. Shared
-/// by [`Store::pairing_complete`] (inside its transaction) and
-/// [`Store::enrollment_insert`] (the founding bootstrap).
+/// by [`Store::pairing_complete`] and [`Store::founder_setup`]
+/// (each inside its own transaction).
 fn insert_enrollment_row(conn: &Connection, record: &EnrollmentRecord) -> Result<i64> {
     conn.execute(
         "INSERT INTO enrollments (member_pubkey, device_pubkey, cert_hash, approver_kind, approver_member_pubkey, approver_device_pubkey, approval_signature, approval_timestamp, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
@@ -15219,6 +15362,153 @@ mod tests {
     }
 
     #[test]
+    fn founder_setup_refuses_nonempty_household_and_writes_nothing() {
+        const NOW: u64 = 1_700_000_000;
+        let store = test_store();
+        let existing = [0xEE; 32];
+        store
+            .user_register_with_role(&existing, "Existing", HouseholdMemberRole::User)
+            .unwrap();
+        let (_member, cert, member_pk, device_pk) = member_with_cert("phone", NOW);
+        let cert_bytes = cert.encode_to_vec();
+        let cert_hash: [u8; 32] = Sha256::digest(&cert_bytes).into();
+        let recovery_pk = [0x42; 32];
+        let err = store
+            .founder_setup(
+                &member_pk,
+                "Founder",
+                &cert,
+                &cert_bytes,
+                &cert_hash,
+                Some(&recovery_pk),
+                NOW,
+            )
+            .unwrap_err();
+        assert!(
+            matches!(err, Error::FounderHouseholdNotEmpty { count: 1 }),
+            "expected FounderHouseholdNotEmpty, got {err:?}"
+        );
+        // Nothing of the refused founding landed.
+        assert_eq!(store.user_count().unwrap(), 1);
+        assert!(!store.user_exists(&member_pk));
+        assert!(store.device_get(&member_pk, &device_pk).unwrap().is_none());
+        assert!(store.enrollments_for_member(&member_pk).unwrap().is_empty());
+        let recovery_rows: i64 = store
+            .connection()
+            .query_row("SELECT COUNT(*) FROM recovery_approvers", [], |row| {
+                row.get(0)
+            })
+            .unwrap();
+        assert_eq!(recovery_rows, 0);
+    }
+
+    #[test]
+    fn founder_setup_rolls_back_when_recovery_insert_conflicts() {
+        const NOW: u64 = 1_700_000_000;
+        let store = test_store();
+        // A pre-existing recovery row (e.g. left by a legacy
+        // partial founding) makes the writer's recovery insert
+        // conflict; the whole founding must roll back with it.
+        let recovery_pk = [0x42; 32];
+        store.recovery_approver_add(&recovery_pk, "backup card", NOW).unwrap();
+        let (_member, cert, member_pk, device_pk) = member_with_cert("phone", NOW);
+        let cert_bytes = cert.encode_to_vec();
+        let cert_hash: [u8; 32] = Sha256::digest(&cert_bytes).into();
+        assert!(store
+            .founder_setup(
+                &member_pk,
+                "Founder",
+                &cert,
+                &cert_bytes,
+                &cert_hash,
+                Some(&recovery_pk),
+                NOW,
+            )
+            .is_err());
+        assert_eq!(store.user_count().unwrap(), 0);
+        assert!(store.device_get(&member_pk, &device_pk).unwrap().is_none());
+        assert!(store.enrollments_for_member(&member_pk).unwrap().is_empty());
+        // The pre-existing row is untouched.
+        let recovery_rows: i64 = store
+            .connection()
+            .query_row("SELECT COUNT(*) FROM recovery_approvers", [], |row| {
+                row.get(0)
+            })
+            .unwrap();
+        assert_eq!(recovery_rows, 1);
+    }
+
+    #[test]
+    fn founder_setup_refuses_cert_for_another_member() {
+        const NOW: u64 = 1_700_000_000;
+        let store = test_store();
+        let (_member, cert, member_pk, _device_pk) = member_with_cert("phone", NOW);
+        let cert_bytes = cert.encode_to_vec();
+        let cert_hash: [u8; 32] = Sha256::digest(&cert_bytes).into();
+        let other_member = [0x99; 32];
+        let err = store
+            .founder_setup(
+                &other_member,
+                "Founder",
+                &cert,
+                &cert_bytes,
+                &cert_hash,
+                None,
+                NOW,
+            )
+            .unwrap_err();
+        assert!(
+            matches!(err, Error::InvalidArgument(_)),
+            "expected InvalidArgument, got {err:?}"
+        );
+        assert_eq!(store.user_count().unwrap(), 0);
+        assert!(!store.user_exists(&member_pk));
+        assert!(store.enrollments_for_member(&member_pk).unwrap().is_empty());
+    }
+
+    #[test]
+    fn pairing_complete_refuses_founder_role_and_leaves_pairing_pending() {
+        const NOW: u64 = 1_700_000_000;
+        let store = test_store();
+        let (_member, cert, member_pk, device_pk) = member_with_cert("phone", NOW);
+        let code_hash = [0xE6; 32];
+        store
+            .pairing_create(&code_hash, &cert, "New Member", NOW, NOW + 600, None, false, None)
+            .unwrap();
+        let founder_role = EnrollMemberRole {
+            role: HouseholdMemberRole::Founder,
+            membership_kind: MembershipKind::Resident,
+            fledgling_sponsor_member_pubkey: None,
+        };
+        let err = store
+            .pairing_complete(&code_hash, &parent_approval(), founder_role, NOW + 1)
+            .unwrap_err();
+        assert!(
+            matches!(err, Error::InvalidArgument(_)),
+            "expected InvalidArgument, got {err:?}"
+        );
+        // The refusal wrote nothing and did not burn the pairing:
+        // the same code still completes as a plain user.
+        assert!(!store.user_exists(&member_pk));
+        assert!(store.device_get(&member_pk, &device_pk).unwrap().is_none());
+        assert!(store.enrollments_for_member(&member_pk).unwrap().is_empty());
+        assert_eq!(
+            store.pairing_get(&code_hash).unwrap().unwrap().status,
+            "pending"
+        );
+        assert_eq!(
+            store
+                .pairing_complete(&code_hash, &parent_approval(), default_enroll_role(), NOW + 2)
+                .unwrap(),
+            PairingCompleteOutcome::Completed
+        );
+        assert_eq!(
+            store.member_role_get(&member_pk).unwrap(),
+            HouseholdMemberRole::User
+        );
+    }
+
+    #[test]
     fn recovery_approver_record_is_written_at_setup() {
         // Founder setup still records the recovery key (the
         // follow-up setup pass owns removing that record); this
@@ -16040,6 +16330,140 @@ mod tests {
         assert_eq!(later.len(), 1);
         assert_eq!(later[0].title, "Weekly standup");
         assert_eq!(later[0].rrule, "FREQ=WEEKLY");
+    }
+
+    #[test]
+    fn active_users_list_filters_helpers_and_inactive() {
+        let store = test_store();
+        let insert = |pk: u8, name: &str, age: Option<i64>, active: i64, kind: &str| {
+            store
+                .connection()
+                .execute(
+                    "INSERT INTO users (pubkey, username, age, is_active, membership_kind) VALUES (?1, ?2, ?3, ?4, ?5)",
+                    params![hex_encode_pubkey(&[pk; 32]), name, age, active, kind],
+                )
+                .unwrap();
+        };
+        insert(0xA1, "zoe", None, 1, "resident");
+        insert(0xA2, "amy", Some(9), 1, "resident");
+        insert(0xA3, "hal", Some(40), 1, "helper");
+        insert(0xA4, "ivy", Some(7), 0, "resident");
+        let residents = store.active_users_list(false).unwrap();
+        assert_eq!(
+            residents.iter().map(|u| u.username.as_str()).collect::<Vec<_>>(),
+            vec!["amy", "zoe"],
+            "residents only, by username; inactive and helpers excluded"
+        );
+        assert_eq!(residents[0].pubkey, [0xA2; 32]);
+        assert_eq!(residents[0].age, Some(9));
+        assert_eq!(residents[1].age, None);
+        let everyone = store.active_users_list(true).unwrap();
+        assert_eq!(
+            everyone.iter().map(|u| u.username.as_str()).collect::<Vec<_>>(),
+            vec!["amy", "hal", "zoe"],
+            "whole-household directory includes helpers, still no inactive"
+        );
+    }
+
+    #[test]
+    fn neighborhood_rollback_unfounded_clears_clan_member_and_roster() {
+        let store = test_store();
+        let founder: [u8; 32] = [0xB1; 32];
+        let other: [u8; 32] = [0xB2; 32];
+        store
+            .clan_config_set(&ClanConfig {
+                neighborhood_name: "Maple".to_string(),
+                neighborhood_founder_pubkey: founder,
+                household_id: hex_encode_pubkey(&founder),
+                founding_household_name: "Family A".to_string(),
+                founded_at: 100,
+                signature: vec![0u8; 64],
+            })
+            .unwrap();
+        store
+            .neighborhood_member_admit(&founder, "Family A", &founder, 100, &[])
+            .unwrap();
+        store
+            .neighborhood_family_roster_set(&NeighborhoodFamilyRoster {
+                household_founder_pubkey: founder,
+                member_pubkeys: vec![founder],
+                updated_at: 101,
+                signature: Vec::new(),
+            })
+            .unwrap();
+        store
+            .neighborhood_member_admit(&other, "Family B", &founder, 100, &[])
+            .unwrap();
+        assert!(store.clan_config_get().is_some());
+
+        store.neighborhood_rollback_unfounded(&founder).unwrap();
+
+        assert!(store.clan_config_get().is_none());
+        assert!(store.neighborhood_member_get(&founder).unwrap().is_none());
+        assert!(store
+            .neighborhood_family_roster_get(&founder)
+            .unwrap()
+            .is_none());
+        assert!(
+            store.neighborhood_member_get(&other).unwrap().is_some(),
+            "another household's member row is untouched"
+        );
+        // Idempotent: a second rollback is a no-op success.
+        store.neighborhood_rollback_unfounded(&founder).unwrap();
+    }
+
+    #[test]
+    fn missed_notes_any_voice_blob_tracks_references() {
+        let store = test_store();
+        let blob: [u8; 32] = [0xC1; 32];
+        assert!(!store.missed_notes_any_voice_blob(&blob).unwrap());
+        let call_id: [u8; 32] = [0xC2; 32];
+        let caller: [u8; 32] = [0xC3; 32];
+        let callee: [u8; 32] = [0xC4; 32];
+        let digest: [u8; 32] = [0xC5; 32];
+        store.missed_notes_init().unwrap();
+        store
+            .connection()
+            .execute(
+                "INSERT INTO missed_notes (call_id, caller_member_pubkey, caller_device_pubkey, callee_member_pubkey, created_at, voice_blob_id, envelope_digest, payload_bytes) VALUES (?1, ?2, ?3, ?4, 1, ?5, ?6, X'')",
+                params![
+                    &call_id[..],
+                    &caller[..],
+                    &caller[..],
+                    &callee[..],
+                    &blob[..],
+                    &digest[..]
+                ],
+            )
+            .unwrap();
+        assert!(store.missed_notes_any_voice_blob(&blob).unwrap());
+        assert!(!store.missed_notes_any_voice_blob(&[0xC9; 32]).unwrap());
+    }
+
+    #[test]
+    fn member_role_founder_derivation_uses_derived_role() {
+        let store = test_store();
+        let fledgling_founder: [u8; 32] = [0xD1; 32];
+        let founder: [u8; 32] = [0xD2; 32];
+        let insert = |pk: &[u8; 32], name: &str, role: &str, fledgling: i64| {
+            store
+                .connection()
+                .execute(
+                    "INSERT INTO users (pubkey, username, is_active, role, is_fledgling) VALUES (?1, ?2, 1, ?3, ?4)",
+                    params![hex_encode_pubkey(pk), name, role, fledgling],
+                )
+                .unwrap();
+        };
+        insert(&fledgling_founder, "Fled", "founder", 1);
+        insert(&founder, "Real", "founder", 0);
+        assert_eq!(
+            store.member_role_founders_pubkey().unwrap(),
+            Some(founder),
+            "a fledgling row's derived role is never founder"
+        );
+        assert!(store.member_role_is_founder(&founder).unwrap());
+        assert!(!store.member_role_is_founder(&fledgling_founder).unwrap());
+        assert!(!store.member_role_is_founder(&[0xD9; 32]).unwrap());
     }
 }
 
