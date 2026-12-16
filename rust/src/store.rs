@@ -140,13 +140,31 @@ fn now_epoch() -> u64 {
 
 /// Lowercase hex encoding of a 32-byte pubkey (`hex_encode_pubkey`
 /// in `permissions.c`; users are keyed by hex text in the DB).
+/// Byte-wise via [`hex_text_to_bytes`]: never slice a `&str` at byte
+/// offsets (that panics on non-ASCII peer input, e.g. a crafted
+/// clan-config founder), and never `from_str_radix` a pair (that
+/// accepts a leading `+`). Any malformed input is `None`.
 fn hex_text_to_pubkey(hex: &str) -> Option<[u8; PUBKEY_SIZE]> {
     if hex.len() != PUBKEY_SIZE * 2 {
         return None;
     }
-    let mut out = [0u8; PUBKEY_SIZE];
-    for (i, byte) in out.iter_mut().enumerate() {
-        *byte = u8::from_str_radix(&hex[i * 2..i * 2 + 2], 16).ok()?;
+    let bytes = hex_text_to_bytes(hex)?;
+    <[u8; PUBKEY_SIZE]>::try_from(bytes.as_slice()).ok()
+}
+
+/// Strict hex decoding to bytes (odd length or a non-hex digit
+/// is an error) — the variable-length companion of
+/// [`hex_text_to_pubkey`], for hex-encoded signature fields.
+fn hex_text_to_bytes(hex: &str) -> Option<Vec<u8>> {
+    let bytes = hex.as_bytes();
+    if bytes.len() % 2 != 0 {
+        return None;
+    }
+    let mut out = Vec::with_capacity(bytes.len() / 2);
+    for pair in bytes.chunks_exact(2) {
+        let hi = char::from(pair[0]).to_digit(16)?;
+        let lo = char::from(pair[1]).to_digit(16)?;
+        out.push((hi * 16 + lo) as u8);
     }
     Some(out)
 }
@@ -1513,6 +1531,44 @@ pub struct ClanConfig {
     /// Neighborhood founder member signature over
     /// `identity::clan_founding_digest` (hex at the JSON layer).
     pub signature: Vec<u8>,
+}
+
+impl ClanConfig {
+    /// THE clan-config JSON parse — the only one, owned by Store.
+    /// The stored blob ([`Store::clan_config_get`]), the sync wire
+    /// value, and neighborhood-founder resolution all read through
+    /// here, so a blob is a full valid `ClanConfig` everywhere or
+    /// nowhere: there is no founder-only scrape that can diverge
+    /// from the handlers' read. Required fields:
+    /// `neighborhood_name`, `neighborhood_founder_pubkey`
+    /// (32-byte hex), `household_id`, `founded_at`, and `signature`
+    /// (hex); `founding_household_name` defaults to empty.
+    pub fn from_json_value(v: &serde_json::Value) -> Option<ClanConfig> {
+        Some(ClanConfig {
+            neighborhood_name: v.get("neighborhood_name")?.as_str()?.to_string(),
+            neighborhood_founder_pubkey: v
+                .get("neighborhood_founder_pubkey")
+                .and_then(|x| x.as_str())
+                .and_then(hex_text_to_pubkey)?,
+            household_id: v.get("household_id")?.as_str()?.to_string(),
+            founding_household_name: v
+                .get("founding_household_name")
+                .and_then(|x| x.as_str())
+                .unwrap_or("")
+                .to_string(),
+            founded_at: v.get("founded_at")?.as_u64()?,
+            signature: v
+                .get("signature")
+                .and_then(|x| x.as_str())
+                .and_then(hex_text_to_bytes)?,
+        })
+    }
+
+    /// [`Self::from_json_value`] over a raw JSON string.
+    pub fn from_json_str(raw: &str) -> Option<ClanConfig> {
+        let v: serde_json::Value = serde_json::from_str(raw).ok()?;
+        Self::from_json_value(&v)
+    }
 }
 
 /// One durable Front Door founding invitation (founding flow):
@@ -4656,6 +4712,57 @@ impl Store {
         Ok(out)
     }
 
+    /// Verified replicated household founder: `pubkey` heads a
+    /// family whose only hood evidence on this box is a signed
+    /// `neighborhood_family_rosters` row naming `pubkey` as its
+    /// household founder and as a member, with a signature that
+    /// verifies under that founder key.
+    pub fn hood_replicated_household_founder_authorized(
+        &self,
+        pubkey: &[u8; PUBKEY_SIZE],
+    ) -> bool {
+        let Ok(rosters) = self.neighborhood_family_rosters_list() else {
+            return false;
+        };
+        rosters.iter().any(|roster| {
+            roster.household_founder_pubkey == *pubkey
+                && roster.member_pubkeys.contains(pubkey)
+                && !roster.signature.is_empty()
+                && crate::identity::verify_neighborhood_roster(
+                    &roster.household_founder_pubkey,
+                    &roster.member_pubkeys,
+                    roster.updated_at,
+                    &roster.signature,
+                )
+                .is_ok()
+        })
+    }
+
+    /// The neighborhood (clan) founder member key for this hood
+    /// dataset: the founder of [`Self::clan_config_get`] when the
+    /// stored blob parses as a full `ClanConfig` (the single
+    /// Store-owned parse — a partial blob is unfounded here
+    /// exactly as it is for the handlers), else the shared
+    /// `neighborhood_founder_pubkey` on `active` member rows
+    /// (replication stage before clan lands). Hood authority
+    /// never comes from a hood `users` row: hood datasets hold
+    /// no home-style users (CB-1 / roster-only actor gate), so
+    /// this resolver reads only the clan config and member rows.
+    pub fn hood_neighborhood_founder_pubkey(&self) -> Option<[u8; PUBKEY_SIZE]> {
+        if let Some(config) = self.clan_config_get() {
+            return Some(config.neighborhood_founder_pubkey);
+        }
+        let members = self.neighborhood_members_list().ok()?;
+        let mut neighborhood_founder: Option<[u8; PUBKEY_SIZE]> = None;
+        for row in &members {
+            if row.status != "active" {
+                continue;
+            }
+            neighborhood_founder = Some(row.neighborhood_founder_pubkey);
+        }
+        neighborhood_founder
+    }
+
     /// Hood family-membership check (William, Dec 14, 2026):
     /// `pubkey` may use this neighborhood when it founds an
     /// `active` member household, appears in the stored roster
@@ -4684,7 +4791,6 @@ impl Store {
     ) -> Option<HouseholdMemberRole> {
         let run = (|| -> Result<Option<HouseholdMemberRole>> {
             let members = self.neighborhood_members_list()?;
-            let mut neighborhood_founder: Option<[u8; PUBKEY_SIZE]> = None;
             for row in &members {
                 if row.status != "active" {
                     continue;
@@ -4692,24 +4798,9 @@ impl Store {
                 if row.household_founder_pubkey == *pubkey {
                     return Ok(Some(HouseholdMemberRole::Founder));
                 }
-                neighborhood_founder = Some(row.neighborhood_founder_pubkey);
             }
-            if neighborhood_founder == Some(*pubkey) {
+            if self.hood_neighborhood_founder_pubkey() == Some(*pubkey) {
                 return Ok(Some(HouseholdMemberRole::Founder));
-            }
-            if let Some(raw) = self.clan_config_raw_get()? {
-                if let Some(hex) = serde_json::from_str::<serde_json::Value>(&raw)
-                    .ok()
-                    .and_then(|v| {
-                        v.get("neighborhood_founder_pubkey")
-                            .and_then(|x| x.as_str())
-                            .map(|s| s.to_string())
-                    })
-                {
-                    if hex_text_to_pubkey(&hex) == Some(*pubkey) {
-                        return Ok(Some(HouseholdMemberRole::Founder));
-                    }
-                }
             }
             for roster in self.neighborhood_family_rosters_list()? {
                 if !roster.member_pubkeys.contains(pubkey) {
@@ -4731,7 +4822,11 @@ impl Store {
                 // verification (`hood_family_member_authorized`) and
                 // every hood auth gate refused that founder.
                 // Ordinary members still require an active row.
-                if roster.household_founder_pubkey == *pubkey && verified {
+                // The rule itself is owned by
+                // `hood_replicated_household_founder_authorized`.
+                if roster.household_founder_pubkey == *pubkey
+                    && self.hood_replicated_household_founder_authorized(pubkey)
+                {
                     return Ok(Some(HouseholdMemberRole::Founder));
                 }
                 let active = members.iter().any(|row| {
@@ -5117,6 +5212,16 @@ impl Store {
             Some(row) => Ok(Some(row.get(0)?)),
             None => Ok(None),
         }
+    }
+
+    /// Parsed clan config via the single Store-owned parse
+    /// ([`ClanConfig::from_json_value`]), or `None` when this
+    /// dataset is unfounded or the stored blob is not a full
+    /// valid `ClanConfig`. Handlers and founder resolution read
+    /// only through here — no second clan parse exists.
+    pub fn clan_config_get(&self) -> Option<ClanConfig> {
+        let raw = self.clan_config_raw_get().ok().flatten()?;
+        ClanConfig::from_json_str(&raw)
     }
 
     pub fn clan_config_raw_set(
@@ -12966,6 +13071,80 @@ mod tests {
         let store = Store::open_in_memory().expect("open in-memory");
         store.init_schema().expect("init schema");
         store
+    }
+
+    #[test]
+    fn clan_config_parse_rejects_malformed_founder_hex_without_panicking() {
+        // B3: `neighborhood_founder_pubkey` arrives from a paired
+        // peer's signed roster snapshot (`ClanConfig::from_json_value`
+        // in sync), so a crafted value must fail closed to `None`,
+        // never panic the sync round and never be accepted under a
+        // looser rule than the byte-wise decoders it replaced.
+        let clan_with_founder = |founder: &str| {
+            serde_json::json!({
+                "neighborhood_name": "Maple Clan",
+                "neighborhood_founder_pubkey": founder,
+                "household_id": "household-1",
+                "founding_household_name": "Founding Household",
+                "founded_at": 1_700_000_000u64,
+                "signature": ""
+            })
+        };
+        // Valid lowercase and uppercase hex still parse.
+        assert_eq!(
+            ClanConfig::from_json_value(&clan_with_founder(&"ab".repeat(32))),
+            Some(ClanConfig {
+                neighborhood_name: "Maple Clan".to_string(),
+                neighborhood_founder_pubkey: [0xab; PUBKEY_SIZE],
+                household_id: "household-1".to_string(),
+                founding_household_name: "Founding Household".to_string(),
+                founded_at: 1_700_000_000,
+                signature: Vec::new(),
+            })
+        );
+        assert_eq!(
+            ClanConfig::from_json_value(&clan_with_founder(&"AB".repeat(32)))
+                .map(|c| c.neighborhood_founder_pubkey),
+            Some([0xab; PUBKEY_SIZE])
+        );
+        // 64-byte non-ASCII founder strings (€ is 3 bytes): the old
+        // string-slicing decoder panicked on these char boundaries.
+        for founder in [
+            format!("€{}", "a".repeat(61)),
+            format!("{}€", "a".repeat(61)),
+            format!("{}€{}", "a".repeat(30), "b".repeat(31)),
+        ] {
+            assert_eq!(
+                founder.len(),
+                PUBKEY_SIZE * 2,
+                "fixture must be 64 bytes: {founder:?}"
+            );
+            assert_eq!(
+                hex_text_to_pubkey(&founder),
+                None,
+                "helper must not panic/accept: {founder:?}"
+            );
+            assert_eq!(
+                ClanConfig::from_json_value(&clan_with_founder(&founder)),
+                None,
+                "clan parse must fail closed: {founder:?}"
+            );
+        }
+        // `+f` pairs: `u8::from_str_radix` accepts a leading `+`;
+        // strict hex decoding must reject them.
+        let plus = "+f".repeat(32);
+        assert_eq!(hex_text_to_pubkey(&plus), None);
+        assert_eq!(ClanConfig::from_json_value(&clan_with_founder(&plus)), None);
+        // Other malformed shapes fail closed at the same owner.
+        for founder in ["".to_string(), "ab".repeat(31), "ab".repeat(33), "zz".repeat(32)] {
+            assert_eq!(hex_text_to_pubkey(&founder), None, "{founder:?}");
+            assert_eq!(
+                ClanConfig::from_json_value(&clan_with_founder(&founder)),
+                None,
+                "{founder:?}"
+            );
+        }
+        assert_eq!(hex_text_to_pubkey(&"ab".repeat(32)), Some([0xab; PUBKEY_SIZE]));
     }
 
     fn make_message(sender: &[u8; 32], recipient: &[u8; 32], timestamp: u64) -> Message {

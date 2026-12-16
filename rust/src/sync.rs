@@ -1347,15 +1347,7 @@ fn maybe_stop_hood_replication_for_local_household(
     // replication here. Serving stops when the router retires the
     // dataset copy on its next request (see api::DatasetRouter).
     let founder_dissolved = hood
-        .clan_config_raw_get()
-        .ok()
-        .flatten()
-        .and_then(|raw| {
-            let v: serde_json::Value = serde_json::from_str(&raw).ok()?;
-            v.get("neighborhood_founder_pubkey")
-                .and_then(|x| x.as_str())
-                .and_then(hex_decode_32)
-        })
+        .hood_neighborhood_founder_pubkey()
         .and_then(|founder| {
             hood.neighborhood_member_get(&founder).ok().flatten()
         })
@@ -1529,73 +1521,37 @@ fn apply_peer_roster_snapshot_verified(
     // a conflicting founder is refused and logged.
     if let Some(clan) = snapshot.get("clan_config").filter(|v| !v.is_null()) {
         let parsed = (|| -> Option<(crate::store::ClanConfig, String)> {
-            let founder = clan
-                .get("neighborhood_founder_pubkey")
-                .and_then(|v| v.as_str())
-                .and_then(hex_decode_32)?;
-            let name = clan.get("neighborhood_name")?.as_str()?.to_string();
-            let household_id = clan.get("household_id")?.as_str()?.to_string();
-            let founding_name = clan
-                .get("founding_household_name")
-                .and_then(|v| v.as_str())
-                .unwrap_or("")
-                .to_string();
-            let founded_at = clan.get("founded_at")?.as_u64()?;
-            let signature = clan
-                .get("signature")
-                .and_then(|v| v.as_str())
-                .and_then(hex_decode)?;
-            if crate::identity::verify_clan_founding(&founder, &household_id, &name, founded_at, &signature).is_err() {
+            // The single Store-owned clan parse, over the wire value.
+            let config = crate::store::ClanConfig::from_json_value(clan)?;
+            if crate::identity::verify_clan_founding(
+                &config.neighborhood_founder_pubkey,
+                &config.household_id,
+                &config.neighborhood_name,
+                config.founded_at,
+                &config.signature,
+            )
+            .is_err()
+            {
                 eprintln!("sync roster: refused clan config: founding signature invalid");
                 return None;
             }
-            Some((
-                crate::store::ClanConfig {
-                    neighborhood_name: name,
-                    neighborhood_founder_pubkey: founder,
-                    household_id,
-                    founding_household_name: founding_name,
-                    founded_at,
-                    signature,
-                },
-                serde_json::to_string(clan).ok()?,
-            ))
+            Some((config, serde_json::to_string(clan).ok()?))
         })();
         if let Some((config, raw)) = parsed {
-            let local = store
-                .clan_config_raw_get()
-                .ok()
-                .flatten()
-                .and_then(|existing| {
-                    let v: serde_json::Value = serde_json::from_str(&existing).ok()?;
-                    let founder = v
-                        .get("neighborhood_founder_pubkey")
-                        .and_then(|x| x.as_str())
-                        .and_then(hex_decode_32)?;
-                    let household_id = v.get("household_id")?.as_str()?;
-                    let name = v.get("neighborhood_name")?.as_str()?;
-                    let founded_at = v.get("founded_at")?.as_u64()?;
-                    let signature = v
-                        .get("signature")
-                        .and_then(|x| x.as_str())
-                        .and_then(hex_decode)?;
-                    if crate::identity::verify_clan_founding(
-                        &founder,
-                        household_id,
-                        name,
-                        founded_at,
-                        &signature,
-                    )
-                    .is_ok()
-                    {
-                        Some((founder, founded_at, existing))
-                    } else {
-                        None
-                    }
-                });
+            let local = store.clan_config_get().and_then(|existing| {
+                crate::identity::verify_clan_founding(
+                    &existing.neighborhood_founder_pubkey,
+                    &existing.household_id,
+                    &existing.neighborhood_name,
+                    existing.founded_at,
+                    &existing.signature,
+                )
+                .is_ok()
+                .then_some((existing.neighborhood_founder_pubkey, existing.founded_at))
+            });
             let apply = match local {
                 None => true,
-                Some((founder, founded_at, _)) => {
+                Some((founder, founded_at)) => {
                     founder == config.neighborhood_founder_pubkey
                         && config.founded_at >= founded_at
                 }
@@ -1606,7 +1562,7 @@ fn apply_peer_roster_snapshot_verified(
                     &config.neighborhood_founder_pubkey,
                     config.founded_at,
                 );
-            } else if let Some((founder, _, _)) = local {
+            } else if let Some((founder, _)) = local {
                 if founder != config.neighborhood_founder_pubkey {
                     eprintln!("sync roster: refused clan config from a different neighborhood founder");
                 }
