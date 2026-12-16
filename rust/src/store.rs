@@ -2154,8 +2154,105 @@ impl Store {
         self.conn.execute_batch(CREATE_NODES)?;
         self.conn.execute_batch(CREATE_IDX_NODES_ID)?;
         self.users_member_role_bootstrap()?;
+        self.heal_blob_pubkeys()?;
         self.schema_set_version(CURRENT_SCHEMA_VERSION)?;
         Ok(())
+    }
+
+    /// Heal pubkeys stored in the wrong SQLite storage class.
+    ///
+    /// `users.pubkey` (and the `fledgling_sponsor_pubkey` /
+    /// `removed_by` columns) are hex TEXT by the primary-dataset
+    /// convention every reader uses (`user_exists` binds hex text),
+    /// but rows written into a neighborhood (hood) dataset by the
+    /// founding/admission path landed as raw-byte BLOBs, so a
+    /// blob-typed row is invisible to those readers even though it
+    /// exists. Rewrite any 32-byte BLOB in those columns to its
+    /// lowercase hex text form. Idempotent: correctly-typed rows
+    /// are never touched, and running it again rewrites nothing.
+    /// A blob row whose hex form already exists as a text row is a
+    /// duplicate of that row and is dropped. Blobs that are not
+    /// 32 bytes cannot be a pubkey and are left alone.
+    ///
+    /// The other founding-written pubkey columns were audited and
+    /// already match their tables' conventions, so they need no
+    /// heal: `devices.member_pubkey`/`device_pubkey`,
+    /// `neighborhood_members.household_founder_pubkey`/
+    /// `neighborhood_founder_pubkey`, and
+    /// `neighborhood_family_rosters.household_founder_pubkey`/
+    /// `member_pubkeys` are BLOB columns written with raw bytes,
+    /// exactly as the primary dataset writes them.
+    ///
+    /// Returns how many values were rewritten (duplicates dropped
+    /// count as rewritten: they no longer sit in the wrong class).
+    pub fn heal_blob_pubkeys(&self) -> Result<usize> {
+        self.users_fledgling_columns_init()?;
+        self.users_member_role_init()?;
+        let mut healed = 0usize;
+        // users.pubkey is UNIQUE: if the hex text row already
+        // exists, the blob row is a duplicate and is deleted
+        // instead of updated into a constraint violation.
+        let blob_pubkeys: Vec<(i64, Vec<u8>)> = {
+            let mut stmt = self
+                .conn
+                .prepare("SELECT id, pubkey FROM users WHERE typeof(pubkey) = 'blob'")?;
+            let rows = stmt.query_map([], |row| {
+                Ok((row.get::<_, i64>(0)?, row.get::<_, Vec<u8>>(1)?))
+            })?;
+            let mut out = Vec::new();
+            for r in rows {
+                out.push(r?);
+            }
+            out
+        };
+        for (id, blob) in blob_pubkeys {
+            let Some(pubkey) = <[u8; PUBKEY_SIZE]>::try_from(blob.as_slice()).ok() else {
+                continue;
+            };
+            let hex = hex_encode_pubkey(&pubkey);
+            let text_exists: i64 = self.conn.query_row(
+                "SELECT COUNT(*) FROM users WHERE pubkey = ? AND typeof(pubkey) = 'text'",
+                params![hex],
+                |row| row.get(0),
+            )?;
+            if text_exists > 0 {
+                self.conn
+                    .execute("DELETE FROM users WHERE id = ?", params![id])?;
+            } else {
+                self.conn.execute(
+                    "UPDATE users SET pubkey = ? WHERE id = ?",
+                    params![hex, id],
+                )?;
+            }
+            healed += 1;
+        }
+        for column in ["fledgling_sponsor_pubkey", "removed_by"] {
+            let sql = format!(
+                "SELECT id, {column} FROM users WHERE typeof({column}) = 'blob'"
+            );
+            let blob_values: Vec<(i64, Vec<u8>)> = {
+                let mut stmt = self.conn.prepare(&sql)?;
+                let rows = stmt.query_map([], |row| {
+                    Ok((row.get::<_, i64>(0)?, row.get::<_, Vec<u8>>(1)?))
+                })?;
+                let mut out = Vec::new();
+                for r in rows {
+                    out.push(r?);
+                }
+                out
+            };
+            for (id, blob) in blob_values {
+                let Some(pubkey) = <[u8; PUBKEY_SIZE]>::try_from(blob.as_slice()).ok()
+                else {
+                    continue;
+                };
+                let sql = format!("UPDATE users SET {column} = ? WHERE id = ?");
+                self.conn
+                    .execute(&sql, params![hex_encode_pubkey(&pubkey), id])?;
+                healed += 1;
+            }
+        }
+        Ok(healed)
     }
 
     // -- schema.c: gossip store -------------------------------------
@@ -14292,6 +14389,68 @@ mod tests {
         )
         .unwrap();
         assert!(!store.user_exists(&mallory));
+    }
+
+    #[test]
+    fn heal_blob_pubkeys_rewrites_blob_users_to_hex_text() {
+        let store = test_store();
+        let founder = [0x51u8; 32];
+        let sponsor = [0x52u8; 32];
+        let correct = [0x53u8; 32];
+        let conn = store.connection();
+        // A founding-written hood row: raw bytes bound into the
+        // TEXT pubkey column, so SQLite stores a blob.
+        conn.execute(
+            "INSERT INTO users (pubkey, username, is_active) VALUES (?1, 'founder', 1)",
+            params![&founder[..]],
+        )
+        .unwrap();
+        // A correctly-typed primary-style row that must not move.
+        conn.execute(
+            "INSERT INTO users (pubkey, username, is_active) VALUES (?1, 'correct', 1)",
+            params![hex_encode_pubkey(&correct)],
+        )
+        .unwrap();
+        // A blob sponsor on the blob-pubkey row.
+        conn.execute(
+            "UPDATE users SET fledgling_sponsor_pubkey = ?1 WHERE username = 'founder'",
+            params![&sponsor[..]],
+        )
+        .unwrap();
+        let typeof_of = |username: &str| -> String {
+            conn.query_row(
+                "SELECT typeof(pubkey) FROM users WHERE username = ?1",
+                params![username],
+                |row| row.get(0),
+            )
+            .unwrap()
+        };
+        assert_eq!(typeof_of("founder"), "blob");
+        assert_eq!(typeof_of("correct"), "text");
+        assert!(!store.user_exists(&founder), "blob row is invisible before heal");
+        assert!(store.user_exists(&correct));
+
+        // The load-time heal (also run by init_schema) rewrites it.
+        assert_eq!(store.heal_blob_pubkeys().unwrap(), 2);
+        assert_eq!(typeof_of("founder"), "text");
+        assert_eq!(typeof_of("correct"), "text");
+        assert!(store.user_exists(&founder));
+        let sponsor_type: String = conn
+            .query_row(
+                "SELECT typeof(fledgling_sponsor_pubkey) FROM users WHERE username = 'founder'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(sponsor_type, "text");
+
+        // Idempotent: a second heal (and a full schema re-init, the
+        // load path) rewrites nothing and keeps the rows.
+        assert_eq!(store.heal_blob_pubkeys().unwrap(), 0);
+        store.init_schema().unwrap();
+        assert!(store.user_exists(&founder));
+        assert!(store.user_exists(&correct));
+        assert_eq!(store.user_count().unwrap(), 2);
     }
 
     #[test]
