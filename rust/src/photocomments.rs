@@ -355,23 +355,13 @@ fn verify_photo_comment_envelope_inner(
         &digest,
         &record.signature,
     )?;
-    if !store.registered_or_hood_member(&record.actor_member_pubkey) {
-        return Err(Error::ActorNotEnrolled(format!(
-            "member={} is not registered",
-            hex(&record.actor_member_pubkey)
-        )));
-    }
-    if !store.device_trusted_for_member(
-        &record.actor_member_pubkey,
-        &record.actor_device_pubkey,
-        now,
-    )? {
-        return Err(Error::ActorNotEnrolled(format!(
-            "member={} device={}",
-            hex(&record.actor_member_pubkey),
-            hex(&record.actor_device_pubkey)
-        )));
-    }
+    store
+        .check_actor(
+            &record.actor_member_pubkey,
+            &record.actor_device_pubkey,
+            now,
+        )
+        .map_err(|e| Error::ActorNotEnrolled(crate::store::actor_gate_message(e)))?;
     Ok(record)
 }
 

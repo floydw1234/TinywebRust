@@ -354,32 +354,12 @@ fn verify_call_signal_envelope_inner(
     // must be an enrolled, currently trusted device of that
     // member; the addressee must likewise be a registered
     // member with that device enrolled and trusted.
-    if !store.user_exists(from_member) {
-        return Err(Error::ActorNotEnrolled(format!(
-            "sending member={} is not registered",
-            hex(from_member)
-        )));
-    }
-    if !store.device_is_trusted(from_member, from_device, now)? {
-        return Err(Error::ActorNotEnrolled(format!(
-            "member={} device={}",
-            hex(from_member),
-            hex(from_device)
-        )));
-    }
-    if !store.user_exists(to_member) {
-        return Err(Error::ActorNotEnrolled(format!(
-            "receiving member={} is not registered",
-            hex(to_member)
-        )));
-    }
-    if !store.device_is_trusted(to_member, to_device, now)? {
-        return Err(Error::ActorNotEnrolled(format!(
-            "receiving member={} device={}",
-            hex(to_member),
-            hex(to_device)
-        )));
-    }
+    store
+        .check_actor(from_member, from_device, now)
+        .map_err(|e| Error::ActorNotEnrolled(crate::store::actor_gate_message(e)))?;
+    store
+        .check_actor(to_member, to_device, now)
+        .map_err(|e| Error::ActorNotEnrolled(crate::store::actor_gate_message(e)))?;
     Ok(signal)
 }
 

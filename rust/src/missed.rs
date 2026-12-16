@@ -292,25 +292,12 @@ fn verify_missed_note_envelope_inner(
     }
     let digest = missed_note_digest(&note);
     verify_digest_signature(caller_device, &digest, &note.signature)?;
-    if !store.user_exists(caller_member) {
-        return Err(Error::ActorNotEnrolled(format!(
-            "calling member={} is not registered",
-            hex(caller_member)
-        )));
-    }
-    if !store.device_is_trusted(caller_member, caller_device, now)? {
-        return Err(Error::ActorNotEnrolled(format!(
-            "member={} device={}",
-            hex(caller_member),
-            hex(caller_device)
-        )));
-    }
-    if !store.user_exists(callee_member) {
-        return Err(Error::ActorNotEnrolled(format!(
-            "callee member={} is not registered",
-            hex(callee_member)
-        )));
-    }
+    store
+        .check_actor(caller_member, caller_device, now)
+        .map_err(|e| Error::ActorNotEnrolled(crate::store::actor_gate_message(e)))?;
+    store
+        .check_actor_member(callee_member)
+        .map_err(|e| Error::ActorNotEnrolled(crate::store::actor_gate_message(e)))?;
     Ok(note)
 }
 
