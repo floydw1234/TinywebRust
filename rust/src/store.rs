@@ -194,12 +194,16 @@ fn hex_text_to_bytes(hex: &str) -> Option<Vec<u8>> {
     Some(out)
 }
 
-fn hex_encode_pubkey(pubkey: &[u8; PUBKEY_SIZE]) -> String {
-    let mut out = String::with_capacity(64);
-    for b in pubkey {
+fn hex_encode_bytes(bytes: &[u8]) -> String {
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for b in bytes {
         out.push_str(&format!("{b:02x}"));
     }
     out
+}
+
+fn hex_encode_pubkey(pubkey: &[u8; PUBKEY_SIZE]) -> String {
+    hex_encode_bytes(pubkey)
 }
 // ---------------------------------------------------------------------------
 // SHA-256 (minimal equivalent of OpenSSL `SHA256()`, used by the C
@@ -1616,6 +1620,40 @@ impl ClanConfig {
     pub fn from_json_str(raw: &str) -> Option<ClanConfig> {
         let v: serde_json::Value = serde_json::from_str(raw).ok()?;
         Self::from_json_value(&v)
+    }
+
+    /// THE clan-config JSON serialization — the only one, owned by
+    /// Store alongside [`Self::from_json_value`]. The stored blob
+    /// ([`Store::clan_config_set`]), the sync wire value, and the
+    /// founding/clan API responses all read through here, so the
+    /// record has exactly one JSON shape in both directions.
+    pub fn to_json_value(&self) -> serde_json::Value {
+        serde_json::json!({
+            "neighborhood_name": self.neighborhood_name,
+            "neighborhood_founder_pubkey": hex_encode_pubkey(&self.neighborhood_founder_pubkey),
+            "household_id": self.household_id,
+            "founding_household_name": self.founding_household_name,
+            "founded_at": self.founded_at,
+            "signature": hex_encode_bytes(&self.signature),
+        })
+    }
+
+    /// Whether `signature` verifies as the neighborhood founder's
+    /// founding signature over this record's own fields — the one
+    /// mapping from typed fields to
+    /// `identity::verify_clan_founding`. Ingest gates (founding
+    /// handlers, sync apply) call this before persisting; like the
+    /// sibling typed setters, `clan_config_set` itself stores
+    /// without re-verifying.
+    pub fn signature_valid(&self) -> bool {
+        crate::identity::verify_clan_founding(
+            &self.neighborhood_founder_pubkey,
+            &self.household_id,
+            &self.neighborhood_name,
+            self.founded_at,
+            &self.signature,
+        )
+        .is_ok()
     }
 }
 
@@ -5351,9 +5389,11 @@ impl Store {
 
     // -- clan config + Front Door founding invites ---------------
 
-    /// Raw clan-config JSON (`household_config` key
-    /// `clan_config` on the neighborhood dataset), if founded.
-    pub fn clan_config_raw_get(&self) -> Result<Option<String>> {
+    /// Raw stored clan-config blob (`household_config` key
+    /// `clan_config` on the neighborhood dataset), if present.
+    /// Private: the only reader is [`Self::clan_config_get`], so no
+    /// caller outside Store parses or forwards the raw blob.
+    fn clan_config_raw_get(&self) -> Result<Option<String>> {
         self.household_config_init()?;
         let mut stmt = self
             .conn
@@ -5375,16 +5415,35 @@ impl Store {
         ClanConfig::from_json_str(&raw)
     }
 
-    pub fn clan_config_raw_set(
-        &self,
-        raw_json: &str,
-        updated_by: &[u8; PUBKEY_SIZE],
-        now: u64,
-    ) -> Result<()> {
+    /// Persist `config` — the sole writer of the `clan_config`
+    /// row. The stored blob is `config.to_json_value()` serialized
+    /// here, so what is stored is exactly the typed record (no
+    /// caller-supplied raw string, no second format). Signature
+    /// verification is the ingest gates' job (see
+    /// [`ClanConfig::signature_valid`]), as for the sibling typed
+    /// setters.
+    pub fn clan_config_set(&self, config: &ClanConfig) -> Result<()> {
         self.household_config_init()?;
+        let raw = config.to_json_value().to_string();
         self.conn.execute(
             "INSERT INTO household_config (key, value, updated_by, updated_at) VALUES ('clan_config', ?, ?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_by = excluded.updated_by, updated_at = excluded.updated_at",
-            params![raw_json, &updated_by[..], now as i64],
+            params![
+                raw,
+                &config.neighborhood_founder_pubkey[..],
+                config.founded_at as i64
+            ],
+        )?;
+        Ok(())
+    }
+
+    /// Remove the `clan_config` row (founding rollback of a failed
+    /// founding in an already-served dataset). The sole deleter of
+    /// the record; callers must not SQL-delete the key themselves.
+    pub fn clan_config_clear(&self) -> Result<()> {
+        self.household_config_init()?;
+        self.conn.execute(
+            "DELETE FROM household_config WHERE key = 'clan_config'",
+            [],
         )?;
         Ok(())
     }
@@ -5418,10 +5477,7 @@ impl Store {
         attempt!(self.household_config_init());
         attempt!(self.neighborhood_members_init());
         attempt!(self.neighborhood_family_rosters_init());
-        attempt!(self.conn.execute(
-            "DELETE FROM household_config WHERE key = 'clan_config'",
-            params![],
-        ));
+        attempt!(self.clan_config_clear());
         attempt!(self.conn.execute(
             "DELETE FROM neighborhood_members WHERE household_founder_pubkey = ?1",
             params![&founder[..]],
@@ -13425,6 +13481,36 @@ mod tests {
         assert_eq!(hex_text_to_pubkey(&"ab".repeat(32)), Some([0xab; PUBKEY_SIZE]));
     }
 
+    #[test]
+    fn clan_config_json_round_trips_through_the_one_serializer_and_parser() {
+        // `to_json_value` (the sole serializer) and
+        // `from_json_value`/`from_json_str` (the sole parse) are
+        // exact inverses over the typed record: what
+        // `clan_config_set` stores is what `clan_config_get`,
+        // sync emission, and the founding responses all read.
+        let config = ClanConfig {
+            neighborhood_name: "Maple Clan".to_string(),
+            neighborhood_founder_pubkey: [0xab; PUBKEY_SIZE],
+            household_id: "household-1".to_string(),
+            founding_household_name: "Founding Household".to_string(),
+            founded_at: 1_700_000_000,
+            signature: vec![7u8; 64],
+        };
+        let value = config.to_json_value();
+        assert_eq!(ClanConfig::from_json_value(&value), Some(config.clone()));
+        assert_eq!(
+            ClanConfig::from_json_str(&value.to_string()),
+            Some(config.clone())
+        );
+        // The stored row round-trips through the typed writer/reader.
+        let store = test_store();
+        assert_eq!(store.clan_config_get(), None);
+        store.clan_config_set(&config).unwrap();
+        assert_eq!(store.clan_config_get(), Some(config.clone()));
+        store.clan_config_clear().unwrap();
+        assert_eq!(store.clan_config_get(), None);
+    }
+
     fn make_message(sender: &[u8; 32], recipient: &[u8; 32], timestamp: u64) -> Message {
         Message {
             header: Some(MessageHeader {
@@ -16284,7 +16370,16 @@ mod tests {
         let store = test_store();
         let founder: [u8; 32] = [0xB1; 32];
         let other: [u8; 32] = [0xB2; 32];
-        store.clan_config_raw_set("{}", &founder, 100).unwrap();
+        store
+            .clan_config_set(&ClanConfig {
+                neighborhood_name: "Maple".to_string(),
+                neighborhood_founder_pubkey: founder,
+                household_id: hex_encode_pubkey(&founder),
+                founding_household_name: "Family A".to_string(),
+                founded_at: 100,
+                signature: vec![0u8; 64],
+            })
+            .unwrap();
         store
             .neighborhood_member_admit(&founder, "Family A", &founder, 100, &[])
             .unwrap();
@@ -16299,11 +16394,11 @@ mod tests {
         store
             .neighborhood_member_admit(&other, "Family B", &founder, 100, &[])
             .unwrap();
-        assert!(store.clan_config_raw_get().unwrap().is_some());
+        assert!(store.clan_config_get().is_some());
 
         store.neighborhood_rollback_unfounded(&founder).unwrap();
 
-        assert!(store.clan_config_raw_get().unwrap().is_none());
+        assert!(store.clan_config_get().is_none());
         assert!(store.neighborhood_member_get(&founder).unwrap().is_none());
         assert!(store
             .neighborhood_family_roster_get(&founder)
