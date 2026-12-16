@@ -492,19 +492,12 @@ fn verify_blob_envelope_inner(
     // The sender must be registered and the acting device
     // must be an enrolled, currently trusted device of the
     // acting member.
-    if !store.registered_or_hood_member(sender_member) {
-        return Err(Error::ActorNotEnrolled(format!(
-            "sender member={} is not registered",
-            hex(sender_member)
-        )));
-    }
-    if !store.device_trusted_for_member(actor_member, actor_device, now)? {
-        return Err(Error::ActorNotEnrolled(format!(
-            "member={} device={}",
-            hex(actor_member),
-            hex(actor_device)
-        )));
-    }
+    store
+        .check_actor_member(sender_member)
+        .map_err(|e| Error::ActorNotEnrolled(crate::store::actor_gate_message(e)))?;
+    store
+        .check_actor(actor_member, actor_device, now)
+        .map_err(|e| Error::ActorNotEnrolled(crate::store::actor_gate_message(e)))?;
 
     // Authorization + version rule, against the projection.
     store.blobs_project_pending()?;

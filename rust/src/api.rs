@@ -1344,12 +1344,11 @@ pub struct ApiState {
     /// routes/content (chores, location, bedrooms/household devices,
     /// monitoring, visibility) are absent by construction here.
     pub is_neighborhood: bool,
-    /// P5 visibility carry-over: the kid's HOME (primary) store and
-    /// scanner on this same box, set only on neighborhood datasets.
-    /// Neighborhood messages of a kid at home effective Full are
-    /// copied there so the existing home monitoring pipeline works.
-    pub home_store: Option<Arc<Mutex<Store>>>,
-    pub home_scanner: Option<Arc<crate::scanner::BoxScanner>>,
+    /// P5 visibility carry-over: box-local home stores keyed by
+    /// household founder, set only on neighborhood datasets.
+    /// Hood code resolves a member's home via the membership graph,
+    /// not a single primary alias.
+    pub hood_homes: crate::hood_homes::HoodHomeStores,
     /// Relay mode (cloud relay): only encrypted traffic routes
     /// are served; everything else is refused at the gate.
     pub relay_mode: bool,
@@ -1391,8 +1390,7 @@ impl ApiState {
             dataset_light: false,
             validator_off: false,
             is_neighborhood: false,
-            home_store: None,
-            home_scanner: None,
+            hood_homes: crate::hood_homes::HoodHomeStores::default(),
             relay_mode: false,
             request_replay_cache: Arc::new(RequestReplayCache::new()),
             node_auth_replay_cache: Arc::new(crate::sync::NodeAuthReplayCache::new()),
@@ -1426,8 +1424,7 @@ impl ApiState {
             dataset_light: false,
             validator_off: false,
             is_neighborhood: false,
-            home_store: None,
-            home_scanner: None,
+            hood_homes: crate::hood_homes::HoodHomeStores::default(),
             relay_mode: false,
             request_replay_cache: Arc::new(RequestReplayCache::new()),
             node_auth_replay_cache: Arc::new(crate::sync::NodeAuthReplayCache::new()),
@@ -1475,17 +1472,28 @@ impl ApiState {
     /// P5: mark this dataset as a neighborhood space.
     pub fn with_neighborhood(mut self, neighborhood: bool) -> Self {
         self.is_neighborhood = neighborhood;
+        if neighborhood {
+            if let Ok(mut store) = self.store.lock() {
+                store.set_dataset_kind(crate::store::DatasetKind::Neighborhood);
+            }
+        }
         self
     }
 
-    /// P5: wire the kid's HOME store/scanner for visibility carry-over.
+    /// P5: wire box-local home store(s) for hood membership resolution.
     pub fn with_home_carry(
         mut self,
         home_store: Option<Arc<Mutex<Store>>>,
         home_scanner: Option<Arc<crate::scanner::BoxScanner>>,
     ) -> Self {
-        self.home_store = home_store;
-        self.home_scanner = home_scanner;
+        if let Some(store) = home_store {
+            self.hood_homes = crate::hood_homes::HoodHomeStores::register(store, home_scanner);
+        }
+        self
+    }
+
+    pub fn with_hood_homes(mut self, homes: crate::hood_homes::HoodHomeStores) -> Self {
+        self.hood_homes = homes;
         self
     }
 
@@ -1536,19 +1544,18 @@ impl ApiState {
     }
 }
 
-/// Whether this hood dataset copy must retire on this box: the
-/// box's own household (primary founder via the home store, falling
-/// back to the hood store's own founder lookup) is tombstoned
+/// Whether this hood dataset copy must retire on this box: any
+/// household this box hosts (via `hood_homes`) is tombstoned
 /// (`removed`/`withdrawn`), or the founding household is tombstoned
 /// (founder-side dissolve, which retires it for everyone).
 /// Returns the tombstone time when retirement is due.
-fn hood_retirement_due(state: &ApiState, primary: Option<&ApiState>) -> Option<u64> {
+fn hood_retirement_due(state: &ApiState, _primary: Option<&ApiState>) -> Option<u64> {
     if !state.is_neighborhood {
         return None;
     }
     let store = state.store.lock().unwrap();
     let members = store.neighborhood_members_list().ok()?;
-    let clan_founder = clan_config_get(&store).map(|c| c.neighborhood_founder_pubkey);
+    let clan_founder = store.hood_neighborhood_founder_pubkey();
     // Founder dissolve first: it applies to every box.
     if let Some(founder) = clan_founder {
         if let Some(row) = members.iter().find(|m| m.household_founder_pubkey == founder) {
@@ -1557,29 +1564,15 @@ fn hood_retirement_due(state: &ApiState, primary: Option<&ApiState>) -> Option<u
             }
         }
     }
-    let local = primary
-        .and_then(|p| {
-            p.store
-                .lock()
-                .ok()
-                .and_then(|g| g.member_role_founders_pubkey().ok().flatten())
-        })
-        .or_else(|| {
-        state
-            .home_store
-            .as_ref()
-            .and_then(|h| h.lock().ok())
-            .and_then(|g| g.member_role_founders_pubkey().ok().flatten())
-    });
-    let local = local?;
-    let row = members
-        .iter()
-        .find(|m| m.household_founder_pubkey == local)?;
-    if row.status == "removed" || row.status == "withdrawn" {
-        Some(row.removed_at.unwrap_or(0))
-    } else {
-        None
+    for local in state.hood_homes.local_household_founders() {
+        let Some(row) = members.iter().find(|m| m.household_founder_pubkey == local) else {
+            continue;
+        };
+        if row.status == "removed" || row.status == "withdrawn" {
+            return Some(row.removed_at.unwrap_or(0));
+        }
     }
+    None
 }
 
 fn tls_pin_field(state: &ApiState) -> serde_json::Value {
@@ -1711,14 +1704,6 @@ fn dataset_founder_pubkey(state: &ApiState) -> Option<String> {
     }
 }
 
-/// The neighborhood founder of a hood dataset: the clan-config
-/// founder once `POST /neighborhood/found` has run. Hood datasets
-/// never hold home-style founder rows from `/setup/founder`.
-fn hood_neighborhood_founder(state: &ApiState) -> Option<[u8; PUBKEY_SIZE]> {
-    let store = state.store.lock().unwrap();
-    clan_config_get(&store).map(|c| c.neighborhood_founder_pubkey)
-}
-
 /// Founding authorization for `POST /neighborhood/found`: on an
 /// already-founded hood the requester must be the clan founder;
 /// on an empty hood store (fresh box) the requester must be the
@@ -1727,19 +1712,29 @@ fn hood_neighborhood_founder(state: &ApiState) -> Option<[u8; PUBKEY_SIZE]> {
 /// with neither falls back to the handler's signed founding
 /// proofs as the gate.
 fn founding_founder_authorized(state: &ApiState, requester: &[u8; PUBKEY_SIZE]) -> bool {
-    if let Some(founder) = hood_neighborhood_founder(state) {
+    if let Some(founder) = {
+        let store = state.store.lock().unwrap();
+        store.hood_neighborhood_founder_pubkey()
+    } {
         return founder == *requester;
     }
-    let Some(home_store) = &state.home_store else {
+    if state.hood_homes.local_household_founders().is_empty() {
         return true;
-    };
-    let home = home_store.lock().unwrap();
-    match home.roster_users_list() {
-        Ok(rows) => rows.iter().any(|r| {
-            &r.pubkey == requester && r.role == crate::store::HouseholdMemberRole::Founder
-        }),
-        Err(_) => false,
     }
+    for founder in state.hood_homes.local_household_founders() {
+        let Some((home_store, _)) = state.hood_homes.get(&founder) else {
+            continue;
+        };
+        let home = home_store.lock().unwrap();
+        if let Ok(rows) = home.roster_users_list() {
+            if rows.iter().any(|r| {
+                &r.pubkey == requester && r.role == crate::store::HouseholdMemberRole::Founder
+            }) {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 fn family_roster_json(roster: &crate::store::NeighborhoodFamilyRoster) -> serde_json::Value {
@@ -1838,18 +1833,10 @@ fn primary_family_member_pubkeys(store: &Store) -> Vec<[u8; PUBKEY_SIZE]> {
 /// roster is never replaced by an older one. Non-fatal: the
 /// founding/acceptance writes have already committed.
 ///
-/// The roster members are also registered as hood `users` in
-/// the primary dataset's format (hex text in `users.pubkey`,
-/// via `Store::user_register_with_role`): hood feature actor
-/// checks (`watch`, `group-calls`, content ingest) gate on
-/// `Store::user_exists`, which binds hex text, so a founding
-/// member with no hood `users` row — or one written as raw
-/// bytes — is refused by those features even though the roster
-/// admits them. Registration is idempotent
-/// (`ON CONFLICT DO NOTHING` in the store writer) and never
-/// touches an existing row. Display names come from the family's
-/// primary roster when this box holds it; otherwise the
-/// household name stands in.
+/// Hood membership is roster plus `neighborhood_members` only;
+/// devices for roster members are replicated into the hood store
+/// when this box holds the family's home dataset (otherwise
+/// roster sync supplies device rows). No hood `users` rows.
 fn record_family_home(
     state: &ApiState,
     store: &Store,
@@ -1862,19 +1849,14 @@ fn record_family_home(
         Some(roster) => roster,
         None => {
             let mut members = vec![*household_founder];
-            if let Some(home_store) = &state.home_store {
+            if let Some((home_store, _)) = state.hood_homes.get(household_founder) {
                 let home = home_store.lock().unwrap();
-                let home_founder = home
-                    .roster_users_list()
+                if home
+                    .member_role_founders_pubkey()
                     .ok()
-                    .and_then(|rows| {
-                        rows.iter()
-                            .find(|r| {
-                                r.role == crate::store::HouseholdMemberRole::Founder
-                            })
-                            .map(|r| r.pubkey)
-                    });
-                if home_founder == Some(*household_founder) {
+                    .flatten()
+                    == Some(*household_founder)
+                {
                     members = primary_family_member_pubkeys(&home);
                 }
             }
@@ -1886,45 +1868,9 @@ fn record_family_home(
             }
         }
     };
-    // Register every roster member as a hood user in hex-text
-    // form, even when the roster itself turns out stale: the
-    // registration is idempotent and repairs a hood store whose
-    // roster landed without its users.
-    {
-        let mut names: std::collections::HashMap<
-            [u8; PUBKEY_SIZE],
-            (String, crate::store::HouseholdMemberRole),
-        > = std::collections::HashMap::new();
-        if let Some(home_store) = &state.home_store {
-            let home = home_store.lock().unwrap();
-            if let Ok(rows) = home.roster_users_list() {
-                let home_is_family = rows.iter().any(|r| {
-                    r.pubkey == *household_founder
-                        && r.role == crate::store::HouseholdMemberRole::Founder
-                });
-                if home_is_family {
-                    for row in rows {
-                        names.insert(row.pubkey, (row.username, row.role));
-                    }
-                }
-            }
-        }
-        let mut members = roster.member_pubkeys.clone();
-        if !members.contains(household_founder) {
-            members.push(*household_founder);
-        }
-        for member in &members {
-            let (username, mut role) = names
-                .get(member)
-                .cloned()
-                .unwrap_or_else(|| (household_name.to_string(), crate::store::HouseholdMemberRole::User));
-            if member == household_founder {
-                role = crate::store::HouseholdMemberRole::Founder;
-            }
-            if let Err(e) = store.user_register_with_role(member, &username, role) {
-                neighborhood_reject(&format!("hood user record failed: {e}"));
-            }
-        }
+    let mut members = roster.member_pubkeys.clone();
+    if !members.contains(household_founder) {
+        members.push(*household_founder);
     }
     if let Ok(Some(existing)) = store.neighborhood_family_roster_get(household_founder) {
         if existing.updated_at > roster.updated_at {
@@ -1933,6 +1879,46 @@ fn record_family_home(
     }
     if let Err(e) = store.neighborhood_family_roster_set(&roster) {
         neighborhood_reject(&format!("hood family roster record failed: {e}"));
+    }
+    replicate_hood_family_devices_from_home(state, store, household_founder, &members, at);
+}
+
+/// Copy active home-device rows onto the hood store for one
+/// family's roster members when this box holds that family's
+/// home dataset (`hood_homes` carry). Roster ingest paths call
+/// this after the family roster lands; peers without the home
+/// dataset rely on roster snapshot device merge instead.
+fn replicate_hood_family_devices_from_home(
+    state: &ApiState,
+    hood_store: &Store,
+    household_founder: &[u8; PUBKEY_SIZE],
+    members: &[[u8; PUBKEY_SIZE]],
+    at: u64,
+) {
+    let Some((home_store, _)) = state.hood_homes.get(household_founder) else {
+        return;
+    };
+    let home = home_store.lock().unwrap();
+    let home_is_family = home
+        .roster_users_list()
+        .ok()
+        .map(|rows| {
+            rows.iter().any(|r| {
+                r.pubkey == *household_founder
+                    && r.role == crate::store::HouseholdMemberRole::Founder
+            })
+        })
+        .unwrap_or(false);
+    if !home_is_family {
+        return;
+    }
+    for member in members {
+        if let Err(e) = hood_store.replicate_member_devices_from(&home, member, at) {
+            neighborhood_reject(&format!(
+                "hood device replication failed for {}: {e}",
+                hex_encode(member)
+            ));
+        }
     }
 }
 
@@ -2282,22 +2268,230 @@ fn bench_serve(bench_dir: &std::path::Path, request: &Request) -> BenchServe {
     BenchServe::Fallback
 }
 
+/// Per-dataset serving posture: the single decision gating both
+/// classification and box-share acceptance on this box.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum DatasetPosture {
+    Full,
+    Light,
+}
+
+/// Posture for one dataset: classifier off forces Light; otherwise a
+/// dataset listed in `light_datasets` runs Light; everything else Full.
+pub fn dataset_posture(
+    classifier_enabled: bool,
+    light_datasets: &[String],
+    dataset_id: Option<&str>,
+) -> (DatasetPosture, &'static str) {
+    if !classifier_enabled {
+        return (DatasetPosture::Light, "TINYWEB_CLASSIFIER=off");
+    }
+    if let Some(id) = dataset_id {
+        if light_datasets.iter().any(|d| d == id) {
+            return (DatasetPosture::Light, "TINYWEB_LIGHT_DATASETS");
+        }
+    }
+    (DatasetPosture::Full, "default")
+}
+
+/// Posture for an additional dataset: like [`dataset_posture`], plus
+/// the neighborhood default — a dataset founded by a different
+/// household than this box's primary (a joined neighborhood,
+/// replicated here) runs LIGHT unless this box was granted FULL for
+/// it via `full_datasets` (the neighborhood key-holding grant, off by
+/// default). A dataset founded by the primary household (hosted home)
+/// keeps the default FULL posture.
+pub fn extra_dataset_posture(
+    classifier_enabled: bool,
+    light_datasets: &[String],
+    full_datasets: &[String],
+    dataset_id: Option<&str>,
+    primary_id: Option<&str>,
+) -> (DatasetPosture, &'static str) {
+    if !classifier_enabled {
+        return (DatasetPosture::Light, "TINYWEB_CLASSIFIER=off");
+    }
+    if let Some(id) = dataset_id {
+        if light_datasets.iter().any(|d| d == id) {
+            return (DatasetPosture::Light, "TINYWEB_LIGHT_DATASETS");
+        }
+        if full_datasets.iter().any(|d| d == id) {
+            return (DatasetPosture::Full, "TINYWEB_FULL_DATASETS");
+        }
+        if let Some(primary) = primary_id {
+            if id != primary {
+                return (DatasetPosture::Light, "neighborhood default (foreign-founded)");
+            }
+        }
+    }
+    (DatasetPosture::Full, "default")
+}
+
+/// Whether this box validates a dataset: ON by default for every
+/// neighborhood dataset, OFF only when the owner listed the name in
+/// `validator_off_datasets`. Non-neighborhood datasets are never
+/// opted out (the primary home always serves).
+pub fn validator_enabled_for_dataset(
+    is_neighborhood: bool,
+    dataset_name: &str,
+    validator_off_datasets: &[String],
+) -> bool {
+    if !is_neighborhood {
+        return true;
+    }
+    !validator_off_datasets.iter().any(|n| n == dataset_name)
+}
+
+/// Founder member pubkey (lowercase hex) identifying a dataset for
+/// posture. Neighborhood datasets resolve through the one Store
+/// founder resolver ([`Store::hood_neighborhood_founder_pubkey`]:
+/// clan config via the single Store parse, else active member
+/// rows — never a hood `users` row); home datasets resolve to
+/// their founder row. The one derivation shared by the startup
+/// restore path and [`DatasetRouter::build_dataset_state`].
+pub fn dataset_founder_id(store: &Store, is_neighborhood: bool) -> Option<String> {
+    if is_neighborhood {
+        return store
+            .hood_neighborhood_founder_pubkey()
+            .map(|pk| hex_encode(&pk));
+    }
+    match store.roster_users_list() {
+        Ok(rows) => rows
+            .iter()
+            .find(|r| r.role == crate::store::HouseholdMemberRole::Founder)
+            .map(|r| hex_encode(&r.pubkey)),
+        Err(_) => None,
+    }
+}
+
+/// Box dataset policy: the posture inputs every dataset state built
+/// by a [`DatasetRouter`] is derived from. Set once at startup from
+/// node config + the shared scanner; default policy (classifier on,
+/// no lists, no scanner) serves routers built without startup wiring.
+#[derive(Clone)]
+pub struct DatasetBuildPolicy {
+    pub classifier_enabled: bool,
+    pub light_datasets: Vec<String>,
+    pub full_datasets: Vec<String>,
+    pub validator_off_datasets: Vec<String>,
+    pub shared_scanner: Option<Arc<crate::scanner::BoxScanner>>,
+}
+
+impl Default for DatasetBuildPolicy {
+    fn default() -> Self {
+        DatasetBuildPolicy {
+            classifier_enabled: true,
+            light_datasets: Vec::new(),
+            full_datasets: Vec::new(),
+            validator_off_datasets: Vec::new(),
+            shared_scanner: None,
+        }
+    }
+}
+
 #[derive(Clone)]
 pub struct DatasetRouter {
     primary: ApiState,
     extras: Arc<RwLock<Vec<(String, ApiState)>>>,
     neighborhood_storage: NeighborhoodStorage,
     bench: Option<BenchConfig>,
+    hood_homes: crate::hood_homes::HoodHomeStores,
+    dataset_policy: DatasetBuildPolicy,
 }
 
 impl DatasetRouter {
     pub fn new(primary: ApiState) -> Self {
         DatasetRouter {
+            hood_homes: crate::hood_homes::HoodHomeStores::default(),
             primary,
             extras: Arc::new(RwLock::new(Vec::new())),
             neighborhood_storage: NeighborhoodStorage::default(),
             bench: None,
+            dataset_policy: DatasetBuildPolicy::default(),
         }
+    }
+
+    /// Box dataset policy (posture inputs + shared scanner) every
+    /// dataset state built by this router is derived from.
+    pub fn with_dataset_policy(mut self, policy: DatasetBuildPolicy) -> Self {
+        self.dataset_policy = policy;
+        self
+    }
+
+    /// The one dataset-state construction: build an additional
+    /// dataset's `ApiState` from its own store/blob dir, the primary
+    /// template's box-global fields, and this router's dataset
+    /// policy. Used for startup-restored datasets and for hoods
+    /// created at runtime (`POST /neighborhoods/create`) alike, so a
+    /// hood's validator posture, scanner, and LIGHT posture cannot
+    /// differ across a restart. `dataset_founder` is the founding
+    /// household founder (hex) when the caller has it from the
+    /// authenticated founding act; `None` derives it from the store
+    /// via [`dataset_founder_id`]. Extras never carry a gossip
+    /// service in `ApiState` (per-dataset sync pipelines are startup
+    /// wiring in `lib.rs`, not API state).
+    pub fn build_dataset_state(
+        &self,
+        name: &str,
+        store: Arc<Mutex<Store>>,
+        blob_dir: std::path::PathBuf,
+        is_neighborhood: bool,
+        dataset_founder: Option<&str>,
+    ) -> ApiState {
+        let policy = &self.dataset_policy;
+        let founder_id = dataset_founder.map(|f| f.to_string()).or_else(|| {
+            store
+                .lock()
+                .ok()
+                .and_then(|guard| dataset_founder_id(&guard, is_neighborhood))
+        });
+        let primary_founder = dataset_founder_pubkey(&self.primary);
+        let (posture, _) = extra_dataset_posture(
+            policy.classifier_enabled,
+            &policy.light_datasets,
+            &policy.full_datasets,
+            founder_id.as_deref(),
+            primary_founder.as_deref(),
+        );
+        let scanner = if posture == DatasetPosture::Full {
+            policy.shared_scanner.clone()
+        } else {
+            None
+        };
+        let validator_off =
+            !validator_enabled_for_dataset(is_neighborhood, name, &policy.validator_off_datasets);
+        let mut state = ApiState::with_blob_dir(
+            store,
+            None,
+            self.primary.validation_config,
+            blob_dir,
+        )
+        .with_wake_service(self.primary.wake_service.clone())
+        .with_turn_service(self.primary.turn_service.clone())
+        .with_reader_pubkey(self.primary.reader_pubkey)
+        .with_node_identity(
+            self.primary.node_address.clone(),
+            self.primary.node_api_port,
+            self.primary.node_gossip_port,
+            self.primary.node_pubkey,
+        )
+        .with_tls_cert_sha256(self.primary.tls_cert_sha256.clone())
+        .with_scanner(scanner)
+        .with_dataset_light(posture == DatasetPosture::Light)
+        .with_neighborhood(is_neighborhood)
+        .with_validator_off(validator_off);
+        if is_neighborhood {
+            state = state.with_hood_homes(self.effective_hood_homes());
+        }
+        state
+    }
+
+    /// Box-local home stores for hood membership resolution on every
+    /// neighborhood dataset this router serves.
+    pub fn with_hood_homes(mut self, homes: crate::hood_homes::HoodHomeStores) -> Self {
+        self.hood_homes = homes.clone();
+        self.primary.hood_homes = homes;
+        self
     }
 
     /// Enable the dev bench layer (static + gate + `/api` strip).
@@ -2318,8 +2512,23 @@ impl DatasetRouter {
         self.bench.is_some()
     }
 
+    /// Home stores every neighborhood dataset on this router uses:
+    /// explicit `with_hood_homes`, else register the primary household.
+    fn effective_hood_homes(&self) -> crate::hood_homes::HoodHomeStores {
+        if !self.hood_homes.local_household_founders().is_empty() {
+            return self.hood_homes.clone();
+        }
+        crate::hood_homes::HoodHomeStores::register(
+            self.primary.store.clone(),
+            self.dataset_policy.shared_scanner.clone(),
+        )
+    }
+
     /// Add one additional dataset served under `/d/<name>/`.
-    pub fn with_dataset(self, name: impl Into<String>, state: ApiState) -> Self {
+    pub fn with_dataset(self, name: impl Into<String>, mut state: ApiState) -> Self {
+        if state.is_neighborhood && state.hood_homes.local_household_founders().is_empty() {
+            state.hood_homes = self.effective_hood_homes();
+        }
         self.extras.write().unwrap().push((name.into(), state));
         self
     }
@@ -2424,7 +2633,7 @@ impl DatasetRouter {
         neighborhood_name: &str,
     ) -> Option<bool> {
         let store = state.store.lock().unwrap();
-        clan_config_get(&store).map(|config| {
+        store.clan_config_get().map(|config| {
             config.neighborhood_founder_pubkey == *founder
                 && config.neighborhood_name == neighborhood_name
         })
@@ -2617,8 +2826,15 @@ impl DatasetRouter {
         Response::json(200, serde_json::Value::Array(out).to_string())
     }
 
-    fn build_neighborhood_state(&self, name: &str) -> Result<ApiState, Response> {
-        let (store, blob_dir) = match &self.neighborhood_storage.datasets_root {
+    /// Open (creating if needed) the store + blob dir for a hood
+    /// created at runtime. File creation only — the `ApiState` is
+    /// built by [`Self::build_dataset_state`], the same builder the
+    /// startup restore path uses.
+    fn open_created_neighborhood_store(
+        &self,
+        name: &str,
+    ) -> Result<(Arc<Mutex<Store>>, std::path::PathBuf), Response> {
+        match &self.neighborhood_storage.datasets_root {
             Some(root) => {
                 let dataset_root = root.join(name);
                 let storage = dataset_root.join("storage");
@@ -2635,7 +2851,7 @@ impl DatasetRouter {
                 store.init_schema().map_err(|e| {
                     Response::json_error(500, &format!("dataset schema failed: {e}"))
                 })?;
-                (Arc::new(Mutex::new(store)), blobs)
+                Ok((Arc::new(Mutex::new(store)), blobs))
             }
             None => {
                 let store = Store::open_in_memory()
@@ -2643,29 +2859,12 @@ impl DatasetRouter {
                 store.init_schema().map_err(|e| {
                     Response::json_error(500, &format!("dataset schema failed: {e}"))
                 })?;
-                (
+                Ok((
                     Arc::new(Mutex::new(store)),
                     std::env::temp_dir().join(format!("tinyweb-blobs-{name}-{}", std::process::id())),
-                )
+                ))
             }
-        };
-        let mut state = ApiState::with_blob_dir(
-            store,
-            None,
-            self.primary.validation_config,
-            blob_dir,
-        )
-        .with_neighborhood(true)
-        .with_home_carry(Some(self.primary.store.clone()), None);
-        state.node_address = self.primary.node_address.clone();
-        state.node_api_port = self.primary.node_api_port;
-        state.node_gossip_port = self.primary.node_gossip_port;
-        state.node_pubkey = self.primary.node_pubkey;
-        state.reader_pubkey = self.primary.reader_pubkey;
-        state.tls_cert_sha256 = self.primary.tls_cert_sha256.clone();
-        state.wake_service = self.primary.wake_service.clone();
-        state.turn_service = self.primary.turn_service.clone();
-        Ok(state)
+        }
     }
 
     fn persist_created(&self, name: &str) {
@@ -2695,7 +2894,7 @@ impl DatasetRouter {
                 continue;
             }
             let store = state.store.lock().unwrap();
-            if let Some(config) = clan_config_get(&store) {
+            if let Some(config) = store.clan_config_get() {
                 if config.neighborhood_founder_pubkey == *founder
                     && config.neighborhood_name == neighborhood_name
                     && config.household_id == household_id
@@ -2874,7 +3073,7 @@ impl DatasetRouter {
             &signature,
         ) {
             let store = state.store.lock().unwrap();
-            let config = clan_config_get(&store);
+            let config = store.clan_config_get();
             return match store.neighborhood_member_get(requester) {
                 Ok(Some(row)) => Response::json(
                     200,
@@ -2898,7 +3097,7 @@ impl DatasetRouter {
                 Some(hood) => {
                     let unfounded = {
                         let store = hood.store.lock().unwrap();
-                        clan_config_get(&store).is_none()
+                        store.clan_config_get().is_none()
                     };
                     if unfounded {
                         (crate::STRUCTURAL_HOOD_DATASET.to_string(), hood, false)
@@ -2911,7 +3110,7 @@ impl DatasetRouter {
                         if let Some(existing) = self.dataset_state(&name) {
                             let has_clan = {
                                 let store = existing.store.lock().unwrap();
-                                clan_config_get(&store).is_some()
+                                store.clan_config_get().is_some()
                             };
                             if has_clan {
                                 return Response::json_error(
@@ -2923,8 +3122,14 @@ impl DatasetRouter {
                             // name is unclaimed: found into it.
                             (name, existing, false)
                         } else {
-                            match self.build_neighborhood_state(&name) {
-                                Ok(state) => (name, state, true),
+                            match self.open_created_neighborhood_store(&name) {
+                                Ok((store, blob_dir)) => {
+                                    let founder = hex_encode(requester);
+                                    let state = self.build_dataset_state(
+                                        &name, store, blob_dir, true, Some(&founder),
+                                    );
+                                    (name, state, true)
+                                }
                                 Err(r) => return r,
                             }
                         }
@@ -2932,8 +3137,14 @@ impl DatasetRouter {
                 }
                 None => {
                     let name = crate::STRUCTURAL_HOOD_DATASET.to_string();
-                    match self.build_neighborhood_state(&name) {
-                        Ok(state) => (name, state, true),
+                    match self.open_created_neighborhood_store(&name) {
+                        Ok((store, blob_dir)) => {
+                            let founder = hex_encode(requester);
+                            let state = self.build_dataset_state(
+                                &name, store, blob_dir, true, Some(&founder),
+                            );
+                            (name, state, true)
+                        }
                         Err(r) => return r,
                     }
                 }
@@ -2950,7 +3161,7 @@ impl DatasetRouter {
         let founded_member = {
             let store = state.store.lock().unwrap();
             let result = (|| -> Result<crate::store::NeighborhoodMember, Response> {
-                if clan_config_get(&store).is_some() {
+                if store.clan_config_get().is_some() {
                     return Err(Response::json_error(409, "Neighborhood is already founded"));
                 }
                 store
@@ -3125,10 +3336,13 @@ impl DatasetRouter {
                 }
             };
         }
-        let state = match self.build_neighborhood_state(&local_name) {
-            Ok(state) => state,
+        let (store, blob_dir) = match self.open_created_neighborhood_store(&local_name) {
+            Ok(opened) => opened,
             Err(r) => return r,
         };
+        let founder = hex_encode(&neighborhood_founder);
+        let state =
+            self.build_dataset_state(&local_name, store, blob_dir, true, Some(&founder));
         if !self.register_dataset(local_name.clone(), state) {
             self.discard_neighborhood_files(&local_name);
             return Response::json_error(409, "Neighborhood dataset already exists");
@@ -3148,7 +3362,10 @@ impl DatasetRouter {
         // A hood dataset has no founder user; its founder is the
         // neighborhood (clan) founder once founded.
         let founder_pubkey = if state.is_neighborhood {
-            hood_neighborhood_founder(state).map(|k| hex_encode(&k))
+            let store = state.store.lock().unwrap();
+            store
+                .hood_neighborhood_founder_pubkey()
+                .map(|k| hex_encode(&k))
         } else {
             dataset_founder_pubkey(state)
         };
@@ -3670,9 +3887,16 @@ fn carry_neighborhood_message_to_home(state: &ApiState, msg: &Message) {
     if !state.is_neighborhood {
         return;
     }
-    let Some(home_store) = &state.home_store else { return };
     let Some(header) = &msg.header else { return };
     let Ok(sender) = <[u8; PUBKEY_SIZE]>::try_from(header.sender_pubkey.as_slice()) else { return };
+    let household_founder = {
+        let hood = state.store.lock().unwrap();
+        hood.hood_household_founder_for_member(&sender)
+    };
+    let Some(household_founder) = household_founder else { return };
+    let Some((home_store, home_scanner)) = state.hood_homes.get(&household_founder) else {
+        return;
+    };
     let expires_at = validation::message_validation_get_expiration(msg);
     let digest = crate::store::message_store_compute_digest(msg);
     {
@@ -3696,7 +3920,7 @@ fn carry_neighborhood_message_to_home(state: &ApiState, msg: &Message) {
         }
         let _ = home.message_store_mark_seen(&digest, expires_at);
     }
-    if let Some(scanner) = &state.home_scanner {
+    if let Some(scanner) = home_scanner {
         let home = home_store.lock().unwrap();
         if let Err(e) = scanner.scan_message(&home, msg, now_epoch()) {
             eprintln!("api neighborhood carry-over: home scan failed: {e}");
@@ -7843,7 +8067,12 @@ fn handle_content_submit(state: &ApiState, request: &Request) -> Response {
                     else {
                         return Response::json_error(403, "Recipient not registered");
                     };
-                    if !store.registered_or_hood_member(&recipient_key) {
+                    let recipient_enrolled = if state.is_neighborhood {
+                        store.hood_family_member_authorized(&recipient_key)
+                    } else {
+                        store.user_exists(&recipient_key)
+                    };
+                    if !recipient_enrolled {
                         content_reject(
                             "submit metadata",
                             &format!("recipient {} is not registered", hex_encode(&recipient_key)),
@@ -8262,7 +8491,7 @@ fn handle_content_submit(state: &ApiState, request: &Request) -> Response {
                 None
             }
             crate::intercom::CONTENT_HOUSE_ANNOUNCEMENT => {
-                if !store.is_parent_or_hood_founder(&requester).unwrap_or(false) {
+                if !store.is_parent_class_member(&requester).unwrap_or(false) {
                     content_reject(
                         "submit house announcement",
                         &format!(
@@ -8596,39 +8825,13 @@ fn parse_blob_id(context: &str, blob_id_hex: &str) -> Result<[u8; 32], Response>
 /// Authenticate + require enrollment (a registered member
 /// with a device on record), the gate for blob transfer and
 /// household config reads.
-/// Replicated founder: `pubkey` heads a family whose only hood
-/// evidence on this box is a replicated roster copy — a signed
-/// `neighborhood_family_rosters` row naming `pubkey` as its
-/// household founder and as a member, with a signature that
-/// verifies under that founder key. The clan-config neighborhood
-/// founder is authorized via `Store::hood_member_role`; a founder
-/// whose membership reaches this box only by roster replication
-/// has no clan row here, so without this check every
-/// enrolled/presence gate (`validate_request_auth_at_for_dataset`
-/// step 6, `dataset_is_enrolled`) refused them with
-/// `User not registered`, including lobby presence (177/178) and
-/// `GET /lobby/presence`. Founder-only and signature-required:
-/// an unsigned, forged, or ordinary-member roster attests
-/// nothing here, and a removed household's copy is deleted when
-/// its tombstone replicates, so its founder stops passing.
-fn hood_replicated_founder_authorized(store: &Store, pubkey: &[u8; PUBKEY_SIZE]) -> bool {
-    let Ok(rosters) = store.neighborhood_family_rosters_list() else {
-        return false;
-    };
-    rosters.iter().any(|roster| {
-        roster.household_founder_pubkey == *pubkey
-            && roster.member_pubkeys.contains(pubkey)
-            && !roster.signature.is_empty()
-            && crate::identity::verify_neighborhood_roster(
-                &roster.household_founder_pubkey,
-                &roster.member_pubkeys,
-                roster.updated_at,
-                &roster.signature,
-            )
-            .is_ok()
-    })
-}
-
+/// Enrolled on this dataset: a registered user with a trusted
+/// device, or — on a neighborhood dataset, which holds no users
+/// or devices by design — a member of a family with a home here
+/// (see `Store::hood_family_member_authorized`: member rows,
+/// verified family rosters including a replicated household
+/// founder, and the neighborhood founder through the single
+/// Store resolver).
 fn dataset_is_enrolled(state: &ApiState, store: &Store, member: &[u8; PUBKEY_SIZE]) -> bool {
     if state.is_neighborhood && store.hood_family_member_authorized(member) {
         return true;
@@ -9940,30 +10143,6 @@ fn clan_config_json(c: &crate::store::ClanConfig) -> serde_json::Value {
     })
 }
 
-/// Parse the stored clan-config JSON (`None` when unfounded).
-fn clan_config_get(store: &crate::store::Store) -> Option<crate::store::ClanConfig> {
-    let raw = store.clan_config_raw_get().ok().flatten()?;
-    let v: serde_json::Value = serde_json::from_str(&raw).ok()?;
-    Some(crate::store::ClanConfig {
-        neighborhood_name: v.get("neighborhood_name")?.as_str()?.to_string(),
-        neighborhood_founder_pubkey: v
-            .get("neighborhood_founder_pubkey")
-            .and_then(|x| x.as_str())
-            .and_then(hex_decode_32)?,
-        household_id: v.get("household_id")?.as_str()?.to_string(),
-        founding_household_name: v
-            .get("founding_household_name")
-            .and_then(|x| x.as_str())
-            .unwrap_or("")
-            .to_string(),
-        founded_at: v.get("founded_at")?.as_u64()?,
-        signature: v
-            .get("signature")
-            .and_then(|x| x.as_str())
-            .and_then(hex_decode)?,
-    })
-}
-
 fn founding_invite_json(invite: &crate::store::FoundingInvite) -> serde_json::Value {
     json!({
         "invite_id": invite.invite_id,
@@ -10251,7 +10430,11 @@ fn handle_neighborhood_admit(state: &ApiState, request: &Request) -> Response {
             }
         },
     };
-    let Some(dataset_founder) = hood_neighborhood_founder(state) else {
+    let dataset_founder = {
+        let store0 = state.store.lock().unwrap();
+        store0.hood_neighborhood_founder_pubkey()
+    };
+    let Some(dataset_founder) = dataset_founder else {
         neighborhood_reject("admit on unfounded dataset");
         return Response::json_error(409, "Dataset has no founder yet");
     };
@@ -10378,8 +10561,6 @@ fn handle_neighborhood_accept(state: &ApiState, request: &Request) -> Response {
     }
     match store.neighborhood_member_accept(&household_founder, accepted_at, &accept_signature) {
         Ok(true) => {
-            // Record the family's HOME in the hood: its member
-            // roster plus its members as hood users.
             record_family_home(state, &store, &household_founder, &household_name, family_roster, accepted_at);
             match store.neighborhood_member_get(&household_founder) {
                 Ok(Some(row)) => Response::json(200, neighborhood_member_json(&row).to_string()),
@@ -10510,7 +10691,7 @@ fn handle_neighborhood_found(state: &ApiState, request: &Request) -> Response {
         signature,
     };
     let store = state.store.lock().unwrap();
-    if let Some(existing) = clan_config_get(&store) {
+    if let Some(existing) = store.clan_config_get() {
         if existing.neighborhood_founder_pubkey == requester
             && existing.neighborhood_name == neighborhood_name
         {
@@ -10541,12 +10722,6 @@ fn handle_neighborhood_found(state: &ApiState, request: &Request) -> Response {
     {
         return Response::json_error(500, "Store error");
     }
-    // Record the founding family's HOME in the hood: its member
-    // roster plus its members as hood users (hex text, as in the
-    // primary dataset). Family membership — this founder plus
-    // the stored roster — is what passes hood request auth from
-    // here on; the hood users are what the feature actor checks
-    // (`user_exists`) require.
     record_family_home(state, &store, &requester, &founding_household_name, family_roster, founded_at);
     match store.neighborhood_member_get(&requester) {
         Ok(Some(row)) => Response::json(
@@ -10602,7 +10777,20 @@ fn handle_neighborhood_roster(state: &ApiState, request: &Request) -> Response {
         }
     }
     match store.neighborhood_family_roster_set(&roster) {
-        Ok(()) => Response::json(200, family_roster_json(&roster).to_string()),
+        Ok(()) => {
+            let mut members = roster.member_pubkeys.clone();
+            if !members.contains(&household_founder) {
+                members.push(household_founder);
+            }
+            replicate_hood_family_devices_from_home(
+                state,
+                &store,
+                &household_founder,
+                &members,
+                roster.updated_at,
+            );
+            Response::json(200, family_roster_json(&roster).to_string())
+        }
         Err(e) => {
             neighborhood_reject(&format!("roster store error: {e}"));
             Response::json_error(500, "Internal error")
@@ -10621,7 +10809,7 @@ fn handle_neighborhood_clan(state: &ApiState, request: &Request) -> Response {
         return r;
     }
     let store = state.store.lock().unwrap();
-    let clan = clan_config_get(&store);
+    let clan = store.clan_config_get();
     match store.neighborhood_members_list() {
         Ok(rows) => {
             let members: Vec<serde_json::Value> =
@@ -10657,7 +10845,7 @@ fn hood_family_key(store: &Store, founder: &[u8; PUBKEY_SIZE], key: &[u8; PUBKEY
 /// or checked. Standing is proven on the hood store
 /// (`hood_host_approver`: host roster key with a founder or
 /// super-user role), or, on the host family's own box, against
-/// that family's home store (`state.home_store`), where home
+/// that family's home store (`state.hood_homes`), where home
 /// roles live in production.
 fn is_host_approver(
     state: &ApiState,
@@ -10668,16 +10856,16 @@ fn is_host_approver(
     if store.hood_host_approver(&visit.host_household_founder_pubkey, requester) {
         return true;
     }
-    if let Some(home_store) = &state.home_store {
+    if let Some((home_store, _)) = state
+        .hood_homes
+        .get(&visit.host_household_founder_pubkey)
+    {
         let home = home_store.lock().unwrap();
-        let home_founder = home.member_role_founders_pubkey().ok().flatten();
-        if home_founder == Some(visit.host_household_founder_pubkey) {
-            return matches!(
-                home.member_role_get(requester),
-                Ok(crate::store::HouseholdMemberRole::Founder
-                    | crate::store::HouseholdMemberRole::SuperUser)
-            );
-        }
+        return matches!(
+            home.member_role_get(requester),
+            Ok(crate::store::HouseholdMemberRole::Founder
+                | crate::store::HouseholdMemberRole::SuperUser)
+        );
     }
     false
 }
@@ -11136,13 +11324,7 @@ fn neighborhood_remove_common(
             // router unregisters + moves files aside; flagging the
             // state here also stops a directly held state serving.
             let local_due = household_founder == neighborhood_founder
-                || state
-                    .home_store
-                    .as_ref()
-                    .and_then(|h| h.lock().ok())
-                    .and_then(|g| g.member_role_founders_pubkey().ok().flatten())
-                    .map(|f| f == household_founder)
-                    .unwrap_or(false);
+                || state.hood_homes.hosts_household(&household_founder);
             if local_due {
                 if let Err(e) = store.neighborhood_drop_mesh_peers() {
                     eprintln!(
@@ -11217,11 +11399,14 @@ fn handle_neighborhood_remove(state: &ApiState, request: &Request) -> Response {
         founding_reject("remove body malformed");
         return Response::json_error(400, "Invalid remove body");
     };
+    // The one neighborhood-founder resolver (Store): clan config,
+    // else active member rows — the same gate admit/invite/founding
+    // use, so a founder authorized on one path is authorized on
+    // remove.
     let clan_founder = {
         let store = state.store.lock().unwrap();
-        clan_config_get(&store).map(|c| c.neighborhood_founder_pubkey)
-    }
-    .or_else(|| dataset_founder_pubkey(state).and_then(|h| hex_decode_32(&h)));
+        store.hood_neighborhood_founder_pubkey()
+    };
     if clan_founder != Some(neighborhood_founder) {
         founding_reject("remove signer is not the neighborhood founder");
         return Response::json_error(403, "Only the neighborhood founder may remove a household");
@@ -11351,7 +11536,8 @@ fn require_neighborhood_founder(
 ) -> std::result::Result<[u8; PUBKEY_SIZE], Response> {
     let requester = authenticate_enrolled(state, request, context)?;
     let expected = if state.is_neighborhood {
-        hood_neighborhood_founder(state)
+        let store = state.store.lock().unwrap();
+        store.hood_neighborhood_founder_pubkey()
     } else {
         // Front Door founding invite runs on the home dataset;
         // the neighborhood founder is the primary household founder.
@@ -14148,7 +14334,15 @@ fn neighborhood_organizer_effective(state: &ApiState, neighborhood_founder: &[u8
 
 fn handle_neighborhood_organizer_get(state: &ApiState, request: &Request) -> Response {
     if let Err(r) = authenticate_enrolled(state, request, "neighborhood organizer get") { return r; }
-    let founder = dataset_founder_pubkey(state).and_then(|h| hex_decode_32(&h));
+    // Default organizer is this dataset's founder: the neighborhood
+    // founder (single Store resolver) on a hood dataset, the primary
+    // household founder on the home dataset.
+    let founder = if state.is_neighborhood {
+        let store = state.store.lock().unwrap();
+        store.hood_neighborhood_founder_pubkey()
+    } else {
+        dataset_founder_pubkey(state).and_then(|h| hex_decode_32(&h))
+    };
     let store = state.store.lock().unwrap();
     let stored = store.neighborhood_organizer_get().ok().flatten();
     let effective = stored.or(founder);
@@ -17602,9 +17796,9 @@ mod tests {
         assert!(recent_b.iter().any(|m| !m.session_id.is_empty()), "cousin B sees hood message");
         assert_eq!(decrypt_text(&hood, &cousin_b, recent_b.iter().find(|m| !m.session_id.is_empty()).unwrap()).unwrap(), "hood hello");
 
-        // Announcements on the bulletin board (adult = parent/admin class).
-        let ann = crate::intercom::build_house_announcement_envelope(&adult.ks, "phone", "BBQ Sunday", now_epoch()).unwrap();
-        assert_eq!(submit_content(&hood, &adult, &ann).status, 202);
+        // Announcements on the bulletin board (household founder on hood).
+        let ann = crate::intercom::build_house_announcement_envelope(&cousin_a.ks, "phone", "BBQ Sunday", now_epoch()).unwrap();
+        assert_eq!(submit_content(&hood, &cousin_a, &ann).status, 202);
         let resp = handle_request(&hood, &signed_get(&cousin_b, "/announcements", ""));
         assert_eq!(resp.status, 200);
         assert!(String::from_utf8_lossy(&resp.body).contains("BBQ Sunday"));
@@ -17712,8 +17906,8 @@ mod tests {
         }
         let hood = hood0.with_neighborhood(true).with_home_carry(Some(home.store.clone()), Some(scanner.clone()));
         // Family membership in the hood for both households.
-        seed_hood_family(&hood, &kid.member_pk, &kid.member_pk, &[kid.member_pk]);
-        seed_hood_family(&hood, &kid.member_pk, &cousin.member_pk, &[cousin.member_pk]);
+        seed_hood_family(&hood, &founder.member_pk, &founder.member_pk, &[founder.member_pk, kid.member_pk]);
+        seed_hood_family(&hood, &founder.member_pk, &cousin.member_pk, &[cousin.member_pk]);
         let (_, created) = create_group(&hood, &kid, "Bulletin", &[&cousin]);
         let (group_id, _hex) = group_id_of(&created);
         let session = [0x51u8; 16];
@@ -17941,8 +18135,8 @@ mod tests {
         let (s, created) = create_group(hood, &sc.guest, "GuestPorch", &[]);
         assert_eq!(s, 200, "guest creates a shared-room group: {created}");
         // A host announcement is readable by the guest, never postable by one.
-        let ann = crate::intercom::build_house_announcement_envelope(&sc.host_parent.ks, "phone", "Porch BBQ", now_epoch()).unwrap();
-        assert_eq!(submit_content(hood, &sc.host_parent, &ann).status, 202);
+        let ann = crate::intercom::build_house_announcement_envelope(&sc.host_founder.ks, "phone", "Porch BBQ", now_epoch()).unwrap();
+        assert_eq!(submit_content(hood, &sc.host_founder, &ann).status, 202);
         let resp = handle_request(hood, &signed_get(&sc.guest, "/announcements", ""));
         assert!(String::from_utf8_lossy(&resp.body).contains("Porch BBQ"));
         let guest_ann = crate::intercom::build_house_announcement_envelope(&sc.guest.ks, "phone", "Guest announcement", now_epoch()).unwrap();
@@ -19137,6 +19331,89 @@ mod tests {
     }
 
     #[test]
+    fn hood_remove_founder_gate_uses_member_row_resolver_without_clan() {
+        use ed25519_dalek::Signer as _;
+        let now = now_epoch();
+        let (router_a, _router_b, fa, _ma, hb, _mb, hood_a, _hood_b) = purge_found_and_join(now);
+        // Clan-config JSON has not landed on this copy (replication
+        // stage): active member rows still name the founder. The
+        // remove gate must resolve through the same Store resolver
+        // as admit (CB-8/B1), not clan-config-only.
+        {
+            let s = hood_a.lock().unwrap();
+            s.connection()
+                .execute("DELETE FROM household_config WHERE key = 'clan_config'", [])
+                .unwrap();
+            assert_eq!(s.hood_neighborhood_founder_pubkey(), Some(fa.member_pk));
+        }
+        let at = now + 60;
+        // A non-founder claiming founder authority is refused.
+        let bad_sig = hb
+            .member
+            .sign(&crate::identity::neighborhood_remove_digest(&hb.member_pk, &hb.member_pk, at))
+            .to_bytes();
+        let mut req = bare_request("POST", "/neighborhood/remove");
+        req.body = json!({"neighborhood_founder_pubkey": hex_encode(&hb.member_pk), "household_founder_pubkey": hex_encode(&hb.member_pk), "removed_at": at, "signature": hex_encode(&bad_sig)}).to_string().into_bytes();
+        assert_eq!(router_a.handle(&prefixed(req, "/d/hood")).status, 403);
+        // The neighborhood founder (member-row stage) removes B.
+        let sig = fa
+            .member
+            .sign(&crate::identity::neighborhood_remove_digest(&fa.member_pk, &hb.member_pk, at))
+            .to_bytes();
+        let mut req = bare_request("POST", "/neighborhood/remove");
+        req.body = json!({"neighborhood_founder_pubkey": hex_encode(&fa.member_pk), "household_founder_pubkey": hex_encode(&hb.member_pk), "removed_at": at, "signature": hex_encode(&sig)}).to_string().into_bytes();
+        let resp = router_a.handle(&prefixed(req, "/d/hood"));
+        assert_eq!(resp.status, 200, "remove without clan: {}", String::from_utf8_lossy(&resp.body));
+        let s = hood_a.lock().unwrap();
+        let row = s.neighborhood_member_get(&hb.member_pk).unwrap().expect("member row");
+        assert_eq!(row.status, "removed");
+    }
+
+    #[test]
+    fn hood_partial_clan_blob_is_unfounded_in_parse_and_resolver() {
+        use ed25519_dalek::Signer as _;
+        let now = now_epoch();
+        let (router_a, _router_b, fa, _ma, hb, _mb, hood_a, _hood_b) = purge_found_and_join(now);
+        // A partial blob naming the WRONG founder: founder field
+        // present, every other required field missing. The one
+        // Store parse rejects it (handlers see unfounded) and the
+        // founder resolver falls through to active member rows —
+        // it must NOT scrape the partial founder (CB-8/B2).
+        let partial =
+            json!({"neighborhood_founder_pubkey": hex_encode(&hb.member_pk)}).to_string();
+        {
+            let s = hood_a.lock().unwrap();
+            s.clan_config_raw_set(&partial, &fa.member_pk, now).unwrap();
+            assert!(s.clan_config_get().is_none(), "partial blob must not parse as a ClanConfig");
+            assert_eq!(s.hood_neighborhood_founder_pubkey(), Some(fa.member_pk));
+        }
+        // Handlers agree: the clan read is unfounded.
+        let resp = multi_hood_clan(&router_a, "hood", &fa);
+        assert_eq!(resp.status, 200, "clan: {}", String::from_utf8_lossy(&resp.body));
+        let v: serde_json::Value = serde_json::from_slice(&resp.body).unwrap();
+        assert!(v["clan_config"].is_null(), "clan_config must be null for partial blob: {v}");
+        // The founder gate follows the resolver, not the scrape:
+        // fa (member rows) may remove hb; the partial blob's
+        // named founder hb may not.
+        let at = now + 60;
+        let bad_sig = hb
+            .member
+            .sign(&crate::identity::neighborhood_remove_digest(&hb.member_pk, &hb.member_pk, at))
+            .to_bytes();
+        let mut req = bare_request("POST", "/neighborhood/remove");
+        req.body = json!({"neighborhood_founder_pubkey": hex_encode(&hb.member_pk), "household_founder_pubkey": hex_encode(&hb.member_pk), "removed_at": at, "signature": hex_encode(&bad_sig)}).to_string().into_bytes();
+        assert_eq!(router_a.handle(&prefixed(req, "/d/hood")).status, 403);
+        let sig = fa
+            .member
+            .sign(&crate::identity::neighborhood_remove_digest(&fa.member_pk, &hb.member_pk, at))
+            .to_bytes();
+        let mut req = bare_request("POST", "/neighborhood/remove");
+        req.body = json!({"neighborhood_founder_pubkey": hex_encode(&fa.member_pk), "household_founder_pubkey": hex_encode(&hb.member_pk), "removed_at": at, "signature": hex_encode(&sig)}).to_string().into_bytes();
+        let resp = router_a.handle(&prefixed(req, "/d/hood"));
+        assert_eq!(resp.status, 200, "remove over partial blob: {}", String::from_utf8_lossy(&resp.body));
+    }
+
+    #[test]
     fn hood_purge_retire_moves_files_aside_recoverably() {
         let now = now_epoch();
         let base = std::env::temp_dir().join(format!("tinyweb-hoodpurge-{}-{}", std::process::id(), now));
@@ -19166,7 +19443,7 @@ mod tests {
     }
 
     #[test]
-    fn founding_registers_founder_as_hex_text_hood_user() {
+    fn founding_records_roster_and_devices_without_hood_users() {
         use ed25519_dalek::Signer as _;
         let now = now_epoch();
         let fa = make_identity(31, 32, "phone", now);
@@ -19185,6 +19462,7 @@ mod tests {
                     crate::store::HouseholdMemberRole::User,
                 )
                 .unwrap();
+            store.device_add(&ma.cert, now).unwrap();
         }
         let hood = empty_state()
             .with_neighborhood(true)
@@ -19228,34 +19506,24 @@ mod tests {
         ));
         assert_eq!(resp.status, 200, "found: {}", String::from_utf8_lossy(&resp.body));
 
-        // The founder (and the family's other resident member) are
-        // registered in the hood store as hex-text users, exactly
-        // as primary registration writes them.
         let hood_store = hood_store_handle.lock().unwrap();
-        assert!(hood_store.user_exists(&fa.member_pk));
-        assert!(hood_store.user_exists(&ma.member_pk));
-        let (founder_type, member_type): (String, String) = {
-            let conn = hood_store.connection();
-            (
-                conn.query_row(
-                    "SELECT typeof(pubkey) FROM users WHERE pubkey = ?1",
-                    rusqlite::params![hex_encode(&fa.member_pk)],
-                    |row| row.get(0),
-                )
-                .unwrap(),
-                conn.query_row(
-                    "SELECT typeof(pubkey) FROM users WHERE pubkey = ?1",
-                    rusqlite::params![hex_encode(&ma.member_pk)],
-                    |row| row.get(0),
-                )
-                .unwrap(),
-            )
-        };
-        assert_eq!(founder_type, "text");
-        assert_eq!(member_type, "text");
+        assert_eq!(hood_store.user_count().unwrap(), 0, "hood store has no users table enrollment");
+        assert!(!hood_store.user_exists(&fa.member_pk));
+        assert!(!hood_store.user_exists(&ma.member_pk));
+        assert!(hood_store.hood_family_member_authorized(&fa.member_pk));
+        assert!(hood_store.hood_family_member_authorized(&ma.member_pk));
+        assert!(
+            hood_store
+                .device_is_trusted(&fa.member_pk, &fa.device_pk, now)
+                .unwrap()
+        );
+        assert!(
+            hood_store
+                .device_is_trusted(&ma.member_pk, &ma.device_pk, now)
+                .unwrap()
+        );
 
-        // A user_exists-gated feature actor check (events) passes
-        // against the founded hood store.
+        // Roster membership plus replicated devices satisfy check_actor.
         let event = crate::proto::CalendarEvent {
             event_id: vec![0xE1; 16],
             title: "Founding BBQ".to_string(), notes: String::new(), location: String::new(),
@@ -19438,15 +19706,11 @@ mod tests {
         let resp = router.handle(&found_req);
         assert_eq!(resp.status, 401, "replayed found: {}", String::from_utf8_lossy(&resp.body));
         assert!(String::from_utf8_lossy(&resp.body).contains("Replayed request"));
-        // The founding family's HOME is its household row plus
-        // its roster, read from the primary dataset at founding;
-        // its members are also registered as hood users (hex
-        // text), so user_exists-gated hood features admit them.
         {
             let hood_store = hood_store_handle.lock().unwrap();
-            assert_eq!(hood_store.user_count().unwrap(), 2);
-            assert!(hood_store.user_exists(&fa.member_pk));
-            assert!(hood_store.user_exists(&ma.member_pk));
+            assert_eq!(hood_store.user_count().unwrap(), 0);
+            assert!(hood_store.hood_family_member_authorized(&fa.member_pk));
+            assert!(hood_store.hood_family_member_authorized(&ma.member_pk));
             let roster = hood_store
                 .neighborhood_family_roster_get(&fa.member_pk)
                 .unwrap()
@@ -19588,9 +19852,9 @@ mod tests {
         }
         {
             let hood_store = hood_store_handle.lock().unwrap();
-            assert_eq!(hood_store.user_count().unwrap(), 4);
-            assert!(hood_store.user_exists(&hb.member_pk));
-            assert!(hood_store.user_exists(&mb.member_pk));
+            assert_eq!(hood_store.user_count().unwrap(), 0);
+            assert!(hood_store.hood_family_member_authorized(&hb.member_pk));
+            assert!(hood_store.hood_family_member_authorized(&mb.member_pk));
             let roster = hood_store
                 .neighborhood_family_roster_get(&hb.member_pk)
                 .unwrap()
@@ -19697,6 +19961,14 @@ mod tests {
             store.neighborhood_family_roster_set(&signed_roster(&hb, &[hb.member_pk, mb.member_pk])).unwrap();
             assert_eq!(store.user_count().unwrap(), 0);
             assert!(!store.user_exists(&mb.member_pk));
+            let install_roster_device = |m: &GroupTestMember| {
+                let cert =
+                    crate::identity::issue_device_certificate(&m.ks, "phone", now, 0).unwrap();
+                store.device_add(&cert, now).unwrap();
+            };
+            for m in [&fa, &ma, &hb, &mb] {
+                install_roster_device(m);
+            }
         }
 
         // Members list: roster member reads it, non-member refused.
@@ -19825,6 +20097,12 @@ mod tests {
             &signed_request_with_body(&fa.member, &fa.member_pk, "POST", "/neighborhood/found", "", now, found_body.to_string().as_bytes()),
         );
         assert_eq!(resp.status, 200, "found A: {}", String::from_utf8_lossy(&resp.body));
+        {
+            let store = hood_a.store.lock().unwrap();
+            store.device_add(&fa.cert, now).unwrap();
+            store.device_add(&fa2.cert, now).unwrap();
+            store.device_add(&ma.cert, now).unwrap();
+        }
         let poll_a = handle_request(&hood_a, &signed_request(&fa.member, &fa.member_pk, "GET", "/lobby/presence", "room=game-room", now));
         assert_eq!(poll_a.status, 200, "A poll: {}", String::from_utf8_lossy(&poll_a.body));
 
@@ -19848,13 +20126,16 @@ mod tests {
                 }
                 for roster in src.neighborhood_family_rosters_list().unwrap() {
                     assert!(dst.neighborhood_family_roster_merge_replicated(&roster).unwrap());
+                    for member in &roster.member_pubkeys {
+                        dst.replicate_member_devices_from(&src, member, now).unwrap();
+                    }
                 }
                 if variant == "roster-only" {
                     assert_eq!(dst.neighborhood_members_list().unwrap().len(), 0);
                     assert_eq!(dst.roster_users_list().unwrap().len(), 0);
-                    assert!(hood_replicated_founder_authorized(&dst, &fa.member_pk));
-                    assert!(!hood_replicated_founder_authorized(&dst, &ma.member_pk));
-                    assert!(!hood_replicated_founder_authorized(&dst, &stranger.member_pk));
+                    assert!(dst.hood_replicated_household_founder_authorized( &fa.member_pk));
+                    assert!(!dst.hood_replicated_household_founder_authorized( &ma.member_pk));
+                    assert!(!dst.hood_replicated_household_founder_authorized( &stranger.member_pk));
                 }
             }
             // Second founder device polls presence on B.
@@ -19896,7 +20177,7 @@ mod tests {
                     updated_at: now,
                     signature: sig,
                 }).unwrap();
-                assert!(!hood_replicated_founder_authorized(&dst, &fa.member_pk), "{label}");
+                assert!(!dst.hood_replicated_household_founder_authorized( &fa.member_pk), "{label}");
                 assert_eq!(dst.hood_member_role(&fa.member_pk), None, "{label}");
             }
             let poll = handle_request(&hood_c, &signed_request(&fa2.member, &fa2.member_pk, "GET", "/lobby/presence", "room=game-room", now));
@@ -19926,7 +20207,7 @@ mod tests {
             for roster in src.neighborhood_family_rosters_list().unwrap() {
                 assert!(dst.neighborhood_family_roster_merge_replicated(&roster).unwrap());
             }
-            assert!(hood_replicated_founder_authorized(&dst, &fa.member_pk));
+            assert!(dst.hood_replicated_household_founder_authorized( &fa.member_pk));
         }
         let poll = handle_request(&hood_b, &signed_request(&fa2.member, &fa2.member_pk, "GET", "/lobby/presence", "room=game-room", now));
         assert_eq!(poll.status, 200, "B poll before tombstone: {}", String::from_utf8_lossy(&poll.body));
@@ -19955,7 +20236,7 @@ mod tests {
             assert!(tombstoned);
             // The gate's cleanup already deleted the roster copy.
             assert_eq!(dst.neighborhood_family_rosters_list().unwrap().len(), 0);
-            assert!(!hood_replicated_founder_authorized(&dst, &fa.member_pk));
+            assert!(!dst.hood_replicated_household_founder_authorized( &fa.member_pk));
             assert_eq!(dst.hood_member_role(&fa.member_pk), None);
         }
         let poll_after = handle_request(&hood_b, &signed_request(&fa2.member, &fa2.member_pk, "GET", "/lobby/presence", "room=game-room", now));
@@ -20005,8 +20286,14 @@ mod tests {
                 signature: sig.to_vec(),
             }).unwrap();
             assert_eq!(store.user_count().unwrap(), 0);
-            // The gap's precondition: no device rows on a hood store.
-            assert!(store.device_list(&ma.member_pk).unwrap().is_empty());
+            let install_roster_device = |m: &GroupTestMember| {
+                let cert =
+                    crate::identity::issue_device_certificate(&m.ks, "phone", now, 0).unwrap();
+                store.device_add(&cert, now).unwrap();
+            };
+            for m in [&fa, &ma] {
+                install_roster_device(m);
+            }
         }
         // Founder submits a 178 addressed to the roster member.
         let env = crate::lobby::build_lobby_signal_envelope(
@@ -20564,7 +20851,7 @@ mod tests {
         assert_eq!(router.dataset_names(), names_before);
         let held = router.dataset_state(&derived).unwrap();
         let store = held.store.lock().unwrap();
-        assert_eq!(clan_config_get(&store).unwrap().neighborhood_name, "Other Clan");
+        assert_eq!(store.clan_config_get().unwrap().neighborhood_name, "Other Clan");
         drop(store);
         // Joining the SAME neighborhood twice stays idempotent.
         let body = multi_hood_join_body("Birch Clan", "hood-111aaa222bbb", &hb, &household_id);
@@ -20608,7 +20895,7 @@ mod tests {
         assert_eq!(renewed["clan_config"]["founded_at"], now + 999);
         let held = router.dataset_state(&first).unwrap();
         let store = held.store.lock().unwrap();
-        assert_eq!(clan_config_get(&store).unwrap().founded_at, now + 100, "first founding stays untouched");
+        assert_eq!(store.clan_config_get().unwrap().founded_at, now + 100, "first founding stays untouched");
     }
 
     #[test]
@@ -20630,7 +20917,7 @@ mod tests {
         {
             let hood = router.dataset_state("hood").unwrap();
             let store = hood.store.lock().unwrap();
-            assert!(clan_config_get(&store).is_none(), "failed founding must leave no clan behind");
+            assert!(store.clan_config_get().is_none(), "failed founding must leave no clan behind");
         }
         // Repair and retry the same founding: it now succeeds whole.
         {
@@ -20653,7 +20940,223 @@ mod tests {
         assert_eq!(router.dataset_names(), names_before);
         let held = router.dataset_state(&derived).unwrap();
         let store = held.store.lock().unwrap();
-        assert_eq!(clan_config_get(&store).unwrap().neighborhood_name, "Other Clan");
+        assert_eq!(store.clan_config_get().unwrap().neighborhood_name, "Other Clan");
+    }
+
+    #[test]
+    fn build_dataset_state_one_builder_for_startup_and_runtime_hoods() {
+        let now = now_epoch();
+        let recovery_pk = SigningKey::from_bytes(&[99u8; 32]).verifying_key().to_bytes();
+        let fa = make_identity(31, 32, "phone", now);
+        let hb = make_identity(41, 42, "phone", now);
+        let mut reader = crate::keystore::Keystore::new();
+        reader.generate_keypair().unwrap();
+        let reader_pk = reader.get_public_key().unwrap();
+        let node_signing = SigningKey::from_bytes(&[0x5Au8; 32]);
+        let node_pk = node_signing.verifying_key().to_bytes();
+        let scanner = Arc::new(
+            crate::scanner::BoxScanner::with_classifier(
+                node_signing,
+                reader,
+                Box::new(crate::scanner::WordlistClassifier),
+            )
+            .unwrap(),
+        );
+        let primary = empty_state()
+            .with_node_identity("box.local".to_string(), 8000, 9000, Some(node_pk))
+            .with_tls_cert_sha256(Some("aabbcc".to_string()))
+            .with_reader_pubkey(Some(reader_pk));
+        seed_founder(&primary, &fa, &recovery_pk, now);
+        let router = DatasetRouter::new(primary).with_dataset_policy(DatasetBuildPolicy {
+            classifier_enabled: true,
+            light_datasets: Vec::new(),
+            full_datasets: Vec::new(),
+            validator_off_datasets: vec!["hood-off".to_string()],
+            shared_scanner: Some(scanner.clone()),
+        });
+        let fresh_store = || {
+            let s = Store::open_in_memory().unwrap();
+            s.init_schema().unwrap();
+            Arc::new(Mutex::new(s))
+        };
+        let blobs = std::path::PathBuf::from("/tmp/tw-build-dataset-state-test");
+        // Runtime-created shape (founding founder hint, as
+        // POST /neighborhoods/create passes it): primary-founded
+        // hood is Full with the shared scanner; the listed name is
+        // validator-off; box-global fields come from the primary.
+        let runtime = router.build_dataset_state(
+            "hood-off",
+            fresh_store(),
+            blobs.clone(),
+            true,
+            Some(&hex_encode(&fa.member_pk)),
+        );
+        assert!(runtime.is_neighborhood);
+        assert!(runtime.validator_off, "listed hood name must be validator-off");
+        assert!(!runtime.dataset_light, "primary-founded hood stays Full");
+        assert!(
+            runtime.scanner.as_ref().is_some_and(|s| Arc::ptr_eq(s, &scanner)),
+            "Full hood carries the shared scanner"
+        );
+        assert_eq!(runtime.node_address, "box.local");
+        assert_eq!(runtime.node_api_port, 8000);
+        assert_eq!(runtime.node_gossip_port, 9000);
+        assert_eq!(runtime.node_pubkey, Some(node_pk));
+        assert_eq!(runtime.reader_pubkey, Some(reader_pk));
+        assert_eq!(runtime.tls_cert_sha256.as_deref(), Some("aabbcc"));
+        assert!(runtime.hood_homes.hosts_household(&fa.member_pk));
+        // Foreign-founded hood (join hint): LIGHT, no scanner.
+        let foreign = router.build_dataset_state(
+            "hood-foreign",
+            fresh_store(),
+            blobs.clone(),
+            true,
+            Some(&hex_encode(&hb.member_pk)),
+        );
+        assert!(foreign.dataset_light, "foreign-founded hood runs LIGHT");
+        assert!(foreign.scanner.is_none(), "LIGHT hood carries no scanner");
+        assert!(!foreign.validator_off, "unlisted hood name stays validator-ON");
+        // Non-neighborhood datasets are never opted out, even when
+        // the name is listed.
+        let home = router.build_dataset_state(
+            "hood-off",
+            fresh_store(),
+            blobs.clone(),
+            false,
+            Some(&hex_encode(&fa.member_pk)),
+        );
+        assert!(!home.validator_off);
+        // Startup-restored shape (no hint; founder derived from the
+        // persisted clan_config) derives the identical posture for
+        // the identical founding founder.
+        let restored_store = fresh_store();
+        let restored_seed = ApiState::new(
+            restored_store.clone(),
+            None,
+            GossipValidationConfig {
+                max_clock_skew_seconds: 300,
+                message_ttl_seconds: 30 * 24 * 60 * 60,
+                max_payload_bytes: 1024 * 1024,
+            },
+        );
+        multi_hood_seed_clan(&restored_seed, &hb.member_pk, "Birch Clan", now);
+        let restored = router.build_dataset_state("hood-foreign", restored_store, blobs, true, None);
+        assert_eq!(restored.dataset_light, foreign.dataset_light);
+        assert_eq!(restored.scanner.is_none(), foreign.scanner.is_none());
+        assert_eq!(restored.validator_off, foreign.validator_off);
+    }
+
+    #[test]
+    fn build_dataset_state_derives_hood_founder_through_store_resolver() {
+        // Merge resolution (wt-shimhoodstate into main dd8fd12):
+        // the builder's no-hint derivation goes through the one
+        // Store founder resolver, so a pre-clan hood (active
+        // member rows only, or a partial clan blob the single
+        // Store parse rejects) postures by the resolved founder,
+        // exactly like the actor/founder gates — never by a
+        // hood users row or a founder-field scrape.
+        let now = now_epoch();
+        let recovery_pk = SigningKey::from_bytes(&[99u8; 32]).verifying_key().to_bytes();
+        let fa = make_identity(31, 32, "phone", now);
+        let hb = make_identity(41, 42, "phone", now);
+        let primary = empty_state();
+        seed_founder(&primary, &fa, &recovery_pk, now);
+        let router = DatasetRouter::new(primary).with_dataset_policy(DatasetBuildPolicy {
+            classifier_enabled: true,
+            light_datasets: Vec::new(),
+            full_datasets: Vec::new(),
+            validator_off_datasets: Vec::new(),
+            shared_scanner: None,
+        });
+        let fresh_store = || {
+            let s = Store::open_in_memory().unwrap();
+            s.init_schema().unwrap();
+            Arc::new(Mutex::new(s))
+        };
+        let blobs = std::path::PathBuf::from("/tmp/tw-build-dataset-state-test");
+        let seed_active_member =
+            |store: &Arc<Mutex<Store>>, household: &[u8; 32], founder: &[u8; 32]| {
+                let s = store.lock().unwrap();
+                s.neighborhood_member_admit(household, "Household", founder, now, &[])
+                    .unwrap();
+                assert!(s.neighborhood_member_accept(household, now, &[]).unwrap());
+            };
+        // Pre-clan stage: active member rows name the foreign
+        // founder; no clan_config has landed. Resolver -> hb, so
+        // the restored hood is LIGHT (neighborhood default).
+        let pre_clan = fresh_store();
+        seed_active_member(&pre_clan, &hb.member_pk, &hb.member_pk);
+        assert_eq!(
+            pre_clan.lock().unwrap().hood_neighborhood_founder_pubkey(),
+            Some(hb.member_pk)
+        );
+        let built =
+            router.build_dataset_state("hood-pre-clan", pre_clan, blobs.clone(), true, None);
+        assert!(
+            built.dataset_light,
+            "member-row foreign founder must posture LIGHT"
+        );
+        // Partial clan blob naming the PRIMARY founder: the single
+        // Store parse rejects it, resolution falls through to the
+        // member rows (hb) — the scrape must not win (Full).
+        let partial = fresh_store();
+        seed_active_member(&partial, &hb.member_pk, &hb.member_pk);
+        {
+            let s = partial.lock().unwrap();
+            let raw =
+                json!({"neighborhood_founder_pubkey": hex_encode(&fa.member_pk)}).to_string();
+            s.clan_config_raw_set(&raw, &hb.member_pk, now).unwrap();
+            assert!(s.clan_config_get().is_none());
+        }
+        let built =
+            router.build_dataset_state("hood-partial", partial, blobs.clone(), true, None);
+        assert!(
+            built.dataset_light,
+            "partial clan blob must not scrape the primary founder"
+        );
+        // Home (non-neighborhood) extra keeps the founder-row rung:
+        // a primary-founded row postures Full, as before the merge.
+        let home_store = {
+            let state = empty_state();
+            seed_founder(&state, &fa, &recovery_pk, now);
+            state.store.clone()
+        };
+        let built = router.build_dataset_state("home-extra", home_store, blobs, false, None);
+        assert!(!built.dataset_light, "primary-founded home extra stays Full");
+    }
+
+    #[test]
+    fn runtime_created_hood_honors_validator_off_and_light_posture() {
+        let now = now_epoch();
+        let (router, fa, _ma, hb, _mb) = multi_hood_router();
+        let derived = crate::derive_neighborhood_dataset_name(&fa.member_pk, "Birch Clan", now + 100);
+        let router = router.with_dataset_policy(DatasetBuildPolicy {
+            classifier_enabled: true,
+            light_datasets: Vec::new(),
+            full_datasets: Vec::new(),
+            validator_off_datasets: vec![derived.clone()],
+            shared_scanner: None,
+        });
+        // Found-create at runtime: the created hood honors the
+        // box validator opt-out for its (derived) name.
+        let resp = multi_hood_found_hood(&router, &fa, "Maple Clan", now);
+        assert_eq!(resp.status, 200, "found structural hood: {}", String::from_utf8_lossy(&resp.body));
+        let resp = multi_hood_create(&router, &fa, "Birch Clan", now + 100);
+        assert_eq!(resp.status, 200, "create: {}", String::from_utf8_lossy(&resp.body));
+        let held = router.dataset_state(&derived).unwrap();
+        assert!(held.is_neighborhood);
+        assert!(held.validator_off, "runtime hood must honor validator opt-out");
+        assert!(!held.dataset_light, "primary-founded hood stays Full");
+        let resp = multi_hood_clan(&router, &derived, &fa);
+        assert_eq!(resp.status, 403, "validator-off hood refuses: {}", String::from_utf8_lossy(&resp.body));
+        // Join-create at runtime for a foreign neighborhood: LIGHT
+        // by the same neighborhood-default rule startup applies.
+        let body = multi_hood_join_body("Cedar Clan", "hood-joinlight", &hb, &hex_encode(&hb.member_pk));
+        let resp = multi_hood_join(&router, &fa, &body);
+        assert_eq!(resp.status, 200, "join: {}", String::from_utf8_lossy(&resp.body));
+        let joined = router.dataset_state("hood-joinlight").unwrap();
+        assert!(joined.dataset_light, "foreign joined hood runs LIGHT at runtime creation");
+        assert!(!joined.validator_off);
     }
 
     fn router_datasets_listing_null_founder_and_light_posture() {

@@ -326,21 +326,15 @@ fn check_header(
     Ok(())
 }
 
-fn check_actor_enrolled(store: &Store, member: &[u8; PUBKEY_SIZE], device: &[u8; PUBKEY_SIZE], now: u64) -> Result<()> {
-    if !store.registered_or_hood_member(member) {
-        return Err(Error::ActorNotEnrolled(format!(
-            "acting member={} is not registered",
-            hex(member)
-        )));
-    }
-    if !store.device_trusted_for_member(member, device, now)? {
-        return Err(Error::ActorNotEnrolled(format!(
-            "member={} device={}",
-            hex(member),
-            hex(device)
-        )));
-    }
-    Ok(())
+fn check_actor_enrolled(
+    store: &Store,
+    member: &[u8; PUBKEY_SIZE],
+    device: &[u8; PUBKEY_SIZE],
+    now: u64,
+) -> Result<()> {
+    store
+        .check_actor(member, device, now)
+        .map_err(|e| Error::ActorNotEnrolled(crate::store::actor_gate_message(e)))
 }
 
 /// Verify a game-record envelope for ingest (gossip) or
@@ -427,7 +421,7 @@ fn verify_game_record_envelope_inner(
         }
         for player in &record.players {
             let player_key = key_arg(player, "player pubkey")?;
-            if !store.registered_or_hood_member(player_key) {
+            if store.check_actor_member(player_key).is_err() {
                 return Err(Error::ActorNotEnrolled(format!(
                     "player member={} is not registered",
                     hex(player_key)

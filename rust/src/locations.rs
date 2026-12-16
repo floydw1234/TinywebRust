@@ -342,19 +342,9 @@ fn verify_location_envelope_inner(
     // trusted for its own member, so a record naming someone
     // else as the actor fails here even when every signature
     // on it verifies.
-    if !store.user_exists(actor_member) {
-        return Err(Error::ActorNotEnrolled(format!(
-            "publishing member={} is not registered",
-            hex(actor_member)
-        )));
-    }
-    if !store.device_is_trusted(actor_member, actor_device, now)? {
-        return Err(Error::ActorNotEnrolled(format!(
-            "member={} device={}",
-            hex(actor_member),
-            hex(actor_device)
-        )));
-    }
+    store
+        .check_actor(actor_member, actor_device, now)
+        .map_err(|e| Error::ActorNotEnrolled(crate::store::actor_gate_message(e)))?;
     if store.member_is_fledgling(actor_member)? {
         return Err(Error::NotAuthorized(
             "fledgling members may not publish location".into(),

@@ -1299,18 +1299,18 @@ pub fn apply_peer_roster_snapshot_from_wire(
     store: &Store,
     wire: &[u8],
 ) -> std::result::Result<crate::store::RosterMergeReport, String> {
-    apply_peer_roster_snapshot_from_wire_with_home(store, wire, None)
+    apply_peer_roster_snapshot_from_wire_with_home(store, wire, &crate::hood_homes::HoodHomeStores::default())
 }
 
 pub fn apply_peer_roster_snapshot_from_wire_with_home(
     store: &Store,
     wire: &[u8],
-    home_store: Option<&std::sync::Mutex<Store>>,
+    hood_homes: &crate::hood_homes::HoodHomeStores,
 ) -> std::result::Result<crate::store::RosterMergeReport, String> {
     let snapshot: serde_json::Value =
         serde_json::from_slice(wire).map_err(|e| format!("roster snapshot json: {e}"))?;
     let body_bytes = roster_unsigned_body_from_wire(wire)?;
-    apply_peer_roster_snapshot_verified(store, &snapshot, &body_bytes, home_store)
+    apply_peer_roster_snapshot_verified(store, &snapshot, &body_bytes, hood_homes)
 }
 
 /// Parse, verify, and merge a peer roster snapshot (parsed JSON).
@@ -1318,51 +1318,36 @@ pub fn apply_peer_roster_snapshot(
     store: &Store,
     snapshot: &serde_json::Value,
 ) -> std::result::Result<crate::store::RosterMergeReport, String> {
-    apply_peer_roster_snapshot_with_home(store, snapshot, None)
+    apply_peer_roster_snapshot_with_home(store, snapshot, &crate::hood_homes::HoodHomeStores::default())
 }
 
 pub fn apply_peer_roster_snapshot_with_home(
     store: &Store,
     snapshot: &serde_json::Value,
-    home_store: Option<&std::sync::Mutex<Store>>,
+    hood_homes: &crate::hood_homes::HoodHomeStores,
 ) -> std::result::Result<crate::store::RosterMergeReport, String> {
     let mut body = snapshot.clone();
     body.as_object_mut()
         .ok_or_else(|| "roster snapshot is not an object".to_string())?
         .remove("signature");
     let body_bytes = serde_json::to_vec(&body).map_err(|e| format!("roster body encode: {e}"))?;
-    apply_peer_roster_snapshot_verified(store, snapshot, &body_bytes, home_store)
+    apply_peer_roster_snapshot_verified(store, snapshot, &body_bytes, hood_homes)
 }
 
 fn maybe_stop_hood_replication_for_local_household(
     hood: &Store,
-    home_store: Option<&std::sync::Mutex<Store>>,
+    hood_homes: &crate::hood_homes::HoodHomeStores,
 ) {
-    let Some(home) = home_store else {
+    if hood_homes.local_household_founders().is_empty() {
         return;
-    };
-    let Ok(home_guard) = home.lock() else {
-        return;
-    };
-    let Ok(Some(household_founder)) = home_guard.member_role_founders_pubkey() else {
-        return;
-    };
-    drop(home_guard);
+    }
     // Hood-removal purge: a tombstone for this box's own household
     // (removed or withdrawn), or for the founding household (the
     // founder-side dissolve, which retires it for everyone), stops
     // replication here. Serving stops when the router retires the
     // dataset copy on its next request (see api::DatasetRouter).
     let founder_dissolved = hood
-        .clan_config_raw_get()
-        .ok()
-        .flatten()
-        .and_then(|raw| {
-            let v: serde_json::Value = serde_json::from_str(&raw).ok()?;
-            v.get("neighborhood_founder_pubkey")
-                .and_then(|x| x.as_str())
-                .and_then(hex_decode_32)
-        })
+        .hood_neighborhood_founder_pubkey()
         .and_then(|founder| {
             hood.neighborhood_member_get(&founder).ok().flatten()
         })
@@ -1374,12 +1359,15 @@ fn maybe_stop_hood_replication_for_local_household(
         }
         return;
     }
-    let Ok(Some(row)) = hood.neighborhood_member_get(&household_founder) else {
-        return;
-    };
-    if row.status == "removed" || row.status == "withdrawn" {
-        if let Err(e) = hood.neighborhood_drop_mesh_peers() {
-            eprintln!("sync roster: hood mesh peer drop failed (local household): {e}");
+    for household_founder in hood_homes.local_household_founders() {
+        let Ok(Some(row)) = hood.neighborhood_member_get(&household_founder) else {
+            continue;
+        };
+        if row.status == "removed" || row.status == "withdrawn" {
+            if let Err(e) = hood.neighborhood_drop_mesh_peers() {
+                eprintln!("sync roster: hood mesh peer drop failed (local household): {e}");
+            }
+            return;
         }
     }
 }
@@ -1388,7 +1376,7 @@ fn apply_peer_roster_snapshot_verified(
     store: &Store,
     snapshot: &serde_json::Value,
     body_bytes: &[u8],
-    home_store: Option<&std::sync::Mutex<Store>>,
+    hood_homes: &crate::hood_homes::HoodHomeStores,
 ) -> std::result::Result<crate::store::RosterMergeReport, String> {
     let version = snapshot
         .get("version")
@@ -1548,73 +1536,37 @@ fn apply_peer_roster_snapshot_verified(
     // a conflicting founder is refused and logged.
     if let Some(clan) = snapshot.get("clan_config").filter(|v| !v.is_null()) {
         let parsed = (|| -> Option<(crate::store::ClanConfig, String)> {
-            let founder = clan
-                .get("neighborhood_founder_pubkey")
-                .and_then(|v| v.as_str())
-                .and_then(hex_decode_32)?;
-            let name = clan.get("neighborhood_name")?.as_str()?.to_string();
-            let household_id = clan.get("household_id")?.as_str()?.to_string();
-            let founding_name = clan
-                .get("founding_household_name")
-                .and_then(|v| v.as_str())
-                .unwrap_or("")
-                .to_string();
-            let founded_at = clan.get("founded_at")?.as_u64()?;
-            let signature = clan
-                .get("signature")
-                .and_then(|v| v.as_str())
-                .and_then(hex_decode)?;
-            if crate::identity::verify_clan_founding(&founder, &household_id, &name, founded_at, &signature).is_err() {
+            // The single Store-owned clan parse, over the wire value.
+            let config = crate::store::ClanConfig::from_json_value(clan)?;
+            if crate::identity::verify_clan_founding(
+                &config.neighborhood_founder_pubkey,
+                &config.household_id,
+                &config.neighborhood_name,
+                config.founded_at,
+                &config.signature,
+            )
+            .is_err()
+            {
                 eprintln!("sync roster: refused clan config: founding signature invalid");
                 return None;
             }
-            Some((
-                crate::store::ClanConfig {
-                    neighborhood_name: name,
-                    neighborhood_founder_pubkey: founder,
-                    household_id,
-                    founding_household_name: founding_name,
-                    founded_at,
-                    signature,
-                },
-                serde_json::to_string(clan).ok()?,
-            ))
+            Some((config, serde_json::to_string(clan).ok()?))
         })();
         if let Some((config, raw)) = parsed {
-            let local = store
-                .clan_config_raw_get()
-                .ok()
-                .flatten()
-                .and_then(|existing| {
-                    let v: serde_json::Value = serde_json::from_str(&existing).ok()?;
-                    let founder = v
-                        .get("neighborhood_founder_pubkey")
-                        .and_then(|x| x.as_str())
-                        .and_then(hex_decode_32)?;
-                    let household_id = v.get("household_id")?.as_str()?;
-                    let name = v.get("neighborhood_name")?.as_str()?;
-                    let founded_at = v.get("founded_at")?.as_u64()?;
-                    let signature = v
-                        .get("signature")
-                        .and_then(|x| x.as_str())
-                        .and_then(hex_decode)?;
-                    if crate::identity::verify_clan_founding(
-                        &founder,
-                        household_id,
-                        name,
-                        founded_at,
-                        &signature,
-                    )
-                    .is_ok()
-                    {
-                        Some((founder, founded_at, existing))
-                    } else {
-                        None
-                    }
-                });
+            let local = store.clan_config_get().and_then(|existing| {
+                crate::identity::verify_clan_founding(
+                    &existing.neighborhood_founder_pubkey,
+                    &existing.household_id,
+                    &existing.neighborhood_name,
+                    existing.founded_at,
+                    &existing.signature,
+                )
+                .is_ok()
+                .then_some((existing.neighborhood_founder_pubkey, existing.founded_at))
+            });
             let apply = match local {
                 None => true,
-                Some((founder, founded_at, _)) => {
+                Some((founder, founded_at)) => {
                     founder == config.neighborhood_founder_pubkey
                         && config.founded_at >= founded_at
                 }
@@ -1625,14 +1577,14 @@ fn apply_peer_roster_snapshot_verified(
                     &config.neighborhood_founder_pubkey,
                     config.founded_at,
                 );
-            } else if let Some((founder, _, _)) = local {
+            } else if let Some((founder, _)) = local {
                 if founder != config.neighborhood_founder_pubkey {
                     eprintln!("sync roster: refused clan config from a different neighborhood founder");
                 }
             }
         }
     }
-    maybe_stop_hood_replication_for_local_household(store, home_store);
+    maybe_stop_hood_replication_for_local_household(store, hood_homes);
     Ok(report)
 }
 
@@ -1782,17 +1734,17 @@ pub fn sync_with_peer<T: SyncTransport, I: FnMut(&Envelope) -> std::result::Resu
     ingest: &mut I,
     blobs: &dyn SyncBlobStore,
 ) -> std::result::Result<PeerSyncReport, String> {
-    sync_with_peer_and_home(store, None, transport, ingest, blobs)
+    sync_with_peer_and_home(store, &crate::hood_homes::HoodHomeStores::default(), transport, ingest, blobs)
 }
 
 pub fn sync_with_peer_and_home<T: SyncTransport, I: FnMut(&Envelope) -> std::result::Result<(), String>>(
     store: &Mutex<Store>,
-    home_store: Option<&Mutex<Store>>,
+    hood_homes: &crate::hood_homes::HoodHomeStores,
     transport: &T,
     ingest: &mut I,
     blobs: &dyn SyncBlobStore,
 ) -> std::result::Result<PeerSyncReport, String> {
-    sync_with_peer_and_home_validator(store, home_store, transport, ingest, blobs, true)
+    sync_with_peer_and_home_validator(store, hood_homes, transport, ingest, blobs, true)
 }
 
 /// [`sync_with_peer_and_home`] with the box's validator posture
@@ -1801,7 +1753,7 @@ pub fn sync_with_peer_and_home<T: SyncTransport, I: FnMut(&Envelope) -> std::res
 /// no peer and moves no records.
 pub fn sync_with_peer_and_home_validator<T: SyncTransport, I: FnMut(&Envelope) -> std::result::Result<(), String>>(
     store: &Mutex<Store>,
-    home_store: Option<&Mutex<Store>>,
+    hood_homes: &crate::hood_homes::HoodHomeStores,
     transport: &T,
     ingest: &mut I,
     blobs: &dyn SyncBlobStore,
@@ -1825,7 +1777,7 @@ pub fn sync_with_peer_and_home_validator<T: SyncTransport, I: FnMut(&Envelope) -
     match transport.get_bytes("/sync/roster") {
         Ok(wire) => {
             let store = lock_store(store);
-            match apply_peer_roster_snapshot_from_wire_with_home(&store, &wire, home_store) {
+            match apply_peer_roster_snapshot_from_wire_with_home(&store, &wire, hood_homes) {
                 Ok(_) => roster_merged = true,
                 Err(_) => roster_refused = true,
             }
@@ -2319,12 +2271,19 @@ pub fn run_dataset_sync_rounds(
     blob_dir: std::path::PathBuf,
     path_prefix: &str,
 ) {
-    run_dataset_sync_rounds_with_home(store, None, pipeline, own_hostname, blob_dir, path_prefix);
+    run_dataset_sync_rounds_with_home(
+        store,
+        crate::hood_homes::HoodHomeStores::default(),
+        pipeline,
+        own_hostname,
+        blob_dir,
+        path_prefix,
+    );
 }
 
 pub fn run_dataset_sync_rounds_with_home(
     store: &std::sync::Arc<Mutex<Store>>,
-    home_store: Option<std::sync::Arc<Mutex<Store>>>,
+    hood_homes: crate::hood_homes::HoodHomeStores,
     pipeline: &std::sync::Arc<crate::gossip::IngestPipeline>,
     own_hostname: &str,
     blob_dir: std::path::PathBuf,
@@ -2332,7 +2291,7 @@ pub fn run_dataset_sync_rounds_with_home(
 ) {
     run_dataset_sync_rounds_with_home_validator(
         store,
-        home_store,
+        hood_homes,
         pipeline,
         own_hostname,
         blob_dir,
@@ -2347,7 +2306,7 @@ pub fn run_dataset_sync_rounds_with_home(
 #[allow(clippy::too_many_arguments)]
 pub fn run_dataset_sync_rounds_with_home_validator(
     store: &std::sync::Arc<Mutex<Store>>,
-    home_store: Option<std::sync::Arc<Mutex<Store>>>,
+    hood_homes: crate::hood_homes::HoodHomeStores,
     pipeline: &std::sync::Arc<crate::gossip::IngestPipeline>,
     own_hostname: &str,
     blob_dir: std::path::PathBuf,
@@ -2451,10 +2410,9 @@ pub fn run_dataset_sync_rounds_with_home_validator(
                 .ingest_envelope(env, None)
                 .map_err(|e| format!("{e}"))
         };
-        let home_ref = home_store.as_deref();
         match sync_with_peer_and_home_validator(
             store,
-            home_ref,
+            &hood_homes,
             &transport,
             &mut ingest,
             &blob_store,
@@ -2993,7 +2951,7 @@ mod tests {
         // OFF: the round contacts no peer and stores nothing.
         let off = sync_with_peer_and_home_validator(
             &a,
-            None,
+            &crate::hood_homes::HoodHomeStores::default(),
             &transport,
             &mut ingest,
             &MemBlobStore::default(),
@@ -3007,7 +2965,7 @@ mod tests {
         // Back ON: one round catches up on everything missed.
         let on = sync_with_peer_and_home_validator(
             &a,
-            None,
+            &crate::hood_homes::HoodHomeStores::default(),
             &transport,
             &mut ingest,
             &MemBlobStore::default(),
@@ -3036,7 +2994,7 @@ mod tests {
         };
         let other = sync_with_peer_and_home_validator(
             &other_a,
-            None,
+            &crate::hood_homes::HoodHomeStores::default(),
             &other_transport,
             &mut other_ingest,
             &MemBlobStore::default(),
@@ -3075,7 +3033,7 @@ mod tests {
         // the store stays empty and no keystore access is needed.
         run_dataset_sync_rounds_with_home_validator(
             &store,
-            None,
+            crate::hood_homes::HoodHomeStores::default(),
             &pipeline,
             "test-node",
             std::path::PathBuf::from("/tmp/tinyweb-valoptout-test-blobs"),
