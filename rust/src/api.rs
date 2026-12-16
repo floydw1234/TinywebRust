@@ -5935,27 +5935,14 @@ fn handle_enroll_presence_challenge(state: &ApiState, request: &Request) -> Resp
             return Response::json_error(401, e.error_string());
         }
     };
-    let is_admin = if state.is_neighborhood {
-        match store.hood_member_role(&requester) {
-            Ok(role) => role == Some(crate::store::HouseholdMemberRole::Founder),
-            Err(e) => {
-                enroll_reject(
-                    "presence-challenge",
-                    &format!("store error reading hood role: {e}"),
-                );
-                return Response::json_error(500, "Store error");
-            }
-        }
-    } else {
-        match store.member_is_admin(&requester) {
-            Ok(v) => v,
-            Err(e) => {
-                enroll_reject(
-                    "presence-challenge",
-                    &format!("store error reading admin standing: {e}"),
-                );
-                return Response::json_error(500, "Store error");
-            }
+    let is_admin = match store.is_parent_class_member(&requester) {
+        Ok(v) => v,
+        Err(e) => {
+            enroll_reject(
+                "presence-challenge",
+                &format!("store error reading admin standing: {e}"),
+            );
+            return Response::json_error(500, "Store error");
         }
     };
     if !is_admin {
@@ -10431,13 +10418,7 @@ fn handle_sync_pair_approve(state: &ApiState, request: &Request) -> Response {
         };
         let is_parent = {
             let store = state.store.lock().unwrap();
-            let result = if state.is_neighborhood {
-                store
-                    .hood_member_role(&requester)
-                    .map(|role| role == Some(crate::store::HouseholdMemberRole::Founder))
-            } else {
-                store.is_household_parent(&requester)
-            };
+            let result = store.is_parent_class_member(&requester);
             match result {
                 Ok(v) => v,
                 Err(e) => {
