@@ -342,3 +342,89 @@ the only new surface is the mint attempts:
 - Report: `~/worker-logs/hoodpresence-check-report.md`; done file
   `/tmp/hoodpresence-check.done` only when verified complete. No
   merges/pushes/deploys; branch commits only (this brief first).
+
+## Addendum (Dec 16, 2026) — committed live driver (review §6 note 3)
+
+The fresh review of `8488a64` + `de682a6` (MERGE-WITH-NOTES) found
+the decisive live driver (`/tmp/hoodpresence_check.py` +
+`/tmp/run_hoodpresence_scratch.sh`) lived only in `/tmp`: after a
+`/tmp` wipe the live evidence is perishable, and the committed repo
+scripts run the founding proof, not this mint check. This addendum
+commits that driver at its owner. No product code changes; nothing
+under `rust/` is touched.
+
+Hierarchy fit:
+
+- `scripts/` layer only, following the existing labproof pattern:
+  one driver `scripts/labproof_hoodpresence.py` and one runner
+  `scripts/run_hoodpresence_scratch.sh`, mirroring
+  `scripts/labproof_founding.py` / `scripts/run_founding_scratch.sh`.
+  No second driver or runner format for this proof.
+- The founding harness stays the sole owner of identities, founding
+  signatures, founder-signed rosters, and hood pairing: the driver
+  imports `labproof_founding` (and through it `labproof_p2p3`) and
+  adds only the mint attempts, exactly as the `/tmp` driver did.
+  Nothing is copy-pasted from the founding harness.
+- Parameterisation is inherited, not forked: `labproof_founding`
+  reads `FOUND_A_BASE` / `FOUND_B_BASE` / `FOUND_A_STATE` /
+  `FOUND_B_STATE` at import, so the runner exports those same names
+  pointing at the hoodpresence fixtures. A separate `HP_*` namespace
+  would be a second format for the same proof and would require
+  remapping the founding module's derived globals (hosts, ports,
+  node keys) after import — rejected.
+- Fresh scratch fixtures, disjoint from every standing pair:
+  netns `twhoodpa`/`twhoodpb`, `10.99.50.2:18131` /
+  `10.99.51.2:18132` (API ports; founding uses 18021/18022, purge
+  18031/18032), state roots `/tmp/hoodpresence-a|b`, veth
+  `veth-hpla/b`. Gossip ports stay `19021`/`19022` because
+  `labproof_founding.pair_hood()` advertises them hardcoded in the
+  pair requests; they are isolated per netns. Changing them means
+  editing the founding owner, which is out of scope here.
+- Location independence follows the founding pattern: the driver
+  puts its own directory (`__file__`) on `sys.path` and the runner
+  derives `ROOT` from its own path. No absolute worktree path.
+
+Who owns the proof state:
+
+- Product state owners are unchanged (see Hierarchy fit above):
+  hood membership `Store::hood_member_role`, hood device rows the
+  single writer `Store::roster_merge_device`, presence-challenge
+  rows `Store::presence_challenge_create`, pair trust the
+  per-dataset pair table. The driver owns no product state and
+  writes no store directly; sync replication remains the only
+  cross-box writer.
+- The driver owns only its harness tally (`F.RESULTS` via the
+  founding `report()`, plus the `MINT-RESULT` lines) and exits
+  non-zero on any FAIL, per the labproof pattern. The runner owns
+  only the scratch fixture allocation (netns/IPs/ports/state
+  roots, wiped at each run start). Scratch state lives under
+  `/tmp` only; boxes are stopped after the run.
+
+No route text changes are proposed by this addendum — the driver
+drives only existing routes. For reference, the mint-route rows
+below are copied line-for-line verbatim from
+`~/TinywebRust/rust/src/api.rs` (segments verified byte-identical
+in this worktree's `rust/src/api.rs` at the same line numbers;
+the files differ only by the `de682a6` regression test):
+
+```rust
+    /// `POST /enroll/presence-challenge` — signed parent-minted
+    /// single-use Bluetooth presence challenge for a pending
+    /// enrollment.
+    EnrollPresenceChallenge,
+```
+
+```rust
+        "/enroll/presence-challenge" => Route::EnrollPresenceChallenge,
+```
+
+```rust
+        | "/enroll/approve" | "/enroll/presence-challenge" | "/enroll/backup-approve"
+```
+
+```rust
+        Route::EnrollPresenceChallenge => match request.method.as_str() {
+            "POST" => handle_enroll_presence_challenge(state, request),
+            _ => Response::json_error(405, "Method Not Allowed"),
+        },
+```
