@@ -1935,6 +1935,29 @@ fn record_family_home(
                 neighborhood_reject(&format!("hood user record failed: {e}"));
             }
         }
+        if let Some(home_store) = &state.home_store {
+            let home = home_store.lock().unwrap();
+            let home_is_family = home
+                .roster_users_list()
+                .ok()
+                .map(|rows| {
+                    rows.iter().any(|r| {
+                        r.pubkey == *household_founder
+                            && r.role == crate::store::HouseholdMemberRole::Founder
+                    })
+                })
+                .unwrap_or(false);
+            if home_is_family {
+                for member in &members {
+                    if let Err(e) = store.replicate_member_devices_from(&home, member, at) {
+                        neighborhood_reject(&format!(
+                            "hood device replication failed for {}: {e}",
+                            hex_encode(member)
+                        ));
+                    }
+                }
+            }
+        }
     }
     if let Ok(Some(existing)) = store.neighborhood_family_roster_get(household_founder) {
         if existing.updated_at > roster.updated_at {
@@ -19563,6 +19586,14 @@ mod tests {
             store.neighborhood_family_roster_set(&signed_roster(&hb, &[hb.member_pk, mb.member_pk])).unwrap();
             assert_eq!(store.user_count().unwrap(), 0);
             assert!(!store.user_exists(&mb.member_pk));
+            let install_roster_device = |m: &GroupTestMember| {
+                let cert =
+                    crate::identity::issue_device_certificate(&m.ks, "phone", now, 0).unwrap();
+                store.device_add(&cert, now).unwrap();
+            };
+            for m in [&fa, &ma, &hb, &mb] {
+                install_roster_device(m);
+            }
         }
 
         // Members list: roster member reads it, non-member refused.
@@ -19691,6 +19722,12 @@ mod tests {
             &signed_request_with_body(&fa.member, &fa.member_pk, "POST", "/neighborhood/found", "", now, found_body.to_string().as_bytes()),
         );
         assert_eq!(resp.status, 200, "found A: {}", String::from_utf8_lossy(&resp.body));
+        {
+            let store = hood_a.store.lock().unwrap();
+            store.device_add(&fa.cert, now).unwrap();
+            store.device_add(&fa2.cert, now).unwrap();
+            store.device_add(&ma.cert, now).unwrap();
+        }
         let poll_a = handle_request(&hood_a, &signed_request(&fa.member, &fa.member_pk, "GET", "/lobby/presence", "room=game-room", now));
         assert_eq!(poll_a.status, 200, "A poll: {}", String::from_utf8_lossy(&poll_a.body));
 
@@ -19714,6 +19751,9 @@ mod tests {
                 }
                 for roster in src.neighborhood_family_rosters_list().unwrap() {
                     assert!(dst.neighborhood_family_roster_merge_replicated(&roster).unwrap());
+                    for member in &roster.member_pubkeys {
+                        dst.replicate_member_devices_from(&src, member, now).unwrap();
+                    }
                 }
                 if variant == "roster-only" {
                     assert_eq!(dst.neighborhood_members_list().unwrap().len(), 0);
@@ -19869,8 +19909,14 @@ mod tests {
                 signature: sig.to_vec(),
             }).unwrap();
             assert_eq!(store.user_count().unwrap(), 0);
-            // The gap's precondition: no device rows on a hood store.
-            assert!(store.device_list(&ma.member_pk).unwrap().is_empty());
+            let install_roster_device = |m: &GroupTestMember| {
+                let cert =
+                    crate::identity::issue_device_certificate(&m.ks, "phone", now, 0).unwrap();
+                store.device_add(&cert, now).unwrap();
+            };
+            for m in [&fa, &ma] {
+                install_roster_device(m);
+            }
         }
         // Founder submits a 178 addressed to the roster member.
         let env = crate::lobby::build_lobby_signal_envelope(

@@ -314,19 +314,9 @@ fn verify_reaction_envelope_inner(
     // The reacting member must be registered and the acting
     // device must be an enrolled, currently trusted device
     // of that member.
-    if !store.registered_or_hood_member(actor_member) {
-        return Err(Error::ActorNotEnrolled(format!(
-            "reacting member={} is not registered",
-            hex(actor_member)
-        )));
-    }
-    if !store.device_trusted_for_member(actor_member, actor_device, now)? {
-        return Err(Error::ActorNotEnrolled(format!(
-            "member={} device={}",
-            hex(actor_member),
-            hex(actor_device)
-        )));
-    }
+    store
+        .check_actor(actor_member, actor_device, now)
+        .map_err(|e| Error::ActorNotEnrolled(crate::store::actor_gate_message(e)))?;
 
     // Version rule, against the projection of what this node
     // already holds: per (target_id, reacting member) the

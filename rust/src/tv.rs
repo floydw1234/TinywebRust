@@ -256,12 +256,6 @@ fn check_envelope_common(envelope: &Envelope, content_type: u32, timestamp: u64,
     Ok(())
 }
 
-fn check_actor(store: &Store, member: &[u8; 32], device: &[u8; 32], now: u64) -> Result<()> {
-    if !store.user_exists(member) { return Err(Error::ActorNotEnrolled(format!("member={} is not registered", hex(member)))); }
-    if !store.device_is_trusted(member, device, now)? { return Err(Error::ActorNotEnrolled(format!("member={} device={}", hex(member), hex(device)))); }
-    Ok(())
-}
-
 fn log_reject(kind: &str, envelope: &Envelope, e: &Error) {
     let s = envelope.header.as_ref().map(|h| hex(&h.sender_pubkey)).unwrap_or_else(|| "none".into());
     eprintln!("tv: rejected {kind} sender={s}: {e}");
@@ -301,7 +295,9 @@ fn verify_tv_state_inner(store: &Store, envelope: &Envelope, now: u64) -> Result
     check_envelope_common(envelope, CONTENT_TV_STATE, state.updated_at, &state.actor_device_pubkey)?;
     let digest = tv_state_digest(&state);
     verify_digest_signature(actor_device, &digest, &state.signature)?;
-    check_actor(store, actor_member, actor_device, now)?;
+    store
+        .check_actor(actor_member, actor_device, now)
+        .map_err(|e| Error::ActorNotEnrolled(crate::store::actor_gate_message(e)))?;
 
     // Version rule + control authority, against the held
     // (single-row) state.
@@ -344,8 +340,9 @@ fn verify_tv_state_inner(store: &Store, envelope: &Envelope, now: u64) -> Result
     // while the TV is on (a pass must land on a member's
     // actual device).
     if state.status != "off" {
-        if !store.user_exists(remote_member) { return Err(Error::NotAuthorized(format!("remote member={} is not registered", hex(remote_member)))); }
-        if !store.device_is_trusted(remote_member, remote_device, now)? { return Err(Error::NotAuthorized(format!("remote member={} device={} is not enrolled/trusted", hex(remote_member), hex(remote_device)))); }
+        store
+            .check_actor(remote_member, remote_device, now)
+            .map_err(|e| Error::NotAuthorized(crate::store::actor_gate_message(e)))?;
     }
     Ok(state)
 }
@@ -418,7 +415,9 @@ fn verify_couch_seat_inner(store: &Store, envelope: &Envelope, now: u64) -> Resu
     check_envelope_common(envelope, CONTENT_COUCH_SEAT, seat.updated_at, &seat.actor_device_pubkey)?;
     let digest = couch_seat_digest(&seat);
     verify_digest_signature(actor_device, &digest, &seat.signature)?;
-    check_actor(store, actor_member, actor_device, now)?;
+    store
+        .check_actor(actor_member, actor_device, now)
+        .map_err(|e| Error::ActorNotEnrolled(crate::store::actor_gate_message(e)))?;
     store.couch_seats_project_pending()?;
     if let Some(current) = store.couch_seat_get(&seat.actor_member_pubkey, &seat.session_id)? {
         if seat.updated_at < current.updated_at { return Err(Error::StaleVersion(format!("couch seat at {} older than held {}", seat.updated_at, current.updated_at))); }
@@ -450,7 +449,9 @@ fn verify_couch_chat_inner(store: &Store, envelope: &Envelope, now: u64) -> Resu
     check_envelope_common(envelope, CONTENT_COUCH_CHAT, chat.created_at, &chat.actor_device_pubkey)?;
     let digest = couch_chat_digest(&chat);
     verify_digest_signature(actor_device, &digest, &chat.signature)?;
-    check_actor(store, actor_member, actor_device, now)?;
+    store
+        .check_actor(actor_member, actor_device, now)
+        .map_err(|e| Error::ActorNotEnrolled(crate::store::actor_gate_message(e)))?;
     Ok(chat)
 }
 

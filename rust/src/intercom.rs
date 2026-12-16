@@ -280,13 +280,9 @@ fn verify_house_announcement_envelope_inner(
             hex(&actor_device)
         )));
     };
-    if !store.device_trusted_for_member(&actor_member, &actor_device, now)? {
-        return Err(Error::ActorNotEnrolled(format!(
-            "member={} device={}",
-            hex(&actor_member),
-            hex(&actor_device)
-        )));
-    }
+    store
+        .check_actor(&actor_member, &actor_device, now)
+        .map_err(|e| Error::ActorNotEnrolled(crate::store::actor_gate_message(e)))?;
     if !store.is_parent_or_hood_founder(&actor_member)? {
         return Err(Error::NotAuthorized(format!(
             "member={} is not a household parent",

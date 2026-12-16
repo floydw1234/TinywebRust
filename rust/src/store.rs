@@ -105,6 +105,15 @@ impl From<rusqlite::Error> for Error {
     }
 }
 
+/// Map [`Store::check_actor`] failures into feature-module
+/// `ActorNotEnrolled` text.
+pub fn actor_gate_message(err: Error) -> String {
+    match err {
+        Error::InvalidArgument(m) => m,
+        other => other.to_string(),
+    }
+}
+
 /// Store result alias.
 pub type Result<T> = std::result::Result<T, Error>;
 
@@ -4707,43 +4716,84 @@ impl Store {
         self.user_exists(pubkey) || self.hood_family_member_authorized(pubkey)
     }
 
-    /// Currently trusted device for `member`, resolving hood
-    /// family membership when this dataset holds no device row:
-    /// on a hood dataset the member/device binding of a signed
-    /// record is attested by the founder-signed roster naming the
-    /// member plus the record and envelope signatures under the
-    /// device key (verified by the caller), so a roster member's
-    /// device is trusted here. Home datasets keep the
-    /// certificate-based check exactly, because the roster half
-    /// can only fire for a registered family member of this store.
+    /// Certificate-based device trust for `member` on this dataset.
+    /// Hood datasets hold replicated `devices` rows (roster sync or
+    /// family-home replication); there is no roster membership
+    /// fallback that ignores `device_pubkey`.
     pub fn device_trusted_for_member(
         &self,
         member_pubkey: &[u8; PUBKEY_SIZE],
         device_pubkey: &[u8; PUBKEY_SIZE],
         now: u64,
     ) -> Result<bool> {
-        if self.device_is_trusted(member_pubkey, device_pubkey, now)? {
-            return Ok(true);
-        }
-        Ok(self.hood_family_member_authorized(member_pubkey))
+        self.device_is_trusted(member_pubkey, device_pubkey, now)
     }
 
-    /// The member that owns `device_pubkey` on this dataset: an
-    /// enrolled device row, or — on a hood dataset, where no
-    /// device rows exist — the device key itself when it is a
-    /// roster member key (the member key is what the roster
-    /// attests). `None` when neither holds.
+    /// The member that owns `device_pubkey` on this dataset (a row
+    /// in this store's `devices` table). Hood roster members are
+    /// not treated as their own device key.
     pub fn member_for_device_or_hood(
         &self,
         device_pubkey: &[u8; PUBKEY_SIZE],
     ) -> Result<Option<[u8; PUBKEY_SIZE]>> {
-        if let Some(member) = self.member_for_device_pubkey(device_pubkey)? {
-            return Ok(Some(member));
+        self.member_for_device_pubkey(device_pubkey)
+    }
+
+    /// Single feature-ingest actor gate for this dataset:
+    /// roster-or-`users` membership plus enrolled, trusted device.
+    pub fn check_actor(
+        &self,
+        member_pubkey: &[u8; PUBKEY_SIZE],
+        device_pubkey: &[u8; PUBKEY_SIZE],
+        now: u64,
+    ) -> Result<()> {
+        if !self.registered_or_hood_member(member_pubkey) {
+            return Err(Error::InvalidArgument(format!(
+                "member={} is not registered",
+                hex_encode_pubkey(member_pubkey)
+            )));
         }
-        if self.hood_family_member_authorized(device_pubkey) {
-            return Ok(Some(*device_pubkey));
+        if !self.device_is_trusted(member_pubkey, device_pubkey, now)? {
+            return Err(Error::InvalidArgument(format!(
+                "member={} device={}",
+                hex_encode_pubkey(member_pubkey),
+                hex_encode_pubkey(device_pubkey),
+            )));
         }
-        Ok(None)
+        Ok(())
+    }
+
+    /// Member-only half of [`Self::check_actor`] (e.g. call peer
+    /// that is named without a device on the record).
+    pub fn check_actor_member(&self, member_pubkey: &[u8; PUBKEY_SIZE]) -> Result<()> {
+        if !self.registered_or_hood_member(member_pubkey) {
+            return Err(Error::InvalidArgument(format!(
+                "member={} is not registered",
+                hex_encode_pubkey(member_pubkey)
+            )));
+        }
+        Ok(())
+    }
+
+    /// Copy active device rows for one member from `source` onto
+    /// this dataset (hood replication from the family's home
+    /// store or roster sync).
+    pub fn replicate_member_devices_from(
+        &self,
+        source: &Store,
+        member_pubkey: &[u8; PUBKEY_SIZE],
+        now: u64,
+    ) -> Result<usize> {
+        let mut applied = 0usize;
+        for entry in source.device_list(member_pubkey)? {
+            if entry.status != DeviceStatus::Active {
+                continue;
+            }
+            if self.roster_merge_device(&entry, now)? {
+                applied += 1;
+            }
+        }
+        Ok(applied)
     }
 
     /// Household-parent check resolving hood family membership:
@@ -10764,17 +10814,9 @@ impl Store {
                     continue;
                 }
             };
-            let actor_member = match self.member_for_device_or_hood(&actor_device)? {
-                Some(m) => m,
-                None => match crate::rsvp::hood_event_rsvp_record(&envelope) {
-                    Some(record) if self.has_active_hood_families() => {
-                        record.actor_member_pubkey
-                    }
-                    _ => {
-                        eprintln!("rsvp: projection skipped envelope {id}: unknown device");
-                        continue;
-                    }
-                },
+            let Some(actor_member) = self.member_for_device_pubkey(&actor_device)? else {
+                eprintln!("rsvp: projection skipped envelope {id}: unknown device");
+                continue;
             };
             let record = crate::rsvp::EventRsvpRecord {
                 event_id,

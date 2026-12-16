@@ -372,23 +372,13 @@ fn verify_photo_post_envelope_inner(
         &digest,
         &record.signature,
     )?;
-    if !store.registered_or_hood_member(&record.poster_member_pubkey) {
-        return Err(Error::ActorNotEnrolled(format!(
-            "member={} is not registered",
-            hex(&record.poster_member_pubkey)
-        )));
-    }
-    if !store.device_trusted_for_member(
-        &record.poster_member_pubkey,
-        &record.poster_device_pubkey,
-        now,
-    )? {
-        return Err(Error::ActorNotEnrolled(format!(
-            "member={} device={}",
-            hex(&record.poster_member_pubkey),
-            hex(&record.poster_device_pubkey)
-        )));
-    }
+    store
+        .check_actor(
+            &record.poster_member_pubkey,
+            &record.poster_device_pubkey,
+            now,
+        )
+        .map_err(|e| Error::ActorNotEnrolled(crate::store::actor_gate_message(e)))?;
     // Blob checks: must exist, be live, be a photo, and belong
     // to the poster (only own photo may be posted).
     let blob = store.blob_get(&record.blob_id)?.ok_or_else(|| {

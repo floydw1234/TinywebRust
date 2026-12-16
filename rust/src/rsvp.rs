@@ -238,37 +238,6 @@ fn verify_event_rsvp_envelope_bound(
     }
 }
 
-/// Hood projection fallback, mirroring
-/// `intercom::hood_house_announcement_record`: a well-formed,
-/// validly signed RSVP envelope stored on a hood dataset
-/// projects with its signing device key as actor.
-pub fn hood_event_rsvp_record(envelope: &Envelope) -> Option<EventRsvpRecord> {
-    let header = envelope.header.as_ref()?;
-    if header.content_type != CONTENT_EVENT_RSVP {
-        return None;
-    }
-    let (event_id, status) =
-        parse_event_rsvp_payload(&envelope.payload_ciphertext).ok()?;
-    let actor_device =
-        <[u8; PUBKEY_SIZE]>::try_from(header.sender_pubkey.as_slice()).ok()?;
-    if !header.recipients_pubkey.is_empty()
-        || !header.group_id.is_empty()
-        || !envelope.keywraps.is_empty()
-    {
-        return None;
-    }
-    if !validation::verify_envelope_signature(envelope) {
-        return None;
-    }
-    Some(EventRsvpRecord {
-        event_id,
-        status,
-        updated_at: header.timestamp,
-        actor_member_pubkey: actor_device,
-        actor_device_pubkey: actor_device,
-    })
-}
-
 fn verify_event_rsvp_envelope_inner(
     store: &Store,
     envelope: &Envelope,
@@ -305,13 +274,9 @@ fn verify_event_rsvp_envelope_inner(
             hex(&actor_device)
         )));
     };
-    if !store.device_trusted_for_member(&actor_member, &actor_device, now)? {
-        return Err(Error::ActorNotEnrolled(format!(
-            "member={} device={}",
-            hex(&actor_member),
-            hex(&actor_device)
-        )));
-    }
+    store
+        .check_actor(&actor_member, &actor_device, now)
+        .map_err(|e| Error::ActorNotEnrolled(crate::store::actor_gate_message(e)))?;
     Ok(EventRsvpRecord {
         event_id,
         status,
