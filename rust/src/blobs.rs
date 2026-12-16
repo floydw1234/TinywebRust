@@ -913,6 +913,42 @@ mod tests {
     }
 
     #[test]
+    fn blob_digest_matches_bench_js_vector() {
+        // Cross-implementation vector: the bench JS
+        // `blobDigest` (client/web-ui/src/utils/chatMedia.js)
+        // produced e1aead… for this exact record; the box and
+        // the bench must agree byte-for-byte or announces fail.
+        let record = BlobAnnouncement {
+            blob_id: (0u8..32).collect(),
+            size: 42,
+            kind: "photo".to_string(),
+            filename: "cat.jpg".to_string(),
+            sender_member_pubkey: vec![0x11; 32],
+            sender_device_pubkey: vec![0x22; 32],
+            created_at: 1_700_000_000,
+            updated_at: 1_700_000_000,
+            deleted: false,
+            group_id: Vec::new(),
+            session_id: Vec::new(),
+            key_wraps: vec![BlobKeyWrap {
+                recipient_member_pubkey: vec![0x33; 32],
+                recipient_device_pubkey: vec![0x44; 32],
+                ephemeral_pubkey: vec![0x55; 32],
+                key_nonce: vec![0x07; 24],
+                wrapped_key: vec![0x06; 48],
+            }],
+            signature: Vec::new(),
+            actor_member_pubkey: vec![0x11; 32],
+            actor_device_pubkey: vec![0x22; 32],
+            library: false,
+        };
+        assert_eq!(
+            hex(&blob_digest(&record)),
+            "e1aead740a627906e91111ca0f148a576e0272599e4a4e8970b3173ab433990e"
+        );
+    }
+
+    #[test]
     fn oversize_len_check() {
         assert!(check_blob_len(MAX_BLOB_BYTES, MAX_BLOB_BYTES).is_ok());
         assert!(check_blob_len(MAX_BLOB_BYTES + 1, MAX_BLOB_BYTES).is_err());
