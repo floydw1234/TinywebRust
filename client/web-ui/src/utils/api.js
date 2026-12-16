@@ -565,6 +565,71 @@ export async function getLocationHistory(nodeUrl, userPubkey, limit = 50, offset
   }
 }
 
+/** Submit one signed envelope via POST /content/submit (type 165 announce). */
+export async function submitContentEnvelope(nodeUrl, envelopeBytes) {
+  const url = `${nodeUrl}/content/submit`;
+  const fetchOptions = await addAuthHeaders('POST', url, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/x-protobuf' },
+    body: envelopeBytes,
+  });
+  const response = await fetch(url, fetchOptions);
+  const data = await response.json().catch(() => ({}));
+  if (!response.ok) throw new Error(data.error || `HTTP ${response.status}`);
+  return data;
+}
+
+/** Upload blob ciphertext via PUT /blobs/:id. Returns the JSON body. */
+export async function putBlob(nodeUrl, blobIdHex, blobBytes) {
+  const url = `${nodeUrl}/blobs/${blobIdHex}`;
+  const fetchOptions = await addAuthHeaders('PUT', url, {
+    method: 'PUT',
+    headers: { 'Content-Type': 'application/octet-stream' },
+    body: blobBytes,
+  });
+  const response = await fetch(url, fetchOptions);
+  const data = await response.json().catch(() => ({}));
+  if (!response.ok) throw new Error(data.error || `HTTP ${response.status}`);
+  return data;
+}
+
+/** Fetch blob ciphertext. 404 is a state, not an exception. */
+export async function getBlobBytes(nodeUrl, blobIdHex, range) {
+  const url = `${nodeUrl}/blobs/${blobIdHex}`;
+  const headers = { Accept: 'application/octet-stream' };
+  if (range) headers.Range = range;
+  const fetchOptions = await addAuthHeaders('GET', url, { method: 'GET', headers });
+  const response = await fetch(url, fetchOptions);
+  if (response.status === 404) return { status: 404, bytes: null };
+  if (!response.ok && response.status !== 206) throw new Error(`Blob fetch failed: ${response.status}`);
+  const bytes = new Uint8Array(await response.arrayBuffer());
+  return { status: response.status, bytes };
+}
+
+/** All held blob announcements (type 165) as parsed records. */
+export async function getBlobAnnouncements(nodeUrl, forPubkeyHex) {
+  const { parseBlobAnnouncementEnvelope } = await import('./chatMedia.js');
+  const url = new URL(`${nodeUrl}/content/recent`);
+  url.searchParams.append('for', forPubkeyHex);
+  url.searchParams.append('content_type', '165');
+  url.searchParams.append('limit', '100');
+  const fetchOptions = await addAuthHeaders('GET', url.toString(), {
+    method: 'GET', headers: { 'Content-Type': 'application/json' },
+  });
+  const response = await fetch(url.toString(), fetchOptions);
+  if (!response.ok) throw new Error(`Announcement fetch failed: ${response.status}`);
+  const data = await response.json();
+  const records = [];
+  for (const entry of data.envelopes || []) {
+    try {
+      const bytes = sodium.from_hex(entry.envelope);
+      const record = parseBlobAnnouncementEnvelope(bytes);
+      if (record) records.push(record);
+    } catch (e) { console.warn('Skipping unparsable blob announcement:', e); }
+  }
+  return records;
+}
+
 // Export default node URLs for convenience
 export { DEFAULT_NODE_URLS };
 
