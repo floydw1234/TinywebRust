@@ -1384,6 +1384,18 @@ pub struct NeighborhoodMember {
     pub removed_signature: Vec<u8>,
 }
 
+/// Store-side effects of safely ending one member household on
+/// this hood dataset (`neighborhood_household_remove_safe`).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct NeighborhoodHouseholdRemovalReport {
+    /// A live (`pending`/`active`) row was tombstoned in this call.
+    pub member_tombstoned: bool,
+    pub roster_deleted: bool,
+    pub visits_closed: usize,
+    /// Legacy hood `users` rows deleted (never role/kind UPDATE).
+    pub hood_users_deleted: usize,
+}
+
 /// One family's member roster as recorded in a neighborhood
 /// (hood) dataset (William, Dec 14, 2026): a neighborhood holds
 /// families, not individual users, so the hood store keeps, per
@@ -4400,9 +4412,73 @@ impl Store {
         Ok(())
     }
 
+    /// Single gate for ending one member household on this hood
+    /// copy. `household_id` is the hood household id (household
+    /// founder member pubkey). Tombstones when still live, then
+    /// drops roster, closes visits, and deletes legacy hood
+    /// `users` rows for that household (DELETE only — never
+    /// in-place role/`membership_kind` mutation). Idempotent
+    /// cleanup when the row is already tombstoned. Surfaces store
+    /// errors; callers must verify signatures before invoking.
+    pub fn neighborhood_household_remove_safe(
+        &self,
+        household_id: &[u8; PUBKEY_SIZE],
+        status: &str,
+        removed_at: u64,
+        removed_signature: &[u8],
+    ) -> Result<NeighborhoodHouseholdRemovalReport> {
+        if status != "removed" && status != "withdrawn" {
+            return Err(invalid("invalid neighborhood membership end status"));
+        }
+        self.neighborhood_members_init()?;
+        let mut report = NeighborhoodHouseholdRemovalReport::default();
+        match self.neighborhood_member_get(household_id)? {
+            None => return Err(invalid("no member household with that hood id")),
+            Some(row) if row.status == "pending" || row.status == "active" => {
+                let changed = self.conn.execute(
+                    "UPDATE neighborhood_members SET status=?, removed_at=?, removed_signature=? WHERE household_founder_pubkey=? AND status IN ('pending','active')",
+                    params![
+                        status,
+                        removed_at as i64,
+                        removed_signature,
+                        &household_id[..]
+                    ],
+                )?;
+                if changed == 0 {
+                    return Err(invalid("household membership is not live"));
+                }
+                report.member_tombstoned = true;
+            }
+            Some(row) if row.status == "removed" || row.status == "withdrawn" => {
+                let _ = row;
+            }
+            Some(_) => return Err(invalid("household membership is not live")),
+        }
+        let mut user_pubkeys = vec![*household_id];
+        if let Some(roster) = self.neighborhood_family_roster_get(household_id)? {
+            for pk in roster.member_pubkeys {
+                if !user_pubkeys.contains(&pk) {
+                    user_pubkeys.push(pk);
+                }
+            }
+        }
+        report.roster_deleted = self.neighborhood_family_roster_delete(household_id)?;
+        report.visits_closed =
+            self.neighborhood_guest_visits_close_for_household(household_id, removed_at, None)?;
+        for pk in user_pubkeys {
+            let hex = hex_encode_pubkey(&pk);
+            report.hood_users_deleted += self.conn.execute(
+                "DELETE FROM users WHERE pubkey = ?",
+                params![hex],
+            )?;
+        }
+        Ok(report)
+    }
+
     /// Tombstone a member row (`removed` by the neighborhood
     /// founder or `withdrawn` by the household founder).
     /// Returns `false` when no live (pending/active) row exists.
+    /// Prefer [`Self::neighborhood_household_remove_safe`].
     pub fn neighborhood_member_remove(
         &self,
         household_founder: &[u8; PUBKEY_SIZE],
@@ -4410,21 +4486,14 @@ impl Store {
         removed_at: u64,
         removed_signature: &[u8],
     ) -> Result<bool> {
-        self.neighborhood_members_init()?;
-        let changed = self.conn.execute(
-            "UPDATE neighborhood_members SET status=?, removed_at=?, removed_signature=? WHERE household_founder_pubkey=? AND status IN ('pending','active')",
-            params![status, removed_at as i64, removed_signature, &household_founder[..]],
-        )?;
-        if changed > 0 {
-            // Membership ending closes every live visit that
-            // touches this household, on either side.
-            let _ = self.neighborhood_guest_visits_close_for_household(
+        Ok(self
+            .neighborhood_household_remove_safe(
                 household_founder,
+                status,
                 removed_at,
-                None,
-            );
-        }
-        Ok(changed > 0)
+                removed_signature,
+            )?
+            .member_tombstoned)
     }
 
     /// Delete a still-`pending` admission (decline cleanup:
@@ -4445,15 +4514,20 @@ impl Store {
     /// Drop every hood mesh peer (pairing trust + gossip row).
     /// Used when this box's household is removed/withdrawn from
     /// the neighborhood so replication stops.
-    pub fn neighborhood_drop_mesh_peers(&self) -> Result<()> {
+    pub fn neighborhood_drop_mesh_peers(&self) -> Result<usize> {
         let peers = self.gossip_peers_fetch_all()?;
+        let mut dropped = 0usize;
         for peer in peers {
             if peer.node_pubkey.iter().any(|b| *b != 0) {
-                let _ = self.node_trust_remove(&peer.node_pubkey);
+                if self.node_trust_remove(&peer.node_pubkey)? {
+                    dropped += 1;
+                }
             }
-            let _ = self.gossip_peers_remove(&peer.hostname);
+            if self.gossip_peers_remove(&peer.hostname)? {
+                dropped += 1;
+            }
         }
-        Ok(())
+        Ok(dropped)
     }
 
     pub fn neighborhood_member_get(
@@ -15408,6 +15482,44 @@ mod tests {
         assert_eq!(rebuilt.len(), 1);
         assert_eq!(rebuilt[0].title, "Hike (longer)");
         assert!(rebuilt[0].deleted);
+    }
+
+    #[test]
+    fn neighborhood_household_remove_safe_drops_roster_and_hood_users() {
+        let store = test_store();
+        let founder: [u8; 32] = [0xF1; 32];
+        let member: [u8; 32] = [0xF2; 32];
+        store
+            .user_register_with_role(&member, "Kid", HouseholdMemberRole::User)
+            .unwrap();
+        assert!(store.user_exists(&member));
+        store
+            .neighborhood_member_admit(&founder, "Family B", &founder, 100, &[])
+            .unwrap();
+        store.neighborhood_member_accept(&founder, 101, &[]).unwrap();
+        store
+            .neighborhood_family_roster_set(&NeighborhoodFamilyRoster {
+                household_founder_pubkey: founder,
+                member_pubkeys: vec![founder, member],
+                updated_at: 102,
+                signature: Vec::new(),
+            })
+            .unwrap();
+        let report = store
+            .neighborhood_household_remove_safe(&founder, "removed", 200, &[])
+            .unwrap();
+        assert!(report.member_tombstoned);
+        assert!(report.roster_deleted);
+        assert_eq!(report.hood_users_deleted, 1);
+        assert!(!store.user_exists(&member));
+        let row = store.neighborhood_member_get(&founder).unwrap().unwrap();
+        assert_eq!(row.status, "removed");
+        assert!(store.neighborhood_family_roster_get(&founder).unwrap().is_none());
+        let again = store
+            .neighborhood_household_remove_safe(&founder, "removed", 200, &[])
+            .unwrap();
+        assert!(!again.member_tombstoned);
+        assert!(!again.roster_deleted);
     }
 
     #[test]

@@ -1369,14 +1369,18 @@ fn maybe_stop_hood_replication_for_local_household(
         .map(|row| row.status == "removed" || row.status == "withdrawn")
         .unwrap_or(false);
     if founder_dissolved {
-        let _ = hood.neighborhood_drop_mesh_peers();
+        if let Err(e) = hood.neighborhood_drop_mesh_peers() {
+            eprintln!("sync roster: hood mesh peer drop failed (founder dissolve): {e}");
+        }
         return;
     }
     let Ok(Some(row)) = hood.neighborhood_member_get(&household_founder) else {
         return;
     };
     if row.status == "removed" || row.status == "withdrawn" {
-        let _ = hood.neighborhood_drop_mesh_peers();
+        if let Err(e) = hood.neighborhood_drop_mesh_peers() {
+            eprintln!("sync roster: hood mesh peer drop failed (local household): {e}");
+        }
     }
 }
 
@@ -1512,21 +1516,21 @@ fn apply_peer_roster_snapshot_verified(
             .neighborhood_family_roster_merge_replicated(&roster)
             .map_err(|e| format!("roster merge store error: {e:?}"))?;
     }
-    // A tombstoned household drops its roster copy, so its keys
-    // stop passing hood auth on this peer.
+    // A tombstoned household: safe removal cleanup (roster, legacy
+    // hood users, visits) via the single store gate.
     for member in &parsed_members {
         if member.status == "removed" || member.status == "withdrawn" {
-            let tombstoned = store
-                .neighborhood_member_get(&member.household_founder_pubkey)
-                .ok()
-                .flatten()
-                .map(|row| row.status == "removed" || row.status == "withdrawn")
-                .unwrap_or(false);
-            if tombstoned {
-                store
-                    .neighborhood_family_roster_delete(&member.household_founder_pubkey)
-                    .map_err(|e| format!("roster merge store error: {e:?}"))?;
-            }
+            let Some(removed_at) = member.removed_at else {
+                continue;
+            };
+            store
+                .neighborhood_household_remove_safe(
+                    &member.household_founder_pubkey,
+                    &member.status,
+                    removed_at,
+                    &member.removed_signature,
+                )
+                .map_err(|e| format!("roster merge store error: {e:?}"))?;
         }
     }
     // Clan-config (founding flow): first verified founding wins;
@@ -3719,8 +3723,11 @@ mod tests {
             .sign(&crate::identity::neighborhood_remove_digest(&nf_pk, &hf_pk, now + 10))
             .to_bytes()
             .to_vec();
-        assert!(source.neighborhood_member_remove(&hf_pk, "removed", now + 10, &remove_sig).unwrap());
-        assert!(source.neighborhood_family_roster_delete(&hf_pk).unwrap());
+        let removed = source
+            .neighborhood_household_remove_safe(&hf_pk, "removed", now + 10, &remove_sig)
+            .unwrap();
+        assert!(removed.member_tombstoned);
+        assert!(removed.roster_deleted);
         let snapshot3 = roster_snapshot_response_json(&source, &node_pk, &node, now + 10).unwrap();
         apply_peer_roster_snapshot(&peer, &snapshot3).unwrap();
         assert!(peer.neighborhood_family_roster_get(&hf_pk).unwrap().is_none());

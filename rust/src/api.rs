@@ -2374,7 +2374,9 @@ impl DatasetRouter {
         state.mark_retired();
         {
             let store = state.store.lock().unwrap();
-            let _ = store.neighborhood_drop_mesh_peers();
+            if let Err(e) = store.neighborhood_drop_mesh_peers() {
+                eprintln!("api neighborhoods: retire mesh peer drop failed: {e}");
+            }
         }
         if let Some(path) = &self.neighborhood_storage.manifest_path {
             if let Err(e) = crate::remove_created_neighborhood_dataset(path, name) {
@@ -11118,12 +11120,19 @@ fn neighborhood_remove_common(
         return Response::json_error(401, "Invalid signature");
     }
     let status = if withdrawn { "withdrawn" } else { "removed" };
-    match store.neighborhood_member_remove(&household_founder, status, removed_at, signature) {
-        Ok(true) => {
+    match store.neighborhood_household_remove_safe(
+        &household_founder,
+        status,
+        removed_at,
+        signature,
+    ) {
+        Ok(report) => {
+            if !report.member_tombstoned {
+                return Response::json_error(409, "Household membership is not live");
+            }
             // Removal drops the family's roster copy here too, so
             // it stops being advertised to peer boxes; peers drop
             // their copies when the tombstone replicates.
-            let _ = store.neighborhood_family_roster_delete(&household_founder);
             // Hood-removal purge: if this box's own household was
             // just tombstoned, or the founding household was (the
             // dissolve, for everyone), this copy must retire. The
@@ -11138,7 +11147,12 @@ fn neighborhood_remove_common(
                     .map(|f| f == household_founder)
                     .unwrap_or(false);
             if local_due {
-                let _ = store.neighborhood_drop_mesh_peers();
+                if let Err(e) = store.neighborhood_drop_mesh_peers() {
+                    eprintln!(
+                        "api neighborhood remove: mesh peer drop failed for local household: {e}"
+                    );
+                    return Response::json_error(500, "Internal error");
+                }
                 state.mark_retired();
             }
             // Unpair the removed household's box on founder-initiated
@@ -11158,8 +11172,13 @@ fn neighborhood_remove_common(
                 _ => Response::json_error(500, "Internal error"),
             }
         }
-        Ok(false) => Response::json_error(409, "Household membership is not live"),
-        Err(_) => Response::json_error(500, "Internal error"),
+        Err(e) => {
+            let msg = e.to_string();
+            if msg.contains("not live") || msg.contains("no member household") {
+                return Response::json_error(409, "Household membership is not live");
+            }
+            Response::json_error(500, "Internal error")
+        }
     }
 }
 
