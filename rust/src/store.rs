@@ -4591,6 +4591,85 @@ impl Store {
         Ok(out)
     }
 
+    /// Verified replicated household founder: `pubkey` heads a
+    /// family whose only hood evidence on this box is a signed
+    /// `neighborhood_family_rosters` row naming `pubkey` as its
+    /// household founder and as a member, with a signature that
+    /// verifies under that founder key.
+    pub fn hood_replicated_household_founder_authorized(
+        &self,
+        pubkey: &[u8; PUBKEY_SIZE],
+    ) -> bool {
+        let Ok(rosters) = self.neighborhood_family_rosters_list() else {
+            return false;
+        };
+        rosters.iter().any(|roster| {
+            roster.household_founder_pubkey == *pubkey
+                && roster.member_pubkeys.contains(pubkey)
+                && !roster.signature.is_empty()
+                && crate::identity::verify_neighborhood_roster(
+                    &roster.household_founder_pubkey,
+                    &roster.member_pubkeys,
+                    roster.updated_at,
+                    &roster.signature,
+                )
+                .is_ok()
+        })
+    }
+
+    /// The neighborhood (clan) founder member key for this hood
+    /// dataset: `clan_config` when present, else the shared
+    /// `neighborhood_founder_pubkey` on `active` member rows
+    /// (replication stage before clan lands), else a legacy
+    /// founder row in the hood `users` table (`/setup/founder`
+    /// test bootstrap only).
+    pub fn hood_neighborhood_founder_pubkey(&self) -> Option<[u8; PUBKEY_SIZE]> {
+        if let Some(raw) = self.clan_config_raw_get().ok().flatten() {
+            if let Some(hex) = serde_json::from_str::<serde_json::Value>(&raw)
+                .ok()
+                .and_then(|v| {
+                    v.get("neighborhood_founder_pubkey")
+                        .and_then(|x| x.as_str())
+                        .map(|s| s.to_string())
+                })
+            {
+                if let Some(pk) = hex_text_to_pubkey(&hex) {
+                    return Some(pk);
+                }
+            }
+        }
+        if let Ok(members) = self.neighborhood_members_list() {
+            let mut neighborhood_founder: Option<[u8; PUBKEY_SIZE]> = None;
+            for row in &members {
+                if row.status != "active" {
+                    continue;
+                }
+                neighborhood_founder = Some(row.neighborhood_founder_pubkey);
+            }
+            if let Some(pk) = neighborhood_founder {
+                return Some(pk);
+            }
+        }
+        match self.roster_users_list() {
+            Ok(rows) => rows
+                .iter()
+                .find(|r| r.role == HouseholdMemberRole::Founder)
+                .map(|r| r.pubkey),
+            Err(_) => None,
+        }
+    }
+
+    /// Bootstrap founder authority on an empty or pre-membership
+    /// hood: the neighborhood founder (see
+    /// [`Self::hood_neighborhood_founder_pubkey`]) or a
+    /// household founder attested only by replicated roster.
+    pub fn hood_bootstrap_founder_authorized(&self, pubkey: &[u8; PUBKEY_SIZE]) -> bool {
+        if self.hood_neighborhood_founder_pubkey() == Some(*pubkey) {
+            return true;
+        }
+        self.hood_replicated_household_founder_authorized(pubkey)
+    }
+
     /// Hood family-membership check (William, Dec 14, 2026):
     /// `pubkey` may use this neighborhood when it founds an
     /// `active` member household, appears in the stored roster
@@ -4619,7 +4698,6 @@ impl Store {
     ) -> Option<HouseholdMemberRole> {
         let run = (|| -> Result<Option<HouseholdMemberRole>> {
             let members = self.neighborhood_members_list()?;
-            let mut neighborhood_founder: Option<[u8; PUBKEY_SIZE]> = None;
             for row in &members {
                 if row.status != "active" {
                     continue;
@@ -4627,24 +4705,9 @@ impl Store {
                 if row.household_founder_pubkey == *pubkey {
                     return Ok(Some(HouseholdMemberRole::Founder));
                 }
-                neighborhood_founder = Some(row.neighborhood_founder_pubkey);
             }
-            if neighborhood_founder == Some(*pubkey) {
+            if self.hood_neighborhood_founder_pubkey() == Some(*pubkey) {
                 return Ok(Some(HouseholdMemberRole::Founder));
-            }
-            if let Some(raw) = self.clan_config_raw_get()? {
-                if let Some(hex) = serde_json::from_str::<serde_json::Value>(&raw)
-                    .ok()
-                    .and_then(|v| {
-                        v.get("neighborhood_founder_pubkey")
-                            .and_then(|x| x.as_str())
-                            .map(|s| s.to_string())
-                    })
-                {
-                    if hex_text_to_pubkey(&hex) == Some(*pubkey) {
-                        return Ok(Some(HouseholdMemberRole::Founder));
-                    }
-                }
             }
             for roster in self.neighborhood_family_rosters_list()? {
                 if !roster.member_pubkeys.contains(pubkey) {
@@ -4658,15 +4721,11 @@ impl Store {
                         &roster.signature,
                     )
                     .is_ok();
-                // Replicated founder: a founder-signed roster copy
-                // is self-attesting for its own household founder,
-                // even when no `active` member row has landed on
-                // this box (membership by roster replication, not
-                // local seeding). Without this, lobby presence
-                // verification (`registered_or_hood_member`) and
-                // every hood auth gate refused that founder.
-                // Ordinary members still require an active row.
-                if roster.household_founder_pubkey == *pubkey && verified {
+                // Replicated founder: see
+                // `hood_replicated_household_founder_authorized`.
+                if roster.household_founder_pubkey == *pubkey
+                    && self.hood_replicated_household_founder_authorized(pubkey)
+                {
                     return Ok(Some(HouseholdMemberRole::Founder));
                 }
                 let active = members.iter().any(|row| {

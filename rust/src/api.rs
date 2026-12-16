@@ -527,7 +527,7 @@ pub fn validate_request_auth_at_for_dataset(
     let member_ok = bootstrap_route
         || (if is_neighborhood {
             store.hood_family_member_authorized(&pubkey)
-                || hood_seeded_founder_authorized(store, &pubkey)
+                || store.hood_bootstrap_founder_authorized(&pubkey)
                 || (guest_shared_route(&route(&request.path), &request.method)
                     && store.hood_guest_authorized(&pubkey, now))
         } else {
@@ -1712,23 +1712,6 @@ fn dataset_founder_pubkey(state: &ApiState) -> Option<String> {
     }
 }
 
-/// The neighborhood founder of a hood dataset: the clan-config
-/// founder once founded, else a founder row seeded in the hood
-/// store (legacy `/setup/founder` seeding in tests).
-fn hood_neighborhood_founder(state: &ApiState) -> Option<[u8; PUBKEY_SIZE]> {
-    let store = state.store.lock().unwrap();
-    if let Some(config) = clan_config_get(&store) {
-        return Some(config.neighborhood_founder_pubkey);
-    }
-    match store.roster_users_list() {
-        Ok(rows) => rows
-            .iter()
-            .find(|r| r.role == crate::store::HouseholdMemberRole::Founder)
-            .map(|r| r.pubkey),
-        Err(_) => None,
-    }
-}
-
 /// Founding authorization for `POST /neighborhood/found`: on an
 /// already-founded hood the requester must be the clan founder;
 /// on an empty hood store (fresh box) the requester must be the
@@ -1737,7 +1720,10 @@ fn hood_neighborhood_founder(state: &ApiState) -> Option<[u8; PUBKEY_SIZE]> {
 /// with neither falls back to the handler's signed founding
 /// proofs as the gate.
 fn founding_founder_authorized(state: &ApiState, requester: &[u8; PUBKEY_SIZE]) -> bool {
-    if let Some(founder) = hood_neighborhood_founder(state) {
+    if let Some(founder) = {
+        let store = state.store.lock().unwrap();
+        store.hood_neighborhood_founder_pubkey()
+    } {
         return founder == *requester;
     }
     let Some(home_store) = &state.home_store else {
@@ -3156,7 +3142,10 @@ impl DatasetRouter {
         // A hood dataset has no founder user; its founder is the
         // neighborhood (clan) founder once founded.
         let founder_pubkey = if state.is_neighborhood {
-            hood_neighborhood_founder(state).map(|k| hex_encode(&k))
+            let store = state.store.lock().unwrap();
+            store
+                .hood_neighborhood_founder_pubkey()
+                .map(|k| hex_encode(&k))
         } else {
             dataset_founder_pubkey(state)
         };
@@ -8600,66 +8589,13 @@ fn parse_blob_id(context: &str, blob_id_hex: &str) -> Result<[u8; 32], Response>
 /// Enrolled on this dataset: a registered user with a trusted
 /// device, or — on a neighborhood dataset, which holds no users
 /// or devices by design — a member of a family with a home here
-/// (see `Store::hood_family_member_authorized`).
-/// Hood bootstrap founder: the clan founder from the hood clan
-/// config, or a founder row seeded in the hood store by
-/// `/setup/founder` before any clan exists. Such a key must be
-/// able to act (pair, poll pendings) before family membership
-/// can exist on an empty hood.
-fn hood_seeded_founder_authorized(store: &Store, pubkey: &[u8; PUBKEY_SIZE]) -> bool {
-    if let Some(config) = clan_config_get(store) {
-        if config.neighborhood_founder_pubkey == *pubkey {
-            return true;
-        }
-    }
-    if hood_replicated_founder_authorized(store, pubkey) {
-        return true;
-    }
-    match store.roster_users_list() {
-        Ok(rows) => rows.iter().any(|r| {
-            &r.pubkey == pubkey && r.role == crate::store::HouseholdMemberRole::Founder
-        }),
-        Err(_) => false,
-    }
-}
-
-/// Replicated founder: `pubkey` heads a family whose only hood
-/// evidence on this box is a replicated roster copy — a signed
-/// `neighborhood_family_rosters` row naming `pubkey` as its
-/// household founder and as a member, with a signature that
-/// verifies under that founder key. The locally seeded founder
-/// (clan config / `/setup/founder` user row) passes the checks
-/// above; a founder whose membership reaches this box only by
-/// roster replication has neither, so without this check every
-/// enrolled/presence gate (`validate_request_auth_at_for_dataset`
-/// step 6, `dataset_is_enrolled`) refused them with
-/// `User not registered`, including lobby presence (177/178) and
-/// `GET /lobby/presence`. Founder-only and signature-required:
-/// an unsigned, forged, or ordinary-member roster attests
-/// nothing here, and a removed household's copy is deleted when
-/// its tombstone replicates, so its founder stops passing.
-fn hood_replicated_founder_authorized(store: &Store, pubkey: &[u8; PUBKEY_SIZE]) -> bool {
-    let Ok(rosters) = store.neighborhood_family_rosters_list() else {
-        return false;
-    };
-    rosters.iter().any(|roster| {
-        roster.household_founder_pubkey == *pubkey
-            && roster.member_pubkeys.contains(pubkey)
-            && !roster.signature.is_empty()
-            && crate::identity::verify_neighborhood_roster(
-                &roster.household_founder_pubkey,
-                &roster.member_pubkeys,
-                roster.updated_at,
-                &roster.signature,
-            )
-            .is_ok()
-    })
-}
+/// (see `Store::hood_family_member_authorized`). Hood bootstrap
+/// founders use [`Store::hood_bootstrap_founder_authorized`].
 
 fn dataset_is_enrolled(state: &ApiState, store: &Store, member: &[u8; PUBKEY_SIZE]) -> bool {
     if state.is_neighborhood
         && (store.hood_family_member_authorized(member)
-            || hood_seeded_founder_authorized(store, member))
+            || store.hood_bootstrap_founder_authorized(member))
     {
         return true;
     }
@@ -9793,7 +9729,7 @@ fn handle_sync_pair_approve(state: &ApiState, request: &Request) -> Response {
         if state.is_neighborhood {
             store.hood_member_role(&requester)
                 == Some(crate::store::HouseholdMemberRole::Founder)
-                || hood_seeded_founder_authorized(&store, &requester)
+                || store.hood_bootstrap_founder_authorized(&requester)
         } else {
             store.is_household_parent(&requester).unwrap_or(false)
         }
@@ -10282,7 +10218,11 @@ fn handle_neighborhood_admit(state: &ApiState, request: &Request) -> Response {
             }
         },
     };
-    let Some(dataset_founder) = hood_neighborhood_founder(state) else {
+    let dataset_founder = {
+        let store0 = state.store.lock().unwrap();
+        store0.hood_neighborhood_founder_pubkey()
+    };
+    let Some(dataset_founder) = dataset_founder else {
         neighborhood_reject("admit on unfounded dataset");
         return Response::json_error(409, "Dataset has no founder yet");
     };
@@ -11362,7 +11302,11 @@ fn require_neighborhood_founder(
     context: &str,
 ) -> std::result::Result<[u8; PUBKEY_SIZE], Response> {
     let requester = authenticate_enrolled(state, request, context)?;
-    if hood_neighborhood_founder(state) != Some(requester) {
+    let hood_founder = {
+        let store = state.store.lock().unwrap();
+        store.hood_neighborhood_founder_pubkey()
+    };
+    if hood_founder != Some(requester) {
         founding_reject(&format!("{context}: requester is not the neighborhood founder"));
         return Err(Response::json_error(
             403,
@@ -19718,9 +19662,9 @@ mod tests {
                 if variant == "roster-only" {
                     assert_eq!(dst.neighborhood_members_list().unwrap().len(), 0);
                     assert_eq!(dst.roster_users_list().unwrap().len(), 0);
-                    assert!(hood_replicated_founder_authorized(&dst, &fa.member_pk));
-                    assert!(!hood_replicated_founder_authorized(&dst, &ma.member_pk));
-                    assert!(!hood_replicated_founder_authorized(&dst, &stranger.member_pk));
+                    assert!(dst.hood_replicated_household_founder_authorized( &fa.member_pk));
+                    assert!(!dst.hood_replicated_household_founder_authorized( &ma.member_pk));
+                    assert!(!dst.hood_replicated_household_founder_authorized( &stranger.member_pk));
                 }
             }
             // Second founder device polls presence on B.
@@ -19762,7 +19706,7 @@ mod tests {
                     updated_at: now,
                     signature: sig,
                 }).unwrap();
-                assert!(!hood_replicated_founder_authorized(&dst, &fa.member_pk), "{label}");
+                assert!(!dst.hood_replicated_household_founder_authorized( &fa.member_pk), "{label}");
                 assert_eq!(dst.hood_member_role(&fa.member_pk), None, "{label}");
             }
             let poll = handle_request(&hood_c, &signed_request(&fa2.member, &fa2.member_pk, "GET", "/lobby/presence", "room=game-room", now));
@@ -19792,7 +19736,7 @@ mod tests {
             for roster in src.neighborhood_family_rosters_list().unwrap() {
                 assert!(dst.neighborhood_family_roster_merge_replicated(&roster).unwrap());
             }
-            assert!(hood_replicated_founder_authorized(&dst, &fa.member_pk));
+            assert!(dst.hood_replicated_household_founder_authorized( &fa.member_pk));
         }
         let poll = handle_request(&hood_b, &signed_request(&fa2.member, &fa2.member_pk, "GET", "/lobby/presence", "room=game-room", now));
         assert_eq!(poll.status, 200, "B poll before tombstone: {}", String::from_utf8_lossy(&poll.body));
@@ -19819,7 +19763,7 @@ mod tests {
             assert!(tombstoned);
             assert!(dst.neighborhood_family_roster_delete(&fa.member_pk).unwrap());
             assert_eq!(dst.neighborhood_family_rosters_list().unwrap().len(), 0);
-            assert!(!hood_replicated_founder_authorized(&dst, &fa.member_pk));
+            assert!(!dst.hood_replicated_household_founder_authorized( &fa.member_pk));
             assert_eq!(dst.hood_member_role(&fa.member_pk), None);
         }
         let poll_after = handle_request(&hood_b, &signed_request(&fa2.member, &fa2.member_pk, "GET", "/lobby/presence", "room=game-room", now));
