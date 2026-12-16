@@ -110,4 +110,54 @@ impl HoodHomeStores {
     pub fn store_for_sync(&self) -> Option<Arc<Mutex<Store>>> {
         self.entries.first().map(|e| e.store.clone())
     }
+
+    /// Adopt active home-device rows onto `hood_store` for one
+    /// family's roster members when this index holds that family's
+    /// home store (family-home replication). No-op (`Ok(0)`) when
+    /// this box hosts no such home, or when the indexed home's
+    /// founder row does not name `household_founder` as founder.
+    /// The founder is always covered (parity with the roster-push
+    /// member list, which appends the founder when absent). Every
+    /// copied row lands through `Store::roster_merge_device`, the
+    /// hood store's single device writer; this trigger only
+    /// decides to copy. Returns rows newly applied. Store errors
+    /// propagate (the first error, after attempting every member)
+    /// so each ingest gate can surface them its own way.
+    pub fn adopt_family_devices_from_home(
+        &self,
+        hood_store: &Store,
+        household_founder: &[u8; PUBKEY_SIZE],
+        members: &[[u8; PUBKEY_SIZE]],
+        at: u64,
+    ) -> crate::store::Result<usize> {
+        let Some((home_store, _)) = self.get(household_founder) else {
+            return Ok(0);
+        };
+        let home = home_store.lock().map_err(|_| {
+            crate::store::Error::InvalidArgument("hood home store lock poisoned".to_string())
+        })?;
+        if !home.member_role_is_founder(household_founder)? {
+            return Ok(0);
+        }
+        let mut all_members: Vec<[u8; PUBKEY_SIZE]> = members.to_vec();
+        if !all_members.contains(household_founder) {
+            all_members.push(*household_founder);
+        }
+        let mut applied = 0usize;
+        let mut first_error: Option<crate::store::Error> = None;
+        for member in &all_members {
+            match hood_store.replicate_member_devices_from(&home, member, at) {
+                Ok(n) => applied += n,
+                Err(e) => {
+                    if first_error.is_none() {
+                        first_error = Some(e);
+                    }
+                }
+            }
+        }
+        match first_error {
+            Some(e) => Err(e),
+            None => Ok(applied),
+        }
+    }
 }

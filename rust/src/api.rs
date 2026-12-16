@@ -1979,7 +1979,9 @@ fn record_family_home(
 /// family's roster members when this box holds that family's
 /// home dataset (`hood_homes` carry). Roster ingest paths call
 /// this after the family roster lands; peers without the home
-/// dataset rely on roster snapshot device merge instead.
+/// dataset rely on roster snapshot device merge instead. The
+/// adoption rule itself lives on `HoodHomeStores` (shared with
+/// sync roster apply); this wrapper only adds api-layer logging.
 fn replicate_hood_family_devices_from_home(
     state: &ApiState,
     hood_store: &Store,
@@ -1987,27 +1989,13 @@ fn replicate_hood_family_devices_from_home(
     members: &[[u8; PUBKEY_SIZE]],
     at: u64,
 ) {
-    let Some((home_store, _)) = state.hood_homes.get(household_founder) else {
-        return;
-    };
-    let home = home_store.lock().unwrap();
-    match home.member_role_is_founder(household_founder) {
-        Ok(true) => {}
-        Ok(false) => return,
-        Err(e) => {
-            neighborhood_reject(&format!(
-                "hood device replication skipped, founder check store error: {e}"
-            ));
-            return;
-        }
-    }
-    for member in members {
-        if let Err(e) = hood_store.replicate_member_devices_from(&home, member, at) {
-            neighborhood_reject(&format!(
-                "hood device replication failed for {}: {e}",
-                hex_encode(member)
-            ));
-        }
+    if let Err(e) = state.hood_homes.adopt_family_devices_from_home(
+        hood_store,
+        household_founder,
+        members,
+        at,
+    ) {
+        neighborhood_reject(&format!("hood device replication failed: {e}"));
     }
 }
 
