@@ -1501,8 +1501,19 @@ pub fn run() -> i32 {
             return 1;
         }
         let extra_db_path = dataset_database_path(name);
+        // Hood users derive from the roster at load, with this
+        // box's primary names/roles copied where the primary is
+        // the roster family's own; run it before init_schema so
+        // copied names win over the defaults it would plant.
+        let primary_roster = {
+            let s = store.lock().unwrap();
+            s.roster_users_list().unwrap_or_default()
+        };
         let extra_store = match Store::open(&extra_db_path) {
-            Ok(s) => match s.init_schema() {
+            Ok(s) => match s
+                .register_hood_users_from_rosters_with_primary(&primary_roster)
+                .and_then(|_| s.init_schema())
+            {
                 Ok(()) => Arc::new(Mutex::new(s)),
                 Err(e) => {
                     eprintln!(

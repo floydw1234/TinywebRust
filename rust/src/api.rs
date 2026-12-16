@@ -2640,6 +2640,18 @@ impl DatasetRouter {
                 let store = Store::open(&db_path).map_err(|e| {
                     Response::json_error(500, &format!("dataset store failed: {e}"))
                 })?;
+                // Hood users derive from the roster at load,
+                // copying primary names/roles for this box's own
+                // family; before init_schema so copies win.
+                let primary_roster = {
+                    let primary = self.primary.store.lock().unwrap();
+                    primary.roster_users_list().unwrap_or_default()
+                };
+                store
+                    .register_hood_users_from_rosters_with_primary(&primary_roster)
+                    .map_err(|e| {
+                        Response::json_error(500, &format!("dataset schema failed: {e}"))
+                    })?;
                 store.init_schema().map_err(|e| {
                     Response::json_error(500, &format!("dataset schema failed: {e}"))
                 })?;

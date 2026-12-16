@@ -391,6 +391,38 @@ mod tests {
     }
 
     #[test]
+    fn roster_only_hood_founder_passes_actor_check_after_load() {
+        // Hood dataset from before hood-user registration: a
+        // roster row and a trusted device, but no users row.
+        let store = test_store();
+        let mut ks = MemberKeystore::new();
+        ks.generate_member_key().unwrap();
+        ks.add_device_key("phone").unwrap();
+        let mpk = ks.member_public_key().unwrap();
+        let cert = crate::identity::issue_device_certificate(&ks, "phone", 1_700_000_000, 0).unwrap();
+        store.device_add(&cert, 1_700_000_000).unwrap();
+        store.neighborhood_member_admit(&mpk, "Hearthside", &[0x60u8; 32], 100, &[]).unwrap();
+        store.neighborhood_member_accept(&mpk, 100, &[]).unwrap();
+        store.neighborhood_family_roster_set(&crate::store::NeighborhoodFamilyRoster {
+            household_founder_pubkey: mpk,
+            member_pubkeys: vec![mpk],
+            updated_at: 100,
+            signature: Vec::new(),
+        }).unwrap();
+        assert!(!store.user_exists(&mpk));
+        let mk = |pos: u64, at: u64| WatchProgress { item_id: vec![7u8; 16], position_seconds: pos, watched: false, updated_at: at, actor_member_pubkey: Vec::new(), actor_device_pubkey: Vec::new(), signature: Vec::new() };
+        let env = build_watch_progress_envelope(&ks, "phone", &mk(10, 1_700_000_100)).unwrap();
+        let err = verify_watch_progress_envelope(&store, &env, 1_700_000_200).unwrap_err();
+        assert!(format!("{err}").contains("not registered"), "pre-load gate: {err}");
+
+        // Load derives the hood user from the roster; the gated
+        // actor check now passes.
+        store.init_schema().unwrap();
+        assert!(store.user_exists(&mpk));
+        verify_watch_progress_envelope(&store, &env, 1_700_000_200).unwrap();
+    }
+
+    #[test]
     fn format_content_types() {
         assert_eq!(format_content_type("mp4"), "video/mp4");
         assert_eq!(format_content_type("mp3"), "audio/mpeg");

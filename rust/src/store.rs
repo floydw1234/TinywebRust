@@ -2155,6 +2155,7 @@ impl Store {
         self.conn.execute_batch(CREATE_IDX_NODES_ID)?;
         self.users_member_role_bootstrap()?;
         self.heal_blob_pubkeys()?;
+        self.register_hood_users_from_rosters()?;
         self.schema_set_version(CURRENT_SCHEMA_VERSION)?;
         Ok(())
     }
@@ -2253,6 +2254,130 @@ impl Store {
             }
         }
         Ok(healed)
+    }
+
+    /// Derive hood `users` from the family rosters at load.
+    ///
+    /// `neighborhood_family_rosters` owns hood membership, but
+    /// hood feature gates (`watch`, `group-calls`, content
+    /// ingest) read `users` via `user_exists`, so a hood founded
+    /// before founding-time registration has a roster and no
+    /// users at all. Register every roster member through the
+    /// one writer the founding path uses
+    /// (`user_register_with_role`: hex text, `ON CONFLICT DO
+    /// NOTHING`), so an existing row is never touched and a
+    /// second load changes nothing. The household founder gets
+    /// `Founder`; everyone else defaults to `User` with the
+    /// household name standing in, as `record_family_home`
+    /// does at founding. Returns how many users were newly
+    /// registered. A store with no roster table (a primary
+    /// dataset) is a no-op and the table is left absent.
+    pub fn register_hood_users_from_rosters(&self) -> Result<usize> {
+        self.register_hood_users_from_rosters_inner(None)
+    }
+
+    /// Load-time derivation with this box's primary roster
+    /// available: when the primary dataset is a roster
+    /// household's own (its founder matches), that member's
+    /// primary display name and role are copied, exactly as the
+    /// founding path copies them; other households keep the
+    /// household-name default. Dataset-open callers run this
+    /// before `init_schema` so copied names win over defaults
+    /// for rows that do not exist yet; it shares the one
+    /// registration loop and writer with the plain load path.
+    pub fn register_hood_users_from_rosters_with_primary(
+        &self,
+        primary_roster: &[RosterUserRow],
+    ) -> Result<usize> {
+        self.register_hood_users_from_rosters_inner(Some(primary_roster))
+    }
+
+    fn register_hood_users_from_rosters_inner(
+        &self,
+        primary_roster: Option<&[RosterUserRow]>,
+    ) -> Result<usize> {
+        let roster_table: Option<String> = self
+            .conn
+            .query_row(
+                "SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'neighborhood_family_rosters'",
+                [],
+                |row| row.get(0),
+            )
+            .optional()?;
+        if roster_table.is_none() {
+            return Ok(0);
+        }
+        let rosters = self.neighborhood_family_rosters_list()?;
+        if rosters.is_empty() {
+            return Ok(0);
+        }
+        self.users_member_role_init()?;
+        let household_names: std::collections::HashMap<[u8; PUBKEY_SIZE], String> = self
+            .neighborhood_members_list()
+            .unwrap_or_default()
+            .into_iter()
+            .map(|row| (row.household_founder_pubkey, row.household_name))
+            .collect();
+        let primary_founder = primary_roster.and_then(|rows| {
+            rows.iter()
+                .find(|row| row.role == HouseholdMemberRole::Founder)
+                .map(|row| row.pubkey)
+        });
+        let primary_names: std::collections::HashMap<
+            [u8; PUBKEY_SIZE],
+            (String, HouseholdMemberRole),
+        > = match primary_roster {
+            Some(rows) => rows
+                .iter()
+                .map(|row| (row.pubkey, (row.username.clone(), row.role)))
+                .collect(),
+            None => std::collections::HashMap::new(),
+        };
+        let mut registered = 0usize;
+        for roster in &rosters {
+            let household_name = household_names
+                .get(&roster.household_founder_pubkey)
+                .cloned()
+                .unwrap_or_default();
+            let copy_primary = primary_founder
+                == Some(roster.household_founder_pubkey);
+            let mut members = roster.member_pubkeys.clone();
+            if !members.contains(&roster.household_founder_pubkey) {
+                members.push(roster.household_founder_pubkey);
+            }
+            members.sort();
+            members.dedup();
+            for member in &members {
+                let (username, mut role) = if copy_primary {
+                    primary_names.get(member).cloned()
+                } else {
+                    None
+                }
+                .unwrap_or_else(|| {
+                    let name = if !household_name.is_empty() {
+                        household_name.clone()
+                    } else if *member == roster.household_founder_pubkey {
+                        "Founder".to_string()
+                    } else {
+                        "User".to_string()
+                    };
+                    (name, HouseholdMemberRole::User)
+                });
+                if *member == roster.household_founder_pubkey {
+                    role = HouseholdMemberRole::Founder;
+                }
+                let existed: bool = self.conn.query_row(
+                    "SELECT COUNT(*) FROM users WHERE pubkey = ?",
+                    params![hex_encode_pubkey(member)],
+                    |row| row.get::<_, i64>(0),
+                )? > 0;
+                self.user_register_with_role(member, &username, role)?;
+                if !existed {
+                    registered += 1;
+                }
+            }
+        }
+        Ok(registered)
     }
 
     // -- schema.c: gossip store -------------------------------------
@@ -14451,6 +14576,129 @@ mod tests {
         assert!(store.user_exists(&founder));
         assert!(store.user_exists(&correct));
         assert_eq!(store.user_count().unwrap(), 2);
+    }
+
+    #[test]
+    fn hood_users_derived_from_roster_at_load() {
+        // Pre-fix hood: roster row present, users empty.
+        let store = test_store();
+        let founder = [0x61u8; 32];
+        let member = [0x62u8; 32];
+        let neighborhood_founder = [0x60u8; 32];
+        store
+            .neighborhood_member_admit(&founder, "Hearthside", &neighborhood_founder, 100, &[])
+            .unwrap();
+        store.neighborhood_member_accept(&founder, 100, &[]).unwrap();
+        store
+            .neighborhood_family_roster_set(&NeighborhoodFamilyRoster {
+                household_founder_pubkey: founder,
+                member_pubkeys: vec![founder, member],
+                updated_at: 100,
+                signature: Vec::new(),
+            })
+            .unwrap();
+        assert_eq!(store.user_count().unwrap(), 0);
+        assert!(!store.user_exists(&founder));
+        assert!(!store.user_exists(&member));
+
+        // The load path derives hood users from the roster.
+        store.init_schema().unwrap();
+        assert!(store.user_exists(&founder));
+        assert!(store.user_exists(&member));
+        assert_eq!(store.user_count().unwrap(), 2);
+        let rows = store.roster_users_list().unwrap();
+        let founder_row = rows.iter().find(|r| r.pubkey == founder).unwrap();
+        let member_row = rows.iter().find(|r| r.pubkey == member).unwrap();
+        assert_eq!(founder_row.role, HouseholdMemberRole::Founder);
+        assert_eq!(member_row.role, HouseholdMemberRole::User);
+        // Household name stands in, as the founding path does.
+        assert_eq!(founder_row.username, "Hearthside");
+        assert_eq!(member_row.username, "Hearthside");
+        // Hex text form, so user_exists-style readers see the rows.
+        let typeof_pubkey: String = store
+            .connection()
+            .query_row(
+                "SELECT typeof(pubkey) FROM users WHERE username = 'Hearthside' LIMIT 1",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(typeof_pubkey, "text");
+
+        // Idempotence: a second load changes nothing.
+        let before = store.roster_users_list().unwrap();
+        store.init_schema().unwrap();
+        assert_eq!(store.register_hood_users_from_rosters().unwrap(), 0);
+        assert_eq!(store.user_count().unwrap(), 2);
+        assert_eq!(store.roster_users_list().unwrap(), before);
+    }
+
+    #[test]
+    fn hood_users_from_roster_copy_primary_names_when_family_matches() {
+        let primary = test_store();
+        let founder = [0x71u8; 32];
+        let member = [0x72u8; 32];
+        let stranger = [0x73u8; 32];
+        primary
+            .user_register_with_role(&founder, "Fran Founder", HouseholdMemberRole::Founder)
+            .unwrap();
+        primary
+            .user_register_with_role(&member, "Mina Member", HouseholdMemberRole::SuperUser)
+            .unwrap();
+        primary
+            .user_register_with_role(&stranger, "Stan Stranger", HouseholdMemberRole::SuperUser)
+            .unwrap();
+
+        let hood = test_store();
+        let neighborhood_founder = [0x70u8; 32];
+        let other_founder = [0x74u8; 32];
+        hood.neighborhood_member_admit(&founder, "Hearthside", &neighborhood_founder, 100, &[]).unwrap();
+        hood.neighborhood_member_accept(&founder, 100, &[]).unwrap();
+        hood.neighborhood_member_admit(&other_founder, "Otherhouse", &neighborhood_founder, 100, &[]).unwrap();
+        hood.neighborhood_member_accept(&other_founder, 100, &[]).unwrap();
+        hood.neighborhood_family_roster_set(&NeighborhoodFamilyRoster {
+            household_founder_pubkey: founder,
+            member_pubkeys: vec![founder, member],
+            updated_at: 100,
+            signature: Vec::new(),
+        }).unwrap();
+        // A different household whose roster happens to name a
+        // primary user: no name/role copy (not this box's family).
+        hood.neighborhood_family_roster_set(&NeighborhoodFamilyRoster {
+            household_founder_pubkey: other_founder,
+            member_pubkeys: vec![other_founder, stranger],
+            updated_at: 100,
+            signature: Vec::new(),
+        }).unwrap();
+
+        let primary_roster = primary.roster_users_list().unwrap();
+        hood.register_hood_users_from_rosters_with_primary(&primary_roster).unwrap();
+        let rows = hood.roster_users_list().unwrap();
+        let get = |pk: [u8; 32]| rows.iter().find(|r| r.pubkey == pk).unwrap().clone();
+        assert_eq!(get(founder).username, "Fran Founder");
+        assert_eq!(get(founder).role, HouseholdMemberRole::Founder);
+        assert_eq!(get(member).username, "Mina Member");
+        assert_eq!(get(member).role, HouseholdMemberRole::SuperUser);
+        assert_eq!(get(other_founder).role, HouseholdMemberRole::Founder);
+        assert_eq!(get(stranger).username, "Otherhouse");
+        assert_eq!(get(stranger).role, HouseholdMemberRole::User);
+    }
+
+    #[test]
+    fn primary_load_without_roster_table_is_noop() {
+        let store = Store::open_in_memory().unwrap();
+        store.init_schema().unwrap();
+        assert_eq!(store.user_count().unwrap(), 0);
+        let roster_tables: i64 = store
+            .connection()
+            .query_row(
+                "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = 'neighborhood_family_rosters'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(roster_tables, 0);
+        assert_eq!(store.register_hood_users_from_rosters().unwrap(), 0);
     }
 
     #[test]
