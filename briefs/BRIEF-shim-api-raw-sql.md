@@ -166,3 +166,20 @@ in report; plus a production-code grep gate: no
 `.connection()` / `prepare` / `execute` / `query_row` /
 `query_map` / `rusqlite` remains in `api.rs` outside
 `#[cfg(test)]`.
+
+## AMENDMENT (implementation finding, Dec 16, 2026)
+
+`neighborhood_rollback_unfounded` is **not** one
+`BEGIN IMMEDIATE` transaction, contrary to the first draft
+above. The existing test
+`found_create_failed_founding_leaves_no_half_created_dataset`
+poisons `neighborhood_members` (table without the founder
+column) so founding fails after the clan-config write; the
+old code's independent statements deleted the clan config
+while the member delete failed silently. Atomic rollback
+would restore the clan config and strand the half-founded
+dataset, defeating the compensation. Correct model: each
+delete is an independent compensation — all are attempted,
+the first error is surfaced (api logs it), nothing is
+discarded. The defect being fixed was the silence, not the
+independence.
