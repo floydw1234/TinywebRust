@@ -1,12 +1,16 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useRef } from 'react';
 import { useParams, Link } from 'react-router-dom';
 import './ConversationView.css';
-import { detectRunningNodes, getMessages, sendMessage, DEFAULT_NODE_URLS } from '../utils/api';
-import { createDirectMessage } from '../utils/message';
-import { serializeMessageToProtobuf } from '../utils/messageHelper';
+import { detectRunningNodes, getMessages, sendMessage, submitContentEnvelope, putBlob, getBlobBytes, getBlobAnnouncements, DEFAULT_NODE_URLS } from '../utils/api';
+import { createDirectMessage, createDirectMessageWithPayload } from '../utils/message';
 import { decryptPayload } from '../utils/encryption';
+import { prepareChatMedia, encryptBlob, wrapBlobKey, unwrapBlobKey, decryptBlob, buildBlobAnnouncementEnvelope, encodeDirectMessagePayload, decodeChatPayload, resolveMediaState, MEDIA_STATE_LABEL } from '../utils/chatMedia';
 import keyStore from '../utils/keystore';
 import sodium from 'libsodium-wrappers';
+
+function toHex(bytes) {
+  return Array.from(bytes).map(b => b.toString(16).padStart(2, '0')).join('');
+}
 
 function ConversationView() {
   const { userId } = useParams();
@@ -16,6 +20,11 @@ function ConversationView() {
   const [newMessage, setNewMessage] = useState('');
   const [sending, setSending] = useState(false);
   const [selectedNode, setSelectedNode] = useState('');
+  const [attachedFile, setAttachedFile] = useState(null);
+  const [mediaStates, setMediaStates] = useState({});
+  const fileInputRef = useRef(null);
+  const nodeRef = useRef('');
+  const mediaRetryRef = useRef({});
 
   useEffect(() => {
     loadMessages();
@@ -51,6 +60,7 @@ function ConversationView() {
       }
       
       setSelectedNode(nodeUrl);
+      nodeRef.current = nodeUrl;
 
       // Ensure sodium is ready
       await sodium.ready;
@@ -78,14 +88,18 @@ function ConversationView() {
             sodium.crypto_sign_ed25519_pk_to_curve25519(ed25519Pubkey)
           );
           
-          // Decrypt message
+          // Decrypt message; media payloads are DirectMessage
+          // protobuf (caption + media_ref), legacy ones raw text.
           let messageText = '[Unable to decrypt]';
+          let mediaRef = null;
           try {
             const plaintext = await decryptPayload(
               message.encryptedPayload,
               encryptionPubkeys
             );
-            messageText = new TextDecoder().decode(plaintext);
+            const decoded = decodeChatPayload(plaintext);
+            messageText = decoded.text;
+            mediaRef = decoded.mediaRef;
           } catch (decryptErr) {
             console.warn('Failed to decrypt message:', decryptErr);
           }
@@ -104,6 +118,7 @@ function ConversationView() {
             sender: senderHex,
             isOutgoing,
             content: messageText,
+            mediaRef: mediaRef ? toHex(mediaRef) : null,
           });
         } catch (err) {
           console.error('Error processing message:', err);
@@ -123,8 +138,11 @@ function ConversationView() {
 
       // Sort by timestamp (oldest first)
       formatted.sort((a, b) => a.timestamp - b.timestamp);
-      
+
       setMessages(formatted);
+      for (const m of formatted) {
+        if (m.mediaRef) resolveMedia(m);
+      }
     } catch (err) {
       console.error('Error loading messages:', err);
       setError(err.message || 'Failed to load messages');
@@ -154,11 +172,45 @@ function ConversationView() {
     }
   };
 
+  // Fetch + decrypt one message's blob into one of the four states.
+  const resolveMedia = async (message) => {
+    const blobIdHex = message.mediaRef;
+    mediaRetryRef.current[message.id] = message;
+    setMediaStates(prev => ({ ...prev, [message.id]: { state: 'pending' } }));
+    try {
+      const announcements = await getBlobAnnouncements(nodeRef.current, keyStore.getPublicKeyHex());
+      const announcement = announcements.find(a => toHex(a.blob_id) === blobIdHex) || null;
+      if (announcement && announcement.deleted) {
+        setMediaStates(prev => ({ ...prev, [message.id]: { state: 'removed', kind: announcement.kind } }));
+        return;
+      }
+      const fetched = await getBlobBytes(nodeRef.current, blobIdHex);
+      if (fetched.status === 404) {
+        const state = resolveMediaState({ announcement, fetchStatus: 404, decryptFailed: false });
+        setMediaStates(prev => ({ ...prev, [message.id]: { state, kind: announcement ? announcement.kind : null } }));
+        return;
+      }
+      if (!announcement) throw new Error('No announcement found for this media.');
+      const blobKey = await unwrapBlobKey(announcement.key_wraps, keyStore.getPublicKey(), keyStore._getPrivateKey());
+      const plaintext = await decryptBlob(fetched.bytes, blobKey);
+      const mime = announcement.kind === 'video'
+        ? ((announcement.filename || '').toLowerCase().endsWith('.webm') ? 'video/webm' : 'video/mp4')
+        : 'image/jpeg';
+      const url = URL.createObjectURL(new Blob([plaintext], { type: mime }));
+      setMediaStates(prev => ({ ...prev, [message.id]: { state: 'ready', kind: announcement.kind, url } }));
+    } catch (err) {
+      console.warn('Media resolve failed:', err);
+      setMediaStates(prev => ({ ...prev, [message.id]: { state: 'decrypt-failed', error: err.message } }));
+    }
+  };
+
+  const handleAttachClick = () => { if (fileInputRef.current) fileInputRef.current.click(); };
+
   const handleSendMessage = async (e) => {
     e.preventDefault();
     console.log('[handleSendMessage] Starting send, newMessage:', newMessage, 'sending:', sending, 'selectedNode:', selectedNode);
     
-    if (!newMessage.trim() || sending || !selectedNode) {
+    if ((!newMessage.trim() && !attachedFile) || sending || !selectedNode) {
       console.log('[handleSendMessage] Early return - validation failed');
       return;
     }
@@ -167,38 +219,50 @@ function ConversationView() {
     setError(null);
 
     try {
-      console.log('[handleSendMessage] Waiting for sodium...');
       await sodium.ready;
-      console.log('[handleSendMessage] Initializing keystore...');
       await keyStore.init();
 
       if (!keyStore.isKeypairLoaded()) {
-        console.error('[handleSendMessage] No keypair loaded');
         setError('No keypair loaded. Please load or generate keys first.');
         setSending(false);
         return;
       }
 
-      console.log('[handleSendMessage] Converting recipient pubkey from hex:', userId);
-      // Convert recipient pubkey from hex to Uint8Array
       const recipientPubkeyBytes = sodium.from_hex(userId);
-      console.log('[handleSendMessage] Recipient pubkey bytes length:', recipientPubkeyBytes.length);
+      let message;
 
-      console.log('[handleSendMessage] Creating direct message...');
-      // Create direct message
-      const message = await createDirectMessage(recipientPubkeyBytes, newMessage);
-      console.log('[handleSendMessage] Message created:', message);
+      if (attachedFile) {
+        // Media path, design order: prepare -> encrypt -> announce
+        // -> PUT bytes -> chat message referencing the blob.
+        const prepared = await prepareChatMedia(attachedFile);
+        const { blobBytes, blobId, blobKey } = await encryptBlob(prepared.bytes);
+        const ownPubkey = keyStore.getPublicKey();
+        const wraps = await wrapBlobKey(blobKey, [recipientPubkeyBytes, ownPubkey]);
+        sodium.memzero(blobKey);
+        const now = Math.floor(Date.now() / 1000);
+        const record = {
+          blob_id: blobId, size: blobBytes.length, kind: prepared.kind,
+          filename: prepared.filename, sender_member_pubkey: ownPubkey,
+          sender_device_pubkey: ownPubkey, created_at: now, updated_at: now,
+          deleted: false, group_id: new Uint8Array(0), session_id: new Uint8Array(0),
+          key_wraps: wraps, library: false,
+        };
+        const envelopeBytes = await buildBlobAnnouncementEnvelope(record, ownPubkey, keyStore._getPrivateKey());
+        await submitContentEnvelope(selectedNode, envelopeBytes);
+        await putBlob(selectedNode, toHex(blobId), blobBytes);
+        const payload = encodeDirectMessagePayload(newMessage.trim(), blobId);
+        message = await createDirectMessageWithPayload(recipientPubkeyBytes, payload);
+      } else {
+        message = await createDirectMessage(recipientPubkeyBytes, newMessage);
+      }
 
-      console.log('[handleSendMessage] Sending message to node:', selectedNode);
-      // Send to node (sends binary protobuf directly)
       const result = await sendMessage(selectedNode, message);
       console.log('[handleSendMessage] Send result:', result);
 
-      // Clear input
       setNewMessage('');
+      setAttachedFile(null);
+      if (fileInputRef.current) fileInputRef.current.value = '';
 
-      // Reload messages to show the new one
-      console.log('[handleSendMessage] Reloading messages...');
       await loadMessages();
     } catch (err) {
       console.error('[handleSendMessage] Error sending message:', err);
@@ -280,8 +344,29 @@ function ConversationView() {
                   </div>
                 )}
                 <div className={`message-bubble ${message.isOutgoing ? 'outgoing' : 'incoming'}`}>
+                  {message.mediaRef && (() => {
+                    const media = mediaStates[message.id] || { state: 'pending' };
+                    if (media.state === 'ready' && media.kind === 'video') {
+                      return <video className="message-media" src={media.url} controls preload="metadata" />;
+                    }
+                    if (media.state === 'ready') {
+                      return <img className="message-media" src={media.url} alt={message.content || 'Photo'} />;
+                    }
+                    if (media.state === 'removed') {
+                      return <div className="message-media-state">Media removed</div>;
+                    }
+                    if (media.state === 'decrypt-failed') {
+                      return <div className="message-media-state error-state">{MEDIA_STATE_LABEL['decrypt-failed']}{media.error ? ` ${media.error}` : ''}</div>;
+                    }
+                    return (
+                      <div className="message-media-state">
+                        {MEDIA_STATE_LABEL.pending}
+                        <button type="button" className="media-retry" onClick={() => resolveMedia(mediaRetryRef.current[message.id] || message)}>Retry</button>
+                      </div>
+                    );
+                  })()}
                   <div className="message-content">
-                    {message.content || '[Message]'}
+                    {message.content || (message.mediaRef ? '' : '[Message]')}
                   </div>
                   <div className="message-time">
                     {formatTime(message.timestamp)}
@@ -298,19 +383,35 @@ function ConversationView() {
         )}
       </div>
 
+      {attachedFile && (
+        <div className="attachment-chip">
+          <span>{attachedFile.name} ({attachedFile.type || 'file'})</span>
+          <button type="button" onClick={() => { setAttachedFile(null); if (fileInputRef.current) fileInputRef.current.value = ''; }}>Remove</button>
+        </div>
+      )}
       <form className="message-input-form" onSubmit={handleSendMessage}>
+        <input
+          ref={fileInputRef}
+          type="file"
+          accept="image/jpeg,image/png,image/webp,video/mp4,video/webm"
+          style={{ display: 'none' }}
+          onChange={(e) => setAttachedFile(e.target.files && e.target.files[0] ? e.target.files[0] : null)}
+        />
+        <button type="button" className="attach-button" onClick={handleAttachClick} aria-label="Attach photo or video">
+          Attach
+        </button>
         <input
           type="text"
           value={newMessage}
           onChange={(e) => setNewMessage(e.target.value)}
-          placeholder="Type a message..."
+          placeholder={attachedFile ? 'Add a caption...' : 'Type a message...'}
           className="message-input"
           maxLength={200}
         />
         <button
           type="submit"
           className="send-button"
-          disabled={!newMessage.trim() || sending || !selectedNode}
+          disabled={(!newMessage.trim() && !attachedFile) || sending || !selectedNode}
         >
           {sending ? 'Sending...' : 'Send'}
         </button>

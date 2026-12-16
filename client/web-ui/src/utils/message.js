@@ -227,6 +227,16 @@ export async function createDirectMessage(recipientPubkey, messageText) {
 }
 
 /**
+ * Create a direct message from raw payload bytes (e.g. a
+ * DirectMessage protobuf carrying a media_ref).
+ */
+export async function createDirectMessageWithPayload(recipientPubkey, plaintextBytes) {
+  const header = new MessageHeader();
+  header.recipientsPubkey = [recipientPubkey];
+  return await createSignedMessage(header, plaintextBytes);
+}
+
+/**
  * Create a group message
  * @param {Uint8Array[]} recipientPubkeys - Array of recipient public keys
  * @param {string} messageText - The message text
