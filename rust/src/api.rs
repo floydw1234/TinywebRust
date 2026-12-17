@@ -467,6 +467,34 @@ fn hood_pair_bootstrap_open(store: &Store) -> crate::store::Result<bool> {
     Ok(store.clan_config_get().is_none())
 }
 
+/// TEMPORARY AUTHLOG diagnostic (Dec 16, 2026): one line per
+/// signed-request auth rejection, so the box says WHY a request
+/// was refused — presented key prefix, the check that failed,
+/// and the box's user count — during the "User not registered"
+/// investigation. Logging only: no accept/reject behavior
+/// changes, and every line is marked `AUTHLOG:` so the whole
+/// diagnostic is trivially removable with the investigation.
+fn authlog_reject(request: &Request, presented: &str, check: &str, store: &Store) {
+    let users = store
+        .user_count()
+        .map(|c| c.to_string())
+        .unwrap_or_else(|_| "?".to_string());
+    eprintln!(
+        "AUTHLOG: ts={} route={} {} pubkey={} check={} users={}",
+        now_epoch(),
+        request.method,
+        request.path,
+        presented,
+        check,
+        users
+    );
+}
+
+/// First 8 hex chars of a pubkey, for AUTHLOG lines.
+fn authlog_key(pubkey: &[u8; PUBKEY_SIZE]) -> String {
+    hex_encode(&pubkey[..4])
+}
+
 /// [`validate_request_auth_at`] with the dataset kind: on a
 /// neighborhood (hood) dataset the step-6 membership check is
 /// family membership in the hood store (see
@@ -483,34 +511,58 @@ pub fn validate_request_auth_at_for_dataset(
     // 1. Public key header.
     let pubkey_hex = match request.header("X-User-Pubkey") {
         Some(v) if !v.is_empty() => v,
-        _ => return Err(RequestAuthResult::MissingPubkey),
+        _ => {
+            authlog_reject(request, "-", "missing_pubkey", store);
+            return Err(RequestAuthResult::MissingPubkey);
+        }
     };
     let pubkey: [u8; PUBKEY_SIZE] = match hex_decode_32(pubkey_hex) {
         Some(k) => k,
-        None => return Err(RequestAuthResult::InvalidPubkey),
+        None => {
+            let presented: String = pubkey_hex.chars().take(8).collect();
+            authlog_reject(request, &presented, "invalid_pubkey", store);
+            return Err(RequestAuthResult::InvalidPubkey);
+        }
     };
 
     // 2. Timestamp header and window (300s past, 60s future).
     let timestamp_str = match request.header("X-Timestamp") {
         Some(v) if !v.is_empty() => v.to_string(),
-        _ => return Err(RequestAuthResult::MissingTimestamp),
+        _ => {
+            authlog_reject(request, &authlog_key(&pubkey), "missing_timestamp", store);
+            return Err(RequestAuthResult::MissingTimestamp);
+        }
     };
-    let timestamp = parse_timestamp_header(&timestamp_str)?;
+    let timestamp = match parse_timestamp_header(&timestamp_str) {
+        Ok(t) => t,
+        Err(e) => {
+            authlog_reject(request, &authlog_key(&pubkey), "invalid_timestamp", store);
+            return Err(e);
+        }
+    };
     if timestamp > now.saturating_add(REQUEST_FUTURE_SKEW) {
+        authlog_reject(request, &authlog_key(&pubkey), "timestamp_future", store);
         return Err(RequestAuthResult::FutureTimestamp);
     }
     if timestamp < now.saturating_sub(REQUEST_TIMESTAMP_WINDOW) {
+        authlog_reject(request, &authlog_key(&pubkey), "timestamp_expired", store);
         return Err(RequestAuthResult::ExpiredTimestamp);
     }
 
     // 3. Signature header.
     let signature_hex = match request.header("X-Signature") {
         Some(v) if !v.is_empty() => v,
-        _ => return Err(RequestAuthResult::MissingSignature),
+        _ => {
+            authlog_reject(request, &authlog_key(&pubkey), "missing_signature", store);
+            return Err(RequestAuthResult::MissingSignature);
+        }
     };
     let signature = match hex_decode(signature_hex) {
         Some(s) if s.len() == 64 => s,
-        _ => return Err(RequestAuthResult::InvalidSignature),
+        _ => {
+            authlog_reject(request, &authlog_key(&pubkey), "signature_malformed", store);
+            return Err(RequestAuthResult::InvalidSignature);
+        }
     };
     let signature: [u8; 64] = signature.try_into().unwrap();
 
@@ -518,7 +570,10 @@ pub fn validate_request_auth_at_for_dataset(
     let nonce: Option<[u8; 16]> = match request.header("X-Nonce") {
         Some(v) => match parse_nonce(v) {
             Some(n) => Some(n),
-            None => return Err(RequestAuthResult::InvalidNonce),
+            None => {
+                authlog_reject(request, &authlog_key(&pubkey), "invalid_nonce", store);
+                return Err(RequestAuthResult::InvalidNonce);
+            }
         },
         None => None,
     };
@@ -534,6 +589,7 @@ pub fn validate_request_auth_at_for_dataset(
         &request.body,
     );
     if !validation::verify_signature(&signature, &digest, &pubkey) {
+        authlog_reject(request, &authlog_key(&pubkey), "signature_invalid", store);
         return Err(RequestAuthResult::InvalidSignature);
     }
 
@@ -572,6 +628,7 @@ pub fn validate_request_auth_at_for_dataset(
             Ok(v) => v,
             Err(e) => {
                 eprintln!("request_auth: pair-bootstrap read failed for {}: {e}", hex_encode(&pubkey));
+                authlog_reject(request, &authlog_key(&pubkey), "store_error", store);
                 return Err(RequestAuthResult::Error);
             }
         }
@@ -594,6 +651,7 @@ pub fn validate_request_auth_at_for_dataset(
                     "request_auth: membership read failed for {}: {e}",
                     hex_encode(&pubkey)
                 );
+                authlog_reject(request, &authlog_key(&pubkey), "store_error", store);
                 return Err(RequestAuthResult::Error);
             }
             Ok(true) => true,
@@ -611,6 +669,7 @@ pub fn validate_request_auth_at_for_dataset(
                                 "request_auth: withdrawn read failed for {}: {e}",
                                 hex_encode(&pubkey)
                             );
+                            authlog_reject(request, &authlog_key(&pubkey), "store_error", store);
                             return Err(RequestAuthResult::Error);
                         }
                     })
@@ -622,6 +681,7 @@ pub fn validate_request_auth_at_for_dataset(
                                     "request_auth: guest read failed for {}: {e}",
                                     hex_encode(&pubkey)
                                 );
+                                authlog_reject(request, &authlog_key(&pubkey), "store_error", store);
                                 return Err(RequestAuthResult::Error);
                             }
                         })
@@ -635,11 +695,22 @@ pub fn validate_request_auth_at_for_dataset(
                     "request_auth: membership read failed for {}: {e}",
                     hex_encode(&pubkey)
                 );
+                authlog_reject(request, &authlog_key(&pubkey), "store_error", store);
                 return Err(RequestAuthResult::Error);
             }
         }
     };
     if !member_ok {
+        authlog_reject(
+            request,
+            &authlog_key(&pubkey),
+            if is_neighborhood {
+                "hood_membership_none"
+            } else {
+                "user_exists_false"
+            },
+            store,
+        );
         return Err(RequestAuthResult::UserNotRegistered);
     }
 
@@ -648,6 +719,7 @@ pub fn validate_request_auth_at_for_dataset(
             "request_auth: rejected replayed TWREQUEST from {}",
             hex_encode(&pubkey)
         );
+        authlog_reject(request, &authlog_key(&pubkey), "replay_detected", store);
         return Err(RequestAuthResult::ReplayDetected);
     }
 
@@ -5154,7 +5226,19 @@ fn handle_get_conversation(state: &ApiState, request: &Request) -> Response {
         let store = state.store.lock().unwrap();
         match dataset_member_exists(state, &store, &user) {
             Ok(true) => {}
-            Ok(false) => return Response::json_error(403, "User not registered"),
+            Ok(false) => {
+                authlog_reject(
+                    request,
+                    &authlog_key(&user),
+                    if state.is_neighborhood {
+                        "hood_membership_none"
+                    } else {
+                        "user_exists_false"
+                    },
+                    &store,
+                );
+                return Response::json_error(403, "User not registered");
+            }
             Err(_) => return Response::json_error(500, "Store error"),
         }
         match dataset_member_exists(state, &store, &with) {
@@ -5436,7 +5520,10 @@ fn handle_login(state: &ApiState, request: &Request) -> Response {
         let store = state.store.lock().unwrap();
         match store.user_exists(&requester) {
             Ok(true) => {}
-            Ok(false) => return Response::json_error(403, "User not registered"),
+            Ok(false) => {
+                authlog_reject(request, &authlog_key(&requester), "user_exists_false", &store);
+                return Response::json_error(403, "User not registered");
+            }
             Err(_) => return Response::json_error(500, "Store error"),
         }
     }
@@ -10404,6 +10491,15 @@ fn handle_sync_pair_approve(state: &ApiState, request: &Request) -> Response {
                         hex_encode(&requester)
                     ),
                 );
+                {
+                    let store = state.store.lock().unwrap();
+                    authlog_reject(
+                        request,
+                        &authlog_key(&requester),
+                        "hood_home_founder_none",
+                        &store,
+                    );
+                }
                 return Response::json_error(401, "User not registered");
             }
             Err(e) => {
