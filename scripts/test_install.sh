@@ -19,6 +19,10 @@
 # neither curl nor wget, and verify_health needs one of them. With
 # neither, the installer must refuse BEFORE doing any work, naming
 # curl and the apt-get fix; with wget only it must use wget.
+#
+# Case H covers gap G7 (phase-2 audit): .node-environ must not
+# contain TINYWEB_HOUSEHOLD_NAME / TINYWEB_FOUNDER_NAME, which
+# nothing in the repo reads.
 
 set -uo pipefail
 
@@ -251,6 +255,132 @@ if command -v curl >/dev/null 2>&1; then
     check "curl-only install lands the binary" test -f "$TMP/box-g/tinyweb"
 else
     echo "skip - case G: no curl on the test host" >&2
+fi
+
+# ---------------------------------------------------------------------------
+# Case H: G7 — .node-environ carries no dead vars. Run the real
+# installer WITH --household/--founder set: the environ file must
+# still carry the live vars but neither TINYWEB_HOUSEHOLD_NAME nor
+# TINYWEB_FOUNDER_NAME (nothing in the repo reads them; the founder
+# name reaches the node via bootstrap-founder --name).
+# ---------------------------------------------------------------------------
+OUT_H="$TMP/out-h.txt"
+run_nobinutils --binary "$TEST_ELF" --prefix "$TMP/box-h" \
+    --household "The Example Family" --founder "Example Founder" \
+    --skip-founder --no-start >"$OUT_H" 2>&1
+RC_H=$?
+[ "$RC_H" -eq 0 ] && ok "G7 install with names exits 0" || bad "G7 install with names exits 0 (got $RC_H)"
+check "G7 .node-environ is written" test -f "$TMP/box-h/.node-environ"
+check "G7 environ keeps TINYWEB_API_PORT" grep -q '^TINYWEB_API_PORT=' "$TMP/box-h/.node-environ"
+check "G7 environ keeps TINYWEB_GOSSIP_PORT" grep -q '^TINYWEB_GOSSIP_PORT=' "$TMP/box-h/.node-environ"
+check "G7 environ has no TINYWEB_HOUSEHOLD_NAME" bash -c "! grep -q 'TINYWEB_HOUSEHOLD_NAME' '$TMP/box-h/.node-environ'"
+check "G7 environ has no TINYWEB_FOUNDER_NAME" bash -c "! grep -q 'TINYWEB_FOUNDER_NAME' '$TMP/box-h/.node-environ'"
+
+# ---------------------------------------------------------------------------
+# Cases H-J: G6 defs-above-needs (needs, not definitions).
+# ---------------------------------------------------------------------------
+# A binary with version DEFINITIONS above its NEEDS must pass at its needs
+# ceiling on the binutils path (readelf needs-section + objdump UND
+# scoping). Without binutils the raw fallback cannot be scoped, so it
+# keeps today's over-count loudly, and the ldd gate still applies.
+#
+# Stand-in: the host libc itself (needs low, defines up to the host
+# ceiling). Found portably via ldd; skipped when not found or when this
+# host's libc carries no defs-above-needs.
+LIBC_CANDIDATE="$(ldd "$TEST_ELF" 2>/dev/null | grep 'libc\.so' | awk '{print $3}' | head -1)"
+if [ -n "${LIBC_CANDIDATE:-}" ] && [ -f "$LIBC_CANDIDATE" ] && command -v readelf >/dev/null 2>&1; then
+    NEEDS_MAX="$(readelf --version-info "$LIBC_CANDIDATE" 2>/dev/null | sed -n '/Version needs section/,$p' | grep -oE 'GLIBC_[0-9]+\.[0-9]+' | sed 's/^GLIBC_//' | sort -t. -k1,1n -k2,2n | tail -n 1 || true)"
+    DEFS_MAX="$(readelf --version-info "$LIBC_CANDIDATE" 2>/dev/null | grep -oE 'GLIBC_[0-9]+\.[0-9]+' | sed 's/^GLIBC_//' | sort -t. -k1,1n -k2,2n | tail -n 1 || true)"
+    if [ -n "${NEEDS_MAX:-}" ] && [ -n "${DEFS_MAX:-}" ] && [ "$NEEDS_MAX" != "$DEFS_MAX" ]; then
+        # Case H1: full binutils path reports the needs ceiling, not defs.
+        OUT_H1="$TMP/out-h1.txt"
+        HOME="$TMP/home" /bin/bash "$INSTALL_SH" --binary "$LIBC_CANDIDATE" --prefix "$TMP/box-h1" \
+            --skip-founder --no-start >"$OUT_H1" 2>&1
+        RC_H1=$?
+        [ "$RC_H1" -eq 0 ] && ok "H1 defs-above-needs passes with binutils (exit 0)" || bad "H1 defs-above-needs passes with binutils (got exit $RC_H1)"
+        check "H1 binutils reports needs ceiling $NEEDS_MAX (not defs $DEFS_MAX)" grep -q "requires-glibc=$NEEDS_MAX" "$OUT_H1"
+        check "H1 binutils install lands the binary" test -f "$TMP/box-h1/tinyweb"
+
+        # Case H2: objdump-only path (no readelf) also reports needs.
+        if command -v objdump >/dev/null 2>&1; then
+            FARM_NOREADELF="$TMP/farm-noreadelf"
+            build_farm "$FARM_NOREADELF" readelf
+            OUT_H2="$TMP/out-h2.txt"
+            run_farm "$FARM_NOREADELF" --binary "$LIBC_CANDIDATE" --prefix "$TMP/box-h2" \
+                --skip-founder --no-start >"$OUT_H2" 2>&1
+            RC_H2=$?
+            [ "$RC_H2" -eq 0 ] && ok "H2 objdump-only defs-above-needs passes (exit 0)" || bad "H2 objdump-only defs-above-needs passes (got exit $RC_H2)"
+            check "H2 objdump-only reports needs ceiling $NEEDS_MAX" grep -q "requires-glibc=$NEEDS_MAX" "$OUT_H2"
+        else
+            echo "skip - case H2: no objdump on the test host" >&2
+        fi
+
+        # Fake-host cases: only when 2.34 sits between needs and defs,
+        # so the old over-count refused and the needs ceiling passes.
+        NEEDS_LE_234="$(printf '2.34\n%s\n' "$NEEDS_MAX" | sort -t. -k1,1n -k2,2n | tail -n 1)"
+        DEFS_GT_234="0"
+        if [ "$(printf '2.34\n%s\n' "$DEFS_MAX" | sort -t. -k1,1n -k2,2n | tail -n 1)" = "$DEFS_MAX" ] && [ "$DEFS_MAX" != "2.34" ]; then
+            DEFS_GT_234="1"
+        fi
+        if [ "$NEEDS_LE_234" = "2.34" ] && [ "$DEFS_GT_234" = "1" ] && command -v getconf >/dev/null 2>&1; then
+            REAL_GETCONF="$(command -v getconf)"
+            # Case H3: binutils + fake host 2.34 passes at needs.
+            FARM_H3="$TMP/farm-h3"
+            build_farm "$FARM_H3" getconf
+            cat > "$FARM_H3/getconf" <<EOF
+#!/bin/bash
+if [ "\${1:-}" = "GNU_LIBC_VERSION" ]; then echo "glibc 2.34"; else exec "$REAL_GETCONF" "\$@"; fi
+EOF
+            chmod +x "$FARM_H3/getconf"
+            OUT_H3="$TMP/out-h3.txt"
+            run_farm "$FARM_H3" --binary "$LIBC_CANDIDATE" --prefix "$TMP/box-h3" \
+                --skip-founder --no-start >"$OUT_H3" 2>&1
+            RC_H3=$?
+            [ "$RC_H3" -eq 0 ] && ok "H3 binutils + host-2.34 passes at needs $NEEDS_MAX" || bad "H3 binutils + host-2.34 passes at needs $NEEDS_MAX (got exit $RC_H3)"
+            check "H3 reports needs ceiling $NEEDS_MAX" grep -q "requires-glibc=$NEEDS_MAX" "$OUT_H3"
+
+            # Case I: no-binutils + fake host 2.34 keeps today's refusal.
+            FARM_I="$TMP/farm-i"
+            build_farm "$FARM_I" $NOBINUTILS getconf
+            cp "$FARM_H3/getconf" "$FARM_I/getconf"
+            OUT_I="$TMP/out-i.txt"
+            run_farm "$FARM_I" --binary "$LIBC_CANDIDATE" --prefix "$TMP/box-i" \
+                --skip-founder --no-start >"$OUT_I" 2>&1
+            RC_I=$?
+            [ "$RC_I" -ne 0 ] && ok "I no-binutils + host-2.34 still refuses (exit $RC_I)" || bad "I no-binutils + host-2.34 still refuses (got exit 0)"
+            check "I refusal names the glibc mismatch" grep -q 'glibc mismatch' "$OUT_I"
+            check "I refusal reports defs ceiling $DEFS_MAX" grep -q "requires glibc $DEFS_MAX" "$OUT_I"
+            check "I refusal leaves nothing installed" bash -c "! test -e '$TMP/box-i/tinyweb'"
+        else
+            echo "skip - cases H3/I: need needs<=2.34<defs with getconf (needs=$NEEDS_MAX defs=$DEFS_MAX)" >&2
+        fi
+    else
+        echo "skip - cases H-I: no defs-above-needs libc found (needs=${NEEDS_MAX:-?} defs=${DEFS_MAX:-?})" >&2
+    fi
+else
+    echo "skip - cases H-I: no libc stand-in or no readelf on test host" >&2
+fi
+
+# Case J: no-binutils path is still ldd-gated. Stub ldd reports a
+# missing library for any binary; the installer must refuse naming it.
+if command -v ldd >/dev/null 2>&1; then
+    REAL_LDD="$(command -v ldd)"
+    FARM_J="$TMP/farm-j"
+    build_farm "$FARM_J" $NOBINUTILS ldd
+    cat > "$FARM_J/ldd" <<EOF
+#!/bin/bash
+if [ "\${1:-}" = "--version" ]; then exec "$REAL_LDD" --version; else echo "libg6fake.so.1 => not found"; echo "libc.so.6 => /lib/fake/libc.so.6"; exit 0; fi
+EOF
+    chmod +x "$FARM_J/ldd"
+    OUT_J="$TMP/out-j.txt"
+    run_farm "$FARM_J" --binary "$TEST_ELF" --prefix "$TMP/box-j" \
+        --skip-founder --no-start >"$OUT_J" 2>&1
+    RC_J=$?
+    [ "$RC_J" -ne 0 ] && ok "J no-binutils ldd failure still refuses (exit $RC_J)" || bad "J no-binutils ldd failure still refuses (got exit 0)"
+    check "J refusal names unresolved libraries" grep -q 'unresolved libraries' "$OUT_J"
+    check "J refusal leaves nothing installed" bash -c "! test -e '$TMP/box-j/tinyweb'"
+else
+    echo "skip - case J: no ldd on the test host" >&2
 fi
 
 echo ""

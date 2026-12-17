@@ -212,9 +212,10 @@ def main_mode():
     report("purge: retired files exist under B state/datasets/hood.retired-<ts> with DB intact",
            len(dirs) >= 1 and db_ok, f"dirs={dirs} db_ok={db_ok}")
     orig = os.path.join(B_STATE, "state", "datasets", "hood")
+    orig_db = os.path.join(orig, "storage", "tinyweb.db")
     report("purge: original B hood dataset dir moved aside (not still serving)",
-           not os.path.isdir(orig) or not os.path.isfile(os.path.join(orig, "storage", "tinyweb.db")) or len(dirs) >= 1,
-           f"orig_exists={os.path.isdir(orig)} retired={dirs}")
+           not os.path.isdir(orig) and not os.path.isfile(orig_db),
+           f"orig_exists={os.path.isdir(orig)} orig_db_exists={os.path.isfile(orig_db)} retired={dirs}")
 
     s, v = clan(A, FA)
     ms = members_of(v)

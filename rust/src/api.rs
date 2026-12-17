@@ -5935,27 +5935,14 @@ fn handle_enroll_presence_challenge(state: &ApiState, request: &Request) -> Resp
             return Response::json_error(401, e.error_string());
         }
     };
-    let is_admin = if state.is_neighborhood {
-        match store.hood_member_role(&requester) {
-            Ok(role) => role == Some(crate::store::HouseholdMemberRole::Founder),
-            Err(e) => {
-                enroll_reject(
-                    "presence-challenge",
-                    &format!("store error reading hood role: {e}"),
-                );
-                return Response::json_error(500, "Store error");
-            }
-        }
-    } else {
-        match store.member_is_admin(&requester) {
-            Ok(v) => v,
-            Err(e) => {
-                enroll_reject(
-                    "presence-challenge",
-                    &format!("store error reading admin standing: {e}"),
-                );
-                return Response::json_error(500, "Store error");
-            }
+    let is_admin = match store.is_parent_class_member(&requester) {
+        Ok(v) => v,
+        Err(e) => {
+            enroll_reject(
+                "presence-challenge",
+                &format!("store error reading admin standing: {e}"),
+            );
+            return Response::json_error(500, "Store error");
         }
     };
     if !is_admin {
@@ -10433,13 +10420,7 @@ fn handle_sync_pair_approve(state: &ApiState, request: &Request) -> Response {
         };
         let is_parent = {
             let store = state.store.lock().unwrap();
-            let result = if state.is_neighborhood {
-                store
-                    .hood_member_role(&requester)
-                    .map(|role| role == Some(crate::store::HouseholdMemberRole::Founder))
-            } else {
-                store.is_household_parent(&requester)
-            };
+            let result = store.is_parent_class_member(&requester);
             match result {
                 Ok(v) => v,
                 Err(e) => {
@@ -21292,6 +21273,148 @@ mod tests {
         assert_eq!(v["members"][0]["member_pubkey"], hex_encode(&fb.member_pk));
         let signals = handle_request(&hood_b, &signed_request(&fb.member, &fb.member_pk, "GET", "/lobby/signals", "", now));
         assert_eq!(signals.status, 200, "B signals as FB: {}", String::from_utf8_lossy(&signals.body));
+    }
+
+    #[test]
+    fn hood_replicated_founder_presence_challenge_mint() {
+        // N1 regression (hood-presence-replicated-founder): a founder
+        // whose hood membership and device arrive ONLY through
+        // roster-snapshot replication (real node-signed snapshot
+        // apply — no manual merges, no home-adoption leg) can mint a
+        // hood presence challenge on the receiving box. Live proof:
+        // two-box scratch run 2, 30/30 (FA-on-B and FB-on-A both 200
+        // after their snapshot device rows landed).
+        use ed25519_dalek::SigningKey;
+        let now = now_epoch();
+        let fa = make_identity(31, 32, "phone", now);
+        let ma = make_identity(33, 34, "phone", now);
+        let stranger = make_identity(71, 72, "phone", now);
+        let node = SigningKey::from_bytes(&[0xA6; 32]);
+        let node_pk = node.verifying_key().to_bytes();
+
+        // Origin hood A: FA founds with FA+MA family roster; the origin
+        // hood store holds both devices (the found home-carry result).
+        let hood_a = empty_state().with_neighborhood(true);
+        let mut found_body: serde_json::Value =
+            serde_json::from_slice(&multi_hood_found_body(&fa, "Maple Clan", "Founding Household", now)).unwrap();
+        found_body["family_roster"] = multi_hood_signed_roster(&fa, &[fa.member_pk, ma.member_pk], now);
+        let resp = handle_request(
+            &hood_a,
+            &signed_request_with_body(&fa.member, &fa.member_pk, "POST", "/neighborhood/found", "", now, found_body.to_string().as_bytes()),
+        );
+        assert_eq!(resp.status, 200, "found A: {}", String::from_utf8_lossy(&resp.body));
+        {
+            let store = hood_a.store.lock().unwrap();
+            store.device_add(&fa.cert, now).unwrap();
+            store.device_add(&ma.cert, now).unwrap();
+        }
+        let snapshot = {
+            let src = hood_a.store.lock().unwrap();
+            crate::sync::roster_snapshot_response_json(&src, &node_pk, &node, now).unwrap()
+        };
+
+        // Receiving hood B: pair-trust wiring only (no membership or
+        // device seeding); the snapshot apply is the sole replication
+        // writer, with default (empty) home carry so only the snapshot
+        // device leg can supply FA's device — the remote-home case.
+        let hood_b = empty_state().with_neighborhood(true);
+        {
+            let dst = hood_b.store.lock().unwrap();
+            dst.gossip_peers_add_or_update("box-a", 9000, 8003, None).unwrap();
+            dst.node_trust_add(&node_pk, Some("box-a"), "seed").unwrap();
+            assert!(dst.clan_config_get().is_none(), "B hood starts empty");
+            crate::sync::apply_peer_roster_snapshot_with_home(
+                &dst,
+                &snapshot,
+                &crate::hood_homes::HoodHomeStores::default(),
+            )
+            .unwrap();
+            assert_eq!(
+                dst.hood_member_role(&fa.member_pk).unwrap(),
+                Some(crate::store::HouseholdMemberRole::Founder)
+            );
+            assert_eq!(
+                dst.hood_member_role(&ma.member_pk).unwrap(),
+                Some(crate::store::HouseholdMemberRole::User)
+            );
+            assert!(dst.device_is_trusted(&fa.member_pk, &fa.device_pk, now).unwrap());
+            assert!(dst.device_is_trusted(&ma.member_pk, &ma.device_pk, now).unwrap());
+            assert!(!dst.user_exists(&fa.member_pk).unwrap(), "no hood users seeded");
+            assert_eq!(dst.user_count().unwrap(), 0);
+        }
+
+        // Decisive: replicated founder mints on the receiving hood.
+        let newcomer = make_identity(81, 82, "phone", now);
+        let (s, begin) = enroll_begin(&hood_b, &newcomer, "Joiner");
+        assert_eq!(s, 200, "begin on B hood: {begin}");
+        let code = begin["code"].as_str().unwrap();
+        let (s, mint) = mint_presence_challenge(&hood_b, &fa, code);
+        assert_eq!(s, 200, "replicated-founder mint on B: {mint}");
+        assert_eq!(mint["nonce"].as_str().unwrap().len(), 64);
+        assert!(mint["expires_at"].as_u64().unwrap() > now);
+        {
+            let store = hood_b.store.lock().unwrap();
+            assert!(store
+                .presence_challenge_get(&pairing_code_hash(code))
+                .unwrap()
+                .is_some());
+        }
+
+        // Ordinary roster member (device replicated, role User):
+        // refused at the admin step, no nonce.
+        let newcomer2 = make_identity(83, 84, "phone", now);
+        let (s, begin2) = enroll_begin(&hood_b, &newcomer2, "Joiner2");
+        assert_eq!(s, 200, "begin2 on B hood: {begin2}");
+        let (s, v) = mint_presence_challenge(&hood_b, &ma, begin2["code"].as_str().unwrap());
+        assert_eq!(s, 403, "ordinary-member mint: {v}");
+        assert!(v["error"].as_str().unwrap().contains("household admins"), "{v}");
+
+        // Stranger: refused at request-auth step 6.
+        let newcomer3 = make_identity(85, 86, "phone", now);
+        let (s, begin3) = enroll_begin(&hood_b, &newcomer3, "Joiner3");
+        assert_eq!(s, 200, "begin3 on B hood: {begin3}");
+        let (s, v) = mint_presence_challenge(&hood_b, &stranger, begin3["code"].as_str().unwrap());
+        assert_eq!(s, 401, "stranger mint: {v}");
+
+        // Fail-closed device half: founder whose device row did NOT
+        // replicate (origin hood holds none) keeps membership but
+        // cannot mint — no waiver for replicated founders.
+        let hood_a2 = empty_state().with_neighborhood(true);
+        let resp = handle_request(
+            &hood_a2,
+            &signed_request_with_body(&fa.member, &fa.member_pk, "POST", "/neighborhood/found", "", now, found_body.to_string().as_bytes()),
+        );
+        assert_eq!(resp.status, 200, "found A2: {}", String::from_utf8_lossy(&resp.body));
+        let snapshot2 = {
+            let src = hood_a2.store.lock().unwrap();
+            crate::sync::roster_snapshot_response_json(&src, &node_pk, &node, now).unwrap()
+        };
+        let hood_c = empty_state().with_neighborhood(true);
+        {
+            let dst = hood_c.store.lock().unwrap();
+            dst.gossip_peers_add_or_update("box-a", 9000, 8003, None).unwrap();
+            dst.node_trust_add(&node_pk, Some("box-a"), "seed").unwrap();
+            crate::sync::apply_peer_roster_snapshot_with_home(
+                &dst,
+                &snapshot2,
+                &crate::hood_homes::HoodHomeStores::default(),
+            )
+            .unwrap();
+            assert_eq!(
+                dst.hood_member_role(&fa.member_pk).unwrap(),
+                Some(crate::store::HouseholdMemberRole::Founder)
+            );
+            assert!(!dst.device_is_trusted(&fa.member_pk, &fa.device_pk, now).unwrap());
+        }
+        let newcomer4 = make_identity(87, 88, "phone", now);
+        let (s, begin4) = enroll_begin(&hood_c, &newcomer4, "Joiner4");
+        assert_eq!(s, 200, "begin4 on C hood: {begin4}");
+        let (s, v) = mint_presence_challenge(&hood_c, &fa, begin4["code"].as_str().unwrap());
+        assert_eq!(s, 403, "device-less replicated-founder mint: {v}");
+        assert!(
+            v["error"].as_str().unwrap().contains("Only enrolled parent members"),
+            "{v}"
+        );
     }
 
     #[test]
