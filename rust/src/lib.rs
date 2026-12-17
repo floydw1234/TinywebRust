@@ -10,6 +10,7 @@ pub mod identity;
 pub mod keystore;
 pub mod locations;
 pub mod missed;
+pub mod mutex_hold;
 pub mod games;
 pub mod groupcalls;
 pub mod lobby;
@@ -1873,8 +1874,13 @@ pub fn run() -> i32 {
                 waited += 1;
                 if waited >= 60 {
                     waited = 0;
-                    let s = cleanup_store.lock().unwrap();
-                    let _ = s.gossip_store_cleanup(now_epoch());
+                    {
+                        let s = cleanup_store.lock().unwrap();
+                        let _ = s.gossip_store_cleanup(now_epoch());
+                    }
+                    // S0: store-mutex hold histogram, one structured
+                    // line per site (after the cleanup guard releases).
+                    crate::mutex_hold::emit_periodic_log();
                 }
             }
         })
