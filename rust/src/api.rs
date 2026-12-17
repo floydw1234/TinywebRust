@@ -4750,7 +4750,7 @@ fn authenticate(
     state: &ApiState,
     request: &Request,
 ) -> Result<[u8; PUBKEY_SIZE], Response> {
-    let store = state.store.lock().unwrap();
+    let store = crate::mutex_hold::lock_store_site(&state.store, crate::mutex_hold::SITE_AUTH);
     validate_request_auth_at_for_dataset(
         request,
         &store,
@@ -9247,7 +9247,8 @@ fn authenticate_enrolled(
     // (their devices live at home); the visit record is their
     // session, so the enrolled check does not apply to them.
     if state.is_neighborhood {
-        let store = state.store.lock().unwrap();
+        let store =
+            crate::mutex_hold::lock_store_site(&state.store, crate::mutex_hold::SITE_AUTH);
         match store.hood_guest_authorized(&requester, now_epoch()) {
             Ok(true) => return Ok(requester),
             Ok(false) => {}
@@ -9255,7 +9256,8 @@ fn authenticate_enrolled(
         }
     }
     let enrolled = {
-        let store = state.store.lock().unwrap();
+        let store =
+            crate::mutex_hold::lock_store_site(&state.store, crate::mutex_hold::SITE_AUTH);
         match dataset_is_enrolled(state, &store, &requester) {
             Ok(v) => v,
             Err(_) => return Err(Response::json_error(500, "Store error")),

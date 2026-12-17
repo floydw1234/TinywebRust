@@ -552,8 +552,16 @@ fn run() -> i32 {
         }));
     }
 
+    let mut hold_log_waited = 0u32;
     while RUNNING.load(Ordering::SeqCst) {
         std::thread::sleep(std::time::Duration::from_millis(200));
+        // S0: store-mutex hold histogram, one structured line per
+        // site every ~60 s (same shared owner as the node binary).
+        hold_log_waited += 1;
+        if hold_log_waited >= 300 {
+            hold_log_waited = 0;
+            tinyweb::mutex_hold::emit_periodic_log();
+        }
     }
     println!("\nReceived shutdown signal. Stopping relay...");
     server.stop();
