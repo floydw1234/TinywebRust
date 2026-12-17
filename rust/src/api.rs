@@ -495,6 +495,25 @@ fn authlog_key(pubkey: &[u8; PUBKEY_SIZE]) -> String {
     hex_encode(&pubkey[..4])
 }
 
+/// TEMPORARY AUTHLOG diagnostic (Dec 17, 2026): one line per
+/// successful signed-request auth, so the box distinguishes
+/// "request verified here" from "request never reached this
+/// verifier" during the "User not registered" investigation.
+/// Same `AUTHLOG:` marker and `eprintln!` path as
+/// `authlog_reject`, so it lands in node.log the same way;
+/// `dataset` reuses the `is_neighborhood` discrimination the
+/// rejection lines already use (`hood` vs `primary`).
+fn authlog_ok(request: &Request, presented: &str, is_neighborhood: bool) {
+    eprintln!(
+        "AUTHLOG: ts={} route={} {} pubkey={} check=OK dataset={}",
+        now_epoch(),
+        request.method,
+        request.path,
+        presented,
+        if is_neighborhood { "hood" } else { "primary" }
+    );
+}
+
 /// [`validate_request_auth_at`] with the dataset kind: on a
 /// neighborhood (hood) dataset the step-6 membership check is
 /// family membership in the hood store (see
@@ -723,6 +742,7 @@ pub fn validate_request_auth_at_for_dataset(
         return Err(RequestAuthResult::ReplayDetected);
     }
 
+    authlog_ok(request, &authlog_key(&pubkey), is_neighborhood);
     Ok(pubkey)
 }
 
