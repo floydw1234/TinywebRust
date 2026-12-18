@@ -1709,6 +1709,58 @@ fn node_info_body(state: &ApiState) -> serde_json::Value {
     out
 }
 
+/// How long the accept loop waits when no connection is queued.
+const ACCEPT_IDLE_WAIT: std::time::Duration = std::time::Duration::from_millis(10);
+/// How long the accept loop waits after a failed accept before
+/// trying again (e.g. out of file descriptors, or a client that
+/// dropped mid-handshake). Long enough not to spin while the box
+/// is overloaded, short enough that service resumes promptly.
+const ACCEPT_ERROR_WAIT: std::time::Duration = std::time::Duration::from_millis(100);
+
+/// The one accept loop shared by [`ApiServer`] and [`RelayServer`].
+///
+/// Runs until `running` is cleared by `stop()`. A failed accept is
+/// never fatal: it is logged and retried after [`ACCEPT_ERROR_WAIT`].
+/// Before this, any accept error other than `WouldBlock` ended the
+/// loop for good, so one transient failure (EMFILE under load,
+/// ECONNABORTED) left a box that looked alive but refused every
+/// new connection until it was restarted. Logging is throttled to
+/// the first failure of a run and every 100th after, so a long
+/// overload cannot flood the log.
+fn run_accept_loop<C>(
+    running: &AtomicBool,
+    label: &str,
+    mut accept: impl FnMut() -> std::io::Result<C>,
+    mut on_connection: impl FnMut(C),
+) {
+    let mut consecutive_failures: u64 = 0;
+    while running.load(Ordering::SeqCst) {
+        match accept() {
+            Ok(conn) => {
+                if consecutive_failures > 0 {
+                    eprintln!(
+                        "{label}: accept recovered after {consecutive_failures} failure(s)"
+                    );
+                    consecutive_failures = 0;
+                }
+                on_connection(conn);
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                std::thread::sleep(ACCEPT_IDLE_WAIT);
+            }
+            Err(e) => {
+                consecutive_failures += 1;
+                if consecutive_failures == 1 || consecutive_failures % 100 == 0 {
+                    eprintln!(
+                        "{label}: accept failed ({e}); retrying (failure {consecutive_failures} in a row)"
+                    );
+                }
+                std::thread::sleep(ACCEPT_ERROR_WAIT);
+            }
+        }
+    }
+}
+
 /// The HTTP API server (C `GossipApiServer` / `gossip_api_start`).
 pub struct ApiServer {
     port: u16,
@@ -1738,12 +1790,8 @@ impl ApiServer {
         listener.set_nonblocking(true)?;
         let running = Arc::new(AtomicBool::new(true));
         let thread_running = running.clone();
-        let thread = std::thread::spawn(move || loop {
-            if !thread_running.load(Ordering::SeqCst) {
-                break;
-            }
-            match listener.accept() {
-                Ok((stream, _addr)) => {
+        let thread = std::thread::spawn(move || {
+            run_accept_loop(&thread_running, "api", || listener.accept(), |(stream, _addr)| {
                     let conn_router = router.clone();
                     let cfg = std::sync::Arc::clone(&tls_config);
                     std::thread::spawn(move || {
@@ -1757,12 +1805,7 @@ impl ApiServer {
                         };
                         let _ = handle_router_connection(&mut tls, &conn_router);
                     });
-                }
-                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
-                    std::thread::sleep(std::time::Duration::from_millis(10));
-                }
-                Err(_) => break,
-            }
+            });
         });
         println!("Gossip HTTPS API listening on https://0.0.0.0:{port}");
         Ok(ApiServer {
@@ -3689,12 +3732,8 @@ impl RelayServer {
         let running = Arc::new(AtomicBool::new(true));
         let thread_running = running.clone();
         let datasets = Arc::new(datasets);
-        let thread = std::thread::spawn(move || loop {
-            if !thread_running.load(Ordering::SeqCst) {
-                break;
-            }
-            match listener.accept() {
-                Ok((stream, _addr)) => {
+        let thread = std::thread::spawn(move || {
+            run_accept_loop(&thread_running, "relay", || listener.accept(), |(stream, _addr)| {
                     let conn_datasets = datasets.clone();
                     let cfg = std::sync::Arc::clone(&tls_config);
                     std::thread::spawn(move || {
@@ -3715,12 +3754,7 @@ impl RelayServer {
                         };
                         let _ = write_response(&mut tls, &response, true);
                     });
-                }
-                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
-                    std::thread::sleep(std::time::Duration::from_millis(10));
-                }
-                Err(_) => break,
-            }
+            });
         });
         println!("Relay HTTPS API listening on https://0.0.0.0:{port}");
         Ok(RelayServer {
@@ -16794,6 +16828,88 @@ mod tests {
     use super::*;
     use ed25519_dalek::{Signer, SigningKey};
     use std::net::TcpStream;
+
+    // --- accept loop: a failed accept never stops the server ---
+
+    /// Feeds `run_accept_loop` a scripted sequence of accept results.
+    /// After the script runs out, clears `running` (a real `stop()`).
+    fn run_scripted_accept_loop(
+        script: Vec<std::io::Result<u32>>,
+    ) -> (Vec<u32>, usize) {
+        let running = AtomicBool::new(true);
+        let mut script = std::collections::VecDeque::from(script);
+        let mut calls = 0usize;
+        let mut handled = Vec::new();
+        run_accept_loop(
+            &running,
+            "test",
+            || {
+                calls += 1;
+                match script.pop_front() {
+                    Some(r) => r,
+                    None => {
+                        running.store(false, Ordering::SeqCst);
+                        Err(std::io::ErrorKind::WouldBlock.into())
+                    }
+                }
+            },
+            |conn| handled.push(conn),
+        );
+        (handled, calls)
+    }
+
+    #[test]
+    fn accept_loop_keeps_serving_after_failed_accepts() {
+        // EMFILE (out of file descriptors), an aborted handshake, and
+        // an unclassified error, each followed by a good connection.
+        let (handled, calls) = run_scripted_accept_loop(vec![
+            Ok(1),
+            Err(std::io::Error::from_raw_os_error(24)),
+            Ok(2),
+            Err(std::io::ErrorKind::ConnectionAborted.into()),
+            Err(std::io::ErrorKind::ConnectionReset.into()),
+            Ok(3),
+            Err(std::io::Error::other("something unexpected")),
+            Err(std::io::ErrorKind::WouldBlock.into()),
+            Ok(4),
+        ]);
+        assert_eq!(handled, vec![1, 2, 3, 4], "every connection after an error is still served");
+        assert_eq!(calls, 10, "loop ran through the whole script and stopped only on stop()");
+    }
+
+    #[test]
+    fn accept_loop_stops_on_shutdown() {
+        let running = AtomicBool::new(false);
+        let mut calls = 0;
+        run_accept_loop(
+            &running,
+            "test",
+            || -> std::io::Result<()> {
+                calls += 1;
+                Ok(())
+            },
+            |_| {},
+        );
+        assert_eq!(calls, 0, "a stopped server does not accept");
+    }
+
+    #[test]
+    fn accept_loop_stops_mid_run_when_stopped() {
+        let running = AtomicBool::new(true);
+        let mut handled = 0;
+        run_accept_loop(
+            &running,
+            "test",
+            || -> std::io::Result<u32> { Ok(7) },
+            |_| {
+                handled += 1;
+                if handled == 3 {
+                    running.store(false, Ordering::SeqCst);
+                }
+            },
+        );
+        assert_eq!(handled, 3, "stop() takes effect before the next accept");
+    }
 
     fn test_state() -> (ApiState, [u8; 32], SigningKey) {
         reset_test_sign_timestamp_counter();
