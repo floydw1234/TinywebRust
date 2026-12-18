@@ -256,7 +256,7 @@ fn run_sync_round(
     relay_cert: &str,
 ) {
     let pin = {
-        let mut store = store.lock().unwrap();
+        let mut store = tinyweb::store::lock_store(&store);
         match tinyweb::sync::resolve_peer_tls_pin(&mut store, &box_config.address, box_config.api_port)
         {
             Ok(pin) => pin,
@@ -314,7 +314,7 @@ fn run_sync_round(
                     let mut key = [0u8; 32];
                     key.copy_from_slice(&share.recipient_member_pubkey);
                     let readers = {
-                        let store = filter_store.lock().unwrap();
+                        let store = tinyweb::store::lock_store(&filter_store);
                         store.household_box_reader_pubkeys().unwrap_or_default()
                     };
                     if readers.contains(&key) {
@@ -460,7 +460,7 @@ fn run() -> i32 {
             }
         };
         {
-            let store = store.lock().unwrap();
+            let store = tinyweb::store::lock_store(&store);
             // Operator trust: the config is the trust root on the
             // relay side (pairing-grade, as box_pair_approve grants).
             if let Err(e) = store.node_trust_add(
