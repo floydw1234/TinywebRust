@@ -316,6 +316,25 @@ if [ ! -f tinyweb.pid ]; then
     echo "stop: no tinyweb.pid here; nothing recorded as running" >&2
     exit 1
 fi
+pid_state() {
+    # Single-letter state from /proc/<pid>/stat (R/S/D/Z/T/...),
+    # or empty when unreadable. The comm field may itself contain
+    # spaces or parens, so strip through the last ") " first.
+    local stat
+    stat="$(cat "/proc/$1/stat" 2>/dev/null || true)"
+    [ -n "$stat" ] || return 0
+    stat="${stat##*) }"
+    printf '%s' "${stat%% *}"
+}
+pid_stopped() {
+    # True when the pid is gone, or is a zombie: a zombie has
+    # already exited (its shutdown is complete) and lingers only
+    # because its parent has not reaped it. kill -0 still succeeds
+    # on a zombie, so without this check stop.sh waits the full
+    # grace and fires a SIGKILL that can never land (G8).
+    kill -0 "$1" 2>/dev/null || return 0
+    [ "$(pid_state "$1")" = "Z" ]
+}
 pid="$(cat tinyweb.pid || true)"
 if [ -z "${pid:-}" ] || ! kill -0 "$pid" 2>/dev/null; then
     echo "stop: pid ${pid:-?} is not running; removing stale pidfile"
@@ -329,10 +348,10 @@ if [ -n "$cwd" ] && [ "$cwd" != "$BOX_DIR" ]; then
 fi
 kill "$pid"
 for _ in $(seq 1 50); do
-    kill -0 "$pid" 2>/dev/null || break
+    pid_stopped "$pid" && break
     sleep 0.2
 done
-if kill -0 "$pid" 2>/dev/null; then
+if ! pid_stopped "$pid"; then
     echo "stop: pid $pid still up after SIGTERM; sending SIGKILL" >&2
     kill -9 "$pid" 2>/dev/null || true
 fi
