@@ -1,0 +1,52 @@
+# Runs the box server's tests on every push and pull request.
+name: server tests
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: server-tests-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    defaults:
+      run:
+        working-directory: rust
+    steps:
+      - uses: actions/checkout@v4
+
+      # build.rs compiles ../src/proto with prost-build, which needs protoc.
+      - name: Install protoc
+        working-directory: .
+        run: sudo apt-get update && sudo apt-get install -y protobuf-compiler
+
+      - name: Install Rust
+        working-directory: .
+        run: rustup toolchain install stable --profile minimal && rustup default stable
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: rust
+
+      - name: Build
+        run: cargo build --release --locked
+
+      # The two #[ignore] tests are live proofs against a running node and
+      # stay skipped here. onnx_classifier_fixtures runs in its own process:
+      # the ONNX runtime allows one environment per process, and the
+      # scanner scenario tests build one too (via BoxScanner::new), so in a
+      # shared test process whichever builds second fails. The box itself
+      # builds it once, at startup.
+      - name: Test
+        run: cargo test --release --locked -- --skip scanner::tests::onnx_classifier_fixtures
+
+      - name: Test (ONNX classifier, own process)
+        run: cargo test --release --locked --lib scanner::tests::onnx_classifier_fixtures -- --exact
