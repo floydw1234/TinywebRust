@@ -55,3 +55,6 @@ docker_configs/.env.test
 
 # Per-platform installer artifacts (built, never committed)
 artifacts/
+
+# Cargo build output: never in the source tree
+/rust/target/
