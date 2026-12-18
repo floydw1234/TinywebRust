@@ -7432,13 +7432,16 @@ fn bulletin_group_id(founder: &[u8; PUBKEY_SIZE]) -> [u8; crate::sessions::GROUP
 
 /// Who belongs in the dataset bulletin, read from the dataset's
 /// own membership owner — never a copy:
-/// - a family dataset: its residents (`active_users_list`,
-///   helpers excluded, as `GET /users`) that are enrolled;
+/// - a family dataset: every active member that is enrolled,
+///   helpers included (`active_users_list(true)`, the whole
+///   household directory; William, Dec 18: helpers are in the
+///   family chat);
 /// - a neighborhood dataset: every key the roster gate
 ///   ([`Store::hood_member_role`]) admits — household founders of
 ///   active member families, their registered rosters, and the
 ///   neighborhood founder. There are no hood users; the `users`
-///   table is never read here.
+///   table is never read here. Guests on a visit are not roster
+///   members and are not on the board (William, Dec 18).
 /// Sorted and deduplicated.
 fn dataset_bulletin_members(
     state: &ApiState,
@@ -7465,7 +7468,7 @@ fn dataset_bulletin_members(
             }
         }
     } else {
-        for row in store.active_users_list(false)? {
+        for row in store.active_users_list(true)? {
             if is_enrolled(store, &row.pubkey)? {
                 out.push(row.pubkey);
             }
@@ -25472,6 +25475,17 @@ mod tests {
             .filter(|g| g["bulletin"] == json!(true))
             .count();
         assert_eq!(bulletins, 1);
+
+        // A helper is in the family chat too.
+        let h = group_test_member(&state, "Helper");
+        {
+            let store = state.store.lock().unwrap();
+            store
+                .member_membership_kind_set(&h.member_pk, crate::store::MembershipKind::Helper, now_epoch())
+                .unwrap();
+        }
+        let with_helper = bulletin_of(&state, &h).expect("helper sees the family chat");
+        assert!(member_set(&with_helper).contains(&hex_encode(&h.member_pk)));
 
         // A newcomer is in it the next time anyone looks.
         let c = group_test_member(&state, "C");
