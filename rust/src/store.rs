@@ -2321,37 +2321,6 @@ impl Store {
         self.dataset_kind = kind;
     }
 
-    /// Whether `member` may act on this dataset per
-    /// [`Self::dataset_kind`]: `users` on home; hood roster or an
-    /// active guest visit on neighborhood (never hood `users`).
-    /// A storage failure is `Err`, never a read as `Ok(false)`
-    /// (error taxonomy: genuine absence only is `Ok(false)`).
-    pub fn actor_member_enrolled_at(
-        &self,
-        member: &[u8; PUBKEY_SIZE],
-        now: u64,
-    ) -> Result<bool> {
-        match self.dataset_kind {
-            DatasetKind::Home => self.user_exists(member),
-            DatasetKind::Neighborhood => {
-                Ok(self.hood_family_member_authorized(member)?
-                    || self.hood_guest_authorized(member, now)?)
-            }
-        }
-    }
-
-    /// Parent-class authority on this dataset: household admin on
-    /// home, household/neighborhood founder on hood roster.
-    pub fn is_parent_class_member(&self, member: &[u8; PUBKEY_SIZE]) -> Result<bool> {
-        match self.dataset_kind {
-            DatasetKind::Home => self.is_household_parent(member),
-            DatasetKind::Neighborhood => Ok(matches!(
-                self.hood_member_role(member)?,
-                Some(role) if role.is_admin()
-            )),
-        }
-    }
-
     /// Borrow the raw connection (`db_get_handle`) — test
     /// fixtures only, so they can seed/query tables this module
     /// only reads, such as `users`/`roles` for the permission
@@ -4287,7 +4256,7 @@ impl Store {
     /// Whether gossip ingest may store or forward a record signed
     /// by `sender_pubkey`. Mirrors the roster / sender-trust view
     /// sync uses before device-keyed records are accepted: a
-    /// registered household member, an active enrolled device, a
+    /// member of this dataset, an active enrolled device, a
     /// roster-merged sender-trust key, or a paired peer *box* node
     /// with explicit (non-migrated) trust. Rows that exist only
     /// because legacy `gossip_peers.node_pubkey` was migrated into
@@ -4297,7 +4266,7 @@ impl Store {
         sender_pubkey: &[u8; PUBKEY_SIZE],
     ) -> Result<bool> {
         self.gossip_peers_init()?;
-        if self.user_exists(sender_pubkey)? {
+        if self.membership().is_member(sender_pubkey)? {
             return Ok(true);
         }
         if self.member_for_device_pubkey(sender_pubkey)?.is_some() {
@@ -5082,7 +5051,7 @@ impl Store {
     /// ([`ClanConfig::from_json_str`]): absent or malformed blob
     /// attests nothing from the config source and the member-rows
     /// fallback applies, exactly as in the facade.
-    fn hood_neighborhood_founder_pubkey_checked(
+    pub(crate) fn hood_neighborhood_founder_pubkey_checked(
         &self,
     ) -> Result<Option<[u8; PUBKEY_SIZE]>> {
         if let Some(raw) = self.clan_config_raw_get()? {
@@ -5267,7 +5236,7 @@ impl Store {
         device_pubkey: &[u8; PUBKEY_SIZE],
         now: u64,
     ) -> Result<()> {
-        if !self.actor_member_enrolled_at(member_pubkey, now)? {
+        if !self.membership().is_member_or_guest(member_pubkey, now)? {
             return Err(Error::InvalidArgument(format!(
                 "member={} is not registered",
                 hex_encode_pubkey(member_pubkey)
@@ -5287,7 +5256,7 @@ impl Store {
     /// that is named without a device on the record).
     pub fn check_actor_member(&self, member_pubkey: &[u8; PUBKEY_SIZE]) -> Result<()> {
         let now = now_epoch();
-        if !self.actor_member_enrolled_at(member_pubkey, now)? {
+        if !self.membership().is_member_or_guest(member_pubkey, now)? {
             return Err(Error::InvalidArgument(format!(
                 "member={} is not registered",
                 hex_encode_pubkey(member_pubkey)
@@ -14023,7 +13992,7 @@ mod tests {
             "home storage failure must be Err(Sqlite), not Ok(false)"
         );
         assert!(matches!(
-            home.actor_member_enrolled_at(&key, 100),
+            home.membership().is_member_or_guest(&key, 100),
             Err(Error::Sqlite(_))
         ));
         assert!(
@@ -14055,7 +14024,7 @@ mod tests {
             Err(Error::Sqlite(_))
         ));
         assert!(matches!(
-            hood.actor_member_enrolled_at(&key, 100),
+            hood.membership().is_member_or_guest(&key, 100),
             Err(Error::Sqlite(_))
         ));
         assert!(matches!(
@@ -14119,7 +14088,7 @@ mod tests {
         let mallory = [0xCDu8; PUBKEY_SIZE];
         assert_eq!(store.user_exists(&alice).unwrap(), true);
         assert_eq!(store.user_exists(&mallory).unwrap(), false);
-        assert_eq!(store.actor_member_enrolled_at(&mallory, 100).unwrap(), false);
+        assert_eq!(store.membership().is_member_or_guest(&mallory, 100).unwrap(), false);
         match store.check_actor(&mallory, &mallory, 100) {
             Err(Error::InvalidArgument(m)) => {
                 assert!(m.contains("is not registered"), "unexpected message: {m}");
@@ -14173,10 +14142,10 @@ mod tests {
         home.user_register_with_role(&super_user, "super", HouseholdMemberRole::SuperUser)
             .unwrap();
         home.user_register(&user, "user").unwrap();
-        assert!(home.is_parent_class_member(&founder).unwrap());
-        assert!(home.is_parent_class_member(&super_user).unwrap());
-        assert!(!home.is_parent_class_member(&user).unwrap());
-        assert!(!home.is_parent_class_member(&stranger).unwrap());
+        assert!(home.membership().is_parent_class(&founder).unwrap());
+        assert!(home.membership().is_parent_class(&super_user).unwrap());
+        assert!(!home.membership().is_parent_class(&user).unwrap());
+        assert!(!home.membership().is_parent_class(&stranger).unwrap());
 
         // Hood dataset: only founders hold parent-class standing —
         // an ordinary roster member (hood role User) and a stranger
@@ -14214,9 +14183,9 @@ mod tests {
             hood.hood_member_role(&member_pk).unwrap(),
             Some(HouseholdMemberRole::User)
         );
-        assert!(hood.is_parent_class_member(&hf_pk).unwrap());
-        assert!(!hood.is_parent_class_member(&member_pk).unwrap());
-        assert!(!hood.is_parent_class_member(&stranger).unwrap());
+        assert!(hood.membership().is_parent_class(&hf_pk).unwrap());
+        assert!(!hood.membership().is_parent_class(&member_pk).unwrap());
+        assert!(!hood.membership().is_parent_class(&stranger).unwrap());
     }
 
     #[test]

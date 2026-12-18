@@ -463,9 +463,9 @@ pub fn parse_message_pull_response(value: &serde_json::Value) -> Option<Vec<Mess
     Some(out)
 }
 
-/// Ingest one pulled chat message: validate it, require a
-/// registered sender and registered header recipients, dedupe,
-/// then store it. Refusals are `Err` (counted, never fatal).
+/// Ingest one pulled chat message: validate it, require the sender
+/// and every header recipient to belong to this dataset (the same
+/// member-or-guest rule message submit applies), dedupe, then store it. Refusals are `Err` (counted, never fatal).
 fn ingest_pulled_message(store: &Mutex<Store>, message: &Message) -> std::result::Result<(), String> {
     crate::validation::message_validate_stored(message)
         .map_err(|e| format!("message validation failed: {e:?}"))?;
@@ -481,7 +481,9 @@ fn ingest_pulled_message(store: &Mutex<Store>, message: &Message) -> std::result
     let digest = crate::store::message_store_compute_digest(message);
     let expires_at = crate::validation::message_validation_get_expiration(message);
     let mut store = lock_store(store);
-    match store.user_exists(&sender) {
+    let now = now_unix();
+    let sender_ok = store.membership().is_member_or_guest(&sender, now);
+    match sender_ok {
         Ok(true) => {}
         Ok(false) => {
             return Err(format!("sender {} not registered", hex_encode(&sender)))
@@ -493,7 +495,8 @@ fn ingest_pulled_message(store: &Mutex<Store>, message: &Message) -> std::result
             .as_slice()
             .try_into()
             .map_err(|_| "recipient pubkey malformed".to_string())?;
-        match store.user_exists(&key) {
+        let recipient_ok = store.membership().is_member_or_guest(&key, now);
+        match recipient_ok {
             Ok(true) => {}
             Ok(false) => {
                 return Err(format!("recipient {} not registered", hex_encode(&key)))
@@ -3112,6 +3115,35 @@ mod tests {
         assert_eq!(again.messages_pulled, 0, "again: {again:?}");
         let store = local.lock().unwrap();
         assert_eq!(store.message_store_all_digests().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn neighborhood_ingests_a_pulled_message_between_roster_members_only() {
+        // A neighborhood has no users rows; its chat catch-up must
+        // go by the roster, as live submit does.
+        let founder = SigningKey::from_bytes(&[0x51; 32]);
+        let founder_pk = founder.verifying_key().to_bytes();
+        let neighbor = SigningKey::from_bytes(&[0x52; 32]);
+        let neighbor_pk = neighbor.verifying_key().to_bytes();
+        let stranger = SigningKey::from_bytes(&[0x53; 32]);
+        let stranger_pk = stranger.verifying_key().to_bytes();
+        let mut hood = test_store();
+        hood.set_dataset_kind(crate::store::DatasetKind::Neighborhood);
+        for family in [&founder_pk, &neighbor_pk] {
+            hood.neighborhood_member_admit(family, "Family", &founder_pk, 100, b"sig").unwrap();
+            assert!(hood.neighborhood_member_accept(family, 101, b"sig").unwrap());
+        }
+        // A stray users row must not let the stranger in.
+        hood.user_register(&stranger_pk, "Stranger").unwrap();
+        let local = Mutex::new(hood);
+        let now = now_unix();
+        let good = signed_chat_message(&founder, &founder_pk, &neighbor_pk, now, "hi");
+        assert_eq!(ingest_pulled_message(&local, &good), Ok(()));
+        let from_stranger = signed_chat_message(&stranger, &stranger_pk, &neighbor_pk, now, "x");
+        assert!(ingest_pulled_message(&local, &from_stranger).is_err());
+        let to_stranger = signed_chat_message(&founder, &founder_pk, &stranger_pk, now, "y");
+        assert!(ingest_pulled_message(&local, &to_stranger).is_err());
+        assert_eq!(local.lock().unwrap().message_store_all_digests().unwrap().len(), 1);
     }
 
     #[test]
