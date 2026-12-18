@@ -13955,6 +13955,68 @@ mod tests {
     }
 
     #[test]
+    fn is_parent_class_member_dataset_aware_founder_only_on_hood() {
+        use ed25519_dalek::Signer as _;
+        // Home dataset: household admins (founder/super_user) pass,
+        // plain users and strangers do not.
+        let home = Store::open_in_memory().unwrap();
+        home.init_schema().unwrap();
+        let founder = [0xF0u8; PUBKEY_SIZE];
+        let super_user = [0xF2u8; PUBKEY_SIZE];
+        let user = [0xF3u8; PUBKEY_SIZE];
+        let stranger = [0xF4u8; PUBKEY_SIZE];
+        home.user_register_with_role(&founder, "founder", HouseholdMemberRole::Founder)
+            .unwrap();
+        home.user_register_with_role(&super_user, "super", HouseholdMemberRole::SuperUser)
+            .unwrap();
+        home.user_register(&user, "user").unwrap();
+        assert!(home.is_parent_class_member(&founder).unwrap());
+        assert!(home.is_parent_class_member(&super_user).unwrap());
+        assert!(!home.is_parent_class_member(&user).unwrap());
+        assert!(!home.is_parent_class_member(&stranger).unwrap());
+
+        // Hood dataset: only founders hold parent-class standing —
+        // an ordinary roster member (hood role User) and a stranger
+        // are refused. This is the intersection the converged
+        // presence-challenge mint handler now relies on.
+        let nf = ed25519_dalek::SigningKey::from_bytes(&[0x1F; 32]);
+        let nf_pk = nf.verifying_key().to_bytes();
+        let hf = ed25519_dalek::SigningKey::from_bytes(&[0xF0; 32]);
+        let hf_pk = hf.verifying_key().to_bytes();
+        let member_pk = ed25519_dalek::SigningKey::from_bytes(&[0xF1; 32])
+            .verifying_key()
+            .to_bytes();
+        let mut hood = Store::open_in_memory().unwrap();
+        hood.init_schema().unwrap();
+        hood.set_dataset_kind(DatasetKind::Neighborhood);
+        hood.neighborhood_member_admit(&hf_pk, "Household B", &nf_pk, 100, b"sig")
+            .unwrap();
+        assert!(hood.neighborhood_member_accept(&hf_pk, 101, b"sig").unwrap());
+        let roster_sig = hf
+            .sign(&crate::identity::neighborhood_roster_digest(
+                &hf_pk,
+                &[hf_pk, member_pk],
+                102,
+            ))
+            .to_bytes()
+            .to_vec();
+        hood.neighborhood_family_roster_set(&NeighborhoodFamilyRoster {
+            household_founder_pubkey: hf_pk,
+            member_pubkeys: vec![hf_pk, member_pk],
+            updated_at: 102,
+            signature: roster_sig,
+        })
+        .unwrap();
+        assert_eq!(
+            hood.hood_member_role(&member_pk).unwrap(),
+            Some(HouseholdMemberRole::User)
+        );
+        assert!(hood.is_parent_class_member(&hf_pk).unwrap());
+        assert!(!hood.is_parent_class_member(&member_pk).unwrap());
+        assert!(!hood.is_parent_class_member(&stranger).unwrap());
+    }
+
+    #[test]
     fn hood_withdrawn_flag_gates_and_purge_predicate() {
         use ed25519_dalek::Signer as _;
         // Real keys: the signed-roster gate verifies under them.
