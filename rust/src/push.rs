@@ -143,7 +143,7 @@ impl WakeService {
     /// logged (`push:` prefix, token prefixes only).
     pub fn wake_member(&self, store: &Arc<Mutex<Store>>, member: &[u8; PUBKEY_SIZE]) {
         let tokens: Vec<PushTokenRecord> = {
-            let store = store.lock().unwrap();
+            let store = crate::store::lock_store(&store);
             match store.push_tokens_for_member(member) {
                 Ok(rows) => rows,
                 Err(e) => {
@@ -167,7 +167,7 @@ impl WakeService {
             {
                 Ok(true) => {
                     let pruned = {
-                        let store = store.lock().unwrap();
+                        let store = crate::store::lock_store(&store);
                         store.push_token_delete(&row.device_pubkey, &row.platform)
                     };
                     match pruned {
