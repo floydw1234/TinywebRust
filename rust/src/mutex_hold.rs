@@ -134,11 +134,11 @@ impl Drop for SiteGuard<'_> {
     }
 }
 
-/// Acquire `store` and time the hold against `site`. Poison semantics match
-/// the plain `.lock().unwrap()` acquisitions this replaces: a poisoned
-/// mutex panics here exactly as it did at the call site before S0.
+/// Acquire `store` and time the hold against `site`. A poisoned mutex is
+/// recovered by [`crate::store::lock_store`], the same as every other
+/// store acquisition.
 pub fn lock_store_site<'a>(store: &'a Mutex<Store>, site: &'static str) -> SiteGuard<'a> {
-    let guard = store.lock().unwrap();
+    let guard = crate::store::lock_store(store);
     // Hold time starts at acquisition: queueing on the mutex is the
     // contention signal, not the hold the tripwire measures.
     SiteGuard {
