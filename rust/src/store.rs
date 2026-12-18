@@ -628,6 +628,12 @@ pub struct GroupRecord {
     /// if ever. Archived groups stay in the store; their rows
     /// and history are never deleted.
     pub archived_at: Option<u64>,
+    /// Whether this is the dataset's bulletin: the one group
+    /// conversation that belongs to the dataset itself (the
+    /// family's Living Room chat, the neighborhood's Bulletin
+    /// Board). The box is its only membership writer; see
+    /// [`Store::group_bulletin_get`].
+    pub is_bulletin: bool,
 }
 
 /// One conversation of a monitored kid (Brief S4): metadata
@@ -2076,6 +2082,10 @@ const CREATE_HOUSEHOLD_SETTINGS: &str = "CREATE TABLE IF NOT EXISTS household_se
 const CREATE_CONVERSATION_MEMBERS: &str = "CREATE TABLE IF NOT EXISTS conversation_members ( group_id BLOB NOT NULL, member_pubkey BLOB NOT NULL, joined_at INTEGER NOT NULL DEFAULT (strftime('%s','now')), PRIMARY KEY (group_id, member_pubkey));";
 const CREATE_GROUPS: &str = "CREATE TABLE IF NOT EXISTS groups ( group_id BLOB PRIMARY KEY, name TEXT NOT NULL DEFAULT '', creator_pubkey BLOB NOT NULL, created_at INTEGER NOT NULL, archived_at INTEGER);";
 const ADD_GROUPS_ARCHIVED_AT: &str = "ALTER TABLE groups ADD COLUMN archived_at INTEGER;";
+const ADD_GROUPS_IS_BULLETIN: &str =
+    "ALTER TABLE groups ADD COLUMN is_bulletin INTEGER NOT NULL DEFAULT 0;";
+/// At most one bulletin per dataset, enforced by the store.
+const CREATE_GROUPS_ONE_BULLETIN: &str = "CREATE UNIQUE INDEX IF NOT EXISTS idx_groups_one_bulletin ON groups(is_bulletin) WHERE is_bulletin = 1;";
 const CREATE_GROUP_RETIRED_SESSIONS: &str = "CREATE TABLE IF NOT EXISTS group_retired_sessions ( session_id BLOB PRIMARY KEY, group_id BLOB NOT NULL, retired_at INTEGER NOT NULL);";
 const CREATE_MESSAGE_SESSION_RECIPIENTS: &str = "CREATE TABLE IF NOT EXISTS message_session_recipients ( id INTEGER PRIMARY KEY AUTOINCREMENT, message_id INTEGER NOT NULL, recipient_pubkey BLOB NOT NULL, FOREIGN KEY (message_id) REFERENCES user_messages(id) ON DELETE CASCADE);";
 const CREATE_EVENTS: &str = "CREATE TABLE IF NOT EXISTS events ( event_id BLOB PRIMARY KEY, title TEXT NOT NULL DEFAULT '', notes TEXT NOT NULL DEFAULT '', location TEXT NOT NULL DEFAULT '', start_unix INTEGER NOT NULL DEFAULT 0, end_unix INTEGER NOT NULL DEFAULT 0, timezone TEXT NOT NULL DEFAULT '', all_day INTEGER NOT NULL DEFAULT 0, rrule TEXT NOT NULL DEFAULT '', created_by BLOB NOT NULL, created_at INTEGER NOT NULL DEFAULT 0, updated_at INTEGER NOT NULL DEFAULT 0, deleted INTEGER NOT NULL DEFAULT 0, envelope_digest BLOB NOT NULL, payload BLOB NOT NULL);";
@@ -5986,7 +5996,7 @@ impl Store {
     ) -> Result<usize> {
         self.groups_init()?;
         let changed = self.conn.execute(
-            "UPDATE groups SET archived_at=? WHERE creator_pubkey=? AND archived_at IS NULL",
+            "UPDATE groups SET archived_at=? WHERE creator_pubkey=? AND archived_at IS NULL AND is_bulletin = 0",
             params![now as i64, &member_pubkey[..]],
         )?;
         Ok(changed)
@@ -9193,6 +9203,12 @@ impl Store {
             Err(e) if e.to_string().contains("duplicate column name") => {}
             Err(e) => return Err(e.into()),
         }
+        match self.conn.execute_batch(ADD_GROUPS_IS_BULLETIN) {
+            Ok(()) => {}
+            Err(e) if e.to_string().contains("duplicate column name") => {}
+            Err(e) => return Err(e.into()),
+        }
+        self.conn.execute_batch(CREATE_GROUPS_ONE_BULLETIN)?;
         self.conn.execute_batch(CREATE_GROUP_RETIRED_SESSIONS)?;
         Ok(())
     }
@@ -9218,13 +9234,45 @@ impl Store {
     pub fn group_get(&self, group_id: &[u8]) -> Result<Option<GroupRecord>> {
         self.groups_init()?;
         let mut stmt = self.conn.prepare(
-            "SELECT group_id, name, creator_pubkey, created_at, archived_at FROM groups WHERE group_id = ?",
+            "SELECT group_id, name, creator_pubkey, created_at, archived_at, is_bulletin FROM groups WHERE group_id = ?",
         )?;
         let mut rows = stmt.query(params![group_id])?;
         match rows.next()? {
             Some(row) => Ok(Some(group_from_row(row)?)),
             None => Ok(None),
         }
+    }
+
+    /// The dataset's bulletin group, `Ok(None)` until the box
+    /// has created it. One per dataset (unique index).
+    pub fn group_bulletin_get(&self) -> Result<Option<GroupRecord>> {
+        self.groups_init()?;
+        let mut stmt = self.conn.prepare(
+            "SELECT group_id, name, creator_pubkey, created_at, archived_at, is_bulletin FROM groups WHERE is_bulletin = 1",
+        )?;
+        let mut rows = stmt.query([])?;
+        match rows.next()? {
+            Some(row) => Ok(Some(group_from_row(row)?)),
+            None => Ok(None),
+        }
+    }
+
+    /// Record the dataset's bulletin group. Only the box calls
+    /// this (`api::reconcile_dataset_bulletin`); a second
+    /// bulletin is refused by the unique index.
+    pub fn group_create_bulletin(
+        &self,
+        group_id: &[u8],
+        name: &str,
+        creator_pubkey: &[u8; PUBKEY_SIZE],
+        now: u64,
+    ) -> Result<()> {
+        self.groups_init()?;
+        self.conn.execute(
+            "INSERT INTO groups (group_id, name, creator_pubkey, created_at, is_bulletin) VALUES (?, ?, ?, ?, 1)",
+            params![group_id, name, &creator_pubkey[..], now as i64],
+        )?;
+        Ok(())
     }
 
     /// All groups a member belongs to, oldest first.
@@ -9235,7 +9283,7 @@ impl Store {
         self.groups_init()?;
         self.sessions_init()?;
         let mut stmt = self.conn.prepare(
-            "SELECT g.group_id, g.name, g.creator_pubkey, g.created_at, g.archived_at FROM groups g JOIN conversation_members cm ON cm.group_id = g.group_id WHERE cm.member_pubkey = ? ORDER BY g.created_at ASC, g.group_id ASC",
+            "SELECT g.group_id, g.name, g.creator_pubkey, g.created_at, g.archived_at, g.is_bulletin FROM groups g JOIN conversation_members cm ON cm.group_id = g.group_id WHERE cm.member_pubkey = ? ORDER BY g.created_at ASC, g.group_id ASC",
         )?;
         let rows = stmt.query_map(params![&member_pubkey[..]], group_from_row)?;
         let mut out = Vec::new();
@@ -13294,6 +13342,7 @@ fn group_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<GroupRecord> {
         creator_pubkey,
         created_at: row.get::<_, i64>(3)? as u64,
         archived_at: archived_at.map(|v| v as u64),
+        is_bulletin: row.get::<_, i64>(5)? != 0,
     })
 }
 

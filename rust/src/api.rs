@@ -5034,6 +5034,9 @@ fn handle_submit_message(state: &ApiState, request: &Request) -> Response {
             }
         } else {
         let store = crate::store::lock_store(&state.store);
+        if reconcile_if_bulletin(state, &store, &header.group_id, now_epoch()).is_err() {
+            return Response::json_error(500, "Store error");
+        }
         let members = match store.conversation_members(&header.group_id) {
             Ok(m) => m,
             Err(_) => return Response::json_error(500, "Store error"),
@@ -7337,6 +7340,7 @@ fn group_json(store: &Store, record: &GroupRecord) -> serde_json::Value {
         "created_at": record.created_at,
         "archived": record.archived_at.is_some(),
         "archived_at": record.archived_at,
+        "bulletin": record.is_bulletin,
         "members": members.iter().map(|m| hex_encode(m)).collect::<Vec<_>>(),
     })
 }
@@ -7403,6 +7407,176 @@ fn trigger_group_rotation(store: &Store, group_id: &[u8], now: u64) -> usize {
         }
     }
     retired.len()
+}
+
+/// Display names the box gives the dataset bulletin. Phones
+/// title the screen themselves (Living Room / Bulletin Board);
+/// the name is what a plain group list shows.
+const FAMILY_BULLETIN_NAME: &str = "Living Room";
+const NEIGHBORHOOD_BULLETIN_NAME: &str = "Bulletin Board";
+
+/// The bulletin's conversation id, derived from the dataset's
+/// founder so every box holding the dataset names the same
+/// conversation (groups are box-local records; a random id
+/// would split a replicated neighborhood's board in two).
+fn bulletin_group_id(founder: &[u8; PUBKEY_SIZE]) -> [u8; crate::sessions::GROUP_ID_SIZE] {
+    let digest: [u8; 32] = Sha256::new()
+        .chain_update(b"tinyweb-dataset-bulletin-v1")
+        .chain_update(founder)
+        .finalize()
+        .into();
+    let mut id = [0u8; crate::sessions::GROUP_ID_SIZE];
+    id.copy_from_slice(&digest[..crate::sessions::GROUP_ID_SIZE]);
+    id
+}
+
+/// Who belongs in the dataset bulletin, read from the dataset's
+/// own membership owner — never a copy:
+/// - a family dataset: every active member that is enrolled,
+///   helpers included (`active_users_list(true)`, the whole
+///   household directory; William, Dec 18: helpers are in the
+///   family chat);
+/// - a neighborhood dataset: every key the roster gate
+///   ([`Store::hood_member_role`]) admits — household founders of
+///   active member families, their registered rosters, and the
+///   neighborhood founder. There are no hood users; the `users`
+///   table is never read here. Guests on a visit are not roster
+///   members and are not on the board (William, Dec 18).
+/// Sorted and deduplicated.
+fn dataset_bulletin_members(
+    state: &ApiState,
+    store: &Store,
+) -> crate::store::Result<Vec<[u8; PUBKEY_SIZE]>> {
+    let mut out: Vec<[u8; PUBKEY_SIZE]> = Vec::new();
+    if state.is_neighborhood {
+        let mut candidates: Vec<[u8; PUBKEY_SIZE]> = Vec::new();
+        for row in store.neighborhood_members_list()? {
+            candidates.push(row.household_founder_pubkey);
+            candidates.push(row.neighborhood_founder_pubkey);
+        }
+        for roster in store.neighborhood_family_rosters_list()? {
+            candidates.extend(roster.member_pubkeys);
+        }
+        if let Some(founder) = store.hood_neighborhood_founder_pubkey() {
+            candidates.push(founder);
+        }
+        candidates.sort();
+        candidates.dedup();
+        for pk in candidates {
+            if store.hood_member_role(&pk)?.is_some() {
+                out.push(pk);
+            }
+        }
+    } else {
+        for row in store.active_users_list(true)? {
+            if is_enrolled(store, &row.pubkey)? {
+                out.push(row.pubkey);
+            }
+        }
+        out.sort();
+        out.dedup();
+    }
+    Ok(out)
+}
+
+/// Bring the dataset bulletin in line with the dataset's
+/// membership: create it once the dataset has a founder, then
+/// add members who joined and drop members who left, firing the
+/// usual rotation trigger on any change (so a newcomer gets
+/// shares for the next session and a leaver gets none). The box
+/// is the bulletin's only membership writer — phones cannot add
+/// or remove bulletin members (`handle_add_group_member` /
+/// `handle_remove_group_member` refuse) — and the membership is
+/// derived, at the moment it is read or written to, from the
+/// one owner [`dataset_bulletin_members`] reads.
+/// Returns the bulletin, or `None` while the dataset has no
+/// founder (nothing to name it after, nobody to hold it).
+fn reconcile_dataset_bulletin(
+    state: &ApiState,
+    store: &Store,
+    now: u64,
+) -> crate::store::Result<Option<crate::store::GroupRecord>> {
+    let record = match store.group_bulletin_get()? {
+        Some(r) => r,
+        None => {
+            let founder = if state.is_neighborhood {
+                store.hood_neighborhood_founder_pubkey()
+            } else {
+                store.member_role_founders_pubkey()?
+            };
+            let Some(founder) = founder else { return Ok(None) };
+            let name = if state.is_neighborhood {
+                NEIGHBORHOOD_BULLETIN_NAME
+            } else {
+                FAMILY_BULLETIN_NAME
+            };
+            store.group_create_bulletin(&bulletin_group_id(&founder), name, &founder, now)?;
+            eprintln!(
+                "api groups: created dataset bulletin {} ({name})",
+                hex_encode(&bulletin_group_id(&founder))
+            );
+            match store.group_bulletin_get()? {
+                Some(r) => r,
+                None => return Ok(None),
+            }
+        }
+    };
+    let want = dataset_bulletin_members(state, store)?;
+    let have = store.conversation_members(&record.group_id)?;
+    let mut changed = false;
+    for pk in &want {
+        if !have.contains(pk) {
+            store.conversation_member_add(&record.group_id, pk, now)?;
+            changed = true;
+        }
+    }
+    for pk in &have {
+        if !want.contains(pk) {
+            store.conversation_member_remove(&record.group_id, pk)?;
+            changed = true;
+        }
+    }
+    if changed {
+        trigger_group_rotation(store, &record.group_id, now);
+    }
+    Ok(Some(record))
+}
+
+/// Reconcile the bulletin when `group_id` names it; any other
+/// group is left alone. Used by the group-message paths so a
+/// post to the bulletin always checks the current membership.
+fn reconcile_if_bulletin(
+    state: &ApiState,
+    store: &Store,
+    group_id: &[u8],
+    now: u64,
+) -> crate::store::Result<()> {
+    if let Some(b) = store.group_bulletin_get()? {
+        if b.group_id == group_id {
+            reconcile_dataset_bulletin(state, store, now)?;
+        }
+    }
+    Ok(())
+}
+
+/// Phones never write bulletin membership: it follows the
+/// family (or neighborhood roster). The refusal both member
+/// routes share.
+fn refuse_bulletin_membership_write(context: &str, record: &crate::store::GroupRecord) -> Option<Response> {
+    if !record.is_bulletin {
+        return None;
+    }
+    groups_reject(
+        context,
+        &format!(
+            "group {} is the dataset bulletin; its members follow the dataset's membership",
+            hex_encode(&record.group_id)
+        ),
+    );
+    Some(Response::json_error(
+        403,
+        "The bulletin's members follow the family or neighborhood; they cannot be changed by hand",
+    ))
 }
 
 /// `POST /groups` — create a group conversation. Body (JSON):
@@ -7495,6 +7669,10 @@ fn handle_list_groups(state: &ApiState, request: &Request) -> Response {
         Err(r) => return r,
     };
     let store = crate::store::lock_store(&state.store);
+    if let Err(e) = reconcile_dataset_bulletin(state, &store, now_epoch()) {
+        groups_reject("list", &format!("bulletin reconcile failed: {e}"));
+        return Response::json_error(500, "Store error");
+    }
     let groups = match store.groups_for_member(&requester) {
         Ok(g) => g,
         Err(_) => return Response::json_error(500, "Store error"),
@@ -7554,6 +7732,9 @@ fn handle_add_group_member(
         );
         return Response::json_error(404, "Group not found");
     };
+    if let Some(r) = refuse_bulletin_membership_write("add member", &record) {
+        return r;
+    }
     let members = match store.conversation_members(&group_id) {
         Ok(m) => m,
         Err(_) => return Response::json_error(500, "Store error"),
@@ -7642,6 +7823,9 @@ fn handle_remove_group_member(
         );
         return Response::json_error(404, "Group not found");
     };
+    if let Some(r) = refuse_bulletin_membership_write("remove member", &record) {
+        return r;
+    }
     let members = match store.conversation_members(&group_id) {
         Ok(m) => m,
         Err(_) => return Response::json_error(500, "Store error"),
@@ -21111,6 +21295,41 @@ mod tests {
         let (status, _) = create_group(&hood, &stranger, "Nope", &[&hb]);
         assert_eq!(status, 401);
 
+        // The neighborhood's own Bulletin Board: made by the box,
+        // named after the neighborhood founder, its members read
+        // straight from the roster gate (both families), the
+        // stranger nowhere in it.
+        let board = bulletin_of(&hood, &mb).expect("neighborhood bulletin exists");
+        assert_eq!(board["name"], NEIGHBORHOOD_BULLETIN_NAME);
+        assert_eq!(board["group_id"], hex_encode(&bulletin_group_id(&fa.member_pk)));
+        let want: std::collections::BTreeSet<String> = [&fa, &ma, &hb, &mb]
+            .iter()
+            .map(|m| hex_encode(&m.member_pk))
+            .collect();
+        assert_eq!(member_set(&board), want);
+        let (board_id, _hex) = group_id_of(&board);
+        let msg = relay_plain_message(&hb, &mb.member_pk, &board_id, &[], "board hello");
+        let resp = submit(&hood, &hb, &msg);
+        assert_eq!(resp.status, 202, "board post: {}", String::from_utf8_lossy(&resp.body));
+        // Hand edits are refused: the roster is the only writer.
+        let path = format!("/groups/{}/members", board["group_id"].as_str().unwrap());
+        let resp = handle_request(
+            &hood,
+            &signed_json(&hb, "POST", &path, json!({ "member_pubkey": hex_encode(&stranger.member_pk) })),
+        );
+        assert_eq!(resp.status, 403);
+        // A family drops someone from its roster: they leave the
+        // board at the next reconcile.
+        {
+            let store = hood.store.lock().unwrap();
+            store
+                .neighborhood_family_roster_set(&signed_roster(&hb, &[hb.member_pk]))
+                .unwrap();
+        }
+        let board = bulletin_of(&hood, &hb).unwrap();
+        assert!(!member_set(&board).contains(&hex_encode(&mb.member_pk)));
+        assert!(member_set(&board).contains(&hex_encode(&ma.member_pk)));
+
         // Still no hood users were written by any of this.
         let store = hood.store.lock().unwrap();
         assert_eq!(store.user_count().unwrap(), 0);
@@ -25187,10 +25406,140 @@ mod tests {
         (resp.status, value)
     }
 
-    fn list_groups(state: &ApiState, member: &GroupTestMember) -> serde_json::Value {
+    /// `GET /groups` as the member sees it, raw (the family
+    /// bulletin included).
+    fn list_groups_raw(state: &ApiState, member: &GroupTestMember) -> serde_json::Value {
         let resp = handle_request(state, &signed_get(member, "/groups", ""));
         assert_eq!(resp.status, 200);
         serde_json::from_slice(&resp.body).unwrap()
+    }
+
+    /// The member's hand-made groups: `GET /groups` with the
+    /// box-owned dataset bulletin left out (its own tests below
+    /// cover it), count recomputed.
+    fn list_groups(state: &ApiState, member: &GroupTestMember) -> serde_json::Value {
+        let raw = list_groups_raw(state, member);
+        let groups: Vec<serde_json::Value> = raw["groups"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|g| g["bulletin"] != json!(true))
+            .cloned()
+            .collect();
+        let count = groups.len();
+        json!({ "groups": groups, "count": count })
+    }
+
+    fn bulletin_of(state: &ApiState, member: &GroupTestMember) -> Option<serde_json::Value> {
+        list_groups_raw(state, member)["groups"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|g| g["bulletin"] == json!(true))
+            .cloned()
+    }
+
+    fn member_set(group: &serde_json::Value) -> std::collections::BTreeSet<String> {
+        group["members"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|m| m.as_str().unwrap().to_string())
+            .collect()
+    }
+
+    #[test]
+    fn family_bulletin_is_box_owned_and_follows_the_family() {
+        let state = empty_state();
+        let a = group_test_member(&state, "A"); // founder
+        let b = group_test_member(&state, "B");
+
+        // The box makes the bulletin itself: no phone created it.
+        let bulletin = bulletin_of(&state, &a).expect("family bulletin exists");
+        assert_eq!(bulletin["name"], FAMILY_BULLETIN_NAME);
+        assert_eq!(bulletin["creator"], hex_encode(&a.member_pk));
+        let want: std::collections::BTreeSet<String> =
+            [hex_encode(&a.member_pk), hex_encode(&b.member_pk)].into_iter().collect();
+        assert_eq!(member_set(&bulletin), want);
+        // Named after the dataset founder, the same on every box.
+        assert_eq!(
+            bulletin["group_id"],
+            hex_encode(&bulletin_group_id(&a.member_pk))
+        );
+        // B sees the same one; listing again makes no second.
+        assert_eq!(bulletin_of(&state, &b).unwrap()["group_id"], bulletin["group_id"]);
+        let bulletins = list_groups_raw(&state, &a)["groups"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|g| g["bulletin"] == json!(true))
+            .count();
+        assert_eq!(bulletins, 1);
+
+        // A helper is in the family chat too.
+        let h = group_test_member(&state, "Helper");
+        {
+            let store = state.store.lock().unwrap();
+            store
+                .member_membership_kind_set(&h.member_pk, crate::store::MembershipKind::Helper, now_epoch())
+                .unwrap();
+        }
+        let with_helper = bulletin_of(&state, &h).expect("helper sees the family chat");
+        assert!(member_set(&with_helper).contains(&hex_encode(&h.member_pk)));
+
+        // A newcomer is in it the next time anyone looks.
+        let c = group_test_member(&state, "C");
+        let after = bulletin_of(&state, &c).expect("newcomer sees the bulletin");
+        assert!(member_set(&after).contains(&hex_encode(&c.member_pk)));
+        assert_eq!(after["group_id"], bulletin["group_id"]);
+
+        // A removed member is out, and the next reconcile does
+        // not put them back (residents are read from the family).
+        {
+            let store = state.store.lock().unwrap();
+            store.member_remove(&c.member_pk, &a.member_pk, now_epoch()).unwrap();
+        }
+        let after = bulletin_of(&state, &a).unwrap();
+        assert!(!member_set(&after).contains(&hex_encode(&c.member_pk)));
+    }
+
+    #[test]
+    fn family_bulletin_membership_cannot_be_written_by_phones() {
+        let state = empty_state();
+        let a = group_test_member(&state, "A");
+        let b = group_test_member(&state, "B");
+        let gid = bulletin_of(&state, &a).unwrap()["group_id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+
+        let path = format!("/groups/{gid}/members");
+        let resp = handle_request(
+            &state,
+            &signed_json(&a, "POST", &path, json!({ "member_pubkey": hex_encode(&[0x55; 32]) })),
+        );
+        assert_eq!(resp.status, 403, "{}", String::from_utf8_lossy(&resp.body));
+
+        let path = format!("/groups/{gid}/members/{}", hex_encode(&b.member_pk));
+        let req = signed_request(&a.signing, &a.member_pk, "DELETE", &path, "", now_epoch());
+        assert_eq!(handle_request(&state, &req).status, 403);
+        assert!(member_set(&bulletin_of(&state, &b).unwrap()).contains(&hex_encode(&b.member_pk)));
+
+        // A founder's removal archives the groups they made, never
+        // the family's own bulletin.
+        {
+            let store = state.store.lock().unwrap();
+            store.groups_archive_for_creator(&a.member_pk, now_epoch()).unwrap();
+        }
+        assert_eq!(bulletin_of(&state, &b).unwrap()["archived"], json!(false));
+    }
+
+    #[test]
+    fn no_bulletin_before_the_family_has_a_founder() {
+        let state = empty_state();
+        let store = state.store.lock().unwrap();
+        assert!(reconcile_dataset_bulletin(&state, &store, now_epoch()).unwrap().is_none());
+        assert!(store.group_bulletin_get().unwrap().is_none());
     }
 
     fn submit(state: &ApiState, member: &GroupTestMember, msg: &Message) -> Response {
