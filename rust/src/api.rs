@@ -1588,9 +1588,8 @@ impl ApiState {
     pub fn with_neighborhood(mut self, neighborhood: bool) -> Self {
         self.is_neighborhood = neighborhood;
         if neighborhood {
-            if let Ok(mut store) = self.store.lock() {
-                store.set_dataset_kind(crate::store::DatasetKind::Neighborhood);
-            }
+            crate::store::lock_store(&self.store)
+                .set_dataset_kind(crate::store::DatasetKind::Neighborhood);
         }
         self
     }
@@ -1672,7 +1671,7 @@ fn hood_retirement_due(state: &ApiState, _primary: Option<&ApiState>) -> Option<
     if !state.is_neighborhood {
         return None;
     }
-    let store = state.store.lock().unwrap();
+    let store = crate::store::lock_store(&state.store);
     match store.hood_purge_due(&state.hood_homes.local_household_founders()) {
         Ok(due) => due,
         Err(e) => {
@@ -1801,7 +1800,7 @@ impl Drop for ApiServer {
 /// Founder member pubkey (lowercase hex) of the household in
 /// `state`'s store, or `None` when no founder row exists yet.
 fn dataset_founder_pubkey(state: &ApiState) -> Option<String> {
-    let store = state.store.lock().unwrap();
+    let store = crate::store::lock_store(&state.store);
     store
         .member_role_founders_pubkey()
         .ok()
@@ -1821,7 +1820,7 @@ fn founding_founder_authorized(
     requester: &[u8; PUBKEY_SIZE],
 ) -> crate::store::Result<bool> {
     if let Some(founder) = {
-        let store = state.store.lock().unwrap();
+        let store = crate::store::lock_store(&state.store);
         store.hood_neighborhood_founder_pubkey()
     } {
         return Ok(founder == *requester);
@@ -1847,7 +1846,7 @@ fn hood_home_founder_authorized(
         let Some((home_store, _)) = state.hood_homes.get(&founder) else {
             continue;
         };
-        let home = home_store.lock().unwrap();
+        let home = crate::store::lock_store(&home_store);
         if home.member_role_is_founder(requester)? {
             return Ok(true);
         }
@@ -1968,7 +1967,7 @@ fn record_family_home(
         None => {
             let mut members = vec![*household_founder];
             if let Some((home_store, _)) = state.hood_homes.get(household_founder) {
-                let home = home_store.lock().unwrap();
+                let home = crate::store::lock_store(&home_store);
                 if home
                     .member_role_founders_pubkey()
                     .ok()
@@ -2597,10 +2596,7 @@ impl DatasetRouter {
     ) -> Result<ApiState, String> {
         let policy = &self.dataset_policy;
         let founder_id = dataset_founder.map(|f| f.to_string()).or_else(|| {
-            store
-                .lock()
-                .ok()
-                .and_then(|guard| dataset_founder_id(&guard, is_neighborhood))
+            dataset_founder_id(&crate::store::lock_store(&store), is_neighborhood)
         });
         let primary_founder = dataset_founder_pubkey(&self.primary);
         let (posture, _) = extra_dataset_posture(
@@ -2673,9 +2669,7 @@ impl DatasetRouter {
         // recognised on the dataset that receives it — including
         // runtime-created hoods, which no startup loop reaches.
         if let Some(node_pubkey) = self.box_identity.node_pubkey {
-            let guard = store
-                .lock()
-                .map_err(|_| format!("dataset \"{name}\" store lock poisoned"))?;
+            let guard = crate::store::lock_store(&store);
             guard
                 .household_record_own_reader_pubkey(&node_pubkey, &reader_pubkey, now_epoch())
                 .map_err(|e| {
@@ -2806,7 +2800,7 @@ impl DatasetRouter {
         };
         state.mark_retired();
         {
-            let store = state.store.lock().unwrap();
+            let store = crate::store::lock_store(&state.store);
             if let Err(e) = store.neighborhood_drop_mesh_peers() {
                 eprintln!("api neighborhoods: retire mesh peer drop failed: {e}");
             }
@@ -2856,7 +2850,7 @@ impl DatasetRouter {
         founder: &[u8; PUBKEY_SIZE],
         neighborhood_name: &str,
     ) -> Option<bool> {
-        let store = state.store.lock().unwrap();
+        let store = crate::store::lock_store(&state.store);
         store.clan_config_get().map(|config| {
             config.neighborhood_founder_pubkey == *founder
                 && config.neighborhood_name == neighborhood_name
@@ -3120,7 +3114,7 @@ impl DatasetRouter {
             if !state.is_neighborhood {
                 continue;
             }
-            let store = state.store.lock().unwrap();
+            let store = crate::store::lock_store(&state.store);
             if let Some(config) = store.clan_config_get() {
                 if config.neighborhood_founder_pubkey == *founder
                     && config.neighborhood_name == neighborhood_name
@@ -3139,7 +3133,7 @@ impl DatasetRouter {
     /// Undo a partial founding in an already-served dataset so a
     /// failed founding leaves it unfounded again.
     fn rollback_unfounded(state: &ApiState, founder: &[u8; PUBKEY_SIZE]) {
-        let store = state.store.lock().unwrap();
+        let store = crate::store::lock_store(&state.store);
         if let Err(e) = store.neighborhood_rollback_unfounded(founder) {
             eprintln!(
                 "api neighborhoods: unfound rollback failed for founder {}: {e}",
@@ -3180,7 +3174,7 @@ impl DatasetRouter {
         // Primary-founder gate: the caller must be the primary
         // dataset's founder (same gate founding uses on a fresh hood).
         {
-            let store = self.primary.store.lock().unwrap();
+            let store = crate::store::lock_store(&self.primary.store);
             match store.member_role_founders_pubkey() {
                 Ok(Some(founder)) => {
                     if founder != *requester {
@@ -3294,7 +3288,7 @@ impl DatasetRouter {
             founded_at,
             &config.signature,
         ) {
-            let store = state.store.lock().unwrap();
+            let store = crate::store::lock_store(&state.store);
             let config = store.clan_config_get();
             return match store.neighborhood_member_get(requester) {
                 Ok(Some(row)) => Response::json(
@@ -3318,7 +3312,7 @@ impl DatasetRouter {
             match self.dataset_state(crate::STRUCTURAL_HOOD_DATASET) {
                 Some(hood) => {
                     let unfounded = {
-                        let store = hood.store.lock().unwrap();
+                        let store = crate::store::lock_store(&hood.store);
                         store.clan_config_get().is_none()
                     };
                     if unfounded {
@@ -3331,7 +3325,7 @@ impl DatasetRouter {
                         );
                         if let Some(existing) = self.dataset_state(&name) {
                             let has_clan = {
-                                let store = existing.store.lock().unwrap();
+                                let store = crate::store::lock_store(&existing.store);
                                 store.clan_config_get().is_some()
                             };
                             if has_clan {
@@ -3386,7 +3380,7 @@ impl DatasetRouter {
         // Found the neighborhood inside its dataset with the
         // typed record verified above.
         let founded_member = {
-            let store = state.store.lock().unwrap();
+            let store = crate::store::lock_store(&state.store);
             let result = (|| -> Result<crate::store::NeighborhoodMember, Response> {
                 if store.clan_config_get().is_some() {
                     return Err(Response::json_error(409, "Neighborhood is already founded"));
@@ -3455,7 +3449,7 @@ impl DatasetRouter {
     ) -> Response {
         // The joining caller must be its own primary founder.
         {
-            let store = self.primary.store.lock().unwrap();
+            let store = crate::store::lock_store(&self.primary.store);
             match store.member_role_founders_pubkey() {
                 Ok(Some(founder)) => {
                     if founder != *requester {
@@ -3587,7 +3581,7 @@ impl DatasetRouter {
         // A hood dataset has no founder user; its founder is the
         // neighborhood (clan) founder once founded.
         let founder_pubkey = if state.is_neighborhood {
-            let store = state.store.lock().unwrap();
+            let store = crate::store::lock_store(&state.store);
             store
                 .hood_neighborhood_founder_pubkey()
                 .map(|k| hex_encode(&k))
@@ -3660,10 +3654,7 @@ fn relay_dispatch(datasets: &[(String, ApiState)], request: &Request) -> Respons
             .and_then(|key| {
                 datasets.iter().find(|(_, state)| {
                     matches!(
-                        state
-                            .store
-                            .lock()
-                            .unwrap()
+                        crate::store::lock_store(&state.store)
                             .node_trust_is_pairing_trusted(&key),
                         Ok(true)
                     )
@@ -4115,7 +4106,7 @@ fn carry_neighborhood_message_to_home(state: &ApiState, msg: &Message) {
     let Some(header) = &msg.header else { return };
     let Ok(sender) = <[u8; PUBKEY_SIZE]>::try_from(header.sender_pubkey.as_slice()) else { return };
     let household_founder = {
-        let hood = state.store.lock().unwrap();
+        let hood = crate::store::lock_store(&state.store);
         match hood.hood_household_founder_for_member(&sender) {
             Ok(v) => v,
             Err(e) => {
@@ -4134,7 +4125,7 @@ fn carry_neighborhood_message_to_home(state: &ApiState, msg: &Message) {
     let expires_at = validation::message_validation_get_expiration(msg);
     let digest = crate::store::message_store_compute_digest(msg);
     {
-        let mut home = home_store.lock().unwrap();
+        let mut home = crate::store::lock_store(&home_store);
         // Storage failures are logged as storage failures (the
         // hood-side read above does the same), never collapsed
         // into the genuine-skip outcomes below.
@@ -4180,7 +4171,7 @@ fn carry_neighborhood_message_to_home(state: &ApiState, msg: &Message) {
         let _ = home.message_store_mark_seen(&digest, expires_at);
     }
     if let Some(scanner) = home_scanner {
-        let home = home_store.lock().unwrap();
+        let home = crate::store::lock_store(&home_store);
         if let Err(e) = scanner.scan_message(&home, msg, now_epoch()) {
             eprintln!("api neighborhood carry-over: home scan failed: {e}");
         }
@@ -4804,7 +4795,7 @@ fn query_limit(request: &Request, default: u32) -> u32 {
 
 fn gossip_peers_json_response(state: &ApiState) -> Response {
     let peers = {
-        let store = state.store.lock().unwrap();
+        let store = crate::store::lock_store(&state.store);
         store.gossip_peers_fetch_all()
     };
     let peers = match peers {
@@ -4855,7 +4846,7 @@ fn scan_stored_message(state: &ApiState, msg: &Message) {
         return;
     };
     let created = {
-        let store = state.store.lock().unwrap();
+        let store = crate::store::lock_store(&state.store);
         scanner.scan_message(&store, msg, now_epoch())
     };
     match created {
@@ -4893,7 +4884,7 @@ fn handle_gossip_message(state: &ApiState, request: &Request) -> Response {
     let digest = crate::store::message_store_compute_digest(&msg);
     let expires_at = validation::message_validation_get_expiration(&msg);
     {
-        let mut store = state.store.lock().unwrap();
+        let mut store = crate::store::lock_store(&state.store);
         match store.message_store_has_seen(&digest) {
             Ok(true) => return Response::json(200, "{\"status\":\"duplicate\"}"),
             Ok(false) => {}
@@ -4949,7 +4940,7 @@ fn handle_submit_message(state: &ApiState, request: &Request) -> Response {
         return Response::json_error(403, "Requester must match message sender");
     }
     {
-        let store = state.store.lock().unwrap();
+        let store = crate::store::lock_store(&state.store);
         match dataset_member_exists(state, &store, &sender) {
             Ok(true) => {}
             Ok(false) => return Response::json_error(403, "Sender not registered"),
@@ -4987,7 +4978,7 @@ fn handle_submit_message(state: &ApiState, request: &Request) -> Response {
                 return Response::json_error(400, "relay: group message without a session");
             }
             let exists = {
-                let store = state.store.lock().unwrap();
+                let store = crate::store::lock_store(&state.store);
                 store.session_exists(&msg.session_id)
             };
             match exists {
@@ -5008,7 +4999,7 @@ fn handle_submit_message(state: &ApiState, request: &Request) -> Response {
                 Err(_) => return Response::json_error(500, "Store error"),
             }
         } else {
-        let store = state.store.lock().unwrap();
+        let store = crate::store::lock_store(&state.store);
         let members = match store.conversation_members(&header.group_id) {
             Ok(m) => m,
             Err(_) => return Response::json_error(500, "Store error"),
@@ -5076,7 +5067,7 @@ fn handle_submit_message(state: &ApiState, request: &Request) -> Response {
     let digest = crate::store::message_store_compute_digest(&msg);
     let expires_at = validation::message_validation_get_expiration(&msg);
     {
-        let mut store = state.store.lock().unwrap();
+        let mut store = crate::store::lock_store(&state.store);
         match store.message_store_has_seen(&digest) {
             Ok(true) => return Response::json(202, "{\"status\":\"duplicate\"}"),
             Ok(false) => {}
@@ -5116,7 +5107,7 @@ fn handle_get_recent(state: &ApiState, request: &Request) -> Response {
         );
     }
     let messages = {
-        let store = state.store.lock().unwrap();
+        let store = crate::store::lock_store(&state.store);
         store.message_store_fetch_recent(&user, limit)
     };
     let messages = match messages {
@@ -5151,7 +5142,7 @@ fn handle_get_conversation(state: &ApiState, request: &Request) -> Response {
         );
     }
     {
-        let store = state.store.lock().unwrap();
+        let store = crate::store::lock_store(&state.store);
         match dataset_member_exists(state, &store, &user) {
             Ok(true) => {}
             Ok(false) => return Response::json_error(403, "User not registered"),
@@ -5166,7 +5157,7 @@ fn handle_get_conversation(state: &ApiState, request: &Request) -> Response {
         }
     }
     let messages = {
-        let store = state.store.lock().unwrap();
+        let store = crate::store::lock_store(&state.store);
         store.message_store_fetch_conversation(&user, &with, limit)
     };
     let messages = match messages {
@@ -5198,7 +5189,7 @@ fn handle_get_conversations(state: &ApiState, request: &Request) -> Response {
         );
     }
     let list: ConversationList = {
-        let store = state.store.lock().unwrap();
+        let store = crate::store::lock_store(&state.store);
         match store.message_store_fetch_conversations(&user, limit) {
             Ok(l) => l,
             Err(_) => return Response::json_error(500, "Store error"),
@@ -5211,7 +5202,7 @@ fn handle_get_users(state: &ApiState, request: &Request) -> Response {
     if let Err(r) = authenticate(state, request) {
         return r;
     }
-    let store = state.store.lock().unwrap();
+    let store = crate::store::lock_store(&state.store);
     // Resident list: helpers administer the house but do not live
     // there, so they are excluded from `/users`.
     let rows = match store.active_users_list(false) {
@@ -5280,7 +5271,7 @@ fn handle_submit_location_update(state: &ApiState, request: &Request) -> Respons
         return Response::json_error(403, "Requester must match request sender");
     }
     {
-        let store = state.store.lock().unwrap();
+        let store = crate::store::lock_store(&state.store);
         // C `location_permissions_check_submit`: a registered user
         // may submit their own location updates.
         match store.user_exists(&sender) {
@@ -5307,7 +5298,7 @@ fn handle_submit_location_update(state: &ApiState, request: &Request) -> Respons
         .timestamp
         .wrapping_add(validation::CLIENT_REQUEST_TTL_SECONDS);
     {
-        let mut store = state.store.lock().unwrap();
+        let mut store = crate::store::lock_store(&state.store);
         match store.location_store_has_seen(&digest) {
             Ok(true) => return Response::json(202, "{\"status\":\"duplicate\"}"),
             Ok(false) => {}
@@ -5367,7 +5358,7 @@ fn handle_get_location(state: &ApiState, request: &Request) -> Response {
         return Response::json_error(400, "Invalid user_id format");
     };
     let latest = {
-        let store = state.store.lock().unwrap();
+        let store = crate::store::lock_store(&state.store);
         if !location_can_view(&store, &requester, &user) {
             return Response::json_error(403, "Forbidden");
         }
@@ -5402,7 +5393,7 @@ fn handle_get_location_history(state: &ApiState, request: &Request) -> Response 
         None => 0,
     };
     let history = {
-        let store = state.store.lock().unwrap();
+        let store = crate::store::lock_store(&state.store);
         if !location_can_view(&store, &requester, &user) {
             return Response::json_error(403, "Forbidden");
         }
@@ -5433,7 +5424,7 @@ fn handle_login(state: &ApiState, request: &Request) -> Response {
     };
     // C re-checks registration after auth (auth already enforces it).
     {
-        let store = state.store.lock().unwrap();
+        let store = crate::store::lock_store(&state.store);
         match store.user_exists(&requester) {
             Ok(true) => {}
             Ok(false) => return Response::json_error(403, "User not registered"),
@@ -5814,7 +5805,7 @@ fn handle_enroll_begin(state: &ApiState, request: &Request) -> Response {
             "Device certificate does not match member/device pubkey",
         );
     }
-    let store = state.store.lock().unwrap();
+    let store = crate::store::lock_store(&state.store);
     match store.pairing_pending_count() {
         Ok(n) if n >= ENROLL_BEGIN_PENDING_GLOBAL_MAX => {
             enroll_reject(&context, "too many pending enrollments globally");
@@ -5915,7 +5906,7 @@ fn handle_enroll_begin(state: &ApiState, request: &Request) -> Response {
 /// `{"nonce": "<hex>", "expires_at": <epoch seconds>}`.
 fn handle_enroll_presence_challenge(state: &ApiState, request: &Request) -> Response {
     let now = now_epoch();
-    let store = state.store.lock().unwrap();
+    let store = crate::store::lock_store(&state.store);
     let requester = match validate_request_auth_at_for_dataset(
         request,
         &store,
@@ -6149,7 +6140,7 @@ fn handle_enroll_approve(state: &ApiState, request: &Request) -> Response {
         None
     };
 
-    let store = state.store.lock().unwrap();
+    let store = crate::store::lock_store(&state.store);
     let record = match store.pairing_get(&code_hash) {
         Ok(Some(r)) => r,
         Ok(None) => {
@@ -6609,7 +6600,7 @@ fn handle_backup_key_register(state: &ApiState, request: &Request) -> Response {
         backup_key_reject("register", "registration signature rejected");
         return Response::json_error(401, "Invalid registration signature");
     }
-    let store = state.store.lock().unwrap();
+    let store = crate::store::lock_store(&state.store);
     if store
         .backup_key_set(&requester, &backup_pubkey, &requester, timestamp, &signature)
         .is_err()
@@ -6658,7 +6649,7 @@ fn handle_backup_key_delete(state: &ApiState, request: &Request) -> Response {
             return Response::json_error(400, "Missing or invalid member_pubkey");
         }
     }
-    let store = state.store.lock().unwrap();
+    let store = crate::store::lock_store(&state.store);
     if target != requester {
         match store.member_role_get(&requester) {
             Ok(crate::store::HouseholdMemberRole::Founder) => {}
@@ -6709,7 +6700,7 @@ fn handle_backup_key_get(state: &ApiState, request: &Request) -> Response {
         backup_key_reject("get", "invalid member query");
         return Response::json_error(400, "Invalid member");
     };
-    let store = state.store.lock().unwrap();
+    let store = crate::store::lock_store(&state.store);
     match store.backup_key_get(&target) {
         Ok(Some(row)) => Response::json(200, backup_key_json(&row).to_string()),
         Ok(None) => Response::json(
@@ -6777,7 +6768,7 @@ fn handle_enroll_backup_approve(state: &ApiState, request: &Request) -> Response
         backup_key_reject(&context, "blessing timestamp outside window");
         return Response::json_error(400, "Blessing timestamp outside window");
     }
-    let store = state.store.lock().unwrap();
+    let store = crate::store::lock_store(&state.store);
     match store.user_exists(&member_pubkey) {
         Ok(true) => {}
         Ok(false) => {
@@ -6874,7 +6865,7 @@ fn handle_enroll_status(state: &ApiState, request: &Request) -> Response {
     };
     let code_hash = pairing_code_hash(&code);
     let now = now_epoch();
-    let store = state.store.lock().unwrap();
+    let store = crate::store::lock_store(&state.store);
     let record = match store.pairing_get(&code_hash) {
         Ok(r) => r,
         Err(e) => {
@@ -6964,7 +6955,7 @@ fn pending_entry(record: &PairingRecord) -> Result<serde_json::Value, String> {
 /// entries carrying that invite; a malformed one is a 400.
 fn handle_enroll_pending(state: &ApiState, request: &Request) -> Response {
     let now = now_epoch();
-    let store = state.store.lock().unwrap();
+    let store = crate::store::lock_store(&state.store);
     let requester = match validate_request_auth_at_for_dataset(
         request,
         &store,
@@ -7127,7 +7118,7 @@ fn setup_reject(reason: &str) {
 /// Replies `{"fresh": bool, "member_count": number}`; `fresh`
 /// is true iff the household has zero members.
 fn handle_setup_status(state: &ApiState) -> Response {
-    let store = state.store.lock().unwrap();
+    let store = crate::store::lock_store(&state.store);
     match store.user_count() {
         Ok(count) => Response::json(
             200,
@@ -7173,7 +7164,7 @@ fn handle_setup_founder(state: &ApiState, request: &Request) -> Response {
         setup_reject("body is not valid JSON");
         return Response::json_error(400, "Invalid JSON body");
     };
-    let store = state.store.lock().unwrap();
+    let store = crate::store::lock_store(&state.store);
     let Some(display_name) = body.get("display_name").and_then(|v| v.as_str()) else {
         setup_reject("missing or invalid display_name");
         return Response::json_error(400, "Missing or invalid display_name");
@@ -7423,7 +7414,7 @@ fn handle_create_group(state: &ApiState, request: &Request) -> Response {
         return Response::json_error(500, "Internal error");
     }
     let now = now_epoch();
-    let store = state.store.lock().unwrap();
+    let store = crate::store::lock_store(&state.store);
     for pk in &members {
         if *pk != requester {
             match dataset_is_enrolled(state, &store, pk) {
@@ -7469,7 +7460,7 @@ fn handle_list_groups(state: &ApiState, request: &Request) -> Response {
         Ok(k) => k,
         Err(r) => return r,
     };
-    let store = state.store.lock().unwrap();
+    let store = crate::store::lock_store(&state.store);
     let groups = match store.groups_for_member(&requester) {
         Ok(g) => g,
         Err(_) => return Response::json_error(500, "Store error"),
@@ -7518,7 +7509,7 @@ fn handle_add_group_member(
         return Response::json_error(400, "Missing or invalid member_pubkey");
     };
     let now = now_epoch();
-    let store = state.store.lock().unwrap();
+    let store = crate::store::lock_store(&state.store);
     let Some(record) = (match store.group_get(&group_id) {
         Ok(r) => r,
         Err(_) => return Response::json_error(500, "Store error"),
@@ -7606,7 +7597,7 @@ fn handle_remove_group_member(
         return Response::json_error(400, "Invalid member pubkey");
     };
     let now = now_epoch();
-    let store = state.store.lock().unwrap();
+    let store = crate::store::lock_store(&state.store);
     let Some(record) = (match store.group_get(&group_id) {
         Ok(r) => r,
         Err(_) => return Response::json_error(500, "Store error"),
@@ -7685,7 +7676,7 @@ fn handle_list_devices(state: &ApiState, request: &Request) -> Response {
         devices_reject("list", "missing or invalid member query variable");
         return Response::json_error(400, "Missing member");
     };
-    let store = state.store.lock().unwrap();
+    let store = crate::store::lock_store(&state.store);
     let allowed = if requester == member {
         true
     } else {
@@ -7736,7 +7727,7 @@ fn handle_list_devices(state: &ApiState, request: &Request) -> Response {
 /// refused and logged.
 fn handle_household_devices(state: &ApiState, request: &Request) -> Response {
     let now = now_epoch();
-    let store = state.store.lock().unwrap();
+    let store = crate::store::lock_store(&state.store);
     let requester = match validate_request_auth_at(
         request,
         &store,
@@ -7845,7 +7836,7 @@ fn handle_revoke_device(state: &ApiState, request: &Request) -> Response {
     // The founder is never a valid target, refused before any
     // authorization or device-existence check.
     {
-        let store = state.store.lock().unwrap();
+        let store = crate::store::lock_store(&state.store);
         let target_is_founder = match store.member_role_get(&member) {
             Ok(role) => role == crate::store::HouseholdMemberRole::Founder,
             Err(e) => {
@@ -7891,7 +7882,7 @@ fn handle_revoke_device(state: &ApiState, request: &Request) -> Response {
             devices_reject("revoke", "founder authorization has no valid signature");
             return Response::json_error(403, "Missing or invalid signature");
         };
-        let store = state.store.lock().unwrap();
+        let store = crate::store::lock_store(&state.store);
         let is_founder = match store.member_role_get(&founder_member) {
             Ok(role) => role == crate::store::HouseholdMemberRole::Founder,
             Err(e) => {
@@ -7951,7 +7942,7 @@ fn handle_revoke_device(state: &ApiState, request: &Request) -> Response {
         }
     }
 
-    let store = state.store.lock().unwrap();
+    let store = crate::store::lock_store(&state.store);
     match store.device_get(&member, &device) {
         Ok(Some(_)) => {}
         Ok(None) => {
@@ -8145,7 +8136,7 @@ fn handle_content_submit(state: &ApiState, request: &Request) -> Response {
     // every house-only type stay refused.
     if state.is_neighborhood {
         let guest_only = {
-            let store = state.store.lock().unwrap();
+            let store = crate::store::lock_store(&state.store);
             match hood_guest_only(&store, &requester, now_epoch()) {
                 Ok(v) => v,
                 Err(e) => {
@@ -8199,7 +8190,7 @@ fn handle_content_submit(state: &ApiState, request: &Request) -> Response {
     let mut chore_definition_submit: Option<crate::chores::ChoreDefinitionRecord> = None;
     let mut chore_update_submit: Option<crate::chores::ChoreUpdateRecord> = None;
     let share_audit: Option<(GroupKeyShare, [u8; PUBKEY_SIZE], [u8; PUBKEY_SIZE], [u8; PUBKEY_SIZE], [u8; PUBKEY_SIZE])> = {
-        let store = state.store.lock().unwrap();
+        let store = crate::store::lock_store(&state.store);
         match content_type {
             crate::sessions::CONTENT_GROUP_KEY_SHARE => {
                 let share = match GroupKeyShare::decode(envelope.payload_ciphertext.as_slice()) {
@@ -9050,7 +9041,7 @@ fn handle_content_submit(state: &ApiState, request: &Request) -> Response {
         },
     };
     {
-        let store = state.store.lock().unwrap();
+        let store = crate::store::lock_store(&state.store);
         match store.gossip_store_has_seen(&digest) {
             Ok(true) => return Response::json(202, "{\"status\":\"duplicate\"}"),
             Ok(false) => {}
@@ -9185,7 +9176,7 @@ fn handle_content_submit(state: &ApiState, request: &Request) -> Response {
     // reads/writes, so a tombstone that arrived by gossip is
     // swept on the next blob request too).
     if blob_submit.as_ref().map(|b| b.deleted).unwrap_or(false) {
-        let store = state.store.lock().unwrap();
+        let store = crate::store::lock_store(&state.store);
         if let Err(e) = crate::blobs::sweep_tombstoned_blobs(&store, &state.blob_dir) {
             eprintln!("api blobs: tombstone sweep failed: {e}");
         }
@@ -9310,7 +9301,7 @@ fn stream_token_member(
         return Ok(None);
     }
     let token_hash: [u8; 32] = Sha256::digest(&raw).into();
-    let store = state.store.lock().unwrap();
+    let store = crate::store::lock_store(&state.store);
     let Some(record) = store.stream_token_get(&token_hash)? else {
         return Ok(None);
     };
@@ -9348,7 +9339,7 @@ fn handle_watch_stream_token(state: &ApiState, request: &Request) -> Response {
         return Response::json_error(400, "Missing or invalid blob_id");
     };
     let announced = {
-        let store = state.store.lock().unwrap();
+        let store = crate::store::lock_store(&state.store);
         match store.blob_get(&blob_id) {
             Ok(row) => row,
             Err(_) => return Response::json_error(500, "Store error"),
@@ -9369,7 +9360,7 @@ fn handle_watch_stream_token(state: &ApiState, request: &Request) -> Response {
     let expires_at = now + STREAM_TOKEN_TTL_SECONDS;
     let token_hash: [u8; 32] = Sha256::digest(raw).into();
     {
-        let store = state.store.lock().unwrap();
+        let store = crate::store::lock_store(&state.store);
         if store
             .stream_token_create(&token_hash, &requester, &blob_id, now, expires_at)
             .is_err()
@@ -9422,7 +9413,7 @@ fn handle_blob_put(state: &ApiState, request: &Request, blob_id_hex: &str) -> Re
         return Response::json_error(413, "Blob too large");
     }
     let announced = {
-        let store = state.store.lock().unwrap();
+        let store = crate::store::lock_store(&state.store);
         // A gossip-arrived tombstone is swept lazily here too.
         let _ = crate::blobs::sweep_tombstoned_blobs(&store, &state.blob_dir);
         match store.blob_get(&blob_id) {
@@ -9516,7 +9507,7 @@ fn handle_blob_get(state: &ApiState, request: &Request, blob_id_hex: &str) -> Re
         (requester, blob_id)
     };
     let announced = {
-        let store = state.store.lock().unwrap();
+        let store = crate::store::lock_store(&state.store);
         let _ = crate::blobs::sweep_tombstoned_blobs(&store, &state.blob_dir);
         match store.blob_get(&blob_id) {
             Ok(row) => row,
@@ -9537,7 +9528,7 @@ fn handle_blob_get(state: &ApiState, request: &Request, blob_id_hex: &str) -> Re
     // Library media gets its declared format's Content-Type;
     // everything else stays application/octet-stream.
     let content_type = {
-        let store = state.store.lock().unwrap();
+        let store = crate::store::lock_store(&state.store);
         match store.watch_item_by_blob(&blob_id) {
             Ok(Some(item)) if item.media_blob_id == blob_id => {
                 crate::watch::format_content_type(&item.format).to_string()
@@ -9632,7 +9623,7 @@ fn watch_reject(context: &str, reason: &str) {
 /// items with all metadata, for any enrolled member.
 fn handle_watch_items(state: &ApiState, request: &Request) -> Response {
     if let Err(r) = authenticate_enrolled(state, request, "watch items") { return r; }
-    let records = { let store = state.store.lock().unwrap(); store.watch_items_list(false) };
+    let records = { let store = crate::store::lock_store(&state.store); store.watch_items_list(false) };
     match records {
         Ok(records) => {
             let items: Vec<serde_json::Value> = records.iter().map(|i| json!({
@@ -9710,7 +9701,7 @@ fn handle_watch_item_delete(state: &ApiState, request: &Request, id_hex: &str) -
         Err(r) => return r,
     };
     let is_parent = {
-        let store = state.store.lock().unwrap();
+        let store = crate::store::lock_store(&state.store);
         match store.is_household_parent(&requester) {
             Ok(v) => v,
             Err(e) => {
@@ -9731,7 +9722,7 @@ fn handle_watch_item_delete(state: &ApiState, request: &Request, id_hex: &str) -
         return Response::json_error(400, "Invalid watch item id");
     };
     let item = {
-        let store = state.store.lock().unwrap();
+        let store = crate::store::lock_store(&state.store);
         match store.watch_item_resolve(&id_bytes) {
             Ok(v) => v,
             Err(_) => {
@@ -9784,7 +9775,7 @@ fn handle_watch_item_delete(state: &ApiState, request: &Request, id_hex: &str) -
     }
     let now = now_epoch();
     let tombstone = {
-        let store = state.store.lock().unwrap();
+        let store = crate::store::lock_store(&state.store);
         match crate::watch::verify_watch_item_envelope(&store, &envelope, now) {
             Ok(t) => t,
             Err(e) => {
@@ -9811,7 +9802,7 @@ fn handle_watch_item_delete(state: &ApiState, request: &Request, id_hex: &str) -
     let digest = crate::store::location_store_compute_digest_envelope(&envelope);
     let expires_at = validation::gossip_validation_expiration(&envelope, &state.validation_config);
     {
-        let store = state.store.lock().unwrap();
+        let store = crate::store::lock_store(&state.store);
         match store.gossip_store_has_seen(&digest) {
             Ok(true) => {}
             Ok(false) => {
@@ -9847,7 +9838,7 @@ fn handle_watch_item_delete(state: &ApiState, request: &Request, id_hex: &str) -
             let mut blob_id = [0u8; 32];
             blob_id.copy_from_slice(blob);
             let referenced = {
-                let store = state.store.lock().unwrap();
+                let store = crate::store::lock_store(&state.store);
                 blob_still_referenced(&store, &blob_id, &item_id)
             };
             if referenced {
@@ -9879,7 +9870,7 @@ fn handle_watch_item_delete(state: &ApiState, request: &Request, id_hex: &str) -
 /// own progress rows.
 fn handle_watch_progress(state: &ApiState, request: &Request) -> Response {
     let requester = match authenticate_enrolled(state, request, "watch progress") { Ok(k) => k, Err(r) => return r };
-    let records = { let store = state.store.lock().unwrap(); store.watch_progress_for_member(&requester) };
+    let records = { let store = crate::store::lock_store(&state.store); store.watch_progress_for_member(&requester) };
     match records {
         Ok(records) => {
             let progress: Vec<serde_json::Value> = records.iter().map(|p| json!({
@@ -9904,7 +9895,7 @@ fn tv_reject(context: &str, reason: &str) {
 /// if none has ever been published. Any enrolled member.
 fn handle_watch_tv(state: &ApiState, request: &Request) -> Response {
     if let Err(r) = authenticate_enrolled(state, request, "watch tv") { return r; }
-    let record = { let store = state.store.lock().unwrap(); store.tv_state_get() };
+    let record = { let store = crate::store::lock_store(&state.store); store.tv_state_get() };
     match record {
         Ok(Some(s)) => Response::json(200, json!({
             "item_id": hex_encode(&s.item_id),
@@ -9943,7 +9934,7 @@ fn handle_watch_couch(state: &ApiState, request: &Request) -> Response {
     if let Err(r) = authenticate_enrolled(state, request, "watch couch") { return r; }
     let now = now_epoch();
     let result = {
-        let store = state.store.lock().unwrap();
+        let store = crate::store::lock_store(&state.store);
         match store.tv_state_get() {
             Ok(Some(s)) if s.status != "off" && !s.item_id.is_empty() => store.couch_seats_current(&s.session_id, now),
             Ok(_) => Ok(Vec::new()),
@@ -9979,7 +9970,7 @@ fn handle_watch_chat(state: &ApiState, request: &Request) -> Response {
         },
         None => 0,
     };
-    let records = { let store = state.store.lock().unwrap(); store.couch_chat_list(&session, since) };
+    let records = { let store = crate::store::lock_store(&state.store); store.couch_chat_list(&session, since) };
     match records {
         Ok(records) => {
             let lines: Vec<serde_json::Value> = records.iter().map(|l| json!({
@@ -10026,7 +10017,7 @@ fn handle_call_signals(state: &ApiState, request: &Request) -> Response {
         None => 0,
     };
     let devices = {
-        let store = state.store.lock().unwrap();
+        let store = crate::store::lock_store(&state.store);
         match store.device_list(&requester) {
             Ok(d) => d,
             Err(_) => return Response::json_error(500, "Store error"),
@@ -10034,7 +10025,7 @@ fn handle_call_signals(state: &ApiState, request: &Request) -> Response {
     };
     let mut records = Vec::new();
     {
-        let store = state.store.lock().unwrap();
+        let store = crate::store::lock_store(&state.store);
         for device in &devices {
             match store.call_signals_for_device(
                 &requester,
@@ -10098,7 +10089,7 @@ fn handle_games(state: &ApiState, request: &Request) -> Response {
         return r;
     }
     let records = {
-        let store = state.store.lock().unwrap();
+        let store = crate::store::lock_store(&state.store);
         store.game_records_all()
     };
     match records {
@@ -10144,7 +10135,7 @@ fn authenticate_sync(state: &ApiState, request: &Request) -> Result<(), Response
             return Err(reject("missing or malformed node timestamp header"));
         };
         let trusted = {
-            let store = state.store.lock().unwrap();
+            let store = crate::store::lock_store(&state.store);
             // Pairing-grade only: roster-imported trust must not
             // satisfy node auth (roster merge is a pairing bypass
             // otherwise).
@@ -10303,7 +10294,7 @@ fn handle_sync_pair_request(state: &ApiState, request: &Request) -> Response {
     };
     let now = crate::sync::now_unix();
     let result = {
-        let store = state.store.lock().unwrap();
+        let store = crate::store::lock_store(&state.store);
         store.box_pair_upsert_request(
             &body_pubkey,
             address,
@@ -10316,7 +10307,7 @@ fn handle_sync_pair_request(state: &ApiState, request: &Request) -> Response {
     match result {
         Ok(id) => {
             let status = {
-                let store = state.store.lock().unwrap();
+                let store = crate::store::lock_store(&state.store);
                 store
                     .box_pair_get_by_id(id)
                     .ok()
@@ -10349,7 +10340,7 @@ fn handle_sync_pair_pending(state: &ApiState, request: &Request) -> Response {
         return r;
     }
     let pending = {
-        let store = state.store.lock().unwrap();
+        let store = crate::store::lock_store(&state.store);
         store.box_pair_list_pending()
     };
     match pending {
@@ -10380,7 +10371,7 @@ fn handle_sync_pair_pending(state: &ApiState, request: &Request) -> Response {
 /// below is the only way in.
 fn handle_sync_pair_approve(state: &ApiState, request: &Request) -> Response {
     let bootstrap_open = if state.is_neighborhood {
-        let store = state.store.lock().unwrap();
+        let store = crate::store::lock_store(&state.store);
         match hood_pair_bootstrap_open(&store) {
             Ok(v) => v,
             Err(e) => {
@@ -10419,7 +10410,7 @@ fn handle_sync_pair_approve(state: &ApiState, request: &Request) -> Response {
             Err(r) => return r,
         };
         let is_parent = {
-            let store = state.store.lock().unwrap();
+            let store = crate::store::lock_store(&state.store);
             let result = store.is_parent_class_member(&requester);
             match result {
                 Ok(v) => v,
@@ -10448,7 +10439,7 @@ fn handle_sync_pair_approve(state: &ApiState, request: &Request) -> Response {
     };
     let now = crate::sync::now_unix();
     let approved = {
-        let store = state.store.lock().unwrap();
+        let store = crate::store::lock_store(&state.store);
         store.box_pair_approve(request_id, now)
     };
     match approved {
@@ -10474,7 +10465,7 @@ fn handle_sync_pair_deny(state: &ApiState, request: &Request) -> Response {
         Err(r) => return r,
     };
     let is_parent = {
-        let store = state.store.lock().unwrap();
+        let store = crate::store::lock_store(&state.store);
         match store.is_household_parent(&requester) {
             Ok(v) => v,
             Err(e) => {
@@ -10500,7 +10491,7 @@ fn handle_sync_pair_deny(state: &ApiState, request: &Request) -> Response {
     };
     let now = crate::sync::now_unix();
     let denied = {
-        let store = state.store.lock().unwrap();
+        let store = crate::store::lock_store(&state.store);
         store.box_pair_deny(request_id, now)
     };
     match denied {
@@ -10526,7 +10517,7 @@ fn handle_sync_pair_status(state: &ApiState, request: &Request) -> Response {
         Err(r) => return r,
     };
     let record = {
-        let store = state.store.lock().unwrap();
+        let store = crate::store::lock_store(&state.store);
         store.box_pair_get_by_pubkey(&node_pubkey)
     };
     match record {
@@ -10825,7 +10816,7 @@ fn handle_neighborhood_members(state: &ApiState, request: &Request) -> Response 
     if let Err(r) = authenticate(state, request) {
         return r;
     }
-    let store = state.store.lock().unwrap();
+    let store = crate::store::lock_store(&state.store);
     match store.neighborhood_members_list() {
         Ok(rows) => {
             let members: Vec<serde_json::Value> = rows.iter().map(neighborhood_member_json).collect();
@@ -10887,7 +10878,7 @@ fn handle_neighborhood_admit(state: &ApiState, request: &Request) -> Response {
         },
     };
     let dataset_founder = {
-        let store0 = state.store.lock().unwrap();
+        let store0 = crate::store::lock_store(&state.store);
         store0.hood_neighborhood_founder_pubkey()
     };
     let Some(dataset_founder) = dataset_founder else {
@@ -10899,7 +10890,7 @@ fn handle_neighborhood_admit(state: &ApiState, request: &Request) -> Response {
         return Response::json_error(403, "Admit signature must be by the neighborhood founder");
     }
     if let Some(organizer) = organizer_arg {
-        let store0 = state.store.lock().unwrap();
+        let store0 = crate::store::lock_store(&state.store);
         if store0.neighborhood_organizer_set(&organizer, &neighborhood_founder, admitted_at).is_err() {
             return Response::json_error(500, "Internal error");
         }
@@ -10915,7 +10906,7 @@ fn handle_neighborhood_admit(state: &ApiState, request: &Request) -> Response {
         neighborhood_reject(&format!("admit signature rejected: {e}"));
         return Response::json_error(401, "Invalid admit signature");
     }
-    let store = state.store.lock().unwrap();
+    let store = crate::store::lock_store(&state.store);
     match store.neighborhood_member_admit(&household_founder, &household_name, &neighborhood_founder, admitted_at, &admit_signature) {
         Ok(()) => match store.neighborhood_member_get(&household_founder) {
             Ok(Some(row)) => Response::json(200, neighborhood_member_json(&row).to_string()),
@@ -10995,7 +10986,7 @@ fn handle_neighborhood_accept(state: &ApiState, request: &Request) -> Response {
         neighborhood_reject(&format!("accept signature rejected: {e}"));
         return Response::json_error(401, "Invalid accept signature");
     }
-    let store = state.store.lock().unwrap();
+    let store = crate::store::lock_store(&state.store);
     let pending = match store.neighborhood_member_get(&household_founder) {
         Ok(Some(row)) if row.status == "pending" => row,
         Ok(Some(_)) => {
@@ -11155,7 +11146,7 @@ fn handle_neighborhood_found(state: &ApiState, request: &Request) -> Response {
         founding_reject("found accept signature rejected");
         return Response::json_error(401, "Invalid accept signature");
     }
-    let store = state.store.lock().unwrap();
+    let store = crate::store::lock_store(&state.store);
     if let Some(existing) = store.clan_config_get() {
         if existing.neighborhood_founder_pubkey == requester
             && existing.neighborhood_name == neighborhood_name
@@ -11223,7 +11214,7 @@ fn handle_neighborhood_roster(state: &ApiState, request: &Request) -> Response {
         }
         Err(r) => return r,
     };
-    let store = state.store.lock().unwrap();
+    let store = crate::store::lock_store(&state.store);
     match store.neighborhood_member_get(&household_founder) {
         Ok(Some(row)) if row.status == "active" => {}
         Ok(_) => {
@@ -11270,7 +11261,7 @@ fn handle_neighborhood_clan(state: &ApiState, request: &Request) -> Response {
     if let Err(r) = authenticate(state, request) {
         return r;
     }
-    let store = state.store.lock().unwrap();
+    let store = crate::store::lock_store(&state.store);
     let clan = store.clan_config_get();
     match store.neighborhood_members_list() {
         Ok(rows) => {
@@ -11331,7 +11322,7 @@ fn is_host_approver(
         .hood_homes
         .get(&visit.host_household_founder_pubkey)
     {
-        let home = home_store.lock().unwrap();
+        let home = crate::store::lock_store(&home_store);
         return match home.member_role_get(requester) {
             Ok(crate::store::HouseholdMemberRole::Founder
             | crate::store::HouseholdMemberRole::SuperUser) => Ok(true),
@@ -11426,7 +11417,7 @@ fn handle_neighborhood_visit_knock(state: &ApiState, request: &Request) -> Respo
         neighborhood_reject("visit knock on the visitor's own home");
         return Response::json_error(400, "Visitor and host families must differ");
     }
-    let store = state.store.lock().unwrap();
+    let store = crate::store::lock_store(&state.store);
     let visitor_active = match hood_active_family(&store, &visitor_founder) {
         Ok(v) => v,
         Err(e) => {
@@ -11530,7 +11521,7 @@ fn visit_lookup_for_host_action(
     let Some(visit_id) = body.get("visit_id").and_then(|v| v.as_str()) else {
         return Err(Response::json_error(400, "Missing or invalid visit_id"));
     };
-    let store = state.store.lock().unwrap();
+    let store = crate::store::lock_store(&state.store);
     let visit = match store.neighborhood_guest_visit_get(visit_id) {
         Ok(Some(v)) => v,
         Ok(None) => return Err(Response::json_error(404, "No guest visit with that id")),
@@ -11564,7 +11555,7 @@ fn handle_neighborhood_visit_admit(state: &ApiState, request: &Request) -> Respo
         Err(r) => return r,
     };
     {
-        let store = state.store.lock().unwrap();
+        let store = crate::store::lock_store(&state.store);
         if let Err(r) = require_host_approver(state, &store, &visit, &requester) {
             return r;
         }
@@ -11603,7 +11594,7 @@ fn handle_neighborhood_visit_admit(state: &ApiState, request: &Request) -> Respo
     let server_admitted_at = now_epoch();
     let day_expiry = crate::store::guest_visit_day_expiry(server_admitted_at);
     let effective_expires_at = expires_at.map(|e| e.min(day_expiry)).or(Some(day_expiry));
-    let store = state.store.lock().unwrap();
+    let store = crate::store::lock_store(&state.store);
     match store.neighborhood_guest_visit_admit(
         &visit.visit_id,
         server_admitted_at,
@@ -11629,7 +11620,7 @@ fn handle_neighborhood_visit_close_as(
         Err(r) => return r,
     };
     {
-        let store = state.store.lock().unwrap();
+        let store = crate::store::lock_store(&state.store);
         if let Err(r) = require_host_approver(state, &store, &visit, &requester) {
             return r;
         }
@@ -11638,7 +11629,7 @@ fn handle_neighborhood_visit_close_as(
         .get("closed_at")
         .and_then(|v| v.as_u64())
         .unwrap_or_else(now_epoch);
-    let store = state.store.lock().unwrap();
+    let store = crate::store::lock_store(&state.store);
     match store.neighborhood_guest_visit_close(
         &visit.visit_id,
         status,
@@ -11684,7 +11675,7 @@ fn handle_neighborhood_visit_leave(state: &ApiState, request: &Request) -> Respo
         .get("closed_at")
         .and_then(|v| v.as_u64())
         .unwrap_or_else(now_epoch);
-    let store = state.store.lock().unwrap();
+    let store = crate::store::lock_store(&state.store);
     let visit = match store.neighborhood_guest_visit_get(visit_id) {
         Ok(Some(v)) => v,
         Ok(None) => return Response::json_error(404, "No guest visit with that id"),
@@ -11745,7 +11736,7 @@ fn handle_neighborhood_visits(state: &ApiState, request: &Request) -> Response {
     let host = query_pubkey(request, "host_household_founder_pubkey");
     let visitor = query_pubkey(request, "visitor_member_pubkey");
     let (rows, restricted) = {
-        let store = state.store.lock().unwrap();
+        let store = crate::store::lock_store(&state.store);
         let guest_only = match hood_guest_only(&store, &requester, now_epoch()) {
             Ok(v) => v,
             Err(e) => {
@@ -11793,7 +11784,7 @@ fn neighborhood_remove_common(
     withdrawn: bool,
     peer_node_pubkey: Option<[u8; PUBKEY_SIZE]>,
 ) -> Response {
-    let store = state.store.lock().unwrap();
+    let store = crate::store::lock_store(&state.store);
     let row = match store.neighborhood_member_get(&household_founder) {
         Ok(Some(row)) => row,
         Ok(None) => {
@@ -11929,7 +11920,7 @@ fn handle_neighborhood_remove(state: &ApiState, request: &Request) -> Response {
     // use, so a founder authorized on one path is authorized on
     // remove.
     let clan_founder = {
-        let store = state.store.lock().unwrap();
+        let store = crate::store::lock_store(&state.store);
         store.hood_neighborhood_founder_pubkey()
     };
     if clan_founder != Some(neighborhood_founder) {
@@ -12006,7 +11997,7 @@ fn handle_neighborhood_decline(state: &ApiState, request: &Request) -> Response 
         founding_reject("decline signature rejected");
         return Response::json_error(401, "Invalid decline signature");
     }
-    let store = state.store.lock().unwrap();
+    let store = crate::store::lock_store(&state.store);
     match store.neighborhood_member_get(&household_founder) {
         Ok(Some(row)) if row.status != "pending" => {
             founding_reject("decline cleanup on a non-pending admission");
@@ -12036,7 +12027,7 @@ fn require_primary_founder(
     context: &str,
 ) -> std::result::Result<[u8; PUBKEY_SIZE], Response> {
     let requester = authenticate_enrolled(state, request, context)?;
-    let store = state.store.lock().unwrap();
+    let store = crate::store::lock_store(&state.store);
     match store.member_role_get(&requester) {
         Ok(crate::store::HouseholdMemberRole::Founder) => Ok(requester),
         Ok(_) => {
@@ -12063,7 +12054,7 @@ fn require_neighborhood_founder(
 ) -> std::result::Result<[u8; PUBKEY_SIZE], Response> {
     let requester = authenticate_enrolled(state, request, context)?;
     let expected = if state.is_neighborhood {
-        let store = state.store.lock().unwrap();
+        let store = crate::store::lock_store(&state.store);
         store.hood_neighborhood_founder_pubkey()
     } else {
         // Front Door founding invite runs on the home dataset;
@@ -12158,7 +12149,7 @@ fn handle_neighborhood_invite(state: &ApiState, request: &Request) -> Response {
     invite.created_at = now;
     invite.founding_tls_cert_sha256 = state.tls_cert_sha256.clone();
     {
-        let store = state.store.lock().unwrap();
+        let store = crate::store::lock_store(&state.store);
         if store.founding_invite_get(&invite.invite_id).ok().flatten().is_some() {
             founding_reject("invite invite_id already exists");
             return Response::json_error(409, "Invite already exists");
@@ -12177,7 +12168,7 @@ fn handle_neighborhood_invite(state: &ApiState, request: &Request) -> Response {
         match founding_post_json(&url, &payload, target_pin.as_deref()) {
             Ok((200, _)) => {
                 delivered = true;
-                let store = state.store.lock().unwrap();
+                let store = crate::store::lock_store(&state.store);
                 let _ = store.founding_invite_mark_delivered(&invite.invite_id);
                 invite.transport = "direct".to_string();
                 invite.status = "delivered".to_string();
@@ -12227,7 +12218,7 @@ fn handle_frontdoor_deliver(state: &ApiState, request: &Request) -> Response {
         invite.transport = "direct".to_string();
     }
     invite.created_at = now;
-    let store = state.store.lock().unwrap();
+    let store = crate::store::lock_store(&state.store);
     match store.founding_invite_get(&invite.invite_id) {
         Ok(Some(existing)) => {
             if existing.direction == "incoming"
@@ -12282,7 +12273,7 @@ fn handle_frontdoor_redeem(state: &ApiState, request: &Request) -> Response {
         founding_reject("redeem of an expired invite");
         return Response::json_error(400, "Invite expired");
     }
-    let store = state.store.lock().unwrap();
+    let store = crate::store::lock_store(&state.store);
     let existing = store.founding_invite_get(&invite.invite_id).ok().flatten();
     if let Some(row) = &existing {
         if row.direction != "incoming" {
@@ -12357,7 +12348,7 @@ fn handle_frontdoor_inbox(state: &ApiState, request: &Request) -> Response {
         return r;
     }
     let now = now_epoch();
-    let store = state.store.lock().unwrap();
+    let store = crate::store::lock_store(&state.store);
     let rows = match store.founding_invites_list() {
         Ok(rows) => rows,
         Err(_) => return Response::json_error(500, "Store error"),
@@ -12426,7 +12417,7 @@ fn handle_frontdoor_accept(state: &ApiState, request: &Request) -> Response {
         return Response::json_error(400, "Missing or invalid accept_signature");
     };
     let invite = {
-        let store = state.store.lock().unwrap();
+        let store = crate::store::lock_store(&state.store);
         match store.founding_invite_get(&invite_id) {
             Ok(Some(row)) if row.direction == "incoming" => row,
             Ok(_) => {
@@ -12499,7 +12490,7 @@ fn handle_frontdoor_accept(state: &ApiState, request: &Request) -> Response {
         }
     };
     {
-        let store = state.store.lock().unwrap();
+        let store = crate::store::lock_store(&state.store);
         let _ = store.founding_invite_set_status(&invite_id, "accepted", Some(accepted_at));
     }
     Response::json(
@@ -12550,7 +12541,7 @@ fn handle_frontdoor_decline(state: &ApiState, request: &Request) -> Response {
         return Response::json_error(400, "Missing or invalid signature");
     };
     let invite = {
-        let store = state.store.lock().unwrap();
+        let store = crate::store::lock_store(&state.store);
         match store.founding_invite_get(&invite_id) {
             Ok(Some(row)) if row.direction == "incoming" => row,
             Ok(_) => {
@@ -12577,7 +12568,7 @@ fn handle_frontdoor_decline(state: &ApiState, request: &Request) -> Response {
         return Response::json_error(401, "Invalid decline signature");
     }
     {
-        let store = state.store.lock().unwrap();
+        let store = crate::store::lock_store(&state.store);
         let _ = store.founding_invite_set_status(&invite_id, "declined", Some(declined_at));
     }
     // Best-effort founding-box cleanup (hood pending admission
@@ -12674,7 +12665,7 @@ fn handle_frontdoor_declined(state: &ApiState, request: &Request) -> Response {
         founding_reject("declined missing signature");
         return Response::json_error(400, "Missing or invalid signature");
     };
-    let store = state.store.lock().unwrap();
+    let store = crate::store::lock_store(&state.store);
     let row = match store.founding_invite_get(&invite_id) {
         Ok(Some(row)) if row.direction == "outgoing" => row,
         Ok(_) => {
@@ -12730,7 +12721,7 @@ fn handle_sync_roster(state: &ApiState, request: &Request) -> Response {
     };
     let issued_at = crate::sync::now_unix();
     let snapshot = {
-        let store = state.store.lock().unwrap();
+        let store = crate::store::lock_store(&state.store);
         crate::sync::roster_snapshot_response_json(&store, &pubkey, &signing_key, issued_at)
     };
     match snapshot {
@@ -12750,7 +12741,7 @@ fn handle_sync_fingerprint(state: &ApiState, request: &Request) -> Response {
         return r;
     }
     let fingerprint = {
-        let store = state.store.lock().unwrap();
+        let store = crate::store::lock_store(&state.store);
         crate::sync::household_fingerprint(&store)
     };
     match fingerprint {
@@ -12776,7 +12767,7 @@ fn handle_sync_checkin(state: &ApiState, request: &Request) -> Response {
         return Response::json_error(400, "Invalid fingerprint");
     };
     let local = {
-        let store = state.store.lock().unwrap();
+        let store = crate::store::lock_store(&state.store);
         crate::sync::household_fingerprint(&store)
     };
     match local {
@@ -12820,7 +12811,7 @@ fn handle_sync_blob_fingerprint(state: &ApiState, request: &Request) -> Response
         dir: state.blob_dir.clone(),
     };
     let ids = {
-        let store = state.store.lock().unwrap();
+        let store = crate::store::lock_store(&state.store);
         crate::sync::servable_blob_ids(&store, &blobs)
     };
     match ids {
@@ -12842,7 +12833,7 @@ fn handle_sync_blob_ids(state: &ApiState, request: &Request) -> Response {
         dir: state.blob_dir.clone(),
     };
     let ids = {
-        let store = state.store.lock().unwrap();
+        let store = crate::store::lock_store(&state.store);
         crate::sync::servable_blob_ids(&store, &blobs)
     };
     match ids {
@@ -12868,7 +12859,7 @@ fn handle_sync_blob(state: &ApiState, request: &Request) -> Response {
         return Response::json_error(400, "Missing or invalid id");
     };
     let announced_size = {
-        let store = state.store.lock().unwrap();
+        let store = crate::store::lock_store(&state.store);
         match store.blob_get(&blob_id) {
             Ok(Some(row)) if !row.deleted => row.size,
             Ok(Some(_)) | Ok(None) => return Response::json_error(404, "Blob not found"),
@@ -12891,7 +12882,7 @@ fn handle_sync_status(state: &ApiState, request: &Request) -> Response {
         return r;
     }
     let (peers, own_records) = {
-        let store = state.store.lock().unwrap();
+        let store = crate::store::lock_store(&state.store);
         let own_records = match store.gossip_store_envelope_digests() {
             Ok(d) => d.len() as u64,
             Err(_) => return Response::json_error(500, "Store error"),
@@ -12936,7 +12927,7 @@ fn handle_sync_digests(state: &ApiState, request: &Request) -> Response {
         return r;
     }
     let digests = {
-        let store = state.store.lock().unwrap();
+        let store = crate::store::lock_store(&state.store);
         store.gossip_store_envelope_digests()
     };
     match digests {
@@ -12983,7 +12974,7 @@ fn handle_sync_pull(state: &ApiState, request: &Request) -> Response {
         return Response::json_error(400, "Batch too large");
     }
     let found = {
-        let store = state.store.lock().unwrap();
+        let store = crate::store::lock_store(&state.store);
         crate::sync::pull_response_json(&store, &wanted)
     };
     match found {
@@ -12999,7 +12990,7 @@ fn handle_sync_message_digests(state: &ApiState, request: &Request) -> Response 
         return r;
     }
     let digests = {
-        let store = state.store.lock().unwrap();
+        let store = crate::store::lock_store(&state.store);
         store.message_store_all_digests()
     };
     match digests {
@@ -13040,7 +13031,7 @@ fn handle_sync_message_pull(state: &ApiState, request: &Request) -> Response {
         return Response::json_error(400, "Batch too large");
     }
     let found = {
-        let store = state.store.lock().unwrap();
+        let store = crate::store::lock_store(&state.store);
         crate::sync::message_pull_response_json(&store, &wanted)
     };
     match found {
@@ -13098,7 +13089,7 @@ fn handle_chores(state: &ApiState, request: &Request) -> Response {
     if let Err(r) = authenticate_enrolled(state, request, "chores") {
         return r;
     }
-    match state.store.lock().unwrap().chores_list() {
+    match crate::store::lock_store(&state.store).chores_list() {
         Ok(rows) => {
             let chores: Vec<serde_json::Value> = rows
                 .iter()
@@ -13130,10 +13121,7 @@ fn handle_announcements(state: &ApiState, request: &Request) -> Response {
     if let Err(r) = authenticate_enrolled(state, request, "announcements") {
         return r;
     }
-    match state
-        .store
-        .lock()
-        .unwrap()
+    match crate::store::lock_store(&state.store)
         .house_announcements_list(crate::intercom::ANNOUNCEMENTS_LIST_CAP)
     {
         Ok(rows) => {
@@ -13182,7 +13170,7 @@ fn handle_event_rsvps(state: &ApiState, request: &Request) -> Response {
     for i in 0..crate::events::EVENT_ID_SIZE {
         event_id[i] = u8::from_str_radix(&event_hex[i * 2..i * 2 + 2], 16).unwrap_or(0);
     }
-    match state.store.lock().unwrap().event_rsvps_for_event(&event_id) {
+    match crate::store::lock_store(&state.store).event_rsvps_for_event(&event_id) {
         Ok(rows) => {
             let rsvps: Vec<serde_json::Value> = rows
                 .iter()
@@ -13236,7 +13224,7 @@ fn handle_photo_comments(state: &ApiState, request: &Request) -> Response {
     };
     let mut photo = [0u8; 32];
     photo.copy_from_slice(&photo_id);
-    match state.store.lock().unwrap().photo_comments_for_blob(&photo, since) {
+    match crate::store::lock_store(&state.store).photo_comments_for_blob(&photo, since) {
         Ok(rows) => {
             let comments: Vec<serde_json::Value> = rows
                 .iter()
@@ -13268,7 +13256,7 @@ fn handle_photo_posts(state: &ApiState, request: &Request) -> Response {
     if let Err(r) = authenticate_enrolled(state, request, "photo posts") {
         return r;
     }
-    match state.store.lock().unwrap().photo_wall_posts() {
+    match crate::store::lock_store(&state.store).photo_wall_posts() {
         Ok(rows) => {
             let posts: Vec<serde_json::Value> = rows
                 .iter()
@@ -13309,7 +13297,7 @@ fn handle_lobby_presence(state: &ApiState, request: &Request) -> Response {
         return Response::json_error(400, "Missing room");
     };
     let now = now_epoch();
-    match state.store.lock().unwrap().lobby_presence_for_room(&room, now) {
+    match crate::store::lock_store(&state.store).lobby_presence_for_room(&room, now) {
         Ok(rows) => {
             let members: Vec<serde_json::Value> = rows
                 .iter()
@@ -13357,20 +13345,20 @@ fn handle_lobby_signals(state: &ApiState, request: &Request) -> Response {
         // accepted 178 signals were never delivered. Signals
         // are addressed to member+device; a hood member
         // authenticated by family roster polls by member key.
-        let store = state.store.lock().unwrap();
+        let store = crate::store::lock_store(&state.store);
         match store.lobby_signals_for_member(&requester, since, now) {
             Ok(rows) => records = rows,
             Err(_) => return Response::json_error(500, "Store error"),
         }
     } else {
         let devices = {
-            let store = state.store.lock().unwrap();
+            let store = crate::store::lock_store(&state.store);
             match store.device_list(&requester) {
                 Ok(d) => d,
                 Err(_) => return Response::json_error(500, "Store error"),
             }
         };
-        let store = state.store.lock().unwrap();
+        let store = crate::store::lock_store(&state.store);
         for device in &devices {
             match store.lobby_signals_for_device(
                 &requester,
@@ -13421,7 +13409,7 @@ fn handle_game_chat(state: &ApiState, request: &Request) -> Response {
         None => 0,
     };
     let records = {
-        let store = state.store.lock().unwrap();
+        let store = crate::store::lock_store(&state.store);
         store.game_chats_for_game(&game_id, since)
     };
     match records {
@@ -13480,7 +13468,7 @@ fn handle_missed_notes(state: &ApiState, request: &Request) -> Response {
         None => 0,
     };
     let records = {
-        let store = state.store.lock().unwrap();
+        let store = crate::store::lock_store(&state.store);
         store.missed_notes_for_callee(&requester, since)
     };
     match records {
@@ -13629,7 +13617,7 @@ fn handle_call_stats(state: &ApiState, request: &Request) -> Response {
     // the caller's sole trusted device, else the oldest one.
     let now = now_epoch();
     let device = {
-        let store = state.store.lock().unwrap();
+        let store = crate::store::lock_store(&state.store);
         let named = body.get("device_pubkey").and_then(|v| v.as_str());
         let resolved: Result<[u8; PUBKEY_SIZE], Response> = (|| {
             if let Some(hex) = named {
@@ -13686,7 +13674,7 @@ fn handle_call_stats(state: &ApiState, request: &Request) -> Response {
         received_at: now,
     };
     {
-        let store = state.store.lock().unwrap();
+        let store = crate::store::lock_store(&state.store);
         if store.call_stats_insert(&record).is_err() {
             return Response::json_error(500, "Store error");
         }
@@ -13714,7 +13702,7 @@ fn resolve_push_device(
     context: &str,
 ) -> Result<[u8; PUBKEY_SIZE], Response> {
     let now = now_epoch();
-    let store = state.store.lock().unwrap();
+    let store = crate::store::lock_store(&state.store);
     if let Some(value) = body.get("device_pubkey") {
         if !value.is_null() {
             let Some(device) = value.as_str().and_then(hex_decode_32) else {
@@ -13821,7 +13809,7 @@ fn handle_push_register(state: &ApiState, request: &Request) -> Response {
         Err(r) => return r,
     };
     {
-        let store = state.store.lock().unwrap();
+        let store = crate::store::lock_store(&state.store);
         if store
             .push_token_upsert(&requester, &device, &platform, &token, &environment, now_epoch())
             .is_err()
@@ -13869,7 +13857,7 @@ fn handle_push_unregister(state: &ApiState, request: &Request) -> Response {
         Err(r) => return r,
     };
     let deleted = {
-        let store = state.store.lock().unwrap();
+        let store = crate::store::lock_store(&state.store);
         match store.push_token_delete(&device, &platform) {
             Ok(d) => d,
             Err(_) => return Response::json_error(500, "Store error"),
@@ -13913,7 +13901,7 @@ fn handle_family_parent_links_get(state: &ApiState, request: &Request) -> Respon
         return r;
     }
     let links = {
-        let store = state.store.lock().unwrap();
+        let store = crate::store::lock_store(&state.store);
         store.parent_links_list()
     };
     match links {
@@ -13943,7 +13931,7 @@ fn handle_family_parent_links_add(state: &ApiState, request: &Request) -> Respon
         Err(r) => return r,
     };
     let is_parent = {
-        let store = state.store.lock().unwrap();
+        let store = crate::store::lock_store(&state.store);
         match store.is_household_parent(&requester) {
             Ok(v) => v,
             Err(e) => {
@@ -13971,7 +13959,7 @@ fn handle_family_parent_links_add(state: &ApiState, request: &Request) -> Respon
         parent_links_reject("add", "parent and child are the same member");
         return Response::json_error(400, "Parent and child must not be the same member");
     }
-    let store = state.store.lock().unwrap();
+    let store = crate::store::lock_store(&state.store);
     match store.user_exists(&parent) {
         Ok(true) => {}
         Ok(false) => {
@@ -14033,7 +14021,7 @@ fn handle_family_parent_links_remove(state: &ApiState, request: &Request) -> Res
         Err(r) => return r,
     };
     let is_parent = {
-        let store = state.store.lock().unwrap();
+        let store = crate::store::lock_store(&state.store);
         match store.is_household_parent(&requester) {
             Ok(v) => v,
             Err(e) => {
@@ -14061,7 +14049,7 @@ fn handle_family_parent_links_remove(state: &ApiState, request: &Request) -> Res
         parent_links_reject("remove", "parent and child are the same member");
         return Response::json_error(400, "Parent and child must not be the same member");
     }
-    let store = state.store.lock().unwrap();
+    let store = crate::store::lock_store(&state.store);
     match store.user_exists(&parent) {
         Ok(true) => {}
         Ok(false) => {
@@ -14116,7 +14104,7 @@ fn handle_family_roles_get(state: &ApiState, request: &Request) -> Response {
         return r;
     }
     let roles = {
-        let store = state.store.lock().unwrap();
+        let store = crate::store::lock_store(&state.store);
         match store.member_roles_list() {
             Ok(rows) => {
                 let mut kept = Vec::new();
@@ -14251,7 +14239,7 @@ fn handle_family_roles_set(state: &ApiState, request: &Request) -> Response {
         family_roles_reject("set", "helper members cannot be fledglings");
         return Response::json_error(400, "Helper members cannot be fledglings");
     }
-    let store = state.store.lock().unwrap();
+    let store = crate::store::lock_store(&state.store);
     match store.user_exists(&target) {
         Ok(true) => {}
         Ok(false) => {
@@ -14381,7 +14369,7 @@ fn handle_family_monitoring_put(state: &ApiState, request: &Request) -> Response
         Ok(k) => k,
         Err(r) => return r,
     };
-    let store = state.store.lock().unwrap();
+    let store = crate::store::lock_store(&state.store);
     match store.member_role_get(&requester) {
         Ok(crate::store::HouseholdMemberRole::Founder) => {}
         Ok(_) => {
@@ -14407,7 +14395,7 @@ fn handle_family_monitoring_put(state: &ApiState, request: &Request) -> Response
 /// `GET /family/monitoring` — any enrolled member reads the switch.
 fn handle_family_monitoring_get(state: &ApiState, request: &Request) -> Response {
     if let Err(r) = authenticate_enrolled(state, request, "monitoring get") { return r; }
-    let store = state.store.lock().unwrap();
+    let store = crate::store::lock_store(&state.store);
     match store.monitoring_get() {
         Ok(s) => Response::json(200, monitoring_json(&s).to_string()),
         Err(_) => Response::json_error(500, "Store error"),
@@ -14465,7 +14453,7 @@ fn handle_family_remote_add_put(state: &ApiState, request: &Request) -> Response
         Ok(k) => k,
         Err(r) => return r,
     };
-    let store = state.store.lock().unwrap();
+    let store = crate::store::lock_store(&state.store);
     match store.member_role_get(&requester) {
         Ok(crate::store::HouseholdMemberRole::Founder) => {}
         Ok(_) => {
@@ -14497,7 +14485,7 @@ fn handle_family_remote_add_put(state: &ApiState, request: &Request) -> Response
 /// `GET /family/remote-add` — any enrolled member reads the switch.
 fn handle_family_remote_add_get(state: &ApiState, request: &Request) -> Response {
     if let Err(r) = authenticate_enrolled(state, request, "remote-add get") { return r; }
-    let store = state.store.lock().unwrap();
+    let store = crate::store::lock_store(&state.store);
     match store.remote_add_get() {
         Ok(s) => Response::json(200, remote_add_json(&s).to_string()),
         Err(_) => Response::json_error(500, "Store error"),
@@ -14527,7 +14515,7 @@ fn handle_remote_invite_issue(state: &ApiState, request: &Request) -> Response {
     };
     let now = now_epoch();
     let household_id = remote_household_id(state);
-    let store = state.store.lock().unwrap();
+    let store = crate::store::lock_store(&state.store);
     match store.member_role_get(&requester) {
         Ok(crate::store::HouseholdMemberRole::Founder) => {}
         Ok(_) => {
@@ -14686,7 +14674,7 @@ fn handle_remote_invite_cancel(state: &ApiState, request: &Request) -> Response 
         remote_reject("invite cancel", "body is not valid JSON");
         return Response::json_error(400, "Invalid JSON body");
     };
-    let store = state.store.lock().unwrap();
+    let store = crate::store::lock_store(&state.store);
     match store.member_role_get(&requester) {
         Ok(crate::store::HouseholdMemberRole::Founder) => {}
         Ok(_) => {
@@ -14793,7 +14781,7 @@ fn handle_remote_redeem(state: &ApiState, request: &Request) -> Response {
     }
     // Compute before locking the store: the helper locks it itself.
     let household_id = remote_household_id(state);
-    let store = state.store.lock().unwrap();
+    let store = crate::store::lock_store(&state.store);
     match store.remote_add_enabled() {
         Ok(true) => {}
         Ok(false) => {
@@ -14965,7 +14953,7 @@ fn handle_remote_invite_get(state: &ApiState, request: &Request) -> Response {
         Err(r) => return r,
     };
     let now = now_epoch();
-    let store = state.store.lock().unwrap();
+    let store = crate::store::lock_store(&state.store);
     match store.member_is_admin(&requester) {
         Ok(true) => {}
         Ok(false) => {
@@ -15006,7 +14994,7 @@ fn handle_remote_invite_get(state: &ApiState, request: &Request) -> Response {
 /// Effective neighborhood organizer: stored config, else the
 /// neighborhood founder (the founding organizer by default).
 fn neighborhood_organizer_effective(state: &ApiState, neighborhood_founder: &[u8; PUBKEY_SIZE]) -> [u8; PUBKEY_SIZE] {
-    let store = state.store.lock().unwrap();
+    let store = crate::store::lock_store(&state.store);
     store.neighborhood_organizer_get().ok().flatten().unwrap_or(*neighborhood_founder)
 }
 
@@ -15016,12 +15004,12 @@ fn handle_neighborhood_organizer_get(state: &ApiState, request: &Request) -> Res
     // founder (single Store resolver) on a hood dataset, the primary
     // household founder on the home dataset.
     let founder = if state.is_neighborhood {
-        let store = state.store.lock().unwrap();
+        let store = crate::store::lock_store(&state.store);
         store.hood_neighborhood_founder_pubkey()
     } else {
         dataset_founder_pubkey(state).and_then(|h| hex_decode_32(&h))
     };
-    let store = state.store.lock().unwrap();
+    let store = crate::store::lock_store(&state.store);
     let stored = store.neighborhood_organizer_get().ok().flatten();
     let effective = stored.or(founder);
     Response::json(200, json!({
@@ -15037,7 +15025,7 @@ fn handle_neighborhood_organizer_put(state: &ApiState, request: &Request) -> Res
         Ok(k) => k,
         Err(r) => return r,
     };
-    let store = state.store.lock().unwrap();
+    let store = crate::store::lock_store(&state.store);
     let is_founder = if state.is_neighborhood {
         match store.hood_member_role(&requester) {
             Ok(role) => role == Some(crate::store::HouseholdMemberRole::Founder),
@@ -15144,7 +15132,7 @@ fn handle_family_box_capabilities_get(state: &ApiState, request: &Request) -> Re
         return r;
     }
     let caps = {
-        let store = state.store.lock().unwrap();
+        let store = crate::store::lock_store(&state.store);
         store.household_box_capabilities()
     };
     match caps {
@@ -15166,7 +15154,7 @@ fn handle_family_box_capabilities_put(state: &ApiState, request: &Request) -> Re
         Err(r) => return r,
     };
     {
-        let store = state.store.lock().unwrap();
+        let store = crate::store::lock_store(&state.store);
         match store.member_role_get(&requester) {
             Ok(crate::store::HouseholdMemberRole::Founder) => {}
             Ok(role) => {
@@ -15199,14 +15187,14 @@ fn handle_family_box_capabilities_put(state: &ApiState, request: &Request) -> Re
     };
     let now = now_epoch();
     let result = {
-        let store = state.store.lock().unwrap();
+        let store = crate::store::lock_store(&state.store);
         store.household_set_box_capabilities(&caps, &requester, now)
     };
     match result {
         Ok(()) => {
             // Reply with the stored map so preserved reader pubkeys show.
             let stored = {
-                let store = state.store.lock().unwrap();
+                let store = crate::store::lock_store(&state.store);
                 store.household_box_capabilities().unwrap_or(caps)
             };
             Response::json(200, box_capabilities_json(&stored).to_string())
@@ -15251,7 +15239,7 @@ fn handle_family_remove(state: &ApiState, request: &Request) -> Response {
     // Groups the target belongs to, for session rotation after
     // their membership is dropped by the store write.
     let affected_groups: Vec<Vec<u8>> = {
-        let store = state.store.lock().unwrap();
+        let store = crate::store::lock_store(&state.store);
         match store.groups_for_member(&target) {
             Ok(gs) => gs.iter().map(|g| g.group_id.clone()).collect(),
             Err(e) => {
@@ -15262,7 +15250,7 @@ fn handle_family_remove(state: &ApiState, request: &Request) -> Response {
     };
     let now = now_epoch();
     let removal = {
-        let store = state.store.lock().unwrap();
+        let store = crate::store::lock_store(&state.store);
         match store.member_is_registered(&target) {
             Ok(true) => {}
             Ok(false) => {
@@ -15331,7 +15319,7 @@ fn handle_family_remove(state: &ApiState, request: &Request) -> Response {
     // group's sessions keeps the removed member's devices out
     // of every later distribution.
     {
-        let store = state.store.lock().unwrap();
+        let store = crate::store::lock_store(&state.store);
         for group_id in &affected_groups {
             trigger_group_rotation(&store, group_id, now);
         }
@@ -15373,7 +15361,7 @@ fn handle_family_visibility_put(state: &ApiState, request: &Request) -> Response
         Ok(k) => k,
         Err(r) => return r,
     };
-    match state.store.lock().unwrap().member_is_admin(&requester) {
+    match crate::store::lock_store(&state.store).member_is_admin(&requester) {
         Ok(true) => {}
         Ok(false) => {
             family_visibility_reject("put", "requester is not an admin");
@@ -15406,7 +15394,7 @@ fn handle_family_visibility_put(state: &ApiState, request: &Request) -> Response
             }
         },
     };
-    let store = state.store.lock().unwrap();
+    let store = crate::store::lock_store(&state.store);
     if level != crate::store::VisibilityLevel::None || monitored_arg == Some(true) {
         match store.monitoring_enabled() {
             Ok(true) => {}
@@ -15491,7 +15479,7 @@ fn handle_family_visibility_get(state: &ApiState, request: &Request) -> Response
         Ok(k) => k,
         Err(r) => return r,
     };
-    let store = state.store.lock().unwrap();
+    let store = crate::store::lock_store(&state.store);
     let is_admin = match store.member_is_admin(&requester) {
         Ok(v) => v,
         Err(e) => {
@@ -15585,7 +15573,7 @@ fn monitoring_authorize(
 ) -> Result<([u8; PUBKEY_SIZE], crate::store::VisibilityLevel), Response> {
     use crate::store::{HouseholdMemberRole, VisibilityLevel};
     let requester = authenticate_enrolled(state, request, "monitoring")?;
-    let store = state.store.lock().unwrap();
+    let store = crate::store::lock_store(&state.store);
     match store.member_is_admin(&requester) {
         Ok(true) => {}
         Ok(false) => {
@@ -15718,7 +15706,7 @@ fn handle_monitoring_conversations(state: &ApiState, request: &Request) -> Respo
         Ok(v) => v,
         Err(r) => return r,
     };
-    let store = state.store.lock().unwrap();
+    let store = crate::store::lock_store(&state.store);
     let conversations = match store.monitoring_conversations(&target) {
         Ok(v) => v,
         Err(_) => return Response::json_error(500, "Store error"),
@@ -15771,7 +15759,7 @@ fn handle_monitoring_thread(state: &ApiState, request: &Request) -> Response {
         },
     };
     let limit = query_limit(request, 100);
-    let store = state.store.lock().unwrap();
+    let store = crate::store::lock_store(&state.store);
     match store.monitoring_child_in_conversation(&target, &group_id) {
         Ok(true) => {}
         Ok(false) => {
@@ -15805,7 +15793,7 @@ fn handle_monitoring_messages(state: &ApiState, request: &Request) -> Response {
         Err(r) => return r,
     };
     let limit = query_limit(request, 100);
-    let store = state.store.lock().unwrap();
+    let store = crate::store::lock_store(&state.store);
     let records = match store.monitoring_recent_messages(&target, limit) {
         Ok(v) => v,
         Err(_) => return Response::json_error(500, "Store error"),
@@ -15827,7 +15815,7 @@ fn handle_monitoring_flags(state: &ApiState, request: &Request) -> Response {
         Ok(v) => v,
         Err(r) => return r,
     };
-    let store = state.store.lock().unwrap();
+    let store = crate::store::lock_store(&state.store);
     let flags = match store.monitoring_flags_for_child(&target) {
         Ok(v) => v,
         Err(_) => return Response::json_error(500, "Store error"),
@@ -15872,7 +15860,7 @@ fn handle_household_config_get(state: &ApiState, request: &Request) -> Response 
         return r;
     }
     let (apps, name) = {
-        let store = state.store.lock().unwrap();
+        let store = crate::store::lock_store(&state.store);
         (store.household_enabled_apps(), store.household_name())
     };
     match (apps, name) {
@@ -15898,7 +15886,7 @@ fn handle_household_config_set(state: &ApiState, request: &Request) -> Response 
         Err(r) => return r,
     };
     let is_parent = {
-        let store = state.store.lock().unwrap();
+        let store = crate::store::lock_store(&state.store);
         match store.is_household_parent(&requester) {
             Ok(v) => v,
             Err(e) => {
@@ -15948,7 +15936,7 @@ fn handle_household_config_set(state: &ApiState, request: &Request) -> Response 
         // Name-only update: store the name, echo both values.
         let now = now_epoch();
         let result = {
-            let store = state.store.lock().unwrap();
+            let store = crate::store::lock_store(&state.store);
             match new_name.as_deref() {
                 Some(name) => store.household_set_name(name, &requester, now).and_then(|()| {
                     Ok((store.household_enabled_apps()?, store.household_name()?))
@@ -15991,7 +15979,7 @@ fn handle_household_config_set(state: &ApiState, request: &Request) -> Response 
     }
     let now = now_epoch();
     let result = {
-        let store = state.store.lock().unwrap();
+        let store = crate::store::lock_store(&state.store);
         store.household_set_enabled_apps(&apps, &requester, now).and_then(|()| {
             if let Some(name) = new_name.as_deref() {
                 store.household_set_name(name, &requester, now)?;
@@ -16096,7 +16084,7 @@ fn submit_event_envelope(
         return Err(Response::json_error(400, &e.to_string()));
     }
     let event = {
-        let store = state.store.lock().unwrap();
+        let store = crate::store::lock_store(&state.store);
         match crate::events::verify_event_envelope(&store, envelope, now_epoch()) {
             Ok(event) => event,
             Err(e) => {
@@ -16128,7 +16116,7 @@ fn submit_event_envelope(
         validation::gossip_validation_expiration(envelope, &state.validation_config),
     );
     let duplicate = {
-        let store = state.store.lock().unwrap();
+        let store = crate::store::lock_store(&state.store);
         match store.gossip_store_has_seen(&digest) {
             Ok(true) => true,
             Ok(false) => {
@@ -16159,7 +16147,7 @@ fn submit_event_envelope(
 
 fn event_submit_response(state: &ApiState, event: &CalendarEvent, duplicate: bool) -> Response {
     let record = {
-        let store = state.store.lock().unwrap();
+        let store = crate::store::lock_store(&state.store);
         store.event_get(&event.event_id)
     };
     let status = if duplicate { "duplicate" } else { "accepted" };
@@ -16299,7 +16287,7 @@ fn handle_get_event(state: &ApiState, request: &Request, event_id_hex: &str) -> 
         Err(r) => return r,
     };
     let record = {
-        let store = state.store.lock().unwrap();
+        let store = crate::store::lock_store(&state.store);
         store.event_get(&event_id)
     };
     match record {
@@ -16346,7 +16334,7 @@ fn handle_list_events(state: &ApiState, request: &Request) -> Response {
         Some("1") | Some("true")
     );
     let records = {
-        let store = state.store.lock().unwrap();
+        let store = crate::store::lock_store(&state.store);
         store.events_list_range(from, to, include_deleted)
     };
     match records {
@@ -16409,7 +16397,7 @@ fn handle_list_reactions(state: &ApiState, request: &Request) -> Response {
         Some("1") | Some("true")
     );
     let records = {
-        let store = state.store.lock().unwrap();
+        let store = crate::store::lock_store(&state.store);
         store.reactions_for_context(&context, include_removed)
     };
     match records {
@@ -16465,7 +16453,7 @@ fn handle_list_locations(state: &ApiState, request: &Request) -> Response {
         Err(r) => return r,
     };
     let records = {
-        let store = state.store.lock().unwrap();
+        let store = crate::store::lock_store(&state.store);
         match store.locations_list() {
             Ok(records) => {
                 let mut kept = Vec::new();
@@ -16568,7 +16556,7 @@ fn handle_content_recent(state: &ApiState, request: &Request) -> Response {
     };
     let limit = query_limit(request, 100);
     {
-        let store = state.store.lock().unwrap();
+        let store = crate::store::lock_store(&state.store);
         let allowed = if for_key == requester {
             true
         } else {
@@ -16617,7 +16605,7 @@ fn handle_content_recent(state: &ApiState, request: &Request) -> Response {
         }
     }
     let stored = {
-        let store = state.store.lock().unwrap();
+        let store = crate::store::lock_store(&state.store);
         // Signed household records (events, reactions,
         // locations, watch/TV/game/call-note records) carry
         // no per-recipient keywraps: every enrolled member
@@ -16699,7 +16687,7 @@ fn handle_group_share_recipients(
         None => [0u8; PUBKEY_SIZE],
     };
     let now = now_epoch();
-    let store = state.store.lock().unwrap();
+    let store = crate::store::lock_store(&state.store);
     match store.group_get(&group_id) {
         Ok(Some(_)) => {}
         Ok(None) => {
@@ -17527,6 +17515,31 @@ mod tests {
         let v: serde_json::Value = serde_json::from_slice(&resp.body).unwrap();
         assert_eq!(v["status"], "success");
         assert_eq!(v["pubkey"], hex_encode(&pubkey));
+    }
+
+    #[test]
+    fn signed_requests_still_served_after_a_panic_poisoned_the_store() {
+        // A handler that panics while holding the store lock poisons
+        // it. Before lock_store, every later request on the dataset
+        // panicked at its `.lock().unwrap()` until restart.
+        let (state, pubkey, signing) = test_state();
+        let held = state.store.clone();
+        let crashed = std::thread::spawn(move || {
+            let _guard = held.lock().unwrap();
+            panic!("simulated handler panic while holding the store lock");
+        })
+        .join();
+        assert!(crashed.is_err());
+        assert!(state.store.is_poisoned());
+
+        let now = now_epoch();
+        let query = format!("user={}", hex_encode(&pubkey));
+        let req = signed_request(&signing, &pubkey, "GET", "/messages/recent", &query, now);
+        let resp = handle_request(&state, &req);
+        assert_eq!(resp.status, 200, "auth + handler served after recovery");
+        let req = signed_request(&signing, &pubkey, "POST", "/auth/login", "", now);
+        assert_eq!(handle_request(&state, &req).status, 200);
+        assert!(!state.store.is_poisoned(), "recovery cleared the poison");
     }
 
     #[test]

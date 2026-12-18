@@ -487,7 +487,7 @@ fn handle_location_update(
     };
     let digest: [u8; GOSSIP_SEEN_DIGEST_SIZE] =
         store::location_store_compute_digest_envelope(envelope);
-    let mut store = store.lock().unwrap();
+    let mut store = crate::store::lock_store(&store);
     if store.location_store_has_seen(&digest)? {
         return Ok(()); // Duplicate: not an error, as in C.
     }
@@ -854,7 +854,7 @@ impl PeerSink for GossipPeerSink {
         shared_add_peer(&self.shared, &peer.hostname, peer.port)
             .map_err(|e| DiscoveryError::Sink(e.to_string()))?;
         if let Some(store) = &self.store {
-            let store = store.lock().unwrap();
+            let store = crate::store::lock_store(&store);
             store
                 .gossip_peers_add_or_update(&peer.hostname, peer.port, 0, None)
                 .map_err(|e| DiscoveryError::Sink(e.to_string()))?;
@@ -1025,7 +1025,7 @@ impl IngestPipeline {
         let Ok(key) = <[u8; 32]>::try_from(sender_pubkey) else {
             return Err(Error::Unauthorized);
         };
-        let store = self.store.lock().unwrap();
+        let store = crate::store::lock_store(&self.store);
         match store.gossip_ingest_sender_is_authorized(&key)? {
             true => Ok(()),
             false => Err(Error::Unauthorized),
@@ -1093,7 +1093,7 @@ impl IngestPipeline {
         // trusted. A share that fails is rejected here — the
         // outer wrapper logs the reason — and never stored.
         if header.content_type == CONTENT_GROUP_KEY_SHARE {
-            let store = self.store.lock().unwrap();
+            let store = crate::store::lock_store(&self.store);
             crate::sessions::verify_share_envelope(&store, envelope, now_epoch())
                 .map_err(|e| Error::Validation(format!("group key share rejected: {e}")))?;
         }
@@ -1110,7 +1110,7 @@ impl IngestPipeline {
         // *nodes* may relay them; cross-box event sync rides
         // the Phase E linking work, as share sync does.)
         if header.content_type == crate::events::CONTENT_CALENDAR_EVENT {
-            let store = self.store.lock().unwrap();
+            let store = crate::store::lock_store(&self.store);
             crate::events::verify_event_envelope(&store, envelope, now_epoch())
                 .map_err(|e| Error::Validation(format!("calendar event rejected: {e}")))?;
         }
@@ -1120,7 +1120,7 @@ impl IngestPipeline {
         // enrolled/trusted, and the per-(target, member)
         // version rule.
         if header.content_type == crate::reactions::CONTENT_MESSAGE_REACTION {
-            let store = self.store.lock().unwrap();
+            let store = crate::store::lock_store(&self.store);
             crate::reactions::verify_reaction_envelope(&store, envelope, now_epoch())
                 .map_err(|e| Error::Validation(format!("message reaction rejected: {e}")))?;
         }
@@ -1131,7 +1131,7 @@ impl IngestPipeline {
         // publish their own location), and the per-member
         // version rule.
         if header.content_type == crate::locations::CONTENT_MEMBER_LOCATION {
-            let store = self.store.lock().unwrap();
+            let store = crate::store::lock_store(&self.store);
             crate::locations::verify_location_envelope(&store, envelope, now_epoch())
                 .map_err(|e| Error::Validation(format!("member location rejected: {e}")))?;
         }
@@ -1142,115 +1142,115 @@ impl IngestPipeline {
         // the per-blob version rule. (The blob bytes never
         // travel by gossip; only this announcement does.)
         if header.content_type == crate::blobs::CONTENT_BLOB_ANNOUNCEMENT {
-            let store = self.store.lock().unwrap();
+            let store = crate::store::lock_store(&self.store);
             crate::blobs::verify_blob_envelope(&store, envelope, now_epoch())
                 .map_err(|e| Error::Validation(format!("blob announcement rejected: {e}")))?;
         }
 
         if header.content_type == crate::watch::CONTENT_WATCH_LIBRARY_ITEM {
-            let store = self.store.lock().unwrap();
+            let store = crate::store::lock_store(&self.store);
             crate::watch::verify_watch_item_envelope(&store, envelope, now_epoch())
                 .map_err(|e| Error::Validation(format!("watch item rejected: {e}")))?;
         }
 
         if header.content_type == crate::watch::CONTENT_WATCH_PROGRESS {
-            let store = self.store.lock().unwrap();
+            let store = crate::store::lock_store(&self.store);
             crate::watch::verify_watch_progress_envelope(&store, envelope, now_epoch())
                 .map_err(|e| Error::Validation(format!("watch progress rejected: {e}")))?;
         }
 
         if header.content_type == crate::calls::CONTENT_CALL_SIGNAL {
-            let store = self.store.lock().unwrap();
+            let store = crate::store::lock_store(&self.store);
             crate::calls::verify_call_signal_envelope(&store, envelope, now_epoch())
                 .map_err(|e| Error::Validation(format!("call signal rejected: {e}")))?;
         }
 
         if header.content_type == crate::tv::CONTENT_TV_STATE {
-            let store = self.store.lock().unwrap();
+            let store = crate::store::lock_store(&self.store);
             crate::tv::verify_tv_state_envelope(&store, envelope, now_epoch())
                 .map_err(|e| Error::Validation(format!("tv state rejected: {e}")))?;
         }
 
         if header.content_type == crate::tv::CONTENT_COUCH_SEAT {
-            let store = self.store.lock().unwrap();
+            let store = crate::store::lock_store(&self.store);
             crate::tv::verify_couch_seat_envelope(&store, envelope, now_epoch())
                 .map_err(|e| Error::Validation(format!("couch seat rejected: {e}")))?;
         }
 
         if header.content_type == crate::tv::CONTENT_COUCH_CHAT {
-            let store = self.store.lock().unwrap();
+            let store = crate::store::lock_store(&self.store);
             crate::tv::verify_couch_chat_envelope(&store, envelope, now_epoch())
                 .map_err(|e| Error::Validation(format!("couch chat rejected: {e}")))?;
         }
 
         if header.content_type == crate::missed::CONTENT_MISSED_CALL_NOTE {
-            let store = self.store.lock().unwrap();
+            let store = crate::store::lock_store(&self.store);
             crate::missed::verify_missed_note_envelope(&store, envelope, now_epoch())
                 .map_err(|e| Error::Validation(format!("missed-call note rejected: {e}")))?;
         }
 
         if header.content_type == crate::groupcalls::CONTENT_GROUP_CALL_NOTE {
-            let store = self.store.lock().unwrap();
+            let store = crate::store::lock_store(&self.store);
             crate::groupcalls::verify_group_call_note_envelope(&store, envelope, now_epoch())
                 .map_err(|e| Error::Validation(format!("group call note rejected: {e}")))?;
         }
 
         if header.content_type == crate::games::CONTENT_GAME_RECORD {
-            let store = self.store.lock().unwrap();
+            let store = crate::store::lock_store(&self.store);
             crate::games::verify_game_record_envelope(&store, envelope, now_epoch())
                 .map_err(|e| Error::Validation(format!("game record rejected: {e}")))?;
         }
 
         if header.content_type == crate::games::CONTENT_GAME_CHAT {
-            let store = self.store.lock().unwrap();
+            let store = crate::store::lock_store(&self.store);
             crate::games::verify_game_chat_envelope(&store, envelope, now_epoch())
                 .map_err(|e| Error::Validation(format!("game chat rejected: {e}")))?;
         }
 
         if header.content_type == crate::photocomments::CONTENT_PHOTO_COMMENT {
-            let store = self.store.lock().unwrap();
+            let store = crate::store::lock_store(&self.store);
             crate::photocomments::verify_photo_comment_envelope(&store, envelope, now_epoch())
                 .map_err(|e| Error::Validation(format!("photo comment rejected: {e}")))?;
         }
 
         if header.content_type == crate::photoposts::CONTENT_PHOTO_POST {
-            let store = self.store.lock().unwrap();
+            let store = crate::store::lock_store(&self.store);
             crate::photoposts::verify_photo_post_envelope(&store, envelope, now_epoch())
                 .map_err(|e| Error::Validation(format!("photo post rejected: {e}")))?;
         }
 
         if header.content_type == crate::lobby::CONTENT_LOBBY_PRESENCE {
-            let store = self.store.lock().unwrap();
+            let store = crate::store::lock_store(&self.store);
             crate::lobby::verify_lobby_presence_envelope(&store, envelope, now_epoch())
                 .map_err(|e| Error::Validation(format!("lobby presence rejected: {e}")))?;
         }
 
         if header.content_type == crate::lobby::CONTENT_LOBBY_SIGNAL {
-            let store = self.store.lock().unwrap();
+            let store = crate::store::lock_store(&self.store);
             crate::lobby::verify_lobby_signal_envelope(&store, envelope, now_epoch())
                 .map_err(|e| Error::Validation(format!("lobby signal rejected: {e}")))?;
         }
 
         if header.content_type == crate::intercom::CONTENT_HOUSE_ANNOUNCEMENT {
-            let store = self.store.lock().unwrap();
+            let store = crate::store::lock_store(&self.store);
             crate::intercom::verify_house_announcement_envelope(&store, envelope, now_epoch())
                 .map_err(|e| Error::Validation(format!("house announcement rejected: {e}")))?;
         }
 
         if header.content_type == crate::rsvp::CONTENT_EVENT_RSVP {
-            let store = self.store.lock().unwrap();
+            let store = crate::store::lock_store(&self.store);
             crate::rsvp::verify_event_rsvp_envelope(&store, envelope, now_epoch())
                 .map_err(|e| Error::Validation(format!("event rsvp rejected: {e}")))?;
         }
 
         if header.content_type == crate::chores::CONTENT_CHORE_DEFINITION {
-            let store = self.store.lock().unwrap();
+            let store = crate::store::lock_store(&self.store);
             crate::chores::verify_chore_definition_envelope(&store, envelope, now_epoch())
                 .map_err(|e| Error::Validation(format!("chore definition rejected: {e}")))?;
         }
 
         if header.content_type == crate::chores::CONTENT_CHORE_UPDATE {
-            let store = self.store.lock().unwrap();
+            let store = crate::store::lock_store(&self.store);
             crate::chores::verify_chore_update_envelope(&store, envelope, now_epoch())
                 .map_err(|e| Error::Validation(format!("chore update rejected: {e}")))?;
         }
@@ -1269,7 +1269,7 @@ impl IngestPipeline {
         let digest = store::location_store_compute_digest_envelope(envelope);
         let expires_at = validation::gossip_validation_expiration(envelope, &self.config);
         {
-            let store = self.store.lock().unwrap();
+            let store = crate::store::lock_store(&self.store);
             if store.gossip_store_has_seen(&digest)? {
                 eprintln!(
                     "gossip ingest: dropped duplicate envelope from {} sender={} (already seen)",
@@ -1297,7 +1297,7 @@ impl IngestPipeline {
         // path does the same after storage) and run the C
         // content dispatcher; failures are logged, never silent.
         let was_folded = {
-            let store = self.store.lock().unwrap();
+            let store = crate::store::lock_store(&self.store);
             match store.gossip_ingest_fold_projections_reporting(header.content_type) {
                 Ok(folded) => folded,
                 Err(e) => {
@@ -1384,7 +1384,7 @@ impl IngestPipeline {
         let digest = store::message_store_compute_digest(message);
         let expires_at = validation::message_validation_get_expiration(message);
         {
-            let mut store = self.store.lock().unwrap();
+            let mut store = crate::store::lock_store(&self.store);
             if store.message_store_has_seen(&digest)? {
                 eprintln!(
                     "gossip ingest: dropped duplicate message from {} sender={} (already seen)",
@@ -1403,7 +1403,7 @@ impl IngestPipeline {
         // mints. Scan failures are logged (ids only, never
         // content) and never fail ingest.
         if let Some(scanner) = self.scanner_snapshot() {
-            let store = self.store.lock().unwrap();
+            let store = crate::store::lock_store(&self.store);
             match scanner.scan_message(&store, message, now_epoch()) {
                 Ok(created) => {
                     for (_, flag_envelope) in &created {
@@ -1453,7 +1453,7 @@ impl IngestPipeline {
         }
         let hostname = source.ip().to_string();
         if shared_add_peer(&self.shared, &hostname, GOSSIP_PORT).is_ok() {
-            let store = self.store.lock().unwrap();
+            let store = crate::store::lock_store(&self.store);
             let _ = store.gossip_peers_add_or_update(&hostname, GOSSIP_PORT, 0, None);
         }
     }
@@ -1494,7 +1494,7 @@ impl IngestPipeline {
         let gossip_port = u16::try_from(node_reg.node_port).unwrap_or(GOSSIP_PORT);
         let api_port = u16::try_from(node_reg.api_port).unwrap_or(0);
         if shared_add_peer(&self.shared, hostname, gossip_port).is_ok() {
-            let store = self.store.lock().unwrap();
+            let store = crate::store::lock_store(&self.store);
             let _ = store.gossip_peers_add_or_update(hostname, gossip_port, api_port, None);
         }
     }

@@ -254,17 +254,9 @@ fn hex_decode(hex: &str) -> Option<Vec<u8>> {
     Some(out)
 }
 
-/// Poison-tolerant store lock for sync paths: one panic while the
-/// lock is held must not wedge every later sync round.
-pub fn lock_store(store: &Mutex<Store>) -> std::sync::MutexGuard<'_, Store> {
-    match store.lock() {
-        Ok(guard) => guard,
-        Err(poisoned) => {
-            eprintln!("sync: store lock poisoned by an earlier panic; recovering");
-            poisoned.into_inner()
-        }
-    }
-}
+/// Poison-tolerant store lock for sync paths: the shared
+/// [`crate::store::lock_store`].
+pub use crate::store::lock_store;
 
 fn hex_decode_32(hex: &str) -> Option<[u8; 32]> {
     let bytes = hex_decode(hex)?;

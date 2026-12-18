@@ -1442,7 +1442,7 @@ pub fn run() -> i32 {
         );
     }
     let primary_founder_id: Option<String> = {
-        let s = store.lock().unwrap();
+        let s = crate::store::lock_store(&store);
         founder_pubkey_hex(&s)
     };
     let mut extra_datasets: Vec<ExtraDataset> = Vec::new();
@@ -1472,7 +1472,7 @@ pub fn run() -> i32 {
             }
         };
         let founder_id = {
-            let s = extra_store.lock().unwrap();
+            let s = crate::store::lock_store(&extra_store);
             let is_neighborhood = config
                 .neighborhood_datasets
                 .iter()
@@ -1578,7 +1578,7 @@ pub fn run() -> i32 {
     // means no dataset founded yet. The posture is always logged
     // plainly, never silent.
     let dataset_id: Option<String> = {
-        let s = store.lock().unwrap();
+        let s = crate::store::lock_store(&store);
         founder_pubkey_hex(&s)
     };
     let (posture, posture_reason) = api::dataset_posture(
@@ -1683,7 +1683,7 @@ pub fn run() -> i32 {
         if let (Ok(node_pubkey), Some(reader_pk)) =
             (keystore::keystore_get_public_key(), reader_pubkey)
         {
-            let s = store.lock().unwrap();
+            let s = crate::store::lock_store(&store);
             if let Err(e) = s.household_record_own_reader_pubkey(
                 &node_pubkey,
                 &reader_pk,
@@ -1791,7 +1791,7 @@ pub fn run() -> i32 {
         let mut peers: Vec<String> = Vec::new();
         if config.discovery_mode.eq_ignore_ascii_case("static") {
             let db_peers = {
-                let s = store.lock().unwrap();
+                let s = crate::store::lock_store(&store);
                 s.gossip_peers_fetch_all()
             };
             if let Ok(db_peers) = db_peers {
@@ -1834,7 +1834,7 @@ pub fn run() -> i32 {
     // `bootstrap_known_peers`).
     {
         let db_peers = {
-            let s = store.lock().unwrap();
+            let s = crate::store::lock_store(&store);
             s.gossip_peers_fetch_all()
         };
         if let Ok(db_peers) = db_peers {
@@ -1875,7 +1875,7 @@ pub fn run() -> i32 {
                 if waited >= 60 {
                     waited = 0;
                     {
-                        let s = cleanup_store.lock().unwrap();
+                        let s = crate::store::lock_store(&cleanup_store);
                         let _ = s.gossip_store_cleanup(now_epoch());
                     }
                     // S0: store-mutex hold histogram, one structured
@@ -2037,7 +2037,7 @@ pub fn run() -> i32 {
     service.lock().unwrap().stop();
     keystore::keystore_cleanup();
     {
-        let s = store.lock().unwrap();
+        let s = crate::store::lock_store(&store);
         let _ = s.gossip_store_cleanup(now_epoch());
     }
     println!("Shutdown complete. Goodbye!");
