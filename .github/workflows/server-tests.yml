@@ -39,7 +39,14 @@ jobs:
       - name: Build
         run: cargo build --release --locked
 
-      # Same command as local verification. The two #[ignore] tests are
-      # live proofs against a running node and stay skipped here.
+      # The two #[ignore] tests are live proofs against a running node and
+      # stay skipped here. onnx_classifier_fixtures runs in its own process:
+      # the ONNX runtime allows one environment per process, and the
+      # scanner scenario tests build one too (via BoxScanner::new), so in a
+      # shared test process whichever builds second fails. The box itself
+      # builds it once, at startup.
       - name: Test
-        run: cargo test --release --locked
+        run: cargo test --release --locked -- --skip scanner::tests::onnx_classifier_fixtures
+
+      - name: Test (ONNX classifier, own process)
+        run: cargo test --release --locked --lib scanner::tests::onnx_classifier_fixtures -- --exact
