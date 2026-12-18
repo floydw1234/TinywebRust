@@ -889,8 +889,6 @@ pub enum Route {
     EnrollRemoteRedeem,
     /// `GET|PUT /family/remote-add` — founder-only remote-add switch.
     FamilyRemoteAdd,
-    /// `GET|PUT /neighborhood/organizer` — designated organizer key.
-    NeighborhoodOrganizer,
     /// `GET|POST|DELETE /members/backup-key` — per-member backup key (Brief BK1).
     MembersBackupKey,
     /// `POST /setup/founder` (first-run setup)
@@ -1100,7 +1098,6 @@ pub fn route(path: &str) -> Route {
         "/enroll/remote-invite/cancel" => Route::EnrollRemoteInviteCancel,
         "/enroll/remote-redeem" => Route::EnrollRemoteRedeem,
         "/family/remote-add" => Route::FamilyRemoteAdd,
-        "/neighborhood/organizer" => Route::NeighborhoodOrganizer,
         "/members/backup-key" => Route::MembersBackupKey,
         "/setup/founder" => Route::SetupFounder,
         "/setup/status" => Route::SetupStatus,
@@ -1274,7 +1271,6 @@ fn allowed_methods_for(path: &str) -> &'static str {
         "/enroll/remote-invite" => "GET, POST, OPTIONS",
         "/enroll/remote-invite/cancel" => "POST, OPTIONS",
         "/enroll/remote-redeem" => "POST, OPTIONS",
-        "/neighborhood/organizer" => "GET, PUT, OPTIONS",
         "/family/box-capabilities" => "GET, PUT, OPTIONS",
         "/family/remove" => "POST, OPTIONS",
         "/watch/items" | "/watch/progress" => "GET, OPTIONS",
@@ -4316,11 +4312,6 @@ pub fn handle_request(state: &ApiState, request: &Request) -> Response {
         Route::FamilyRemoteAdd => match request.method.as_str() {
             "GET" => handle_family_remote_add_get(state, request),
             "PUT" => handle_family_remote_add_put(state, request),
-            _ => Response::json_error(405, "Method Not Allowed"),
-        },
-        Route::NeighborhoodOrganizer => match request.method.as_str() {
-            "GET" => handle_neighborhood_organizer_get(state, request),
-            "PUT" => handle_neighborhood_organizer_put(state, request),
             _ => Response::json_error(405, "Method Not Allowed"),
         },
         Route::MembersBackupKey => match request.method.as_str() {
@@ -10855,9 +10846,7 @@ fn handle_neighborhood_members(state: &ApiState, request: &Request) -> Response 
         Ok(rows) => {
             let members: Vec<serde_json::Value> = rows.iter().map(neighborhood_member_json).collect();
             let count = members.len();
-            let organizer = store.neighborhood_organizer_get().ok().flatten()
-                .or_else(|| rows.first().map(|r| r.neighborhood_founder_pubkey));
-            Response::json(200, json!({ "members": members, "count": count, "organizer_pubkey": organizer.map(|k| hex_encode(&k)) }).to_string())
+            Response::json(200, json!({ "members": members, "count": count }).to_string())
         }
         Err(e) => {
             neighborhood_reject(&format!("store error listing members: {e}"));
@@ -10900,20 +10889,12 @@ fn handle_neighborhood_admit(state: &ApiState, request: &Request) -> Response {
         neighborhood_reject("admit missing admit_signature");
         return Response::json_error(400, "Missing or invalid admit_signature");
     };
-    let remote_pairing = body.get("remote").and_then(|v| v.as_bool()).unwrap_or(false);
-    let organizer_arg = match body.get("organizer_pubkey") {
-        None | Some(serde_json::Value::Null) => None,
-        Some(_) => match json_hex_32(&body, "organizer_pubkey") {
-            Some(k) => Some(k),
-            None => {
-                neighborhood_reject("admit missing or invalid organizer_pubkey");
-                return Response::json_error(400, "Missing or invalid organizer_pubkey");
-            }
-        },
-    };
-    let dataset_founder = {
-        let store0 = crate::store::lock_store(&state.store);
-        store0.hood_neighborhood_founder_pubkey()
+    let dataset_founder = match crate::store::lock_store(&state.store).membership().founder() {
+        Ok(f) => f,
+        Err(e) => {
+            neighborhood_reject(&format!("admit: store error reading the founder: {e}"));
+            return Response::json_error(500, "Store error");
+        }
     };
     let Some(dataset_founder) = dataset_founder else {
         neighborhood_reject("admit on unfounded dataset");
@@ -10922,19 +10903,6 @@ fn handle_neighborhood_admit(state: &ApiState, request: &Request) -> Response {
     if neighborhood_founder != dataset_founder {
         neighborhood_reject("admit signer is not the dataset founder");
         return Response::json_error(403, "Admit signature must be by the neighborhood founder");
-    }
-    if let Some(organizer) = organizer_arg {
-        let store0 = crate::store::lock_store(&state.store);
-        if store0.neighborhood_organizer_set(&organizer, &neighborhood_founder, admitted_at).is_err() {
-            return Response::json_error(500, "Internal error");
-        }
-    }
-    if remote_pairing {
-        let organizer = neighborhood_organizer_effective(state, &neighborhood_founder);
-        if organizer != neighborhood_founder && organizer != household_founder {
-            neighborhood_reject("remote admit refused: organizer is not one of the two approving founders");
-            return Response::json_error(403, "Remote neighborhood pairing requires the designated organizer as one of the two approvers");
-        }
     }
     if let Err(e) = crate::identity::verify_neighborhood_admit(&neighborhood_founder, &household_founder, &household_name, admitted_at, &admit_signature) {
         neighborhood_reject(&format!("admit signature rejected: {e}"));
@@ -10993,14 +10961,6 @@ fn handle_neighborhood_accept(state: &ApiState, request: &Request) -> Response {
         Ok(roster) => roster,
         Err(r) => return r,
     };
-    let remote_pairing = body.get("remote").and_then(|v| v.as_bool()).unwrap_or(false);
-    if remote_pairing {
-        let organizer = neighborhood_organizer_effective(state, &neighborhood_founder);
-        if organizer != neighborhood_founder && organizer != household_founder {
-            neighborhood_reject("remote accept refused: organizer is not one of the two approving founders");
-            return Response::json_error(403, "Remote neighborhood pairing requires the designated organizer as one of the two approvers");
-        }
-    }
     // Bootstrap TWREQUEST (optional): box-to-box forwarding sends
     // no auth headers and is authorized by the body signatures
     // below; when a caller does present TWREQUEST headers, the
@@ -11021,6 +10981,19 @@ fn handle_neighborhood_accept(state: &ApiState, request: &Request) -> Response {
         return Response::json_error(401, "Invalid accept signature");
     }
     let store = crate::store::lock_store(&state.store);
+    // Only the neighborhood's founder approves a new family (William,
+    // Dec 18, 2026).
+    match store.membership().founder() {
+        Ok(Some(founder)) if founder == neighborhood_founder => {}
+        Ok(_) => {
+            neighborhood_reject("accept names someone other than the neighborhood founder");
+            return Response::json_error(403, "Only the neighborhood founder may approve a new family");
+        }
+        Err(e) => {
+            neighborhood_reject(&format!("accept: store error reading the founder: {e}"));
+            return Response::json_error(500, "Store error");
+        }
+    }
     let pending = match store.neighborhood_member_get(&household_founder) {
         Ok(Some(row)) if row.status == "pending" => row,
         Ok(Some(_)) => {
@@ -15022,68 +14995,6 @@ fn handle_remote_invite_get(state: &ApiState, request: &Request) -> Response {
         "remote_per_day_max": REMOTE_ENROLLMENTS_PER_DAY_MAX,
         "household_id": household_id,
     }).to_string())
-}
-
-/// Effective neighborhood organizer: stored config, else the
-/// neighborhood founder (the founding organizer by default).
-fn neighborhood_organizer_effective(state: &ApiState, neighborhood_founder: &[u8; PUBKEY_SIZE]) -> [u8; PUBKEY_SIZE] {
-    let store = crate::store::lock_store(&state.store);
-    store.neighborhood_organizer_get().ok().flatten().unwrap_or(*neighborhood_founder)
-}
-
-fn handle_neighborhood_organizer_get(state: &ApiState, request: &Request) -> Response {
-    if let Err(r) = authenticate_enrolled(state, request, "neighborhood organizer get") { return r; }
-    // Default organizer is this dataset's founder: the neighborhood
-    // founder (single Store resolver) on a hood dataset, the primary
-    // household founder on the home dataset.
-    let store = crate::store::lock_store(&state.store);
-    let founder = match store.membership().founder() {
-        Ok(f) => f,
-        Err(e) => {
-            neighborhood_reject(&format!("organizer: store error reading the founder: {e}"));
-            return Response::json_error(500, "Store error");
-        }
-    };
-    let stored = store.neighborhood_organizer_get().ok().flatten();
-    let effective = stored.or(founder);
-    Response::json(200, json!({
-        "organizer_pubkey": effective.map(|k| hex_encode(&k)),
-        "configured": stored.is_some(),
-    }).to_string())
-}
-
-/// `PUT /neighborhood/organizer` — dataset founder designates the
-/// organizer key (named config, never a hardcoded person).
-fn handle_neighborhood_organizer_put(state: &ApiState, request: &Request) -> Response {
-    let requester = match authenticate_enrolled(state, request, "neighborhood organizer put") {
-        Ok(k) => k,
-        Err(r) => return r,
-    };
-    let store = crate::store::lock_store(&state.store);
-    let is_founder = match store.membership().role(&requester) {
-        Ok(role) => role == Some(crate::store::HouseholdMemberRole::Founder),
-        Err(e) => {
-            neighborhood_reject(&format!("organizer: store error reading founder standing: {e}"));
-            return Response::json_error(500, "Store error");
-        }
-    };
-    if !is_founder {
-        neighborhood_reject("organizer set by non-founder");
-        return Response::json_error(403, "Only the founder may set the neighborhood organizer");
-    }
-    let Some(body) = json_body(request) else {
-        neighborhood_reject("organizer body is not valid JSON");
-        return Response::json_error(400, "Invalid JSON body");
-    };
-    let Some(organizer) = json_hex_32(&body, "organizer_pubkey") else {
-        neighborhood_reject("organizer missing organizer_pubkey");
-        return Response::json_error(400, "Missing or invalid organizer_pubkey");
-    };
-    let now = now_epoch();
-    if store.neighborhood_organizer_set(&organizer, &requester, now).is_err() {
-        return Response::json_error(500, "Store error");
-    }
-    Response::json(200, json!({ "organizer_pubkey": hex_encode(&organizer), "configured": true }).to_string())
 }
 
 fn box_capabilities_reject(context: &str, reason: &str) {
@@ -19630,7 +19541,7 @@ mod tests {
     }
 
     #[test]
-    fn remote_neighborhood_pairing_requires_organizer_among_approvers() {
+    fn only_the_neighborhood_founder_approves_a_new_family() {
         use ed25519_dalek::Signer as _;
         let router = test_router_with_hood_home_carry();
         let now = now_epoch();
@@ -19639,48 +19550,39 @@ mod tests {
         let third = make_identity(81, 82, "phone", now);
         let recovery_pk = SigningKey::from_bytes(&[99u8; 32]).verifying_key().to_bytes();
         test_found_hood_via_primary(&router, &nf, &recovery_pk, now, "Pair Clan", "Founding Household");
-        let admit = |organizer: Option<&TestIdentity>, remote: bool| {
+        let admit = |approver: &TestIdentity| {
             let at = now_epoch();
-            let sig = nf.member.sign(&crate::identity::neighborhood_admit_digest(&nf.member_pk, &hf.member_pk, "Household A", at)).to_bytes();
-            let mut b = json!({
-                "neighborhood_founder_pubkey": hex_encode(&nf.member_pk),
+            let sig = approver.member.sign(&crate::identity::neighborhood_admit_digest(&approver.member_pk, &hf.member_pk, "Household A", at)).to_bytes();
+            let mut r = bare_request("POST", "/neighborhood/admit");
+            r.body = json!({
+                "neighborhood_founder_pubkey": hex_encode(&approver.member_pk),
                 "household_founder_pubkey": hex_encode(&hf.member_pk),
                 "household_name": "Household A", "admitted_at": at,
-                "admit_signature": hex_encode(&sig), "remote": remote,
-            });
-            if let Some(o) = organizer { b["organizer_pubkey"] = json!(hex_encode(&o.member_pk)); }
-            let mut r = bare_request("POST", "/neighborhood/admit");
-            r.body = b.to_string().into_bytes();
-            router.handle(&prefixed(r, "/d/hood"))
+                "admit_signature": hex_encode(&sig), "remote": true,
+            }).to_string().into_bytes();
+            router.handle(&prefixed(r, "/d/hood")).status
         };
-        // Remote with a third-party organizer: refused.
-        assert_eq!(admit(Some(&third), true).status, 403);
-        // Remote with the organizer among the approvers: accepted.
-        let resp = admit(Some(&nf), true);
-        assert_eq!(resp.status, 200, "remote admit with organizer: {}", String::from_utf8_lossy(&resp.body));
-        // Remote accept is refused while the organizer is a third party.
-        let org_body = json!({ "organizer_pubkey": hex_encode(&third.member_pk) }).to_string().into_bytes();
-        let resp = router.handle(&prefixed(signed_request_with_body(&nf.member, &nf.member_pk, "PUT", "/neighborhood/organizer", "", now_epoch(), &org_body), "/d/hood"));
-        // signed_request_with_body signs the stripped path; router prefix needs the same helper the members test uses.
-        assert_eq!(resp.status, 200, "set organizer: {}", String::from_utf8_lossy(&resp.body));
-        let accept = |remote: bool| {
+        let accept = |approver: &TestIdentity| {
             let at = now_epoch();
-            let sig = hf.member.sign(&crate::identity::neighborhood_accept_digest(&nf.member_pk, &hf.member_pk, "Household A", at)).to_bytes();
+            let sig = hf.member.sign(&crate::identity::neighborhood_accept_digest(&approver.member_pk, &hf.member_pk, "Household A", at)).to_bytes();
             let mut r = bare_request("POST", "/neighborhood/accept");
             r.body = json!({
-                "neighborhood_founder_pubkey": hex_encode(&nf.member_pk),
+                "neighborhood_founder_pubkey": hex_encode(&approver.member_pk),
                 "household_founder_pubkey": hex_encode(&hf.member_pk),
                 "household_name": "Household A", "accepted_at": at,
-                "accept_signature": hex_encode(&sig), "remote": remote,
+                "accept_signature": hex_encode(&sig), "remote": true,
             }).to_string().into_bytes();
-            router.handle(&prefixed(r, "/d/hood"))
+            router.handle(&prefixed(r, "/d/hood")).status
         };
-        assert_eq!(accept(true).status, 403);
-        let org_body = json!({ "organizer_pubkey": hex_encode(&hf.member_pk) }).to_string().into_bytes();
-        let resp = router.handle(&prefixed(signed_request_with_body(&nf.member, &nf.member_pk, "PUT", "/neighborhood/organizer", "", now_epoch(), &org_body), "/d/hood"));
-        assert_eq!(resp.status, 200);
-        let resp = accept(true);
-        assert_eq!(resp.status, 200, "remote accept with organizer: {}", String::from_utf8_lossy(&resp.body));
+        assert_eq!(admit(&third), 403);
+        assert_eq!(admit(&hf), 403, "a family cannot approve itself");
+        assert_eq!(admit(&nf), 200);
+        assert_eq!(accept(&third), 403);
+        assert_eq!(accept(&nf), 200);
+        // The hand-off-able organizer is gone.
+        let body = json!({ "organizer_pubkey": hex_encode(&third.member_pk) }).to_string().into_bytes();
+        let put = prefixed(signed_request_with_body(&nf.member, &nf.member_pk, "PUT", "/neighborhood/organizer", "", now_epoch(), &body), "/d/hood");
+        assert_eq!(router.handle(&put).status, 404);
     }
 
     #[test]

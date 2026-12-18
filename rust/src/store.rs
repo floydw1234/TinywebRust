@@ -7415,39 +7415,6 @@ impl Store {
         Ok(self.remote_add_get()?.enabled)
     }
 
-    /// Designated neighborhood organizer key (named config on the
-    /// neighborhood dataset, `household_config` key
-    /// `neighborhood_organizer_pubkey`, hex). Absent means the
-    /// neighborhood founder (dataset founder) is the organizer.
-    pub fn neighborhood_organizer_get(&self) -> Result<Option<[u8; PUBKEY_SIZE]>> {
-        self.household_config_init()?;
-        let mut stmt = self.conn.prepare(
-            "SELECT value FROM household_config WHERE key = 'neighborhood_organizer_pubkey'",
-        )?;
-        let mut rows = stmt.query(params![])?;
-        match rows.next()? {
-            Some(row) => {
-                let value: String = row.get(0)?;
-                Ok(hex_text_to_pubkey(&value))
-            }
-            None => Ok(None),
-        }
-    }
-
-    pub fn neighborhood_organizer_set(
-        &self,
-        organizer: &[u8; PUBKEY_SIZE],
-        updated_by: &[u8; PUBKEY_SIZE],
-        now: u64,
-    ) -> Result<()> {
-        self.household_config_init()?;
-        self.conn.execute(
-            "INSERT INTO household_config (key, value, updated_by, updated_at) VALUES ('neighborhood_organizer_pubkey', ?, ?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_by = excluded.updated_by, updated_at = excluded.updated_at",
-            params![hex_encode_pubkey(organizer), &updated_by[..], now as i64],
-        )?;
-        Ok(())
-    }
-
     /// Ensure `users` has the remote-added flag columns.
     pub fn users_remote_columns_init(&self) -> Result<()> {
         self.conn.execute_batch(CREATE_USERS)?;
