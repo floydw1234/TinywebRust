@@ -28,10 +28,10 @@ struct HomeEntry {
 impl HomeEntry {
     fn founder(&self) -> Option<[u8; PUBKEY_SIZE]> {
         self.founder.or_else(|| {
-            self.store
-                .lock()
+            crate::store::lock_store(&self.store)
+                .member_role_founders_pubkey()
                 .ok()
-                .and_then(|guard| guard.member_role_founders_pubkey().ok().flatten())
+                .flatten()
         })
     }
 }
@@ -133,9 +133,7 @@ impl HoodHomeStores {
         let Some((home_store, _)) = self.get(household_founder) else {
             return Ok(0);
         };
-        let home = home_store.lock().map_err(|_| {
-            crate::store::Error::InvalidArgument("hood home store lock poisoned".to_string())
-        })?;
+        let home = crate::store::lock_store(&home_store);
         if !home.member_role_is_founder(household_founder)? {
             return Ok(0);
         }

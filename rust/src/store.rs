@@ -628,6 +628,12 @@ pub struct GroupRecord {
     /// if ever. Archived groups stay in the store; their rows
     /// and history are never deleted.
     pub archived_at: Option<u64>,
+    /// Whether this is the dataset's bulletin: the one group
+    /// conversation that belongs to the dataset itself (the
+    /// family's Living Room chat, the neighborhood's Bulletin
+    /// Board). The box is its only membership writer; see
+    /// [`Store::group_bulletin_get`].
+    pub is_bulletin: bool,
 }
 
 /// One conversation of a monitored kid (Brief S4): metadata
@@ -2076,6 +2082,10 @@ const CREATE_HOUSEHOLD_SETTINGS: &str = "CREATE TABLE IF NOT EXISTS household_se
 const CREATE_CONVERSATION_MEMBERS: &str = "CREATE TABLE IF NOT EXISTS conversation_members ( group_id BLOB NOT NULL, member_pubkey BLOB NOT NULL, joined_at INTEGER NOT NULL DEFAULT (strftime('%s','now')), PRIMARY KEY (group_id, member_pubkey));";
 const CREATE_GROUPS: &str = "CREATE TABLE IF NOT EXISTS groups ( group_id BLOB PRIMARY KEY, name TEXT NOT NULL DEFAULT '', creator_pubkey BLOB NOT NULL, created_at INTEGER NOT NULL, archived_at INTEGER);";
 const ADD_GROUPS_ARCHIVED_AT: &str = "ALTER TABLE groups ADD COLUMN archived_at INTEGER;";
+const ADD_GROUPS_IS_BULLETIN: &str =
+    "ALTER TABLE groups ADD COLUMN is_bulletin INTEGER NOT NULL DEFAULT 0;";
+/// At most one bulletin per dataset, enforced by the store.
+const CREATE_GROUPS_ONE_BULLETIN: &str = "CREATE UNIQUE INDEX IF NOT EXISTS idx_groups_one_bulletin ON groups(is_bulletin) WHERE is_bulletin = 1;";
 const CREATE_GROUP_RETIRED_SESSIONS: &str = "CREATE TABLE IF NOT EXISTS group_retired_sessions ( session_id BLOB PRIMARY KEY, group_id BLOB NOT NULL, retired_at INTEGER NOT NULL);";
 const CREATE_MESSAGE_SESSION_RECIPIENTS: &str = "CREATE TABLE IF NOT EXISTS message_session_recipients ( id INTEGER PRIMARY KEY AUTOINCREMENT, message_id INTEGER NOT NULL, recipient_pubkey BLOB NOT NULL, FOREIGN KEY (message_id) REFERENCES user_messages(id) ON DELETE CASCADE);";
 const CREATE_EVENTS: &str = "CREATE TABLE IF NOT EXISTS events ( event_id BLOB PRIMARY KEY, title TEXT NOT NULL DEFAULT '', notes TEXT NOT NULL DEFAULT '', location TEXT NOT NULL DEFAULT '', start_unix INTEGER NOT NULL DEFAULT 0, end_unix INTEGER NOT NULL DEFAULT 0, timezone TEXT NOT NULL DEFAULT '', all_day INTEGER NOT NULL DEFAULT 0, rrule TEXT NOT NULL DEFAULT '', created_by BLOB NOT NULL, created_at INTEGER NOT NULL DEFAULT 0, updated_at INTEGER NOT NULL DEFAULT 0, deleted INTEGER NOT NULL DEFAULT 0, envelope_digest BLOB NOT NULL, payload BLOB NOT NULL);";
@@ -2224,12 +2234,58 @@ const LOCATION_SCHEMA: &[&str] = &[
 
 /// SQLite store. Replaces the C global handle: [`Store::open`] is
 /// `db_init_gossip`, dropping the store is `db_close`.
+/// Lock a dataset store, recovering if an earlier holder panicked.
+///
+/// The one way production code takes a `Mutex<Store>`. A panic while
+/// the lock is held poisons the mutex; with plain `.lock().unwrap()`
+/// every later request on that dataset then panicked too, and the box
+/// stayed wedged until restarted. Recovery here:
+///
+/// 1. If the panic left a write open (a manual `BEGIN IMMEDIATE`
+///    whose `COMMIT` never ran), roll it back, so the database is
+///    back at its last committed state and later writes are not
+///    swallowed into the abandoned transaction. `rusqlite`
+///    `Transaction` guards already roll back on unwind; this covers
+///    the manual `BEGIN` paths.
+/// 2. Clear the poison, so the next caller takes the fast path.
+/// 3. Log once per recovery, so the panic stays visible.
+pub fn lock_store(store: &std::sync::Mutex<Store>) -> std::sync::MutexGuard<'_, Store> {
+    match store.lock() {
+        Ok(guard) => guard,
+        Err(poisoned) => {
+            let guard = poisoned.into_inner();
+            let rolled_back = guard.roll_back_open_write();
+            store.clear_poison();
+            eprintln!(
+                "store: lock poisoned by an earlier panic; recovered ({})",
+                match rolled_back {
+                    Ok(true) => "rolled back an unfinished write".to_string(),
+                    Ok(false) => "no unfinished write".to_string(),
+                    Err(e) => format!("rollback of unfinished write failed: {e}"),
+                }
+            );
+            guard
+        }
+    }
+}
+
 pub struct Store {
     conn: Connection,
     dataset_kind: DatasetKind,
 }
 
 impl Store {
+    /// Roll back a transaction left open on this connection (see
+    /// [`lock_store`]). `Ok(true)` if one was open and is now rolled
+    /// back, `Ok(false)` if the connection was already idle.
+    fn roll_back_open_write(&self) -> Result<bool> {
+        if self.conn.is_autocommit() {
+            return Ok(false);
+        }
+        self.conn.execute_batch("ROLLBACK")?;
+        Ok(true)
+    }
+
     /// `db_init_gossip`: open (or create) a database file and switch
     /// it to WAL mode, exactly like the C code. Unlike C, opening a
     /// second store is fine; there is no global state.
@@ -5940,7 +5996,7 @@ impl Store {
     ) -> Result<usize> {
         self.groups_init()?;
         let changed = self.conn.execute(
-            "UPDATE groups SET archived_at=? WHERE creator_pubkey=? AND archived_at IS NULL",
+            "UPDATE groups SET archived_at=? WHERE creator_pubkey=? AND archived_at IS NULL AND is_bulletin = 0",
             params![now as i64, &member_pubkey[..]],
         )?;
         Ok(changed)
@@ -9147,6 +9203,12 @@ impl Store {
             Err(e) if e.to_string().contains("duplicate column name") => {}
             Err(e) => return Err(e.into()),
         }
+        match self.conn.execute_batch(ADD_GROUPS_IS_BULLETIN) {
+            Ok(()) => {}
+            Err(e) if e.to_string().contains("duplicate column name") => {}
+            Err(e) => return Err(e.into()),
+        }
+        self.conn.execute_batch(CREATE_GROUPS_ONE_BULLETIN)?;
         self.conn.execute_batch(CREATE_GROUP_RETIRED_SESSIONS)?;
         Ok(())
     }
@@ -9172,13 +9234,45 @@ impl Store {
     pub fn group_get(&self, group_id: &[u8]) -> Result<Option<GroupRecord>> {
         self.groups_init()?;
         let mut stmt = self.conn.prepare(
-            "SELECT group_id, name, creator_pubkey, created_at, archived_at FROM groups WHERE group_id = ?",
+            "SELECT group_id, name, creator_pubkey, created_at, archived_at, is_bulletin FROM groups WHERE group_id = ?",
         )?;
         let mut rows = stmt.query(params![group_id])?;
         match rows.next()? {
             Some(row) => Ok(Some(group_from_row(row)?)),
             None => Ok(None),
         }
+    }
+
+    /// The dataset's bulletin group, `Ok(None)` until the box
+    /// has created it. One per dataset (unique index).
+    pub fn group_bulletin_get(&self) -> Result<Option<GroupRecord>> {
+        self.groups_init()?;
+        let mut stmt = self.conn.prepare(
+            "SELECT group_id, name, creator_pubkey, created_at, archived_at, is_bulletin FROM groups WHERE is_bulletin = 1",
+        )?;
+        let mut rows = stmt.query([])?;
+        match rows.next()? {
+            Some(row) => Ok(Some(group_from_row(row)?)),
+            None => Ok(None),
+        }
+    }
+
+    /// Record the dataset's bulletin group. Only the box calls
+    /// this (`api::reconcile_dataset_bulletin`); a second
+    /// bulletin is refused by the unique index.
+    pub fn group_create_bulletin(
+        &self,
+        group_id: &[u8],
+        name: &str,
+        creator_pubkey: &[u8; PUBKEY_SIZE],
+        now: u64,
+    ) -> Result<()> {
+        self.groups_init()?;
+        self.conn.execute(
+            "INSERT INTO groups (group_id, name, creator_pubkey, created_at, is_bulletin) VALUES (?, ?, ?, ?, 1)",
+            params![group_id, name, &creator_pubkey[..], now as i64],
+        )?;
+        Ok(())
     }
 
     /// All groups a member belongs to, oldest first.
@@ -9189,7 +9283,7 @@ impl Store {
         self.groups_init()?;
         self.sessions_init()?;
         let mut stmt = self.conn.prepare(
-            "SELECT g.group_id, g.name, g.creator_pubkey, g.created_at, g.archived_at FROM groups g JOIN conversation_members cm ON cm.group_id = g.group_id WHERE cm.member_pubkey = ? ORDER BY g.created_at ASC, g.group_id ASC",
+            "SELECT g.group_id, g.name, g.creator_pubkey, g.created_at, g.archived_at, g.is_bulletin FROM groups g JOIN conversation_members cm ON cm.group_id = g.group_id WHERE cm.member_pubkey = ? ORDER BY g.created_at ASC, g.group_id ASC",
         )?;
         let rows = stmt.query_map(params![&member_pubkey[..]], group_from_row)?;
         let mut out = Vec::new();
@@ -13248,6 +13342,7 @@ fn group_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<GroupRecord> {
         creator_pubkey,
         created_at: row.get::<_, i64>(3)? as u64,
         archived_at: archived_at.map(|v| v as u64),
+        is_bulletin: row.get::<_, i64>(5)? != 0,
     })
 }
 
@@ -13526,6 +13621,114 @@ mod tests {
         let store = Store::open_in_memory().expect("open in-memory");
         store.init_schema().expect("init schema");
         store
+    }
+
+    // --- lock_store: a panic while holding the store never wedges it ---
+
+    fn lock_probe_store() -> (std::sync::Arc<std::sync::Mutex<Store>>, std::path::PathBuf) {
+        let nanos = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
+        let path = std::env::temp_dir()
+            .join(format!("tinyweb-lockstore-{}-{nanos}.db", std::process::id()));
+        let store = Store::open(&path).expect("open");
+        store
+            .connection()
+            .execute_batch("CREATE TABLE lock_probe (v INTEGER NOT NULL)")
+            .expect("probe table");
+        (std::sync::Arc::new(std::sync::Mutex::new(store)), path)
+    }
+
+    fn probe_values_on_disk(path: &std::path::Path) -> Vec<i64> {
+        // A separate connection sees only committed rows.
+        let other = Store::open(path).expect("reopen");
+        let mut stmt = other
+            .connection()
+            .prepare("SELECT v FROM lock_probe ORDER BY v")
+            .unwrap();
+        stmt.query_map([], |r| r.get(0)).unwrap().map(|v| v.unwrap()).collect()
+    }
+
+    /// Panic on another thread while holding the store lock.
+    fn panic_while_holding(
+        store: &std::sync::Arc<std::sync::Mutex<Store>>,
+        during: impl FnOnce(&Store) + Send + 'static,
+    ) {
+        let held = store.clone();
+        let result = std::thread::spawn(move || {
+            let guard = held.lock().unwrap();
+            during(&guard);
+            panic!("simulated handler panic while holding the store lock");
+        })
+        .join();
+        assert!(result.is_err(), "the holder thread panicked");
+        assert!(store.is_poisoned(), "the panic poisoned the store lock");
+    }
+
+    #[test]
+    fn lock_store_recovers_after_a_panic_while_held() {
+        let (store, path) = lock_probe_store();
+        panic_while_holding(&store, |_| {});
+        {
+            let guard = lock_store(&store);
+            guard
+                .connection()
+                .execute("INSERT INTO lock_probe (v) VALUES (1)", [])
+                .expect("store usable after recovery");
+        }
+        assert!(!store.is_poisoned(), "recovery clears the poison");
+        assert!(store.lock().is_ok(), "plain locking works again too");
+        assert_eq!(probe_values_on_disk(&path), vec![1]);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn lock_store_rolls_back_a_write_left_open_by_the_panic() {
+        let (store, path) = lock_probe_store();
+        {
+            let guard = lock_store(&store);
+            guard
+                .connection()
+                .execute("INSERT INTO lock_probe (v) VALUES (1)", [])
+                .unwrap();
+        }
+        // The manual-BEGIN shape some store writes use: the panic
+        // lands after BEGIN and an insert, before COMMIT.
+        panic_while_holding(&store, |s| {
+            s.connection().execute_batch("BEGIN IMMEDIATE").unwrap();
+            s.connection()
+                .execute("INSERT INTO lock_probe (v) VALUES (2)", [])
+                .unwrap();
+        });
+        {
+            let guard = lock_store(&store);
+            assert!(
+                guard.connection().is_autocommit(),
+                "recovery left no transaction open"
+            );
+            guard
+                .connection()
+                .execute("INSERT INTO lock_probe (v) VALUES (3)", [])
+                .expect("later write works");
+        }
+        // 2 was never committed and is gone; 3 is committed, not
+        // swallowed into the abandoned transaction.
+        assert_eq!(probe_values_on_disk(&path), vec![1, 3]);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn lock_store_site_recovers_too() {
+        let (store, path) = lock_probe_store();
+        panic_while_holding(&store, |_| {});
+        {
+            let guard = crate::mutex_hold::lock_store_site(&store, "test");
+            guard
+                .connection()
+                .execute("INSERT INTO lock_probe (v) VALUES (5)", [])
+                .expect("site-tagged lock recovers");
+        }
+        assert!(!store.is_poisoned());
+        assert_eq!(probe_values_on_disk(&path), vec![5]);
+        let _ = std::fs::remove_file(&path);
     }
 
     #[test]
