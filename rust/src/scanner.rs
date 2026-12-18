@@ -470,6 +470,28 @@ fn cosine(a: &[f32], b: &[f32]) -> f64 {
         .sum()
 }
 
+/// The process's one ONNX Runtime environment, built on first use and
+/// shared by every classifier after. ONNX Runtime allows only one per
+/// process: building a second fails ("only one environment is allowed
+/// per process"), so a second `OnnxClassifier::new()` in the same
+/// process (a scanner rebuilt, or two scanners in tests) fell back to
+/// the wordlist. A failure is kept too, so it is reported the same way
+/// to every caller instead of retried.
+#[cfg(feature = "onnx")]
+fn onnx_environment() -> Result<ort::environment::Environment> {
+    static ENV: std::sync::OnceLock<std::result::Result<ort::environment::Environment, String>> =
+        std::sync::OnceLock::new();
+    ENV.get_or_init(|| {
+        ort::init()
+            .with_name("tinyweb-scanner")
+            .with_telemetry(false)
+            .build()
+            .map_err(|e| e.to_string())
+    })
+    .clone()
+    .map_err(|e| Error::Model(format!("onnx environment: {e}")))
+}
+
 #[cfg(feature = "onnx")]
 impl OnnxClassifier {
     /// Build the ONNX session from the embedded model and embed
@@ -477,11 +499,7 @@ impl OnnxClassifier {
     /// corrupt, tokenizer bad) is an `Err` the caller turns into
     /// the wordlist fallback — never a panic, never content.
     pub fn new() -> Result<Self> {
-        let env = ort::init()
-            .with_name("tinyweb-scanner")
-            .with_telemetry(false)
-            .build()
-            .map_err(|e| Error::Model(format!("onnx environment: {e}")))?;
+        let env = onnx_environment()?;
         let session = ort::session::Session::builder(&env)
             .map_err(|e| Error::Model(format!("onnx session builder: {e}")))?
             .commit_from_memory(MODEL_BYTES)
@@ -1301,6 +1319,18 @@ mod tests {
         assert!(cats("meet me at the park after school").contains(&"meet_up".to_string()));
         assert!(cats("keep this secret and delete these messages").contains(&"secrecy".to_string()));
         assert!(cats("the cat is sleeping on the sofa all afternoon").is_empty());
+    }
+
+    #[cfg(feature = "onnx")]
+    #[test]
+    fn onnx_classifiers_share_one_runtime_per_process() {
+        // ONNX Runtime allows one environment per process; a second
+        // classifier (or a rebuilt scanner) must reuse it, not fail
+        // over to the wordlist.
+        let first = OnnxClassifier::new().expect("first classifier");
+        let second = OnnxClassifier::new().expect("second classifier in the same process");
+        assert!(first.classify("this is fucking shit, damn it").iter().any(|h| h.category == "profanity"));
+        assert!(second.classify("this is fucking shit, damn it").iter().any(|h| h.category == "profanity"));
     }
 
     #[cfg(feature = "onnx")]
