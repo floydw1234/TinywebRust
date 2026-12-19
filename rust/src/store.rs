@@ -13413,6 +13413,8 @@ struct RawLocationRow {
     is_envelope: bool,
 }
 #[cfg(test)]
+mod schema_tests;
+#[cfg(test)]
 mod tests {
     use super::*;
 
