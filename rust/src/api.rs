@@ -9895,10 +9895,24 @@ fn tv_reject(context: &str, reason: &str) {
 /// `GET /watch/tv` — the current TV state, or an off state
 /// if none has ever been published. Any enrolled member.
 fn handle_watch_tv(state: &ApiState, request: &Request) -> Response {
-    if let Err(r) = authenticate_enrolled(state, request, "watch tv") { return r; }
-    let record = { let store = crate::store::lock_store(&state.store); store.tv_state_get() };
+    let requester = match authenticate_enrolled(state, request, "watch tv") {
+        Ok(k) => k,
+        Err(r) => return r,
+    };
+    let (record, viewer) = {
+        let store = crate::store::lock_store(&state.store);
+        match load_person(&store, &requester) {
+            Ok(viewer) => (store.tv_state_get(), viewer),
+            Err(r) => return r,
+        }
+    };
+    // Who may take the remote from whoever holds it; the phone knows
+    // whether it is the holder and whether the TV is on.
+    let may_take = crate::policy::family::control_tv(&viewer, crate::policy::family::Remote::Theirs);
+    let capabilities = json!({ "can_take_remote": crate::policy::allowed(may_take) });
     match record {
         Ok(Some(s)) => Response::json(200, json!({
+            "capabilities": capabilities,
             "item_id": hex_encode(&s.item_id),
             "status": s.status,
             "position_seconds": s.position_seconds,
@@ -9912,6 +9926,7 @@ fn handle_watch_tv(state: &ApiState, request: &Request) -> Response {
             "actor_device_pubkey": hex_encode(&s.actor_device_pubkey),
         }).to_string()),
         Ok(None) => Response::json(200, json!({
+            "capabilities": capabilities,
             "item_id": "",
             "status": "off",
             "position_seconds": 0,
@@ -28851,6 +28866,7 @@ mod tests {
         assert_eq!(v["status"], "off");
         assert_eq!(v["item_id"], "");
         assert_eq!(v["playback_rate"], 1.0);
+        assert_eq!(v["capabilities"], json!({"can_take_remote": false}));
         assert_eq!(handle_request(&state, &bare_request("GET", "/watch/tv")).status, 401);
 
         let mk_tv = |status: &str, pos: u64, remote: &GroupTestMember, at: u64| crate::proto::TvState {
@@ -28903,6 +28919,12 @@ mod tests {
         let chat = crate::proto::CouchChat { session_id: vec![1u8; 16], message_id: vec![9u8; 16], kind: "text".into(), text: "x".repeat(501), created_at: base + 4, actor_member_pubkey: Vec::new(), actor_device_pubkey: Vec::new(), signature: Vec::new() };
         let env = crate::tv::build_couch_chat_envelope(&child.ks, "phone", &chat).unwrap();
         assert_eq!(submit_content(&state, &child, &env).status, 403);
+        // The flag agrees with what the box does for each of them.
+        let may_take = |member: &GroupTestMember| get_json(member, "/watch/tv", "").1["capabilities"]["can_take_remote"].as_bool().unwrap();
+        assert!(may_take(&parent));
+        assert!(!may_take(&carol));
+        let env = crate::tv::build_tv_state_envelope(&carol.ks, "phone", &mk_tv("paused", 42, &carol, base + 4)).unwrap();
+        assert_eq!(submit_content(&state, &carol, &env).status, 403);
         // Parent takeover.
         let env = crate::tv::build_tv_state_envelope(&parent.ks, "phone", &mk_tv("paused", 42, &parent, base + 5)).unwrap();
         assert_eq!(submit_content(&state, &parent, &env).status, 202);
