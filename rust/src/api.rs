@@ -409,9 +409,7 @@ fn guest_shared_submit_content_type(content_type: u32) -> bool {
         content_type,
         crate::sessions::CONTENT_GROUP_KEY_SHARE
             | crate::sessions::CONTENT_CONVERSATION_METADATA
-            | crate::events::CONTENT_CALENDAR_EVENT
             | crate::blobs::CONTENT_BLOB_ANNOUNCEMENT
-            | crate::rsvp::CONTENT_EVENT_RSVP
     )
 }
 
@@ -431,7 +429,6 @@ fn guest_shared_read_content_type(content_type: u32) -> bool {
         return kind.rules().guests_may_read;
     }
     guest_shared_submit_content_type(content_type)
-        || content_type == crate::intercom::CONTENT_HOUSE_ANNOUNCEMENT
 }
 
 /// Whether a hood store is still empty for the pair-decision bootstrap:
@@ -4029,7 +4026,6 @@ pub fn relay_allows_content_type(content_type: u32) -> bool {
         content_type,
         crate::sessions::CONTENT_GROUP_KEY_SHARE
             | crate::blobs::CONTENT_BLOB_ANNOUNCEMENT
-            | crate::calls::CONTENT_CALL_SIGNAL
     )
 }
 
@@ -8093,11 +8089,6 @@ fn content_project_or_fail(
 ///   a member of the envelope's group, and every recipient
 ///   must be a registered user. (The payload is encrypted to
 ///   the parent; the node checks headers only.)
-/// - 162 (`CONTENT_CALENDAR_EVENT`): a calendar event version
-///   (Phase C3), verified in full by
-///   [`crate::events::verify_event_envelope`]; the requester
-///   must be the record's acting member. The stored envelope
-///   is folded into the events projection before replying.
 /// - 165 (`CONTENT_BLOB_ANNOUNCEMENT`): a blob announcement
 ///   version, verified in full by
 ///   [`crate::blobs::verify_blob_envelope`]; the requester
@@ -8106,13 +8097,6 @@ fn content_project_or_fail(
 ///   and a tombstone sweeps the blob's bytes. (Signed but
 ///   not encrypted, like events/reactions/locations; the
 ///   blob bytes themselves move via `PUT /blobs/:id`.)
-/// - 168 (`CONTENT_CALL_SIGNAL`): a transient call signal,
-///   verified in full by
-///   [`crate::calls::verify_call_signal_envelope`]; the
-///   requester must be the signal's sending member. The
-///   stored envelope is folded into the call-signals
-///   projection before replying and kept only briefly
-///   (transient relay traffic, never content).
 /// - Types that have moved to [`crate::content`] state their
 ///   rules there.
 /// Anything else is refused and logged — the typed endpoints
@@ -8196,14 +8180,9 @@ fn handle_content_submit(state: &ApiState, request: &Request) -> Response {
 
     // Per-type authorization and content verification, under
     // one store lock; storage happens below on success.
-    let mut event_submit: Option<CalendarEvent> = None;
+    let mut sound: Option<crate::content::Sound> = None;
     let mut blob_submit: Option<BlobAnnouncement> = None;
     let mut watch_item_submit: Option<crate::proto::WatchLibraryItem> = None;
-    let mut call_signal_submit: Option<crate::proto::CallSignal> = None;
-    let mut lobby_presence_submit: Option<crate::lobby::LobbyPresenceRecord> = None;
-    let mut lobby_signal_submit: Option<crate::lobby::LobbySignalRecord> = None;
-    let mut house_announcement_submit: Option<crate::intercom::HouseAnnouncementRecord> = None;
-    let mut event_rsvp_submit: Option<crate::rsvp::EventRsvpRecord> = None;
     let share_audit: Option<(GroupKeyShare, [u8; PUBKEY_SIZE], [u8; PUBKEY_SIZE], [u8; PUBKEY_SIZE], [u8; PUBKEY_SIZE])> = {
         let store = crate::store::lock_store(&state.store);
         match content_type {
@@ -8466,40 +8445,6 @@ fn handle_content_submit(state: &ApiState, request: &Request) -> Response {
                 }
                 None
             }
-            crate::events::CONTENT_CALENDAR_EVENT => {
-                // Calendar events (Phase C3): the record is
-                // verified in full (signatures, actor
-                // enrollment, creator/parent authorization,
-                // version rule) by the events module. The
-                // requester must be the acting member — the
-                // member whose device signed the record.
-                let event = match crate::events::verify_event_envelope(&store, &envelope, now) {
-                    Ok(e) => e,
-                    Err(e) => {
-                        content_reject("submit event", &format!("event rejected: {e}"));
-                        return Response::json_error(
-                            403,
-                            &format!("Calendar event rejected: {e}"),
-                        );
-                    }
-                };
-                if event.actor_member_pubkey != requester.as_slice() {
-                    content_reject(
-                        "submit event",
-                        &format!(
-                            "event actor member {} is not the requester {}",
-                            hex_encode(&event.actor_member_pubkey),
-                            hex_encode(&requester)
-                        ),
-                    );
-                    return Response::json_error(
-                        403,
-                        "Event actor must be the requesting member",
-                    );
-                }
-                event_submit = Some(event);
-                None
-            }
             crate::blobs::CONTENT_BLOB_ANNOUNCEMENT => {
                 let blob =
                     match crate::blobs::verify_blob_envelope(&store, &envelope, now) {
@@ -8554,144 +8499,6 @@ fn handle_content_submit(state: &ApiState, request: &Request) -> Response {
                 watch_item_submit = Some(item);
                 None
             }
-            crate::calls::CONTENT_CALL_SIGNAL => {
-                let signal = match crate::calls::verify_call_signal_envelope(&store, &envelope, now) {
-                    Ok(s) => s,
-                    Err(e) => {
-                        content_reject("submit call signal", &format!("call signal rejected: {e}"));
-                        return Response::json_error(403, &format!("Call signal rejected: {e}"));
-                    }
-                };
-                if signal.from_member_pubkey != requester.as_slice() {
-                    content_reject("submit call signal", "signal sender is not the requester");
-                    return Response::json_error(403, "Call signal sender must be the requesting member");
-                }
-                call_signal_submit = Some(signal);
-                None
-            }
-            crate::lobby::CONTENT_LOBBY_PRESENCE => {
-                let presence =
-                    match crate::lobby::verify_lobby_presence_envelope(&store, &envelope, now) {
-                        Ok(p) => p,
-                        Err(e) => {
-                            content_reject(
-                                "submit lobby presence",
-                                &format!("lobby presence rejected: {e}"),
-                            );
-                            return Response::json_error(
-                                403,
-                                &format!("Lobby presence rejected: {e}"),
-                            );
-                        }
-                    };
-                if presence.actor_member_pubkey != requester.as_slice() {
-                    content_reject("submit lobby presence", "presence actor is not the requester");
-                    return Response::json_error(
-                        403,
-                        "Lobby presence actor must be the requesting member",
-                    );
-                }
-                lobby_presence_submit = Some(presence);
-                None
-            }
-            crate::lobby::CONTENT_LOBBY_SIGNAL => {
-                let signal =
-                    match crate::lobby::verify_lobby_signal_envelope(&store, &envelope, now) {
-                        Ok(s) => s,
-                        Err(e) => {
-                            content_reject(
-                                "submit lobby signal",
-                                &format!("lobby signal rejected: {e}"),
-                            );
-                            return Response::json_error(403, &format!("Lobby signal rejected: {e}"));
-                        }
-                    };
-                if signal.from_member_pubkey != requester.as_slice() {
-                    content_reject("submit lobby signal", "signal sender is not the requester");
-                    return Response::json_error(
-                        403,
-                        "Lobby signal sender must be the requesting member",
-                    );
-                }
-                lobby_signal_submit = Some(signal);
-                None
-            }
-            crate::intercom::CONTENT_HOUSE_ANNOUNCEMENT => {
-                match store.may_post_announcement(&requester) {
-                    Ok(verdict) => {
-                        if let Err(r) = enforce("announcement", &requester, verdict) {
-                            return r;
-                        }
-                    }
-                    Err(e) => {
-                        content_reject(
-                            "submit house announcement",
-                            &format!("store error reading standing: {e}"),
-                        );
-                        return Response::json_error(500, "Store error");
-                    }
-                }
-                let announcement = match if state.is_neighborhood {
-                    crate::intercom::verify_house_announcement_envelope_for_member(
-                        &store, &envelope, now, &requester,
-                    )
-                } else {
-                    crate::intercom::verify_house_announcement_envelope(
-                        &store, &envelope, now,
-                    )
-                } {
-                    Ok(a) => a,
-                    Err(e) => {
-                        content_reject(
-                            "submit house announcement",
-                            &format!("house announcement rejected: {e}"),
-                        );
-                        return Response::json_error(
-                            403,
-                            &format!("House announcement rejected: {e}"),
-                        );
-                    }
-                };
-                if announcement.actor_member_pubkey != requester.as_slice() {
-                    content_reject(
-                        "submit house announcement",
-                        "announcement actor is not the requester",
-                    );
-                    return Response::json_error(
-                        403,
-                        "House announcement actor must be the requesting member",
-                    );
-                }
-                house_announcement_submit = Some(announcement);
-                None
-            }
-            crate::rsvp::CONTENT_EVENT_RSVP => {
-                let rsvp = match if state.is_neighborhood {
-                    crate::rsvp::verify_event_rsvp_envelope_for_member(
-                        &store, &envelope, now, &requester,
-                    )
-                } else {
-                    crate::rsvp::verify_event_rsvp_envelope(&store, &envelope, now)
-                } {
-                        Ok(r) => r,
-                        Err(e) => {
-                            content_reject("submit event rsvp", &format!("event rsvp rejected: {e}"));
-                            return Response::json_error(
-                                403,
-                                &format!("Event RSVP rejected: {e}"),
-                            );
-                        }
-                    };
-                if rsvp.actor_member_pubkey != requester.as_slice() {
-                    content_reject("submit event rsvp", "rsvp actor is not the requester");
-                    return Response::json_error(
-                        403,
-                        "Event RSVP actor must be the requesting member",
-                    );
-                }
-                event_rsvp_submit = Some(rsvp);
-                None
-            }
             other => {
                 let Some(kind) = kind else {
                     content_reject(
@@ -8703,9 +8510,12 @@ fn handle_content_submit(state: &ApiState, request: &Request) -> Response {
                         &format!("Content type {other} is not accepted here"),
                     );
                 };
-                if let Err(refusal) = kind.check_submitted(&store, &envelope, &requester, now) {
-                    content_reject(&format!("submit {}", kind.rules().name), &refusal.message);
-                    return Response::content_refused(&refusal);
+                match kind.check_submitted(&store, &envelope, &requester, now) {
+                    Ok(record) => sound = Some(record),
+                    Err(refusal) => {
+                        content_reject(&format!("submit {}", kind.rules().name), &refusal.message);
+                        return Response::content_refused(&refusal);
+                    }
                 }
                 None
             }
@@ -8714,27 +8524,8 @@ fn handle_content_submit(state: &ApiState, request: &Request) -> Response {
 
     // Dedup + store, mirroring gossip ingest steps 3-4.
     let digest = crate::store::location_store_compute_digest_envelope(&envelope);
-    let expires_at = match &call_signal_submit {
-        // Call signals are transient relay traffic: the
-        // envelope itself expires shortly after the signal.
-        Some(signal) => signal
-            .created_at
-            .saturating_add(crate::calls::CALL_SIGNAL_RETENTION_SECONDS),
-        None => match &lobby_signal_submit {
-            Some(signal) => signal
-                .ts
-                .saturating_add(crate::lobby::LOBBY_SIGNAL_RETENTION_SECONDS),
-            None => match &event_submit {
-        // Events are retained until their end + a grace
-        // period (DESIGN.md §4.3), not on the chat TTL.
-        Some(event) => crate::events::event_expires_at(
-            event,
-            validation::gossip_validation_expiration(&envelope, &state.validation_config),
-        ),
-        None => validation::gossip_validation_expiration(&envelope, &state.validation_config),
-            },
-        },
-    };
+    let usual = validation::gossip_validation_expiration(&envelope, &state.validation_config);
+    let expires_at = sound.as_ref().map_or(usual, |s| s.keep.expires_at(usual));
     {
         let store = crate::store::lock_store(&state.store);
         match store.gossip_store_has_seen(&digest) {
@@ -8777,50 +8568,14 @@ fn handle_content_submit(state: &ApiState, request: &Request) -> Response {
                 return r;
             }
         }
-        project_if!(event_submit.is_some(), "events", store.events_project_pending());
         project_if!(blob_submit.is_some(), "blobs", store.blobs_project_pending());
         project_if!(watch_item_submit.is_some(), "watch_items", store.watch_items_project_pending());
-        project_if!(
-            call_signal_submit.is_some(),
-            "call_signals",
-            store.call_signals_project_pending()
-        );
-        project_if!(
-            lobby_presence_submit.is_some(),
-            "lobby_presence",
-            store.lobby_presence_project_pending()
-        );
-        project_if!(
-            lobby_signal_submit.is_some(),
-            "lobby_signals",
-            store.lobby_signals_project_pending()
-        );
-        project_if!(
-            house_announcement_submit.is_some(),
-            "house_announcements",
-            store.house_announcements_project_pending()
-        );
-        project_if!(event_rsvp_submit.is_some(), "event_rsvps", store.event_rsvps_project_pending());
     }
-    // Push wake-up: an accepted INVITE wakes the addressee's
-    // devices via the control plane. Fire-and-forget on a
-    // spawned thread — never on this request path, and a wake
-    // failure never changes this response. Only invites wake;
-    // accept/decline/end/candidate stay silent.
-    if let Some(signal) = &call_signal_submit {
-        if signal.kind == "invite" {
-            if let Some(service) = &state.wake_service {
-                if let Ok(to_member) =
-                    <[u8; PUBKEY_SIZE]>::try_from(signal.to_member_pubkey.as_slice())
-                {
-                    crate::push::WakeService::spawn_wake_member(
-                        service.clone(),
-                        state.store.clone(),
-                        to_member,
-                    );
-                }
-            }
-        }
+    // Wake the phones an accepted record asks for (a call invite).
+    // Fire-and-forget on a spawned thread, never on this request
+    // path: a wake failure never changes this response.
+    if let (Some(member), Some(service)) = (sound.and_then(|s| s.wake), &state.wake_service) {
+        crate::push::WakeService::spawn_wake_member(service.clone(), state.store.clone(), member);
     }
     // A blob tombstone reclaims the out-of-band bytes at once
     // (the sweep is idempotent and also runs lazily on blob
@@ -15943,11 +15698,8 @@ fn is_broadcast_content_type(content_type: u32) -> bool {
     }
     matches!(
         content_type,
-        crate::events::CONTENT_CALENDAR_EVENT
-            | crate::blobs::CONTENT_BLOB_ANNOUNCEMENT
+        crate::blobs::CONTENT_BLOB_ANNOUNCEMENT
             | crate::watch::CONTENT_WATCH_LIBRARY_ITEM
-            | crate::intercom::CONTENT_HOUSE_ANNOUNCEMENT
-            | crate::rsvp::CONTENT_EVENT_RSVP
     )
 }
 

@@ -33,7 +33,7 @@ use ed25519_dalek::{Signature, Signer, SigningKey, Verifier, VerifyingKey};
 use prost::Message as _;
 use sha2::{Digest, Sha256};
 
-use crate::content::{ContentKind, ReadTable, Rejection, Rules};
+use crate::content::{ContentKind, ReadTable, Rejection, Rules, Sound};
 use crate::keystore::{self, MemberKeystore};
 use crate::proto::{Envelope, EnvelopeHeader, MessageReaction};
 use crate::store::{Store, PUBKEY_SIZE};
@@ -376,9 +376,9 @@ impl ContentKind for ReactionKind {
         store: &Store,
         envelope: &Envelope,
         now: u64,
-    ) -> std::result::Result<Vec<u8>, Rejection> {
+    ) -> std::result::Result<Sound, Rejection> {
         let record = verify_reaction_envelope(store, envelope, now).map_err(Rejection::record)?;
-        Ok(record.actor_member_pubkey)
+        Ok(Sound::by(record.actor_member_pubkey))
     }
 }
 

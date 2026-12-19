@@ -15,7 +15,7 @@ use ed25519_dalek::{Signature, Signer, SigningKey, Verifier, VerifyingKey};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 
-use crate::content::{ContentKind, ReadTable, Rejection, Rules};
+use crate::content::{ContentKind, ReadTable, Rejection, Rules, Sound};
 use crate::keystore::{self, MemberKeystore};
 use crate::proto::{Envelope, EnvelopeHeader};
 use crate::store::{Store, PUBKEY_SIZE};
@@ -437,9 +437,9 @@ impl ContentKind for PostKind {
         store: &Store,
         envelope: &Envelope,
         now: u64,
-    ) -> std::result::Result<Vec<u8>, Rejection> {
+    ) -> std::result::Result<Sound, Rejection> {
         let record = verify_photo_post_envelope(store, envelope, now).map_err(Rejection::record)?;
-        Ok(record.poster_member_pubkey.to_vec())
+        Ok(Sound::by(record.poster_member_pubkey))
     }
 }
 
