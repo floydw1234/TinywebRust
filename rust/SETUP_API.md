@@ -1708,6 +1708,7 @@ held version:
 
 ```json
 {
+  "capabilities": { "can_take_remote": false },
   "item_id": "<32 hex chars>",
   "status": "playing",
   "position_seconds": 42,
@@ -1720,6 +1721,10 @@ held version:
   "actor_device_pubkey": "<64 hex chars>"
 }
 ```
+
+`can_take_remote` says whether the caller may take the
+remote from whoever holds it; it does not say whether the
+TV is on or who holds it now.
 
 All ids/pubkeys are lowercase hex; `position_seconds` is
 the position that was true at `stamped_at` (clients advance
