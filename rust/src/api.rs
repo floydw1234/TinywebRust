@@ -38,7 +38,7 @@ use crate::gossip::GossipService;
 use crate::membership::{FamilyMembership, Membership};
 use crate::proto::{
     BlobAnnouncement, CalendarEvent, ClientRequest, ConversationList, DeviceCertificate,
-    Envelope, GroupKeyShare, MemberLocation, Message, MessageList, MessageReaction,
+    Envelope, GroupKeyShare, Message, MessageList,
 };
 use crate::store::{
     DatasetKind, DeviceStatus, EventRecord, GroupRecord, LocationRecord, PairingRecord,
@@ -16210,6 +16210,7 @@ mod tests {
     mod content_kinds;
 
     use super::*;
+    use crate::proto::{MemberLocation, MessageReaction};
     use ed25519_dalek::{Signer, SigningKey};
     use std::net::TcpStream;
 
