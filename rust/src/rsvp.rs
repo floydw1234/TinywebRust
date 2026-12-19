@@ -13,9 +13,10 @@ use ed25519_dalek::{Signer, SigningKey};
 use serde_json::{json, Value};
 
 use crate::events::EVENT_ID_SIZE;
+use crate::content::{ContentKind, ReadTable, Rejection, Rules, Sound};
 use crate::keystore::{self, MemberKeystore};
 use crate::proto::{Envelope, EnvelopeHeader};
-use crate::store::{Store, PUBKEY_SIZE};
+use crate::store::{DatasetKind, Store, PUBKEY_SIZE};
 use crate::validation;
 
 /// `CONTENT_EVENT_RSVP`. Next free after `CONTENT_HOUSE_ANNOUNCEMENT` (179).
@@ -284,6 +285,59 @@ fn verify_event_rsvp_envelope_inner(
         actor_member_pubkey: actor_member,
         actor_device_pubkey: actor_device,
     })
+}
+
+/// Whether someone is coming to an event (`CONTENT_EVENT_RSVP`).
+pub struct RsvpKind;
+
+impl ContentKind for RsvpKind {
+    fn rules(&self) -> &'static Rules {
+        &Rules {
+            content_type: CONTENT_EVENT_RSVP,
+            name: "event rsvp",
+            title: "Event RSVP",
+            author: "Event RSVP actor",
+            table: Some(ReadTable {
+                name: "event_rsvps",
+                project: Store::event_rsvps_project_pending,
+            }),
+            house_only: false,
+            guests_may_submit: true,
+            guests_may_read: true,
+            relayed: false,
+            members_read_all: true,
+        }
+    }
+
+    fn check_record(
+        &self,
+        store: &Store,
+        envelope: &Envelope,
+        now: u64,
+    ) -> std::result::Result<Sound, Rejection> {
+        let record = verify_event_rsvp_envelope(store, envelope, now).map_err(Rejection::record)?;
+        Ok(Sound::by(record.actor_member_pubkey))
+    }
+
+    /// The record names only a device. A family looks its member up; a
+    /// neighborhood holds no devices, so there the member is whoever
+    /// submits it, and the device must be theirs.
+    fn check_record_from(
+        &self,
+        store: &Store,
+        envelope: &Envelope,
+        requester: &[u8; PUBKEY_SIZE],
+        now: u64,
+    ) -> std::result::Result<Sound, Rejection> {
+        match store.dataset_kind() {
+            DatasetKind::Home => self.check_record(store, envelope, now),
+            DatasetKind::Neighborhood => {
+                let record = verify_event_rsvp_envelope_for_member(store, envelope, now, requester)
+                    .map_err(Rejection::record)?;
+                Ok(Sound::by(record.actor_member_pubkey))
+            }
+        }
+    }
 }
 
 #[cfg(test)]

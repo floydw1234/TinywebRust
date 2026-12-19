@@ -28,7 +28,7 @@ use ed25519_dalek::{Signature, Signer, SigningKey, Verifier, VerifyingKey};
 use prost::Message as _;
 use sha2::{Digest, Sha256};
 
-use crate::content::{ContentKind, ReadTable, Rejection, Rules};
+use crate::content::{ContentKind, ReadTable, Rejection, Rules, Sound};
 use crate::policy::family::{self, Person, Remote};
 use crate::keystore::{self, MemberKeystore};
 use crate::proto::{CouchChat, CouchSeat, Envelope, EnvelopeHeader, TvState};
@@ -488,9 +488,9 @@ impl ContentKind for StateKind {
         store: &Store,
         envelope: &Envelope,
         now: u64,
-    ) -> std::result::Result<Vec<u8>, Rejection> {
+    ) -> std::result::Result<Sound, Rejection> {
         let record = verify_tv_state_envelope(store, envelope, now).map_err(Rejection::from)?;
-        Ok(record.actor_member_pubkey)
+        Ok(Sound::by(record.actor_member_pubkey))
     }
 }
 
@@ -522,9 +522,9 @@ impl ContentKind for SeatKind {
         store: &Store,
         envelope: &Envelope,
         now: u64,
-    ) -> std::result::Result<Vec<u8>, Rejection> {
+    ) -> std::result::Result<Sound, Rejection> {
         let record = verify_couch_seat_envelope(store, envelope, now).map_err(Rejection::from)?;
-        Ok(record.actor_member_pubkey)
+        Ok(Sound::by(record.actor_member_pubkey))
     }
 }
 
@@ -555,9 +555,9 @@ impl ContentKind for ChatKind {
         store: &Store,
         envelope: &Envelope,
         now: u64,
-    ) -> std::result::Result<Vec<u8>, Rejection> {
+    ) -> std::result::Result<Sound, Rejection> {
         let record = verify_couch_chat_envelope(store, envelope, now).map_err(Rejection::from)?;
-        Ok(record.actor_member_pubkey)
+        Ok(Sound::by(record.actor_member_pubkey))
     }
 }
 

@@ -12,9 +12,10 @@ use std::fmt;
 use ed25519_dalek::{Signer, SigningKey};
 use serde_json::{json, Value};
 
+use crate::content::{ContentKind, ReadTable, Rejection, Rules, Sound};
 use crate::keystore::{self, MemberKeystore};
 use crate::proto::{Envelope, EnvelopeHeader};
-use crate::store::{Store, PUBKEY_SIZE};
+use crate::store::{DatasetKind, Store, PUBKEY_SIZE};
 use crate::validation;
 
 /// `CONTENT_HOUSE_ANNOUNCEMENT`. Next free after `CONTENT_LOBBY_SIGNAL` (178).
@@ -296,6 +297,69 @@ fn verify_house_announcement_envelope_inner(
         actor_member_pubkey: actor_member,
         actor_device_pubkey: actor_device,
     })
+}
+
+/// An announcement to the house, or from a family's founder to the
+/// neighborhood (`CONTENT_HOUSE_ANNOUNCEMENT`). Guests may only read
+/// them.
+pub struct AnnouncementKind;
+
+impl ContentKind for AnnouncementKind {
+    fn rules(&self) -> &'static Rules {
+        &Rules {
+            content_type: CONTENT_HOUSE_ANNOUNCEMENT,
+            name: "house announcement",
+            title: "House announcement",
+            author: "House announcement actor",
+            table: Some(ReadTable {
+                name: "house_announcements",
+                project: Store::house_announcements_project_pending,
+            }),
+            house_only: false,
+            guests_may_submit: false,
+            guests_may_read: true,
+            relayed: false,
+            members_read_all: true,
+        }
+    }
+
+    fn check_record(
+        &self,
+        store: &Store,
+        envelope: &Envelope,
+        now: u64,
+    ) -> std::result::Result<Sound, Rejection> {
+        let record = verify_house_announcement_envelope(store, envelope, now).map_err(Rejection::record)?;
+        Ok(Sound::by(record.actor_member_pubkey))
+    }
+
+    /// The record names only a device. A family looks its member up; a
+    /// neighborhood holds no devices, so there the member is whoever
+    /// submits it, and the device must be theirs.
+    fn check_record_from(
+        &self,
+        store: &Store,
+        envelope: &Envelope,
+        requester: &[u8; PUBKEY_SIZE],
+        now: u64,
+    ) -> std::result::Result<Sound, Rejection> {
+        match store.dataset_kind() {
+            DatasetKind::Home => self.check_record(store, envelope, now),
+            DatasetKind::Neighborhood => {
+                let record = verify_house_announcement_envelope_for_member(store, envelope, now, requester)
+                    .map_err(Rejection::record)?;
+                Ok(Sound::by(record.actor_member_pubkey))
+            }
+        }
+    }
+
+    fn may_submit(
+        &self,
+        store: &Store,
+        requester: &[u8; PUBKEY_SIZE],
+    ) -> crate::store::Result<crate::policy::Verdict> {
+        store.may_post_announcement(requester)
+    }
 }
 
 #[cfg(test)]

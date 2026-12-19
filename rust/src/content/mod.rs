@@ -18,18 +18,24 @@ use crate::store::{Store, PUBKEY_SIZE};
 
 /// Every content type that has moved.
 static KINDS: &[&dyn ContentKind] = &[
+    &crate::events::EventKind,
     &crate::reactions::ReactionKind,
     &crate::locations::LocationKind,
     &crate::watch::ProgressKind,
     &crate::tv::StateKind,
     &crate::tv::SeatKind,
     &crate::tv::ChatKind,
+    &crate::calls::CallSignalKind,
     &crate::missed::NoteKind,
     &crate::groupcalls::NoteKind,
     &crate::games::RecordKind,
     &crate::games::ChatKind,
     &crate::photocomments::CommentKind,
     &crate::photoposts::PostKind,
+    &crate::lobby::LobbyPresenceKind,
+    &crate::lobby::LobbySignalKind,
+    &crate::intercom::AnnouncementKind,
+    &crate::rsvp::RsvpKind,
     &crate::chores::DefinitionKind,
     &crate::chores::UpdateKind,
 ];
@@ -84,6 +90,53 @@ pub struct ReadTable {
     /// Fold stored records that are not in the table yet, returning how
     /// many were new.
     pub project: fn(&Store) -> crate::store::Result<usize>,
+}
+
+/// A record that stands up, and what follows from it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Sound {
+    /// The member it belongs to.
+    pub owner: Vec<u8>,
+    /// How long this box keeps it, when a member submits it here.
+    pub keep: Keep,
+    /// The member whose phones to wake, when a member submits it here.
+    pub wake: Option<[u8; PUBKEY_SIZE]>,
+}
+
+impl Sound {
+    /// A record by `owner`, kept for the usual time, waking nobody.
+    pub fn by(owner: impl Into<Vec<u8>>) -> Self {
+        Sound { owner: owner.into(), keep: Keep::Usual, wake: None }
+    }
+
+    pub fn keeping(self, keep: Keep) -> Self {
+        Sound { keep, ..self }
+    }
+
+    pub fn waking(self, member: Option<[u8; PUBKEY_SIZE]>) -> Self {
+        Sound { wake: member, ..self }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Keep {
+    /// As long as the box keeps messages.
+    Usual,
+    /// Until this time, however long messages are kept.
+    Until(u64),
+    /// As long as messages, and at least until this time.
+    AtLeastUntil(u64),
+}
+
+impl Keep {
+    /// When the record expires, given when a message would.
+    pub fn expires_at(self, usual: u64) -> u64 {
+        match self {
+            Keep::Usual => usual,
+            Keep::Until(time) => time,
+            Keep::AtLeastUntil(time) => usual.max(time),
+        }
+    }
 }
 
 /// Why a record does not stand up.
@@ -141,10 +194,31 @@ pub trait ContentKind: Sync {
     fn rules(&self) -> &'static Rules;
 
     /// Check one record, whichever way it got here: well formed, signed
-    /// by the device it names, and allowed. Returns the member it
-    /// belongs to. This is all that is asked of a record another box
+    /// by the device it names, and allowed. This is all that is asked of a record another box
     /// passes on, since those can arrive in any order.
-    fn check_record(&self, store: &Store, envelope: &Envelope, now: u64) -> Result<Vec<u8>, Rejection>;
+    fn check_record(&self, store: &Store, envelope: &Envelope, now: u64) -> Result<Sound, Rejection>;
+
+    /// [`ContentKind::check_record`] for a record `requester` submits.
+    /// Differs only for a type whose records name no member.
+    fn check_record_from(
+        &self,
+        store: &Store,
+        envelope: &Envelope,
+        _requester: &[u8; PUBKEY_SIZE],
+        now: u64,
+    ) -> Result<Sound, Rejection> {
+        self.check_record(store, envelope, now)
+    }
+
+    /// Whether this member may submit this type at all, asked before
+    /// looking at the record. Most types are open to every member.
+    fn may_submit(
+        &self,
+        _store: &Store,
+        _requester: &[u8; PUBKEY_SIZE],
+    ) -> crate::store::Result<policy::Verdict> {
+        Ok(Ok(()))
+    }
 
     /// Whether a sound record a member submits may follow what this box
     /// already holds. Most types have no order to keep.
@@ -160,16 +234,18 @@ pub trait ContentKind: Sync {
         envelope: &Envelope,
         requester: &[u8; PUBKEY_SIZE],
         now: u64,
-    ) -> Result<(), Refusal> {
+    ) -> Result<Sound, Refusal> {
+        self.may_submit(store, requester)??;
         let Rules { title, author, .. } = self.rules();
-        let owner = self.check_record(store, envelope, now).map_err(|e| match e {
+        let sound = self.check_record_from(store, envelope, requester, now).map_err(|e| match e {
             Rejection::Record(reason) => Refusal::new(403, format!("{title} rejected: {reason}")),
             Rejection::Rule(refusal) => refusal.into(),
         })?;
-        if owner != requester {
+        if sound.owner != requester {
             return Err(Refusal::new(403, format!("{author} must be the requesting member")));
         }
-        self.check_follows(store, envelope)
+        self.check_follows(store, envelope)?;
+        Ok(sound)
     }
 
     /// Which record this is, for log lines. Never its content.
