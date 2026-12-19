@@ -3,7 +3,9 @@
 use serde_json::json;
 use sha2::{Digest, Sha256};
 
-use crate::api::{ApiState, authenticate_enrolled, has_auth_headers, Request, Response};
+use crate::api::{ApiState, Request, Response};
+use crate::api::auth::has_auth_headers;
+use crate::api::auth::authenticate_enrolled;
 use crate::sync::hex_decode_32;
 use crate::hex_encode;
 use crate::watch::routes::stream_token_member;

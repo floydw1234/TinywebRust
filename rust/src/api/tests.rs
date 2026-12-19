@@ -6,7 +6,9 @@ mod watch_routes;
 use super::*;
 use crate::proto::{BlobAnnouncement, CalendarEvent, MemberLocation, MessageReaction};
 use ed25519_dalek::{Signer, SigningKey};
-use std::net::TcpStream;
+use std::net::{TcpListener, TcpStream};
+use std::collections::HashMap;
+use std::io::Write;
 
 // --- accept loop: a failed accept never stops the server ---
 
@@ -8497,6 +8499,13 @@ fn setup_status_reports_fresh_before_and_not_fresh_after() {
 use crate::keystore::MemberKeystore;
 use crate::proto::GroupMessage;
 use crate::watch::routes::{STREAM_TOKEN_BYTES, STREAM_TOKEN_TTL_SECONDS};
+use crate::api::server::{handle_io_connection, relay_dispatch, run_accept_loop};
+use crate::api::bench::{
+    bench_cache_control, bench_content_type, constant_time_eq, strip_api_prefix,
+};
+use crate::api::paths::allowed_methods_for;
+use crate::api::datasets::primary_family_member_pubkeys;
+use crate::api::http::{find_subslice, read_request, ReadRequestResult, write_response};
 
 /// A group-capable test member: a `MemberKeystore` (member
 /// key + one "phone" device key) enrolled in the state's

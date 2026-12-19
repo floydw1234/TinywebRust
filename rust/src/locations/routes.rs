@@ -3,7 +3,8 @@
 use serde_json::json;
 
 use crate::locations::tables::LocationRecord;
-use crate::api::{ApiState, authenticate_enrolled, location_can_view, Request, Response};
+use crate::api::{ApiState, location_can_view, Request, Response};
+use crate::api::auth::authenticate_enrolled;
 use crate::hex_encode;
 
 fn locations_reject(context: &str, reason: &str) {

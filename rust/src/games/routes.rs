@@ -4,7 +4,8 @@ use serde_json::json;
 
 use super::tables::GameRecordRow;
 use super::GAME_ID_SIZE;
-use crate::api::{authenticate_enrolled, hex_decode, hex_encode, ApiState, Request, Response};
+use crate::api::{hex_decode, hex_encode, ApiState, Request, Response};
+use crate::api::auth::authenticate_enrolled;
 use crate::store::lock_store;
 
 fn reject(context: &str, reason: &str) {
