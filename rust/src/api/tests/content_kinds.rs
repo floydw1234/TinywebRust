@@ -194,3 +194,33 @@ fn games_are_closed_to_guests_and_the_relay() {
     assert_eq!(answer(&relay, &alice, &record(&alice, 0, "setout", &[&alice, &bob])), sealed_only);
     assert_eq!(answer(&relay, &alice, &chat(&alice, "hi")), sealed_only);
 }
+
+/// Records passed on by another box may arrive in any order, so only
+/// the record itself is checked: a forged one is refused unstored.
+#[test]
+fn game_records_passed_on_by_a_box_are_checked_but_not_for_order() {
+    let home = empty_state();
+    let alice = group_test_member(&home, "Alice");
+    let bob = group_test_member(&home, "Bob");
+    let mut service = crate::gossip::GossipService::new(0, None, None);
+    let pipeline = service.attach_ingest(home.store.clone(), home.validation_config.clone(), None);
+
+    let mut forged = record(&alice, 0, "setout", &[&alice, &bob]);
+    forged.payload_ciphertext = record(&bob, 0, "setout", &[&alice, &bob]).payload_ciphertext;
+    assert!(pipeline.ingest_envelope(&forged, None).is_err());
+    let empty = pipeline.ingest_envelope(&chat(&alice, ""), None).unwrap_err().to_string();
+    assert!(empty.contains("game chat rejected: malformed: chat text is empty"), "{empty}");
+    let no_players = pipeline
+        .ingest_envelope(&record(&alice, 0, "setout", &[]), None)
+        .unwrap_err()
+        .to_string();
+    assert!(no_players.contains("game record rejected: malformed: setout must seat"), "{no_players}");
+    assert_eq!(stored_envelopes(&home), 0);
+
+    pipeline.ingest_envelope(&record(&bob, 1, "move", &[]), None).unwrap();
+    pipeline.ingest_envelope(&record(&alice, 0, "setout", &[&alice, &bob]), None).unwrap();
+    pipeline.ingest_envelope(&chat(&bob, "hi"), None).unwrap();
+    let store = home.store.lock().unwrap();
+    assert_eq!(store.game_chain_len(&GAME).unwrap(), 2);
+    assert_eq!(store.game_chats_for_game(&GAME, 0).unwrap().len(), 1);
+}

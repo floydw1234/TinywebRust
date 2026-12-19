@@ -13,11 +13,12 @@
 //! family's games are the family's business, visible inside
 //! the house by design.
 //!
-//! The API submit path additionally enforces the chain rule
-//! against the projection (one setout per game, seq is the
-//! next chain position, actors are players of the game); this
-//! module verifies the records themselves: structure, header
-//! agreement, both signatures, and enrollment.
+//! This module owns both content types ([`RecordKind`],
+//! [`ChatKind`]): the records themselves (structure, header
+//! agreement, both signatures, enrollment) and, for a record a
+//! member submits, the chain rule against the projection (one
+//! setout per game, seq is the next chain position, actors are
+//! players of the game).
 
 use std::fmt;
 
@@ -25,6 +26,7 @@ use ed25519_dalek::{Signature, Signer, SigningKey, Verifier, VerifyingKey};
 use prost::Message as _;
 use sha2::{Digest, Sha256};
 
+use crate::content::{ContentKind, Refusal, Rules};
 use crate::keystore::{self, MemberKeystore};
 use crate::proto::{Envelope, EnvelopeHeader, GameChat, GameRecord};
 use crate::store::{Store, PUBKEY_SIZE};
@@ -341,9 +343,9 @@ fn check_actor_enrolled(
 /// submission (API): structure, header/payload agreement, the
 /// envelope signature, the record signature, and the acting
 /// device's enrollment. The chain rule (seq position, one
-/// setout per game) is enforced by the API submit path
-/// against the projection, not here, so records that arrive
-/// by gossip out of order still verify. Every rejection is
+/// setout per game) is [`check_chain`], applied to submitted
+/// records only, so records that arrive by gossip out of
+/// order still verify. Every rejection is
 /// logged with its reason. Returns the parsed record.
 pub fn verify_game_record_envelope(
     store: &Store,
@@ -482,6 +484,133 @@ fn verify_game_chat_envelope_inner(
     verify_digest_signature(actor_device, &digest, &chat.signature)?;
     check_actor_enrolled(store, actor_member, actor_device, now)?;
     Ok(chat)
+}
+
+/// The chain rule, against the projection: one setout per game,
+/// each later record takes the next seq, and only players act.
+fn check_chain(store: &Store, record: &GameRecord) -> std::result::Result<(), Refusal> {
+    let setout = store.game_setout(&record.game_id)?;
+    if record.kind == "setout" {
+        return match setout {
+            Some(_) => Err(Refusal::new(400, "Game is already set out")),
+            None => Ok(()),
+        };
+    }
+    let Some(setout) = setout else {
+        return Err(Refusal::new(400, "Unknown game"));
+    };
+    if !setout.players.iter().any(|p| p == &record.actor_member_pubkey) {
+        return Err(Refusal::new(403, "Only the game's players may act in it"));
+    }
+    if record.seq != store.game_chain_len(&record.game_id)? {
+        return Err(Refusal::new(400, "Record seq is not the next chain position"));
+    }
+    Ok(())
+}
+
+/// One entry in a game's chain (`CONTENT_GAME_RECORD`).
+pub struct RecordKind;
+
+impl ContentKind for RecordKind {
+    fn rules(&self) -> &'static Rules {
+        &Rules {
+            content_type: CONTENT_GAME_RECORD,
+            name: "game record",
+            table: "game_records",
+            house_only: false,
+            guests_may_submit: false,
+            guests_may_read: false,
+            relayed: false,
+            members_read_all: true,
+        }
+    }
+
+    fn check_submitted(
+        &self,
+        store: &Store,
+        envelope: &Envelope,
+        requester: &[u8; PUBKEY_SIZE],
+        now: u64,
+    ) -> std::result::Result<(), Refusal> {
+        let record = verify_game_record_envelope(store, envelope, now)
+            .map_err(|e| Refusal::new(403, format!("Game record rejected: {e}")))?;
+        if record.actor_member_pubkey != requester.as_slice() {
+            return Err(Refusal::new(403, "Game record actor must be the requesting member"));
+        }
+        check_chain(store, &record)
+    }
+
+    fn check_passed_on(
+        &self,
+        store: &Store,
+        envelope: &Envelope,
+        now: u64,
+    ) -> std::result::Result<(), String> {
+        verify_game_record_envelope(store, envelope, now).map(|_| ()).map_err(|e| e.to_string())
+    }
+
+    fn project(&self, store: &Store) -> crate::store::Result<usize> {
+        store.game_records_project_pending()
+    }
+
+    fn record_id(&self, envelope: &Envelope) -> String {
+        GameRecord::decode(envelope.payload_ciphertext.as_slice())
+            .map(|r| format!("game={} seq={}", hex(&r.game_id), r.seq))
+            .unwrap_or_else(|_| "?".into())
+    }
+}
+
+/// One line of match chat (`CONTENT_GAME_CHAT`). Any member may talk
+/// beside a game, not only its players.
+pub struct ChatKind;
+
+impl ContentKind for ChatKind {
+    fn rules(&self) -> &'static Rules {
+        &Rules {
+            content_type: CONTENT_GAME_CHAT,
+            name: "game chat",
+            table: "game_chats",
+            house_only: false,
+            guests_may_submit: false,
+            guests_may_read: false,
+            relayed: false,
+            members_read_all: true,
+        }
+    }
+
+    fn check_submitted(
+        &self,
+        store: &Store,
+        envelope: &Envelope,
+        requester: &[u8; PUBKEY_SIZE],
+        now: u64,
+    ) -> std::result::Result<(), Refusal> {
+        let chat = verify_game_chat_envelope(store, envelope, now)
+            .map_err(|e| Refusal::new(403, format!("Game chat rejected: {e}")))?;
+        if chat.actor_member_pubkey != requester.as_slice() {
+            return Err(Refusal::new(403, "Game chat actor must be the requesting member"));
+        }
+        Ok(())
+    }
+
+    fn check_passed_on(
+        &self,
+        store: &Store,
+        envelope: &Envelope,
+        now: u64,
+    ) -> std::result::Result<(), String> {
+        verify_game_chat_envelope(store, envelope, now).map(|_| ()).map_err(|e| e.to_string())
+    }
+
+    fn project(&self, store: &Store) -> crate::store::Result<usize> {
+        store.game_chats_project_pending()
+    }
+
+    fn record_id(&self, envelope: &Envelope) -> String {
+        GameChat::decode(envelope.payload_ciphertext.as_slice())
+            .map(|c| format!("game={} chat={}", hex(&c.game_id), hex(&c.chat_id)))
+            .unwrap_or_else(|_| "?".into())
+    }
 }
 
 #[cfg(test)]
