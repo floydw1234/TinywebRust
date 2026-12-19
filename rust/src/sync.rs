@@ -3373,7 +3373,6 @@ mod tests {
     }
 
     fn announce_blob_on_disk(store: &Store, id: &[u8; 32], size: u64) {
-        store.blobs_init().unwrap();
         let digest = [0u8; 32];
         let sender = [0u8; 32];
         store
@@ -4128,7 +4127,6 @@ mod tests {
         let now = now_unix();
         let partial =
             serde_json::json!({"neighborhood_founder_pubkey": hex_encode(&nf_pk)}).to_string();
-        source.household_config_init().unwrap();
         source.connection().execute(
             "INSERT INTO household_config (key, value, updated_by, updated_at) VALUES ('clan_config', ?1, ?2, ?3)",
             rusqlite::params![partial, &nf_pk[..], now as i64],

@@ -1798,6 +1798,7 @@ mod tests {
                     rusqlite::params![&pubkey[..]],
                 )
                 .unwrap();
+            guard.upgrade_from_start();
             assert!(guard.node_trust_is_trusted(&pubkey).unwrap());
             assert!(!guard.gossip_ingest_sender_is_authorized(&pubkey).unwrap());
         }
@@ -1828,6 +1829,7 @@ mod tests {
                     rusqlite::params![&pubkey[..], PIN],
                 )
                 .unwrap();
+            guard.upgrade_from_start();
             assert!(guard.node_trust_is_trusted(&pubkey).unwrap());
             assert_eq!(
                 guard.node_trust_get(&pubkey).unwrap().unwrap().source,
