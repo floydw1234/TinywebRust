@@ -24,7 +24,9 @@
 
 use std::collections::HashMap;
 use std::ops::{Deref, DerefMut};
-use std::sync::{Mutex, MutexGuard, OnceLock};
+use std::sync::{Mutex, MutexGuard};
+#[cfg(not(test))]
+use std::sync::OnceLock;
 use std::time::Instant;
 
 use crate::store::Store;
@@ -83,14 +85,22 @@ struct Registry {
     sites: HashMap<&'static str, SiteStats>,
 }
 
-static REGISTRY: OnceLock<Mutex<Registry>> = OnceLock::new();
-
+#[cfg(not(test))]
 fn registry() -> &'static Mutex<Registry> {
-    REGISTRY.get_or_init(|| {
-        Mutex::new(Registry {
-            sites: HashMap::new(),
-        })
-    })
+    static REGISTRY: OnceLock<Mutex<Registry>> = OnceLock::new();
+    REGISTRY.get_or_init(|| Mutex::new(Registry { sites: HashMap::new() }))
+}
+
+/// Tests run side by side in one process, and each runs on its own
+/// thread. One registry per thread keeps a sign-in in one test out of
+/// what another is counting.
+#[cfg(test)]
+fn registry() -> &'static Mutex<Registry> {
+    thread_local! {
+        static REGISTRY: &'static Mutex<Registry> =
+            Box::leak(Box::new(Mutex::new(Registry { sites: HashMap::new() })));
+    }
+    REGISTRY.with(|r| *r)
 }
 
 fn record_sample(site: &'static str, micros: u64) {
@@ -243,30 +253,12 @@ mod tests {
     use super::*;
     use std::time::Duration;
 
-    /// Serialize the registry-touching tests: the registry is one shared
-    /// global, and Rust runs tests in parallel within one binary.
-    static TEST_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
-
-    fn test_guard() -> std::sync::MutexGuard<'static, ()> {
-        TEST_LOCK
-            .get_or_init(|| Mutex::new(()))
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-    }
-
-    fn reset_registry() {
-        let mut reg = registry().lock().unwrap_or_else(|p| p.into_inner());
-        reg.sites.clear();
-    }
-
     fn find_site(snaps: &[SiteSnapshot], site: &str) -> Option<SiteSnapshot> {
         snaps.iter().find(|s| s.site == site).cloned()
     }
 
     #[test]
     fn held_guard_records_site_tagged_sample() {
-        let _t = test_guard();
-        reset_registry();
         let store = Mutex::new(Store::open_in_memory().unwrap());
         {
             let _guard = lock_store_site(&store, "test-site");
@@ -295,8 +287,6 @@ mod tests {
 
     #[test]
     fn uninstrumented_paths_record_nothing_extra() {
-        let _t = test_guard();
-        reset_registry();
         let store = Mutex::new(Store::open_in_memory().unwrap());
         // Plain acquisition, the shape of the ~620 uninstrumented sites.
         {
@@ -318,8 +308,6 @@ mod tests {
 
     #[test]
     fn instrumented_and_plain_holds_do_not_mix() {
-        let _t = test_guard();
-        reset_registry();
         let store = Mutex::new(Store::open_in_memory().unwrap());
         {
             let _guard = store.lock().unwrap();
@@ -348,8 +336,6 @@ mod tests {
 
     #[test]
     fn window_caps_but_lifetime_count_grows() {
-        let _t = test_guard();
-        reset_registry();
         for i in 0..(MAX_SAMPLES_PER_SITE + 500) {
             record_sample("cap-site", (i % 1000) as u64);
         }
@@ -363,8 +349,6 @@ mod tests {
 
     #[test]
     fn log_lines_carry_site_and_counts() {
-        let _t = test_guard();
-        reset_registry();
         record_sample(SITE_AUTH, 100);
         record_sample(SITE_AUTH, 300);
         let lines = render_log_lines();
