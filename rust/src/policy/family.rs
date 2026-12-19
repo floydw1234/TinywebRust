@@ -86,6 +86,12 @@ pub fn use_monitoring(actor: &Person) -> Verdict {
     parent_only(actor, "Only an admin may use monitoring")
 }
 
+/// Start a neighborhood, invite another family to one, or answer an
+/// invitation. Who a neighborhood lets in is its own rule.
+pub fn represent_in_neighborhoods(actor: &Person) -> Verdict {
+    founder_only(actor, "Only the family's founder can do this for the family in a neighborhood")
+}
+
 /// The house name and which apps are on.
 pub fn edit_house_config(actor: &Person) -> Verdict {
     parent_only(actor, "Only a household admin may update the household config")

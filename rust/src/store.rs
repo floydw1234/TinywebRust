@@ -5499,33 +5499,20 @@ impl Store {
             }))
     }
 
-    /// Host approver for a guest visit (FINAL knock model,
-    /// Dec 15, 2026): the host household founder, or any super
-    /// user of the host family. Super-user standing is read from
-    /// this store's role for a key in the host family's stored
-    /// hood roster (`Founder`/`SuperUser` roles only; the founder
-    /// key passes by identity). The API layer also accepts an
-    /// approver proven against the host family's home store on
-    /// the same box, where home roles live in production.
-    pub fn hood_host_approver(
+    /// `key`'s role in `founder`'s family, for a key in that family's
+    /// stored roster here; `None` for anyone else.
+    pub fn hood_family_role(
         &self,
-        host_founder: &[u8; PUBKEY_SIZE],
+        founder: &[u8; PUBKEY_SIZE],
         key: &[u8; PUBKEY_SIZE],
-    ) -> Result<bool> {
-        if key == host_founder {
-            return Ok(true);
+    ) -> Result<Option<HouseholdMemberRole>> {
+        if key == founder {
+            return Ok(Some(HouseholdMemberRole::Founder));
         }
-        let in_roster = matches!(
-            self.neighborhood_family_roster_get(host_founder)?,
-            Some(r) if r.member_pubkeys.contains(key)
-        );
-        if !in_roster {
-            return Ok(false);
+        match self.neighborhood_family_roster_get(founder)? {
+            Some(r) if r.member_pubkeys.contains(key) => Ok(Some(self.member_role_get(key)?)),
+            _ => Ok(None),
         }
-        Ok(matches!(
-            self.member_role_get(key)?,
-            HouseholdMemberRole::Founder | HouseholdMemberRole::SuperUser
-        ))
     }
 
     // -- clan config + Front Door founding invites ---------------
