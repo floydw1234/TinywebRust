@@ -54,6 +54,12 @@ pub fn approve_family(actor: &MemberKey, founder: Option<&MemberKey>) -> Verdict
     founder_only(actor, founder, "Only the neighborhood founder may approve a new family")
 }
 
+/// Ask a family to join. Only who can let them in may ask, so phones
+/// show this by `can_approve_families`.
+pub fn invite_family(actor: &MemberKey, founder: Option<&MemberKey>) -> Verdict {
+    founder_only(actor, founder, "Only the neighborhood founder can send invites")
+}
+
 pub fn remove_family(actor: &MemberKey, founder: Option<&MemberKey>) -> Verdict {
     founder_only(actor, founder, "Only the neighborhood founder may remove a family")
 }

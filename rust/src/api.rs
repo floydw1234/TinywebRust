@@ -2989,7 +2989,7 @@ impl DatasetRouter {
                     // so only the path is rewritten.
                     let mut routed = request.clone();
                     routed.path = remainder;
-                    let response = handle_request(&state, &routed);
+                    let response = handle_box_request(&state, &routed, Some(self));
                     if state.is_neighborhood
                         && response.status == 200
                         && is_remove_withdraw
@@ -3001,7 +3001,24 @@ impl DatasetRouter {
                 None => Response::json_error(404, "Not Found"),
             };
         }
-        handle_request(&self.primary, request)
+        handle_box_request(&self.primary, request, Some(self))
+    }
+
+    /// Who founded the neighborhood this box serves as `dataset`, by
+    /// that neighborhood's own record. `None` when there is none.
+    fn neighborhood_founder(
+        &self,
+        dataset: &str,
+    ) -> crate::store::Result<Option<[u8; PUBKEY_SIZE]>> {
+        let Some(state) = self.dataset_state(dataset).filter(|s| s.is_neighborhood) else {
+            return Ok(None);
+        };
+        if self.maybe_retire_neighborhood(dataset, &state) {
+            return Ok(None);
+        }
+        let store = crate::store::lock_store(&state.store);
+        let founder = store.membership().founder()?;
+        Ok(founder)
     }
 
     /// `GET /datasets`: one object per dataset, primary first.
@@ -4146,6 +4163,16 @@ fn carry_neighborhood_message_to_home(state: &ApiState, msg: &Message) {
 /// global OPTIONS first, then the gossipApi routes, then the
 /// messages, user-messages, location and auth modules in order.
 pub fn handle_request(state: &ApiState, request: &Request) -> Response {
+    handle_box_request(state, request, None)
+}
+
+/// [`handle_request`] for a dataset served beside others: `on_box` is
+/// how a family's route asks about a neighborhood on the same box.
+fn handle_box_request(
+    state: &ApiState,
+    request: &Request,
+    on_box: Option<&DatasetRouter>,
+) -> Response {
     if state.is_retired() {
         return Response::json_error(404, "Not Found in the neighborhood");
     }
@@ -4635,7 +4662,7 @@ pub fn handle_request(state: &ApiState, request: &Request) -> Response {
             _ => Response::json_error(405, "Method Not Allowed"),
         },
         Route::NeighborhoodInvite => match request.method.as_str() {
-            "POST" => handle_neighborhood_invite(state, request),
+            "POST" => handle_neighborhood_invite(state, request, on_box),
             _ => Response::json_error(405, "Method Not Allowed"),
         },
         Route::NeighborhoodRoster => match request.method.as_str() {
@@ -12060,7 +12087,14 @@ fn require_family_representative(
 /// that box's founder inbox (`transport: "direct"`); without
 /// one (or when delivery fails) the link + 3 words remain
 /// the transport (`transport: "words"`).
-fn handle_neighborhood_invite(state: &ApiState, request: &Request) -> Response {
+///
+/// Only the founder of the neighborhood the invite names may send it,
+/// by that neighborhood's own record on this box.
+fn handle_neighborhood_invite(
+    state: &ApiState,
+    request: &Request,
+    on_box: Option<&DatasetRouter>,
+) -> Response {
     if let Some(r) = frontdoor_refuse_neighborhood(state) {
         return r;
     }
@@ -12079,16 +12113,28 @@ fn handle_neighborhood_invite(state: &ApiState, request: &Request) -> Response {
         }
         let _ = claimed;
     }
-    let mut invite = match parse_founding_payload(&body) {
-        Some(mut inv) => {
-            inv.neighborhood_founder_pubkey = requester;
-            inv
-        }
-        None => {
-            founding_reject("invite payload malformed");
-            return Response::json_error(400, "Missing or invalid invite fields");
+    let Some(mut invite) = parse_founding_payload(&body) else {
+        founding_reject("invite payload malformed");
+        return Response::json_error(400, "Missing or invalid invite fields");
+    };
+    let founder = match on_box.map(|b| b.neighborhood_founder(&invite.neighborhood_dataset)) {
+        Some(Ok(founder)) => founder,
+        None => None,
+        Some(Err(e)) => {
+            founding_reject(&format!("invite: store error reading the neighborhood's founder: {e}"));
+            return Response::json_error(500, "Store error");
         }
     };
+    let verdict = crate::policy::neighborhood::invite_family(&requester, founder.as_ref());
+    if let Err(r) = enforce("neighborhood invite", &requester, verdict) {
+        return r;
+    }
+    invite.neighborhood_founder_pubkey = requester;
+    // A neighborhood is identified by its founder's household.
+    if invite.neighborhood_household_id != hex_encode(&requester) {
+        founding_reject("invite names another neighborhood's household id");
+        return Response::json_error(400, "neighborhood_household_id is not this neighborhood's");
+    }
     let now = now_epoch();
     if invite.expires_at <= now || invite.expires_at > now + REMOTE_INVITE_TTL_SECONDS + 60 {
         founding_reject("invite expires_at outside the 24 hour lifetime");
@@ -19583,6 +19629,89 @@ mod tests {
         let body = json!({ "organizer_pubkey": hex_encode(&third.member_pk) }).to_string().into_bytes();
         let put = prefixed(signed_request_with_body(&nf.member, &nf.member_pk, "PUT", "/neighborhood/organizer", "", now_epoch(), &body), "/d/hood");
         assert_eq!(router.handle(&put).status, 404);
+    }
+
+    /// Only who founded the neighborhood an invite names may send it
+    /// (William, Dec 19, 2026), and phones are told the same.
+    #[test]
+    fn only_the_neighborhoods_founder_sends_its_invites() {
+        use crate::store::HouseholdMemberRole as Role;
+        use ed25519_dalek::Signer as _;
+        // This box's family belongs to two neighborhoods: one its
+        // founder started, and one it joined.
+        let home = empty_state();
+        let family = [
+            ("founder", group_test_member(&home, "Founder")),
+            ("super user", p5_member(&home, "Parent", Role::SuperUser)),
+            ("user", p5_member(&home, "Kid", Role::User)),
+        ];
+        let ours = family[0].1.member_pk;
+        let keys: Vec<[u8; 32]> = family.iter().map(|(_, m)| m.member_pk).collect();
+        let others = group_test_member(&empty_state(), "Neighbor").member_pk;
+        let started = empty_state().with_neighborhood(true);
+        seed_hood_family(&started, &ours, &ours, &keys);
+        let joined = empty_state().with_neighborhood(true);
+        seed_hood_family(&joined, &others, &others, &[others]);
+        seed_hood_family(&joined, &others, &ours, &keys);
+        let router = DatasetRouter::new(home)
+            .with_dataset("started", started)
+            .with_dataset("joined", joined)
+            .with_dataset("cousins", empty_state());
+
+        let mut seed = 0u8;
+        let mut invite = |who: &GroupTestMember, dataset: &str, household: &[u8; 32]| {
+            seed += 1;
+            let id = [seed; 16];
+            let expires = now_epoch() + REMOTE_INVITE_TTL_SECONDS;
+            let verifier = [7u8; 32];
+            let sig = who.signing.sign(&crate::identity::remote_invite_digest(
+                &id, enroll_role_byte(Role::User), &who.member_pk,
+                enroll_kind_byte(crate::store::MembershipKind::Resident),
+                &hex_encode(household), expires, &verifier,
+            ));
+            let body = json!({
+                "invite_id": hex_encode(&id), "neighborhood_name": "Maple",
+                "neighborhood_dataset": dataset,
+                "neighborhood_founder_pubkey": hex_encode(&who.member_pk),
+                "neighborhood_household_id": hex_encode(household),
+                "invited_household_name": "New family", "expires_at": expires,
+                "verifier_hash": hex_encode(&verifier), "sealed_payload": "c2VhbGVk",
+                "signature": hex_encode(&sig.to_bytes()),
+            });
+            let resp = router.handle(&signed_json(who, "POST", "/neighborhood/invite", body));
+            let text = String::from_utf8_lossy(&resp.body).to_string();
+            let kept = router.primary().store.lock().unwrap()
+                .founding_invite_get(&hex_encode(&id)).unwrap();
+            assert_eq!(kept.is_some(), resp.status == 200, "{dataset}: {text}");
+            if let Some(kept) = kept {
+                assert_eq!(kept.neighborhood_founder_pubkey, who.member_pk);
+            }
+            (resp.status, text)
+        };
+
+        for (name, who) in &family {
+            for (dataset, founder) in [("started", ours), ("joined", others)] {
+                let read = prefixed(signed_get(who, "/neighborhood/members", ""), &format!("/d/{dataset}"));
+                let listed: serde_json::Value =
+                    serde_json::from_slice(&router.handle(&read).body).unwrap();
+                let told = listed["capabilities"]["can_approve_families"].as_bool().unwrap();
+                let (status, text) = invite(who, dataset, &founder);
+                assert_eq!(told, status == 200, "{name} {dataset}: {text}");
+                assert_eq!(told, *name == "founder" && dataset == "started", "{name} {dataset}");
+                if *name == "founder" && !told {
+                    assert_eq!(status, 403);
+                    assert!(text.contains("neighborhood_founder_only"), "{text}");
+                }
+            }
+        }
+        // No such neighborhood here, or a family's dataset: nobody's to invite to.
+        for dataset in ["nowhere", "cousins", "primary"] {
+            let (status, text) = invite(&family[0].1, dataset, &ours);
+            assert_eq!(status, 403, "{dataset}");
+            assert!(text.contains("neighborhood_founder_only"), "{text}");
+        }
+        // Theirs to invite to, but labelled as someone else's.
+        assert_eq!(invite(&family[0].1, "started", &others).0, 400);
     }
 
     #[test]
