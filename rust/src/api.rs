@@ -425,11 +425,11 @@ fn guest_shared_read_content_type(content_type: u32) -> bool {
         || content_type == crate::intercom::CONTENT_HOUSE_ANNOUNCEMENT
 }
 
-/// Whether a hood store is still empty for pair-approval bootstrap:
+/// Whether a hood store is still empty for the pair-decision bootstrap:
 /// no clan config, no member rows (any status), and no family rosters.
 /// While this holds, no principal can be a hood member yet, so pairing
 /// approval resolves its approver through the box-local home carry
-/// instead (see `handle_sync_pair_approve`). Reads stay on the
+/// instead (see `authorize_pair_decision`). Reads stay on the
 /// membership owners above; a storage failure propagates as `Err`.
 fn hood_pair_bootstrap_open(store: &Store) -> crate::store::Result<bool> {
     if !store.neighborhood_members_list()?.is_empty() {
@@ -522,7 +522,8 @@ pub fn validate_request_auth_at(
     // replay checks above stay intact for them; every other route
     // stays member-gated. Pairing bootstrap (same shape): on a
     // neighborhood dataset whose store is still empty
-    // (`hood_pair_bootstrap_open`), `SyncPairApprove` is exempt too —
+    // (`hood_pair_bootstrap_open`), `SyncPairApprove` and
+    // `SyncPairDeny` are exempt too —
     // replication cannot create the membership a pair approver would
     // need before the pairing that admits replication exists. The
     // handler then carries its own authorization (the box-local home
@@ -538,7 +539,7 @@ pub fn validate_request_auth_at(
     // Who is a member is the dataset's membership owner's answer
     // (`Store::membership`).
     let pair_bootstrap_route = if store.dataset_kind() == DatasetKind::Neighborhood
-        && matches!(route(&request.path), Route::SyncPairApprove)
+        && matches!(route(&request.path), Route::SyncPairApprove | Route::SyncPairDeny)
     {
         match hood_pair_bootstrap_open(store) {
             Ok(v) => v,
@@ -5881,8 +5882,12 @@ fn handle_enroll_presence_challenge(state: &ApiState, request: &Request) -> Resp
             return Response::json_error(401, e.error_string());
         }
     };
-    let is_admin = match store.membership().is_parent_class(&requester) {
-        Ok(v) => v,
+    match store.may_approve_newcomer(&requester) {
+        Ok(verdict) => {
+            if let Err(r) = enforce("presence challenge", &requester, verdict) {
+                return r;
+            }
+        }
         Err(e) => {
             enroll_reject(
                 "presence-challenge",
@@ -5890,19 +5895,6 @@ fn handle_enroll_presence_challenge(state: &ApiState, request: &Request) -> Resp
             );
             return Response::json_error(500, "Store error");
         }
-    };
-    if !is_admin {
-        enroll_reject(
-            "presence-challenge",
-            &format!(
-                "{} is not a household admin",
-                enroll_key_prefix(&requester)
-            ),
-        );
-        return Response::json_error(
-            403,
-            "Only household admins may create presence challenges",
-        );
     }
     // The same device-trust rule `is_enrolled` applies,
     // propagated: a storage failure is a 500, never the
@@ -6160,22 +6152,16 @@ fn handle_enroll_approve(state: &ApiState, request: &Request) -> Response {
                     return Response::json_error(500, "Store error");
                 }
             }
-            match store.member_is_admin(&approver_member) {
-                Ok(true) => {}
-                Ok(false) => {
-                    enroll_reject(
-                        &context,
-                        &format!(
-                            "approver member={} is not a household admin",
-                            enroll_key_prefix(&approver_member)
-                        ),
-                    );
-                    return Response::json_error(403, "Only an admin may approve enrollment");
-                }
-                Err(e) => {
-                    enroll_reject(&context, &format!("store error reading approver admin: {e}"));
-                    return Response::json_error(500, "Store error");
-                }
+            let approver = match load_person(&store, &approver_member) {
+                Ok(p) => p,
+                Err(r) => return r,
+            };
+            if let Err(r) = enforce(
+                &context,
+                &approver_member,
+                crate::policy::family::approve_newcomer(&approver),
+            ) {
+                return r;
             }
             match store.device_is_trusted(&approver_member, &approver_device, now) {
                 Ok(true) => {}
@@ -6234,27 +6220,12 @@ fn handle_enroll_approve(state: &ApiState, request: &Request) -> Response {
                 enroll_reject(&context, "helper enrollment requires approval_version 3");
                 return Response::json_error(400, "Helper enrollment requires approval_version 3");
             }
-            if signed_role.role == crate::store::HouseholdMemberRole::SuperUser {
-                match store.member_role_get(&approver_member) {
-                    Ok(crate::store::HouseholdMemberRole::Founder) => {}
-                    Ok(_) => {
-                        enroll_reject(
-                            &context,
-                            &format!(
-                                "approver member={} is not the founder; only the founder may enroll a super_user",
-                                enroll_key_prefix(&approver_member)
-                            ),
-                        );
-                        return Response::json_error(
-                            403,
-                            "Only the founder may enroll a super_user",
-                        );
-                    }
-                    Err(e) => {
-                        enroll_reject(&context, &format!("store error loading approver role: {e}"));
-                        return Response::json_error(500, "Internal error");
-                    }
-                }
+            if let Err(r) = enforce(
+                &context,
+                &approver_member,
+                crate::policy::family::approve_newcomer_as(&approver, signed_role.role),
+            ) {
+                return r;
             }
             signed_enroll_role = Some(signed_role);
             let verify_result = if approval_version >= 2 {
@@ -6605,21 +6576,12 @@ fn handle_backup_key_delete(state: &ApiState, request: &Request) -> Response {
         }
     }
     let store = crate::store::lock_store(&state.store);
-    if target != requester {
-        match store.member_role_get(&requester) {
-            Ok(crate::store::HouseholdMemberRole::Founder) => {}
-            Ok(_) => {
-                backup_key_reject("delete", "only the founder may clear another member's backup key");
-                return Response::json_error(
-                    403,
-                    "Only the founder may clear another member's backup key",
-                );
-            }
-            Err(e) => {
-                backup_key_reject("delete", &format!("store error reading founder standing: {e}"));
-                return Response::json_error(500, "Store error");
-            }
-        }
+    let verdict = match load_person(&store, &requester) {
+        Ok(actor) => crate::policy::family::clear_backup_key(&actor, &target),
+        Err(r) => return r,
+    };
+    if let Err(r) = enforce("backup key clear", &requester, verdict) {
+        return r;
     }
     let now = now_epoch();
     match store.backup_key_clear(&target, &requester, now) {
@@ -6644,9 +6606,14 @@ fn handle_backup_key_delete(state: &ApiState, request: &Request) -> Response {
 /// member may check whether a member has a backup key. Replies
 /// `backup_pubkey` + `updated_at`, or both `null` when none.
 fn handle_backup_key_get(state: &ApiState, request: &Request) -> Response {
-    if let Err(r) = authenticate_enrolled(state, request, "backup-key get") {
-        return r;
-    }
+    let requester = match authenticate_enrolled(state, request, "backup-key get") {
+        Ok(k) => k,
+        Err(r) => return r,
+    };
+    let viewer = match load_person(&crate::store::lock_store(&state.store), &requester) {
+        Ok(p) => p,
+        Err(r) => return r,
+    };
     let Some(hex) = request.query_var("member") else {
         backup_key_reject("get", "missing member query");
         return Response::json_error(400, "Missing member");
@@ -6656,20 +6623,20 @@ fn handle_backup_key_get(state: &ApiState, request: &Request) -> Response {
         return Response::json_error(400, "Invalid member");
     };
     let store = crate::store::lock_store(&state.store);
-    match store.backup_key_get(&target) {
-        Ok(Some(row)) => Response::json(200, backup_key_json(&row).to_string()),
-        Ok(None) => Response::json(
-            200,
-            json!({
-                "member_pubkey": hex_encode(&target),
-                "backup_pubkey": serde_json::Value::Null,
-                "set_by": serde_json::Value::Null,
-                "updated_at": serde_json::Value::Null,
-            })
-            .to_string(),
-        ),
-        Err(_) => Response::json_error(500, "Store error"),
-    }
+    let mut body = match store.backup_key_get(&target) {
+        Ok(Some(row)) => backup_key_json(&row),
+        Ok(None) => json!({
+            "member_pubkey": hex_encode(&target),
+            "backup_pubkey": serde_json::Value::Null,
+            "set_by": serde_json::Value::Null,
+            "updated_at": serde_json::Value::Null,
+        }),
+        Err(_) => return Response::json_error(500, "Store error"),
+    };
+    body["capabilities"] = json!({
+        "can_clear": crate::policy::allowed(crate::policy::family::clear_backup_key(&viewer, &target)),
+    });
+    Response::json(200, body.to_string())
 }
 
 /// `POST /enroll/backup-approve` — the backup blessing (Brief
@@ -6941,8 +6908,23 @@ fn handle_enroll_pending(state: &ApiState, request: &Request) -> Response {
         }
     }
     let caller_prefix = enroll_key_prefix(&requester);
+    let capabilities = match load_person(&store, &requester) {
+        Ok(viewer) => {
+            let roles: Vec<&str> = crate::policy::family::newcomer_roles(&viewer)
+                .iter()
+                .map(|r| r.as_str())
+                .collect();
+            json!({
+                "can_approve": crate::policy::allowed(
+                    crate::policy::family::approve_newcomer(&viewer),
+                ),
+                "assignable_roles": roles,
+            })
+        }
+        Err(r) => return r,
+    };
     let Some(code) = request.query_var("code") else {
-        return handle_enroll_pending_list(&store, request, &caller_prefix);
+        return handle_enroll_pending_list(&store, request, &caller_prefix, capabilities);
     };
     let invite_filter = request.query_var("invite_id");
     let invite_filter_log = invite_filter
@@ -6987,7 +6969,7 @@ fn handle_enroll_pending(state: &ApiState, request: &Request) -> Response {
             json!({ "status": record.status }).to_string(),
         );
     }
-    let pending = match pending_entry(&record) {
+    let mut pending = match pending_entry(&record) {
         Ok(p) => p,
         Err(e) => {
             enroll_reject("pending", &format!("stored certificate does not decode: {e}"));
@@ -7005,13 +6987,19 @@ fn handle_enroll_pending(state: &ApiState, request: &Request) -> Response {
             .unwrap_or_else(|| "none".to_string()),
         record.expires_at
     ));
+    pending["capabilities"] = capabilities;
     Response::json(200, pending.to_string())
 }
 
 /// List form of `GET /enroll/pending` (no `code`): every
 /// still-pending enrollment for an already-authorized caller,
 /// optionally filtered to one `invite_id`.
-fn handle_enroll_pending_list(store: &Store, request: &Request, caller_prefix: &str) -> Response {
+fn handle_enroll_pending_list(
+    store: &Store,
+    request: &Request,
+    caller_prefix: &str,
+    capabilities: serde_json::Value,
+) -> Response {
     let invite_filter = request.query_var("invite_id");
     if let Some(filter) = &invite_filter {
         if !is_valid_invite_id(filter) {
@@ -7059,7 +7047,7 @@ fn handle_enroll_pending_list(store: &Store, request: &Request, caller_prefix: &
             "pending caller={caller_prefix} form=list returned={returned}"
         )),
     }
-    Response::json(200, json!({ "pending": entries }).to_string())
+    Response::json(200, json!({ "pending": entries, "capabilities": capabilities }).to_string())
 }
 
 // -- first-run setup -------------------------------------------------------
@@ -8685,6 +8673,9 @@ fn handle_content_submit(state: &ApiState, request: &Request) -> Response {
                     Ok(s) => s,
                     Err(e) => {
                         content_reject("submit tv state", &format!("tv state rejected: {e}"));
+                        if let crate::tv::Error::Refused(refusal) = &e {
+                            return Response::refused(refusal);
+                        }
                         return Response::json_error(403, &format!("TV state rejected: {e}"));
                     }
                 };
@@ -8998,6 +8989,9 @@ fn handle_content_submit(state: &ApiState, request: &Request) -> Response {
                             "submit chore definition",
                             &format!("chore definition rejected: {e}"),
                         );
+                        if let crate::chores::Error::Refused(refusal) = &e {
+                            return Response::refused(refusal);
+                        }
                         return Response::json_error(
                             403,
                             &format!("Chore definition rejected: {e}"),
@@ -9027,6 +9021,9 @@ fn handle_content_submit(state: &ApiState, request: &Request) -> Response {
                             "submit chore update",
                             &format!("chore update rejected: {e}"),
                         );
+                        if let crate::chores::Error::Refused(refusal) = &e {
+                            return Response::refused(refusal);
+                        }
                         return Response::json_error(403, &format!("Chore update rejected: {e}"));
                     }
                 };
@@ -9635,7 +9632,14 @@ fn watch_reject(context: &str, reason: &str) {
 /// `GET /watch/items` — current (non-tombstoned) library
 /// items with all metadata, for any enrolled member.
 fn handle_watch_items(state: &ApiState, request: &Request) -> Response {
-    if let Err(r) = authenticate_enrolled(state, request, "watch items") { return r; }
+    let requester = match authenticate_enrolled(state, request, "watch items") {
+        Ok(k) => k,
+        Err(r) => return r,
+    };
+    let viewer = match load_person(&crate::store::lock_store(&state.store), &requester) {
+        Ok(p) => p,
+        Err(r) => return r,
+    };
     let records = { let store = crate::store::lock_store(&state.store); store.watch_items_list(false) };
     match records {
         Ok(records) => {
@@ -9654,6 +9658,11 @@ fn handle_watch_items(state: &ApiState, request: &Request) -> Response {
                 "added_by_device_pubkey": hex_encode(&i.added_by_device_pubkey),
                 "created_at": i.created_at,
                 "updated_at": i.updated_at,
+                "capabilities": {
+                    "can_delete": crate::policy::allowed(crate::policy::family::delete_watch_item(
+                        &viewer, &i.added_by_member_pubkey,
+                    )),
+                },
             })).collect();
             let count = items.len();
             Response::json(200, json!({ "items": items, "count": count }).to_string())
@@ -9713,23 +9722,6 @@ fn handle_watch_item_delete(state: &ApiState, request: &Request, id_hex: &str) -
         Ok(k) => k,
         Err(r) => return r,
     };
-    let is_parent = {
-        let store = crate::store::lock_store(&state.store);
-        match store.is_household_parent(&requester) {
-            Ok(v) => v,
-            Err(e) => {
-                watch_reject("delete", &format!("store error reading parent standing: {e}"));
-                return Response::json_error(500, "Store error");
-            }
-        }
-    };
-    if !is_parent {
-        watch_reject(
-            "delete",
-            &format!("{} is not a household parent", hex_encode(&requester)),
-        );
-        return Response::json_error(403, "Only a parent may delete a watch item");
-    }
     let Some(id_bytes) = hex_decode(id_hex).filter(|b| b.len() == 16 || b.len() == 32) else {
         watch_reject("delete", "id is not 16 or 32 bytes of hex");
         return Response::json_error(400, "Invalid watch item id");
@@ -9751,6 +9743,13 @@ fn handle_watch_item_delete(state: &ApiState, request: &Request, id_hex: &str) -
         );
         return Response::json_error(404, "Watch item not found");
     };
+    let verdict = match load_person(&crate::store::lock_store(&state.store), &requester) {
+        Ok(actor) => crate::policy::family::delete_watch_item(&actor, &item.added_by_member_pubkey),
+        Err(r) => return r,
+    };
+    if let Err(r) = enforce("watch item delete", &requester, verdict) {
+        return r;
+    }
     if request.body.is_empty() {
         watch_reject(
             "delete",
@@ -10369,7 +10368,7 @@ fn handle_sync_pair_pending(state: &ApiState, request: &Request) -> Response {
     }
 }
 
-/// `POST /sync/pair/approve` — parent approves a pending request.
+/// Who decides a pending pair request, to approve or to deny it.
 ///
 /// Pairing bootstrap: while a neighborhood dataset's store is still
 /// empty (`hood_pair_bootstrap_open`), step 6 is exempt for this route
@@ -10382,66 +10381,56 @@ fn handle_sync_pair_pending(state: &ApiState, request: &Request) -> Response {
 /// `User not registered`). Once the store holds a clan, member row, or
 /// roster the bootstrap closes and the enrolled hood-founder path
 /// below is the only way in.
-fn handle_sync_pair_approve(state: &ApiState, request: &Request) -> Response {
-    let bootstrap_open = if state.is_neighborhood {
+fn authorize_pair_decision(
+    state: &ApiState,
+    request: &Request,
+    action: &str,
+) -> Result<[u8; PUBKEY_SIZE], Response> {
+    let bootstrap_open = state.is_neighborhood && {
         let store = crate::store::lock_store(&state.store);
-        match hood_pair_bootstrap_open(&store) {
-            Ok(v) => v,
-            Err(e) => {
-                sync_pair_reject("approve", &format!("store error reading hood state: {e}"));
-                return Response::json_error(500, "Store error");
-            }
-        }
-    } else {
-        false
+        hood_pair_bootstrap_open(&store).map_err(|e| {
+            sync_pair_reject(action, &format!("store error reading hood state: {e}"));
+            Response::json_error(500, "Store error")
+        })?
     };
-    let (requester, is_parent) = if bootstrap_open {
-        let requester = match authenticate(state, request) {
-            Ok(k) => k,
-            Err(r) => return r,
-        };
-        match hood_home_founder_authorized(state, &requester) {
-            Ok(true) => (requester, true),
+    if bootstrap_open {
+        let requester = authenticate(state, request)?;
+        return match hood_home_founder_authorized(state, &requester) {
+            Ok(true) => Ok(requester),
             Ok(false) => {
                 sync_pair_reject(
-                    "approve",
+                    action,
                     &format!(
                         "{} is not a box-local home founder (hood pair bootstrap)",
                         hex_encode(&requester)
                     ),
                 );
-                return Response::json_error(401, "User not registered");
+                Err(Response::json_error(401, "User not registered"))
             }
             Err(e) => {
-                sync_pair_reject("approve", &format!("store error reading home founder standing: {e}"));
-                return Response::json_error(500, "Store error");
-            }
-        }
-    } else {
-        let requester = match authenticate_enrolled(state, request, "pair approve") {
-            Ok(k) => k,
-            Err(r) => return r,
-        };
-        let is_parent = {
-            let store = crate::store::lock_store(&state.store);
-            let result = store.membership().is_parent_class(&requester);
-            match result {
-                Ok(v) => v,
-                Err(e) => {
-                    sync_pair_reject("approve", &format!("store error reading parent standing: {e}"));
-                    return Response::json_error(500, "Store error");
-                }
+                sync_pair_reject(action, &format!("store error reading home founder standing: {e}"));
+                Err(Response::json_error(500, "Store error"))
             }
         };
-        (requester, is_parent)
-    };
-    if !is_parent {
-        sync_pair_reject(
-            "approve",
-            &format!("{} is not a household parent", hex_encode(&requester)),
-        );
-        return Response::json_error(403, "Only a parent may approve box pairing");
     }
+    let requester = authenticate_enrolled(state, request, &format!("pair {action}"))?;
+    let verdict = crate::store::lock_store(&state.store)
+        .may_decide_box_pairing(&requester)
+        .map_err(|e| {
+            sync_pair_reject(action, &format!("store error reading standing: {e}"));
+            Response::json_error(500, "Store error")
+        })?;
+    enforce(&format!("pair {action}"), &requester, verdict)?;
+    Ok(requester)
+}
+
+/// `POST /sync/pair/approve` — approve a pending request
+/// ([`authorize_pair_decision`]).
+fn handle_sync_pair_approve(state: &ApiState, request: &Request) -> Response {
+    let requester = match authorize_pair_decision(state, request, "approve") {
+        Ok(k) => k,
+        Err(r) => return r,
+    };
     let Some(body) = json_body(request) else {
         sync_pair_reject("approve", "body is not valid JSON");
         return Response::json_error(400, "Invalid JSON body");
@@ -10471,29 +10460,13 @@ fn handle_sync_pair_approve(state: &ApiState, request: &Request) -> Response {
     }
 }
 
-/// `POST /sync/pair/deny` — parent denies a pending request.
+/// `POST /sync/pair/deny` — deny a pending request, under the same
+/// rule as approving one.
 fn handle_sync_pair_deny(state: &ApiState, request: &Request) -> Response {
-    let requester = match authenticate_enrolled(state, request, "pair deny") {
+    let requester = match authorize_pair_decision(state, request, "deny") {
         Ok(k) => k,
         Err(r) => return r,
     };
-    let is_parent = {
-        let store = crate::store::lock_store(&state.store);
-        match store.is_household_parent(&requester) {
-            Ok(v) => v,
-            Err(e) => {
-                sync_pair_reject("deny", &format!("store error reading parent standing: {e}"));
-                return Response::json_error(500, "Store error");
-            }
-        }
-    };
-    if !is_parent {
-        sync_pair_reject(
-            "deny",
-            &format!("{} is not a household parent", hex_encode(&requester)),
-        );
-        return Response::json_error(403, "Only a parent may deny box pairing");
-    }
     let Some(body) = json_body(request) else {
         sync_pair_reject("deny", "body is not valid JSON");
         return Response::json_error(400, "Invalid JSON body");
@@ -13080,9 +13053,14 @@ fn chores_reject(context: &str, reason: &str) {
 /// `GET /chores` — chore definitions with folded state. Any
 /// enrolled member may read (device-auth).
 fn handle_chores(state: &ApiState, request: &Request) -> Response {
-    if let Err(r) = authenticate_enrolled(state, request, "chores") {
-        return r;
-    }
+    let requester = match authenticate_enrolled(state, request, "chores") {
+        Ok(k) => k,
+        Err(r) => return r,
+    };
+    let viewer = match load_person(&crate::store::lock_store(&state.store), &requester) {
+        Ok(p) => p,
+        Err(r) => return r,
+    };
     match crate::store::lock_store(&state.store).chores_list() {
         Ok(rows) => {
             let chores: Vec<serde_json::Value> = rows
@@ -13096,11 +13074,20 @@ fn handle_chores(state: &ApiState, request: &Request) -> Response {
                         "state": c.state,
                         "created_at": c.created_at,
                         "creator_pubkey": hex_encode(&c.creator_member_pubkey),
+                        "capabilities": {
+                            "can_mark_done": crate::policy::allowed(crate::policy::family::mark_chore_done(
+                                &requester, &c.kid_member_pubkey,
+                            )),
+                        },
                     })
                 })
                 .collect();
             let count = chores.len();
-            Response::json(200, json!({ "chores": chores, "count": count }).to_string())
+            Response::json(200, json!({
+                "chores": chores,
+                "count": count,
+                "capabilities": { "can_manage": crate::policy::allowed(crate::policy::family::manage_chores(&viewer)) },
+            }).to_string())
         }
         Err(_) => {
             chores_reject("list", "store error");
@@ -13934,22 +13921,12 @@ fn handle_family_parent_links_add(state: &ApiState, request: &Request) -> Respon
         Ok(k) => k,
         Err(r) => return r,
     };
-    let is_parent = {
-        let store = crate::store::lock_store(&state.store);
-        match store.is_household_parent(&requester) {
-            Ok(v) => v,
-            Err(e) => {
-                parent_links_reject("add", &format!("store error reading parent standing: {e}"));
-                return Response::json_error(500, "Store error");
-            }
-        }
+    let verdict = match load_person(&crate::store::lock_store(&state.store), &requester) {
+        Ok(actor) => crate::policy::family::manage_parent_links(&actor),
+        Err(r) => return r,
     };
-    if !is_parent {
-        parent_links_reject(
-            "add",
-            &format!("{} is not a household parent", hex_encode(&requester)),
-        );
-        return Response::json_error(403, "Only a parent may manage parent links");
+    if let Err(r) = enforce("parent link", &requester, verdict) {
+        return r;
     }
     let Some(body) = json_body(request) else {
         parent_links_reject("add", "body is not valid JSON");
@@ -14024,22 +14001,12 @@ fn handle_family_parent_links_remove(state: &ApiState, request: &Request) -> Res
         Ok(k) => k,
         Err(r) => return r,
     };
-    let is_parent = {
-        let store = crate::store::lock_store(&state.store);
-        match store.is_household_parent(&requester) {
-            Ok(v) => v,
-            Err(e) => {
-                parent_links_reject("remove", &format!("store error reading parent standing: {e}"));
-                return Response::json_error(500, "Store error");
-            }
-        }
+    let verdict = match load_person(&crate::store::lock_store(&state.store), &requester) {
+        Ok(actor) => crate::policy::family::manage_parent_links(&actor),
+        Err(r) => return r,
     };
-    if !is_parent {
-        parent_links_reject(
-            "remove",
-            &format!("{} is not a household parent", hex_encode(&requester)),
-        );
-        return Response::json_error(403, "Only a parent may manage parent links");
+    if let Err(r) = enforce("parent link", &requester, verdict) {
+        return r;
     }
     let Some(body) = json_body(request) else {
         parent_links_reject("remove", "body is not valid JSON");
@@ -15082,26 +15049,12 @@ fn handle_family_box_capabilities_put(state: &ApiState, request: &Request) -> Re
         Ok(k) => k,
         Err(r) => return r,
     };
-    {
-        let store = crate::store::lock_store(&state.store);
-        match store.member_role_get(&requester) {
-            Ok(crate::store::HouseholdMemberRole::Founder) => {}
-            Ok(role) => {
-                box_capabilities_reject(
-                    "put",
-                    &format!(
-                        "requester {} with role {} is not the founder",
-                        hex_encode(&requester),
-                        role.as_str()
-                    ),
-                );
-                return Response::json_error(403, "Only the founder may change box capabilities");
-            }
-            Err(e) => {
-                box_capabilities_reject("put", &format!("store error reading founder standing: {e}"));
-                return Response::json_error(500, "Store error");
-            }
-        }
+    let verdict = match load_person(&crate::store::lock_store(&state.store), &requester) {
+        Ok(actor) => crate::policy::family::change_box_capabilities(&actor),
+        Err(r) => return r,
+    };
+    if let Err(r) = enforce("box capabilities", &requester, verdict) {
+        return r;
     }
     let Some(body) = json_body(request) else {
         box_capabilities_reject("put", "body is not valid JSON");
@@ -15687,16 +15640,21 @@ const HOUSEHOLD_NAME_MAX_LEN: usize = 80;
 /// treat a failure/404 as "show all Apps with a visible
 /// warning", so this must be a correct 200.
 fn handle_household_config_get(state: &ApiState, request: &Request) -> Response {
-    if let Err(r) = authenticate_enrolled(state, request, "config get") {
-        return r;
-    }
+    let requester = match authenticate_enrolled(state, request, "config get") {
+        Ok(k) => k,
+        Err(r) => return r,
+    };
+    let viewer = match load_person(&crate::store::lock_store(&state.store), &requester) {
+        Ok(p) => p,
+        Err(r) => return r,
+    };
     let (apps, name) = {
         let store = crate::store::lock_store(&state.store);
         (store.household_enabled_apps(), store.household_name())
     };
     match (apps, name) {
         (Ok(apps), Ok(name)) => {
-            Response::json(200, json!({ "enabled_apps": apps, "household_name": name, "dataset_kind": if state.is_neighborhood { "neighborhood" } else { "home" } }).to_string())
+            Response::json(200, json!({ "enabled_apps": apps, "household_name": name, "dataset_kind": if state.is_neighborhood { "neighborhood" } else { "home" }, "capabilities": { "can_edit": crate::policy::allowed(crate::policy::family::edit_house_config(&viewer)) } }).to_string())
         }
         _ => Response::json_error(500, "Store error"),
     }
@@ -15716,25 +15674,12 @@ fn handle_household_config_set(state: &ApiState, request: &Request) -> Response 
         Ok(k) => k,
         Err(r) => return r,
     };
-    let is_parent = {
-        let store = crate::store::lock_store(&state.store);
-        match store.is_household_parent(&requester) {
-            Ok(v) => v,
-            Err(e) => {
-                household_reject(
-                    "config set",
-                    &format!("store error reading admin standing: {e}"),
-                );
-                return Response::json_error(500, "Store error");
-            }
-        }
+    let verdict = match load_person(&crate::store::lock_store(&state.store), &requester) {
+        Ok(actor) => crate::policy::family::edit_house_config(&actor),
+        Err(r) => return r,
     };
-    if !is_parent {
-        household_reject(
-            "config set",
-            &format!("{} is not a household admin", hex_encode(&requester)),
-        );
-        return Response::json_error(403, "Only a household admin may update the household config");
+    if let Err(r) = enforce("house config", &requester, verdict) {
+        return r;
     }
     let Some(body) = json_body(request) else {
         household_reject("config set", "body is not valid JSON");
@@ -23097,6 +23042,7 @@ mod tests {
         assert_eq!(
             keys,
             [
+                "capabilities",
                 "cert_hash",
                 "code_hash",
                 "device_label",
@@ -28139,7 +28085,13 @@ mod tests {
             at + 1,
         )
         .unwrap();
-        assert_eq!(submit_content(&state, &child, &bad_def).status, 403);
+        let refused = submit_content(&state, &child, &bad_def);
+        assert_eq!(refused.status, 403);
+        // In words, with no member key in them.
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(&refused.body).unwrap(),
+            json!({"error": "Only a parent may manage chores", "code": "parent_only"})
+        );
         let list = handle_request(&state, &signed_get(&child, "/chores", ""));
         assert_eq!(list.status, 200);
         let body: serde_json::Value = serde_json::from_slice(&list.body).unwrap();
@@ -28776,7 +28728,9 @@ mod tests {
         assert_eq!(v["playback_rate"], 1.0);
         // Non-holder non-parent control rejected.
         let env = crate::tv::build_tv_state_envelope(&carol.ks, "phone", &mk_tv("paused", 5, &carol, base + 1)).unwrap();
-        assert_eq!(submit_content(&state, &carol, &env).status, 403);
+        let refused = submit_content(&state, &carol, &env);
+        assert_eq!(refused.status, 403);
+        assert_eq!(serde_json::from_slice::<serde_json::Value>(&refused.body).unwrap()["code"], "parent_only");
         // Holder pause accepted; stale rejected with 403.
         let env = crate::tv::build_tv_state_envelope(&child.ks, "phone", &mk_tv("paused", 42, &child, base + 1)).unwrap();
         assert_eq!(submit_content(&state, &child, &env).status, 202);
@@ -31100,6 +31054,158 @@ mod tests {
             .unwrap();
             let resp = submit_content(&state, who, &envelope);
             assert_eq!(told, resp.status == 202, "{name} announce: {}", String::from_utf8_lossy(&resp.body));
+        }
+    }
+
+    /// Chores, the house settings, backup keys and letting people in.
+    #[test]
+    fn everyday_capability_flags_match_what_the_box_allows() {
+        let (_, names) = capability_family();
+        let now = now_epoch();
+        for i in 0..names.len() {
+            let (state, people) = capability_family();
+            let (name, who) = &people[i];
+            let chore = |by: &GroupTestMember, at: u64| {
+                crate::chores::build_chore_definition_envelope(
+                    &by.ks, "phone", "Dishes", &people[4].1.member_pk,
+                    crate::chores::ChoreRepeat::None, at,
+                )
+                .unwrap()
+            };
+            assert_eq!(submit_content(&state, &people[0].1, &chore(&people[0].1, now)).status, 202);
+            let listed = get_json(&state, who, "/chores");
+            let may_manage = listed["capabilities"]["can_manage"].as_bool().unwrap();
+            let may_finish = listed["chores"][0]["capabilities"]["can_mark_done"].as_bool().unwrap();
+            let chore_id: i64 = listed["chores"][0]["chore_id"].as_str().unwrap().parse().unwrap();
+            let done = crate::chores::build_chore_update_envelope(
+                &who.ks, "phone", chore_id, crate::chores::ChoreAction::MarkDone, now + 1,
+            )
+            .unwrap();
+            assert_eq!(may_finish, submit_content(&state, who, &done).status == 202, "{name} done");
+            let resp = submit_content(&state, who, &chore(who, now + 2));
+            assert_eq!(may_manage, resp.status == 202, "{name} chore");
+
+            let told = get_json(&state, who, "/household/config")["capabilities"]["can_edit"].as_bool().unwrap();
+            let resp = handle_request(
+                &state,
+                &signed_json(who, "POST", "/household/config", json!({"household_name": "Ours"})),
+            );
+            assert_eq!(told, resp.status == 200, "{name} config");
+
+            for (target_name, target) in &people {
+                let query = format!("member={}", hex_encode(&target.member_pk));
+                let resp = handle_request(&state, &signed_get(who, "/members/backup-key", &query));
+                let v: serde_json::Value = serde_json::from_slice(&resp.body).unwrap();
+                let told = v["capabilities"]["can_clear"].as_bool().unwrap();
+                let resp = handle_request(
+                    &state,
+                    &signed_json(who, "DELETE", "/members/backup-key",
+                        json!({"member_pubkey": hex_encode(&target.member_pk)})),
+                );
+                assert_eq!(told, resp.status != 403, "{name} clears {target_name}: {}", resp.status);
+            }
+
+            // An unsigned approval gets past the permission rule or is
+            // stopped by it; only a rule's refusal carries a code.
+            let newcomer = make_identity(61, 62, "phone", now);
+            let (status, begin) = enroll_begin(&state, &newcomer, "Newcomer");
+            assert_eq!(status, 200);
+            let caps = get_json(&state, who, "/enroll/pending")["capabilities"].clone();
+            let offered = caps["assignable_roles"].as_array().unwrap().clone();
+            assert_eq!(caps["can_approve"].as_bool().unwrap(), !offered.is_empty(), "{name}");
+            for role in ["super_user", "user", "fledgling"] {
+                let mut req = bare_request("POST", "/enroll/approve");
+                req.body = json!({
+                    "code": begin["code"],
+                    "timestamp": now_epoch(),
+                    "signature": "00".repeat(64),
+                    "approver_member_pubkey": hex_encode(&who.member_pk),
+                    "approver_device_pubkey": hex_encode(&who.device_pk),
+                    "presence_nonce": "00".repeat(32),
+                    "presence_signature": "00".repeat(64),
+                    "approval_version": 2,
+                    "role": role,
+                    "fledgling_sponsor_member_pubkey":
+                        (role == "fledgling").then(|| hex_encode(&people[0].1.member_pk)),
+                })
+                .to_string()
+                .into_bytes();
+                let resp = handle_request(&state, &req);
+                let v: serde_json::Value = serde_json::from_slice(&resp.body).unwrap();
+                assert_eq!(offered.contains(&json!(role)), v["code"].is_null(), "{name} admits {role}: {v}");
+                assert_eq!(resp.status, if v["code"].is_null() { 401 } else { 403 }, "{name} {role}: {v}");
+            }
+        }
+    }
+
+    /// Deleting from the library takes a parent who also added it.
+    #[test]
+    fn watch_delete_flag_matches_what_the_box_allows() {
+        for (tag, by_parent) in [("watch-flag-parent", true), ("watch-flag-child", false)] {
+            let (state, parent, child) = blob_state(tag);
+            seed_watch_item(&state, if by_parent { &parent } else { &child }, b"film".to_vec(), now_epoch());
+            for (who, expected) in [(&parent, by_parent), (&child, false)] {
+                let listed = get_json(&state, who, "/watch/items");
+                let told = listed["items"][0]["capabilities"]["can_delete"].as_bool().unwrap();
+                assert_eq!(told, expected, "{tag}");
+                let path = format!("/watch/items/{}", hex_encode(&[7u8; 16]));
+                let resp = handle_request(
+                    &state,
+                    &signed_request(&who.signing, &who.member_pk, "DELETE", &path, "", now_epoch()),
+                );
+                // Allowed gets as far as the missing tombstone.
+                assert_eq!(resp.status, if told { 400 } else { 403 }, "{tag}");
+            }
+        }
+    }
+
+    /// Whoever may approve a box pairing may also deny it, in a
+    /// neighborhood too (denying used to look for a family user there
+    /// and refuse everyone).
+    #[test]
+    fn hood_pair_deny_follows_the_approve_rule() {
+        let now = now_epoch();
+        let recovery_pk = SigningKey::from_bytes(&[99u8; 32]).verifying_key().to_bytes();
+        let home_founder = make_identity(41, 42, "phone", now);
+        let hood_founder = make_identity(31, 32, "phone", now);
+        let stranger = make_identity(71, 72, "phone", now);
+        let primary = empty_state();
+        seed_founder(&primary, &home_founder, &recovery_pk, now);
+        let empty_hood = empty_state()
+            .with_neighborhood(true)
+            .with_home_carry(Some(primary.store.clone()), None);
+        let founded_hood = empty_state().with_neighborhood(true);
+        let found = handle_request(
+            &founded_hood,
+            &signed_request_with_body(
+                &hood_founder.member, &hood_founder.member_pk, "POST", "/neighborhood/found", "", now,
+                &multi_hood_found_body(&hood_founder, "Maple Clan", "Founding Household", now),
+            ),
+        );
+        assert_eq!(found.status, 200);
+        for (hood, denier, refused) in [
+            (&empty_hood, &home_founder, &stranger),
+            (&founded_hood, &hood_founder, &home_founder),
+        ] {
+            let node = SigningKey::from_bytes(&[0xA6; 32]);
+            let body = json!({
+                "node_pubkey": hex_encode(&node.verifying_key().to_bytes()),
+                "address": "peer-box", "api_port": 19447, "gossip_port": 20447,
+            })
+            .to_string()
+            .into_bytes();
+            let resp = handle_request(hood, &signed_node_request(&node, "POST", "/sync/pair/request", body));
+            let v: serde_json::Value = serde_json::from_slice(&resp.body).unwrap();
+            let decision = json!({ "request_id": v["request_id"] }).to_string().into_bytes();
+            let deny = |who: &TestIdentity| {
+                handle_request(
+                    hood,
+                    &signed_request_with_body(&who.member, &who.member_pk, "POST", "/sync/pair/deny", "", now, &decision),
+                )
+            };
+            assert_eq!(deny(refused).status, 401);
+            let resp = deny(denier);
+            assert_eq!(resp.status, 200, "{}", String::from_utf8_lossy(&resp.body));
         }
     }
 

@@ -10,6 +10,7 @@ use std::fmt;
 use ed25519_dalek::{Signer, SigningKey};
 use serde_json::{json, Value};
 
+use crate::policy::family;
 use crate::keystore::{self, MemberKeystore};
 use crate::proto::{Envelope, EnvelopeHeader};
 use crate::store::{Store, PUBKEY_SIZE};
@@ -115,6 +116,8 @@ pub enum Error {
     BadSignature,
     ActorNotEnrolled(String),
     NotAuthorized(String),
+    /// A permission rule said no.
+    Refused(crate::policy::Refusal),
 }
 
 impl fmt::Display for Error {
@@ -126,7 +129,14 @@ impl fmt::Display for Error {
             Error::BadSignature => write!(f, "signature does not verify"),
             Error::ActorNotEnrolled(m) => write!(f, "acting device not enrolled/trusted: {m}"),
             Error::NotAuthorized(m) => write!(f, "not authorized: {m}"),
+            Error::Refused(r) => write!(f, "{}", r.message),
         }
+    }
+}
+
+impl From<crate::policy::Refusal> for Error {
+    fn from(r: crate::policy::Refusal) -> Self {
+        Error::Refused(r)
     }
 }
 
@@ -412,12 +422,7 @@ fn verify_chore_definition_envelope_inner(
     let header = common_broadcast_checks(envelope, CONTENT_CHORE_DEFINITION)?;
     let (title, kid, repeat) = parse_chore_definition_payload(&envelope.payload_ciphertext)?;
     let (actor_member, actor_device) = actor_from_envelope(store, header, now)?;
-    if !store.is_household_parent(&actor_member)? {
-        return Err(Error::NotAuthorized(format!(
-            "member={} is not a household parent",
-            hex(&actor_member)
-        )));
-    }
+    family::manage_chores(&family::Person::load(store, &actor_member)?)?;
     if !store.user_exists(&kid)? {
         return Err(malformed("assigned kid is not a registered member"));
     }
@@ -465,21 +470,9 @@ fn verify_chore_update_envelope_inner(
         return Err(malformed("chore has been deleted"));
     }
     match action {
-        ChoreAction::MarkDone => {
-            if actor_member.as_slice() != def.kid_member_pubkey.as_slice() {
-                return Err(Error::NotAuthorized(format!(
-                    "member={} is not the assigned kid for chore {chore_id}",
-                    hex(&actor_member)
-                )));
-            }
-        }
+        ChoreAction::MarkDone => family::mark_chore_done(&actor_member, &def.kid_member_pubkey)?,
         ChoreAction::Confirm | ChoreAction::Reopen | ChoreAction::Delete => {
-            if !store.is_household_parent(&actor_member)? {
-                return Err(Error::NotAuthorized(format!(
-                    "member={} is not a household parent",
-                    hex(&actor_member)
-                )));
-            }
+            family::manage_chores(&family::Person::load(store, &actor_member)?)?
         }
     }
     Ok(ChoreUpdateRecord {

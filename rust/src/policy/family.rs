@@ -4,6 +4,13 @@ use super::{Refusal, Verdict};
 use crate::membership::MemberKey;
 use crate::store::{HouseholdMemberRole, MembershipKind, Result, Store};
 
+/// Every role but founder, which is never given.
+const ASSIGNABLE: [HouseholdMemberRole; 3] = [
+    HouseholdMemberRole::SuperUser,
+    HouseholdMemberRole::User,
+    HouseholdMemberRole::Fledgling,
+];
+
 /// Everything the family rules look at about one person.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Person {
@@ -79,7 +86,133 @@ pub fn use_monitoring(actor: &Person) -> Verdict {
     parent_only(actor, "Only an admin may use monitoring")
 }
 
+/// The house name and which apps are on.
+pub fn edit_house_config(actor: &Person) -> Verdict {
+    parent_only(actor, "Only a household admin may update the household config")
+}
+
+pub fn change_box_capabilities(actor: &Person) -> Verdict {
+    founder_only(actor, "Only the founder may change box capabilities")
+}
+
+pub fn manage_parent_links(actor: &Person) -> Verdict {
+    parent_only(actor, "Only a parent may manage parent links")
+}
+
+/// Let another box sync with this family's, or turn it away.
+pub fn decide_box_pairing(actor: &Person) -> Verdict {
+    parent_only(actor, "Only a parent may approve or deny box pairing")
+}
+
+/// Let someone new join, whatever role they get.
+pub fn approve_newcomer(actor: &Person) -> Verdict {
+    parent_only(actor, "Only household admins may let someone join")
+}
+
+pub fn approve_newcomer_as(actor: &Person, role: HouseholdMemberRole) -> Verdict {
+    approve_newcomer(actor)?;
+    match role {
+        HouseholdMemberRole::Founder => {
+            Err(Refusal::forbidden("founder_fixed", "Cannot assign founder role"))
+        }
+        HouseholdMemberRole::SuperUser => {
+            founder_only(actor, "Only the founder may let someone join as a super user")
+        }
+        HouseholdMemberRole::User | HouseholdMemberRole::Fledgling => Ok(()),
+    }
+}
+
+/// Roles `actor` may give someone who is joining.
+pub fn newcomer_roles(actor: &Person) -> Vec<HouseholdMemberRole> {
+    ASSIGNABLE
+        .into_iter()
+        .filter(|role| super::allowed(approve_newcomer_as(actor, *role)))
+        .collect()
+}
+
+// -- Chores -----------------------------------------------------------
+
+/// Add a chore; confirm, reopen or delete one.
+pub fn manage_chores(actor: &Person) -> Verdict {
+    parent_only(actor, "Only a parent may manage chores")
+}
+
+pub fn mark_chore_done(actor: &MemberKey, assigned_to: &[u8]) -> Verdict {
+    if actor.as_slice() == assigned_to {
+        Ok(())
+    } else {
+        Err(Refusal::forbidden("not_assigned", "Only the person it's assigned to may mark a chore done"))
+    }
+}
+
+// -- TV and library ---------------------------------------------------
+
+/// Who holds the remote, as seen by the person asking.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Remote {
+    TvOff,
+    Mine,
+    Theirs,
+}
+
+/// Fledglings watch; they never hold the remote or change playback.
+pub fn use_remote(actor: &Person) -> Verdict {
+    if actor.role == HouseholdMemberRole::Fledgling {
+        return Err(Refusal::forbidden("not_for_fledglings", "Fledgling members may not control the TV"));
+    }
+    Ok(())
+}
+
+/// Anyone else turns the TV on; once on, its holder or a parent.
+pub fn control_tv(actor: &Person, remote: Remote) -> Verdict {
+    use_remote(actor)?;
+    match remote {
+        Remote::TvOff | Remote::Mine => Ok(()),
+        Remote::Theirs => parent_only(
+            actor,
+            "Only the remote holder or a parent may control the TV while it is on",
+        ),
+    }
+}
+
+/// Name someone else as the holder: the holder or a parent may.
+pub fn hand_over_remote(actor: &Person, remote: Remote) -> Verdict {
+    use_remote(actor)?;
+    match remote {
+        Remote::Mine => Ok(()),
+        Remote::Theirs => {
+            parent_only(actor, "Only the remote holder or a parent may pass the remote")
+        }
+        Remote::TvOff => {
+            parent_only(actor, "Only a parent may turn the TV on for another member")
+        }
+    }
+}
+
+/// Only whoever added a library item may issue versions of it.
+pub fn edit_watch_item(actor: &MemberKey, added_by: &[u8]) -> Verdict {
+    if actor.as_slice() == added_by {
+        Ok(())
+    } else {
+        Err(Refusal::forbidden("not_yours", "Only the person who added this may change it"))
+    }
+}
+
+/// Deleting is a version too, and takes a parent.
+pub fn delete_watch_item(actor: &Person, added_by: &[u8]) -> Verdict {
+    parent_only(actor, "Only a parent may delete a watch item")?;
+    edit_watch_item(&actor.key, added_by)
+}
+
 // -- One person about another -----------------------------------------
+
+/// Your own backup key, or as the founder anyone's.
+pub fn clear_backup_key(actor: &Person, target: &MemberKey) -> Verdict {
+    if actor.key == *target {
+        return Ok(());
+    }
+    founder_only(actor, "Only the founder may clear another member's backup key")
+}
 
 /// Give `target` this role and membership kind. The founder may change
 /// anyone but themselves; other parents only non-parents, and only to
@@ -124,14 +257,10 @@ pub fn set_role(
 
 /// Roles `actor` may give `target` as they stand, for a role picker.
 pub fn assignable_roles(actor: &Person, target: &Person) -> Vec<HouseholdMemberRole> {
-    [
-        HouseholdMemberRole::SuperUser,
-        HouseholdMemberRole::User,
-        HouseholdMemberRole::Fledgling,
-    ]
-    .into_iter()
-    .filter(|role| super::allowed(set_role(actor, target, *role, target.kind)))
-    .collect()
+    ASSIGNABLE
+        .into_iter()
+        .filter(|role| super::allowed(set_role(actor, target, *role, target.kind)))
+        .collect()
 }
 
 /// The founder removes anyone but themselves; other parents remove
