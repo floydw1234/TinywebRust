@@ -810,3 +810,117 @@ fn announcements_are_for_parents_at_home_and_founders_in_the_neighborhood() {
     }
     assert_eq!(answer(&hood, &child, &rsvp(&child)), refused(202, ""));
 }
+
+fn blob(sender: &GroupTestMember, record: &BlobAnnouncement) -> Envelope {
+    crate::blobs::build_blob_envelope(&sender.ks, "phone", record).unwrap()
+}
+
+#[test]
+fn blob_announcements_and_their_files() {
+    let (home, alice, bob) = blob_state("kinds-blob");
+    let file = b"a photo".to_vec();
+    let now = now_epoch();
+    let photo = blob_announcement(&alice, &file, now, false);
+    let id = hex_encode(&photo.blob_id);
+
+    let mut broken = photo.clone();
+    broken.kind = String::new();
+    assert_eq!(
+        answer(&home, &alice, &blob(&alice, &broken)),
+        refused(403, "Blob announcement rejected: malformed: blob kind is empty")
+    );
+    assert_eq!(
+        answer(&home, &bob, &blob(&alice, &photo)),
+        refused(403, "Blob actor must be the requesting member")
+    );
+    assert_eq!(stored_envelopes(&home), 0);
+    assert_eq!(answer(&home, &alice, &blob(&alice, &photo)), refused(202, ""));
+    assert_eq!(put_blob(&home, &alice, &id, &file).status, 200);
+
+    // Announcing it again keeps the file; deleting it frees the file.
+    let mut renamed = blob_announcement(&alice, &file, now + 1, false);
+    renamed.filename = "dog.jpg".to_string();
+    assert_eq!(answer(&home, &alice, &blob(&alice, &renamed)), refused(202, ""));
+    assert!(crate::blobs::blob_has_bytes(&home.blob_dir, &photo.blob_id));
+    let gone = blob_announcement(&alice, &file, now + 2, true);
+    assert_eq!(answer(&home, &alice, &blob(&alice, &gone)), refused(202, ""));
+    assert!(!crate::blobs::blob_has_bytes(&home.blob_dir, &photo.blob_id));
+    let _ = std::fs::remove_dir_all(&home.blob_dir);
+}
+
+#[test]
+fn a_watch_item_needs_its_film_on_the_box() {
+    let (home, alice, bob) = blob_state("kinds-watch");
+    let file = b"a film".to_vec();
+    let now = now_epoch();
+    let film = library_announcement(&alice, &file, now);
+    let item = |title: &str| {
+        let mut item = sample_watch_item(film.blob_id.clone(), now);
+        item.title = title.to_string();
+        crate::watch::build_watch_item_envelope(&alice.ks, "phone", &item).unwrap()
+    };
+    assert_eq!(answer(&home, &alice, &blob(&alice, &film)), refused(202, ""));
+    let before = stored_envelopes(&home);
+    assert_eq!(
+        answer(&home, &alice, &item("")),
+        refused(403, "Watch item rejected: malformed: title is empty")
+    );
+    assert_eq!(
+        answer(&home, &bob, &item("Film")),
+        refused(403, "Watch item actor must be the requesting member")
+    );
+    assert_eq!(
+        answer(&home, &alice, &item("Film")),
+        refused(400, "Media blob is not held by this node")
+    );
+    assert_eq!(stored_envelopes(&home), before);
+
+    // Passed on by another box, it may arrive before its film.
+    let mut service = crate::gossip::GossipService::new(0, None, None);
+    let pipeline = service.attach_ingest(home.store.clone(), home.validation_config.clone(), None);
+    let error = pipeline.ingest_envelope(&item(""), None).unwrap_err().to_string();
+    assert!(error.ends_with("watch item rejected: malformed: title is empty"), "{error}");
+    let mut broken = film.clone();
+    broken.kind = String::new();
+    let error = pipeline.ingest_envelope(&blob(&alice, &broken), None).unwrap_err().to_string();
+    assert!(error.ends_with("blob announcement rejected: malformed: blob kind is empty"), "{error}");
+    pipeline.ingest_envelope(&item("Film"), None).unwrap();
+    assert!(home.store.lock().unwrap().watch_item_get(&[7; 16]).unwrap().is_some());
+
+    assert_eq!(put_blob(&home, &alice, &hex_encode(&film.blob_id), &file).status, 200);
+    let mut other = sample_watch_item(film.blob_id.clone(), now);
+    other.item_id = vec![8; 16];
+    let other = crate::watch::build_watch_item_envelope(&alice.ks, "phone", &other).unwrap();
+    assert_eq!(answer(&home, &alice, &other), refused(202, ""));
+    let _ = std::fs::remove_dir_all(&home.blob_dir);
+}
+
+/// The box cannot read metadata, so it checks who sends it and to whom.
+#[test]
+fn conversation_metadata_comes_from_a_member_of_the_group() {
+    let home = empty_state();
+    let alice = group_test_member(&home, "Alice");
+    let bob = group_test_member(&home, "Bob");
+    let carol = group_test_member(&home, "Carol");
+    let (status, created) = create_group(&home, &alice, "Us", &[&bob]);
+    assert_eq!(status, 200);
+    let (group, _) = group_id_of(&created);
+    let metadata = |sender: &GroupTestMember, to: &[u8; 32]| {
+        let store = home.store.lock().unwrap();
+        crate::sessions::build_metadata_envelope(&store, &sender.ks, &group, &[0x31; 16], 0, now_epoch(), to)
+            .unwrap()
+    };
+    let before = stored_envelopes(&home);
+    let to_stranger = metadata(&alice, &make_identity(91, 92, "phone", now_epoch()).member_pk);
+    assert_eq!(answer(&home, &alice, &to_stranger), refused(403, "Recipient not registered"));
+    let outsider = metadata(&carol, &bob.member_pk);
+    assert_eq!(answer(&home, &carol, &outsider), refused(403, "Sender is not a group member"));
+    let sound = metadata(&alice, &bob.member_pk);
+    assert_eq!(
+        answer(&home, &bob, &sound),
+        refused(403, "Metadata sender must be the requesting member")
+    );
+    assert_eq!(stored_envelopes(&home), before);
+    assert_eq!(answer(&home, &alice, &sound), refused(202, ""));
+    assert_eq!(stored_envelopes(&home), before + 1);
+}
