@@ -284,6 +284,7 @@ impl ContentKind for NoteKind {
             author: "Group call note actor",
             table: None,
             house_only: false,
+            members_may_submit: true,
             guests_may_submit: false,
             guests_may_read: false,
             relayed: false,

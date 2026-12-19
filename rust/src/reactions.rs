@@ -362,8 +362,10 @@ impl ContentKind for ReactionKind {
             table: Some(ReadTable {
                 name: "reactions",
                 project: Store::reactions_project_pending,
+                current_only: true,
             }),
             house_only: false,
+            members_may_submit: true,
             guests_may_submit: true,
             guests_may_read: true,
             relayed: false,

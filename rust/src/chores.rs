@@ -520,8 +520,10 @@ impl ContentKind for DefinitionKind {
             table: Some(ReadTable {
                 name: "chore_definitions",
                 project: Store::chores_definitions_project_pending,
+                current_only: true,
             }),
             house_only: true,
+            members_may_submit: true,
             guests_may_submit: false,
             guests_may_read: false,
             relayed: false,
@@ -554,8 +556,10 @@ impl ContentKind for UpdateKind {
             table: Some(ReadTable {
                 name: "chore_updates",
                 project: Store::chores_updates_project_pending,
+                current_only: true,
             }),
             house_only: true,
+            members_may_submit: true,
             guests_may_submit: false,
             guests_may_read: false,
             relayed: false,

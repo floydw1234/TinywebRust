@@ -39,7 +39,7 @@ use crate::gossip::GossipService;
 use crate::membership::{FamilyMembership, Membership};
 use crate::proto::{
     CalendarEvent, ClientRequest, ConversationList, DeviceCertificate,
-    Envelope, GroupKeyShare, Message, MessageList,
+    Envelope, Message, MessageList,
 };
 use crate::store::{
     DatasetKind, DeviceStatus, EventRecord, GroupRecord, LocationRecord, PairingRecord,
@@ -403,10 +403,7 @@ fn withdrawn_readable_route(r: &Route, method: &str) -> bool {
 /// (see `handle_content_submit`). House announcements are
 /// read-only for guests and so appear only in the read set.
 fn guest_shared_submit_content_type(content_type: u32) -> bool {
-    if let Some(kind) = crate::content::kind(content_type) {
-        return kind.rules().guests_may_submit;
-    }
-    content_type == crate::sessions::CONTENT_GROUP_KEY_SHARE
+    crate::content::kind(content_type).is_some_and(|k| k.rules().guests_may_submit)
 }
 
 /// Content types that exist only in a family's own dataset: a
@@ -421,10 +418,7 @@ fn house_only_content_type(content_type: u32) -> bool {
 /// watch, TV/couch, game, call notes, locations, chores, lobby —
 /// is above the fledgling ceiling and refused for guests.
 fn guest_shared_read_content_type(content_type: u32) -> bool {
-    if let Some(kind) = crate::content::kind(content_type) {
-        return kind.rules().guests_may_read;
-    }
-    guest_shared_submit_content_type(content_type)
+    crate::content::kind(content_type).is_some_and(|k| k.rules().guests_may_read)
 }
 
 /// Whether a hood store is still empty for the pair-decision bootstrap:
@@ -4015,10 +4009,7 @@ fn handle_router_connection(
 /// encrypted traffic (group key shares, blob announcements for
 /// sealed blobs, and call signals) is ever stored or forwarded.
 pub fn relay_allows_content_type(content_type: u32) -> bool {
-    if let Some(kind) = crate::content::kind(content_type) {
-        return kind.rules().relayed;
-    }
-    content_type == crate::sessions::CONTENT_GROUP_KEY_SHARE
+    crate::content::kind(content_type).is_some_and(|k| k.rules().relayed)
 }
 
 /// Whether the relay serves this route at all (relay gate).
@@ -8059,25 +8050,11 @@ fn content_project_or_fail(
 /// `POST /content/submit` — the generalized content path
 /// (DESIGN.md §5): one signed `Envelope` submitted by an
 /// enrolled member over TWREQUEST auth, stored in the same
-/// envelope store the gossip pipeline maintains. Until Phase
-/// C2 the only envelope a client could submit was a location
-/// update, and group key shares (Phase B4) had no client path
-/// at all — they could only be produced by code running
-/// against the node's own store.
+/// envelope store the gossip pipeline maintains.
 ///
-/// Accepted content types:
-/// - 25 (`CONTENT_GROUP_KEY_SHARE`): the share's sender member
-///   must be the requester, and the share must pass the same
-///   verification gossip ingest applies
-///   ([`crate::sessions::verify_share_envelope`]: share and
-///   envelope signatures, both devices enrolled and currently
-///   trusted). The share is also written to the share audit
-///   table, as `sessions::start_session` does for node-local
-///   senders.
-/// - Types that have moved to [`crate::content`] state their
-///   rules there.
-/// Anything else is refused and logged — the typed endpoints
-/// (messages, location) remain the path for their own types.
+/// Each content type's rules are in [`crate::content`]. A type
+/// that is not there, or that members do not make, is refused and
+/// logged.
 fn handle_content_submit(state: &ApiState, request: &Request) -> Response {
     let requester = match authenticate(state, request) {
         Ok(k) => k,
@@ -8153,240 +8130,38 @@ fn handle_content_submit(state: &ApiState, request: &Request) -> Response {
         );
         return Response::json_error(403, "relay serves encrypted traffic only");
     }
-    let now = now_epoch();
-
-    // Per-type authorization and content verification, under
-    // one store lock; storage happens below on success.
-    let mut sound: Option<crate::content::Sound> = None;
-    let share_audit: Option<(GroupKeyShare, [u8; PUBKEY_SIZE], [u8; PUBKEY_SIZE], [u8; PUBKEY_SIZE], [u8; PUBKEY_SIZE])> = {
+    let Some(kind) = kind.filter(|k| k.rules().members_may_submit) else {
+        content_reject(
+            "submit",
+            &format!("content type {content_type} is not accepted on /content/submit"),
+        );
+        return Response::json_error(
+            400,
+            &format!("Content type {content_type} is not accepted here"),
+        );
+    };
+    let checked = {
         let store = crate::store::lock_store(&state.store);
-        match content_type {
-            crate::sessions::CONTENT_GROUP_KEY_SHARE => {
-                let share = match GroupKeyShare::decode(envelope.payload_ciphertext.as_slice()) {
-                    Ok(s) => s,
-                    Err(_) => {
-                        content_reject("submit share", "payload does not decode as GroupKeyShare");
-                        return Response::json_error(400, "Invalid share payload");
-                    }
-                };
-                if share.sender_member_pubkey != requester.as_slice() {
-                    content_reject(
-                        "submit share",
-                        &format!(
-                            "share sender member {} is not the requester {}",
-                            hex_encode(&share.sender_member_pubkey),
-                            hex_encode(&requester)
-                        ),
-                    );
-                    return Response::json_error(
-                        403,
-                        "Share sender must be the requesting member",
-                    );
-                }
-                // Parse the recipient member/device pubkeys for
-                // box-share detection (the existing audit-tuple
-                // parsing below stays for the non-box path).
-                let recipient_keys: Option<([u8; PUBKEY_SIZE], [u8; PUBKEY_SIZE])> =
-                    if share.recipient_member_pubkey.len() == PUBKEY_SIZE
-                        && share.recipient_device_pubkey.len() == PUBKEY_SIZE
-                    {
-                        let mut rm = [0u8; PUBKEY_SIZE];
-                        rm.copy_from_slice(&share.recipient_member_pubkey);
-                        let mut rd = [0u8; PUBKEY_SIZE];
-                        rd.copy_from_slice(&share.recipient_device_pubkey);
-                        Some((rm, rd))
-                    } else {
-                        None
-                    };
-                let is_box_share = match recipient_keys {
-                    Some((rm, rd)) if rm == rd => store
-                        .household_box_reader_pubkeys()
-                        .map(|readers| readers.contains(&rm))
-                        .unwrap_or(false),
-                    _ => false,
-                };
-                let mut box_verified = false;
-                if is_box_share {
-                    // LIGHT posture refuses box shares outright:
-                    // posture, not scanner presence, is the gate.
-                    if state.dataset_light {
-                        content_reject(
-                            "submit share",
-                            "box share refused: this box runs light for this dataset (no reading keys held)",
-                        );
-                        return Response::json_error(
-                            403,
-                            "Group key share rejected: this box runs light for this dataset and does not accept box shares",
-                        );
-                    }
-                    let (rm, _rd) = recipient_keys.unwrap();
-                    match state.scanner.as_ref() {
-                        None => {
-                            content_reject(
-                                "submit share",
-                                "box share rejected: no scanner available to accept box share",
-                            );
-                            return Response::json_error(
-                                403,
-                                "Group key share rejected: no scanner available to accept box share",
-                            );
-                        }
-                        Some(scanner) if *scanner.reader_pubkey() != rm => {
-                            // A share for another box is not ours
-                            // to accept: fall through to the
-                            // existing verify_share_envelope path.
-                        }
-                        Some(scanner) => {
-                            let mut sm_gate = [0u8; PUBKEY_SIZE];
-                            sm_gate.copy_from_slice(&share.sender_member_pubkey);
-                            // Gate (b): session owner must be a kid.
-                            match store.member_role_get(&sm_gate) {
-                                Ok(crate::store::HouseholdMemberRole::User) => {}
-                                Ok(role) => {
-                                    content_reject(
-                                        "submit share",
-                                        &format!(
-                                            "box share rejected: session owner {} has role {} (not user)",
-                                            hex_encode(&sm_gate),
-                                            role.as_str()
-                                        ),
-                                    );
-                                    return Response::json_error(
-                                        403,
-                                        "Group key share rejected: session owner is not a kid (role user)",
-                                    );
-                                }
-                                Err(e) => {
-                                    content_reject(
-                                        "submit share",
-                                        &format!("box share rejected: role lookup failed: {e}"),
-                                    );
-                                    return Response::json_error(
-                                        403,
-                                        &format!("Group key share rejected: {e}"),
-                                    );
-                                }
-                            }
-                            // Gate (c): effective Full.
-                            match store.visibility_effective_get(&sm_gate) {
-                                Ok(crate::store::VisibilityLevel::Full) => {}
-                                Ok(level) => {
-                                    content_reject(
-                                        "submit share",
-                                        &format!(
-                                            "box share rejected: session owner {} effective visibility is {} (not full)",
-                                            hex_encode(&sm_gate),
-                                            level.as_str()
-                                        ),
-                                    );
-                                    return Response::json_error(
-                                        403,
-                                        "Group key share rejected: session owner is not at effective Full visibility",
-                                    );
-                                }
-                                Err(e) => {
-                                    content_reject(
-                                        "submit share",
-                                        &format!(
-                                            "box share rejected: visibility lookup failed: {e}"
-                                        ),
-                                    );
-                                    return Response::json_error(
-                                        403,
-                                        &format!("Group key share rejected: {e}"),
-                                    );
-                                }
-                            }
-                            // Idempotency: do not re-accept when
-                            // the reader already holds state.
-                            let already_held =
-                                match store.session_get(&share.session_id, &rm) {
-                                    Ok(existing) => existing.is_some(),
-                                    Err(e) => {
-                                        content_reject(
-                                            "submit share",
-                                            &format!(
-                                                "box share rejected: session lookup failed: {e}"
-                                            ),
-                                        );
-                                        return Response::json_error(
-                                            403,
-                                            &format!("Group key share rejected: {e}"),
-                                        );
-                                    }
-                                };
-                            if !already_held {
-                                if let Err(e) =
-                                    scanner.accept_box_share(&store, &envelope, now)
-                                {
-                                    content_reject(
-                                        "submit share",
-                                        &format!("box share rejected: {e}"),
-                                    );
-                                    return Response::json_error(
-                                        403,
-                                        &format!("Group key share rejected: {e}"),
-                                    );
-                                }
-                            }
-                            box_verified = true;
-                        }
-                    }
-                }
-                if box_verified {
-                    // accept_box_share wrote the share audit
-                    // record itself on first acceptance; the
-                    // handler must not insert a second one.
-                    None
-                } else {
-                    if let Err(e) =
-                        crate::sessions::verify_share_envelope(&store, &envelope, now)
-                    {
-                        content_reject("submit share", &format!("share rejected: {e}"));
-                        return Response::json_error(
-                            403,
-                            &format!("Group key share rejected: {e}"),
-                        );
-                    }
-                    let mut sm = [0u8; PUBKEY_SIZE];
-                    sm.copy_from_slice(&share.sender_member_pubkey);
-                    let mut sd = [0u8; PUBKEY_SIZE];
-                    sd.copy_from_slice(&share.sender_device_pubkey);
-                    let mut rm = [0u8; PUBKEY_SIZE];
-                    rm.copy_from_slice(&share.recipient_member_pubkey);
-                    let mut rd = [0u8; PUBKEY_SIZE];
-                    rd.copy_from_slice(&share.recipient_device_pubkey);
-                    Some((share, sm, sd, rm, rd))
-                }
-            }
-            other => {
-                let Some(kind) = kind else {
-                    content_reject(
-                        "submit",
-                        &format!("content type {other} is not accepted on /content/submit"),
-                    );
-                    return Response::json_error(
-                        400,
-                        &format!("Content type {other} is not accepted here"),
-                    );
-                };
-                let here = Here { store: &store, blob_dir: &state.blob_dir };
-                match kind.check_submitted(&here, &envelope, &requester, now) {
-                    Ok(record) => sound = Some(record),
-                    Err(refusal) => {
-                        content_reject(&format!("submit {}", kind.rules().name), &refusal.message);
-                        return Response::content_refused(&refusal);
-                    }
-                }
-                None
-            }
+        let here = Here {
+            store: &store,
+            blob_dir: &state.blob_dir,
+            scanner: state.scanner.as_deref(),
+            light: state.dataset_light,
+        };
+        kind.check_submitted(&here, &envelope, &requester, now_epoch())
+    };
+    let record = match checked {
+        Ok(record) => record,
+        Err(refusal) => {
+            content_reject(&format!("submit {}", kind.rules().name), &refusal.message);
+            return Response::content_refused(&refusal);
         }
     };
 
     // Dedup + store, mirroring gossip ingest steps 3-4.
     let digest = crate::store::location_store_compute_digest_envelope(&envelope);
     let usual = validation::gossip_validation_expiration(&envelope, &state.validation_config);
-    let expires_at = sound.as_ref().map_or(usual, |s| s.keep.expires_at(usual));
+    let expires_at = record.keep.expires_at(usual);
     {
         let store = crate::store::lock_store(&state.store);
         match store.gossip_store_has_seen(&digest) {
@@ -8401,27 +8176,19 @@ fn handle_content_submit(state: &ApiState, request: &Request) -> Response {
             content_reject("submit", &format!("mark_seen failed: {e}"));
             return Response::json_error(500, "Store error");
         }
-        if let Some((share, sm, sd, rm, rd)) = &share_audit {
-            if let Err(e) = store.share_record_insert(
-                &share.session_id,
-                &share.group_id,
-                sm,
-                sd,
-                rm,
-                rd,
-                request.body.as_slice(),
-            ) {
-                content_reject("submit", &format!("share_record_insert failed: {e}"));
+        if let Some(Then::LogShare(share)) = &record.then {
+            if let Err(e) = crate::sessions::log_share(&store, share, &envelope) {
+                content_reject("submit", &format!("logging the share failed: {e}"));
                 return Response::json_error(500, "Store error");
             }
         }
-        if let Some(table) = kind.and_then(|k| k.rules().table) {
+        if let Some(table) = kind.rules().table {
             if let Err(r) = content_project_or_fail(table.name, (table.project)(&store)) {
                 return r;
             }
         }
     }
-    match sound.and_then(|s| s.then) {
+    match record.then {
         // Fire-and-forget on a spawned thread, never on this request
         // path: a wake failure never changes this response.
         Some(Then::Wake(member)) => {
@@ -8441,7 +8208,8 @@ fn handle_content_submit(state: &ApiState, request: &Request) -> Response {
                 eprintln!("api blobs: tombstone sweep failed: {e}");
             }
         }
-        None => {}
+        // Logged above, with the envelope.
+        Some(Then::LogShare(_)) | None => {}
     }
     // Rebroadcast to peer nodes, as the message path does; the
     // outcome is identical from the client's view.

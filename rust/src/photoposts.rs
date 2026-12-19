@@ -423,8 +423,10 @@ impl ContentKind for PostKind {
             table: Some(ReadTable {
                 name: "photo_posts",
                 project: Store::photo_posts_project_pending,
+                current_only: true,
             }),
             house_only: false,
+            members_may_submit: true,
             guests_may_submit: true,
             guests_may_read: true,
             relayed: false,

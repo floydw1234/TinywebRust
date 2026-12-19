@@ -300,8 +300,10 @@ impl ContentKind for RsvpKind {
             table: Some(ReadTable {
                 name: "event_rsvps",
                 project: Store::event_rsvps_project_pending,
+                current_only: true,
             }),
             house_only: false,
+            members_may_submit: true,
             guests_may_submit: true,
             guests_may_read: true,
             relayed: false,

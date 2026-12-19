@@ -314,8 +314,10 @@ impl ContentKind for AnnouncementKind {
             table: Some(ReadTable {
                 name: "house_announcements",
                 project: Store::house_announcements_project_pending,
+                current_only: true,
             }),
             house_only: false,
+            members_may_submit: true,
             guests_may_submit: false,
             guests_may_read: true,
             relayed: false,

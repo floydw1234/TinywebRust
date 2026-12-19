@@ -316,8 +316,10 @@ impl ContentKind for NoteKind {
             table: Some(ReadTable {
                 name: "missed_notes",
                 project: Store::missed_notes_project_pending,
+                current_only: true,
             }),
             house_only: false,
+            members_may_submit: true,
             guests_may_submit: false,
             guests_may_read: false,
             relayed: false,

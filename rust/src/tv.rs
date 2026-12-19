@@ -474,8 +474,10 @@ impl ContentKind for StateKind {
             table: Some(ReadTable {
                 name: "tv_state",
                 project: Store::tv_state_project_pending,
+                current_only: true,
             }),
             house_only: false,
+            members_may_submit: true,
             guests_may_submit: false,
             guests_may_read: false,
             relayed: false,
@@ -508,8 +510,10 @@ impl ContentKind for SeatKind {
             table: Some(ReadTable {
                 name: "couch_seats",
                 project: Store::couch_seats_project_pending,
+                current_only: true,
             }),
             house_only: false,
+            members_may_submit: true,
             guests_may_submit: false,
             guests_may_read: false,
             relayed: false,
@@ -541,8 +545,10 @@ impl ContentKind for ChatKind {
             table: Some(ReadTable {
                 name: "couch_chat",
                 project: Store::couch_chat_project_pending,
+                current_only: true,
             }),
             house_only: false,
+            members_may_submit: true,
             guests_may_submit: false,
             guests_may_read: false,
             relayed: false,

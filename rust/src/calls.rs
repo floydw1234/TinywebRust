@@ -379,8 +379,10 @@ impl ContentKind for CallSignalKind {
             table: Some(ReadTable {
                 name: "call_signals",
                 project: Store::call_signals_project_pending,
+                current_only: true,
             }),
             house_only: false,
+            members_may_submit: true,
             guests_may_submit: false,
             guests_may_read: false,
             relayed: true,

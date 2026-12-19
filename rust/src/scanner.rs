@@ -47,6 +47,7 @@ use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use zeroize::Zeroizing;
 
+use crate::content::{ContentKind, ReadTable, Rejection, Rules, Sound};
 use crate::keystore::Keystore;
 use crate::proto::{DirectMessage, Envelope, EnvelopeHeader, GroupMessage, Message};
 use crate::store::{Store, VisibilityLevel, PUBKEY_SIZE};
@@ -1171,6 +1172,45 @@ impl BoxScanner {
             store.monitoring_flags_project_pending()?;
         }
         Ok(created)
+    }
+}
+
+/// A box's note that a monitored kid's message needs a parent's eye
+/// (`CONTENT_MONITORING_FLAG`). Boxes make them; no member may.
+pub struct FlagKind;
+
+impl ContentKind for FlagKind {
+    fn rules(&self) -> &'static Rules {
+        &Rules {
+            content_type: CONTENT_MONITORING_FLAG,
+            name: "monitoring flag",
+            title: "Monitoring flag",
+            author: "Monitoring flag sender",
+            table: Some(ReadTable {
+                name: "monitoring_flags",
+                project: Store::monitoring_flags_project_pending,
+                current_only: false,
+            }),
+            house_only: false,
+            members_may_submit: false,
+            guests_may_submit: false,
+            guests_may_read: false,
+            relayed: false,
+            members_read_all: false,
+        }
+    }
+
+    /// Signed by the box that made it. Ingest has already checked that
+    /// this box trusts the sender.
+    fn check_record(
+        &self,
+        _store: &Store,
+        envelope: &Envelope,
+        _now: u64,
+    ) -> std::result::Result<Sound, Rejection> {
+        verify_flag_envelope(envelope).map_err(Rejection::record)?;
+        let sender = envelope.header.as_ref().map(|h| h.sender_pubkey.clone()).unwrap_or_default();
+        Ok(Sound::by(sender))
     }
 }
 

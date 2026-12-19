@@ -73,12 +73,13 @@ use zeroize::Zeroizing;
 use crate::encryption::{
     self, wrap_key_for_recipient, SYMMETRIC_KEY_SIZE,
 };
-use crate::content::{ContentKind, Here, Refusal, Rejection, Rules, Sound};
+use crate::content::{ContentKind, Here, Refusal, Rejection, Rules, Sound, Then};
+use crate::scanner::BoxScanner;
 use crate::keystore::{self, fill_random, Keystore, MemberKeystore};
 use crate::proto::{
     ConversationMetadata, Envelope, EnvelopeHeader, GroupKeyShare, Message, MessageHeader,
 };
-use crate::store::{Store, VisibilityLevel, PUBKEY_SIZE};
+use crate::store::{HouseholdMemberRole, Store, VisibilityLevel, PUBKEY_SIZE};
 use crate::validation;
 
 /// `CONTENT_GROUP_KEY_SHARE` (`envelope.proto`).
@@ -1179,6 +1180,129 @@ pub fn skipped_key_count(
     Ok(store.session_skipped_key_count(session_id, owner_device)?)
 }
 
+/// The key to a conversation, sealed to one phone or to the box's own
+/// reader (`CONTENT_GROUP_KEY_SHARE`).
+pub struct ShareKind;
+
+impl ContentKind for ShareKind {
+    fn rules(&self) -> &'static Rules {
+        &Rules {
+            content_type: CONTENT_GROUP_KEY_SHARE,
+            name: "group key share",
+            title: "Group key share",
+            author: "Share sender",
+            table: None,
+            house_only: false,
+            members_may_submit: true,
+            guests_may_submit: true,
+            guests_may_read: true,
+            relayed: true,
+            members_read_all: false,
+        }
+    }
+
+    fn check_record(
+        &self,
+        store: &Store,
+        envelope: &Envelope,
+        now: u64,
+    ) -> std::result::Result<Sound, Rejection> {
+        let share = verify_share_envelope(store, envelope, now).map_err(Rejection::record)?;
+        Ok(Sound::by(share.sender_member_pubkey.as_slice()).then(Some(Then::LogShare(share))))
+    }
+
+    /// A share for this box's own reader is accepted on the spot, under
+    /// stricter rules. Any other is checked and stored.
+    fn check_submitted(
+        &self,
+        here: &Here,
+        envelope: &Envelope,
+        requester: &[u8; PUBKEY_SIZE],
+        now: u64,
+    ) -> std::result::Result<Sound, Refusal> {
+        let Rules { title, author, .. } = self.rules();
+        let share = GroupKeyShare::decode(envelope.payload_ciphertext.as_slice())
+            .map_err(|_| Refusal::new(400, "Invalid share payload"))?;
+        if share.sender_member_pubkey != requester {
+            return Err(Refusal::new(403, format!("{author} must be the requesting member")));
+        }
+        if is_box_share(here.store, &share) {
+            let scanner = box_reader(here).map_err(|why| box_share_refused(title, why))?;
+            if share.recipient_member_pubkey == scanner.reader_pubkey() {
+                accept_submitted_box_share(here.store, scanner, envelope, &share, requester, now)
+                    .map_err(|why| box_share_refused(title, why))?;
+                // Accepting it logged it.
+                return Ok(Sound::by(requester.as_slice()));
+            }
+            // For another box's reader: checked like any other share.
+        }
+        self.check_record(here.store, envelope, now).map_err(|e| e.refusal(title))
+    }
+}
+
+fn box_share_refused(title: &str, why: String) -> Refusal {
+    Refusal::new(403, format!("{title} rejected: {why}"))
+}
+
+/// Addressed to a box that the founder lets hold reading keys. A box
+/// reader has no separate device, so it is named as both.
+fn is_box_share(store: &Store, share: &GroupKeyShare) -> bool {
+    share.recipient_member_pubkey == share.recipient_device_pubkey
+        && store.household_box_reader_pubkeys().is_ok_and(|readers| {
+            readers.iter().any(|r| r.as_slice() == share.recipient_member_pubkey)
+        })
+}
+
+/// This box's reader, if it may hold reading keys. Running light is the
+/// gate, whether or not a scanner is attached.
+fn box_reader<'a>(here: &Here<'a>) -> std::result::Result<&'a BoxScanner, String> {
+    if here.light {
+        return Err(
+            "this box runs light for this dataset and does not accept box shares".to_string()
+        );
+    }
+    here.scanner.ok_or_else(|| "no scanner available to accept box share".to_string())
+}
+
+/// The box reads a conversation only for a kid whose messages a parent
+/// may read in full. A share it already holds is left alone.
+fn accept_submitted_box_share(
+    store: &Store,
+    scanner: &BoxScanner,
+    envelope: &Envelope,
+    share: &GroupKeyShare,
+    owner: &[u8; PUBKEY_SIZE],
+    now: u64,
+) -> std::result::Result<(), String> {
+    if store.member_role_get(owner).map_err(|e| e.to_string())? != HouseholdMemberRole::User {
+        return Err("session owner is not a kid (role user)".to_string());
+    }
+    if store.visibility_effective_get(owner).map_err(|e| e.to_string())? != VisibilityLevel::Full {
+        return Err("session owner is not at effective Full visibility".to_string());
+    }
+    let held = store
+        .session_get(&share.session_id, scanner.reader_pubkey())
+        .map_err(|e| e.to_string())?;
+    if held.is_none() {
+        scanner.accept_box_share(store, envelope, now).map_err(|e| e.to_string())?;
+    }
+    Ok(())
+}
+
+/// Log a checked share that went out through this box.
+pub fn log_share(store: &Store, share: &GroupKeyShare, envelope: &Envelope) -> Result<()> {
+    store.share_record_insert(
+        &share.session_id,
+        &share.group_id,
+        key_arg(&share.sender_member_pubkey, "sender_member_pubkey")?,
+        key_arg(&share.sender_device_pubkey, "sender_device_pubkey")?,
+        key_arg(&share.recipient_member_pubkey, "recipient_member_pubkey")?,
+        key_arg(&share.recipient_device_pubkey, "recipient_device_pubkey")?,
+        &envelope.encode_to_vec(),
+    )?;
+    Ok(())
+}
+
 /// Who talked to whom and when, sealed to a parent who is not in the
 /// conversation (`CONTENT_CONVERSATION_METADATA`). The box cannot read
 /// it, so every check is on the envelope.
@@ -1193,6 +1317,7 @@ impl ContentKind for MetadataKind {
             author: "Metadata sender",
             table: None,
             house_only: false,
+            members_may_submit: true,
             guests_may_submit: true,
             guests_may_read: true,
             relayed: false,
