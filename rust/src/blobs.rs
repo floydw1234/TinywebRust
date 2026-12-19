@@ -695,8 +695,10 @@ impl ContentKind for BlobKind {
             table: Some(ReadTable {
                 name: "blobs",
                 project: Store::blobs_project_pending,
+                current_only: true,
             }),
             house_only: false,
+            members_may_submit: true,
             guests_may_submit: true,
             guests_may_read: true,
             relayed: true,

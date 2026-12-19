@@ -924,3 +924,138 @@ fn conversation_metadata_comes_from_a_member_of_the_group() {
     assert_eq!(answer(&home, &alice, &sound), refused(202, ""));
     assert_eq!(stored_envelopes(&home), before + 1);
 }
+
+/// How many shares the box has logged for a session.
+fn logged_shares(state: &ApiState, session: &[u8; 16]) -> usize {
+    state.store.lock().unwrap().shares_for_session(session).unwrap().len()
+}
+
+fn share(sender: &GroupTestMember, to: &GroupTestMember, session: &[u8; 16]) -> Envelope {
+    crate::sessions::build_share_envelope(
+        &sender.ks, "phone", &to.member_pk, &to.device_pk, &[0x6A; 16], session, &[0x42; 32], now_epoch(),
+    )
+    .unwrap()
+}
+
+#[test]
+fn key_shares_between_members() {
+    let home = empty_state();
+    let alice = group_test_member(&home, "Alice");
+    let bob = group_test_member(&home, "Bob");
+    let mut stranger = group_test_member(&empty_state(), "Stranger");
+    let sound = share(&alice, &bob, &SESSION);
+    let garbled = with_payload(&alice, sound.clone(), vec![0xFF; 5]);
+    assert_eq!(answer(&home, &alice, &garbled), refused(400, "Invalid share payload"));
+    assert_eq!(answer(&home, &bob, &sound), refused(403, "Share sender must be the requesting member"));
+    stranger.member_pk = bob.member_pk;
+    let (status, why) = answer(&home, &alice, &share(&alice, &stranger, &SESSION));
+    assert_eq!(status, 403);
+    assert!(why.starts_with("Group key share rejected: "), "{why}");
+    assert_eq!(stored_envelopes(&home), 0);
+    assert_eq!(logged_shares(&home, &SESSION), 0);
+
+    assert_eq!(answer(&home, &alice, &sound), refused(202, ""));
+    assert_eq!(logged_shares(&home, &SESSION), 1);
+
+    // Passed on by another box: checked the same, not logged.
+    let mut service = crate::gossip::GossipService::new(0, None, None);
+    let pipeline = service.attach_ingest(home.store.clone(), home.validation_config.clone(), None);
+    let error = pipeline.ingest_envelope(&garbled, None).unwrap_err().to_string();
+    assert!(error.contains("group key share rejected: "), "{error}");
+    pipeline.ingest_envelope(&share(&alice, &bob, &[0x54; 16]), None).unwrap();
+    assert_eq!(logged_shares(&home, &[0x54; 16]), 0);
+    assert_eq!(stored_envelopes(&home), 2);
+}
+
+#[test]
+fn key_shares_for_the_box_itself() {
+    let (armed, founder, kid, reader, _) = box_share_state(Some(true));
+    let for_box = |state: &ApiState, sender: &GroupTestMember, session: &[u8; 16]| {
+        box_share_for(state, sender, &reader, &[0x6A; 16], session, &[0x42; 32])
+    };
+    // Accepting one logs it once, and again changes nothing.
+    assert_eq!(answer(&armed, &kid, &for_box(&armed, &kid, &SESSION)), refused(202, ""));
+    assert_eq!(logged_shares(&armed, &SESSION), 1);
+    assert_eq!(answer(&armed, &kid, &for_box(&armed, &kid, &SESSION)), refused(202, ""));
+    assert_eq!(logged_shares(&armed, &SESSION), 1);
+
+    assert_eq!(
+        answer(&armed, &founder, &for_box(&armed, &founder, &[0x55; 16])),
+        refused(403, "Group key share rejected: session owner is not a kid (role user)")
+    );
+    let level = crate::store::VisibilityLevel::RecipientsAndTimes;
+    armed
+        .store
+        .lock()
+        .unwrap()
+        .visibility_set(&kid.member_pk, level, true, &founder.member_pk, now_epoch())
+        .unwrap();
+    assert_eq!(
+        answer(&armed, &kid, &for_box(&armed, &kid, &[0x56; 16])),
+        refused(403, "Group key share rejected: session owner is not at effective Full visibility")
+    );
+
+    let mut blind = armed;
+    blind.scanner = None;
+    assert_eq!(
+        answer(&blind, &kid, &for_box(&blind, &kid, &[0x57; 16])),
+        refused(403, "Group key share rejected: no scanner available to accept box share")
+    );
+    let light = blind.with_dataset_light(true);
+    assert_eq!(
+        answer(&light, &kid, &for_box(&light, &kid, &[0x58; 16])),
+        refused(
+            403,
+            "Group key share rejected: this box runs light for this dataset and does not accept box shares"
+        )
+    );
+    for session in [[0x55; 16], [0x56; 16], [0x57; 16], [0x58; 16]] {
+        assert_eq!(logged_shares(&light, &session), 0);
+    }
+}
+
+/// Flags are made by boxes: one arrives from another box, never from a
+/// member.
+#[test]
+fn monitoring_flags_come_from_boxes_only() {
+    let home = empty_state();
+    let alice = group_test_member(&home, "Alice");
+    let now = now_epoch();
+    let mut flag = crate::scanner::FlagRecord {
+        flag_id: String::new(),
+        child_member: alice.member_pk,
+        group_id: Vec::new(),
+        sender_member: alice.member_pk,
+        message_id: [0xAB; 32],
+        category: "bullying".to_string(),
+        score: 0.9,
+        created_at: now,
+    };
+    flag.flag_id = crate::scanner::flag_id_for(&flag.message_id, &flag.child_member, &flag.category);
+    let secret = alice.ks.device_keystore("phone").unwrap().get_private_key().unwrap();
+    let node = SigningKey::from_keypair_bytes(&secret).unwrap();
+    let sound = crate::scanner::build_flag_envelope(&node, &flag).unwrap();
+    assert_eq!(answer(&home, &alice, &sound), refused(400, "Content type 183 is not accepted here"));
+    assert_eq!(stored_envelopes(&home), 0);
+
+    let mut service = crate::gossip::GossipService::new(0, None, None);
+    let pipeline = service.attach_ingest(home.store.clone(), home.validation_config.clone(), None);
+    let broken = with_payload(&alice, sound.clone(), b"{}".to_vec());
+    let error = pipeline.ingest_envelope(&broken, None).unwrap_err().to_string();
+    assert!(error.contains("monitoring flag rejected: "), "{error}");
+    pipeline.ingest_envelope(&sound, None).unwrap();
+    let store = home.store.lock().unwrap();
+    assert_eq!(store.monitoring_flags_project_pending().unwrap(), 0, "already folded");
+    assert_eq!(store.gossip_store_envelope_digests().unwrap().len(), 1, "and offered to other boxes");
+}
+
+#[test]
+fn an_unknown_type_is_not_accepted() {
+    let home = empty_state();
+    let alice = group_test_member(&home, "Alice");
+    let mut envelope = reaction(&alice, "msg-1");
+    envelope.header.as_mut().unwrap().content_type = 40;
+    let payload = envelope.payload_ciphertext.clone();
+    let envelope = with_payload(&alice, envelope, payload);
+    assert_eq!(answer(&home, &alice, &envelope), refused(400, "Content type 40 is not accepted here"));
+}

@@ -379,8 +379,10 @@ impl ContentKind for CommentKind {
             table: Some(ReadTable {
                 name: "photo_comments",
                 project: Store::photo_comments_project_pending,
+                current_only: true,
             }),
             house_only: false,
+            members_may_submit: true,
             guests_may_submit: true,
             guests_may_read: true,
             relayed: false,

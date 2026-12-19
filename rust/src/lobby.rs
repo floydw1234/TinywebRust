@@ -605,8 +605,10 @@ impl ContentKind for LobbyPresenceKind {
             table: Some(ReadTable {
                 name: "lobby_presence",
                 project: Store::lobby_presence_project_pending,
+                current_only: true,
             }),
             house_only: false,
+            members_may_submit: true,
             guests_may_submit: false,
             guests_may_read: false,
             relayed: false,
@@ -639,8 +641,10 @@ impl ContentKind for LobbySignalKind {
             table: Some(ReadTable {
                 name: "lobby_signals",
                 project: Store::lobby_signals_project_pending,
+                current_only: true,
             }),
             house_only: false,
+            members_may_submit: true,
             guests_may_submit: false,
             guests_may_read: false,
             relayed: false,

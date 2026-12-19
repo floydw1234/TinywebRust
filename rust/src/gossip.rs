@@ -1070,33 +1070,14 @@ impl IngestPipeline {
             .ok_or_else(|| Error::Unauthorized)?;
         self.check_whitelisted(&header.sender_pubkey)?;
 
-        // 2b. Group key shares (Phase B4, DESIGN.md §9) get
-        // their content-level verification before anything is
-        // stored or forwarded: the share signature must
-        // verify, and both the sending device and the
-        // recipient device must be enrolled and currently
-        // trusted. A share that fails is rejected here — the
-        // outer wrapper logs the reason — and never stored.
-        if header.content_type == CONTENT_GROUP_KEY_SHARE {
-            let store = crate::store::lock_store(&self.store);
-            crate::sessions::verify_share_envelope(&store, envelope, now_epoch())
-                .map_err(|e| Error::Validation(format!("group key share rejected: {e}")))?;
-        }
-
+        // 2b. The record itself must stand up before anything is
+        // stored or forwarded: signed, by a device trusted here, and
+        // allowed. (Records name a device key as sender, so step 2
+        // still gates which *nodes* may relay them.)
         if let Some(kind) = crate::content::kind(header.content_type) {
             let store = crate::store::lock_store(&self.store);
             kind.check_record(&store, envelope, now_epoch())
                 .map_err(|e| Error::Validation(format!("{} rejected: {e}", kind.rules().name)))?;
-        }
-
-        // Monitoring flags (Brief S3): the signed JSON record
-        // must verify (exact contract fields, deterministic flag
-        // id, node-key envelope signature) before storage. The
-        // step-2 whitelist check above has already authorized
-        // the sending box.
-        if header.content_type == crate::scanner::CONTENT_MONITORING_FLAG {
-            crate::scanner::verify_flag_envelope(envelope)
-                .map_err(|e| Error::Validation(format!("monitoring flag rejected: {e}")))?;
         }
 
         // 3. Deduplication: SHA-256 of the serialized envelope.

@@ -6,19 +6,20 @@
 //! gossip ingest, box sync and the read routes ask [`kind`] and hold no
 //! per-type rules themselves.
 //!
-//! Types move here one feature at a time. One that has not moved is
-//! still listed in the old per-type matches in `api.rs`, `gossip.rs`
-//! and `store.rs`, and in exactly one of the two places.
+//! To add a type, write its [`ContentKind`] beside its records and list
+//! it in [`KINDS`].
 
 use std::fmt;
 use std::path::Path;
 
 use crate::policy;
-use crate::proto::Envelope;
+use crate::proto::{Envelope, GroupKeyShare};
+use crate::scanner::BoxScanner;
 use crate::store::{Store, PUBKEY_SIZE};
 
-/// Every content type that has moved.
+/// Every content type this box checks and stores.
 static KINDS: &[&dyn ContentKind] = &[
+    &crate::sessions::ShareKind,
     &crate::sessions::MetadataKind,
     &crate::events::EventKind,
     &crate::reactions::ReactionKind,
@@ -42,20 +43,20 @@ static KINDS: &[&dyn ContentKind] = &[
     &crate::rsvp::RsvpKind,
     &crate::chores::DefinitionKind,
     &crate::chores::UpdateKind,
+    &crate::scanner::FlagKind,
 ];
 
-/// The owner of `content_type`, or `None` if it has not moved here (or
-/// is not a type this box knows).
+/// The owner of `content_type`, or `None` if this box does not know it.
 pub fn kind(content_type: u32) -> Option<&'static dyn ContentKind> {
     KINDS.iter().copied().find(|k| k.rules().content_type == content_type)
 }
 
-/// The read table of every content type that has moved and has one.
+/// Every read table.
 pub fn read_tables() -> impl Iterator<Item = ReadTable> {
     kinds().filter_map(|k| k.rules().table)
 }
 
-/// Every content type that has moved.
+/// Every content type.
 pub fn kinds() -> impl Iterator<Item = &'static dyn ContentKind> {
     KINDS.iter().copied()
 }
@@ -76,6 +77,8 @@ pub struct Rules {
     pub table: Option<ReadTable>,
     /// Exists only in a family's own dataset, never in a neighborhood.
     pub house_only: bool,
+    /// Members make these. If not, they only arrive from other boxes.
+    pub members_may_submit: bool,
     /// A visiting guest may submit it.
     pub guests_may_submit: bool,
     /// A visiting guest may read it.
@@ -86,14 +89,17 @@ pub struct Rules {
     pub members_read_all: bool,
 }
 
-/// Where a type's records are read from. Box sync compares the records
-/// this table holds.
+/// Where a type's records are read from.
 #[derive(Debug, Clone, Copy)]
 pub struct ReadTable {
     pub name: &'static str,
     /// Fold stored records that are not in the table yet, returning how
     /// many were new.
     pub project: fn(&Store) -> crate::store::Result<usize>,
+    /// Box sync offers only the records this table holds, so replaced
+    /// versions are not passed around. If not, it offers every stored
+    /// one.
+    pub current_only: bool,
 }
 
 /// The box a member submits a record to.
@@ -101,10 +107,14 @@ pub struct Here<'a> {
     pub store: &'a Store,
     /// Where uploaded files are kept.
     pub blob_dir: &'a Path,
+    /// Holds the box's own reading key, if it has one.
+    pub scanner: Option<&'a BoxScanner>,
+    /// The box runs light: it may hold no reading keys.
+    pub light: bool,
 }
 
 /// A record that stands up, and what follows from it.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct Sound {
     /// The member it belongs to.
     pub owner: Vec<u8>,
@@ -129,8 +139,10 @@ impl Sound {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum Then {
+    /// Log that this key share went out.
+    LogShare(GroupKeyShare),
     /// Wake this member's phones.
     Wake([u8; PUBKEY_SIZE]),
     /// Delete the files of blobs that are gone.
@@ -170,6 +182,15 @@ pub enum Rejection {
 impl Rejection {
     pub fn record(reason: impl fmt::Display) -> Self {
         Rejection::Record(reason.to_string())
+    }
+
+    /// The answer to the member who submitted it. `title` is
+    /// [`Rules::title`].
+    pub fn refusal(self, title: &str) -> Refusal {
+        match self {
+            Rejection::Record(reason) => Refusal::new(403, format!("{title} rejected: {reason}")),
+            Rejection::Rule(refusal) => refusal.into(),
+        }
     }
 }
 
@@ -256,10 +277,9 @@ pub trait ContentKind: Sync {
     ) -> Result<Sound, Refusal> {
         self.may_submit(here.store, requester)??;
         let Rules { title, author, .. } = self.rules();
-        let sound = self.check_record_from(here.store, envelope, requester, now).map_err(|e| match e {
-            Rejection::Record(reason) => Refusal::new(403, format!("{title} rejected: {reason}")),
-            Rejection::Rule(refusal) => refusal.into(),
-        })?;
+        let sound = self
+            .check_record_from(here.store, envelope, requester, now)
+            .map_err(|e| e.refusal(title))?;
         if sound.owner != requester {
             return Err(Refusal::new(403, format!("{author} must be the requesting member")));
         }

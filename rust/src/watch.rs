@@ -303,8 +303,10 @@ impl ContentKind for ProgressKind {
             table: Some(ReadTable {
                 name: "watch_progress",
                 project: Store::watch_progress_project_pending,
+                current_only: true,
             }),
             house_only: false,
+            members_may_submit: true,
             guests_may_submit: false,
             guests_may_read: false,
             relayed: false,
@@ -337,8 +339,10 @@ impl ContentKind for ItemKind {
             table: Some(ReadTable {
                 name: "watch_items",
                 project: Store::watch_items_project_pending,
+                current_only: true,
             }),
             house_only: false,
+            members_may_submit: true,
             guests_may_submit: false,
             guests_may_read: false,
             relayed: false,

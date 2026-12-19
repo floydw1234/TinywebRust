@@ -521,8 +521,10 @@ impl ContentKind for RecordKind {
             table: Some(ReadTable {
                 name: "game_records",
                 project: Store::game_records_project_pending,
+                current_only: true,
             }),
             house_only: false,
+            members_may_submit: true,
             guests_may_submit: false,
             guests_may_read: false,
             relayed: false,
@@ -567,8 +569,10 @@ impl ContentKind for ChatKind {
             table: Some(ReadTable {
                 name: "game_chats",
                 project: Store::game_chats_project_pending,
+                current_only: true,
             }),
             house_only: false,
+            members_may_submit: true,
             guests_may_submit: false,
             guests_may_read: false,
             relayed: false,

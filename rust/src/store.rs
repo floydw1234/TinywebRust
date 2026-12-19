@@ -2891,7 +2891,9 @@ impl Store {
     /// is the set of currently held versions (projection) rather
     /// than every envelope row in `gossip_envelopes`.
     pub fn gossip_store_uses_projection_for_sync(content_type: u32) -> bool {
-        crate::content::kind(content_type).is_some_and(|k| k.rules().table.is_some())
+        crate::content::kind(content_type)
+            .and_then(|k| k.rules().table)
+            .is_some_and(|t| t.current_only)
     }
 
     /// Seen digests (serialized-envelope SHA-256) for every
@@ -2907,7 +2909,7 @@ impl Store {
                 eprintln!("sync projection {name} failed: {e:?}");
             }
         };
-        for table in crate::content::read_tables() {
+        for table in crate::content::read_tables().filter(|t| t.current_only) {
             run(table.name, (table.project)(self));
         }
         if projection_failures > 0 {
@@ -2916,7 +2918,7 @@ impl Store {
             )));
         }
         let mut out = std::collections::BTreeSet::new();
-        for table in crate::content::read_tables() {
+        for table in crate::content::read_tables().filter(|t| t.current_only) {
             for digest in self.envelope_digests_from_table(table.name)? {
                 out.insert(digest);
             }
@@ -2967,17 +2969,10 @@ impl Store {
         &self,
         content_type: u32,
     ) -> Result<bool> {
-        if let Some(kind) = crate::content::kind(content_type) {
-            let Some(table) = kind.rules().table else { return Ok(false) };
-            (table.project)(self)?;
-            return Ok(true);
-        }
-        match content_type {
-            crate::scanner::CONTENT_MONITORING_FLAG => {
-                self.monitoring_flags_project_pending()?;
-            }
-            _ => return Ok(false),
-        }
+        let Some(table) = crate::content::kind(content_type).and_then(|k| k.rules().table) else {
+            return Ok(false);
+        };
+        (table.project)(self)?;
         Ok(true)
     }
 

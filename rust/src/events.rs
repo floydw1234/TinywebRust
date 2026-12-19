@@ -466,8 +466,10 @@ impl ContentKind for EventKind {
             table: Some(ReadTable {
                 name: "events",
                 project: Store::events_project_pending,
+                current_only: true,
             }),
             house_only: false,
+            members_may_submit: true,
             guests_may_submit: true,
             guests_may_read: true,
             relayed: false,
