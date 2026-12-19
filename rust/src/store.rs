@@ -4637,14 +4637,17 @@ impl Store {
             .filter(|p| p.node_pubkey == *node_pubkey)
             .map(|p| p.hostname.clone())
             .collect();
+        // The gossip rows go first: `node_trust_init` grants trust to
+        // every key still in `gossip_peers`, so with a row left behind
+        // the trust would come straight back.
         let mut dropped = 0usize;
-        if self.node_trust_remove(node_pubkey)? {
-            dropped += 1;
-        }
         for hostname in &hostnames {
             if self.gossip_peers_remove(hostname)? {
                 dropped += 1;
             }
+        }
+        if self.node_trust_remove(node_pubkey)? {
+            dropped += 1;
         }
         Ok(dropped)
     }
@@ -15144,6 +15147,21 @@ mod tests {
         let entry = store.node_trust_get(&key).unwrap().unwrap();
         assert_eq!(entry.source, "pairing");
         assert!(store.gossip_ingest_sender_is_authorized(&key).unwrap());
+    }
+
+    /// A box dropped from the neighborhood stays dropped.
+    #[test]
+    fn a_dropped_box_is_no_longer_trusted() {
+        let store = test_store();
+        let key = [0x27u8; 32];
+        let id = store
+            .box_pair_upsert_request(&key, "dropped-box", 9000, 8000, Some(TEST_TLS_PIN), 100)
+            .unwrap();
+        assert!(store.box_pair_approve(id, 200).unwrap());
+        assert!(store.node_trust_is_pairing_trusted(&key).unwrap());
+        store.neighborhood_drop_mesh_peer(&key).unwrap();
+        assert!(!store.node_trust_is_trusted(&key).unwrap());
+        assert!(store.gossip_peers_fetch_all().unwrap().is_empty());
     }
 
     /// The Wave 2 smoke scenario at store level (DESIGN.md
