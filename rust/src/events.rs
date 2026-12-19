@@ -263,14 +263,6 @@ pub fn build_event_envelope_with_keys(
     Ok(envelope)
 }
 
-/// How long an event envelope is retained: the gossip default
-/// (header timestamp + the configured TTL) or the event's own
-/// horizon — its end plus the retention grace — whichever is
-/// later (DESIGN.md §4.3).
-pub fn event_expires_at(event: &CalendarEvent, default_expires_at: u64) -> u64 {
-    default_expires_at.max(event_kept_until(event))
-}
-
 /// The end of an event, or its last edit if later, plus the grace
 /// period.
 fn event_kept_until(event: &CalendarEvent) -> u64 {
@@ -601,7 +593,7 @@ mod tests {
         // After the envelope is stored and projected, the same
         // version re-verifies (a re-arrival, not a conflict).
         store
-            .gossip_store_save_envelope(&envelope, event_expires_at(&verified, u64::MAX / 2))
+            .gossip_store_save_envelope(&envelope, u64::MAX / 2)
             .unwrap();
         let again = verify_event_envelope(&store, &envelope, 1_700_000_300).unwrap();
         assert_eq!(again, verified);

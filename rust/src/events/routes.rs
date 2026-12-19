@@ -4,10 +4,13 @@ use serde_json::json;
 use prost::Message as _;
 
 use crate::events::tables::EventRecord;
-use crate::api::{ApiState, authenticate, authenticate_enrolled, MAX_BODY_BYTES, Request, Response};
+use crate::api::{
+    ApiState, authenticate, authenticate_enrolled, MAX_BODY_BYTES, Request, Response, submit_envelope,
+    Submitted,
+};
 use crate::sync::hex_decode;
-use crate::store::{now_epoch, PUBKEY_SIZE};
-use crate::{hex_encode, validation};
+use crate::store::PUBKEY_SIZE;
+use crate::hex_encode;
 use crate::proto::{CalendarEvent, Envelope};
 
 fn events_reject(context: &str, reason: &str) {
@@ -75,102 +78,25 @@ fn decode_event_envelope(context: &str, request: &Request) -> Result<Envelope, R
     }
 }
 
-/// The shared event submission core behind `POST /events`,
-/// `PUT|POST /events/:id`, `DELETE /events/:id` (and, in its
-/// own flow, `/content/submit`): envelope validation, full
-/// event verification (signatures, actor enrollment,
-/// creator/parent authorization, version rule), dedup,
-/// storage with event retention, projection, broadcast.
-/// Returns the verified record and whether the envelope was
-/// already held (a duplicate, not an error).
-fn submit_event_envelope(
-    state: &ApiState,
-    requester: &[u8; PUBKEY_SIZE],
-    envelope: &Envelope,
-) -> Result<(CalendarEvent, bool), Response> {
-    if let Err(e) = validation::gossip_validate_envelope(
-        envelope,
-        &state.validation_config,
-        now_epoch(),
-    ) {
-        events_reject("submit", &format!("envelope validation failed: {e}"));
-        return Err(Response::json_error(400, &e.to_string()));
-    }
-    let event = {
-        let store = crate::store::lock_store(&state.store);
-        match crate::events::verify_event_envelope(&store, envelope, now_epoch()) {
-            Ok(event) => event,
-            Err(e) => {
-                events_reject("submit", &format!("event rejected: {e}"));
-                return Err(Response::json_error(
-                    403,
-                    &format!("Calendar event rejected: {e}"),
-                ));
-            }
-        }
+/// Submit an event as `/content/submit` would, and answer with the
+/// event as the box now holds it.
+fn submit_event(state: &ApiState, requester: &[u8; PUBKEY_SIZE], envelope: &Envelope) -> Response {
+    let status = match submit_envelope(state, requester, envelope) {
+        Ok(Submitted::Accepted) => "accepted",
+        Ok(Submitted::Duplicate) => "duplicate",
+        Err(refused) => return refused,
     };
-    if event.actor_member_pubkey != requester.as_slice() {
-        events_reject(
-            "submit",
-            &format!(
-                "event actor member {} is not the requester {}",
-                hex_encode(&event.actor_member_pubkey),
-                hex_encode(requester)
-            ),
-        );
-        return Err(Response::json_error(
-            403,
-            "Event actor must be the requesting member",
-        ));
-    }
-    let digest = crate::store::location_store_compute_digest_envelope(envelope);
-    let expires_at = crate::events::event_expires_at(
-        &event,
-        validation::gossip_validation_expiration(envelope, &state.validation_config),
-    );
-    let duplicate = {
-        let store = crate::store::lock_store(&state.store);
-        match store.gossip_store_has_seen(&digest) {
-            Ok(true) => true,
-            Ok(false) => {
-                if store.gossip_store_save_envelope(envelope, expires_at).is_err() {
-                    return Err(Response::json_error(500, "Storage failed"));
-                }
-                if let Err(e) = store.gossip_store_mark_seen(&digest, expires_at) {
-                    events_reject("submit", &format!("mark_seen failed: {e}"));
-                    return Err(Response::json_error(500, "Store error"));
-                }
-                if let Err(e) = store.events_project_pending() {
-                    events_reject("submit", &format!("events projection failed: {e}"));
-                    return Err(Response::json_error(500, "Projection failed"));
-                }
-                false
-            }
-            Err(_) => return Err(Response::json_error(500, "Internal error")),
-        }
+    let held = CalendarEvent::decode(envelope.payload_ciphertext.as_slice())
+        .ok()
+        .and_then(|event| {
+            let store = crate::store::lock_store(&state.store);
+            store.event_get(&event.event_id).ok().flatten()
+        });
+    let answer = match held {
+        Some(event) => json!({ "status": status, "event": event_json(&event) }),
+        None => json!({ "status": status }),
     };
-    if !duplicate {
-        if let Some(gossip) = &state.gossip {
-            let service = gossip.lock().unwrap();
-            let _ = service.broadcast_envelope(envelope);
-        }
-    }
-    Ok((event, duplicate))
-}
-
-fn event_submit_response(state: &ApiState, event: &CalendarEvent, duplicate: bool) -> Response {
-    let record = {
-        let store = crate::store::lock_store(&state.store);
-        store.event_get(&event.event_id)
-    };
-    let status = if duplicate { "duplicate" } else { "accepted" };
-    match record {
-        Ok(Some(rec)) => Response::json(
-            202,
-            json!({ "status": status, "event": event_json(&rec) }).to_string(),
-        ),
-        _ => Response::json(202, json!({ "status": status }).to_string()),
-    }
+    Response::json(202, answer.to_string())
 }
 
 /// `POST /events` — create an event (or issue any version of
@@ -186,10 +112,7 @@ pub(crate) fn handle_create_event(state: &ApiState, request: &Request) -> Respon
         Ok(e) => e,
         Err(r) => return r,
     };
-    match submit_event_envelope(state, &requester, &envelope) {
-        Ok((event, duplicate)) => event_submit_response(state, &event, duplicate),
-        Err(r) => r,
-    }
+    submit_event(state, &requester, &envelope)
 }
 
 /// `PUT|POST /events/:id` — issue a new version of one event;
@@ -226,10 +149,7 @@ pub(crate) fn handle_update_event(state: &ApiState, request: &Request, event_id_
             return Response::json_error(400, "Invalid event payload");
         }
     }
-    match submit_event_envelope(state, &requester, &envelope) {
-        Ok((event, duplicate)) => event_submit_response(state, &event, duplicate),
-        Err(r) => r,
-    }
+    submit_event(state, &requester, &envelope)
 }
 
 /// `DELETE /events/:id` — delete an event by issuing its
@@ -283,10 +203,7 @@ pub(crate) fn handle_delete_event(state: &ApiState, request: &Request, event_id_
             return Response::json_error(400, "Invalid event payload");
         }
     }
-    match submit_event_envelope(state, &requester, &envelope) {
-        Ok((event, duplicate)) => event_submit_response(state, &event, duplicate),
-        Err(r) => r,
-    }
+    submit_event(state, &requester, &envelope)
 }
 
 /// `GET /events/:id` — one event's currently held version

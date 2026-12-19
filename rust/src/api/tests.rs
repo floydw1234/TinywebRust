@@ -1,4 +1,5 @@
 mod content_kinds;
+mod event_routes;
 mod game_routes;
 
 use super::*;
