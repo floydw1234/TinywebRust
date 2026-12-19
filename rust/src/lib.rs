@@ -1,6 +1,7 @@
 pub mod api;
 pub mod blobs;
 pub mod calls;
+pub mod content;
 pub mod discovery;
 pub mod encryption;
 pub mod events;

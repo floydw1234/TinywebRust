@@ -402,6 +402,9 @@ fn withdrawn_readable_route(r: &Route, method: &str) -> bool {
 /// (see `handle_content_submit`). House announcements are
 /// read-only for guests and so appear only in the read set.
 fn guest_shared_submit_content_type(content_type: u32) -> bool {
+    if let Some(kind) = crate::content::kind(content_type) {
+        return kind.rules().guests_may_submit;
+    }
     matches!(
         content_type,
         crate::sessions::CONTENT_GROUP_KEY_SHARE
@@ -415,12 +418,29 @@ fn guest_shared_submit_content_type(content_type: u32) -> bool {
     )
 }
 
+/// Content types that exist only in a family's own dataset: a
+/// neighborhood answers 404 for them.
+fn house_only_content_type(content_type: u32) -> bool {
+    if let Some(kind) = crate::content::kind(content_type) {
+        return kind.rules().house_only;
+    }
+    matches!(
+        content_type,
+        crate::chores::CONTENT_CHORE_DEFINITION
+            | crate::chores::CONTENT_CHORE_UPDATE
+            | crate::locations::CONTENT_MEMBER_LOCATION
+    )
+}
+
 /// Shared-space content types a guest-only caller may read via
 /// `handle_content_recent`: the submit allowlist plus the house
 /// announcement (read-only for guests). Every other type —
 /// watch, TV/couch, game, call notes, locations, chores, lobby —
 /// is above the fledgling ceiling and refused for guests.
 fn guest_shared_read_content_type(content_type: u32) -> bool {
+    if let Some(kind) = crate::content::kind(content_type) {
+        return kind.rules().guests_may_read;
+    }
     guest_shared_submit_content_type(content_type)
         || content_type == crate::intercom::CONTENT_HOUSE_ANNOUNCEMENT
 }
@@ -4004,6 +4024,9 @@ fn handle_router_connection(
 /// encrypted traffic (group key shares, blob announcements for
 /// sealed blobs, and call signals) is ever stored or forwarded.
 pub fn relay_allows_content_type(content_type: u32) -> bool {
+    if let Some(kind) = crate::content::kind(content_type) {
+        return kind.rules().relayed;
+    }
     matches!(
         content_type,
         crate::sessions::CONTENT_GROUP_KEY_SHARE
@@ -8123,21 +8146,8 @@ fn content_project_or_fail(
 ///   the requester must be the note's acting member. Read
 ///   back through `/content/recent`; no projection. (Signed
 ///   but not encrypted.)
-/// - 174 (`CONTENT_GAME_RECORD`): one entry in a game's
-///   signed chain, verified in full by
-///   [`crate::games::verify_game_record_envelope`]; the
-///   requester must be the record's acting member, and the
-///   chain rule is checked against the projection (one
-///   setout per game, seq is the next chain position, only
-///   players act). The stored envelope is folded into the
-///   games projection before replying. (Signed but not
-///   encrypted.)
-/// - 175 (`CONTENT_GAME_CHAT`): a match-chat line scoped to
-///   a game, verified in full by
-///   [`crate::games::verify_game_chat_envelope`]; the
-///   requester must be the line's acting member. The stored
-///   envelope is folded into the games projection before
-///   replying. (Signed but not encrypted.)
+/// - Types that have moved to [`crate::content`] (games) state
+///   their rules there.
 /// Anything else is refused and logged — the typed endpoints
 /// (messages, location) remain the path for their own types.
 fn handle_content_submit(state: &ApiState, request: &Request) -> Response {
@@ -8172,14 +8182,8 @@ fn handle_content_submit(state: &ApiState, request: &Request) -> Response {
     }
     let header = envelope.header.as_ref().expect("validated envelope has header");
     let content_type = header.content_type;
-    if state.is_neighborhood
-        && matches!(
-            content_type,
-            crate::chores::CONTENT_CHORE_DEFINITION
-                | crate::chores::CONTENT_CHORE_UPDATE
-                | crate::locations::CONTENT_MEMBER_LOCATION
-        )
-    {
+    let kind = crate::content::kind(content_type);
+    if state.is_neighborhood && house_only_content_type(content_type) {
         content_reject(
             "submit",
             &format!("content type {content_type} is house-only and absent in the neighborhood"),
@@ -8236,8 +8240,6 @@ fn handle_content_submit(state: &ApiState, request: &Request) -> Response {
     let mut couch_seat_submit: Option<crate::proto::CouchSeat> = None;
     let mut couch_chat_submit: Option<crate::proto::CouchChat> = None;
     let mut missed_note_submit: Option<crate::proto::MissedCallNote> = None;
-    let mut game_record_submit: Option<crate::proto::GameRecord> = None;
-    let mut game_chat_submit: Option<crate::proto::GameChat> = None;
     let mut photo_comment_submit: Option<crate::photocomments::PhotoCommentRecord> = None;
     let mut photo_post_submit: Option<crate::photoposts::PhotoPostRecord> = None;
     let mut lobby_presence_submit: Option<crate::lobby::LobbyPresenceRecord> = None;
@@ -8761,66 +8763,6 @@ fn handle_content_submit(state: &ApiState, request: &Request) -> Response {
                 }
                 None
             }
-            crate::games::CONTENT_GAME_RECORD => {
-                let record = match crate::games::verify_game_record_envelope(&store, &envelope, now) {
-                    Ok(r) => r,
-                    Err(e) => {
-                        content_reject("submit game record", &format!("game record rejected: {e}"));
-                        return Response::json_error(403, &format!("Game record rejected: {e}"));
-                    }
-                };
-                if record.actor_member_pubkey != requester.as_slice() {
-                    content_reject("submit game record", "record actor is not the requester");
-                    return Response::json_error(403, "Game record actor must be the requesting member");
-                }
-                // Chain rule, against the projection: one
-                // setout per game, each later record takes
-                // the next seq, and only players act.
-                let chain_check: Result<(), (u16, String)> = (|| {
-                    if record.kind == "setout" {
-                        match store.game_setout(&record.game_id) {
-                            Ok(Some(_)) => Err((400, "Game is already set out".to_string())),
-                            Ok(None) => Ok(()),
-                            Err(e) => Err((500, format!("Store error: {e}"))),
-                        }
-                    } else {
-                        let setout = match store.game_setout(&record.game_id) {
-                            Ok(Some(s)) => s,
-                            Ok(None) => return Err((400, "Unknown game".to_string())),
-                            Err(e) => return Err((500, format!("Store error: {e}"))),
-                        };
-                        if !setout.players.iter().any(|p| p == &record.actor_member_pubkey) {
-                            return Err((403, "Only the game's players may act in it".to_string()));
-                        }
-                        match store.game_chain_len(&record.game_id) {
-                            Ok(len) if record.seq == len => Ok(()),
-                            Ok(_) => Err((400, "Record seq is not the next chain position".to_string())),
-                            Err(e) => Err((500, format!("Store error: {e}"))),
-                        }
-                    }
-                })();
-                if let Err((code, reason)) = chain_check {
-                    content_reject("submit game record", &reason);
-                    return Response::json_error(code, &reason);
-                }
-                game_record_submit = Some(record);
-                None
-            }
-            crate::games::CONTENT_GAME_CHAT => {
-                let chat = match crate::games::verify_game_chat_envelope(&store, &envelope, now) {
-                    Ok(c) => c,
-                    Err(e) => {
-                        content_reject("submit game chat", &format!("game chat rejected: {e}"));
-                        return Response::json_error(403, &format!("Game chat rejected: {e}"));
-                    }
-                };
-                if chat.actor_member_pubkey != requester.as_slice() {
-                    content_reject("submit game chat", "chat actor is not the requester");
-                    return Response::json_error(403, "Game chat actor must be the requesting member");
-                }
-                game_chat_submit = Some(chat);
-                None
-            }
             crate::photocomments::CONTENT_PHOTO_COMMENT => {
                 let comment =
                     match crate::photocomments::verify_photo_comment_envelope(&store, &envelope, now)
@@ -9057,14 +8999,21 @@ fn handle_content_submit(state: &ApiState, request: &Request) -> Response {
                 None
             }
             other => {
-                content_reject(
-                    "submit",
-                    &format!("content type {other} is not accepted on /content/submit"),
-                );
-                return Response::json_error(
-                    400,
-                    &format!("Content type {other} is not accepted here"),
-                );
+                let Some(kind) = kind else {
+                    content_reject(
+                        "submit",
+                        &format!("content type {other} is not accepted on /content/submit"),
+                    );
+                    return Response::json_error(
+                        400,
+                        &format!("Content type {other} is not accepted here"),
+                    );
+                };
+                if let Err(refusal) = kind.check_submitted(&store, &envelope, &requester, now) {
+                    content_reject(&format!("submit {}", kind.rules().name), &refusal.message);
+                    return Response::json_error(refusal.status, &refusal.message);
+                }
+                None
             }
         }
     };
@@ -9129,6 +9078,11 @@ fn handle_content_submit(state: &ApiState, request: &Request) -> Response {
                 }
             };
         }
+        if let Some(kind) = kind {
+            if let Err(r) = content_project_or_fail(kind.rules().table, kind.project(&store)) {
+                return r;
+            }
+        }
         project_if!(event_submit.is_some(), "events", store.events_project_pending());
         project_if!(reaction_submit.is_some(), "reactions", store.reactions_project_pending());
         project_if!(location_submit.is_some(), "locations", store.locations_project_pending());
@@ -9160,12 +9114,6 @@ fn handle_content_submit(state: &ApiState, request: &Request) -> Response {
             "missed_notes",
             store.missed_notes_project_pending()
         );
-        project_if!(
-            game_record_submit.is_some(),
-            "game_records",
-            store.game_records_project_pending()
-        );
-        project_if!(game_chat_submit.is_some(), "game_chats", store.game_chats_project_pending());
         project_if!(
             photo_comment_submit.is_some(),
             "photo_comments",
@@ -16339,6 +16287,9 @@ fn handle_list_locations(state: &ApiState, request: &Request) -> Response {
 /// with no per-recipient keywraps, readable by every
 /// enrolled member (see handle_content_recent).
 fn is_broadcast_content_type(content_type: u32) -> bool {
+    if let Some(kind) = crate::content::kind(content_type) {
+        return kind.rules().members_read_all;
+    }
     matches!(
         content_type,
         crate::events::CONTENT_CALENDAR_EVENT
@@ -16352,8 +16303,6 @@ fn is_broadcast_content_type(content_type: u32) -> bool {
             | crate::tv::CONTENT_COUCH_CHAT
             | crate::missed::CONTENT_MISSED_CALL_NOTE
             | crate::groupcalls::CONTENT_GROUP_CALL_NOTE
-            | crate::games::CONTENT_GAME_RECORD
-            | crate::games::CONTENT_GAME_CHAT
             | crate::photocomments::CONTENT_PHOTO_COMMENT
             | crate::photoposts::CONTENT_PHOTO_POST
             | crate::intercom::CONTENT_HOUSE_ANNOUNCEMENT
@@ -16619,6 +16568,8 @@ fn handle_group_share_recipients(
 
 #[cfg(test)]
 mod tests {
+    mod content_kinds;
+
     use super::*;
     use ed25519_dalek::{Signer, SigningKey};
     use std::net::TcpStream;

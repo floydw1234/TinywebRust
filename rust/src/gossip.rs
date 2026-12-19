@@ -64,7 +64,7 @@ use prost::Message as _;
 
 use crate::discovery::{DiscoveryError, Peer, PeerSink};
 use crate::proto::{
-    CalendarEvent, EmergencyAlert, Envelope, GameChat, GameRecord, Message, NodeRegistration,
+    CalendarEvent, EmergencyAlert, Envelope, Message, NodeRegistration,
 };
 use crate::store::{self, Store, GOSSIP_SEEN_DIGEST_SIZE};
 use crate::validation::{
@@ -199,20 +199,13 @@ fn gossip_ingest_record_id_hint(envelope: &Envelope) -> String {
     let Some(header) = envelope.header.as_ref() else {
         return "none".into();
     };
+    if let Some(kind) = crate::content::kind(header.content_type) {
+        return kind.record_id(envelope);
+    }
     match header.content_type {
         crate::events::CONTENT_CALENDAR_EVENT => {
             CalendarEvent::decode(envelope.payload_ciphertext.as_slice())
                 .map(|e| hex(&e.event_id))
-                .unwrap_or_else(|_| "?".into())
-        }
-        crate::games::CONTENT_GAME_RECORD => {
-            GameRecord::decode(envelope.payload_ciphertext.as_slice())
-                .map(|r| format!("game={} seq={}", hex(&r.game_id), r.seq))
-                .unwrap_or_else(|_| "?".into())
-        }
-        crate::games::CONTENT_GAME_CHAT => {
-            GameChat::decode(envelope.payload_ciphertext.as_slice())
-                .map(|c| format!("game={} chat={}", hex(&c.game_id), hex(&c.chat_id)))
                 .unwrap_or_else(|_| "?".into())
         }
         _ => hex(&validation::compute_envelope_signing_digest(envelope).unwrap_or([0u8; 32])),
@@ -1195,16 +1188,10 @@ impl IngestPipeline {
                 .map_err(|e| Error::Validation(format!("group call note rejected: {e}")))?;
         }
 
-        if header.content_type == crate::games::CONTENT_GAME_RECORD {
+        if let Some(kind) = crate::content::kind(header.content_type) {
             let store = crate::store::lock_store(&self.store);
-            crate::games::verify_game_record_envelope(&store, envelope, now_epoch())
-                .map_err(|e| Error::Validation(format!("game record rejected: {e}")))?;
-        }
-
-        if header.content_type == crate::games::CONTENT_GAME_CHAT {
-            let store = crate::store::lock_store(&self.store);
-            crate::games::verify_game_chat_envelope(&store, envelope, now_epoch())
-                .map_err(|e| Error::Validation(format!("game chat rejected: {e}")))?;
+            kind.check_passed_on(&store, envelope, now_epoch())
+                .map_err(|e| Error::Validation(format!("{} rejected: {e}", kind.rules().name)))?;
         }
 
         if header.content_type == crate::photocomments::CONTENT_PHOTO_COMMENT {

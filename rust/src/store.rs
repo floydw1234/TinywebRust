@@ -2891,6 +2891,9 @@ impl Store {
     /// is the set of currently held versions (projection) rather
     /// than every envelope row in `gossip_envelopes`.
     pub fn gossip_store_uses_projection_for_sync(content_type: u32) -> bool {
+        if crate::content::kind(content_type).is_some() {
+            return true;
+        }
         matches!(
             content_type,
             crate::events::CONTENT_CALENDAR_EVENT
@@ -2901,8 +2904,6 @@ impl Store {
                 | crate::watch::CONTENT_WATCH_PROGRESS
                 | crate::calls::CONTENT_CALL_SIGNAL
                 | crate::missed::CONTENT_MISSED_CALL_NOTE
-                | crate::games::CONTENT_GAME_RECORD
-                | crate::games::CONTENT_GAME_CHAT
                 | crate::photocomments::CONTENT_PHOTO_COMMENT
                 | crate::photoposts::CONTENT_PHOTO_POST
                 | crate::lobby::CONTENT_LOBBY_PRESENCE
@@ -2938,8 +2939,6 @@ impl Store {
         run("watch_progress", self.watch_progress_project_pending());
         run("call_signals", self.call_signals_project_pending());
         run("missed_notes", self.missed_notes_project_pending());
-        run("game_records", self.game_records_project_pending());
-        run("game_chats", self.game_chats_project_pending());
         run("photo_comments", self.photo_comments_project_pending());
         run("photo_posts", self.photo_posts_project_pending());
         run("lobby_presence", self.lobby_presence_project_pending());
@@ -2951,6 +2950,9 @@ impl Store {
         run("tv_state", self.tv_state_project_pending());
         run("couch_seats", self.couch_seats_project_pending());
         run("couch_chat", self.couch_chat_project_pending());
+        for kind in crate::content::kinds() {
+            run(kind.rules().table, kind.project(self));
+        }
         if projection_failures > 0 {
             return Err(invalid(&format!(
                 "{projection_failures} projection passes failed; sync fingerprint unavailable"
@@ -2965,8 +2967,6 @@ impl Store {
             "watch_progress",
             "call_signals",
             "missed_notes",
-            "game_records",
-            "game_chats",
             "photo_comments",
             "photo_posts",
             "lobby_presence",
@@ -2980,7 +2980,8 @@ impl Store {
             "couch_chat",
         ];
         let mut out = std::collections::BTreeSet::new();
-        for table in tables {
+        let moved = crate::content::kinds().map(|k| k.rules().table);
+        for table in tables.into_iter().chain(moved) {
             for digest in self.envelope_digests_from_table(table)? {
                 out.insert(digest);
             }
@@ -3031,6 +3032,10 @@ impl Store {
         &self,
         content_type: u32,
     ) -> Result<bool> {
+        if let Some(kind) = crate::content::kind(content_type) {
+            kind.project(self)?;
+            return Ok(true);
+        }
         match content_type {
             crate::events::CONTENT_CALENDAR_EVENT => {
                 self.events_project_pending()?;
@@ -3064,12 +3069,6 @@ impl Store {
             }
             crate::missed::CONTENT_MISSED_CALL_NOTE => {
                 self.missed_notes_project_pending()?;
-            }
-            crate::games::CONTENT_GAME_RECORD => {
-                self.game_records_project_pending()?;
-            }
-            crate::games::CONTENT_GAME_CHAT => {
-                self.game_chats_project_pending()?;
             }
             crate::photocomments::CONTENT_PHOTO_COMMENT => {
                 self.photo_comments_project_pending()?;
