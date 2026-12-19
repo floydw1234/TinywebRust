@@ -18,7 +18,11 @@
 //! agreement, both signatures, enrollment) and, for a record a
 //! member submits, the chain rule against the projection (one
 //! setout per game, seq is the next chain position, actors are
-//! players of the game).
+//! players of the game). `tables` keeps them and `routes` answers the
+//! phones.
+
+pub(crate) mod routes;
+mod tables;
 
 use std::fmt;
 
