@@ -1,0 +1,486 @@
+//! `/gossip/message`, `/messages/*` and `/users`.
+
+use serde_json::json;
+use prost::Message as _;
+
+use crate::api::{ApiState, query_limit, query_pubkey};
+use crate::proto::{ConversationList, Message, MessageList};
+use crate::store::{now_epoch, PUBKEY_SIZE};
+use crate::{hex_encode, validation};
+use crate::api::http::{MAX_BODY_BYTES, Request, Response};
+use crate::api::auth::authenticate;
+use crate::groups::routes::reconcile_if_bulletin;
+
+/// P5 carry-over: copy a neighborhood group message into the kid's
+/// HOME store (and scan it there) only when the sender is a kid of
+/// that home at effective Full there — exactly the home conditions
+/// (master ON + monitored ON + level full, via
+/// `visibility_effective_get`). Otherwise nothing is copied, so the
+/// home box holds no readable copy. Best-effort, logged, never
+/// fails the neighborhood submit.
+pub(crate) fn carry_neighborhood_message_to_home(state: &ApiState, msg: &Message) {
+    if !state.is_neighborhood {
+        return;
+    }
+    let Some(header) = &msg.header else { return };
+    let Ok(sender) = <[u8; PUBKEY_SIZE]>::try_from(header.sender_pubkey.as_slice()) else { return };
+    let household_founder = {
+        let hood = crate::store::lock_store(&state.store);
+        match hood.hood_household_founder_for_member(&sender) {
+            Ok(v) => v,
+            Err(e) => {
+                eprintln!(
+                    "neighborhood carry: membership read failed for sender {}; skipping home copy: {e}",
+                    hex_encode(&sender)
+                );
+                return;
+            }
+        }
+    };
+    let Some(household_founder) = household_founder else { return };
+    let Some((home_store, home_scanner)) = state.hood_homes.get(&household_founder) else {
+        return;
+    };
+    let expires_at = validation::message_validation_get_expiration(msg);
+    let digest = crate::messages::tables::message_store_compute_digest(msg);
+    {
+        let mut home = crate::store::lock_store(&home_store);
+        // Storage failures are logged as storage failures (the
+        // hood-side read above does the same), never collapsed
+        // into the genuine-skip outcomes below.
+        let effective = match home.visibility_effective_get(&sender) {
+            Ok(v) => v,
+            Err(e) => {
+                eprintln!(
+                    "neighborhood carry: visibility read failed for sender {}; skipping home copy: {e}",
+                    hex_encode(&sender)
+                );
+                return;
+            }
+        };
+        if effective != crate::visibility::tables::VisibilityLevel::Full {
+            return;
+        }
+        match home.member_role_get(&sender) {
+            Ok(crate::family::tables::HouseholdMemberRole::User) => {}
+            Ok(_) => return,
+            Err(e) => {
+                eprintln!(
+                    "neighborhood carry: member role read failed for sender {}; skipping home copy: {e}",
+                    hex_encode(&sender)
+                );
+                return;
+            }
+        }
+        match home.message_store_has_seen(&digest) {
+            Ok(true) => return,
+            Ok(false) => {}
+            Err(e) => {
+                eprintln!(
+                    "neighborhood carry: seen check failed for sender {}; skipping home copy: {e}",
+                    hex_encode(&sender)
+                );
+                return;
+            }
+        }
+        if let Err(e) = home.message_store_save(msg, expires_at) {
+            eprintln!("api neighborhood carry-over: home save failed: {e}");
+            return;
+        }
+        let _ = home.message_store_mark_seen(&digest, expires_at);
+    }
+    if let Some(scanner) = home_scanner {
+        let home = crate::store::lock_store(&home_store);
+        if let Err(e) = scanner.scan_message(&home, msg, now_epoch()) {
+            eprintln!("api neighborhood carry-over: home scan failed: {e}");
+        }
+    }
+}
+
+/// Box auto-scan (Brief S3) for one just-stored message: mint
+/// flags for monitored kids and gossip them. Best-effort — a
+/// scan failure is logged (ids only, never content) and never
+/// fails the message request that stored it.
+fn scan_stored_message(state: &ApiState, msg: &Message) {
+    let Some(scanner) = &state.scanner else {
+        return;
+    };
+    let created = {
+        let store = crate::store::lock_store(&state.store);
+        scanner.scan_message(&store, msg, now_epoch())
+    };
+    match created {
+        Ok(flags) => {
+            if let Some(gossip) = &state.gossip {
+                let service = gossip.lock().unwrap();
+                for (_, flag_envelope) in &flags {
+                    let _ = service.broadcast_envelope(flag_envelope);
+                }
+            }
+        }
+        Err(e) => {
+            eprintln!("api: box scan failed for stored message: {e}");
+        }
+    }
+}
+
+/// `POST /gossip/message` (gossipApi.c `handle_gossip_message`):
+/// validate (422 on failure), dedup, store, rebroadcast.
+pub(crate) fn handle_gossip_message(state: &ApiState, request: &Request) -> Response {
+    if request.body.is_empty() {
+        return Response::json_error(400, "Empty body");
+    }
+    let msg = match Message::decode(request.body.as_slice()) {
+        Ok(m) => m,
+        Err(_) => return Response::json_error(400, "Invalid protobuf"),
+    };
+    if let Err(e) = validation::message_validate(&msg) {
+        let result = Err(e);
+        return Response::json_error(
+            422,
+            validation::message_validation_result_to_string(&result),
+        );
+    }
+    let digest = crate::messages::tables::message_store_compute_digest(&msg);
+    let expires_at = validation::message_validation_get_expiration(&msg);
+    {
+        let mut store = crate::store::lock_store(&state.store);
+        match store.message_store_has_seen(&digest) {
+            Ok(true) => return Response::json(200, "{\"status\":\"duplicate\"}"),
+            Ok(false) => {}
+            Err(_) => return Response::json_error(500, "Internal error"),
+        }
+        if store.message_store_save(&msg, expires_at).is_err() {
+            return Response::json_error(500, "Storage failed");
+        }
+        let _ = store.message_store_mark_seen(&digest, expires_at);
+    }
+    scan_stored_message(state, &msg);
+    carry_neighborhood_message_to_home(state, &msg);
+    if let Some(gossip) = &state.gossip {
+        let service = gossip.lock().unwrap();
+        let _ = service.rebroadcast_message(&msg, None);
+    }
+    Response::json(202, "{\"status\":\"accepted\"}")
+}
+
+/// `POST /messages/submit`: signed `Message` protobuf, requester
+/// must be the sender, sender/recipients must be registered.
+pub(crate) fn handle_submit_message(state: &ApiState, request: &Request) -> Response {
+    let requester = match authenticate(state, request) {
+        Ok(k) => k,
+        Err(r) => return r,
+    };
+    if request.body.is_empty() {
+        return Response::json_error(400, "Empty body");
+    }
+    if request.body.len() > MAX_BODY_BYTES {
+        return Response::json_error(413, "Payload too large");
+    }
+    let msg = match Message::decode(request.body.as_slice()) {
+        Ok(m) => m,
+        Err(_) => return Response::json_error(400, "Invalid protobuf"),
+    };
+    if let Err(e) = validation::message_validate(&msg) {
+        let result = Err(e);
+        return Response::json_error(
+            400,
+            validation::message_validation_result_to_string(&result),
+        );
+    }
+    let header = msg.header.as_ref().expect("validated message has header");
+    let sender: [u8; PUBKEY_SIZE] =
+        match header.sender_pubkey.as_slice().try_into() {
+            Ok(k) => k,
+            Err(_) => return Response::json_error(400, "Invalid message format"),
+        };
+    if requester != sender {
+        return Response::json_error(403, "Requester must match message sender");
+    }
+    {
+        let store = crate::store::lock_store(&state.store);
+        match store.membership().is_member_or_guest(&sender, now_epoch()) {
+            Ok(true) => {}
+            Ok(false) => return Response::json_error(403, "Sender not registered"),
+            Err(_) => return Response::json_error(500, "Store error"),
+        }
+        for recipient in &header.recipients_pubkey {
+            let Ok(recipient_key) =
+                <[u8; PUBKEY_SIZE]>::try_from(recipient.as_slice())
+            else {
+                return Response::json_error(403, "Recipient not registered");
+            };
+            match store.membership().is_member_or_guest(&recipient_key, now_epoch()) {
+                Ok(true) => {}
+                Ok(false) => return Response::json_error(403, "Recipient not registered"),
+                Err(_) => return Response::json_error(500, "Store error"),
+            }
+        }
+    }
+    // Group gates (Phase C1). A message carrying a group id is
+    // a group message: the sender and every header recipient
+    // must be current members of the conversation — so a
+    // removed member is not even addressed by later messages —
+    // and a sender-session message must not ride a session a
+    // membership change has retired: the sender rotates first
+    // (Phase B4), which is what keeps a removed member's
+    // devices from ever receiving the new session's shares and
+    // gets a new member included. Every refusal is logged.
+    if !header.group_id.is_empty() {
+        if state.relay_mode {
+            if msg.session_id.is_empty() {
+                eprintln!(
+                    "relay: refused group message without a session from {}",
+                    hex_encode(&sender)
+                );
+                return Response::json_error(400, "relay: group message without a session");
+            }
+            let exists = {
+                let store = crate::store::lock_store(&state.store);
+                store.session_exists(&msg.session_id)
+            };
+            match exists {
+                Ok(true) => {
+                    // The relay holds no group definitions; sender + recipients were already verified registered above.
+                }
+                Ok(false) => {
+                    eprintln!(
+                        "relay: refused group message with unknown session {} from {}",
+                        hex_encode(&msg.session_id),
+                        hex_encode(&sender)
+                    );
+                    return Response::json_error(
+                        403,
+                        "relay: unknown group session (group definitions live on the family box)",
+                    );
+                }
+                Err(_) => return Response::json_error(500, "Store error"),
+            }
+        } else {
+        let store = crate::store::lock_store(&state.store);
+        if reconcile_if_bulletin(&store, &header.group_id, now_epoch()).is_err() {
+            return Response::json_error(500, "Store error");
+        }
+        let members = match store.conversation_members(&header.group_id) {
+            Ok(m) => m,
+            Err(_) => return Response::json_error(500, "Store error"),
+        };
+        if members.is_empty() {
+            eprintln!(
+                "api groups: rejected group message from {}: unknown group {}",
+                hex_encode(&sender),
+                hex_encode(&header.group_id)
+            );
+            return Response::json_error(403, "Unknown group");
+        }
+        if !members.contains(&sender) {
+            eprintln!(
+                "api groups: rejected group message from {}: sender is not a member of group {}",
+                hex_encode(&sender),
+                hex_encode(&header.group_id)
+            );
+            return Response::json_error(403, "Sender is not a group member");
+        }
+        for recipient in &header.recipients_pubkey {
+            let Ok(recipient_key) =
+                <[u8; PUBKEY_SIZE]>::try_from(recipient.as_slice())
+            else {
+                return Response::json_error(403, "Recipient is not a group member");
+            };
+            if !members.contains(&recipient_key) {
+                eprintln!(
+                    "api groups: rejected group message from {}: recipient {} is not a member of group {}",
+                    hex_encode(&sender),
+                    hex_encode(&recipient_key),
+                    hex_encode(&header.group_id)
+                );
+                return Response::json_error(403, "Recipient is not a group member");
+            }
+        }
+        if !msg.session_id.is_empty() {
+            match store.group_session_is_retired(&msg.session_id) {
+                Ok(true) => {
+                    eprintln!(
+                        "api groups: rejected group message from {}: session {} was retired by a membership change in group {}",
+                        hex_encode(&sender),
+                        hex_encode(&msg.session_id),
+                        hex_encode(&header.group_id)
+                    );
+                    return Response::json_error(
+                        403,
+                        "Session retired by a membership change; rotate the session",
+                    );
+                }
+                Ok(false) => {}
+                Err(_) => return Response::json_error(500, "Store error"),
+            }
+        }
+        }
+    } else if !msg.session_id.is_empty() {
+        eprintln!(
+            "api groups: rejected session message from {}: session id without a group id",
+            hex_encode(&sender)
+        );
+        return Response::json_error(400, "Session message without a group id");
+    }
+    // C `message_permissions_check` currently allows all messaging
+    // between registered users (checked above), so no further gate.
+    let digest = crate::messages::tables::message_store_compute_digest(&msg);
+    let expires_at = validation::message_validation_get_expiration(&msg);
+    {
+        let mut store = crate::store::lock_store(&state.store);
+        match store.message_store_has_seen(&digest) {
+            Ok(true) => return Response::json(202, "{\"status\":\"duplicate\"}"),
+            Ok(false) => {}
+            Err(_) => return Response::json_error(500, "Internal error"),
+        }
+        if store.message_store_save(&msg, expires_at).is_err() {
+            return Response::json_error(500, "Storage failed");
+        }
+        let _ = store.message_store_mark_seen(&digest, expires_at);
+    }
+    scan_stored_message(state, &msg);
+    carry_neighborhood_message_to_home(state, &msg);
+    // Broadcast after the accept decision, as in C (which replies
+    // first); the outcome is identical from the client's view.
+    if let Some(gossip) = &state.gossip {
+        let service = gossip.lock().unwrap();
+        let _ = service.broadcast_message(&msg);
+    }
+    Response::json(202, "{\"status\":\"accepted\"}")
+}
+
+pub(crate) fn handle_get_recent(state: &ApiState, request: &Request) -> Response {
+    let requester = match authenticate(state, request) {
+        Ok(k) => k,
+        Err(r) => return r,
+    };
+    let Some(user) = query_pubkey(request, "user") else {
+        return Response::json_error(400, "Missing user");
+    };
+    let limit = query_limit(request, 50);
+    if requester != user {
+        return Response::json_error(
+            403,
+            "Unauthorized: can only access own messages",
+        );
+    }
+    let messages = {
+        let store = crate::store::lock_store(&state.store);
+        store.message_store_fetch_recent(&user, limit)
+    };
+    let messages = match messages {
+        Ok(m) => m,
+        Err(_) => return Response::json_error(500, "Store error"),
+    };
+    let total_count = messages.len() as u32;
+    let list = MessageList {
+        messages,
+        total_count,
+    };
+    Response::protobuf(200, list.encode_to_vec())
+}
+
+pub(crate) fn handle_get_conversation(state: &ApiState, request: &Request) -> Response {
+    let requester = match authenticate(state, request) {
+        Ok(k) => k,
+        Err(r) => return r,
+    };
+    let (Some(user), Some(with)) = (
+        query_pubkey(request, "user"),
+        query_pubkey(request, "with"),
+    ) else {
+        return Response::json_error(400, "Missing params");
+    };
+    // C fixes this endpoint's limit at 100 (never parses `limit`).
+    let limit = 100;
+    if requester != user && requester != with {
+        return Response::json_error(
+            403,
+            "Unauthorized: must be conversation participant",
+        );
+    }
+    {
+        let store = crate::store::lock_store(&state.store);
+        let membership = store.membership();
+        let now = now_epoch();
+        match membership.is_member_or_guest(&user, now) {
+            Ok(true) => {}
+            Ok(false) => return Response::json_error(403, "User not registered"),
+            Err(_) => return Response::json_error(500, "Store error"),
+        }
+        match membership.is_member_or_guest(&with, now) {
+            Ok(true) => {}
+            Ok(false) => {
+                return Response::json_error(403, "Conversation partner not registered")
+            }
+            Err(_) => return Response::json_error(500, "Store error"),
+        }
+    }
+    let messages = {
+        let store = crate::store::lock_store(&state.store);
+        store.message_store_fetch_conversation(&user, &with, limit)
+    };
+    let messages = match messages {
+        Ok(m) => m,
+        Err(_) => return Response::json_error(500, "Store error"),
+    };
+    let total_count = messages.len() as u32;
+    let list = MessageList {
+        messages,
+        total_count,
+    };
+    Response::protobuf(200, list.encode_to_vec())
+}
+
+pub(crate) fn handle_get_conversations(state: &ApiState, request: &Request) -> Response {
+    let requester = match authenticate(state, request) {
+        Ok(k) => k,
+        Err(r) => return r,
+    };
+    let Some(user) = query_pubkey(request, "user") else {
+        return Response::json_error(400, "Missing user");
+    };
+    // C fixes this endpoint's limit at 100 (never parses `limit`).
+    let limit = 100;
+    if requester != user {
+        return Response::json_error(
+            403,
+            "Unauthorized: can only access own conversations",
+        );
+    }
+    let list: ConversationList = {
+        let store = crate::store::lock_store(&state.store);
+        match store.message_store_fetch_conversations(&user, limit) {
+            Ok(l) => l,
+            Err(_) => return Response::json_error(500, "Store error"),
+        }
+    };
+    Response::protobuf(200, list.encode_to_vec())
+}
+
+pub(crate) fn handle_get_users(state: &ApiState, request: &Request) -> Response {
+    if let Err(r) = authenticate(state, request) {
+        return r;
+    }
+    let store = crate::store::lock_store(&state.store);
+    // Resident list: helpers administer the house but do not live
+    // there, so they are excluded from `/users`.
+    let rows = match store.active_users_list(false) {
+        Ok(r) => r,
+        Err(_) => return Response::json_error(500, "Store error"),
+    };
+    let users: Vec<serde_json::Value> = rows
+        .iter()
+        .map(|u| {
+            let mut obj = json!({});
+            obj["pubkey"] = json!(hex_encode(&u.pubkey));
+            obj["username"] = json!(u.username);
+            if let Some(age) = u.age {
+                obj["age"] = json!(age);
+            }
+            obj
+        })
+        .collect();
+    Response::json(200, json!({ "users": users }).to_string())
+}

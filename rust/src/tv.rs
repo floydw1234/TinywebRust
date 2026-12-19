@@ -114,12 +114,14 @@ fn hex(bytes: &[u8]) -> String { bytes.iter().map(|b| format!("{b:02x}")).collec
 fn key_arg<'a>(field: &'a [u8], name: &str) -> Result<&'a [u8; PUBKEY_SIZE]> {
     <&[u8; PUBKEY_SIZE]>::try_from(field).map_err(|_| malformed(&format!("{name} is not {PUBKEY_SIZE} bytes")))
 }
+
 fn sign_digest_with(signing: &SigningKey, digest: &[u8; 32]) -> Vec<u8> { signing.sign(digest).to_bytes().to_vec() }
 fn verify_digest_signature(pubkey: &[u8; PUBKEY_SIZE], digest: &[u8; 32], signature: &[u8]) -> Result<()> {
     let signature = <&[u8; 64]>::try_from(signature).map_err(|_| malformed("signature is not 64 bytes"))?;
     let vk = VerifyingKey::from_bytes(pubkey).map_err(|e| malformed(&format!("signer public key is invalid: {e}")))?;
     vk.verify(digest, &Signature::from_bytes(signature)).map_err(|_| Error::BadSignature)
 }
+
 fn put_lp(h: &mut Sha256, bytes: &[u8]) { h.update((bytes.len() as u32).to_le_bytes()); h.update(bytes); }
 fn put_str(h: &mut Sha256, s: &str) { put_lp(h, s.as_bytes()); }
 
@@ -588,6 +590,7 @@ mod tests {
         }
         ks
     }
+
     fn test_store() -> Store { let s = Store::open_in_memory().unwrap(); s.init_schema().unwrap(); s }
     fn pk(ks: &MemberKeystore) -> [u8; 32] { ks.member_public_key().unwrap() }
     fn dpk(ks: &MemberKeystore) -> [u8; 32] { ks.device_public_key("phone").unwrap() }
@@ -603,12 +606,15 @@ mod tests {
             playback_rate: 0.0,
         }
     }
+
     fn seat(session: u8, seated: bool, at: u64) -> CouchSeat {
         CouchSeat { session_id: vec![session; 16], seated, updated_at: at, actor_member_pubkey: Vec::new(), actor_device_pubkey: Vec::new(), signature: Vec::new() }
     }
+
     fn chat(session: u8, msg: u8, kind: &str, text: &str, at: u64) -> CouchChat {
         CouchChat { session_id: vec![session; 16], message_id: vec![msg; 16], kind: kind.into(), text: text.into(), created_at: at, actor_member_pubkey: Vec::new(), actor_device_pubkey: Vec::new(), signature: Vec::new() }
     }
+
     fn save(store: &Store, env: &Envelope) { store.gossip_store_save_envelope(env, u64::MAX / 2).unwrap(); }
     fn resign(ks: &MemberKeystore, env: &mut Envelope) {
         env.signature = Vec::new();

@@ -4,9 +4,8 @@ use serde_json::json;
 use sha2::{Digest, Sha256};
 use prost::Message as _;
 
-use crate::api::{
-    ApiState, json_body, json_hex_32, MAX_BODY_BYTES, Request, Response, submit_envelope,
-};
+use crate::api::{ApiState, json_body, json_hex_32, MAX_BODY_BYTES, Request, Response};
+use crate::content::routes::submit_envelope;
 use crate::api::auth::load_person;
 use crate::api::auth::enforce;
 use crate::api::auth::authenticate_enrolled;

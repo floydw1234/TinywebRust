@@ -1,4 +1,14 @@
 pub mod api;
+pub mod backupkeys;
+pub mod devices;
+pub mod enroll;
+pub mod family;
+pub mod groups;
+pub mod household;
+pub mod messages;
+pub mod monitoring;
+pub mod remoteinvites;
+pub mod visibility;
 pub mod blobs;
 pub mod calls;
 pub mod content;
@@ -818,7 +828,7 @@ fn founder_pubkey_hex(store: &Store) -> Option<String> {
     match store.roster_users_list() {
         Ok(rows) => rows
             .iter()
-            .find(|r| r.role == crate::store::HouseholdMemberRole::Founder)
+            .find(|r| r.role == crate::family::tables::HouseholdMemberRole::Founder)
             .map(|r| hex_encode(&r.pubkey)),
         Err(_) => None,
     }

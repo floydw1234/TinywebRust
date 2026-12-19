@@ -4,7 +4,8 @@ use std::sync::Mutex;
 use std::collections::HashMap;
 use sha2::{Digest, Sha256};
 
-use crate::api::{ApiState, enroll_key_prefix, hex_decode, hex_decode_32, hex_encode, now_epoch};
+use crate::api::{ApiState, hex_decode, hex_decode_32, hex_encode, now_epoch};
+use crate::enroll::routes::enroll_key_prefix;
 use crate::api::http::{Request, Response};
 use crate::store::{DatasetKind, PUBKEY_SIZE, Store};
 use crate::validation;

@@ -89,7 +89,7 @@ pub fn verify_signature(signature: &[u8], message: &[u8], public_key: &[u8]) -> 
         .is_ok()
 }
 
-fn sha256(data: &[u8]) -> [u8; 32] {
+pub(crate) fn sha256(data: &[u8]) -> [u8; 32] {
     Sha256::digest(data).into()
 }
 

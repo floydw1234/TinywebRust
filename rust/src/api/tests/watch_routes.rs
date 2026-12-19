@@ -2,7 +2,8 @@
 //! the route stopped keeping its own copy of the checks.
 
 use super::*;
-use crate::proto::WatchLibraryItem;
+use crate::proto::{Envelope, WatchLibraryItem};
+use crate::validation;
 
 struct Shelf {
     state: ApiState,

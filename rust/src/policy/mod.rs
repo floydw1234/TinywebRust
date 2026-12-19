@@ -15,7 +15,8 @@ pub mod family;
 pub mod neighborhood;
 
 use crate::membership::MemberKey;
-use crate::store::{DatasetKind, HouseholdMemberRole, Result, Store};
+use crate::store::{DatasetKind, Result, Store};
+use crate::family::tables::HouseholdMemberRole;
 
 /// Why not, in words a person can read. `code` is stable, for the
 /// phone to act on (refresh its flags, explain in place).

@@ -2,7 +2,7 @@
 
 use super::{Refusal, Verdict};
 use crate::membership::MemberKey;
-use crate::store::HouseholdMemberRole;
+use crate::family::tables::HouseholdMemberRole;
 
 /// A member family's founder, or the neighborhood's.
 fn family_founder_only(role: Option<HouseholdMemberRole>, message: &'static str) -> Verdict {

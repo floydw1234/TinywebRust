@@ -2,6 +2,7 @@
 
 use super::*;
 use std::fmt::Write as _;
+use sha2::Sha256;
 
 /// `schema.sql` is the schema of a new database. When a migration
 /// changes it, run this with `TINYWEB_WRITE_SCHEMA=1` and review the

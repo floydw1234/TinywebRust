@@ -4,7 +4,10 @@ mod game_routes;
 mod watch_routes;
 
 use super::*;
-use crate::proto::{BlobAnnouncement, CalendarEvent, MemberLocation, MessageReaction};
+use crate::proto::{
+    BlobAnnouncement, CalendarEvent, ClientRequest, Envelope, MemberLocation, MessageList,
+    MessageReaction,
+};
 use ed25519_dalek::{Signer, SigningKey};
 use std::net::{TcpListener, TcpStream};
 use std::collections::HashMap;
@@ -1426,7 +1429,7 @@ fn seed_founder(state: &ApiState, founder: &TestIdentity, recovery_pk: &[u8; 32]
         .user_register_with_role(
             &founder.member_pk,
             "Founder",
-            crate::store::HouseholdMemberRole::Founder,
+            crate::family::tables::HouseholdMemberRole::Founder,
         )
         .unwrap();
     store.device_add(&founder.cert, now).unwrap();
@@ -1863,7 +1866,7 @@ fn datasets_are_isolated_in_both_directions() {
 
 // -- P5 slice 1: neighborhood spaces ---------------------------
 
-fn p5_member(state: &ApiState, name: &str, role: crate::store::HouseholdMemberRole) -> GroupTestMember {
+fn p5_member(state: &ApiState, name: &str, role: crate::family::tables::HouseholdMemberRole) -> GroupTestMember {
     let m = group_test_member(state, name);
     let store = state.store.lock().unwrap();
     store.member_role_set(&m.member_pk, role, None, now_epoch()).unwrap();
@@ -1922,9 +1925,9 @@ fn neighborhood_login_goes_by_the_roster_not_users() {
 #[test]
 fn p5_neighborhood_cross_household_chat_photo_event_rsvp_game_and_exclusions() {
     let hood = empty_state().with_neighborhood(true);
-    let cousin_a = p5_member(&hood, "CousinA", crate::store::HouseholdMemberRole::User);
-    let cousin_b = p5_member(&hood, "CousinB", crate::store::HouseholdMemberRole::User);
-    let adult = p5_member(&hood, "Adult", crate::store::HouseholdMemberRole::SuperUser);
+    let cousin_a = p5_member(&hood, "CousinA", crate::family::tables::HouseholdMemberRole::User);
+    let cousin_b = p5_member(&hood, "CousinB", crate::family::tables::HouseholdMemberRole::User);
+    let adult = p5_member(&hood, "Adult", crate::family::tables::HouseholdMemberRole::SuperUser);
     // Family membership in the hood (no hood users): A and
     // the adult are one family, B is another.
     seed_hood_family(&hood, &cousin_a.member_pk, &cousin_a.member_pk, &[cousin_a.member_pk, adult.member_pk]);
@@ -2024,7 +2027,9 @@ fn p5_neighborhood_cross_household_chat_photo_event_rsvp_game_and_exclusions() {
 
 #[test]
 fn p5_neighborhood_carry_over_on_and_off() {
-    use crate::store::{BoxCapability, HouseholdMemberRole, VisibilityLevel};
+    use crate::visibility::tables::VisibilityLevel;
+    use crate::family::tables::HouseholdMemberRole;
+    use crate::household::tables::BoxCapability;
     // Kid + cousin in the neighborhood; kid also enrolled at home.
     let hood0 = empty_state();
     let kid = group_test_member(&hood0, "Kid");
@@ -2121,8 +2126,8 @@ struct GuestScenario {
 fn guest_scenario() -> GuestScenario {
     let hood = empty_state().with_neighborhood(true);
     let host_founder = group_test_member(&hood, "HostFounder");
-    let host_parent = p5_member(&hood, "HostParent", crate::store::HouseholdMemberRole::SuperUser);
-    let host_member = p5_member(&hood, "HostMember", crate::store::HouseholdMemberRole::User);
+    let host_parent = p5_member(&hood, "HostParent", crate::family::tables::HouseholdMemberRole::SuperUser);
+    let host_member = p5_member(&hood, "HostMember", crate::family::tables::HouseholdMemberRole::User);
     let visitor_founder = group_test_member(&hood, "VisitorFounder");
     let guest = group_test_member(&hood, "GuestKid");
     seed_hood_family(&hood, &host_founder.member_pk, &host_founder.member_pk, &[host_founder.member_pk, host_parent.member_pk, host_member.member_pk]);
@@ -2573,8 +2578,8 @@ fn visit_flags_match_what_the_box_allows() {
             let home = empty_state();
             {
                 let store = home.store.lock().unwrap();
-                store.user_register_with_role(&sc.host_founder.member_pk, "HostFounder", crate::store::HouseholdMemberRole::Founder).unwrap();
-                store.user_register_with_role(&home_parent.member_pk, "HomeParent", crate::store::HouseholdMemberRole::SuperUser).unwrap();
+                store.user_register_with_role(&sc.host_founder.member_pk, "HostFounder", crate::family::tables::HouseholdMemberRole::Founder).unwrap();
+                store.user_register_with_role(&home_parent.member_pk, "HomeParent", crate::family::tables::HouseholdMemberRole::SuperUser).unwrap();
             }
             sc.hood = sc.hood.with_home_carry(Some(home.store.clone()), None);
             sc.hood.store.lock().unwrap().neighborhood_family_roster_set(&crate::store::NeighborhoodFamilyRoster {
@@ -3022,7 +3027,7 @@ fn only_the_neighborhood_founder_approves_a_new_family() {
 /// (William, Dec 19, 2026), and phones are told the same.
 #[test]
 fn only_the_neighborhoods_founder_sends_its_invites() {
-    use crate::store::HouseholdMemberRole as Role;
+    use crate::family::tables::HouseholdMemberRole as Role;
     use ed25519_dalek::Signer as _;
     // This box's family belongs to two neighborhoods: one its
     // founder started, and one it joined.
@@ -3053,7 +3058,7 @@ fn only_the_neighborhoods_founder_sends_its_invites() {
         let verifier = [7u8; 32];
         let sig = who.signing.sign(&crate::identity::remote_invite_digest(
             &id, enroll_role_byte(Role::User), &who.member_pk,
-            enroll_kind_byte(crate::store::MembershipKind::Resident),
+            enroll_kind_byte(crate::family::tables::MembershipKind::Resident),
             &hex_encode(household), expires, &verifier,
         ));
         let body = json!({
@@ -3188,7 +3193,7 @@ fn founding_flow_found_invite_inbox_decline_burn_remove_withdraw() {
     {
         let store = state_b.store.lock().unwrap();
         store
-            .user_register_with_role(&ub.member_pk, "User B", crate::store::HouseholdMemberRole::User)
+            .user_register_with_role(&ub.member_pk, "User B", crate::family::tables::HouseholdMemberRole::User)
             .unwrap();
         store.device_add(&ub.cert, now).unwrap();
     }
@@ -3259,9 +3264,9 @@ fn founding_flow_found_invite_inbox_decline_burn_remove_withdraw() {
         let verifier = crate::identity::remote_invite_verifier_hash(&word_key);
         let sig = fa.member.sign(&crate::identity::remote_invite_digest(
             &id_bytes,
-            enroll_role_byte(crate::store::HouseholdMemberRole::User),
+            enroll_role_byte(crate::family::tables::HouseholdMemberRole::User),
             &fa.member_pk,
-            enroll_kind_byte(crate::store::MembershipKind::Resident),
+            enroll_kind_byte(crate::family::tables::MembershipKind::Resident),
             &household_id,
             expires,
             &verifier,
@@ -3528,7 +3533,7 @@ fn purge_two_boxes(
     seed_founder(&primary_a, &fa, &recovery_pk, now);
     {
         let s = primary_a.store.lock().unwrap();
-        s.user_register_with_role(&ma.member_pk, "Member", crate::store::HouseholdMemberRole::User).unwrap();
+        s.user_register_with_role(&ma.member_pk, "Member", crate::family::tables::HouseholdMemberRole::User).unwrap();
     }
     let hood_a = empty_state().with_neighborhood(true).with_home_carry(Some(primary_a.store.clone()), None);
     let hood_a_store = hood_a.store.clone();
@@ -3537,7 +3542,7 @@ fn purge_two_boxes(
     seed_founder(&primary_b, &hb, &recovery_pk, now);
     {
         let s = primary_b.store.lock().unwrap();
-        s.user_register_with_role(&mb.member_pk, "Member", crate::store::HouseholdMemberRole::User).unwrap();
+        s.user_register_with_role(&mb.member_pk, "Member", crate::family::tables::HouseholdMemberRole::User).unwrap();
     }
     let hood_b = empty_state().with_neighborhood(true).with_home_carry(Some(primary_b.store.clone()), None);
     let hood_b_store = hood_b.store.clone();
@@ -3931,7 +3936,7 @@ fn founding_records_roster_and_devices_without_hood_users() {
             .user_register_with_role(
                 &ma.member_pk,
                 "Member",
-                crate::store::HouseholdMemberRole::User,
+                crate::family::tables::HouseholdMemberRole::User,
             )
             .unwrap();
         store.device_add(&ma.cert, now).unwrap();
@@ -4032,7 +4037,7 @@ fn founding_bootstrap_family_membership_on_empty_hood() {
             .user_register_with_role(
                 &id.member_pk,
                 "Member",
-                crate::store::HouseholdMemberRole::User,
+                crate::family::tables::HouseholdMemberRole::User,
             )
             .unwrap();
     };
@@ -4808,7 +4813,7 @@ fn hood_pair_bootstrap_replicated_founder_sequence_proceeds() {
     seed_founder(&primary_b, &fb, &recovery_pk, now);
     {
         let s = primary_b.store.lock().unwrap();
-        s.user_register_with_role(&mb.member_pk, "Member", crate::store::HouseholdMemberRole::User).unwrap();
+        s.user_register_with_role(&mb.member_pk, "Member", crate::family::tables::HouseholdMemberRole::User).unwrap();
     }
     // Pre-pairing, FB has no hood standing on B yet.
     let poll = handle_request(&hood_b, &signed_request(&fb.member, &fb.member_pk, "GET", "/lobby/presence", "room=game-room", now));
@@ -4927,11 +4932,11 @@ fn hood_replicated_founder_presence_challenge_mint() {
         .unwrap();
         assert_eq!(
             dst.hood_member_role(&fa.member_pk).unwrap(),
-            Some(crate::store::HouseholdMemberRole::Founder)
+            Some(crate::family::tables::HouseholdMemberRole::Founder)
         );
         assert_eq!(
             dst.hood_member_role(&ma.member_pk).unwrap(),
-            Some(crate::store::HouseholdMemberRole::User)
+            Some(crate::family::tables::HouseholdMemberRole::User)
         );
         assert!(dst.device_is_trusted(&fa.member_pk, &fa.device_pk, now).unwrap());
         assert!(dst.device_is_trusted(&ma.member_pk, &ma.device_pk, now).unwrap());
@@ -4998,7 +5003,7 @@ fn hood_replicated_founder_presence_challenge_mint() {
         .unwrap();
         assert_eq!(
             dst.hood_member_role(&fa.member_pk).unwrap(),
-            Some(crate::store::HouseholdMemberRole::Founder)
+            Some(crate::family::tables::HouseholdMemberRole::Founder)
         );
         assert!(!dst.device_is_trusted(&fa.member_pk, &fa.device_pk, now).unwrap());
     }
@@ -5187,7 +5192,7 @@ fn multi_hood_router() -> (DatasetRouter, TestIdentity, TestIdentity, TestIdenti
     {
         let store = primary.store.lock().unwrap();
         store
-            .user_register_with_role(&ma.member_pk, "Member", crate::store::HouseholdMemberRole::User)
+            .user_register_with_role(&ma.member_pk, "Member", crate::family::tables::HouseholdMemberRole::User)
             .unwrap();
     }
     let primary_store = primary.store.clone();
@@ -5385,7 +5390,7 @@ fn multiple_neighborhoods_second_family_joins_and_gets_local_dataset() {
     {
         let store = primary_b.store.lock().unwrap();
         store
-            .user_register_with_role(&mb.member_pk, "Member", crate::store::HouseholdMemberRole::User)
+            .user_register_with_role(&mb.member_pk, "Member", crate::family::tables::HouseholdMemberRole::User)
             .unwrap();
     }
     let primary_b_store = primary_b.store.clone();
@@ -5471,7 +5476,7 @@ fn multiple_neighborhoods_file_backed_restart_restores_both() {
         {
             let store = primary.store.lock().unwrap();
             store
-                .user_register_with_role(&ma.member_pk, "Member", crate::store::HouseholdMemberRole::User)
+                .user_register_with_role(&ma.member_pk, "Member", crate::family::tables::HouseholdMemberRole::User)
                 .unwrap();
         }
         let primary_store = primary.store.clone();
@@ -7249,7 +7254,7 @@ fn legacy_v1_approval_ignores_unsigned_body_role() {
     let store = state.store.lock().unwrap();
     assert_eq!(
         store.member_role_get(&newcomer.member_pk).unwrap(),
-        crate::store::HouseholdMemberRole::User
+        crate::family::tables::HouseholdMemberRole::User
     );
 }
 
@@ -7268,7 +7273,7 @@ fn v2_approval_enrolls_signed_super_user_by_founder() {
     let store = state.store.lock().unwrap();
     assert_eq!(
         store.member_role_get(&newcomer.member_pk).unwrap(),
-        crate::store::HouseholdMemberRole::SuperUser
+        crate::family::tables::HouseholdMemberRole::SuperUser
     );
 }
 
@@ -7290,18 +7295,18 @@ fn v3_helper_enrollment_grants_admin_without_residency() {
         let store = state.store.lock().unwrap();
         assert_eq!(
             store.member_kind_get(&helper.member_pk).unwrap(),
-            crate::store::MembershipKind::Helper
+            crate::family::tables::MembershipKind::Helper
         );
         assert_eq!(
             store.member_role_get(&helper.member_pk).unwrap(),
-            crate::store::HouseholdMemberRole::User
+            crate::family::tables::HouseholdMemberRole::User
         );
         assert!(store.member_is_admin(&helper.member_pk).unwrap());
         assert!(store.admin_member_pubkeys().unwrap().contains(&helper.member_pk));
         // Roster export carries the kind (household replication).
         let rows = store.roster_users_list().unwrap();
         let row = rows.iter().find(|r| r.pubkey == helper.member_pk).unwrap();
-        assert_eq!(row.membership_kind, crate::store::MembershipKind::Helper);
+        assert_eq!(row.membership_kind, crate::family::tables::MembershipKind::Helper);
     }
     // Helper is excluded from the resident list `/users`.
     let req = signed_request(
@@ -7334,7 +7339,7 @@ fn v3_helper_enrollment_grants_admin_without_residency() {
     assert!(store.user_exists(&resident.member_pk).unwrap());
     assert_eq!(
         store.member_kind_get(&resident.member_pk).unwrap(),
-        crate::store::MembershipKind::Resident
+        crate::family::tables::MembershipKind::Resident
     );
 }
 
@@ -7406,7 +7411,7 @@ fn helper_admin_role_change_and_monitoring_target_refused() {
     {
         let store = state.store.lock().unwrap();
         store
-            .member_membership_kind_set(&helper.member_pk, crate::store::MembershipKind::Helper, now)
+            .member_membership_kind_set(&helper.member_pk, crate::family::tables::MembershipKind::Helper, now)
             .unwrap();
         store.monitoring_set(true, &founder.member_pk, now).unwrap();
     }
@@ -7468,7 +7473,7 @@ fn helper_admin_role_change_and_monitoring_target_refused() {
     assert!(store
         .visibility_set(
             &helper.member_pk,
-            crate::store::VisibilityLevel::Full,
+            crate::visibility::tables::VisibilityLevel::Full,
             true,
             &founder.member_pk,
             now,
@@ -7476,7 +7481,7 @@ fn helper_admin_role_change_and_monitoring_target_refused() {
         .is_err());
     assert_eq!(
         store.visibility_effective_get(&helper.member_pk).unwrap(),
-        crate::store::VisibilityLevel::None
+        crate::visibility::tables::VisibilityLevel::None
     );
 }
 
@@ -7571,7 +7576,7 @@ fn v2_fledgling_enrolls_with_signed_sponsor() {
     let store = state.store.lock().unwrap();
     assert_eq!(
         store.member_role_get(&newcomer.member_pk).unwrap(),
-        crate::store::HouseholdMemberRole::Fledgling
+        crate::family::tables::HouseholdMemberRole::Fledgling
     );
 }
 
@@ -8249,7 +8254,7 @@ fn setup_founder_on_empty_node_creates_bootstrap_equivalent_records() {
         .unwrap()
         .expect("founder device stored");
     assert_eq!(device.label, "phone");
-    assert_eq!(device.status, crate::store::DeviceStatus::Active);
+    assert_eq!(device.status, crate::devices::tables::DeviceStatus::Active);
     assert_eq!(device.cert, cert_bytes);
     assert_eq!(device.cert_hash, cert_hash);
     assert!(store
@@ -8506,6 +8511,19 @@ use crate::api::bench::{
 use crate::api::paths::allowed_methods_for;
 use crate::api::datasets::primary_family_member_pubkeys;
 use crate::api::http::{find_subslice, read_request, ReadRequestResult, write_response};
+use crate::locations::routes::{client_request_to_envelope, envelope_recipients_have_keywraps};
+use crate::remoteinvites::routes::{REMOTE_INVITE_MAX_FAILED_ATTEMPTS, REMOTE_INVITE_TTL_SECONDS};
+use crate::enroll::routes::{
+    enroll_kind_byte, enroll_role_byte, pairing_code_hash, parse_membership_kind,
+    PRESENCE_CHALLENGE_TTL_SECONDS,
+};
+use crate::groups::routes::{
+    bulletin_group_id, FAMILY_BULLETIN_NAME, NEIGHBORHOOD_BULLETIN_NAME, reconcile_dataset_bulletin,
+};
+use crate::messages::routes::carry_neighborhood_message_to_home;
+use crate::devices::tables::DeviceStatus;
+use crate::store::PERMISSION_VIEW_LOCATION;
+use crate::validation;
 
 /// A group-capable test member: a `MemberKeystore` (member
 /// key + one "phone" device key) enrolled in the state's
@@ -8734,7 +8752,7 @@ fn family_bulletin_is_box_owned_and_follows_the_family() {
     {
         let store = state.store.lock().unwrap();
         store
-            .member_membership_kind_set(&h.member_pk, crate::store::MembershipKind::Helper, now_epoch())
+            .member_membership_kind_set(&h.member_pk, crate::family::tables::MembershipKind::Helper, now_epoch())
             .unwrap();
     }
     let with_helper = bulletin_of(&state, &h).expect("helper sees the family chat");
@@ -9431,7 +9449,7 @@ fn devices_revoke_founder_only_for_other_members_devices() {
         store
             .member_role_set(
                 &founder.member_pk,
-                crate::store::HouseholdMemberRole::Founder,
+                crate::family::tables::HouseholdMemberRole::Founder,
                 None,
                 now_epoch(),
             )
@@ -9439,7 +9457,7 @@ fn devices_revoke_founder_only_for_other_members_devices() {
         store
             .member_role_set(
                 &parent.member_pk,
-                crate::store::HouseholdMemberRole::SuperUser,
+                crate::family::tables::HouseholdMemberRole::SuperUser,
                 None,
                 now_epoch(),
             )
@@ -10163,6 +10181,7 @@ fn group_live_proof_over_http() {
     std::fs::write(&manifest_path, manifest).unwrap();
     println!("PROOF PASS — cleanup manifest written to {manifest_path}");
 }
+
 // -- Phase C2: content path + share recipients -----------------
 
 fn submit_content(
@@ -10346,7 +10365,9 @@ fn share_submit_and_fetch_round_trip() {
 fn box_share_state(
     key_holder: Option<bool>,
 ) -> (ApiState, GroupTestMember, GroupTestMember, [u8; PUBKEY_SIZE], [u8; PUBKEY_SIZE]) {
-    use crate::store::{BoxCapability, HouseholdMemberRole, VisibilityLevel};
+    use crate::visibility::tables::VisibilityLevel;
+    use crate::household::tables::BoxCapability;
+    use crate::family::tables::HouseholdMemberRole;
     let mut reader = crate::keystore::Keystore::new();
     reader.generate_keypair().unwrap();
     let reader_pk = reader.get_public_key().unwrap();
@@ -10565,7 +10586,7 @@ fn box_share_rejected_when_not_key_holder() {
         let mut caps = std::collections::BTreeMap::new();
         caps.insert(
             hex_encode(&node_pk),
-            crate::store::BoxCapability { key_holder: false, reader_pubkey: Some(reader_pk) },
+            crate::household::tables::BoxCapability { key_holder: false, reader_pubkey: Some(reader_pk) },
         );
         store
             .household_set_box_capabilities(&caps, &founder.member_pk, now_epoch())
@@ -10578,7 +10599,7 @@ fn box_share_rejected_when_not_key_holder() {
 
 #[test]
 fn box_share_rejected_when_kid_not_effective_full() {
-    use crate::store::VisibilityLevel;
+    use crate::visibility::tables::VisibilityLevel;
     let (state, founder, kid, reader_pk, _node_pk) = box_share_state(Some(true));
     let group_id = [0x6Au8; 16];
     // Monitored OFF (per-kid switch) at stored Full.
@@ -10624,7 +10645,7 @@ fn box_share_rejected_when_sender_not_kid() {
         store
             .member_role_set(
                 &super_user.member_pk,
-                crate::store::HouseholdMemberRole::SuperUser,
+                crate::family::tables::HouseholdMemberRole::SuperUser,
                 None,
                 now_epoch(),
             )
@@ -12249,7 +12270,7 @@ fn hood_pair_approve_bootstrap_empty_store_local_founder_only() {
         s.user_register_with_role(
             &mb.member_pk,
             "Member",
-            crate::store::HouseholdMemberRole::User,
+            crate::family::tables::HouseholdMemberRole::User,
         )
         .unwrap();
     }
@@ -13659,7 +13680,7 @@ fn flat_roles_change_rules_founder_super_self() {
         store
             .member_role_set(
                 &super_u.member_pk,
-                crate::store::HouseholdMemberRole::SuperUser,
+                crate::family::tables::HouseholdMemberRole::SuperUser,
                 None,
                 now_epoch(),
             )
@@ -13720,7 +13741,7 @@ fn flat_roles_change_rules_founder_super_self() {
             .unwrap()
             .member_role_get(&victim.member_pk)
             .unwrap(),
-        crate::store::HouseholdMemberRole::Fledgling
+        crate::family::tables::HouseholdMemberRole::Fledgling
     );
     let resp = handle_request(&state, &signed_get(&founder, role_path, ""));
     assert_eq!(resp.status, 200);
@@ -13795,7 +13816,7 @@ fn visibility_monitored_switch_gates_round_trips_and_fledgling_rejected() {
         store
             .member_role_set(
                 &guest.member_pk,
-                crate::store::HouseholdMemberRole::Fledgling,
+                crate::family::tables::HouseholdMemberRole::Fledgling,
                 Some(founder.member_pk),
                 now_epoch(),
             )
@@ -13805,7 +13826,7 @@ fn visibility_monitored_switch_gates_round_trips_and_fledgling_rejected() {
         store
             .visibility_set(
                 &guest.member_pk,
-                crate::store::VisibilityLevel::RecipientsAndTimes,
+                crate::visibility::tables::VisibilityLevel::RecipientsAndTimes,
                 false,
                 &founder.member_pk,
                 now_epoch(),
@@ -13913,7 +13934,7 @@ fn monitoring_founder_only_default_off_and_visibility_gate() {
     let founder = group_test_member(&state, "Founder");
     let super_user = group_test_member(&state, "Super");
     let kid = group_test_member(&state, "Kid");
-    { let s = state.store.lock().unwrap(); s.member_role_set(&super_user.member_pk, crate::store::HouseholdMemberRole::SuperUser, None, now_epoch()).unwrap(); }
+    { let s = state.store.lock().unwrap(); s.member_role_set(&super_user.member_pk, crate::family::tables::HouseholdMemberRole::SuperUser, None, now_epoch()).unwrap(); }
     let mon = |a: &GroupTestMember, en: bool| handle_request(&state, &signed_json(a, "PUT", "/family/monitoring", json!({"enabled": en})));
     let vis = |a: &GroupTestMember, lvl: &str| handle_request(&state, &signed_json(a, "PUT", "/family/visibility", json!({"member_pubkey": hex_encode(&kid.member_pk), "level": lvl})));
     // Default OFF readable by any enrolled member.
@@ -14076,7 +14097,7 @@ fn monitoring_roster_merge_founder_attribution_newest_wins() {
     assert_eq!(snapshot["monitoring"]["set_by"], hex_encode(&founder.member_pk));
     let peer = Store::open_in_memory().unwrap();
     peer.init_schema().unwrap();
-    peer.user_register_with_role(&founder.member_pk, "Founder", crate::store::HouseholdMemberRole::Founder).unwrap();
+    peer.user_register_with_role(&founder.member_pk, "Founder", crate::family::tables::HouseholdMemberRole::Founder).unwrap();
     peer.gossip_peers_add_or_update("peer-a", 9000, 9443, None).unwrap();
     peer.node_trust_add(&node_pk, Some("peer-a"), "seed").unwrap();
     let report = crate::sync::apply_peer_roster_snapshot(&peer, &snapshot).unwrap();
@@ -14088,14 +14109,15 @@ fn monitoring_roster_merge_founder_attribution_newest_wins() {
     assert!(!report2.monitoring_applied);
     assert!(!peer.monitoring_enabled().unwrap());
     // Non-founder attribution refused via direct merge.
-    assert!(!peer.roster_merge_monitoring(&crate::store::MonitoringSetting { enabled: true, set_by: Some(kid.member_pk), updated_at: 1_800_000_300 }).unwrap());
+    assert!(!peer.roster_merge_monitoring(&crate::monitoring::tables::MonitoringSetting { enabled: true, set_by: Some(kid.member_pk), updated_at: 1_800_000_300 }).unwrap());
     assert!(!peer.monitoring_enabled().unwrap());
 }
 
 /// Brief S4 (a), (b), (c), (f): authorization fails closed.
 #[test]
 fn monitoring_gates_fail_closed() {
-    use crate::store::{HouseholdMemberRole, VisibilityLevel};
+    use crate::visibility::tables::VisibilityLevel;
+    use crate::family::tables::HouseholdMemberRole;
     let state = empty_state();
     let founder = group_test_member(&state, "Founder");
     let admin = group_test_member(&state, "Admin");
@@ -14161,7 +14183,7 @@ fn monitoring_gates_fail_closed() {
 #[test]
 fn monitoring_full_thread_decrypts_for_parent_and_flags_jump() {
     use crate::proto::{MessageHeader, MessageRecipientKeyWrap};
-    use crate::store::VisibilityLevel;
+    use crate::visibility::tables::VisibilityLevel;
     let state = empty_state();
     let founder = group_test_member(&state, "Founder");
     let kid = group_test_member(&state, "Kid");
@@ -14304,7 +14326,7 @@ fn monitoring_full_thread_decrypts_for_parent_and_flags_jump() {
 /// `message_id` on the thread/messages record for that message.
 #[test]
 fn monitoring_message_id_matches_flag_on_thread_and_messages() {
-    use crate::store::VisibilityLevel;
+    use crate::visibility::tables::VisibilityLevel;
     let state = empty_state();
     let founder = group_test_member(&state, "Founder");
     let kid = group_test_member(&state, "Kid");
@@ -14341,11 +14363,11 @@ fn monitoring_message_id_matches_flag_on_thread_and_messages() {
     let sent1 = send(&group_session, "flagged group note");
     let sent2 = send(&group_session, "other group note");
     // The flag's 32-byte id, computed the way the scanner does.
-    let expected_digest = crate::store::message_store_compute_digest(&sent1);
+    let expected_digest = crate::messages::tables::message_store_compute_digest(&sent1);
     let expected_hex = hex_encode(&expected_digest);
     assert_eq!(expected_hex.len(), 64);
     assert!(expected_hex.chars().all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase()));
-    assert_ne!(expected_hex, hex_encode(&crate::store::message_store_compute_digest(&sent2)));
+    assert_ne!(expected_hex, hex_encode(&crate::messages::tables::message_store_compute_digest(&sent2)));
     {
         let store = state.store.lock().unwrap();
         store.connection().execute(
@@ -14411,7 +14433,7 @@ fn flat_roles_roster_merge_carries_roles_and_visibility() {
         store
             .visibility_set(
                 &kid.member_pk,
-                crate::store::VisibilityLevel::RecipientsAndTimes,
+                crate::visibility::tables::VisibilityLevel::RecipientsAndTimes,
                 true,
                 &founder.member_pk,
                 1_800_000_000,
@@ -14420,7 +14442,7 @@ fn flat_roles_roster_merge_carries_roles_and_visibility() {
         store
             .member_role_set(
                 &kid.member_pk,
-                crate::store::HouseholdMemberRole::Fledgling,
+                crate::family::tables::HouseholdMemberRole::Fledgling,
                 Some(founder.member_pk),
                 1_800_000_010,
             )
@@ -14454,7 +14476,7 @@ fn flat_roles_roster_merge_carries_roles_and_visibility() {
     peer.user_register_with_role(
         &local_founder,
         "PeerFounder",
-        crate::store::HouseholdMemberRole::Founder,
+        crate::family::tables::HouseholdMemberRole::Founder,
     )
     .unwrap();
     peer.gossip_peers_add_or_update("peer-a", 9000, 9443, None)
@@ -14466,11 +14488,11 @@ fn flat_roles_roster_merge_carries_roles_and_visibility() {
     assert!(report.visibility_inserted + report.visibility_updated >= 1);
     assert_eq!(
         peer.member_role_get(&kid.member_pk).unwrap(),
-        crate::store::HouseholdMemberRole::Fledgling
+        crate::family::tables::HouseholdMemberRole::Fledgling
     );
     assert_eq!(
         peer.visibility_get(&kid.member_pk).unwrap(),
-        crate::store::VisibilityLevel::RecipientsAndTimes
+        crate::visibility::tables::VisibilityLevel::RecipientsAndTimes
     );
     // (e) Roster merge carries the flag to the peer.
     assert!(peer.visibility_monitored_get(&kid.member_pk).unwrap());
@@ -14486,7 +14508,7 @@ fn family_remove_founder_removes_user_full_effect() {
         store
             .member_role_set(
                 &founder.member_pk,
-                crate::store::HouseholdMemberRole::Founder,
+                crate::family::tables::HouseholdMemberRole::Founder,
                 None,
                 now_epoch(),
             )
@@ -14544,7 +14566,7 @@ fn family_remove_founder_removes_user_full_effect() {
         assert!(!devices.is_empty());
         assert!(devices
             .iter()
-            .all(|d| d.status == crate::store::DeviceStatus::Revoked));
+            .all(|d| d.status == crate::devices::tables::DeviceStatus::Revoked));
         assert!(!store
             .device_is_trusted(&victim.member_pk, &victim.device_pk, now_epoch())
             .unwrap());
@@ -14590,7 +14612,8 @@ fn family_remove_founder_removes_user_full_effect() {
 
 /// A family with everyone the rules tell apart, in a fixed order.
 fn capability_family() -> (ApiState, Vec<(&'static str, GroupTestMember)>) {
-    use crate::store::{HouseholdMemberRole as Role, MembershipKind};
+    use crate::family::tables::HouseholdMemberRole as Role;
+    use crate::family::tables::MembershipKind;
     let state = empty_state();
     let people: Vec<(&'static str, GroupTestMember)> =
         ["founder", "super", "super2", "helper", "kid", "kid2", "fledgling"]
@@ -14912,15 +14935,15 @@ fn family_remove_super_user_only_fledglings_others_nobody() {
         let store = state.store.lock().unwrap();
         let now = now_epoch();
         store
-            .member_role_set(&founder.member_pk, crate::store::HouseholdMemberRole::Founder, None, now)
+            .member_role_set(&founder.member_pk, crate::family::tables::HouseholdMemberRole::Founder, None, now)
             .unwrap();
         store
-            .member_role_set(&super_u.member_pk, crate::store::HouseholdMemberRole::SuperUser, None, now)
+            .member_role_set(&super_u.member_pk, crate::family::tables::HouseholdMemberRole::SuperUser, None, now)
             .unwrap();
         store
             .member_role_set(
                 &guest.member_pk,
-                crate::store::HouseholdMemberRole::Fledgling,
+                crate::family::tables::HouseholdMemberRole::Fledgling,
                 Some(super_u.member_pk),
                 now,
             )
@@ -14957,7 +14980,7 @@ fn family_remove_founder_self_refused() {
         store
             .member_role_set(
                 &founder.member_pk,
-                crate::store::HouseholdMemberRole::Founder,
+                crate::family::tables::HouseholdMemberRole::Founder,
                 None,
                 now_epoch(),
             )
@@ -14999,12 +15022,12 @@ fn family_remove_sponsor_leaving_keeps_fledgling() {
         let store = state.store.lock().unwrap();
         let now = now_epoch();
         store
-            .member_role_set(&founder.member_pk, crate::store::HouseholdMemberRole::Founder, None, now)
+            .member_role_set(&founder.member_pk, crate::family::tables::HouseholdMemberRole::Founder, None, now)
             .unwrap();
         store
             .member_role_set(
                 &guest.member_pk,
-                crate::store::HouseholdMemberRole::Fledgling,
+                crate::family::tables::HouseholdMemberRole::Fledgling,
                 Some(sponsor.member_pk),
                 now,
             )
@@ -15040,7 +15063,7 @@ fn family_remove_roster_merge_keeps_removal_against_stale_active() {
         store
             .member_role_set(
                 &founder.member_pk,
-                crate::store::HouseholdMemberRole::Founder,
+                crate::family::tables::HouseholdMemberRole::Founder,
                 None,
                 now_epoch(),
             )
@@ -15080,7 +15103,7 @@ fn family_remove_roster_merge_keeps_removal_against_stale_active() {
     peer.user_register_with_role(
         &founder.member_pk,
         "Founder",
-        crate::store::HouseholdMemberRole::Founder,
+        crate::family::tables::HouseholdMemberRole::Founder,
     )
     .unwrap();
     peer.gossip_peers_add_or_update("peer-a", 9000, 9443, None).unwrap();
@@ -16179,7 +16202,7 @@ fn backup_key_register_get_round_trip_and_roster_merge() {
     );
     // A forged registration (relaying box invents a backup key,
     // member signature missing/wrong) is refused on merge.
-    let forged = crate::store::BackupKeyRow {
+    let forged = crate::backupkeys::tables::BackupKeyRow {
         member_pubkey: member.member_pk,
         backup_pubkey: Some(SigningKey::from_bytes(&[0xEE; 32]).verifying_key().to_bytes()),
         set_by: member.member_pk,
@@ -16269,7 +16292,7 @@ fn backup_approved_device_cert_verifies_after_sync_round_trip() {
     // The receiving box holds the device active and trusted.
     let entry = peer.device_get(&member.member_pk, &new_device_pk).unwrap()
         .expect("backup-approved device must reach the peer");
-    assert_eq!(entry.status, crate::store::DeviceStatus::Active);
+    assert_eq!(entry.status, crate::devices::tables::DeviceStatus::Active);
     assert_eq!(entry.backup_pubkey, Some(backup_pk));
     assert!(peer.device_is_trusted(&member.member_pk, &new_device_pk, now_epoch()).unwrap());
     // The reconstructed cert itself verifies as the blessing
@@ -16417,7 +16440,7 @@ fn backup_key_has_no_standing_for_content_submit_or_role_change() {
     let store = state.store.lock().unwrap();
     assert_eq!(
         store.member_role_get(&member.member_pk).unwrap(),
-        crate::store::HouseholdMemberRole::User
+        crate::family::tables::HouseholdMemberRole::User
     );
     drop(store);
     let _ = founder;
@@ -16474,7 +16497,7 @@ fn backup_key_founder_clears_and_non_founder_admin_cannot() {
     {
         let store = state.store.lock().unwrap();
         store.member_role_set(
-            &admin.member_pk, crate::store::HouseholdMemberRole::SuperUser, None, now_epoch(),
+            &admin.member_pk, crate::family::tables::HouseholdMemberRole::SuperUser, None, now_epoch(),
         ).unwrap();
     }
     let backup = SigningKey::from_bytes(&[0xB8; 32]);
@@ -16572,7 +16595,7 @@ fn b1_backup_key_delete_and_box_capabilities_role_read_failure_is_store_error() 
     {
         let store = state.store.lock().unwrap();
         store
-            .member_role_set(&founder.member_pk, crate::store::HouseholdMemberRole::Founder, None, now_epoch())
+            .member_role_set(&founder.member_pk, crate::family::tables::HouseholdMemberRole::Founder, None, now_epoch())
             .unwrap();
     }
     let backup = SigningKey::from_bytes(&[0xB8; 32]);
@@ -16647,7 +16670,7 @@ fn b1_device_revoke_role_read_failure_is_store_error_not_denial() {
     {
         let store = state.store.lock().unwrap();
         store
-            .member_role_set(&founder.member_pk, crate::store::HouseholdMemberRole::Founder, None, now_epoch())
+            .member_role_set(&founder.member_pk, crate::family::tables::HouseholdMemberRole::Founder, None, now_epoch())
             .unwrap();
     }
     let founder_revoke = |signer: &GroupTestMember,
@@ -16702,7 +16725,7 @@ fn b1_device_revoke_device_trust_read_failure_is_store_error_not_denial() {
     {
         let store = state.store.lock().unwrap();
         store
-            .member_role_set(&founder.member_pk, crate::store::HouseholdMemberRole::Founder, None, now_epoch())
+            .member_role_set(&founder.member_pk, crate::family::tables::HouseholdMemberRole::Founder, None, now_epoch())
             .unwrap();
     }
     let founder_revoke = |signer: &GroupTestMember,
@@ -16785,7 +16808,7 @@ fn b1_require_primary_founder_role_read_failure_is_store_error_not_denial() {
     {
         let store = state.store.lock().unwrap();
         store
-            .member_role_set(&founder.member_pk, crate::store::HouseholdMemberRole::Founder, None, now_epoch())
+            .member_role_set(&founder.member_pk, crate::family::tables::HouseholdMemberRole::Founder, None, now_epoch())
             .unwrap();
     }
     // Genuine: non-founder refused 403, founder reads inbox.
@@ -16870,7 +16893,8 @@ fn b1_content_recent_and_share_recipients_device_read_failure_is_store_error() {
 
 #[test]
 fn b1_carry_home_read_failures_skip_copy_and_genuine_copy_lands() {
-    use crate::store::{HouseholdMemberRole, VisibilityLevel};
+    use crate::visibility::tables::VisibilityLevel;
+    use crate::family::tables::HouseholdMemberRole;
     let home = empty_state();
     let founder = group_test_member(&home, "Founder");
     let now = now_epoch();
@@ -16961,7 +16985,7 @@ fn backup_blessing_restores_founder_device_and_founder_auth() {
         assert!(store.device_is_trusted(&founder.member_pk, &new_device_pk, now_epoch()).unwrap());
         assert_eq!(
             store.member_role_get(&founder.member_pk).unwrap(),
-            crate::store::HouseholdMemberRole::Founder
+            crate::family::tables::HouseholdMemberRole::Founder
         );
     }
     // Founder-gated auth passes again (monitoring GET probe,

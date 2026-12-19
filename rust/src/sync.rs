@@ -432,7 +432,7 @@ pub fn message_pull_response_json(
     let found = store.message_store_fetch_by_digests(wanted)?;
     let served: std::collections::BTreeSet<[u8; 32]> = found
         .iter()
-        .map(crate::store::message_store_compute_digest)
+        .map(crate::messages::tables::message_store_compute_digest)
         .collect();
     let missing: Vec<serde_json::Value> = wanted
         .iter()
@@ -478,7 +478,7 @@ fn ingest_pulled_message(store: &Mutex<Store>, message: &Message) -> std::result
         .as_slice()
         .try_into()
         .map_err(|_| "sender pubkey malformed".to_string())?;
-    let digest = crate::store::message_store_compute_digest(message);
+    let digest = crate::messages::tables::message_store_compute_digest(message);
     let expires_at = crate::validation::message_validation_get_expiration(message);
     let mut store = lock_store(store);
     let now = now_unix();
@@ -731,7 +731,7 @@ fn roster_user_json(u: &crate::store::RosterUserRow) -> serde_json::Value {
     obj
 }
 
-fn roster_backup_key_json(v: &crate::store::BackupKeyRow) -> serde_json::Value {
+fn roster_backup_key_json(v: &crate::backupkeys::tables::BackupKeyRow) -> serde_json::Value {
     serde_json::json!({
         "member_pubkey": hex_encode(&v.member_pubkey),
         "backup_pubkey": v.backup_pubkey.map(|k| hex_encode(&k)),
@@ -741,7 +741,7 @@ fn roster_backup_key_json(v: &crate::store::BackupKeyRow) -> serde_json::Value {
     })
 }
 
-fn roster_visibility_json(v: &crate::store::VisibilitySettingRow) -> serde_json::Value {
+fn roster_visibility_json(v: &crate::visibility::tables::VisibilitySettingRow) -> serde_json::Value {
     serde_json::json!({
         "child_member_pubkey": hex_encode(&v.child_member_pubkey),
         "level": v.level.as_str(),
@@ -751,8 +751,8 @@ fn roster_visibility_json(v: &crate::store::VisibilitySettingRow) -> serde_json:
     })
 }
 
-fn roster_device_json(d: &crate::store::DeviceEntry) -> serde_json::Value {
-  use crate::store::DeviceStatus;
+fn roster_device_json(d: &crate::devices::tables::DeviceEntry) -> serde_json::Value {
+  use crate::devices::tables::DeviceStatus;
     serde_json::json!({
         "member_pubkey": hex_encode(&d.member_pubkey),
         "device_pubkey": hex_encode(&d.device_pubkey),
@@ -782,7 +782,7 @@ fn roster_trust_json(t: &crate::store::NodeTrustEntry) -> serde_json::Value {
 }
 
 fn roster_box_capabilities_json(
-    setting: &crate::store::BoxCapabilitiesSetting,
+    setting: &crate::household::tables::BoxCapabilitiesSetting,
 ) -> serde_json::Value {
     let mut caps = serde_json::Map::new();
     for (key, cap) in &setting.caps {
@@ -801,7 +801,7 @@ fn roster_box_capabilities_json(
 
 fn parse_roster_box_capabilities(
     value: &serde_json::Value,
-) -> Option<crate::store::BoxCapabilitiesSetting> {
+) -> Option<crate::household::tables::BoxCapabilitiesSetting> {
     let caps_value = value.get("caps")?;
     let caps_object = caps_value.as_object()?;
     let mut caps = std::collections::BTreeMap::new();
@@ -809,7 +809,7 @@ fn parse_roster_box_capabilities(
         let pubkey = hex_decode_32(key)?;
         caps.insert(
             hex_encode(&pubkey),
-            crate::store::BoxCapability {
+            crate::household::tables::BoxCapability {
                 key_holder: entry.get("key_holder")?.as_bool()?,
                 reader_pubkey: entry
                     .get("reader_pubkey")
@@ -818,7 +818,7 @@ fn parse_roster_box_capabilities(
             },
         );
     }
-    Some(crate::store::BoxCapabilitiesSetting {
+    Some(crate::household::tables::BoxCapabilitiesSetting {
         caps,
         updated_by: value
             .get("updated_by")
@@ -828,7 +828,7 @@ fn parse_roster_box_capabilities(
     })
 }
 
-fn roster_parent_link_json(link: &crate::store::ParentLinkRow) -> serde_json::Value {
+fn roster_parent_link_json(link: &crate::family::tables::ParentLinkRow) -> serde_json::Value {
     serde_json::json!({
         "parent_member_pubkey": hex_encode(&link.parent_member_pubkey),
         "child_member_pubkey": hex_encode(&link.child_member_pubkey),
@@ -959,11 +959,11 @@ fn parse_roster_users(value: &serde_json::Value) -> Option<Vec<crate::store::Ros
         let role = entry
             .get("role")
             .and_then(|v| v.as_str())
-            .and_then(crate::store::HouseholdMemberRole::from_db)
+            .and_then(crate::family::tables::HouseholdMemberRole::from_db)
             .unwrap_or(if is_fledgling {
-                crate::store::HouseholdMemberRole::Fledgling
+                crate::family::tables::HouseholdMemberRole::Fledgling
             } else {
-                crate::store::HouseholdMemberRole::User
+                crate::family::tables::HouseholdMemberRole::User
             });
         let removed_at = entry.get("removed_at").and_then(|v| v.as_u64());
         let removed_by = entry
@@ -974,7 +974,7 @@ fn parse_roster_users(value: &serde_json::Value) -> Option<Vec<crate::store::Ros
         let membership_kind = entry
             .get("membership_kind")
             .and_then(|v| v.as_str())
-            .and_then(crate::store::MembershipKind::from_db)
+            .and_then(crate::family::tables::MembershipKind::from_db)
             .unwrap_or_default();
         out.push(crate::store::RosterUserRow {
             pubkey: entry.get("pubkey")?.as_str().and_then(hex_decode_32)?,
@@ -995,16 +995,16 @@ fn parse_roster_users(value: &serde_json::Value) -> Option<Vec<crate::store::Ros
 
 fn parse_roster_visibility(
     value: &serde_json::Value,
-) -> Option<Vec<crate::store::VisibilitySettingRow>> {
+) -> Option<Vec<crate::visibility::tables::VisibilitySettingRow>> {
     let entries = value.as_array()?;
     let mut out = Vec::new();
     for entry in entries {
-        out.push(crate::store::VisibilitySettingRow {
+        out.push(crate::visibility::tables::VisibilitySettingRow {
             child_member_pubkey: entry
                 .get("child_member_pubkey")?
                 .as_str()
                 .and_then(hex_decode_32)?,
-            level: crate::store::VisibilityLevel::from_db(
+            level: crate::visibility::tables::VisibilityLevel::from_db(
                 entry.get("level")?.as_str()?,
             ),
             // Absent on pre-S1b peers: fails closed to `false`.
@@ -1021,11 +1021,11 @@ fn parse_roster_visibility(
 
 fn parse_roster_backup_keys(
     value: &serde_json::Value,
-) -> Option<Vec<crate::store::BackupKeyRow>> {
+) -> Option<Vec<crate::backupkeys::tables::BackupKeyRow>> {
     let entries = value.as_array()?;
     let mut out = Vec::new();
     for entry in entries {
-        out.push(crate::store::BackupKeyRow {
+        out.push(crate::backupkeys::tables::BackupKeyRow {
             member_pubkey: entry
                 .get("member_pubkey")?
                 .as_str()
@@ -1045,8 +1045,8 @@ fn parse_roster_backup_keys(
     Some(out)
 }
 
-fn parse_roster_devices(value: &serde_json::Value) -> Option<Vec<crate::store::DeviceEntry>> {
-    use crate::store::DeviceStatus;
+fn parse_roster_devices(value: &serde_json::Value) -> Option<Vec<crate::devices::tables::DeviceEntry>> {
+    use crate::devices::tables::DeviceStatus;
     let entries = value.as_array()?;
     let mut out = Vec::new();
     for entry in entries {
@@ -1054,7 +1054,7 @@ fn parse_roster_devices(value: &serde_json::Value) -> Option<Vec<crate::store::D
             "active" => DeviceStatus::Active,
             _ => DeviceStatus::Revoked,
         };
-        out.push(crate::store::DeviceEntry {
+        out.push(crate::devices::tables::DeviceEntry {
             member_pubkey: entry
                 .get("member_pubkey")?
                 .as_str()
@@ -1086,11 +1086,11 @@ fn parse_roster_devices(value: &serde_json::Value) -> Option<Vec<crate::store::D
 
 fn parse_roster_parent_links(
     value: &serde_json::Value,
-) -> Option<Vec<crate::store::ParentLinkRow>> {
+) -> Option<Vec<crate::family::tables::ParentLinkRow>> {
     let entries = value.as_array()?;
     let mut out = Vec::new();
     for entry in entries {
-        out.push(crate::store::ParentLinkRow {
+        out.push(crate::family::tables::ParentLinkRow {
             parent_member_pubkey: entry
                 .get("parent_member_pubkey")?
                 .as_str()
@@ -1448,7 +1448,7 @@ fn apply_peer_roster_snapshot_verified(
     )
     .unwrap_or_default();
     let monitoring = snapshot.get("monitoring").and_then(|m| {
-        Some(crate::store::MonitoringSetting {
+        Some(crate::monitoring::tables::MonitoringSetting {
             enabled: m.get("enabled")?.as_bool()?,
             set_by: m.get("set_by").and_then(|v| v.as_str()).and_then(hex_decode_32),
             updated_at: m.get("updated_at")?.as_u64()?,
@@ -3069,7 +3069,7 @@ mod tests {
         let alice_signing = SigningKey::from_keypair_bytes(&alice_secret).unwrap();
         let now = now_unix();
         let good = signed_chat_message(&alice_signing, &alice_pk, &bob_pk, now, "hello from peer");
-        let good_digest = crate::store::message_store_compute_digest(&good);
+        let good_digest = crate::messages::tables::message_store_compute_digest(&good);
         let stranger = SigningKey::from_bytes(&[0x99; 32]);
         let stranger_pk = stranger.verifying_key().to_bytes();
         let bad = signed_chat_message(&stranger, &stranger_pk, &bob_pk, now, "stranger danger");
@@ -3168,7 +3168,7 @@ mod tests {
             now_unix().saturating_sub(3600),
             "held during outage",
         );
-        let digest = crate::store::message_store_compute_digest(&held);
+        let digest = crate::messages::tables::message_store_compute_digest(&held);
         assert_eq!(ingest_pulled_message(&local, &held), Ok(()));
         let store = local.lock().unwrap();
         assert!(store
@@ -3493,7 +3493,7 @@ mod tests {
         let (helper, now) = enroll_member(&source, "Helper");
         let helper_pk = helper.member_public_key().unwrap();
         source
-            .member_membership_kind_set(&helper_pk, crate::store::MembershipKind::Helper, now)
+            .member_membership_kind_set(&helper_pk, crate::family::tables::MembershipKind::Helper, now)
             .unwrap();
         let snapshot = roster_snapshot_response_json(&source, &node_pk, &node, now_unix()).unwrap();
         let user = snapshot["users"]
@@ -3510,7 +3510,7 @@ mod tests {
         apply_peer_roster_snapshot(&peer, &snapshot).unwrap();
         assert_eq!(
             peer.member_kind_get(&helper_pk).unwrap(),
-            crate::store::MembershipKind::Helper
+            crate::family::tables::MembershipKind::Helper
         );
         assert!(peer.member_is_admin(&helper_pk).unwrap());
         // A pre-P3 snapshot without the field parses as resident.
@@ -3521,7 +3521,7 @@ mod tests {
         let parsed = parse_roster_users(legacy.get("users").unwrap()).unwrap();
         assert!(parsed
             .iter()
-            .all(|u| u.membership_kind == crate::store::MembershipKind::Resident));
+            .all(|u| u.membership_kind == crate::family::tables::MembershipKind::Resident));
     }
 
     #[test]
@@ -3589,7 +3589,7 @@ mod tests {
             .device_list(&alice_pk)
             .unwrap()
             .iter()
-            .any(|d| d.status == crate::store::DeviceStatus::Active));
+            .any(|d| d.status == crate::devices::tables::DeviceStatus::Active));
         let device_pk = alice.device_public_key("phone").unwrap();
         assert!(store.node_trust_is_trusted(&device_pk).unwrap());
     }
@@ -3774,7 +3774,7 @@ mod tests {
         home.user_register_with_role(
             &hf_pk,
             "Founder B",
-            crate::store::HouseholdMemberRole::Founder,
+            crate::family::tables::HouseholdMemberRole::Founder,
         )
         .unwrap();
         assert!(home.member_role_is_founder(&hf_pk).unwrap());
@@ -3858,7 +3858,7 @@ mod tests {
         home.user_register_with_role(
             &hf_pk,
             "Founder B",
-            crate::store::HouseholdMemberRole::Founder,
+            crate::family::tables::HouseholdMemberRole::Founder,
         )
         .unwrap();
         let cert = crate::identity::issue_device_certificate(&founder_ks, "phone", now, 0).unwrap();
@@ -4389,17 +4389,17 @@ mod tests {
         let founder = [0x64; 32];
         let box_node = [0x65; 32];
         let reader = [0x66; 32];
-        store.user_register_with_role(&founder, "Founder", crate::store::HouseholdMemberRole::Founder).unwrap();
+        store.user_register_with_role(&founder, "Founder", crate::family::tables::HouseholdMemberRole::Founder).unwrap();
         store.household_record_own_reader_pubkey(&box_node, &reader, 100).unwrap();
         let mut caps = std::collections::BTreeMap::new();
-        caps.insert(hex_encode(&box_node), crate::store::BoxCapability { key_holder: true, reader_pubkey: None });
+        caps.insert(hex_encode(&box_node), crate::household::tables::BoxCapability { key_holder: true, reader_pubkey: None });
         store.household_set_box_capabilities(&caps, &founder, 100).unwrap();
         let snapshot = roster_snapshot_response_json(&store, &node_pk, &node, now_unix()).unwrap();
         assert_eq!(snapshot["box_capabilities"]["caps"][hex_encode(&box_node)]["key_holder"], true);
         assert_eq!(snapshot["box_capabilities"]["caps"][hex_encode(&box_node)]["reader_pubkey"], hex_encode(&reader));
         assert_eq!(snapshot["box_capabilities"]["updated_by"], hex_encode(&founder));
         let peer = test_store();
-        peer.user_register_with_role(&founder, "Founder", crate::store::HouseholdMemberRole::Founder).unwrap();
+        peer.user_register_with_role(&founder, "Founder", crate::family::tables::HouseholdMemberRole::Founder).unwrap();
         wire_paired_peer(&peer, "box-a", &node_pk);
         let report = apply_peer_roster_snapshot(&peer, &snapshot).unwrap();
         assert!(report.box_capabilities_applied);

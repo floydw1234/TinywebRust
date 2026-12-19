@@ -2,7 +2,7 @@
 //! game code left `api.rs` and `store.rs`.
 
 use super::*;
-use crate::proto::{GameChat, GameRecord};
+use crate::proto::{Envelope, GameChat, GameRecord};
 
 fn body(resp: &Response) -> serde_json::Value {
     serde_json::from_slice(&resp.body).unwrap()

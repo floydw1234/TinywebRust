@@ -143,7 +143,7 @@ pub(crate) fn primary_family_member_pubkeys(store: &Store) -> Vec<[u8; PUBKEY_SI
             .filter(|r| {
                 r.is_active
                     && r.removed_at.is_none()
-                    && r.membership_kind == crate::store::MembershipKind::Resident
+                    && r.membership_kind == crate::family::tables::MembershipKind::Resident
             })
             .map(|r| r.pubkey)
             .collect(),

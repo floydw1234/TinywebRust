@@ -50,7 +50,8 @@ use zeroize::Zeroizing;
 use crate::content::{ContentKind, ReadTable, Rejection, Rules, Sound};
 use crate::keystore::Keystore;
 use crate::proto::{DirectMessage, Envelope, EnvelopeHeader, GroupMessage, Message};
-use crate::store::{Store, VisibilityLevel, PUBKEY_SIZE};
+use crate::store::{Store, PUBKEY_SIZE};
+use crate::visibility::tables::VisibilityLevel;
 use crate::validation;
 
 /// `CONTENT_MONITORING_FLAG` (`envelope.proto`): next free value
@@ -1037,7 +1038,7 @@ impl BoxScanner {
             if store.member_is_helper(candidate)? {
                 continue;
             }
-            if store.member_role_get(candidate)? != crate::store::HouseholdMemberRole::User {
+            if store.member_role_get(candidate)? != crate::family::tables::HouseholdMemberRole::User {
                 continue;
             }
             if store.visibility_effective_get(candidate)? == VisibilityLevel::Full {
@@ -1051,7 +1052,7 @@ impl BoxScanner {
             return Ok(Vec::new());
         }
 
-        let message_id = crate::store::message_store_compute_digest(message);
+        let message_id = crate::messages::tables::message_store_compute_digest(message);
 
         // Already scanned (e.g. a re-delivery the store deduped
         // at a different layer): every kid already holds a flag
@@ -1219,7 +1220,8 @@ mod tests {
     use super::*;
     use crate::keystore::MemberKeystore;
     use crate::sessions::{accept_box_share, encrypt_session_message, start_session, StartedSession};
-    use crate::store::{BoxCapability, VisibilityLevel};
+    use crate::visibility::tables::VisibilityLevel;
+    use crate::household::tables::BoxCapability;
 
     const NOW: u64 = 1_700_000_000;
     const GROUP: [u8; 16] = [0x6A; 16];
@@ -1452,7 +1454,7 @@ mod tests {
         sc.store.message_store_save(&profanity, u64::MAX / 2).unwrap();
         let created = sc.scanner.scan_message(&sc.store, &profanity, NOW + 10).unwrap();
         assert!(!created.is_empty(), "profanity message must flag");
-        let digest = crate::store::message_store_compute_digest(&profanity);
+        let digest = crate::messages::tables::message_store_compute_digest(&profanity);
         let rows = sc.store.monitoring_flags_for_message(&digest).unwrap();
         assert_eq!(rows.len(), created.len());
         let flag = rows
@@ -1586,7 +1588,7 @@ mod tests {
         assert!(!created.is_empty());
         // Scanning the same stored message again mints nothing.
         assert!(sc.scanner.scan_message(&sc.store, &msg, NOW + 10).unwrap().is_empty());
-        let digest = crate::store::message_store_compute_digest(&msg);
+        let digest = crate::messages::tables::message_store_compute_digest(&msg);
         let before = sc.store.monitoring_flags_for_message(&digest).unwrap();
         assert_eq!(before.len(), created.len());
 
@@ -1681,7 +1683,7 @@ mod tests {
             sc.kid.ks.member_keystore(),
         )
         .unwrap();
-        let digest = crate::store::message_store_compute_digest(&sealed);
+        let digest = crate::messages::tables::message_store_compute_digest(&sealed);
         assert!(sc.scanner.scan_message(&sc.store, &sealed, NOW + 10).unwrap().is_empty());
         assert!(sc.store.monitoring_flags_for_message(&digest).unwrap().is_empty());
     }

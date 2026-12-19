@@ -4,7 +4,9 @@ use serde_json::json;
 use prost::Message as _;
 
 use crate::events::tables::EventRecord;
-use crate::api::{ApiState, MAX_BODY_BYTES, Request, Response, submit_envelope, Submitted};
+use crate::api::{ApiState, MAX_BODY_BYTES, Request, Response};
+use crate::content::routes::Submitted;
+use crate::content::routes::submit_envelope;
 use crate::api::auth::authenticate_enrolled;
 use crate::api::auth::authenticate;
 use crate::sync::hex_decode;

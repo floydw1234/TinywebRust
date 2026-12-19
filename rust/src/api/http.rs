@@ -130,6 +130,7 @@ impl Response {
     pub(crate) fn json_error(status: u16, error: &str) -> Self {
         Response::json(status, json!({ "error": error }).to_string())
     }
+
     /// A permission refusal: `error` is the sentence, `code` says
     /// which rule, so a phone can refresh its flags and explain.
     pub(crate) fn refused(refusal: &crate::policy::Refusal) -> Self {

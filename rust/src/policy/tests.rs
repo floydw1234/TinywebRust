@@ -1,6 +1,7 @@
 use super::family::{assignable_roles, set_role, Person};
 use super::*;
-use crate::store::{HouseholdMemberRole as Role, MembershipKind as Kind};
+use crate::family::tables::MembershipKind as Kind;
+use crate::family::tables::HouseholdMemberRole as Role;
 
 fn person(n: u8, role: Role, kind: Kind) -> Person {
     Person { key: [n; 32], role, kind }
