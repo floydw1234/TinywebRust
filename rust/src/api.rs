@@ -8089,15 +8089,38 @@ fn handle_content_submit(state: &ApiState, request: &Request) -> Response {
             return Response::json_error(400, "Invalid protobuf");
         }
     };
+    match submit_envelope(state, &requester, &envelope) {
+        Ok(Submitted::Accepted) => Response::json(202, "{\"status\":\"accepted\"}"),
+        Ok(Submitted::Duplicate) => Response::json(202, "{\"status\":\"duplicate\"}"),
+        Err(refused) => refused,
+    }
+}
+
+/// What became of an envelope a member submitted.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Submitted {
+    Accepted,
+    /// Already held: nothing changed, and it is not an error.
+    Duplicate,
+}
+
+/// Judge an envelope a member submits by its type's rules, keep it, and
+/// pass it on. The one way a member's record gets in, whichever route it
+/// was sent to.
+pub(crate) fn submit_envelope(
+    state: &ApiState,
+    requester: &[u8; PUBKEY_SIZE],
+    envelope: &Envelope,
+) -> Result<Submitted, Response> {
     if let Err(e) = validation::gossip_validate_envelope(
-        &envelope,
+        envelope,
         &state.validation_config,
         now_epoch(),
     ) {
         let result = Err(e);
         let reason = validation::gossip_validation_error_string(&result);
         content_reject("submit", &format!("envelope validation failed: {reason}"));
-        return Response::json_error(400, reason);
+        return Err(Response::json_error(400, reason));
     }
     let header = envelope.header.as_ref().expect("validated envelope has header");
     let content_type = header.content_type;
@@ -8107,7 +8130,7 @@ fn handle_content_submit(state: &ApiState, request: &Request) -> Response {
             "submit",
             &format!("content type {content_type} is house-only and absent in the neighborhood"),
         );
-        return Response::json_error(404, "Not Found in the neighborhood");
+        return Err(Response::json_error(404, "Not Found in the neighborhood"));
     }
     // Guest-only callers (active visit, not a member-family key)
     // may submit only shared-space content. Announcements stay
@@ -8116,7 +8139,7 @@ fn handle_content_submit(state: &ApiState, request: &Request) -> Response {
     {
         let guest_only = {
             let store = crate::store::lock_store(&state.store);
-            let standing = store.membership().is_guest_only(&requester, now_epoch());
+            let standing = store.membership().is_guest_only(requester, now_epoch());
             match standing {
                 Ok(v) => v,
                 Err(e) => {
@@ -8124,7 +8147,7 @@ fn handle_content_submit(state: &ApiState, request: &Request) -> Response {
                         "submit",
                         &format!("store error reading guest standing: {e}"),
                     );
-                    return Response::json_error(500, "Store error");
+                    return Err(Response::json_error(500, "Store error"));
                 }
             }
         };
@@ -8133,7 +8156,7 @@ fn handle_content_submit(state: &ApiState, request: &Request) -> Response {
                 "submit",
                 &format!("content type {content_type} is not a guest shared-space type"),
             );
-            return Response::json_error(403, "Guests may only use shared spaces");
+            return Err(Response::json_error(403, "Guests may only use shared spaces"));
         }
     }
     if state.relay_mode && !relay_allows_content_type(content_type) {
@@ -8142,17 +8165,17 @@ fn handle_content_submit(state: &ApiState, request: &Request) -> Response {
             content_type,
             crate::gossip::envelope_content_type_name(content_type)
         );
-        return Response::json_error(403, "relay serves encrypted traffic only");
+        return Err(Response::json_error(403, "relay serves encrypted traffic only"));
     }
     let Some(kind) = kind.filter(|k| k.rules().members_may_submit) else {
         content_reject(
             "submit",
-            &format!("content type {content_type} is not accepted on /content/submit"),
+            &format!("content type {content_type} is not one members submit"),
         );
-        return Response::json_error(
+        return Err(Response::json_error(
             400,
             &format!("Content type {content_type} is not accepted here"),
-        );
+        ));
     };
     let checked = {
         let store = crate::store::lock_store(&state.store);
@@ -8162,44 +8185,42 @@ fn handle_content_submit(state: &ApiState, request: &Request) -> Response {
             scanner: state.scanner.as_deref(),
             light: state.dataset_light,
         };
-        kind.check_submitted(&here, &envelope, &requester, now_epoch())
+        kind.check_submitted(&here, envelope, requester, now_epoch())
     };
     let record = match checked {
         Ok(record) => record,
         Err(refusal) => {
             content_reject(&format!("submit {}", kind.rules().name), &refusal.message);
-            return Response::content_refused(&refusal);
+            return Err(Response::content_refused(&refusal));
         }
     };
 
     // Dedup + store, mirroring gossip ingest steps 3-4.
-    let digest = crate::store::location_store_compute_digest_envelope(&envelope);
-    let usual = validation::gossip_validation_expiration(&envelope, &state.validation_config);
+    let digest = crate::store::location_store_compute_digest_envelope(envelope);
+    let usual = validation::gossip_validation_expiration(envelope, &state.validation_config);
     let expires_at = record.keep.expires_at(usual);
     {
         let store = crate::store::lock_store(&state.store);
         match store.gossip_store_has_seen(&digest) {
-            Ok(true) => return Response::json(202, "{\"status\":\"duplicate\"}"),
+            Ok(true) => return Ok(Submitted::Duplicate),
             Ok(false) => {}
-            Err(_) => return Response::json_error(500, "Internal error"),
+            Err(_) => return Err(Response::json_error(500, "Internal error")),
         }
-        if store.gossip_store_save_envelope(&envelope, expires_at).is_err() {
-            return Response::json_error(500, "Storage failed");
+        if store.gossip_store_save_envelope(envelope, expires_at).is_err() {
+            return Err(Response::json_error(500, "Storage failed"));
         }
         if let Err(e) = store.gossip_store_mark_seen(&digest, expires_at) {
             content_reject("submit", &format!("mark_seen failed: {e}"));
-            return Response::json_error(500, "Store error");
+            return Err(Response::json_error(500, "Store error"));
         }
         if let Some(Then::LogShare(share)) = &record.then {
-            if let Err(e) = crate::sessions::log_share(&store, share, &envelope) {
+            if let Err(e) = crate::sessions::log_share(&store, share, envelope) {
                 content_reject("submit", &format!("logging the share failed: {e}"));
-                return Response::json_error(500, "Store error");
+                return Err(Response::json_error(500, "Store error"));
             }
         }
         if let Some(table) = kind.rules().table {
-            if let Err(r) = content_project_or_fail(table.name, (table.project)(&store)) {
-                return r;
-            }
+            content_project_or_fail(table.name, (table.project)(&store))?;
         }
     }
     match record.then {
@@ -8229,9 +8250,9 @@ fn handle_content_submit(state: &ApiState, request: &Request) -> Response {
     // outcome is identical from the client's view.
     if let Some(gossip) = &state.gossip {
         let service = gossip.lock().unwrap();
-        let _ = service.broadcast_envelope(&envelope);
+        let _ = service.broadcast_envelope(envelope);
     }
-    Response::json(202, "{\"status\":\"accepted\"}")
+    Ok(Submitted::Accepted)
 }
 
 // -- household config (Phase D1) ----------------------------
