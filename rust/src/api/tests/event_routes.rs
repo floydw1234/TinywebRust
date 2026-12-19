@@ -4,6 +4,8 @@
 
 use super::*;
 
+use crate::proto::Envelope;
+
 const MOVIE_NIGHT: i64 = 4_000_000_000;
 
 fn text(resp: &Response) -> String {

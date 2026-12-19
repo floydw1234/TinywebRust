@@ -61,6 +61,8 @@
 //! IS a member is an ordinary member. [`compute_distribution`]
 //! is where the rule is applied.
 
+pub(crate) mod tables;
+
 use std::fmt;
 
 use chacha20poly1305::aead::{Aead, Payload};
@@ -79,7 +81,9 @@ use crate::keystore::{self, fill_random, Keystore, MemberKeystore};
 use crate::proto::{
     ConversationMetadata, Envelope, EnvelopeHeader, GroupKeyShare, Message, MessageHeader,
 };
-use crate::store::{HouseholdMemberRole, Store, VisibilityLevel, PUBKEY_SIZE};
+use crate::store::{Store, PUBKEY_SIZE};
+use crate::visibility::tables::VisibilityLevel;
+use crate::family::tables::HouseholdMemberRole;
 use crate::validation;
 
 /// `CONTENT_GROUP_KEY_SHARE` (`envelope.proto`).
@@ -773,7 +777,7 @@ pub fn compute_distribution(
     let admins = store.admin_member_pubkeys()?;
     let mut any_full = false;
     for child in &members {
-        if store.member_role_get(child)? != crate::store::HouseholdMemberRole::User {
+        if store.member_role_get(child)? != crate::family::tables::HouseholdMemberRole::User {
             continue;
         }
         match store.visibility_effective_get(child)? {
@@ -1776,7 +1780,7 @@ mod tests {
         store
             .member_role_set(
                 &parent.member_pk,
-                crate::store::HouseholdMemberRole::SuperUser,
+                crate::family::tables::HouseholdMemberRole::SuperUser,
                 None,
                 NOW,
             )
@@ -1976,8 +1980,8 @@ mod tests {
         join(&store, &a);
         join(&store, &b);
         join(&store, &kid);
-        store.member_role_set(&admin.member_pk, crate::store::HouseholdMemberRole::SuperUser, None, NOW).unwrap();
-        store.member_role_set(&founder.member_pk, crate::store::HouseholdMemberRole::Founder, None, NOW).unwrap();
+        store.member_role_set(&admin.member_pk, crate::family::tables::HouseholdMemberRole::SuperUser, None, NOW).unwrap();
+        store.member_role_set(&founder.member_pk, crate::family::tables::HouseholdMemberRole::Founder, None, NOW).unwrap();
         store.parent_link_add(&linked.member_pk, &kid.member_pk).unwrap();
         store.monitoring_set(true, &founder.member_pk, NOW).unwrap();
         let (holder_ks, holder_pk) = make_reader();
@@ -1987,8 +1991,8 @@ mod tests {
         store.household_record_own_reader_pubkey(&holder_node, &holder_pk, NOW).unwrap();
         store.household_record_own_reader_pubkey(&plain_node, &plain_pk, NOW).unwrap();
         let mut caps = std::collections::BTreeMap::new();
-        caps.insert(hex32(&holder_node), crate::store::BoxCapability { key_holder: true, reader_pubkey: None });
-        caps.insert(hex32(&plain_node), crate::store::BoxCapability { key_holder: false, reader_pubkey: None });
+        caps.insert(hex32(&holder_node), crate::household::tables::BoxCapability { key_holder: true, reader_pubkey: None });
+        caps.insert(hex32(&plain_node), crate::household::tables::BoxCapability { key_holder: false, reader_pubkey: None });
         store.household_set_box_capabilities(&caps, &founder.member_pk, NOW).unwrap();
         // Founder write preserved the self-asserted readers.
         assert_eq!(store.household_box_reader_pubkeys().unwrap(), vec![holder_pk]);

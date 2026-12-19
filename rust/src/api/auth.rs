@@ -1,0 +1,534 @@
+//! Who is asking: signed requests, and what a signer must be to go further.
+
+use std::sync::Mutex;
+use std::collections::HashMap;
+use sha2::{Digest, Sha256};
+
+use crate::api::{ApiState, hex_decode, hex_decode_32, hex_encode, now_epoch};
+use crate::enroll::routes::enroll_key_prefix;
+use crate::api::http::{Request, Response};
+use crate::store::{DatasetKind, PUBKEY_SIZE, Store};
+use crate::validation;
+use crate::api::paths::{guest_shared_route, route, Route, withdrawn_readable_route};
+use crate::blobs::routes::blobs_reject;
+
+/// C `REQUEST_TIMESTAMP_WINDOW`: requests older than this many
+/// seconds are rejected as expired.
+pub const REQUEST_TIMESTAMP_WINDOW: u64 = 300;
+
+/// Future clock skew tolerated for request timestamps (C: 60s).
+pub const REQUEST_FUTURE_SKEW: u64 = 60;
+
+/// Counterpart of C `RequestAuthResult` (the `OK` case is
+/// `Ok(pubkey)` in [`validate_request_auth_at`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RequestAuthResult {
+    /// C `REQUEST_AUTH_MISSING_PUBKEY`.
+    MissingPubkey,
+    /// C `REQUEST_AUTH_MISSING_SIGNATURE`.
+    MissingSignature,
+    /// C `REQUEST_AUTH_MISSING_TIMESTAMP`.
+    MissingTimestamp,
+    /// C `REQUEST_AUTH_INVALID_PUBKEY`.
+    InvalidPubkey,
+    /// C `REQUEST_AUTH_INVALID_SIGNATURE`.
+    InvalidSignature,
+    /// C `REQUEST_AUTH_USER_NOT_REGISTERED`.
+    UserNotRegistered,
+    /// C `REQUEST_AUTH_EXPIRED_TIMESTAMP`.
+    ExpiredTimestamp,
+    /// C `REQUEST_AUTH_FUTURE_TIMESTAMP`.
+    FutureTimestamp,
+    /// C `REQUEST_AUTH_ERROR`.
+    Error,
+    /// The same authenticated request was presented again within
+    /// the timestamp window (replay cache).
+    ReplayDetected,
+    /// `X-Nonce` was present but not 32 lowercase hex chars (16 bytes).
+    InvalidNonce,
+    /// `X-Timestamp` was present but not a canonical unsigned decimal.
+    InvalidTimestamp,
+}
+
+impl RequestAuthResult {
+    /// C `request_auth_error_string`.
+    pub fn error_string(self) -> &'static str {
+        match self {
+            RequestAuthResult::MissingPubkey => "Missing X-User-Pubkey header",
+            RequestAuthResult::MissingSignature => "Missing X-Signature header",
+            RequestAuthResult::MissingTimestamp => "Missing X-Timestamp header",
+            RequestAuthResult::InvalidPubkey => "Invalid public key format",
+            RequestAuthResult::InvalidSignature => "Invalid signature",
+            RequestAuthResult::UserNotRegistered => "User not registered",
+            RequestAuthResult::ExpiredTimestamp => "Request timestamp expired",
+            RequestAuthResult::FutureTimestamp => "Request timestamp too far in future",
+            RequestAuthResult::Error => "Authentication error",
+            RequestAuthResult::ReplayDetected => "Replayed request",
+            RequestAuthResult::InvalidNonce => "Invalid nonce format",
+            RequestAuthResult::InvalidTimestamp => "Invalid X-Timestamp header",
+        }
+    }
+}
+
+/// Pre-body-binding TWREQUEST digest (no `SHA256(body)` term).
+/// Used in tests to assert such signatures are rejected.
+pub fn compute_request_digest_legacy(
+    method: &str,
+    uri: &str,
+    query: &str,
+    timestamp: &str,
+    pubkey: &[u8; 32],
+) -> [u8; 32] {
+    let mut hasher = Sha256::new();
+    hasher.update(b"TWREQUEST\0");
+    hasher.update(method.as_bytes());
+    hasher.update(uri.as_bytes());
+    if !query.is_empty() {
+        hasher.update(query.as_bytes());
+    }
+    hasher.update(timestamp.as_bytes());
+    hasher.update(pubkey);
+    hasher.finalize().into()
+}
+
+/// Parse an `X-Nonce` header: exactly 32 lowercase hex chars
+/// (16 raw bytes). Anything else is malformed.
+pub fn parse_nonce(header: &str) -> Option<[u8; 16]> {
+    let bytes = header.as_bytes();
+    if bytes.len() != 32
+        || !bytes
+            .iter()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(b))
+    {
+        return None;
+    }
+    <[u8; 16]>::try_from(hex_decode(header)?.as_slice()).ok()
+}
+
+/// The request signing digest (current clients):
+/// `SHA256("TWREQUEST\0" || method || uri || query? || timestamp || pubkey32 || SHA256(body))`.
+/// `query` is included only when non-empty (C `hm->query.len > 0`).
+/// `timestamp` is the literal `X-Timestamp` header value.
+///
+/// Field concatenation has no length prefixes; distinct path/query splits
+/// can yield the same digest (accepted client-compat risk — do not change
+/// without a versioned migration).
+pub fn compute_request_digest(
+    method: &str,
+    uri: &str,
+    query: &str,
+    timestamp: &str,
+    pubkey: &[u8; 32],
+    body: &[u8],
+) -> [u8; 32] {
+    compute_request_digest_with_nonce(method, uri, query, timestamp, pubkey, None, body)
+}
+
+/// TWREQUEST digest with the optional nonce (spec `/tmp/nonce-spec.md`):
+/// when `nonce` is present, the 16 raw nonce bytes are inserted
+/// after the pubkey and before `SHA256(body)`; when absent the
+/// digest is exactly [`compute_request_digest`].
+pub fn compute_request_digest_with_nonce(
+    method: &str,
+    uri: &str,
+    query: &str,
+    timestamp: &str,
+    pubkey: &[u8; 32],
+    nonce: Option<&[u8; 16]>,
+    body: &[u8],
+) -> [u8; 32] {
+    let mut hasher = Sha256::new();
+    hasher.update(b"TWREQUEST\0");
+    hasher.update(method.as_bytes());
+    hasher.update(uri.as_bytes());
+    if !query.is_empty() {
+        hasher.update(query.as_bytes());
+    }
+    hasher.update(timestamp.as_bytes());
+    hasher.update(pubkey);
+    if let Some(nonce) = nonce {
+        hasher.update(nonce);
+    }
+    let body_hash: [u8; 32] = Sha256::digest(body).into();
+    hasher.update(body_hash);
+    hasher.finalize().into()
+}
+
+/// In-memory replay cache for signed HTTP requests. Without a
+/// nonce, the same `(device_pubkey, timestamp, signature)` seen
+/// twice while the timestamp is still inside
+/// [`REQUEST_TIMESTAMP_WINDOW`] is refused. With a valid nonce,
+/// the replay key is `(device_pubkey, nonce16)` (spec
+/// `/tmp/nonce-spec.md`).
+#[derive(Debug)]
+pub struct RequestReplayCache {
+    /// Key -> request timestamp (for window pruning).
+    inner: Mutex<HashMap<RequestReplayKey, u64>>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+enum RequestReplayKey {
+    Signature {
+        device: [u8; 32],
+        timestamp: u64,
+        signature: [u8; 64],
+    },
+    Nonce {
+        device: [u8; 32],
+        nonce: [u8; 16],
+    },
+}
+
+impl RequestReplayCache {
+    pub fn new() -> Self {
+        RequestReplayCache {
+            inner: Mutex::new(HashMap::new()),
+        }
+    }
+
+    /// Record a successful auth and return `true` when this triple
+    /// was already seen inside the replay window.
+    pub fn note_success(
+        &self,
+        device: &[u8; 32],
+        timestamp: u64,
+        signature: &[u8; 64],
+        now: u64,
+    ) -> bool {
+        self.note_success_with_nonce(device, timestamp, signature, None, now)
+    }
+
+    /// Like [`Self::note_success`], but when `nonce` is present the
+    /// replay key is `(device, nonce)` instead of the signature triple.
+    pub fn note_success_with_nonce(
+        &self,
+        device: &[u8; 32],
+        timestamp: u64,
+        signature: &[u8; 64],
+        nonce: Option<&[u8; 16]>,
+        now: u64,
+    ) -> bool {
+        let key = match nonce {
+            Some(nonce) => RequestReplayKey::Nonce {
+                device: *device,
+                nonce: *nonce,
+            },
+            None => RequestReplayKey::Signature {
+                device: *device,
+                timestamp,
+                signature: *signature,
+            },
+        };
+        let mut guard = self.inner.lock().unwrap();
+        guard.retain(|_, ts| {
+            *ts >= now.saturating_sub(REQUEST_TIMESTAMP_WINDOW)
+                && *ts <= now.saturating_add(REQUEST_FUTURE_SKEW)
+        });
+        if guard.contains_key(&key) {
+            return true;
+        }
+        guard.insert(key, timestamp);
+        false
+    }
+}
+
+/// Parse `X-Timestamp`: the whole header (after trim) must be ASCII
+/// digits that fit in `u64`; anything else is rejected.
+fn parse_timestamp_header(value: &str) -> Result<u64, RequestAuthResult> {
+    let trimmed = value.trim();
+    if trimmed.is_empty() || !trimmed.chars().all(|c| c.is_ascii_digit()) {
+        return Err(RequestAuthResult::InvalidTimestamp);
+    }
+    trimmed
+        .parse::<u64>()
+        .map_err(|_| RequestAuthResult::InvalidTimestamp)
+}
+
+/// Validate a signed request at wall-clock time (C
+/// `validate_request_auth`). On success returns the requester's
+/// 32-byte public key.
+pub fn validate_request_auth(
+    request: &Request,
+    store: &Store,
+    replay: &RequestReplayCache,
+) -> Result<[u8; PUBKEY_SIZE], RequestAuthResult> {
+    validate_request_auth_at(request, store, replay, now_epoch())
+}
+
+/// Whether a hood store is still empty for the pair-decision bootstrap:
+/// no clan config, no member rows (any status), and no family rosters.
+/// While this holds, no principal can be a hood member yet, so pairing
+/// approval resolves its approver through the box-local home carry
+/// instead (see `authorize_pair_decision`). Reads stay on the
+/// membership owners above; a storage failure propagates as `Err`.
+pub(crate) fn hood_pair_bootstrap_open(store: &Store) -> crate::store::Result<bool> {
+    if !store.neighborhood_members_list()?.is_empty() {
+        return Ok(false);
+    }
+    if !store.neighborhood_family_rosters_list()?.is_empty() {
+        return Ok(false);
+    }
+    Ok(store.clan_config_get().is_none())
+}
+
+/// [`validate_request_auth`] as of `now` (deterministic core for
+/// tests; the C function reads `time(NULL)` internally).
+///
+/// Check order matches C: pubkey header, timestamp window,
+/// signature header, Ed25519 verification over
+/// [`compute_request_digest`], then membership of the store's
+/// dataset ([`Store::membership`]).
+pub fn validate_request_auth_at(
+    request: &Request,
+    store: &Store,
+    replay: &RequestReplayCache,
+    now: u64,
+) -> Result<[u8; PUBKEY_SIZE], RequestAuthResult> {
+    // 1. Public key header.
+    let pubkey_hex = match request.header("X-User-Pubkey") {
+        Some(v) if !v.is_empty() => v,
+        _ => return Err(RequestAuthResult::MissingPubkey),
+    };
+    let pubkey: [u8; PUBKEY_SIZE] = match hex_decode_32(pubkey_hex) {
+        Some(k) => k,
+        None => return Err(RequestAuthResult::InvalidPubkey),
+    };
+
+    // 2. Timestamp header and window (300s past, 60s future).
+    let timestamp_str = match request.header("X-Timestamp") {
+        Some(v) if !v.is_empty() => v.to_string(),
+        _ => return Err(RequestAuthResult::MissingTimestamp),
+    };
+    let timestamp = parse_timestamp_header(&timestamp_str)?;
+    if timestamp > now.saturating_add(REQUEST_FUTURE_SKEW) {
+        return Err(RequestAuthResult::FutureTimestamp);
+    }
+    if timestamp < now.saturating_sub(REQUEST_TIMESTAMP_WINDOW) {
+        return Err(RequestAuthResult::ExpiredTimestamp);
+    }
+
+    // 3. Signature header.
+    let signature_hex = match request.header("X-Signature") {
+        Some(v) if !v.is_empty() => v,
+        _ => return Err(RequestAuthResult::MissingSignature),
+    };
+    let signature = match hex_decode(signature_hex) {
+        Some(s) if s.len() == 64 => s,
+        _ => return Err(RequestAuthResult::InvalidSignature),
+    };
+    let signature: [u8; 64] = signature.try_into().unwrap();
+
+    // 3b. Optional nonce: present but malformed is an auth failure.
+    let nonce: Option<[u8; 16]> = match request.header("X-Nonce") {
+        Some(v) => match parse_nonce(v) {
+            Some(n) => Some(n),
+            None => return Err(RequestAuthResult::InvalidNonce),
+        },
+        None => None,
+    };
+
+    // 4+5. Digest and Ed25519 verification (body-bound).
+    let digest = compute_request_digest_with_nonce(
+        &request.method,
+        &request.path,
+        &request.query,
+        &timestamp_str,
+        &pubkey,
+        nonce.as_ref(),
+        &request.body,
+    );
+    if !validation::verify_signature(&signature, &digest, &pubkey) {
+        return Err(RequestAuthResult::InvalidSignature);
+    }
+
+    // 6. Membership must hold before a replay slot is recorded
+    // (unregistered keys cannot grow the cache). Replay state
+    // remains process-local — a restart clears it while timestamps
+    // may still be inside the window. Founding bootstrap:
+    // `NeighborhoodFound` and `NeighborhoodAccept` are exempt
+    // from this step only — the hood dataset is empty on a fresh
+    // box, and both handlers carry their own signed authorization,
+    // so no caller could ever be a member first. Signature/digest/
+    // replay checks above stay intact for them; every other route
+    // stays member-gated. Pairing bootstrap (same shape): on a
+    // neighborhood dataset whose store is still empty
+    // (`hood_pair_bootstrap_open`), `SyncPairApprove` and
+    // `SyncPairDeny` are exempt too —
+    // replication cannot create the membership a pair approver would
+    // need before the pairing that admits replication exists. The
+    // handler then carries its own authorization (the box-local home
+    // founder through the hood-homes carry); signature/digest/replay
+    // checks above stay intact, and the exemption closes as soon as
+    // the hood store holds a clan, member row, or roster. A
+    // withdrawn household founder keeps step 6 for the two
+    // neighborhood-record reads only (`withdrawn_readable_route`:
+    // clan/members GET, via `hood_withdrawn_household_founder`),
+    // so the flagged record stays readable locally while every
+    // other route refuses as for a non-member. On a hood
+    // dataset there are no hood users (William, Dec 14, 2026).
+    // Who is a member is the dataset's membership owner's answer
+    // (`Store::membership`).
+    let pair_bootstrap_route = if store.dataset_kind() == DatasetKind::Neighborhood
+        && matches!(route(&request.path), Route::SyncPairApprove | Route::SyncPairDeny)
+    {
+        match hood_pair_bootstrap_open(store) {
+            Ok(v) => v,
+            Err(e) => {
+                eprintln!("request_auth: pair-bootstrap read failed for {}: {e}", hex_encode(&pubkey));
+                return Err(RequestAuthResult::Error);
+            }
+        }
+    } else {
+        false
+    };
+    let bootstrap_route = pair_bootstrap_route
+        || matches!(
+            route(&request.path),
+            Route::NeighborhoodFound | Route::NeighborhoodAccept
+        );
+    // Storage failure is its own outcome (CS-4 taxonomy): never
+    // collapsed to `UserNotRegistered`.
+    let membership = store.membership();
+    let member_ok = bootstrap_route
+        || (|| -> crate::store::Result<bool> {
+            let r = route(&request.path);
+            Ok(membership.is_member(&pubkey)?
+                || (withdrawn_readable_route(&r, &request.method)
+                    && membership.is_withdrawn_founder(&pubkey)?)
+                || (guest_shared_route(&r, &request.method)
+                    && membership.is_active_guest(&pubkey, now)?))
+        })()
+        .map_err(|e| {
+            eprintln!(
+                "request_auth: membership read failed for {}: {e}",
+                hex_encode(&pubkey)
+            );
+            RequestAuthResult::Error
+        })?;
+    if !member_ok {
+        return Err(RequestAuthResult::UserNotRegistered);
+    }
+
+    if replay.note_success_with_nonce(&pubkey, timestamp, &signature, nonce.as_ref(), now) {
+        eprintln!(
+            "request_auth: rejected replayed TWREQUEST from {}",
+            hex_encode(&pubkey)
+        );
+        return Err(RequestAuthResult::ReplayDetected);
+    }
+
+    Ok(pubkey)
+}
+
+/// Run request auth against the shared store; on failure the
+/// 401 response the C handlers send (`{"error":"<reason>"}`).
+pub(crate) fn authenticate(
+    state: &ApiState,
+    request: &Request,
+) -> Result<[u8; PUBKEY_SIZE], Response> {
+    let store = crate::mutex_hold::lock_store_site(&state.store, crate::mutex_hold::SITE_AUTH);
+    validate_request_auth_at(
+        request,
+        &store,
+        &state.request_replay_cache,
+        now_epoch(),
+    )
+    .map_err(|e| {
+        if matches!(e, RequestAuthResult::Error) {
+            Response::json_error(500, "Store error")
+        } else {
+            Response::json_error(401, e.error_string())
+        }
+    })
+}
+
+/// Authenticate + require enrollment (a registered member
+/// with a device on record), the gate for blob transfer and
+/// household config reads.
+pub(crate) fn authenticate_enrolled(
+    state: &ApiState,
+    request: &Request,
+    context: &str,
+) -> Result<[u8; PUBKEY_SIZE], Response> {
+    let requester = authenticate(state, request)?;
+    // An active guest on a hood dataset has no hood enrollment
+    // (their devices live at home); the visit record is their
+    // session, so the enrolled check does not apply to them.
+    let enrolled = {
+        let store =
+            crate::mutex_hold::lock_store_site(&state.store, crate::mutex_hold::SITE_AUTH);
+        let membership = store.membership();
+        let now = now_epoch();
+        membership
+            .is_active_guest(&requester, now)
+            .and_then(|guest| Ok(guest || membership.is_enrolled(&requester, now)?))
+            .map_err(|_| Response::json_error(500, "Store error"))?
+    };
+    if !enrolled {
+        blobs_reject(
+            context,
+            &format!("{} is registered but not enrolled", enroll_key_prefix(&requester)),
+        );
+        return Err(Response::json_error(403, "Not enrolled"));
+    }
+    Ok(requester)
+}
+
+/// Whether the request carries normal signed-auth headers.
+/// When they are present (even invalid), header auth decides
+/// and any `stream_token` parameter is ignored; the token
+/// path is only for players that cannot sign at all.
+pub(crate) fn has_auth_headers(request: &Request) -> bool {
+    request
+        .header("X-User-Pubkey")
+        .is_some_and(|v| !v.is_empty())
+}
+
+/// The people a family rule is about. A storage failure is a 500,
+/// never a refusal.
+pub(crate) fn load_person(
+    store: &Store,
+    key: &[u8; PUBKEY_SIZE],
+) -> Result<crate::policy::family::Person, Response> {
+    crate::policy::family::Person::load(store, key).map_err(|e| {
+        eprintln!("api policy: store error reading standing: {e}");
+        Response::json_error(500, "Store error")
+    })
+}
+
+/// Turn a rule's "no" into the response, with a log line.
+pub(crate) fn enforce(context: &str, actor: &[u8; PUBKEY_SIZE], verdict: crate::policy::Verdict) -> Result<(), Response> {
+    verdict.map_err(|refusal| {
+        eprintln!(
+            "api policy: refused {context} by {}: {} ({})",
+            enroll_key_prefix(actor),
+            refusal.message,
+            refusal.code
+        );
+        Response::refused(&refusal)
+    })
+}
+
+pub(crate) fn handle_login(state: &ApiState, request: &Request) -> Response {
+    let requester = match authenticate(state, request) {
+        Ok(k) => k,
+        Err(r) => return r,
+    };
+    // C re-checks registration after auth (auth already enforces it).
+    {
+        let store = crate::store::lock_store(&state.store);
+        let member = store.membership().is_member(&requester);
+        match member {
+            Ok(true) => {}
+            Ok(false) => return Response::json_error(403, "User not registered"),
+            Err(_) => return Response::json_error(500, "Store error"),
+        }
+    }
+    Response::json(
+        200,
+        format!(
+            "{{\"status\":\"success\",\"pubkey\":\"{}\"}}",
+            hex_encode(&requester)
+        ),
+    )
+}

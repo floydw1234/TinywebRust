@@ -1,29 +1,41 @@
 pub mod api;
+pub mod backupkeys;
 pub mod blobs;
+pub mod boxpairing;
 pub mod calls;
+pub mod chores;
 pub mod content;
+pub mod devices;
 pub mod discovery;
 pub mod encryption;
+pub mod enroll;
 pub mod events;
+pub mod family;
+pub mod frontdoor;
+pub mod games;
 pub mod gossip;
+pub mod groupcalls;
+pub mod groups;
 pub mod hood_homes;
+pub mod household;
 pub mod identity;
+pub mod intercom;
 pub mod keystore;
+pub mod lobby;
 pub mod locations;
 pub mod membership;
+pub mod messages;
 pub mod missed;
+pub mod monitoring;
 pub mod mutex_hold;
-pub mod games;
-pub mod groupcalls;
-pub mod lobby;
-pub mod intercom;
-pub mod chores;
+pub mod neighborhood;
 pub mod photocomments;
 pub mod photoposts;
 pub mod policy;
 pub mod proto;
 pub mod push;
 pub mod reactions;
+pub mod remoteinvites;
 pub mod rsvp;
 pub mod scanner;
 pub mod sessions;
@@ -35,8 +47,9 @@ pub mod tls_ureq;
 pub mod turn;
 pub mod tv;
 pub mod validation;
+pub mod visibility;
+pub mod visits;
 pub mod watch;
-
 // TinyWeb (Rust port) — node library.
 //
 // Startup wiring mirroring the C node's `src/main.c`: argument
@@ -818,7 +831,7 @@ fn founder_pubkey_hex(store: &Store) -> Option<String> {
     match store.roster_users_list() {
         Ok(rows) => rows
             .iter()
-            .find(|r| r.role == crate::store::HouseholdMemberRole::Founder)
+            .find(|r| r.role == crate::family::tables::HouseholdMemberRole::Founder)
             .map(|r| hex_encode(&r.pubkey)),
         Err(_) => None,
     }

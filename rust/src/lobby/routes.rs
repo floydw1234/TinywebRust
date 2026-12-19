@@ -2,7 +2,8 @@
 
 use serde_json::json;
 
-use crate::api::{ApiState, authenticate_enrolled, Request, Response};
+use crate::api::{ApiState, Request, Response};
+use crate::api::auth::authenticate_enrolled;
 use crate::store::now_epoch;
 use crate::hex_encode;
 

@@ -3,7 +3,8 @@
 use serde_json::json;
 
 use crate::reactions::tables::ReactionRecord;
-use crate::api::{ApiState, authenticate_enrolled, Request, Response};
+use crate::api::{ApiState, Request, Response};
+use crate::api::auth::authenticate_enrolled;
 use crate::hex_encode;
 
 fn reactions_reject(context: &str, reason: &str) {

@@ -2,7 +2,9 @@
 
 use serde_json::json;
 
-use crate::api::{ApiState, authenticate_enrolled, enroll_key_prefix, json_body, Request, Response};
+use crate::api::{ApiState, json_body, Request, Response};
+use crate::enroll::routes::enroll_key_prefix;
+use crate::api::auth::authenticate_enrolled;
 use crate::store::{now_epoch, PUBKEY_SIZE};
 use crate::sync::hex_decode_32;
 use crate::hex_encode;

@@ -2,7 +2,9 @@
 
 use serde_json::json;
 
-use crate::api::{ApiState, authenticate_enrolled, load_person, Request, Response};
+use crate::api::{ApiState, Request, Response};
+use crate::api::auth::load_person;
+use crate::api::auth::authenticate_enrolled;
 use crate::hex_encode;
 
 fn chores_reject(context: &str, reason: &str) {

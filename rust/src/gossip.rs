@@ -1196,7 +1196,7 @@ impl IngestPipeline {
         self.check_whitelisted(&header.sender_pubkey)?;
 
         // 3. Deduplication.
-        let digest = store::message_store_compute_digest(message);
+        let digest = crate::messages::tables::message_store_compute_digest(message);
         let expires_at = validation::message_validation_get_expiration(message);
         {
             let mut store = crate::store::lock_store(&self.store);

@@ -2,7 +2,9 @@
 
 use super::{Refusal, Verdict};
 use crate::membership::MemberKey;
-use crate::store::{HouseholdMemberRole, MembershipKind, Result, Store};
+use crate::store::{Result, Store};
+use crate::family::tables::MembershipKind;
+use crate::family::tables::HouseholdMemberRole;
 
 /// Every role but founder, which is never given.
 const ASSIGNABLE: [HouseholdMemberRole; 3] = [

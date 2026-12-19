@@ -605,7 +605,7 @@ mod tests {
         store
             .member_role_set(
                 &parent_pk,
-                crate::store::HouseholdMemberRole::SuperUser,
+                crate::family::tables::HouseholdMemberRole::SuperUser,
                 None,
                 1_700_000_000,
             )

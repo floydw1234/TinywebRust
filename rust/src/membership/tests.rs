@@ -1,5 +1,7 @@
 use super::*;
-use crate::store::{Error, NeighborhoodFamilyRoster, NeighborhoodGuestVisit};
+use crate::store::{Error};
+use crate::visits::tables::NeighborhoodGuestVisit;
+use crate::neighborhood::tables::NeighborhoodFamilyRoster;
 use ed25519_dalek::{Signer as _, SigningKey};
 
 const NOW: u64 = 1_000;

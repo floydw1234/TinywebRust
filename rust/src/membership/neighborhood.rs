@@ -2,7 +2,8 @@
 //! Reads no `users` row and no device row.
 
 use super::{MemberKey, Membership};
-use crate::store::{HouseholdMemberRole, Result, Store};
+use crate::store::{Result, Store};
+use crate::family::tables::HouseholdMemberRole;
 
 pub struct NeighborhoodMembership<'a> {
     store: &'a Store,

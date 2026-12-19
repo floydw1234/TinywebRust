@@ -1,7 +1,8 @@
 //! Family membership: the family's `users`, roles and devices.
 
 use super::{MemberKey, Membership};
-use crate::store::{HouseholdMemberRole, Result, Store};
+use crate::store::{Result, Store};
+use crate::family::tables::HouseholdMemberRole;
 
 pub struct FamilyMembership<'a> {
     store: &'a Store,

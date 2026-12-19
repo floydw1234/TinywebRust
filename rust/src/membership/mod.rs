@@ -16,7 +16,8 @@ mod neighborhood;
 pub use family::FamilyMembership;
 pub use neighborhood::NeighborhoodMembership;
 
-use crate::store::{DatasetKind, HouseholdMemberRole, Result, Store, PUBKEY_SIZE};
+use crate::store::{DatasetKind, Result, Store, PUBKEY_SIZE};
+use crate::family::tables::HouseholdMemberRole;
 
 pub type MemberKey = [u8; PUBKEY_SIZE];
 

@@ -1,0 +1,893 @@
+//! `/neighborhood/invite` and `/frontdoor/*`.
+
+use serde_json::json;
+
+use crate::sync::{hex_decode, hex_decode_32};
+use crate::enroll::routes::{enroll_kind_byte, enroll_role_byte, is_valid_invite_id};
+use crate::api::{ApiState, json_body, json_hex_32};
+use crate::api::http::{Request, Response};
+use crate::store::{now_epoch, PUBKEY_SIZE};
+use crate::api::auth::{authenticate_enrolled, enforce, load_person};
+use crate::api::datasets::DatasetRouter;
+use crate::neighborhood::routes::founding_reject;
+use crate::hex_encode;
+use crate::remoteinvites::routes::{REMOTE_INVITE_MAX_FAILED_ATTEMPTS, REMOTE_INVITE_TTL_SECONDS};
+
+fn founding_invite_json(invite: &crate::frontdoor::tables::FoundingInvite) -> serde_json::Value {
+    json!({
+        "invite_id": invite.invite_id,
+        "direction": invite.direction,
+        "neighborhood_name": invite.neighborhood_name,
+        "neighborhood_dataset": invite.neighborhood_dataset,
+        "neighborhood_founder_pubkey": hex_encode(&invite.neighborhood_founder_pubkey),
+        "neighborhood_household_id": invite.neighborhood_household_id,
+        "founding_box_url": invite.founding_box_url,
+        "founding_tls_cert_sha256": invite.founding_tls_cert_sha256,
+        "invited_household_founder_pubkey": invite.invited_household_founder_pubkey.map(|k| hex_encode(&k)),
+        "invited_household_name": invite.invited_household_name,
+        "member_families": serde_json::from_str::<serde_json::Value>(&invite.member_families_json).unwrap_or(json!([])),
+        "target_box_url": invite.target_box_url,
+        "transport": invite.transport,
+        "status": invite.status,
+        "sealed_payload": invite.sealed_payload,
+        "failed_attempts": invite.failed_attempts,
+        "failed_attempts_max": REMOTE_INVITE_MAX_FAILED_ATTEMPTS,
+        "signature": hex_encode(&invite.signature),
+        "created_at": invite.created_at,
+        "expires_at": invite.expires_at,
+        "resolved_at": invite.resolved_at,
+    })
+}
+
+/// Verify a founding invite's issuer signature, reusing the
+/// remote-intro digest (`sponsor` = neighborhood founder,
+/// role byte `user`, kind byte `resident`, `household_id` =
+/// founding household id).
+fn verify_founding_invite(invite: &crate::frontdoor::tables::FoundingInvite) -> bool {
+    let Some(invite_bytes) = hex_decode(&invite.invite_id)
+        .and_then(|b| <[u8; 16]>::try_from(b.as_slice()).ok())
+    else {
+        return false;
+    };
+    crate::identity::verify_remote_invite(
+        &invite.neighborhood_founder_pubkey,
+        &invite_bytes,
+        enroll_role_byte(crate::family::tables::HouseholdMemberRole::User),
+        &invite.neighborhood_founder_pubkey,
+        enroll_kind_byte(crate::family::tables::MembershipKind::Resident),
+        &invite.neighborhood_household_id,
+        invite.expires_at,
+        &invite.verifier_hash,
+        &invite.signature,
+    )
+    .is_ok()
+}
+
+/// Parse the shared founding-invitation payload carried by
+/// issue/deliver/redeem bodies into an invite template
+/// (direction/status filled by the caller).
+fn parse_founding_payload(
+    body: &serde_json::Value,
+) -> Option<crate::frontdoor::tables::FoundingInvite> {
+    let invite_id = body
+        .get("invite_id")
+        .and_then(|v| v.as_str())
+        .filter(|s| is_valid_invite_id(s))?
+        .to_string();
+    let neighborhood_founder = json_hex_32(body, "neighborhood_founder_pubkey")?;
+    let verifier_hash = body
+        .get("verifier_hash")
+        .and_then(|v| v.as_str())
+        .and_then(hex_decode)
+        .and_then(|b| <[u8; 32]>::try_from(b.as_slice()).ok())?;
+    let signature = body
+        .get("signature")
+        .and_then(|v| v.as_str())
+        .and_then(hex_decode)
+        .filter(|b| b.len() == 64)?;
+    let member_families_json = match body.get("member_families") {
+        Some(v) if v.is_array() => v.to_string(),
+        _ => "[]".to_string(),
+    };
+    Some(crate::frontdoor::tables::FoundingInvite {
+        invite_id,
+        direction: String::new(),
+        neighborhood_name: body
+            .get("neighborhood_name")
+            .and_then(|v| v.as_str())
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())?,
+        neighborhood_dataset: body
+            .get("neighborhood_dataset")
+            .and_then(|v| v.as_str())
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())?,
+        neighborhood_founder_pubkey: neighborhood_founder,
+        neighborhood_household_id: body
+            .get("neighborhood_household_id")
+            .and_then(|v| v.as_str())
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())?,
+        founding_box_url: body
+            .get("founding_box_url")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .trim()
+            .trim_end_matches('/')
+            .to_string(),
+        founding_tls_cert_sha256: body
+            .get("founding_tls_cert_sha256")
+            .and_then(|v| v.as_str())
+            .map(|s| s.to_string()),
+        invited_household_founder_pubkey: match body.get("invited_household_founder_pubkey") {
+            None | Some(serde_json::Value::Null) => None,
+            Some(_) => Some(json_hex_32(body, "invited_household_founder_pubkey")?),
+        },
+        invited_household_name: body
+            .get("invited_household_name")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .trim()
+            .to_string(),
+        member_families_json,
+        target_box_url: body
+            .get("target_box_url")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .trim()
+            .trim_end_matches('/')
+            .to_string(),
+        transport: body
+            .get("transport")
+            .and_then(|v| v.as_str())
+            .unwrap_or("words")
+            .to_string(),
+        status: "pending".to_string(),
+        verifier_hash,
+        sealed_payload: body
+            .get("sealed_payload")
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.is_empty() && s.len() <= 8192)?
+            .to_string(),
+        failed_attempts: 0,
+        signature,
+        created_at: 0,
+        expires_at: body.get("expires_at").and_then(|v| v.as_u64())?,
+        resolved_at: None,
+    })
+}
+
+fn founding_agent(pin: Option<&str>) -> ureq::Agent {
+    let builder = ureq::AgentBuilder::new().timeout(std::time::Duration::from_secs(10));
+    match pin.filter(|p| crate::tls::is_tls_pin_hex(p)) {
+        Some(p) => builder
+            .tls_config(crate::tls_ureq::pinned_client_config(&p.to_ascii_lowercase()))
+            .build(),
+        None => builder
+            .tls_config(crate::tls_ureq::observed_client_config(std::sync::Arc::new(
+                std::sync::Mutex::new(None),
+            )))
+            .build(),
+    }
+}
+
+fn founding_post_json(
+    url: &str,
+    body: &serde_json::Value,
+    pin: Option<&str>,
+) -> std::result::Result<(u16, serde_json::Value), String> {
+    let agent = founding_agent(pin);
+    match agent.post(url).send_json(body.clone()) {
+        Ok(resp) => {
+            let status = resp.status();
+            Ok((status, resp.into_json().unwrap_or(serde_json::Value::Null)))
+        }
+        Err(ureq::Error::Status(code, resp)) => {
+            Ok((code, resp.into_json().unwrap_or(serde_json::Value::Null)))
+        }
+        Err(e) => Err(format!("{e}")),
+    }
+}
+
+/// Validate that `base_url` resolves to a tinyweb box (`GET
+/// /node/info` service + `GET /datasets`); returns the primary
+/// founder pubkey hex (when founded) and the observed TLS pin.
+fn founding_validate_box(
+    base_url: &str,
+) -> std::result::Result<(Option<String>, Option<String>), String> {
+    let observed = std::sync::Arc::new(std::sync::Mutex::new(None));
+    let agent = ureq::AgentBuilder::new()
+        .timeout(std::time::Duration::from_secs(10))
+        .tls_config(crate::tls_ureq::observed_client_config(std::sync::Arc::clone(&observed)))
+        .build();
+    let base = base_url.trim().trim_end_matches('/');
+    let info: serde_json::Value = agent
+        .get(&format!("{base}/node/info"))
+        .call()
+        .map_err(|e| format!("target /node/info: {e}"))?
+        .into_json()
+        .map_err(|e| format!("target /node/info bad JSON: {e}"))?;
+    if info.get("service").and_then(|v| v.as_str()) != Some("tinyweb") {
+        return Err("target /node/info is not a tinyweb box".to_string());
+    }
+    let datasets: serde_json::Value = agent
+        .get(&format!("{base}/datasets"))
+        .call()
+        .map_err(|e| format!("target /datasets: {e}"))?
+        .into_json()
+        .map_err(|e| format!("target /datasets bad JSON: {e}"))?;
+    let founder = datasets
+        .as_array()
+        .and_then(|rows| rows.first())
+        .and_then(|row| row.get("founder_pubkey"))
+        .and_then(|v| v.as_str())
+        .map(|s| s.to_string());
+    let pin = observed.lock().ok().and_then(|slot| slot.clone());
+    Ok((founder, pin))
+}
+
+fn frontdoor_refuse_neighborhood(state: &ApiState) -> Option<Response> {
+    if state.is_neighborhood {
+        return Some(Response::json_error(404, "Not Found in the neighborhood"));
+    }
+    None
+}
+
+/// The Front Door, both ways: only the family's founder speaks for it
+/// in a neighborhood. Whether an invited family is let in is decided
+/// on the neighborhood itself (`/neighborhood/admit`).
+fn require_family_representative(
+    state: &ApiState,
+    request: &Request,
+    context: &str,
+) -> std::result::Result<[u8; PUBKEY_SIZE], Response> {
+    let requester = authenticate_enrolled(state, request, context)?;
+    let person = load_person(&crate::store::lock_store(&state.store), &requester)?;
+    enforce(context, &requester, crate::policy::family::represent_in_neighborhoods(&person))?;
+    Ok(requester)
+}
+
+/// `POST /neighborhood/invite` — the neighborhood founder
+/// (Front Door, primary dataset) issues a family invitation,
+/// reusing the remote-intro machinery (single-use, 24h,
+/// sealed, word-key verifier, founder signature over
+/// `identity::remote_invite_digest`). Body: `invite_id`,
+/// `neighborhood_name`, `neighborhood_dataset`,
+/// `neighborhood_household_id`, `founding_box_url`,
+/// `target_box_url` (optional), `invited_household_founder_pubkey`
+/// (optional; learned from the target box when omitted),
+/// `invited_household_name`, `member_families`,
+/// `expires_at`, `verifier_hash`, `sealed_payload`,
+/// `signature`. With a target URL the box validates it
+/// resolves to a tinyweb box and delivers box-to-box into
+/// that box's founder inbox (`transport: "direct"`); without
+/// one (or when delivery fails) the link + 3 words remain
+/// the transport (`transport: "words"`).
+///
+/// Only the founder of the neighborhood the invite names may send it,
+/// by that neighborhood's own record on this box.
+pub(crate) fn handle_neighborhood_invite(
+    state: &ApiState,
+    request: &Request,
+    on_box: Option<&DatasetRouter>,
+) -> Response {
+    if let Some(r) = frontdoor_refuse_neighborhood(state) {
+        return r;
+    }
+    let requester = match require_family_representative(state, request, "neighborhood invite") {
+        Ok(k) => k,
+        Err(r) => return r,
+    };
+    let Some(body) = json_body(request) else {
+        founding_reject("invite body is not valid JSON");
+        return Response::json_error(400, "Invalid JSON body");
+    };
+    if let Some(claimed) = body.get("neighborhood_founder_pubkey") {
+        if json_hex_32(&body, "neighborhood_founder_pubkey") != Some(requester) {
+            founding_reject("invite neighborhood founder is not the requester");
+            return Response::json_error(403, "Only the neighborhood founder may issue a founding invite");
+        }
+        let _ = claimed;
+    }
+    let Some(mut invite) = parse_founding_payload(&body) else {
+        founding_reject("invite payload malformed");
+        return Response::json_error(400, "Missing or invalid invite fields");
+    };
+    let founder = match on_box.map(|b| b.neighborhood_founder(&invite.neighborhood_dataset)) {
+        Some(Ok(founder)) => founder,
+        None => None,
+        Some(Err(e)) => {
+            founding_reject(&format!("invite: store error reading the neighborhood's founder: {e}"));
+            return Response::json_error(500, "Store error");
+        }
+    };
+    let verdict = crate::policy::neighborhood::invite_family(&requester, founder.as_ref());
+    if let Err(r) = enforce("neighborhood invite", &requester, verdict) {
+        return r;
+    }
+    invite.neighborhood_founder_pubkey = requester;
+    // A neighborhood is identified by its founder's household.
+    if invite.neighborhood_household_id != hex_encode(&requester) {
+        founding_reject("invite names another neighborhood's household id");
+        return Response::json_error(400, "neighborhood_household_id is not this neighborhood's");
+    }
+    let now = now_epoch();
+    if invite.expires_at <= now || invite.expires_at > now + REMOTE_INVITE_TTL_SECONDS + 60 {
+        founding_reject("invite expires_at outside the 24 hour lifetime");
+        return Response::json_error(400, "Invite expiry must be within 24 hours");
+    }
+    if !verify_founding_invite(&invite) {
+        founding_reject("invite signature rejected");
+        return Response::json_error(401, "Invalid invite signature");
+    }
+    // Box-URL addressing: validate the target resolves to a
+    // tinyweb box and learn the invited founder when unknown.
+    let mut target_pin: Option<String> = None;
+    if !invite.target_box_url.is_empty() {
+        match founding_validate_box(&invite.target_box_url) {
+            Ok((founder_hex, pin)) => {
+                target_pin = pin;
+                if invite.invited_household_founder_pubkey.is_none() {
+                    invite.invited_household_founder_pubkey =
+                        founder_hex.and_then(|h| hex_decode_32(&h));
+                }
+            }
+            Err(e) => {
+                founding_reject(&format!("invite target validation failed: {e}"));
+                return Response::json_error(400, "target_box_url does not resolve to a tinyweb box");
+            }
+        }
+    }
+    invite.direction = "outgoing".to_string();
+    invite.status = "pending".to_string();
+    invite.transport = "words".to_string();
+    invite.created_at = now;
+    invite.founding_tls_cert_sha256 = state.tls_cert_sha256.clone();
+    {
+        let store = crate::store::lock_store(&state.store);
+        if store.founding_invite_get(&invite.invite_id).ok().flatten().is_some() {
+            founding_reject("invite invite_id already exists");
+            return Response::json_error(409, "Invite already exists");
+        }
+        if store.founding_invite_create(&invite).is_err() {
+            return Response::json_error(500, "Store error");
+        }
+    }
+    // Direct box-to-box delivery into the target founder inbox.
+    let mut delivered = false;
+    if !invite.target_box_url.is_empty() {
+        let mut payload = founding_invite_json(&invite);
+        payload["verifier_hash"] = json!(hex_encode(&invite.verifier_hash));
+        payload["transport"] = json!("direct");
+        let url = format!("{}/frontdoor/inbox/deliver", invite.target_box_url);
+        match founding_post_json(&url, &payload, target_pin.as_deref()) {
+            Ok((200, _)) => {
+                delivered = true;
+                let store = crate::store::lock_store(&state.store);
+                let _ = store.founding_invite_mark_delivered(&invite.invite_id);
+                invite.transport = "direct".to_string();
+                invite.status = "delivered".to_string();
+            }
+            Ok((code, resp)) => {
+                founding_reject(&format!("invite direct delivery refused {code}: {resp}"));
+            }
+            Err(e) => {
+                founding_reject(&format!("invite direct delivery failed: {e}"));
+            }
+        }
+    }
+    let mut out = founding_invite_json(&invite);
+    out["delivered"] = json!(delivered);
+    Response::json(200, out.to_string())
+}
+
+/// `POST /frontdoor/inbox/deliver` — box-to-box delivery of a
+/// founding invitation into this box's founder inbox.
+/// Unauthenticated: the payload is self-verifying (issuer
+/// signature over the remote-intro digest). Body is the full
+/// invitation payload (see `parse_founding_payload`).
+pub(crate) fn handle_frontdoor_deliver(state: &ApiState, request: &Request) -> Response {
+    if let Some(r) = frontdoor_refuse_neighborhood(state) {
+        return r;
+    }
+    let Some(body) = json_body(request) else {
+        founding_reject("deliver body is not valid JSON");
+        return Response::json_error(400, "Invalid JSON body");
+    };
+    let Some(mut invite) = parse_founding_payload(&body) else {
+        founding_reject("deliver payload malformed");
+        return Response::json_error(400, "Missing or invalid invite fields");
+    };
+    let now = now_epoch();
+    if invite.expires_at <= now {
+        founding_reject("deliver of an expired invite");
+        return Response::json_error(400, "Invite expired");
+    }
+    if !verify_founding_invite(&invite) {
+        founding_reject("deliver signature rejected");
+        return Response::json_error(401, "Invalid invite signature");
+    }
+    invite.direction = "incoming".to_string();
+    invite.status = "delivered".to_string();
+    if invite.transport != "direct" {
+        invite.transport = "direct".to_string();
+    }
+    invite.created_at = now;
+    let store = crate::store::lock_store(&state.store);
+    match store.founding_invite_get(&invite.invite_id) {
+        Ok(Some(existing)) => {
+            if existing.direction == "incoming"
+                && (existing.status == "pending" || existing.status == "delivered")
+            {
+                return Response::json(200, founding_invite_json(&existing).to_string());
+            }
+            founding_reject("deliver over a resolved invite");
+            Response::json_error(409, "Invite already resolved")
+        }
+        Ok(None) => match store.founding_invite_create(&invite) {
+            Ok(()) => Response::json(200, founding_invite_json(&invite).to_string()),
+            Err(_) => Response::json_error(500, "Store error"),
+        },
+        Err(_) => Response::json_error(500, "Store error"),
+    }
+}
+
+/// `POST /frontdoor/inbox/redeem` — the link + 3 words
+/// fallback: redeeming delivers the invitation INTO this
+/// box's founder inbox. Body is the invitation payload plus
+/// `word_key` (64 hex, from `identity::remote_invite_word_key`).
+/// Wrong words count toward burning after
+/// `REMOTE_INVITE_MAX_FAILED_ATTEMPTS`, as in remote-intro.
+pub(crate) fn handle_frontdoor_redeem(state: &ApiState, request: &Request) -> Response {
+    if let Some(r) = frontdoor_refuse_neighborhood(state) {
+        return r;
+    }
+    let Some(body) = json_body(request) else {
+        founding_reject("redeem body is not valid JSON");
+        return Response::json_error(400, "Invalid JSON body");
+    };
+    let Some(mut invite) = parse_founding_payload(&body) else {
+        founding_reject("redeem payload malformed");
+        return Response::json_error(400, "Missing or invalid invite fields");
+    };
+    let Some(word_key) = body
+        .get("word_key")
+        .and_then(|v| v.as_str())
+        .and_then(hex_decode)
+        .and_then(|b| <[u8; 32]>::try_from(b.as_slice()).ok())
+    else {
+        founding_reject("redeem missing word_key");
+        return Response::json_error(400, "Missing or invalid word_key");
+    };
+    if !verify_founding_invite(&invite) {
+        founding_reject("redeem signature rejected");
+        return Response::json_error(401, "Invalid invite signature");
+    }
+    let now = now_epoch();
+    if invite.expires_at <= now {
+        founding_reject("redeem of an expired invite");
+        return Response::json_error(400, "Invite expired");
+    }
+    let store = crate::store::lock_store(&state.store);
+    let existing = store.founding_invite_get(&invite.invite_id).ok().flatten();
+    if let Some(row) = &existing {
+        if row.direction != "incoming" {
+            founding_reject("redeem of a non-incoming invite");
+            return Response::json_error(400, "Invite is not redeemable here");
+        }
+        match row.status.as_str() {
+            "burned" => {
+                founding_reject("redeem of a burned invite");
+                return Response::json_error(400, "Invite burned after too many failed attempts; ask the founder to reissue");
+            }
+            "accepted" | "declined" | "expired" | "cancelled" => {
+                founding_reject("redeem of a resolved invite");
+                return Response::json_error(400, "Invite already resolved");
+            }
+            _ => {}
+        }
+        if row.verifier_hash != invite.verifier_hash {
+            founding_reject("redeem verifier does not match the delivered invite");
+            return Response::json_error(400, "Invite payload does not match the delivered invite");
+        }
+        invite = row.clone();
+    }
+    if crate::identity::remote_invite_verifier_hash(&word_key) != invite.verifier_hash {
+        if existing.is_none() {
+            // First sight of this invite on this box: keep only
+            // the husk needed to count (and burn) attempts.
+            invite.direction = "incoming".to_string();
+            invite.status = "pending".to_string();
+            invite.transport = "words".to_string();
+            invite.created_at = now;
+            if store.founding_invite_create(&invite).is_err() {
+                return Response::json_error(500, "Store error");
+            }
+        }
+        return match store.founding_invite_record_failed_attempt(&invite.invite_id, REMOTE_INVITE_MAX_FAILED_ATTEMPTS) {
+            Ok((_count, true)) => {
+                founding_reject("redeem wrong words: invite burned");
+                Response::json_error(401, "Wrong invite words. This invite has been burned after 5 failed attempts; ask the founder to reissue.")
+            }
+            Ok((count, false)) => {
+                founding_reject(&format!("redeem wrong words (attempt {count})"));
+                Response::json_error(401, &format!("Wrong invite words (failed attempt {count} of {REMOTE_INVITE_MAX_FAILED_ATTEMPTS})."))
+            }
+            Err(_) => Response::json_error(500, "Internal error"),
+        };
+    }
+    if existing.is_none() {
+        invite.direction = "incoming".to_string();
+        invite.status = "pending".to_string();
+        invite.transport = "words".to_string();
+        invite.created_at = now;
+        if store.founding_invite_create(&invite).is_err() {
+            return Response::json_error(500, "Store error");
+        }
+    } else if let Some(row) = store.founding_invite_get(&invite.invite_id).ok().flatten() {
+        invite = row;
+    }
+    let mut out = founding_invite_json(&invite);
+    out["in_inbox"] = json!(true);
+    Response::json(200, out.to_string())
+}
+
+/// `GET /frontdoor/inbox` — the Front Door requests inbox:
+/// incoming invitations and the state of invitations this
+/// founder has sent. Founders only.
+pub(crate) fn handle_frontdoor_inbox(state: &ApiState, request: &Request) -> Response {
+    if let Some(r) = frontdoor_refuse_neighborhood(state) {
+        return r;
+    }
+    if let Err(r) = require_family_representative(state, request, "frontdoor inbox") {
+        return r;
+    }
+    let now = now_epoch();
+    let store = crate::store::lock_store(&state.store);
+    let rows = match store.founding_invites_list() {
+        Ok(rows) => rows,
+        Err(_) => return Response::json_error(500, "Store error"),
+    };
+    let mut incoming = Vec::new();
+    let mut outgoing = Vec::new();
+    for row in &rows {
+        let mut row = row.clone();
+        if (row.status == "pending" || row.status == "delivered") && now >= row.expires_at {
+            let _ = store.founding_invite_set_status(&row.invite_id, "expired", Some(now));
+            row.status = "expired".to_string();
+            row.resolved_at = Some(now);
+        }
+        if row.direction == "incoming" {
+            incoming.push(founding_invite_json(&row));
+        } else {
+            outgoing.push(founding_invite_json(&row));
+        }
+    }
+    Response::json(
+        200,
+        json!({ "incoming": incoming, "outgoing": outgoing }).to_string(),
+    )
+}
+
+/// `POST /frontdoor/inbox/accept` — the invited household's
+/// founder buys in from the inbox. Body: `invite_id`,
+/// `accepted_at`, `accept_signature` (household founder over
+/// `identity::neighborhood_accept_digest`). The box forwards
+/// the acceptance to the founding box's hood
+/// (`POST /d/<dataset>/neighborhood/accept`, the P2/P3
+/// precedent) and marks the invite accepted only when the
+/// founding box records it.
+pub(crate) fn handle_frontdoor_accept(state: &ApiState, request: &Request) -> Response {
+    if let Some(r) = frontdoor_refuse_neighborhood(state) {
+        return r;
+    }
+    let requester = match require_family_representative(state, request, "frontdoor accept") {
+        Ok(k) => k,
+        Err(r) => return r,
+    };
+    let Some(body) = json_body(request) else {
+        founding_reject("accept body is not valid JSON");
+        return Response::json_error(400, "Invalid JSON body");
+    };
+    let Some(invite_id) = body
+        .get("invite_id")
+        .and_then(|v| v.as_str())
+        .filter(|s| is_valid_invite_id(s))
+    else {
+        founding_reject("accept missing invite_id");
+        return Response::json_error(400, "Missing or invalid invite_id");
+    };
+    let invite_id = invite_id.to_string();
+    let Some(accepted_at) = body.get("accepted_at").and_then(|v| v.as_u64()) else {
+        founding_reject("accept missing accepted_at");
+        return Response::json_error(400, "Missing or invalid accepted_at");
+    };
+    let Some(accept_signature) = body
+        .get("accept_signature")
+        .and_then(|v| v.as_str())
+        .and_then(hex_decode)
+        .filter(|b| b.len() == 64)
+    else {
+        founding_reject("accept missing accept_signature");
+        return Response::json_error(400, "Missing or invalid accept_signature");
+    };
+    let invite = {
+        let store = crate::store::lock_store(&state.store);
+        match store.founding_invite_get(&invite_id) {
+            Ok(Some(row)) if row.direction == "incoming" => row,
+            Ok(_) => {
+                founding_reject("accept of an unknown or non-incoming invite");
+                return Response::json_error(404, "No incoming invite with that id");
+            }
+            Err(_) => return Response::json_error(500, "Store error"),
+        }
+    };
+    if invite.status != "pending" && invite.status != "delivered" {
+        founding_reject("accept of a resolved invite");
+        return Response::json_error(409, "Invite is not pending");
+    }
+    if now_epoch() >= invite.expires_at {
+        founding_reject("accept of an expired invite");
+        return Response::json_error(400, "Invite expired");
+    }
+    if let Some(invited) = invite.invited_household_founder_pubkey {
+        if invited != requester {
+            founding_reject("accept by a founder the invite does not name");
+            return Response::json_error(403, "This invitation names a different household");
+        }
+    }
+    if invite.invited_household_name.is_empty() {
+        founding_reject("accept of an invite that names no household");
+        return Response::json_error(400, "Invite does not name this household");
+    }
+    if crate::identity::verify_neighborhood_accept(
+        &invite.neighborhood_founder_pubkey,
+        &requester,
+        &invite.invited_household_name,
+        accepted_at,
+        &accept_signature,
+    )
+    .is_err()
+    {
+        founding_reject("accept signature rejected");
+        return Response::json_error(401, "Invalid accept signature");
+    }
+    if invite.founding_box_url.is_empty() {
+        founding_reject("accept without a founding box URL");
+        return Response::json_error(502, "Founding box unreachable (no founding_box_url); submit the accept signature to the founding box directly");
+    }
+    let mut accept_body = json!({
+        "neighborhood_founder_pubkey": hex_encode(&invite.neighborhood_founder_pubkey),
+        "household_founder_pubkey": hex_encode(&requester),
+        "household_name": invite.invited_household_name,
+        "accepted_at": accepted_at,
+        "accept_signature": hex_encode(&accept_signature),
+    });
+    // Forward a founder-signed family roster when the client
+    // supplied one, so the founding hood records the family's
+    // HOME (its member roster), not a hood user.
+    if let Some(roster) = body.get("family_roster") {
+        accept_body["family_roster"] = roster.clone();
+    }
+    let url = format!(
+        "{}/d/{}/neighborhood/accept",
+        invite.founding_box_url, invite.neighborhood_dataset
+    );
+    let member = match founding_post_json(&url, &accept_body, invite.founding_tls_cert_sha256.as_deref()) {
+        Ok((200, member)) => member,
+        Ok((code, resp)) => {
+            founding_reject(&format!("accept forwarding refused {code}: {resp}"));
+            return Response::json_error(502, "Founding box refused the acceptance");
+        }
+        Err(e) => {
+            founding_reject(&format!("accept forwarding failed: {e}"));
+            return Response::json_error(502, "Founding box unreachable; try again when it is reachable");
+        }
+    };
+    {
+        let store = crate::store::lock_store(&state.store);
+        let _ = store.founding_invite_set_status(&invite_id, "accepted", Some(accepted_at));
+    }
+    Response::json(
+        200,
+        json!({ "status": "accepted", "invite_id": invite_id, "member": member }).to_string(),
+    )
+}
+
+/// `POST /frontdoor/inbox/decline` — the invited household's
+/// founder declines from the inbox: the invite is burned
+/// locally and the founding box is told to delete the pending
+/// admission and mark its outgoing invite declined (both
+/// best-effort and logged; the local decline always stands).
+/// Body: `invite_id`, `declined_at`, `signature` (household
+/// founder over `identity::neighborhood_decline_digest`).
+pub(crate) fn handle_frontdoor_decline(state: &ApiState, request: &Request) -> Response {
+    if let Some(r) = frontdoor_refuse_neighborhood(state) {
+        return r;
+    }
+    let requester = match require_family_representative(state, request, "frontdoor decline") {
+        Ok(k) => k,
+        Err(r) => return r,
+    };
+    let Some(body) = json_body(request) else {
+        founding_reject("decline body is not valid JSON");
+        return Response::json_error(400, "Invalid JSON body");
+    };
+    let Some(invite_id) = body
+        .get("invite_id")
+        .and_then(|v| v.as_str())
+        .filter(|s| is_valid_invite_id(s))
+    else {
+        founding_reject("decline missing invite_id");
+        return Response::json_error(400, "Missing or invalid invite_id");
+    };
+    let invite_id = invite_id.to_string();
+    let Some(declined_at) = body.get("declined_at").and_then(|v| v.as_u64()) else {
+        founding_reject("decline missing declined_at");
+        return Response::json_error(400, "Missing or invalid declined_at");
+    };
+    let Some(signature) = body
+        .get("signature")
+        .and_then(|v| v.as_str())
+        .and_then(hex_decode)
+        .filter(|b| b.len() == 64)
+    else {
+        founding_reject("decline missing signature");
+        return Response::json_error(400, "Missing or invalid signature");
+    };
+    let invite = {
+        let store = crate::store::lock_store(&state.store);
+        match store.founding_invite_get(&invite_id) {
+            Ok(Some(row)) if row.direction == "incoming" => row,
+            Ok(_) => {
+                founding_reject("decline of an unknown or non-incoming invite");
+                return Response::json_error(404, "No incoming invite with that id");
+            }
+            Err(_) => return Response::json_error(500, "Store error"),
+        }
+    };
+    if invite.status != "pending" && invite.status != "delivered" {
+        founding_reject("decline of a resolved invite");
+        return Response::json_error(409, "Invite is not pending");
+    }
+    if crate::identity::verify_neighborhood_decline(
+        &invite.neighborhood_founder_pubkey,
+        &requester,
+        &invite_id,
+        declined_at,
+        &signature,
+    )
+    .is_err()
+    {
+        founding_reject("decline signature rejected");
+        return Response::json_error(401, "Invalid decline signature");
+    }
+    {
+        let store = crate::store::lock_store(&state.store);
+        let _ = store.founding_invite_set_status(&invite_id, "declined", Some(declined_at));
+    }
+    // Best-effort founding-box cleanup (hood pending admission
+    // + the founder's outgoing sent-state).
+    let mut hood_cleaned: Option<bool> = None;
+    let mut inbox_marked: Option<bool> = None;
+    if !invite.founding_box_url.is_empty() {
+        let hood_body = json!({
+            "invite_id": invite_id,
+            "neighborhood_founder_pubkey": hex_encode(&invite.neighborhood_founder_pubkey),
+            "household_founder_pubkey": hex_encode(&requester),
+            "declined_at": declined_at,
+            "signature": hex_encode(&signature),
+        });
+        let hood_url = format!(
+            "{}/d/{}/neighborhood/decline",
+            invite.founding_box_url, invite.neighborhood_dataset
+        );
+        match founding_post_json(&hood_url, &hood_body, invite.founding_tls_cert_sha256.as_deref()) {
+            Ok((200, resp)) => {
+                hood_cleaned = resp.get("cleaned").and_then(|v| v.as_bool());
+            }
+            Ok((code, resp)) => {
+                founding_reject(&format!("decline hood cleanup refused {code}: {resp}"));
+            }
+            Err(e) => {
+                founding_reject(&format!("decline hood cleanup failed: {e}"));
+            }
+        }
+        let inbox_url = format!("{}/frontdoor/inbox/declined", invite.founding_box_url);
+        match founding_post_json(&inbox_url, &hood_body, invite.founding_tls_cert_sha256.as_deref()) {
+            Ok((200, _)) => inbox_marked = Some(true),
+            Ok((code, resp)) => {
+                founding_reject(&format!("decline inbox marking refused {code}: {resp}"));
+                inbox_marked = Some(false);
+            }
+            Err(e) => {
+                founding_reject(&format!("decline inbox marking failed: {e}"));
+                inbox_marked = Some(false);
+            }
+        }
+    }
+    Response::json(
+        200,
+        json!({
+            "status": "declined",
+            "invite_id": invite_id,
+            "cleanup": { "hood_pending_deleted": hood_cleaned, "founder_inbox_marked": inbox_marked },
+        })
+        .to_string(),
+    )
+}
+
+/// `POST /frontdoor/inbox/declined` — the founding box learns
+/// (signature-verified) that an invited founder declined, and
+/// marks its outgoing invite declined. Body: `invite_id`,
+/// `neighborhood_founder_pubkey`, `household_founder_pubkey`,
+/// `declined_at`, `signature`.
+pub(crate) fn handle_frontdoor_declined(state: &ApiState, request: &Request) -> Response {
+    if let Some(r) = frontdoor_refuse_neighborhood(state) {
+        return r;
+    }
+    let Some(body) = json_body(request) else {
+        founding_reject("declined body is not valid JSON");
+        return Response::json_error(400, "Invalid JSON body");
+    };
+    let Some(invite_id) = body
+        .get("invite_id")
+        .and_then(|v| v.as_str())
+        .filter(|s| is_valid_invite_id(s))
+    else {
+        founding_reject("declined missing invite_id");
+        return Response::json_error(400, "Missing or invalid invite_id");
+    };
+    let invite_id = invite_id.to_string();
+    let Some(neighborhood_founder) = json_hex_32(&body, "neighborhood_founder_pubkey") else {
+        founding_reject("declined missing neighborhood_founder_pubkey");
+        return Response::json_error(400, "Missing or invalid neighborhood_founder_pubkey");
+    };
+    let Some(household_founder) = json_hex_32(&body, "household_founder_pubkey") else {
+        founding_reject("declined missing household_founder_pubkey");
+        return Response::json_error(400, "Missing or invalid household_founder_pubkey");
+    };
+    let Some(declined_at) = body.get("declined_at").and_then(|v| v.as_u64()) else {
+        founding_reject("declined missing declined_at");
+        return Response::json_error(400, "Missing or invalid declined_at");
+    };
+    let Some(signature) = body
+        .get("signature")
+        .and_then(|v| v.as_str())
+        .and_then(hex_decode)
+        .filter(|b| b.len() == 64)
+    else {
+        founding_reject("declined missing signature");
+        return Response::json_error(400, "Missing or invalid signature");
+    };
+    let store = crate::store::lock_store(&state.store);
+    let row = match store.founding_invite_get(&invite_id) {
+        Ok(Some(row)) if row.direction == "outgoing" => row,
+        Ok(_) => {
+            founding_reject("declined for an unknown or non-outgoing invite");
+            return Response::json_error(404, "No outgoing invite with that id");
+        }
+        Err(_) => return Response::json_error(500, "Store error"),
+    };
+    if row.neighborhood_founder_pubkey != neighborhood_founder {
+        founding_reject("declined neighborhood founder mismatch");
+        return Response::json_error(400, "neighborhood_founder_pubkey does not match the invite");
+    }
+    if let Some(invited) = row.invited_household_founder_pubkey {
+        if invited != household_founder {
+            founding_reject("declined household founder mismatch");
+            return Response::json_error(400, "household_founder_pubkey does not match the invite");
+        }
+    }
+    if crate::identity::verify_neighborhood_decline(&neighborhood_founder, &household_founder, &invite_id, declined_at, &signature).is_err() {
+        founding_reject("declined signature rejected");
+        return Response::json_error(401, "Invalid decline signature");
+    }
+    match store.founding_invite_set_status(&invite_id, "declined", Some(declined_at)) {
+        Ok(_) => Response::json(
+            200,
+            json!({ "status": "declined", "invite_id": invite_id }).to_string(),
+        ),
+        Err(_) => Response::json_error(500, "Store error"),
+    }
+}

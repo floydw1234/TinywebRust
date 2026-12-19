@@ -4,8 +4,12 @@
 //! as types move into `crate::content`.
 
 use super::*;
-use crate::proto::{CalendarEvent, GameChat, GameRecord};
-use crate::store::HouseholdMemberRole;
+use crate::proto::{CalendarEvent, Envelope, GameChat, GameRecord};
+use crate::family::tables::HouseholdMemberRole;
+use crate::content::routes::{
+    guest_shared_read_content_type, guest_shared_submit_content_type, house_only_content_type,
+    is_broadcast_content_type,
+};
 
 fn types_where(gate: impl Fn(u32) -> bool) -> Vec<u32> {
     (0..=400).filter(|ct| gate(*ct)).collect()
@@ -983,7 +987,7 @@ fn key_shares_for_the_box_itself() {
         answer(&armed, &founder, &for_box(&armed, &founder, &[0x55; 16])),
         refused(403, "Group key share rejected: session owner is not a kid (role user)")
     );
-    let level = crate::store::VisibilityLevel::RecipientsAndTimes;
+    let level = crate::visibility::tables::VisibilityLevel::RecipientsAndTimes;
     armed
         .store
         .lock()

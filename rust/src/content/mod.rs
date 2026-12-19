@@ -9,6 +9,8 @@
 //! To add a type, write its [`ContentKind`] beside its records and list
 //! it in [`KINDS`].
 
+pub(crate) mod routes;
+
 use std::fmt;
 use std::path::Path;
 

@@ -86,9 +86,11 @@ fn key_arg<'a>(field: &'a [u8], name: &str) -> Result<&'a [u8; PUBKEY_SIZE]> {
     <&[u8; PUBKEY_SIZE]>::try_from(field)
         .map_err(|_| malformed(&format!("{name} is not {PUBKEY_SIZE} bytes")))
 }
+
 fn sign_digest_with(signing: &SigningKey, digest: &[u8; 32]) -> Vec<u8> {
     signing.sign(digest).to_bytes().to_vec()
 }
+
 fn verify_digest_signature(
     pubkey: &[u8; PUBKEY_SIZE],
     digest: &[u8; 32],
@@ -102,10 +104,12 @@ fn verify_digest_signature(
         .verify(digest, &Signature::from_bytes(signature))
         .map_err(|_| Error::BadSignature)
 }
+
 fn put_lp(h: &mut Sha256, bytes: &[u8]) {
     h.update((bytes.len() as u32).to_le_bytes());
     h.update(bytes);
 }
+
 fn put_str(h: &mut Sha256, s: &str) { put_lp(h, s.as_bytes()); }
 
 /// The signing digest of a [`GroupCallNote`]:
