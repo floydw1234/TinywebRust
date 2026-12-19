@@ -4,7 +4,7 @@
 //! as types move into `crate::content`.
 
 use super::*;
-use crate::proto::{GameChat, GameRecord};
+use crate::proto::{CalendarEvent, GameChat, GameRecord};
 use crate::store::HouseholdMemberRole;
 
 fn types_where(gate: impl Fn(u32) -> bool) -> Vec<u32> {

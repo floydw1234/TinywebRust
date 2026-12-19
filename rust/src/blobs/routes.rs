@@ -1,0 +1,261 @@
+//! `/blobs/:id`.
+
+use serde_json::json;
+use sha2::{Digest, Sha256};
+
+use crate::api::{ApiState, authenticate_enrolled, has_auth_headers, Request, Response};
+use crate::sync::hex_decode_32;
+use crate::hex_encode;
+use crate::watch::routes::stream_token_member;
+use crate::store::now_epoch;
+
+pub(crate) fn blobs_reject(context: &str, reason: &str) {
+    eprintln!("api blobs: rejected {context}: {reason}");
+}
+
+fn parse_blob_id(context: &str, blob_id_hex: &str) -> Result<[u8; 32], Response> {
+    match hex_decode_32(blob_id_hex) {
+        Some(id) => Ok(id),
+        None => {
+            blobs_reject(context, &format!("invalid blob id {blob_id_hex}"));
+            Err(Response::json_error(400, "Invalid blob id"))
+        }
+    }
+}
+
+/// `PUT /blobs/:id` — upload one blob's ciphertext. The id
+/// is the SHA-256 of the ciphertext: the node recomputes it,
+/// checks the length against the signed announcement, and
+/// refuses (logged) a hash mismatch, a size mismatch, an
+/// oversize body, an unknown/tombstoned announcement, or a
+/// collision with different existing bytes. Re-uploading
+/// identical bytes is idempotent. The node never inspects
+/// the bytes beyond hashing them.
+pub(crate) fn handle_blob_put(state: &ApiState, request: &Request, blob_id_hex: &str) -> Response {
+    let _requester = match authenticate_enrolled(state, request, "put") {
+        Ok(k) => k,
+        Err(r) => return r,
+    };
+    let blob_id = match parse_blob_id("put", blob_id_hex) {
+        Ok(id) => id,
+        Err(r) => return r,
+    };
+    // Oversize: the declared length (when sent) and the
+    // received length are both checked against the 2 GiB cap.
+    if let Some(declared) = request
+        .header("Content-Length")
+        .and_then(|v| v.parse::<u64>().ok())
+    {
+        if let Err(e) = crate::blobs::check_blob_len(declared, crate::blobs::MAX_BLOB_BYTES) {
+            blobs_reject("put", &format!("blob {}: {e}", blob_id_hex));
+            return Response::json_error(413, "Blob too large");
+        }
+    }
+    if let Err(e) =
+        crate::blobs::check_blob_len(request.body.len() as u64, crate::blobs::MAX_BLOB_BYTES)
+    {
+        blobs_reject("put", &format!("blob {}: {e}", blob_id_hex));
+        return Response::json_error(413, "Blob too large");
+    }
+    let announced = {
+        let store = crate::store::lock_store(&state.store);
+        // A gossip-arrived tombstone is swept lazily here too.
+        let _ = crate::blobs::sweep_tombstoned_blobs(&store, &state.blob_dir);
+        match store.blob_get(&blob_id) {
+            Ok(row) => row,
+            Err(_) => return Response::json_error(500, "Store error"),
+        }
+    };
+    let Some(announced) = announced else {
+        blobs_reject("put", &format!("blob {blob_id_hex} has no announcement"));
+        return Response::json_error(404, "Blob not announced");
+    };
+    if announced.deleted {
+        blobs_reject("put", &format!("blob {blob_id_hex} is tombstoned"));
+        return Response::json_error(404, "Blob not found");
+    }
+    if request.body.len() as u64 != announced.size {
+        blobs_reject(
+            "put",
+            &format!(
+                "blob {blob_id_hex} size mismatch: announced {} bytes, received {}",
+                announced.size,
+                request.body.len()
+            ),
+        );
+        return Response::json_error(400, "Blob size does not match announcement");
+    }
+    let digest: [u8; 32] = Sha256::digest(&request.body).into();
+    if digest != blob_id {
+        blobs_reject(
+            "put",
+            &format!(
+                "blob {blob_id_hex} hash mismatch: received bytes hash to {}",
+                hex_encode(&digest)
+            ),
+        );
+        return Response::json_error(400, "Blob hash does not match id");
+    }
+    match crate::blobs::blob_store_bytes(&state.blob_dir, &blob_id, &request.body) {
+        Ok(()) => Response::json(
+            200,
+            json!({
+                "status": "stored",
+                "blob_id": blob_id_hex.to_ascii_lowercase(),
+                "size": announced.size,
+            })
+            .to_string(),
+        ),
+        Err(e) if matches!(e, crate::blobs::Error::Malformed(_)) => {
+            blobs_reject("put", &format!("blob {blob_id_hex}: {e}"));
+            Response::json_error(409, "Blob id collides with different existing bytes")
+        }
+        Err(e) => {
+            blobs_reject("put", &format!("blob {blob_id_hex}: {e}"));
+            Response::json_error(500, "Blob storage failed")
+        }
+    }
+}
+
+/// `GET /blobs/:id` — download one blob's ciphertext.
+/// Enrolled members only; an unknown (or tombstoned, or
+/// announced-but-never-uploaded) id is a 404. Possession of
+/// a key wrap is the decryption gate, exactly as with
+/// messages: the node cannot tell whether the caller can
+/// decrypt, and does not try.
+pub(crate) fn handle_blob_get(state: &ApiState, request: &Request, blob_id_hex: &str) -> Response {
+    // Playback token: only when no signed-auth headers are
+    // present, `?stream_token=` authenticates as the issuing
+    // member for this blob only. Any token failure is 401.
+    // A token never authorizes any other endpoint or blob.
+    let (_requester, blob_id) = if !has_auth_headers(request)
+        && request.query_var("stream_token").is_some()
+    {
+        let blob_id = match parse_blob_id("get", blob_id_hex) {
+            Ok(id) => id,
+            Err(_) => return Response::json_error(401, "Invalid stream token"),
+        };
+        match stream_token_member(state, request, &blob_id, now_epoch()) {
+            Ok(Some(k)) => (k, blob_id),
+            Ok(None) => return Response::json_error(401, "Invalid stream token"),
+            Err(_) => return Response::json_error(500, "Store error"),
+        }
+    } else {
+        let requester = match authenticate_enrolled(state, request, "get") {
+            Ok(k) => k,
+            Err(r) => return r,
+        };
+        let blob_id = match parse_blob_id("get", blob_id_hex) {
+            Ok(id) => id,
+            Err(r) => return r,
+        };
+        (requester, blob_id)
+    };
+    let announced = {
+        let store = crate::store::lock_store(&state.store);
+        let _ = crate::blobs::sweep_tombstoned_blobs(&store, &state.blob_dir);
+        match store.blob_get(&blob_id) {
+            Ok(row) => row,
+            Err(_) => return Response::json_error(500, "Store error"),
+        }
+    };
+    let announced_size = match announced {
+        Some(row) if !row.deleted => row.size,
+        Some(_) => {
+            blobs_reject("get", &format!("blob {blob_id_hex} is tombstoned"));
+            return Response::json_error(404, "Blob not found");
+        }
+        None => {
+            blobs_reject("get", &format!("unknown blob {blob_id_hex}"));
+            return Response::json_error(404, "Blob not found");
+        }
+    };
+    // Library media gets its declared format's Content-Type;
+    // everything else stays application/octet-stream.
+    let content_type = {
+        let store = crate::store::lock_store(&state.store);
+        match store.watch_item_by_blob(&blob_id) {
+            Ok(Some(item)) if item.media_blob_id == blob_id => {
+                crate::watch::format_content_type(&item.format).to_string()
+            }
+            _ => "application/octet-stream".to_string(),
+        }
+    };
+    match crate::blobs::blob_read_bytes_capped(&state.blob_dir, &blob_id, announced_size) {
+        Ok(Some(bytes)) => blob_bytes_response(bytes, &content_type, request.header("Range")),
+        Ok(None) => {
+            blobs_reject(
+                "get",
+                &format!("blob {blob_id_hex} is announced but its bytes are not held"),
+            );
+            Response::json_error(404, "Blob not found")
+        }
+        Err(e) => {
+            blobs_reject("get", &format!("blob {blob_id_hex}: {e}"));
+            Response::json_error(500, "Blob storage failed")
+        }
+    }
+}
+
+/// Parsed single-range outcome against a body length.
+#[derive(Debug, PartialEq, Eq)]
+enum RangeOutcome {
+    /// No/invalid Range header: serve the full body (RFC 9110
+    /// allows ignoring an invalid range).
+    Full,
+    Partial(u64, u64),
+    Unsatisfiable,
+}
+
+fn parse_range(header: Option<&str>, len: u64) -> RangeOutcome {
+    let Some(header) = header else { return RangeOutcome::Full };
+    let Some(spec) = header.trim().strip_prefix("bytes=") else { return RangeOutcome::Full };
+    if spec.contains(',') { return RangeOutcome::Full; }
+    let Some((start_s, end_s)) = spec.split_once('-') else { return RangeOutcome::Full };
+    if start_s.is_empty() {
+        // Suffix form: last N bytes.
+        let Ok(n) = end_s.parse::<u64>() else { return RangeOutcome::Full };
+        if n == 0 || len == 0 { return RangeOutcome::Unsatisfiable; }
+        if n >= len { return RangeOutcome::Partial(0, len - 1); }
+        return RangeOutcome::Partial(len - n, len - 1);
+    }
+    let Ok(start) = start_s.parse::<u64>() else { return RangeOutcome::Full };
+    if start >= len { return RangeOutcome::Unsatisfiable; }
+    if end_s.is_empty() { return RangeOutcome::Partial(start, len - 1); }
+    let Ok(end) = end_s.parse::<u64>() else { return RangeOutcome::Full };
+    if end < start { return RangeOutcome::Full; }
+    RangeOutcome::Partial(start, end.min(len - 1))
+}
+
+pub(crate) fn blob_bytes_response(bytes: Vec<u8>, content_type: &str, range: Option<&str>) -> Response {
+    let len = bytes.len() as u64;
+    match parse_range(range, len) {
+        RangeOutcome::Partial(s, e) => Response {
+            status: 206,
+            content_type: Some(content_type.to_string()),
+            body: bytes[s as usize..=e as usize].to_vec(),
+            extra_headers: vec![
+                ("Accept-Ranges".to_string(), "bytes".to_string()),
+                ("Content-Range".to_string(), format!("bytes {s}-{e}/{len}")),
+            ],
+            suppress_body: false,
+        },
+        RangeOutcome::Unsatisfiable => Response {
+            status: 416,
+            content_type: None,
+            body: Vec::new(),
+            extra_headers: vec![
+                ("Accept-Ranges".to_string(), "bytes".to_string()),
+                ("Content-Range".to_string(), format!("bytes */{len}")),
+            ],
+            suppress_body: false,
+        },
+        RangeOutcome::Full => Response {
+            status: 200,
+            content_type: Some(content_type.to_string()),
+            body: bytes,
+            extra_headers: vec![("Accept-Ranges".to_string(), "bytes".to_string())],
+            suppress_body: false,
+        },
+    }
+}

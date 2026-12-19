@@ -16,11 +16,15 @@
 //! affects the signal submit's response. Tokens and the wake
 //! secret are never logged in full (8-char token prefix only).
 
+pub(crate) mod routes;
+pub(crate) mod tables;
+
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use crate::api::hex_encode;
-use crate::store::{PushTokenRecord, Store, PUBKEY_SIZE};
+use crate::store::{Store, PUBKEY_SIZE};
+use crate::push::tables::PushTokenRecord;
 
 /// Default hosted control-plane wake endpoint.
 pub const DEFAULT_WAKE_URL: &str = "https://tinyweb.win/v1/wake";

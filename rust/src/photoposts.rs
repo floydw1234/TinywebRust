@@ -9,6 +9,9 @@
 //! with a later `created_at` replaces the held caption
 //! via the `photo_posts` projection.
 
+pub(crate) mod routes;
+pub(crate) mod tables;
+
 use std::fmt;
 
 use ed25519_dalek::{Signature, Signer, SigningKey, Verifier, VerifyingKey};

@@ -858,7 +858,7 @@ pub fn ensure_keys_dir() -> std::io::Result<()> {
     Ok(())
 }
 
-fn now_epoch() -> u64 {
+pub(crate) fn now_epoch() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs())

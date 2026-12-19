@@ -2,7 +2,7 @@ mod content_kinds;
 mod game_routes;
 
 use super::*;
-use crate::proto::{BlobAnnouncement, MemberLocation, MessageReaction};
+use crate::proto::{BlobAnnouncement, CalendarEvent, MemberLocation, MessageReaction};
 use ed25519_dalek::{Signer, SigningKey};
 use std::net::TcpStream;
 
@@ -8494,6 +8494,7 @@ fn setup_status_reports_fresh_before_and_not_fresh_after() {
 
 use crate::keystore::MemberKeystore;
 use crate::proto::GroupMessage;
+use crate::watch::routes::{STREAM_TOKEN_BYTES, STREAM_TOKEN_TTL_SECONDS};
 
 /// A group-capable test member: a `MemberKeystore` (member
 /// key + one "phone" device key) enrolled in the state's

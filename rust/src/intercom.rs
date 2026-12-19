@@ -7,6 +7,9 @@
 //! — every box converges on the same announcement stream via
 //! the `house_announcements` projection.
 
+pub(crate) mod routes;
+pub(crate) mod tables;
+
 use std::fmt;
 
 use ed25519_dalek::{Signer, SigningKey};

@@ -1,5 +1,7 @@
 use super::*;
 
+use crate::proto::CalendarEvent;
+
 fn test_store() -> Store {
     let store = Store::open_in_memory().expect("open in-memory");
     store.init_schema().expect("init schema");

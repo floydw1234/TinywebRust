@@ -22,6 +22,9 @@
 //! - [`CouchChat`] (171): a short live chat line during a
 //!   viewing (Twitch-style). Append-only, kept.
 
+pub(crate) mod routes;
+pub(crate) mod tables;
+
 use std::fmt;
 
 use ed25519_dalek::{Signature, Signer, SigningKey, Verifier, VerifyingKey};
@@ -32,7 +35,8 @@ use crate::content::{ContentKind, ReadTable, Rejection, Rules, Sound};
 use crate::policy::family::{self, Person, Remote};
 use crate::keystore::{self, MemberKeystore};
 use crate::proto::{CouchChat, CouchSeat, Envelope, EnvelopeHeader, TvState};
-use crate::store::{Store, TvStateRecord, PUBKEY_SIZE};
+use crate::store::{Store, PUBKEY_SIZE};
+use crate::tv::tables::TvStateRecord;
 use crate::validation;
 
 /// `CONTENT_TV_STATE` (`envelope.proto`). Next free after

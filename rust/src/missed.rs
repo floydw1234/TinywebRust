@@ -15,6 +15,9 @@
 //! rule: every missed call is a distinct note, read back by
 //! the callee newest first (`GET /missed-notes`).
 
+pub(crate) mod routes;
+pub(crate) mod tables;
+
 use std::fmt;
 
 use ed25519_dalek::{Signature, Signer, SigningKey, Verifier, VerifyingKey};

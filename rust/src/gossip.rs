@@ -173,7 +173,7 @@ impl From<MessageValidationError> for Error {
 /// Gossip result alias.
 pub type Result<T> = std::result::Result<T, Error>;
 
-fn now_epoch() -> u64 {
+pub(crate) fn now_epoch() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs())

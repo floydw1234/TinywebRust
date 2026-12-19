@@ -13,6 +13,9 @@
 //! format and serves bytes without inspecting media formats.
 //! V1: every enrolled member sees the whole library.
 
+pub(crate) mod routes;
+pub(crate) mod tables;
+
 use std::fmt;
 
 use ed25519_dalek::{Signature, Signer, SigningKey, Verifier, VerifyingKey};

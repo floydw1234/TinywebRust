@@ -34,6 +34,9 @@
 //! device of that member. Every rejection is logged with its
 //! reason, here and at the API layer — nothing fails silently.
 
+pub(crate) mod routes;
+pub(crate) mod tables;
+
 use std::fmt;
 
 use ed25519_dalek::{Signature, Signer, SigningKey, Verifier, VerifyingKey};
