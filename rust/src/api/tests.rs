@@ -5,13 +5,15 @@ mod watch_routes;
 
 use super::*;
 use crate::proto::{
-    BlobAnnouncement, CalendarEvent, ClientRequest, Envelope, MemberLocation, MessageList,
-    MessageReaction,
+    BlobAnnouncement, CalendarEvent, ClientRequest, DeviceCertificate, Envelope, MemberLocation,
+    Message, MessageList, MessageReaction,
 };
 use ed25519_dalek::{Signer, SigningKey};
 use std::net::{TcpListener, TcpStream};
 use std::collections::HashMap;
 use std::io::Write;
+use prost::Message as _;
+use sha2::{Digest, Sha256};
 
 // --- accept loop: a failed accept never stops the server ---
 
@@ -1891,7 +1893,7 @@ fn seed_hood_family(
         .neighborhood_member_accept(household_founder, now, &[])
         .unwrap();
     store
-        .neighborhood_family_roster_set(&crate::store::NeighborhoodFamilyRoster {
+        .neighborhood_family_roster_set(&crate::neighborhood::tables::NeighborhoodFamilyRoster {
             household_founder_pubkey: *household_founder,
             member_pubkeys: members.to_vec(),
             updated_at: now,
@@ -2258,7 +2260,7 @@ fn guest_visit_lifecycle_shared_only_and_revoke() {
     assert_eq!(admitted["status"], "active");
     let admitted_at = admitted["admitted_at"].as_u64().unwrap();
     let expires_at = admitted["expires_at"].as_u64().expect("admission always carries the day expiry");
-    assert_eq!(expires_at, crate::store::guest_visit_day_expiry(admitted_at), "expiry is the day boundary");
+    assert_eq!(expires_at, crate::visits::tables::guest_visit_day_expiry(admitted_at), "expiry is the day boundary");
     assert!(expires_at > admitted_at && expires_at <= admitted_at + 25 * 60 * 60);
     let (s, revoked) = guest_host_close(hood, &sc.host_parent, "/neighborhood/visit/revoke", &visit_id);
     assert_eq!(s, 200, "super-user revoke: {revoked}");
@@ -2400,7 +2402,7 @@ fn guest_visit_deny_leave_expiry_and_membership_close() {
     let (s, admitted) = guest_admit(hood, &sc.host_founder, &sc.visitor_founder, &visit_id, Some(now_epoch() + 7 * 24 * 60 * 60));
     assert_eq!(s, 200, "admit far-future: {admitted}");
     let admitted_at = admitted["admitted_at"].as_u64().unwrap();
-    assert_eq!(admitted["expires_at"].as_u64().unwrap(), crate::store::guest_visit_day_expiry(admitted_at), "expiry capped at ~02:00 local");
+    assert_eq!(admitted["expires_at"].as_u64().unwrap(), crate::visits::tables::guest_visit_day_expiry(admitted_at), "expiry capped at ~02:00 local");
     let (s, _) = guest_host_close(hood, &sc.host_founder, "/neighborhood/visit/revoke", &visit_id);
     assert_eq!(s, 200, "revoke the capped visit so the next knock is fresh");
 
@@ -2582,7 +2584,7 @@ fn visit_flags_match_what_the_box_allows() {
                 store.user_register_with_role(&home_parent.member_pk, "HomeParent", crate::family::tables::HouseholdMemberRole::SuperUser).unwrap();
             }
             sc.hood = sc.hood.with_home_carry(Some(home.store.clone()), None);
-            sc.hood.store.lock().unwrap().neighborhood_family_roster_set(&crate::store::NeighborhoodFamilyRoster {
+            sc.hood.store.lock().unwrap().neighborhood_family_roster_set(&crate::neighborhood::tables::NeighborhoodFamilyRoster {
                 household_founder_pubkey: sc.host_founder.member_pk,
                 member_pubkeys: vec![sc.host_founder.member_pk, sc.host_parent.member_pk, sc.host_member.member_pk, home_parent.member_pk],
                 updated_at: now_epoch() + 1,
@@ -2643,7 +2645,7 @@ fn visit_flags_match_what_the_box_allows() {
 fn guest_visit_day_expiry_is_next_2am_local() {
     use chrono::{Local, TimeZone, Timelike};
     for admitted_at in [now_epoch(), 1_700_000_000, 1_800_000_000] {
-        let expiry = crate::store::guest_visit_day_expiry(admitted_at);
+        let expiry = crate::visits::tables::guest_visit_day_expiry(admitted_at);
         assert!(expiry > admitted_at, "expiry must follow admission");
         assert!(expiry <= admitted_at + 25 * 60 * 60, "expiry is within the day");
         let local = Local
@@ -2716,8 +2718,8 @@ fn guest_visit_future_admission_expires_at_next_2am_by_server_time() {
     let stored_admitted_at = admitted["admitted_at"].as_u64().unwrap();
     let stored_expires_at = admitted["expires_at"].as_u64().unwrap();
     assert!(stored_admitted_at >= before && stored_admitted_at <= after, "stored admitted_at is server time {stored_admitted_at}, not client future {future_admitted_at} (window {before}..={after})");
-    assert_eq!(stored_expires_at, crate::store::guest_visit_day_expiry(stored_admitted_at), "expiry is the next 02:00 from server admission");
-    assert!(stored_expires_at < crate::store::guest_visit_day_expiry(future_admitted_at), "future client time must not stretch expiry");
+    assert_eq!(stored_expires_at, crate::visits::tables::guest_visit_day_expiry(stored_admitted_at), "expiry is the next 02:00 from server admission");
+    assert!(stored_expires_at < crate::visits::tables::guest_visit_day_expiry(future_admitted_at), "future client time must not stretch expiry");
     assert!(stored_expires_at <= after + 25 * 60 * 60, "expiry stays within the server day");
     {
         let store = hood.store.lock().unwrap();
@@ -3640,7 +3642,7 @@ fn hood_remove_duplicate_is_verified_and_gated() {
     {
         let store = hood_a.lock().unwrap();
         store
-            .neighborhood_family_roster_set(&crate::store::NeighborhoodFamilyRoster {
+            .neighborhood_family_roster_set(&crate::neighborhood::tables::NeighborhoodFamilyRoster {
                 household_founder_pubkey: hb.member_pk,
                 member_pubkeys: vec![hb.member_pk, mb.member_pk],
                 updated_at: now + 61,
@@ -4412,7 +4414,7 @@ fn hood_roster_only_member_surfaces() {
                 now,
             ))
             .to_bytes();
-        crate::store::NeighborhoodFamilyRoster {
+        crate::neighborhood::tables::NeighborhoodFamilyRoster {
             household_founder_pubkey: founder.member_pk,
             member_pubkeys: members.to_vec(),
             updated_at: now,
@@ -4421,7 +4423,7 @@ fn hood_roster_only_member_surfaces() {
     };
     {
         let store = hood.store.lock().unwrap();
-        let cfg = crate::store::ClanConfig {
+        let cfg = crate::neighborhood::tables::ClanConfig {
             neighborhood_name: "Maple".to_string(),
             neighborhood_founder_pubkey: fa.member_pk,
             household_id: hex_encode(&fa.member_pk),
@@ -4686,7 +4688,7 @@ fn hood_replicated_founder_lobby_presence() {
         let hood_c = empty_state().with_neighborhood(true);
         {
             let dst = hood_c.store.lock().unwrap();
-            dst.neighborhood_family_roster_set(&crate::store::NeighborhoodFamilyRoster {
+            dst.neighborhood_family_roster_set(&crate::neighborhood::tables::NeighborhoodFamilyRoster {
                 household_founder_pubkey: fa.member_pk,
                 member_pubkeys: vec![fa.member_pk],
                 updated_at: now,
@@ -4734,7 +4736,7 @@ fn hood_replicated_founder_refused_after_tombstone_roster_delete() {
     // hood auth.
     {
         let dst = hood_b.store.lock().unwrap();
-        dst.neighborhood_member_merge(&crate::store::NeighborhoodMember {
+        dst.neighborhood_member_merge(&crate::neighborhood::tables::NeighborhoodMember {
             household_founder_pubkey: fa.member_pk,
             household_name: "Founding Household".to_string(),
             neighborhood_founder_pubkey: fa.member_pk,
@@ -5040,7 +5042,7 @@ fn hood_lobby_signals_delivered_to_roster_member() {
     {
         use ed25519_dalek::Signer as _;
         let store = hood.store.lock().unwrap();
-        let cfg = crate::store::ClanConfig {
+        let cfg = crate::neighborhood::tables::ClanConfig {
             neighborhood_name: "Maple".to_string(),
             neighborhood_founder_pubkey: fa.member_pk,
             household_id: hex_encode(&fa.member_pk),
@@ -5054,7 +5056,7 @@ fn hood_lobby_signals_delivered_to_roster_member() {
         let sig = fa.signing.sign(&crate::identity::neighborhood_roster_digest(
             &fa.member_pk, &[fa.member_pk, ma.member_pk], now,
         )).to_bytes();
-        store.neighborhood_family_roster_set(&crate::store::NeighborhoodFamilyRoster {
+        store.neighborhood_family_roster_set(&crate::neighborhood::tables::NeighborhoodFamilyRoster {
             household_founder_pubkey: fa.member_pk,
             member_pubkeys: vec![fa.member_pk, ma.member_pk],
             updated_at: now,
@@ -5559,7 +5561,7 @@ fn multi_hood_join(router: &DatasetRouter, caller: &TestIdentity, body: &[u8]) -
 
 fn multi_hood_seed_clan(state: &ApiState, founder: &[u8; 32], name: &str, at: u64) {
     let store = state.store.lock().unwrap();
-    let config = crate::store::ClanConfig {
+    let config = crate::neighborhood::tables::ClanConfig {
         neighborhood_name: name.to_string(),
         neighborhood_founder_pubkey: *founder,
         household_id: hex_encode(founder),
@@ -8522,7 +8524,7 @@ use crate::groups::routes::{
 };
 use crate::messages::routes::carry_neighborhood_message_to_home;
 use crate::devices::tables::DeviceStatus;
-use crate::store::PERMISSION_VIEW_LOCATION;
+use crate::store::permissions::{PERMISSION_VIEW_LOCATION, PermissionScope};
 use crate::validation;
 
 /// A group-capable test member: a `MemberKeystore` (member
@@ -15583,7 +15585,7 @@ fn locations_list_filters_by_view_permission_and_enrolled_gate() {
                 role_id,
                 perm_id,
                 PermissionScope::Global.bit() as i64,
-                crate::store::CONDITION_ALWAYS as i64
+                crate::store::permissions::CONDITION_ALWAYS as i64
             ],
         )
         .unwrap();

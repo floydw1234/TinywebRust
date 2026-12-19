@@ -3,9 +3,9 @@
 use rusqlite::{OptionalExtension, params};
 
 use crate::store::{
-    hex_encode_pubkey, hex_text_to_pubkey, invalid, now_epoch, PUBKEY_SIZE, Result,
-    SQL_SELECT_USER_BY_PUBKEY, Store,
+    hex_encode_pubkey, hex_text_to_pubkey, invalid, now_epoch, PUBKEY_SIZE, Result, Store,
 };
+use crate::store::permissions::SQL_SELECT_USER_BY_PUBKEY;
 
 /// One active member row for directory listings
 /// (`GET /users`, `GET /household/devices`): pubkey decoded

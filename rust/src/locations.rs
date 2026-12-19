@@ -34,8 +34,8 @@
 //! device of that member. Every rejection is logged with its
 //! reason, here and at the API layer — nothing fails silently.
 
-pub(crate) mod routes;
-pub(crate) mod tables;
+pub mod routes;
+pub mod tables;
 
 use std::fmt;
 

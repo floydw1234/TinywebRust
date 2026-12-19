@@ -23,6 +23,9 @@
 //! comparison: digest exchange, pull, the automatic round,
 //! node-signed box auth, and blob transfer.
 
+pub(crate) mod tables;
+pub(crate) mod routes;
+
 use std::collections::BTreeMap;
 use std::sync::Mutex;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -709,7 +712,7 @@ pub fn roster_verify(
     .is_ok()
 }
 
-fn roster_user_json(u: &crate::store::RosterUserRow) -> serde_json::Value {
+fn roster_user_json(u: &crate::sync::tables::RosterUserRow) -> serde_json::Value {
     let mut obj = serde_json::json!({
         "pubkey": hex_encode(&u.pubkey),
         "username": u.username,
@@ -772,7 +775,7 @@ fn roster_device_json(d: &crate::devices::tables::DeviceEntry) -> serde_json::Va
     })
 }
 
-fn roster_trust_json(t: &crate::store::NodeTrustEntry) -> serde_json::Value {
+fn roster_trust_json(t: &crate::store::peers::NodeTrustEntry) -> serde_json::Value {
     serde_json::json!({
         "pubkey": hex_encode(&t.node_pubkey),
         "trusted_at": t.trusted_at,
@@ -940,7 +943,7 @@ pub fn roster_snapshot_response_json(
     Ok(signed)
 }
 
-fn parse_roster_users(value: &serde_json::Value) -> Option<Vec<crate::store::RosterUserRow>> {
+fn parse_roster_users(value: &serde_json::Value) -> Option<Vec<crate::sync::tables::RosterUserRow>> {
     let entries = value.as_array()?;
     let mut out = Vec::new();
     for entry in entries {
@@ -976,7 +979,7 @@ fn parse_roster_users(value: &serde_json::Value) -> Option<Vec<crate::store::Ros
             .and_then(|v| v.as_str())
             .and_then(crate::family::tables::MembershipKind::from_db)
             .unwrap_or_default();
-        out.push(crate::store::RosterUserRow {
+        out.push(crate::sync::tables::RosterUserRow {
             pubkey: entry.get("pubkey")?.as_str().and_then(hex_decode_32)?,
             username: entry.get("username")?.as_str()?.to_string(),
             is_active: entry.get("is_active")?.as_bool()? && removed_at.is_none(),
@@ -1104,11 +1107,11 @@ fn parse_roster_parent_links(
     Some(out)
 }
 
-fn parse_roster_trust(value: &serde_json::Value) -> Option<Vec<crate::store::NodeTrustEntry>> {
+fn parse_roster_trust(value: &serde_json::Value) -> Option<Vec<crate::store::peers::NodeTrustEntry>> {
     let entries = value.as_array()?;
     let mut out = Vec::new();
     for entry in entries {
-        out.push(crate::store::NodeTrustEntry {
+        out.push(crate::store::peers::NodeTrustEntry {
             node_pubkey: entry.get("pubkey")?.as_str().and_then(hex_decode_32)?,
             hostname: entry
                 .get("hostname")
@@ -1155,7 +1158,7 @@ pub fn roster_unsigned_body_from_wire(wire: &[u8]) -> std::result::Result<Vec<u8
 
 fn parse_roster_neighborhood_members(
     value: &serde_json::Value,
-) -> Vec<crate::store::NeighborhoodMember> {
+) -> Vec<crate::neighborhood::tables::NeighborhoodMember> {
     let Some(entries) = value.as_array() else {
         return Vec::new();
     };
@@ -1200,7 +1203,7 @@ fn parse_roster_neighborhood_members(
                 continue;
             }
         }
-        out.push(crate::store::NeighborhoodMember {
+        out.push(crate::neighborhood::tables::NeighborhoodMember {
             household_founder_pubkey: household,
             household_name: name,
             neighborhood_founder_pubkey: neighborhood,
@@ -1218,7 +1221,7 @@ fn parse_roster_neighborhood_members(
 
 fn parse_roster_neighborhood_family_rosters(
     value: &serde_json::Value,
-) -> Vec<crate::store::NeighborhoodFamilyRoster> {
+) -> Vec<crate::neighborhood::tables::NeighborhoodFamilyRoster> {
     let Some(entries) = value.as_array() else {
         return Vec::new();
     };
@@ -1278,7 +1281,7 @@ fn parse_roster_neighborhood_family_rosters(
             );
             continue;
         }
-        out.push(crate::store::NeighborhoodFamilyRoster {
+        out.push(crate::neighborhood::tables::NeighborhoodFamilyRoster {
             household_founder_pubkey: household,
             member_pubkeys,
             updated_at,
@@ -1303,7 +1306,7 @@ fn roster_clamp_updated_at(wire: u64, issued_at: u64, now: u64) -> u64 {
 pub fn apply_peer_roster_snapshot_from_wire(
     store: &Store,
     wire: &[u8],
-) -> std::result::Result<crate::store::RosterMergeReport, String> {
+) -> std::result::Result<crate::sync::tables::RosterMergeReport, String> {
     apply_peer_roster_snapshot_from_wire_with_home(store, wire, &crate::hood_homes::HoodHomeStores::default())
 }
 
@@ -1311,7 +1314,7 @@ pub fn apply_peer_roster_snapshot_from_wire_with_home(
     store: &Store,
     wire: &[u8],
     hood_homes: &crate::hood_homes::HoodHomeStores,
-) -> std::result::Result<crate::store::RosterMergeReport, String> {
+) -> std::result::Result<crate::sync::tables::RosterMergeReport, String> {
     let snapshot: serde_json::Value =
         serde_json::from_slice(wire).map_err(|e| format!("roster snapshot json: {e}"))?;
     let body_bytes = roster_unsigned_body_from_wire(wire)?;
@@ -1322,7 +1325,7 @@ pub fn apply_peer_roster_snapshot_from_wire_with_home(
 pub fn apply_peer_roster_snapshot(
     store: &Store,
     snapshot: &serde_json::Value,
-) -> std::result::Result<crate::store::RosterMergeReport, String> {
+) -> std::result::Result<crate::sync::tables::RosterMergeReport, String> {
     apply_peer_roster_snapshot_with_home(store, snapshot, &crate::hood_homes::HoodHomeStores::default())
 }
 
@@ -1330,7 +1333,7 @@ pub fn apply_peer_roster_snapshot_with_home(
     store: &Store,
     snapshot: &serde_json::Value,
     hood_homes: &crate::hood_homes::HoodHomeStores,
-) -> std::result::Result<crate::store::RosterMergeReport, String> {
+) -> std::result::Result<crate::sync::tables::RosterMergeReport, String> {
     let mut body = snapshot.clone();
     body.as_object_mut()
         .ok_or_else(|| "roster snapshot is not an object".to_string())?
@@ -1376,7 +1379,7 @@ fn apply_peer_roster_snapshot_verified(
     snapshot: &serde_json::Value,
     body_bytes: &[u8],
     hood_homes: &crate::hood_homes::HoodHomeStores,
-) -> std::result::Result<crate::store::RosterMergeReport, String> {
+) -> std::result::Result<crate::sync::tables::RosterMergeReport, String> {
     let version = snapshot
         .get("version")
         .and_then(|v| v.as_u64())
@@ -1563,9 +1566,9 @@ fn apply_peer_roster_snapshot_verified(
     // Clan-config (founding flow): first verified founding wins;
     // a conflicting founder is refused and logged.
     if let Some(clan) = snapshot.get("clan_config").filter(|v| !v.is_null()) {
-        let parsed = (|| -> Option<crate::store::ClanConfig> {
+        let parsed = (|| -> Option<crate::neighborhood::tables::ClanConfig> {
             // The single Store-owned clan parse, over the wire value.
-            let config = crate::store::ClanConfig::from_json_value(clan)?;
+            let config = crate::neighborhood::tables::ClanConfig::from_json_value(clan)?;
             if !config.signature_valid() {
                 eprintln!("sync roster: refused clan config: founding signature invalid");
                 return None;
@@ -2068,7 +2071,7 @@ impl HttpSyncTransport {
 
     pub fn for_peer(
         store: &mut crate::store::Store,
-        peer: &crate::store::GossipPeerInfo,
+        peer: &crate::store::peers::GossipPeerInfo,
         node_pubkey: [u8; 32],
         signing_key: SigningKey,
     ) -> std::result::Result<Self, String> {
@@ -3690,7 +3693,7 @@ mod tests {
                 .sign(&crate::identity::neighborhood_roster_digest(&hf_pk, members, updated_at))
                 .to_bytes()
                 .to_vec();
-            crate::store::NeighborhoodFamilyRoster {
+            crate::neighborhood::tables::NeighborhoodFamilyRoster {
                 household_founder_pubkey: hf_pk,
                 member_pubkeys: members.to_vec(),
                 updated_at,
@@ -3796,7 +3799,7 @@ mod tests {
         assert!(source.neighborhood_member_accept(&hf_pk, now + 1, &accept_sig).unwrap());
         let roster_sig = hf_signing.sign(&crate::identity::neighborhood_roster_digest(&hf_pk, &[hf_pk, m1_pk], now + 2)).to_bytes().to_vec();
         source
-            .neighborhood_family_roster_set(&crate::store::NeighborhoodFamilyRoster {
+            .neighborhood_family_roster_set(&crate::neighborhood::tables::NeighborhoodFamilyRoster {
                 household_founder_pubkey: hf_pk,
                 member_pubkeys: vec![hf_pk, m1_pk],
                 updated_at: now + 2,
@@ -3874,7 +3877,7 @@ mod tests {
         source.neighborhood_member_admit(&hf_pk, "Household B", &nf_pk, now, &admit_sig).unwrap();
         assert!(source.neighborhood_member_accept(&hf_pk, now + 1, &accept_sig).unwrap());
         let roster_sig = hf_signing.sign(&crate::identity::neighborhood_roster_digest(&hf_pk, &[hf_pk, m1_pk], now + 2)).to_bytes().to_vec();
-        let signed_roster = crate::store::NeighborhoodFamilyRoster {
+        let signed_roster = crate::neighborhood::tables::NeighborhoodFamilyRoster {
             household_founder_pubkey: hf_pk,
             member_pubkeys: vec![hf_pk, m1_pk],
             updated_at: now + 2,
@@ -4015,7 +4018,7 @@ mod tests {
             // Store-level set does not verify; the peer parser and
             // merge must refuse forged or unsigned rosters.
             source
-                .neighborhood_family_roster_set(&crate::store::NeighborhoodFamilyRoster {
+                .neighborhood_family_roster_set(&crate::neighborhood::tables::NeighborhoodFamilyRoster {
                     household_founder_pubkey: hf_pk,
                     member_pubkeys: vec![hf_pk, m1_pk],
                     updated_at: now + 2,
@@ -4055,7 +4058,7 @@ mod tests {
             .sign(&crate::identity::clan_founding_digest(&nf_pk, &household_id, "Maple Clan", now))
             .to_bytes()
             .to_vec();
-        let clan = crate::store::ClanConfig {
+        let clan = crate::neighborhood::tables::ClanConfig {
             neighborhood_name: "Maple Clan".to_string(),
             neighborhood_founder_pubkey: nf_pk,
             household_id: household_id.clone(),
@@ -4098,7 +4101,7 @@ mod tests {
         assert_eq!(rows[0].removed_signature, remove_sig);
         // A forged founding signature is refused: no clan lands.
         let forged = test_store();
-        let bad = crate::store::ClanConfig {
+        let bad = crate::neighborhood::tables::ClanConfig {
             neighborhood_name: "Forged Clan".to_string(),
             neighborhood_founder_pubkey: nf_pk,
             household_id: household_id.clone(),
@@ -4181,7 +4184,7 @@ mod tests {
             .sign(&crate::identity::neighborhood_roster_digest(&hf_pk, &[hf_pk, m1_pk], base + 21))
             .to_bytes()
             .to_vec();
-        peer.neighborhood_family_roster_set(&crate::store::NeighborhoodFamilyRoster {
+        peer.neighborhood_family_roster_set(&crate::neighborhood::tables::NeighborhoodFamilyRoster {
             household_founder_pubkey: hf_pk,
             member_pubkeys: vec![hf_pk, m1_pk],
             updated_at: base + 21,

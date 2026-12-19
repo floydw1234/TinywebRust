@@ -1,7 +1,10 @@
 use super::*;
-use sha2::Sha256;
+use sha2::{Digest, Sha256};
 
-use crate::proto::{CalendarEvent, ClientRequestHeader, ClientRequestKeyWrap, MessageHeader};
+use crate::proto::{
+    CalendarEvent, ClientRequest, ClientRequestHeader, ClientRequestKeyWrap, DeviceCertificate,
+    EnvelopeHeader, Message, MessageHeader, MessageRecipientKeyWrap, RecipientKeyWrap,
+};
 use crate::household::tables::{BoxCapabilitiesSetting, BoxCapability, DEFAULT_ENABLED_APPS};
 use crate::family::tables::{HouseholdMemberRole, MembershipKind};
 use crate::visibility::tables::{VisibilityLevel, VisibilitySettingRow};
@@ -9,6 +12,13 @@ use crate::messages::tables::message_store_compute_digest;
 use crate::devices::tables::DeviceStatus;
 use crate::enroll::tables::{EnrollMemberRole, PairingApproval, PairingCompleteOutcome};
 use crate::monitoring::tables::MonitoringSetting;
+use crate::neighborhood::tables::{ClanConfig, NeighborhoodFamilyRoster};
+use crate::store::peers::{NodeRecord, NodeTrustEntry};
+use crate::store::permissions::{
+    CONDITION_ALWAYS, CONDITION_TIME_RESTRICTED, PERMISSION_FORWARD_MESSAGE,
+    PERMISSION_READ_MESSAGE, PERMISSION_SEND_MESSAGE, PermissionScope,
+};
+use crate::sync::tables::RosterUserRow;
 
 fn test_store() -> Store {
     let store = Store::open_in_memory().expect("open in-memory");

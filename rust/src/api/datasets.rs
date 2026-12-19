@@ -5,9 +5,12 @@ use serde_json::json;
 use std::sync::{Arc, Mutex, RwLock};
 
 use crate::api::{
-    ApiState, handle_box_request, hex_decode, hex_decode_32, hex_encode, hood_retirement_due,
-    json_body, json_hex_32, neighborhood_member_json, neighborhood_reject, now_epoch,
+    ApiState, handle_box_request, hex_decode, hex_decode_32, hex_encode, json_body, json_hex_32,
+    now_epoch,
 };
+use crate::neighborhood::routes::neighborhood_reject;
+use crate::neighborhood::routes::neighborhood_member_json;
+use crate::neighborhood::routes::hood_retirement_due;
 use crate::store::{PUBKEY_SIZE, Store};
 use crate::api::http::{Request, Response};
 use crate::api::bench::{
@@ -65,7 +68,7 @@ pub(crate) fn hood_home_founder_authorized(
     Ok(false)
 }
 
-pub(crate) fn family_roster_json(roster: &crate::store::NeighborhoodFamilyRoster) -> serde_json::Value {
+pub(crate) fn family_roster_json(roster: &crate::neighborhood::tables::NeighborhoodFamilyRoster) -> serde_json::Value {
     json!({
         "household_founder_pubkey": hex_encode(&roster.household_founder_pubkey),
         "member_pubkeys": roster.member_pubkeys.iter().map(|k| hex_encode(k)).collect::<Vec<_>>(),
@@ -82,7 +85,7 @@ pub(crate) fn family_roster_json(roster: &crate::store::NeighborhoodFamilyRoster
 pub(crate) fn parse_family_roster_body(
     body: &serde_json::Value,
     household_founder: &[u8; PUBKEY_SIZE],
-) -> std::result::Result<Option<crate::store::NeighborhoodFamilyRoster>, Response> {
+) -> std::result::Result<Option<crate::neighborhood::tables::NeighborhoodFamilyRoster>, Response> {
     let Some(raw) = body.get("family_roster") else {
         return Ok(None);
     };
@@ -125,7 +128,7 @@ pub(crate) fn parse_family_roster_body(
         neighborhood_reject("family roster signature rejected");
         return Err(Response::json_error(401, "Invalid family roster signature"));
     }
-    Ok(Some(crate::store::NeighborhoodFamilyRoster {
+    Ok(Some(crate::neighborhood::tables::NeighborhoodFamilyRoster {
         household_founder_pubkey: *household_founder,
         member_pubkeys,
         updated_at,
@@ -170,7 +173,7 @@ pub(crate) fn record_family_home(
     store: &Store,
     household_founder: &[u8; PUBKEY_SIZE],
     household_name: &str,
-    supplied: Option<crate::store::NeighborhoodFamilyRoster>,
+    supplied: Option<crate::neighborhood::tables::NeighborhoodFamilyRoster>,
     at: u64,
 ) {
     let roster = match supplied {
@@ -188,7 +191,7 @@ pub(crate) fn record_family_home(
                     members = primary_family_member_pubkeys(&home);
                 }
             }
-            crate::store::NeighborhoodFamilyRoster {
+            crate::neighborhood::tables::NeighborhoodFamilyRoster {
                 household_founder_pubkey: *household_founder,
                 member_pubkeys: members,
                 updated_at: at,
@@ -1149,7 +1152,7 @@ impl DatasetRouter {
         // signature is verified through the one Store-owned
         // mapping BEFORE any dataset is created: a bad proof
         // creates nothing.
-        let config = crate::store::ClanConfig {
+        let config = crate::neighborhood::tables::ClanConfig {
             neighborhood_name: neighborhood_name.clone(),
             neighborhood_founder_pubkey: *requester,
             household_id: household_id.clone(),
@@ -1284,7 +1287,7 @@ impl DatasetRouter {
         // typed record verified above.
         let founded_member = {
             let store = crate::store::lock_store(&state.store);
-            let result = (|| -> Result<crate::store::NeighborhoodMember, Response> {
+            let result = (|| -> Result<crate::neighborhood::tables::NeighborhoodMember, Response> {
                 if store.clan_config_get().is_some() {
                     return Err(Response::json_error(409, "Neighborhood is already founded"));
                 }

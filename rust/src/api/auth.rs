@@ -508,3 +508,27 @@ pub(crate) fn enforce(context: &str, actor: &[u8; PUBKEY_SIZE], verdict: crate::
         Response::refused(&refusal)
     })
 }
+
+pub(crate) fn handle_login(state: &ApiState, request: &Request) -> Response {
+    let requester = match authenticate(state, request) {
+        Ok(k) => k,
+        Err(r) => return r,
+    };
+    // C re-checks registration after auth (auth already enforces it).
+    {
+        let store = crate::store::lock_store(&state.store);
+        let member = store.membership().is_member(&requester);
+        match member {
+            Ok(true) => {}
+            Ok(false) => return Response::json_error(403, "User not registered"),
+            Err(_) => return Response::json_error(500, "Store error"),
+        }
+    }
+    Response::json(
+        200,
+        format!(
+            "{{\"status\":\"success\",\"pubkey\":\"{}\"}}",
+            hex_encode(&requester)
+        ),
+    )
+}

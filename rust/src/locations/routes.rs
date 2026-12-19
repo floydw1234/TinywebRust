@@ -9,7 +9,9 @@ use crate::api::auth::{authenticate, authenticate_enrolled};
 use crate::{hex_encode, validation};
 use crate::proto::{ClientRequest, Envelope};
 use crate::api::http::MAX_BODY_BYTES;
-use crate::store::{now_epoch, PERMISSION_VIEW_LOCATION, PermissionScope, PUBKEY_SIZE, Store};
+use crate::store::{now_epoch, PUBKEY_SIZE, Store};
+use crate::store::permissions::PermissionScope;
+use crate::store::permissions::PERMISSION_VIEW_LOCATION;
 use crate::sync::hex_decode_32;
 
 fn locations_reject(context: &str, reason: &str) {
