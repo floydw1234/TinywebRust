@@ -19425,7 +19425,6 @@ mod tests {
             // Plant the corrupt blob directly: this simulates a
             // malformed on-disk row, bypassing the typed writer on
             // purpose (no production raw writer exists anymore).
-            s.household_config_init().unwrap();
             s.connection().execute(
                 "INSERT INTO household_config (key, value, updated_by, updated_at) VALUES ('clan_config', ?1, ?2, ?3) ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_by = excluded.updated_by, updated_at = excluded.updated_at",
                 rusqlite::params![partial, &fa.member_pk[..], now as i64],
@@ -21266,7 +21265,7 @@ mod tests {
             let hood = router.dataset_state("hood").unwrap();
             let store = hood.store.lock().unwrap();
             store.connection().execute_batch("DROP TABLE neighborhood_members;").unwrap();
-            store.init_schema().unwrap();
+            store.upgrade_from_start();
         }
         let resp = multi_hood_create(&router, &fa, "Maple Clan", now);
         assert_eq!(resp.status, 200, "retry: {}", String::from_utf8_lossy(&resp.body));
@@ -21520,7 +21519,6 @@ mod tests {
                 json!({"neighborhood_founder_pubkey": hex_encode(&fa.member_pk)}).to_string();
             // Plant the corrupt blob directly (simulated malformed
             // on-disk row; no production raw writer exists anymore).
-            s.household_config_init().unwrap();
             s.connection().execute(
                 "INSERT INTO household_config (key, value, updated_by, updated_at) VALUES ('clan_config', ?1, ?2, ?3)",
                 rusqlite::params![raw, &hb.member_pk[..], now as i64],
@@ -22249,7 +22247,6 @@ mod tests {
             assert!(body.get("error").is_some(), "body: {body}");
         }
         let store = state.store.lock().unwrap();
-        store.pairings_init().unwrap();
         let count: i64 = store
             .connection()
             .query_row("SELECT COUNT(*) FROM pairing_codes", [], |r| r.get(0))
@@ -22549,7 +22546,6 @@ mod tests {
         let resp = handle_request(&state, &req);
         assert_eq!(resp.status, 400);
         let store = state.store.lock().unwrap();
-        store.pairings_init().unwrap();
         let count: i64 = store
             .connection()
             .query_row("SELECT COUNT(*) FROM pairing_codes", [], |r| r.get(0))
@@ -23226,7 +23222,6 @@ mod tests {
             .contains("Only household admins"));
         // No challenge was created by any refused attempt.
         let store = state.store.lock().unwrap();
-        store.presence_challenges_init().unwrap();
         let count: i64 = store
             .connection()
             .query_row("SELECT COUNT(*) FROM presence_challenges", [], |r| r.get(0))
@@ -29918,7 +29913,6 @@ mod tests {
         assert_ne!(expected_hex, hex_encode(&crate::store::message_store_compute_digest(&sent2)));
         {
             let store = state.store.lock().unwrap();
-            store.monitoring_flags_init().unwrap();
             store.connection().execute(
                 "INSERT INTO monitoring_flags (flag_id, child_member, group_id, message_id, sender_member, category, score, created_at, envelope_id, envelope_digest, payload) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 0, ?9, ?10)",
                 rusqlite::params![

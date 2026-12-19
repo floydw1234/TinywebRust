@@ -8,16 +8,6 @@ use std::fmt::Write as _;
 /// difference.
 const WRITTEN: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/src/store/schema.sql");
 
-fn up_to_date(store: &Store) {
-    store.init_schema().unwrap();
-    store.neighborhood_family_rosters_init().unwrap();
-    store.neighborhood_guest_visits_init().unwrap();
-    store.frontdoor_invites_init().unwrap();
-    store.backup_keys_init().unwrap();
-    store.remote_invites_init().unwrap();
-    store.users_remote_columns_init().unwrap();
-}
-
 fn rows(store: &Store, sql: &str) -> Vec<Vec<rusqlite::types::Value>> {
     let mut stmt = store.conn.prepare(sql).unwrap();
     let n = stmt.column_count();
@@ -119,7 +109,7 @@ fn differences(this: &str, new: &str) -> String {
 #[test]
 fn a_new_database_has_the_written_schema() {
     let store = Store::open_in_memory().unwrap();
-    up_to_date(&store);
+    store.init_schema().unwrap();
     let now = as_written(&store);
     if std::env::var_os("TINYWEB_WRITE_SCHEMA").is_some() {
         std::fs::write(WRITTEN, &now).unwrap();
@@ -135,7 +125,7 @@ fn a_new_database_has_the_written_schema() {
 fn copies_of_real_databases() {
     let folder = std::env::var("TINYWEB_DB_COPIES").expect("TINYWEB_DB_COPIES");
     let fresh = Store::open_in_memory().unwrap();
-    up_to_date(&fresh);
+    fresh.init_schema().unwrap();
     let mut paths: Vec<_> = std::fs::read_dir(folder)
         .unwrap()
         .map(|f| f.unwrap().path())
@@ -144,9 +134,9 @@ fn copies_of_real_databases() {
     paths.sort();
     for path in paths {
         let store = Store::open(&path).unwrap();
-        up_to_date(&store);
+        store.init_schema().unwrap();
         let once = contents(&store);
-        up_to_date(&store);
+        store.init_schema().unwrap();
         assert_eq!(contents(&store), once, "a second run changed {path:?}");
         println!("== {}\n{once}", path.file_name().unwrap().to_string_lossy());
         print!("{}", differences(&shape(&store), &shape(&fresh)));
