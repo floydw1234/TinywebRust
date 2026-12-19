@@ -6,13 +6,13 @@ use prost::Message as _;
 
 use crate::api::{
     ApiState, authenticate_enrolled, enforce, json_body, json_hex_32, load_person, MAX_BODY_BYTES,
-    Request, Response,
+    Request, Response, submit_envelope,
 };
 use crate::store::{now_epoch, PUBKEY_SIZE, Store};
 use crate::sync::hex_decode;
 use crate::membership::{FamilyMembership, Membership};
-use crate::{hex_encode, validation};
-use crate::proto::Envelope;
+use crate::hex_encode;
+use crate::proto::{Envelope, WatchLibraryItem};
 
 /// Stream token lifetime: 6 hours from issue.
 pub const STREAM_TOKEN_TTL_SECONDS: u64 = 6 * 60 * 60;
@@ -206,8 +206,7 @@ fn blob_still_referenced(store: &Store, blob_id: &[u8; 32], exclude_item_id: &[u
 /// a bare API call: the body must carry the signed tombstone
 /// envelope (`deleted = true`, newer `updated_at`, signed by
 /// the item adder's device) for the item named in the path.
-/// The tombstone is stored/broadcast via the same
-/// verify/project path as `POST /content/submit`, so peers fold
+/// The tombstone is submitted as `POST /content/submit` would, so peers fold
 /// it and stop serving the item. Blob bytes are reclaimed
 /// locally only when no other live record references them;
 /// byte-delete failures are logged, never silent.
@@ -264,67 +263,30 @@ pub(crate) fn handle_watch_item_delete(state: &ApiState, request: &Request, id_h
             return Response::json_error(400, "Invalid protobuf");
         }
     };
-    if let Err(e) = validation::gossip_validate_envelope(
-        &envelope,
-        &state.validation_config,
-        now_epoch(),
-    ) {
-        let result = Err(e);
-        let reason = validation::gossip_validation_error_string(&result);
-        watch_reject("delete", &format!("envelope validation failed: {reason}"));
-        return Response::json_error(400, reason);
-    }
-    let header = envelope.header.as_ref().expect("validated envelope has header");
-    if header.content_type != crate::watch::CONTENT_WATCH_LIBRARY_ITEM {
+    if envelope.header.as_ref().is_some_and(|h| h.content_type != crate::watch::CONTENT_WATCH_LIBRARY_ITEM) {
         watch_reject("delete", "envelope is not a watch library item");
         return Response::json_error(400, "Invalid content type");
     }
-    let now = now_epoch();
-    let tombstone = {
-        let store = crate::store::lock_store(&state.store);
-        match crate::watch::verify_watch_item_envelope(&store, &envelope, now) {
-            Ok(t) => t,
-            Err(e) => {
-                watch_reject("delete", &format!("tombstone rejected: {e}"));
-                return Response::json_error(403, &format!("Watch item rejected: {e}"));
-            }
+    // One that does not decode is refused below, with the other checks.
+    if let Ok(tombstone) = WatchLibraryItem::decode(envelope.payload_ciphertext.as_slice()) {
+        if !tombstone.deleted {
+            watch_reject("delete", "envelope is not a tombstone version (deleted = false)");
+            return Response::json_error(400, "Not a tombstone version");
         }
-    };
-    if !tombstone.deleted {
-        watch_reject("delete", "envelope is not a tombstone version (deleted = false)");
-        return Response::json_error(400, "Not a tombstone version");
+        if tombstone.item_id != item.item_id {
+            watch_reject("delete", "tombstone item id does not match path id");
+            return Response::json_error(400, "Watch item id mismatch");
+        }
     }
-    if tombstone.item_id != item.item_id {
-        watch_reject("delete", "tombstone item id does not match path id");
-        return Response::json_error(400, "Watch item id mismatch");
-    }
-    if tombstone.actor_member_pubkey != requester.as_slice() {
-        watch_reject("delete", "tombstone actor is not the requester");
-        return Response::json_error(403, "Watch item actor must be the requesting member");
+    if let Err(refused) = submit_envelope(state, &requester, &envelope) {
+        return refused;
     }
     let item_id = item.item_id.clone();
     let media = item.media_blob_id.clone();
     let poster = item.poster_blob_id.clone();
-    let digest = crate::store::location_store_compute_digest_envelope(&envelope);
-    let expires_at = validation::gossip_validation_expiration(&envelope, &state.validation_config);
     {
-        let store = crate::store::lock_store(&state.store);
-        match store.gossip_store_has_seen(&digest) {
-            Ok(true) => {}
-            Ok(false) => {
-                if store.gossip_store_save_envelope(&envelope, expires_at).is_err() {
-                    watch_reject("delete", "store error saving tombstone");
-                    return Response::json_error(500, "Storage failed");
-                }
-                let _ = store.gossip_store_mark_seen(&digest, expires_at);
-            }
-            Err(_) => return Response::json_error(500, "Internal error"),
-        }
-        if let Err(e) = store.watch_items_project_pending() {
-            watch_reject("delete", &format!("tombstone projection failed: {e}"));
-            return Response::json_error(500, "Store error");
-        }
         // Confirm the tombstone folded: the item must no longer be live.
+        let store = crate::store::lock_store(&state.store);
         match store.watch_item_resolve(&item_id) {
             Ok(None) => {}
             Ok(Some(_)) => {
@@ -333,10 +295,6 @@ pub(crate) fn handle_watch_item_delete(state: &ApiState, request: &Request, id_h
             }
             Err(_) => return Response::json_error(500, "Store error"),
         }
-    }
-    if let Some(gossip) = &state.gossip {
-        let service = gossip.lock().unwrap();
-        let _ = service.broadcast_envelope(&envelope);
     }
     // Local blob-byte cleanup, reference-checked.
     for (label, blob) in [("media", &media), ("poster", &poster)] {

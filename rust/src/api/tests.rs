@@ -1,6 +1,7 @@
 mod content_kinds;
 mod event_routes;
 mod game_routes;
+mod watch_routes;
 
 use super::*;
 use crate::proto::{BlobAnnouncement, CalendarEvent, MemberLocation, MessageReaction};
