@@ -19,6 +19,7 @@ pub mod intercom;
 pub mod chores;
 pub mod photocomments;
 pub mod photoposts;
+pub mod policy;
 pub mod proto;
 pub mod push;
 pub mod reactions;

@@ -283,10 +283,11 @@ fn verify_house_announcement_envelope_inner(
     store
         .check_actor(&actor_member, &actor_device, now)
         .map_err(|e| Error::ActorNotEnrolled(crate::store::actor_gate_message(e)))?;
-    if !store.membership().is_parent_class(&actor_member)? {
+    if let Err(refusal) = store.may_post_announcement(&actor_member)? {
         return Err(Error::NotAuthorized(format!(
-            "member={} is not a household parent",
-            hex(&actor_member)
+            "member={}: {}",
+            hex(&actor_member),
+            refusal.message
         )));
     }
     Ok(HouseAnnouncementRecord {

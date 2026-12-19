@@ -816,38 +816,6 @@ pub fn compute_distribution(
     Ok(distribution)
 }
 
-/// Set a child's visibility level, on behalf of `set_by`.
-/// Only a recorded parent of the child may set it — anyone
-/// else is refused (and the refusal is the caller's to log;
-/// this returns the error).
-pub fn set_child_visibility(
-    store: &Store,
-    set_by: &[u8; PUBKEY_SIZE],
-    child: &[u8; PUBKEY_SIZE],
-    level: VisibilityLevel,
-    now: u64,
-) -> Result<()> {
-    if !store.member_is_admin(set_by)? {
-        eprintln!(
-            "sessions: rejected visibility change for child={} by non-admin={}",
-            hex(child),
-            hex(set_by)
-        );
-        return Err(malformed("only a household admin may set visibility level"));
-    }
-    let target_role = store.member_role_get(child)?;
-    if !matches!(
-        target_role,
-        crate::store::HouseholdMemberRole::User | crate::store::HouseholdMemberRole::Fledgling
-    ) {
-        return Err(malformed("visibility targets must be user or fledgling members"));
-    }
-    // Level-only helper: preserve the kid's stored Monitored switch.
-    let monitored = store.visibility_monitored_get(child)?;
-    store.visibility_set(child, level, monitored, set_by, now)?;
-    Ok(())
-}
-
 // ---------------------------------------------------------------------------
 // Session lifecycle
 // ---------------------------------------------------------------------------
@@ -1739,44 +1707,12 @@ mod tests {
         assert!(!started.distribution.metadata_parents.contains(&parent.member_pk));
         assert!(!started.distribution.full_parents.contains(&parent.member_pk));
 
-        set_child_visibility(
-            &store,
-            &parent.member_pk,
-            &_kid.member_pk,
-            VisibilityLevel::None,
-            NOW,
-        )
-        .unwrap();
+        store
+            .visibility_set(&_kid.member_pk, VisibilityLevel::None, false, &parent.member_pk, NOW)
+            .unwrap();
         let dist = compute_distribution(&store, &GROUP, &a.member_pk, &a.device_pk, NOW).unwrap();
         assert!(!dist.devices.contains(&(parent.member_pk, parent.device_pk)));
         assert!(!dist.metadata_parents.contains(&parent.member_pk));
-    }
-
-    #[test]
-    fn visibility_change_requires_a_parent() {
-        let (store, _a, _b, kid, parent) = family_setup();
-        let stranger = make_member(&store, "S");
-        assert!(set_child_visibility(
-            &store,
-            &stranger.member_pk,
-            &kid.member_pk,
-            VisibilityLevel::Full,
-            NOW,
-        )
-        .is_err());
-        assert_eq!(store.visibility_get(&kid.member_pk).unwrap(), VisibilityLevel::None);
-        set_child_visibility(
-            &store,
-            &parent.member_pk,
-            &kid.member_pk,
-            VisibilityLevel::Full,
-            NOW,
-        )
-        .unwrap();
-        assert_eq!(
-            store.visibility_get(&kid.member_pk).unwrap(),
-            VisibilityLevel::Full
-        );
     }
 
     #[test]
