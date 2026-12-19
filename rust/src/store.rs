@@ -18,6 +18,8 @@
 //! sources so a database file created by either build is readable
 //! by the other.
 
+mod schema;
+
 use std::collections::BTreeMap;
 use std::fmt;
 use std::path::Path;
@@ -39,8 +41,6 @@ use crate::proto::{
 pub const PUBKEY_SIZE: usize = 32;
 /// Seen-digest size (`GOSSIP_SEEN_DIGEST_SIZE` in the C headers).
 pub const GOSSIP_SEEN_DIGEST_SIZE: usize = 32;
-/// Current schema version (`CURRENT_SCHEMA_VERSION` in `schema.h`).
-pub const CURRENT_SCHEMA_VERSION: i32 = 2;
 /// Default TTL in seconds: 30 days. This is the `NodeConfig`
 /// default `message_ttl_seconds = 60*60*24*30` in
 /// `src/packages/utils/config.c`, also written as `2592000` by
@@ -67,9 +67,9 @@ pub enum Error {
     /// Caller supplied a structurally invalid protobuf (the cases
     /// where the C code returns `-1` before touching SQL).
     InvalidArgument(String),
-    /// `schema_migrate` was asked for a path the C code does not
-    /// implement (`schema.c` prints "No migration path ...").
-    NoMigrationPath { from: i32, to: i32 },
+    /// The database was last used by a newer build, whose schema this
+    /// one does not know.
+    DatabaseTooNew { version: usize, known: usize },
     /// More than 32 distinct permission groups for one role
     /// (`permissions.c` caps `PermissionGroup groups[32]`).
     TooManyPermissionGroups,
@@ -93,9 +93,10 @@ impl fmt::Display for Error {
         match self {
             Error::Sqlite(e) => write!(f, "sqlite error: {e}"),
             Error::InvalidArgument(m) => write!(f, "invalid argument: {m}"),
-            Error::NoMigrationPath { from, to } => {
-                write!(f, "no migration path from version {from} to {to}")
-            }
+            Error::DatabaseTooNew { version, known } => write!(
+                f,
+                "the database is at schema version {version}, newer than this build knows ({known})"
+            ),
             Error::TooManyPermissionGroups => {
                 write!(f, "too many permission groups for one role")
             }
@@ -1962,190 +1963,6 @@ pub const SQL_INSERT_OR_UPDATE_NODE: &str = "INSERT INTO nodes (node_id, node_na
 /// `SQL_SELECT_NODE_BY_ID` (`schema.c`).
 pub const SQL_SELECT_NODE_BY_ID: &str = "SELECT node_id, node_name, hostname, gossip_port, api_port, discovery_mode, hostname_prefix, dns_domain FROM nodes WHERE node_id = ?;";
 
-const CREATE_GOSSIP_MESSAGES: &str = "CREATE TABLE IF NOT EXISTS gossip_messages (id INTEGER PRIMARY KEY AUTOINCREMENT,type INTEGER NOT NULL,sender BLOB NOT NULL,timestamp INTEGER NOT NULL,payload BLOB NOT NULL,payload_size INTEGER NOT NULL,expires_at INTEGER NOT NULL,created_at INTEGER NOT NULL DEFAULT (strftime('%s','now')));";
-const CREATE_IDX_GOSSIP_EXPIRES: &str =
-    "CREATE INDEX IF NOT EXISTS idx_gossip_expires_at ON gossip_messages(expires_at);";
-const CREATE_IDX_GOSSIP_SENDER: &str =
-    "CREATE INDEX IF NOT EXISTS idx_gossip_sender ON gossip_messages(sender);";
-const CREATE_GOSSIP_ENVELOPES: &str = "CREATE TABLE IF NOT EXISTS gossip_envelopes (id INTEGER PRIMARY KEY AUTOINCREMENT,version INTEGER NOT NULL,content_type INTEGER NOT NULL,schema_version INTEGER NOT NULL,timestamp INTEGER NOT NULL,sender BLOB NOT NULL,group_id BLOB,payload_nonce BLOB NOT NULL,ephemeral_pubkey BLOB NOT NULL,encrypted_payload BLOB NOT NULL,signature BLOB NOT NULL,expires_at INTEGER NOT NULL,created_at INTEGER NOT NULL DEFAULT (strftime('%s','now')));";
-const CREATE_IDX_ENV_EXPIRES: &str =
-    "CREATE INDEX IF NOT EXISTS idx_gossip_env_expires ON gossip_envelopes(expires_at);";
-const CREATE_IDX_ENV_SENDER: &str =
-    "CREATE INDEX IF NOT EXISTS idx_gossip_env_sender ON gossip_envelopes(sender);";
-const CREATE_ENVELOPE_RECIPIENTS: &str = "CREATE TABLE IF NOT EXISTS gossip_envelope_recipients (envelope_id INTEGER NOT NULL,recipient_pubkey BLOB NOT NULL,key_nonce BLOB NOT NULL,wrapped_key BLOB NOT NULL,PRIMARY KEY (envelope_id, recipient_pubkey),FOREIGN KEY (envelope_id) REFERENCES gossip_envelopes(id) ON DELETE CASCADE);";
-const CREATE_IDX_ENV_RECIPIENT: &str = "CREATE INDEX IF NOT EXISTS idx_gossip_env_recipient ON gossip_envelope_recipients(recipient_pubkey);";
-const CREATE_USERS: &str = "CREATE TABLE IF NOT EXISTS users (    id INTEGER PRIMARY KEY AUTOINCREMENT,    pubkey TEXT NOT NULL UNIQUE,    username TEXT NOT NULL,    age INTEGER,    registration_transaction_id INTEGER,    created_at INTEGER NOT NULL DEFAULT (strftime('%s','now')),    updated_at INTEGER NOT NULL DEFAULT (strftime('%s','now')),    is_active INTEGER DEFAULT 1,    is_fledgling INTEGER NOT NULL DEFAULT 0,    fledgling_sponsor_pubkey TEXT,    role TEXT NOT NULL DEFAULT 'user',    removed_at INTEGER,    removed_by TEXT);";
-const ADD_USERS_IS_FLEDGLING: &str = "ALTER TABLE users ADD COLUMN is_fledgling INTEGER NOT NULL DEFAULT 0;";
-const ADD_USERS_FLEDGLING_SPONSOR: &str = "ALTER TABLE users ADD COLUMN fledgling_sponsor_pubkey TEXT;";
-const ADD_USERS_ROLE: &str = "ALTER TABLE users ADD COLUMN role TEXT NOT NULL DEFAULT 'user';";
-const ADD_USERS_MEMBERSHIP_KIND: &str =
-    "ALTER TABLE users ADD COLUMN membership_kind TEXT NOT NULL DEFAULT 'resident';";
-const ADD_USERS_REMOVED_AT: &str = "ALTER TABLE users ADD COLUMN removed_at INTEGER;";
-const ADD_USERS_REMOVED_BY: &str = "ALTER TABLE users ADD COLUMN removed_by TEXT;";
-const CREATE_ROLES: &str = "CREATE TABLE IF NOT EXISTS roles (    id INTEGER PRIMARY KEY AUTOINCREMENT,    name TEXT NOT NULL UNIQUE,    description TEXT,    created_at INTEGER NOT NULL DEFAULT (strftime('%s','now')),    updated_at INTEGER NOT NULL DEFAULT (strftime('%s','now')));";
-const CREATE_PERMISSIONS: &str = "CREATE TABLE IF NOT EXISTS permissions (    id INTEGER PRIMARY KEY AUTOINCREMENT,    name TEXT NOT NULL UNIQUE,    permission_flags INTEGER NOT NULL,    scope_flags INTEGER NOT NULL,    condition_flags INTEGER NOT NULL,    category INTEGER NOT NULL,    description TEXT,    created_at INTEGER NOT NULL DEFAULT (strftime('%s','now')),    updated_at INTEGER NOT NULL DEFAULT (strftime('%s','now')));";
-const CREATE_USER_ROLES: &str = "CREATE TABLE IF NOT EXISTS user_roles (    id INTEGER PRIMARY KEY AUTOINCREMENT,    user_id INTEGER NOT NULL,    role_id INTEGER NOT NULL,    assigned_at INTEGER NOT NULL DEFAULT (strftime('%s','now')),    assigned_by_user_id INTEGER,    assignment_transaction_id INTEGER,    is_active INTEGER DEFAULT 1,    UNIQUE(user_id, role_id));";
-const CREATE_ROLE_PERMISSIONS: &str = "CREATE TABLE IF NOT EXISTS role_permissions (    id INTEGER PRIMARY KEY AUTOINCREMENT,    role_id INTEGER NOT NULL,    permission_id INTEGER NOT NULL,    granted_at INTEGER NOT NULL DEFAULT (strftime('%s','now')),    granted_by_user_id INTEGER,    grant_transaction_id INTEGER,    scope_flags INTEGER NOT NULL DEFAULT 0,    condition_flags INTEGER NOT NULL DEFAULT 0,    time_start INTEGER,    time_end INTEGER,    is_active INTEGER DEFAULT 1,    UNIQUE(role_id, permission_id));";
-const CREATE_TRANSACTION_PERMISSIONS: &str = "CREATE TABLE IF NOT EXISTS transaction_permissions (    txn_type INTEGER PRIMARY KEY,    required_permission INTEGER NOT NULL,    required_scope INTEGER NOT NULL);";
-const CREATE_GOSSIP_SEEN: &str =
-    "CREATE TABLE IF NOT EXISTS gossip_seen (    digest BLOB PRIMARY KEY,    expires_at INTEGER NOT NULL);";
-const CREATE_NODES: &str = "CREATE TABLE IF NOT EXISTS nodes (    node_id TEXT PRIMARY KEY,    node_name TEXT NOT NULL,    hostname TEXT NOT NULL,    gossip_port INTEGER NOT NULL,    api_port INTEGER NOT NULL,    discovery_mode TEXT NOT NULL,    hostname_prefix TEXT,    dns_domain TEXT,    created_at INTEGER NOT NULL DEFAULT (strftime('%s','now')),    updated_at INTEGER NOT NULL DEFAULT (strftime('%s','now')));";
-const CREATE_IDX_USERS_PUBKEY: &str =
-    "CREATE INDEX IF NOT EXISTS idx_users_pubkey ON users(pubkey);";
-const CREATE_IDX_ROLES_NAME: &str = "CREATE INDEX IF NOT EXISTS idx_roles_name ON roles(name);";
-const CREATE_IDX_USER_ROLES_USER: &str =
-    "CREATE INDEX IF NOT EXISTS idx_user_roles_user ON user_roles(user_id);";
-const CREATE_IDX_USER_ROLES_ROLE: &str =
-    "CREATE INDEX IF NOT EXISTS idx_user_roles_role ON user_roles(role_id);";
-const CREATE_IDX_ROLE_PERMS_ROLE: &str =
-    "CREATE INDEX IF NOT EXISTS idx_role_permissions_role ON role_permissions(role_id);";
-const CREATE_IDX_SEEN_EXPIRES: &str =
-    "CREATE INDEX IF NOT EXISTS idx_gossip_seen_expires ON gossip_seen(expires_at);";
-const CREATE_IDX_NODES_ID: &str =
-    "CREATE INDEX IF NOT EXISTS idx_nodes_node_id ON nodes(node_id);";
-
-const CREATE_USER_MESSAGES: &str = "CREATE TABLE IF NOT EXISTS user_messages (id INTEGER PRIMARY KEY AUTOINCREMENT,version INTEGER NOT NULL,timestamp INTEGER NOT NULL,sender_pubkey BLOB NOT NULL,recipient_pubkey BLOB NOT NULL,group_id BLOB,payload_nonce BLOB NOT NULL,ephemeral_pubkey BLOB NOT NULL,encrypted_payload BLOB NOT NULL,signature BLOB NOT NULL,expires_at INTEGER NOT NULL,created_at INTEGER NOT NULL DEFAULT (strftime('%s','now')));";
-const CREATE_MESSAGE_RECIPIENTS: &str = "CREATE TABLE IF NOT EXISTS message_recipients (message_id INTEGER NOT NULL,recipient_pubkey BLOB NOT NULL,key_nonce BLOB NOT NULL,wrapped_key BLOB NOT NULL,ord INTEGER,PRIMARY KEY (message_id, recipient_pubkey),FOREIGN KEY (message_id) REFERENCES user_messages(id) ON DELETE CASCADE);";
-const ADD_MESSAGE_RECIPIENTS_ORD: &str =
-    "ALTER TABLE message_recipients ADD COLUMN ord INTEGER;";
-const BACKFILL_MESSAGE_RECIPIENTS_ORD: &str = "UPDATE message_recipients SET ord = (SELECT COUNT(*) FROM message_recipients AS prior WHERE prior.message_id = message_recipients.message_id AND prior.rowid < message_recipients.rowid) WHERE ord IS NULL;";
-const CREATE_IDX_MSG_TIMESTAMP: &str =
-    "CREATE INDEX IF NOT EXISTS idx_user_messages_timestamp ON user_messages(timestamp DESC);";
-const CREATE_IDX_MSG_SENDER: &str = "CREATE INDEX IF NOT EXISTS idx_user_messages_sender ON user_messages(sender_pubkey, timestamp DESC);";
-const CREATE_IDX_MSG_RECIPIENT: &str = "CREATE INDEX IF NOT EXISTS idx_user_messages_recipient ON user_messages(recipient_pubkey, timestamp DESC);";
-const CREATE_IDX_MSG_CONVERSATION: &str = "CREATE INDEX IF NOT EXISTS idx_user_messages_conversation ON user_messages(sender_pubkey, recipient_pubkey, timestamp DESC);";
-const CREATE_IDX_MSG_GROUP: &str = "CREATE INDEX IF NOT EXISTS idx_user_messages_group ON user_messages(group_id, timestamp DESC) WHERE group_id IS NOT NULL;";
-const CREATE_IDX_MSG_EXPIRES: &str =
-    "CREATE INDEX IF NOT EXISTS idx_user_messages_expires ON user_messages(expires_at);";
-const CREATE_IDX_MSG_RECIPIENTS: &str = "CREATE INDEX IF NOT EXISTS idx_message_recipients_recipient ON message_recipients(recipient_pubkey);";
-
-const CREATE_LOCATION_UPDATES: &str = "CREATE TABLE IF NOT EXISTS location_updates (id INTEGER PRIMARY KEY AUTOINCREMENT,user_pubkey BLOB NOT NULL,timestamp INTEGER NOT NULL,payload_nonce BLOB NOT NULL,ephemeral_pubkey BLOB NOT NULL,encrypted_payload BLOB NOT NULL,signature BLOB NOT NULL,expires_at INTEGER NOT NULL,created_at INTEGER NOT NULL DEFAULT (strftime('%s','now')),is_envelope INTEGER NOT NULL DEFAULT 0);";
-const CREATE_LOCATION_KEYWRAPS: &str = "CREATE TABLE IF NOT EXISTS location_keywraps (location_id INTEGER NOT NULL,recipient_pubkey BLOB NOT NULL,key_nonce BLOB NOT NULL,wrapped_key BLOB NOT NULL,PRIMARY KEY (location_id, recipient_pubkey),FOREIGN KEY (location_id) REFERENCES location_updates(id) ON DELETE CASCADE);";
-const CREATE_IDX_LOC_USER_TS: &str = "CREATE INDEX IF NOT EXISTS idx_location_updates_user_timestamp ON location_updates(user_pubkey, timestamp DESC);";
-const CREATE_IDX_LOC_EXPIRES: &str =
-    "CREATE INDEX IF NOT EXISTS idx_location_updates_expires ON location_updates(expires_at);";
-const CREATE_IDX_LOC_KEYWRAPS: &str = "CREATE INDEX IF NOT EXISTS idx_location_keywraps_recipient ON location_keywraps(recipient_pubkey);";
-
-const CREATE_GOSSIP_PEERS: &str = "CREATE TABLE IF NOT EXISTS gossip_peers ( hostname TEXT PRIMARY KEY, gossip_port INTEGER NOT NULL, api_port INTEGER NOT NULL, node_pubkey BLOB, first_seen INTEGER NOT NULL, last_seen INTEGER NOT NULL, tags TEXT);";
-const ADD_PEERS_API_PORT: &str =
-    "ALTER TABLE gossip_peers ADD COLUMN api_port INTEGER NOT NULL DEFAULT 0;";
-const CREATE_IDX_PEERS_LAST_SEEN: &str =
-    "CREATE INDEX IF NOT EXISTS idx_gossip_peers_last_seen ON gossip_peers(last_seen);";
-const CREATE_IDX_PEERS_PUBKEY: &str =
-    "CREATE INDEX IF NOT EXISTS idx_gossip_peers_node_pubkey ON gossip_peers(node_pubkey);";
-const ADD_PEER_TLS_CERT_SHA256: &str =
-    "ALTER TABLE gossip_peers ADD COLUMN tls_cert_sha256 TEXT;";
-const ADD_BOX_PAIR_TLS: &str =
-    "ALTER TABLE box_pair_requests ADD COLUMN tls_cert_sha256 TEXT;";
-const CREATE_NODE_TRUST: &str = "CREATE TABLE IF NOT EXISTS node_trust ( node_pubkey BLOB PRIMARY KEY, hostname TEXT, trusted_at INTEGER NOT NULL, source TEXT NOT NULL DEFAULT '');";
-const CREATE_DEVICES: &str = "CREATE TABLE IF NOT EXISTS devices ( member_pubkey BLOB NOT NULL, device_pubkey BLOB NOT NULL, label TEXT NOT NULL DEFAULT '', cert BLOB NOT NULL, cert_hash BLOB NOT NULL, status TEXT NOT NULL DEFAULT 'active', issued_at INTEGER NOT NULL DEFAULT 0, expires_at INTEGER NOT NULL DEFAULT 0, revoked_at INTEGER, created_at INTEGER NOT NULL DEFAULT (strftime('%s','now')), updated_at INTEGER NOT NULL DEFAULT (strftime('%s','now')), backup_pubkey BLOB, PRIMARY KEY (member_pubkey, device_pubkey));";
-const ADD_DEVICES_BACKUP_PUBKEY: &str =
-    "ALTER TABLE devices ADD COLUMN backup_pubkey BLOB;";
-const CREATE_BACKUP_KEYS: &str = "CREATE TABLE IF NOT EXISTS backup_keys ( member_pubkey BLOB PRIMARY KEY, backup_pubkey BLOB, set_by BLOB NOT NULL, updated_at INTEGER NOT NULL DEFAULT 0, signature BLOB NOT NULL DEFAULT '');";
-const CREATE_PAIRING_CODES: &str = "CREATE TABLE IF NOT EXISTS pairing_codes ( code_hash BLOB PRIMARY KEY, member_pubkey BLOB NOT NULL, device_pubkey BLOB NOT NULL, display_name TEXT NOT NULL DEFAULT '', cert BLOB NOT NULL, cert_hash BLOB NOT NULL, status TEXT NOT NULL DEFAULT 'pending', created_at INTEGER NOT NULL, expires_at INTEGER NOT NULL, used_at INTEGER, invite_id TEXT, is_fledgling INTEGER NOT NULL DEFAULT 0, fledgling_sponsor_member_pubkey BLOB);";
-const ADD_PAIRING_INVITE_ID: &str = "ALTER TABLE pairing_codes ADD COLUMN invite_id TEXT;";
-const ADD_PAIRING_IS_FLEDGLING: &str = "ALTER TABLE pairing_codes ADD COLUMN is_fledgling INTEGER NOT NULL DEFAULT 0;";
-const ADD_PAIRING_FLEDGLING_SPONSOR: &str =
-    "ALTER TABLE pairing_codes ADD COLUMN fledgling_sponsor_member_pubkey BLOB;";
-const CREATE_BOX_PAIR_REQUESTS: &str = "CREATE TABLE IF NOT EXISTS box_pair_requests ( id INTEGER PRIMARY KEY AUTOINCREMENT, node_pubkey BLOB NOT NULL UNIQUE, address TEXT NOT NULL, gossip_port INTEGER NOT NULL, api_port INTEGER NOT NULL, status TEXT NOT NULL DEFAULT 'pending', requested_at INTEGER NOT NULL, resolved_at INTEGER);";
-const CREATE_PRESENCE_CHALLENGES: &str = "CREATE TABLE IF NOT EXISTS presence_challenges ( code_hash BLOB PRIMARY KEY, nonce_hash BLOB NOT NULL, status TEXT NOT NULL DEFAULT 'pending', created_at INTEGER NOT NULL, expires_at INTEGER NOT NULL, used_at INTEGER);";
-const CREATE_REMOTE_INVITES: &str = "CREATE TABLE IF NOT EXISTS remote_invites ( invite_id TEXT PRIMARY KEY, joiner_member_pubkey BLOB, role TEXT NOT NULL DEFAULT 'user', sponsor BLOB NOT NULL, membership_kind TEXT NOT NULL DEFAULT 'resident', household_id TEXT NOT NULL DEFAULT '', expires_at INTEGER NOT NULL, created_at INTEGER NOT NULL, signature BLOB NOT NULL DEFAULT X'', status TEXT NOT NULL DEFAULT 'pending', used_at INTEGER, issuer BLOB, verifier_hash BLOB, sealed_payload TEXT NOT NULL DEFAULT '', failed_attempts INTEGER NOT NULL DEFAULT 0);";
-const ADD_REMOTE_INVITE_ISSUER: &str = "ALTER TABLE remote_invites ADD COLUMN issuer BLOB;";
-const ADD_REMOTE_INVITE_VERIFIER_HASH: &str = "ALTER TABLE remote_invites ADD COLUMN verifier_hash BLOB;";
-const ADD_REMOTE_INVITE_SEALED_PAYLOAD: &str = "ALTER TABLE remote_invites ADD COLUMN sealed_payload TEXT NOT NULL DEFAULT '';";
-const ADD_REMOTE_INVITE_FAILED_ATTEMPTS: &str = "ALTER TABLE remote_invites ADD COLUMN failed_attempts INTEGER NOT NULL DEFAULT 0;";
-const ADD_PAIRING_REMOTE_INVITE_ID: &str =
-    "ALTER TABLE pairing_codes ADD COLUMN remote_invite_id TEXT;";
-const ADD_USERS_REMOTE_ADDED: &str =
-    "ALTER TABLE users ADD COLUMN remote_added INTEGER NOT NULL DEFAULT 0;";
-const ADD_USERS_REMOTE_CLEARED_AT: &str = "ALTER TABLE users ADD COLUMN remote_cleared_at INTEGER;";
-const CREATE_NEIGHBORHOOD_MEMBERS: &str = "CREATE TABLE IF NOT EXISTS neighborhood_members ( household_founder_pubkey BLOB PRIMARY KEY, household_name TEXT NOT NULL DEFAULT '', neighborhood_founder_pubkey BLOB NOT NULL, status TEXT NOT NULL DEFAULT 'pending', admitted_at INTEGER NOT NULL DEFAULT 0, admit_signature BLOB NOT NULL DEFAULT X'', accepted_at INTEGER, accept_signature BLOB NOT NULL DEFAULT X'', removed_at INTEGER, removed_signature BLOB NOT NULL DEFAULT X'');";
-const ADD_NBH_REMOVED_AT: &str = "ALTER TABLE neighborhood_members ADD COLUMN removed_at INTEGER;";
-const ADD_NBH_REMOVED_SIG: &str = "ALTER TABLE neighborhood_members ADD COLUMN removed_signature BLOB NOT NULL DEFAULT X'';";
-const CREATE_NEIGHBORHOOD_FAMILY_ROSTERS: &str = "CREATE TABLE IF NOT EXISTS neighborhood_family_rosters ( household_founder_pubkey BLOB PRIMARY KEY, member_pubkeys BLOB NOT NULL DEFAULT X'', updated_at INTEGER NOT NULL DEFAULT 0, signature BLOB NOT NULL DEFAULT X'');";
-const CREATE_NEIGHBORHOOD_GUEST_VISITS: &str = "CREATE TABLE IF NOT EXISTS neighborhood_guest_visits ( visit_id TEXT PRIMARY KEY, visitor_member_pubkey BLOB NOT NULL, visitor_household_founder_pubkey BLOB NOT NULL, host_household_founder_pubkey BLOB NOT NULL, status TEXT NOT NULL DEFAULT 'pending', knocked_at INTEGER NOT NULL DEFAULT 0, admitted_at INTEGER, expires_at INTEGER, closed_at INTEGER, knock_signature BLOB NOT NULL DEFAULT X'', admit_signature BLOB, closed_by BLOB, close_reason TEXT);";
-const CREATE_FRONTDOOR_INVITES: &str = "CREATE TABLE IF NOT EXISTS frontdoor_invites ( invite_id TEXT PRIMARY KEY, direction TEXT NOT NULL DEFAULT 'incoming', neighborhood_name TEXT NOT NULL DEFAULT '', neighborhood_dataset TEXT NOT NULL DEFAULT '', neighborhood_founder_pubkey BLOB NOT NULL, neighborhood_household_id TEXT NOT NULL DEFAULT '', founding_box_url TEXT NOT NULL DEFAULT '', founding_tls_cert_sha256 TEXT, invited_household_founder_pubkey BLOB, invited_household_name TEXT NOT NULL DEFAULT '', member_families_json TEXT NOT NULL DEFAULT '[]', target_box_url TEXT NOT NULL DEFAULT '', transport TEXT NOT NULL DEFAULT 'words', status TEXT NOT NULL DEFAULT 'pending', verifier_hash BLOB NOT NULL, sealed_payload TEXT NOT NULL DEFAULT '', failed_attempts INTEGER NOT NULL DEFAULT 0, signature BLOB NOT NULL DEFAULT X'', created_at INTEGER NOT NULL DEFAULT 0, expires_at INTEGER NOT NULL DEFAULT 0, resolved_at INTEGER);";
-const CREATE_STREAM_TOKENS: &str = "CREATE TABLE IF NOT EXISTS stream_tokens ( token_hash BLOB PRIMARY KEY, member_pubkey BLOB NOT NULL, blob_id BLOB NOT NULL, created_at INTEGER NOT NULL, expires_at INTEGER NOT NULL);";
-const CREATE_PUSH_TOKENS: &str = "CREATE TABLE IF NOT EXISTS push_tokens ( member_pubkey BLOB NOT NULL, device_pubkey BLOB NOT NULL, platform TEXT NOT NULL, token TEXT NOT NULL, environment TEXT NOT NULL DEFAULT 'sandbox', updated_at INTEGER NOT NULL DEFAULT 0, PRIMARY KEY (device_pubkey, platform));";
-const CREATE_CALL_STATS: &str = "CREATE TABLE IF NOT EXISTS call_stats ( id INTEGER PRIMARY KEY AUTOINCREMENT, call_id TEXT NOT NULL, role TEXT NOT NULL, duration_seconds REAL NOT NULL, path TEXT NOT NULL, packets_lost_pct REAL NOT NULL, jitter_ms REAL NOT NULL, rtt_ms REAL NOT NULL, ended_reason TEXT NOT NULL DEFAULT '', member_pubkey BLOB NOT NULL, device_pubkey BLOB NOT NULL, received_at INTEGER NOT NULL DEFAULT 0);";
-const CREATE_ENROLLMENTS: &str = "CREATE TABLE IF NOT EXISTS enrollments ( id INTEGER PRIMARY KEY AUTOINCREMENT, member_pubkey BLOB NOT NULL, device_pubkey BLOB NOT NULL, cert_hash BLOB NOT NULL, approver_kind TEXT NOT NULL, approver_member_pubkey BLOB, approver_device_pubkey BLOB, approval_signature BLOB NOT NULL, approval_timestamp INTEGER NOT NULL DEFAULT 0, created_at INTEGER NOT NULL);";
-const CREATE_RECOVERY_APPROVERS: &str = "CREATE TABLE IF NOT EXISTS recovery_approvers ( recovery_pubkey BLOB PRIMARY KEY, label TEXT NOT NULL DEFAULT '', created_at INTEGER NOT NULL);";
-const CREATE_MESSAGE_SESSIONS: &str = "CREATE TABLE IF NOT EXISTS message_sessions ( message_id INTEGER PRIMARY KEY, session_id BLOB NOT NULL, message_index INTEGER NOT NULL, FOREIGN KEY (message_id) REFERENCES user_messages(id) ON DELETE CASCADE);";
-const CREATE_SESSIONS: &str = "CREATE TABLE IF NOT EXISTS sessions ( session_id BLOB NOT NULL, owner_device_pubkey BLOB NOT NULL, group_id BLOB NOT NULL, sender_member_pubkey BLOB NOT NULL, sender_device_pubkey BLOB NOT NULL, direction TEXT NOT NULL DEFAULT 'received', chain_key BLOB NOT NULL, next_index INTEGER NOT NULL DEFAULT 0, created_at INTEGER NOT NULL DEFAULT (strftime('%s','now')), updated_at INTEGER NOT NULL DEFAULT (strftime('%s','now')), PRIMARY KEY (session_id, owner_device_pubkey));";
-const CREATE_SESSION_SKIPPED_KEYS: &str = "CREATE TABLE IF NOT EXISTS session_skipped_keys ( session_id BLOB NOT NULL, owner_device_pubkey BLOB NOT NULL, message_index INTEGER NOT NULL, message_key BLOB NOT NULL, PRIMARY KEY (session_id, owner_device_pubkey, message_index));";
-const CREATE_GROUP_KEY_SHARES: &str = "CREATE TABLE IF NOT EXISTS group_key_shares ( id INTEGER PRIMARY KEY AUTOINCREMENT, session_id BLOB NOT NULL, group_id BLOB NOT NULL, sender_member_pubkey BLOB NOT NULL, sender_device_pubkey BLOB NOT NULL, recipient_member_pubkey BLOB NOT NULL, recipient_device_pubkey BLOB NOT NULL, envelope BLOB NOT NULL, created_at INTEGER NOT NULL DEFAULT (strftime('%s','now')));";
-const CREATE_PARENT_LINKS: &str = "CREATE TABLE IF NOT EXISTS parent_links ( parent_member_pubkey BLOB NOT NULL, child_member_pubkey BLOB NOT NULL, created_at INTEGER NOT NULL DEFAULT (strftime('%s','now')), PRIMARY KEY (parent_member_pubkey, child_member_pubkey));";
-const CREATE_VISIBILITY_SETTINGS: &str = "CREATE TABLE IF NOT EXISTS visibility_settings ( child_member_pubkey BLOB PRIMARY KEY, level TEXT NOT NULL DEFAULT 'none', monitored INTEGER NOT NULL DEFAULT 0, set_by BLOB NOT NULL, updated_at INTEGER NOT NULL DEFAULT (strftime('%s','now')));";
-const ADD_VISIBILITY_MONITORED: &str =
-    "ALTER TABLE visibility_settings ADD COLUMN monitored INTEGER NOT NULL DEFAULT 0;";
-const CREATE_HOUSEHOLD_SETTINGS: &str = "CREATE TABLE IF NOT EXISTS household_settings ( key TEXT PRIMARY KEY, value TEXT NOT NULL, set_by BLOB, updated_at INTEGER NOT NULL DEFAULT 0);";
-const CREATE_CONVERSATION_MEMBERS: &str = "CREATE TABLE IF NOT EXISTS conversation_members ( group_id BLOB NOT NULL, member_pubkey BLOB NOT NULL, joined_at INTEGER NOT NULL DEFAULT (strftime('%s','now')), PRIMARY KEY (group_id, member_pubkey));";
-const CREATE_GROUPS: &str = "CREATE TABLE IF NOT EXISTS groups ( group_id BLOB PRIMARY KEY, name TEXT NOT NULL DEFAULT '', creator_pubkey BLOB NOT NULL, created_at INTEGER NOT NULL, archived_at INTEGER);";
-const ADD_GROUPS_ARCHIVED_AT: &str = "ALTER TABLE groups ADD COLUMN archived_at INTEGER;";
-const ADD_GROUPS_IS_BULLETIN: &str =
-    "ALTER TABLE groups ADD COLUMN is_bulletin INTEGER NOT NULL DEFAULT 0;";
-/// At most one bulletin per dataset, enforced by the store.
-const CREATE_GROUPS_ONE_BULLETIN: &str = "CREATE UNIQUE INDEX IF NOT EXISTS idx_groups_one_bulletin ON groups(is_bulletin) WHERE is_bulletin = 1;";
-const CREATE_GROUP_RETIRED_SESSIONS: &str = "CREATE TABLE IF NOT EXISTS group_retired_sessions ( session_id BLOB PRIMARY KEY, group_id BLOB NOT NULL, retired_at INTEGER NOT NULL);";
-const CREATE_MESSAGE_SESSION_RECIPIENTS: &str = "CREATE TABLE IF NOT EXISTS message_session_recipients ( id INTEGER PRIMARY KEY AUTOINCREMENT, message_id INTEGER NOT NULL, recipient_pubkey BLOB NOT NULL, FOREIGN KEY (message_id) REFERENCES user_messages(id) ON DELETE CASCADE);";
-const CREATE_EVENTS: &str = "CREATE TABLE IF NOT EXISTS events ( event_id BLOB PRIMARY KEY, title TEXT NOT NULL DEFAULT '', notes TEXT NOT NULL DEFAULT '', location TEXT NOT NULL DEFAULT '', start_unix INTEGER NOT NULL DEFAULT 0, end_unix INTEGER NOT NULL DEFAULT 0, timezone TEXT NOT NULL DEFAULT '', all_day INTEGER NOT NULL DEFAULT 0, rrule TEXT NOT NULL DEFAULT '', created_by BLOB NOT NULL, created_at INTEGER NOT NULL DEFAULT 0, updated_at INTEGER NOT NULL DEFAULT 0, deleted INTEGER NOT NULL DEFAULT 0, envelope_digest BLOB NOT NULL, payload BLOB NOT NULL);";
-const CREATE_EVENTS_META: &str = "CREATE TABLE IF NOT EXISTS events_meta ( key TEXT PRIMARY KEY, value INTEGER NOT NULL);";
-const CREATE_IDX_EVENTS_START: &str = "CREATE INDEX IF NOT EXISTS idx_events_start ON events(start_unix);";
-const CREATE_REACTIONS: &str = "CREATE TABLE IF NOT EXISTS reactions ( target_id TEXT NOT NULL, actor_member_pubkey BLOB NOT NULL, context TEXT NOT NULL DEFAULT '', emoji TEXT NOT NULL DEFAULT '', removed INTEGER NOT NULL DEFAULT 0, updated_at INTEGER NOT NULL DEFAULT 0, envelope_digest BLOB NOT NULL, payload BLOB NOT NULL, PRIMARY KEY (target_id, actor_member_pubkey));";
-const CREATE_REACTIONS_META: &str = "CREATE TABLE IF NOT EXISTS reactions_meta ( key TEXT PRIMARY KEY, value INTEGER NOT NULL);";
-const CREATE_IDX_REACTIONS_CONTEXT: &str = "CREATE INDEX IF NOT EXISTS idx_reactions_context ON reactions(context, target_id);";
-const CREATE_MEMBER_LOCATIONS: &str = "CREATE TABLE IF NOT EXISTS member_locations ( actor_member_pubkey BLOB PRIMARY KEY, latitude REAL NOT NULL DEFAULT 0, longitude REAL NOT NULL DEFAULT 0, accuracy REAL NOT NULL DEFAULT 0, sharing_off INTEGER NOT NULL DEFAULT 0, updated_at INTEGER NOT NULL DEFAULT 0, envelope_digest BLOB NOT NULL, payload BLOB NOT NULL);";
-const CREATE_MEMBER_LOCATIONS_META: &str = "CREATE TABLE IF NOT EXISTS member_locations_meta ( key TEXT PRIMARY KEY, value INTEGER NOT NULL);";
-const CREATE_BLOBS: &str = "CREATE TABLE IF NOT EXISTS blobs ( blob_id BLOB PRIMARY KEY, size INTEGER NOT NULL DEFAULT 0, kind TEXT NOT NULL DEFAULT '', filename TEXT NOT NULL DEFAULT '', sender_member_pubkey BLOB NOT NULL, sender_device_pubkey BLOB NOT NULL, group_id BLOB, session_id BLOB, created_at INTEGER NOT NULL DEFAULT 0, updated_at INTEGER NOT NULL DEFAULT 0, deleted INTEGER NOT NULL DEFAULT 0, envelope_digest BLOB NOT NULL, payload BLOB NOT NULL);";
-const CREATE_BLOBS_META: &str = "CREATE TABLE IF NOT EXISTS blobs_meta ( key TEXT PRIMARY KEY, value INTEGER NOT NULL);";
-const CREATE_HOUSEHOLD_CONFIG: &str = "CREATE TABLE IF NOT EXISTS household_config ( key TEXT PRIMARY KEY, value TEXT NOT NULL, updated_by BLOB, updated_at INTEGER NOT NULL DEFAULT 0);";
-const CREATE_WATCH_ITEMS: &str = "CREATE TABLE IF NOT EXISTS watch_items ( item_id BLOB PRIMARY KEY, title TEXT NOT NULL DEFAULT '', kind TEXT NOT NULL DEFAULT '', show_title TEXT NOT NULL DEFAULT '', season INTEGER NOT NULL DEFAULT 0, episode INTEGER NOT NULL DEFAULT 0, runtime_seconds INTEGER NOT NULL DEFAULT 0, media_blob_id BLOB NOT NULL, poster_blob_id BLOB, format TEXT NOT NULL DEFAULT '', added_by_member_pubkey BLOB NOT NULL, added_by_device_pubkey BLOB NOT NULL, created_at INTEGER NOT NULL DEFAULT 0, updated_at INTEGER NOT NULL DEFAULT 0, deleted INTEGER NOT NULL DEFAULT 0, envelope_digest BLOB NOT NULL, payload BLOB NOT NULL);";
-const CREATE_WATCH_ITEMS_META: &str = "CREATE TABLE IF NOT EXISTS watch_items_meta ( key TEXT PRIMARY KEY, value INTEGER NOT NULL);";
-const CREATE_WATCH_PROGRESS: &str = "CREATE TABLE IF NOT EXISTS watch_progress ( actor_member_pubkey BLOB NOT NULL, item_id BLOB NOT NULL, position_seconds INTEGER NOT NULL DEFAULT 0, watched INTEGER NOT NULL DEFAULT 0, updated_at INTEGER NOT NULL DEFAULT 0, actor_device_pubkey BLOB NOT NULL, envelope_digest BLOB NOT NULL, payload BLOB NOT NULL, PRIMARY KEY (actor_member_pubkey, item_id));";
-const CREATE_WATCH_PROGRESS_META: &str = "CREATE TABLE IF NOT EXISTS watch_progress_meta ( key TEXT PRIMARY KEY, value INTEGER NOT NULL);";
-const CREATE_CALL_SIGNALS: &str = "CREATE TABLE IF NOT EXISTS call_signals ( id INTEGER PRIMARY KEY AUTOINCREMENT, call_id BLOB NOT NULL, kind TEXT NOT NULL DEFAULT '', from_member_pubkey BLOB NOT NULL, from_device_pubkey BLOB NOT NULL, to_member_pubkey BLOB NOT NULL, to_device_pubkey BLOB NOT NULL, media_fingerprint TEXT NOT NULL DEFAULT '', payload TEXT NOT NULL DEFAULT '', created_at INTEGER NOT NULL DEFAULT 0, envelope_digest BLOB NOT NULL, payload_bytes BLOB NOT NULL);";
-const CREATE_CALL_SIGNALS_META: &str = "CREATE TABLE IF NOT EXISTS call_signals_meta ( key TEXT PRIMARY KEY, value INTEGER NOT NULL);";
-const CREATE_IDX_CALL_SIGNALS_TO: &str = "CREATE INDEX IF NOT EXISTS idx_call_signals_to ON call_signals(to_device_pubkey, created_at);";
-const CREATE_TV_STATE: &str = "CREATE TABLE IF NOT EXISTS tv_state ( id INTEGER PRIMARY KEY CHECK (id = 1), item_id BLOB, status TEXT NOT NULL DEFAULT 'off', position_seconds INTEGER NOT NULL DEFAULT 0, playback_rate REAL NOT NULL DEFAULT 1.0, stamped_at INTEGER NOT NULL DEFAULT 0, remote_member_pubkey BLOB, remote_device_pubkey BLOB, session_id BLOB, updated_at INTEGER NOT NULL DEFAULT 0, actor_member_pubkey BLOB, actor_device_pubkey BLOB, envelope_digest BLOB NOT NULL, payload BLOB NOT NULL);";
-const ADD_TV_STATE_PLAYBACK_RATE: &str = "ALTER TABLE tv_state ADD COLUMN playback_rate REAL NOT NULL DEFAULT 1.0;";
-const CREATE_TV_STATE_META: &str = "CREATE TABLE IF NOT EXISTS tv_state_meta ( key TEXT PRIMARY KEY, value INTEGER NOT NULL);";
-const CREATE_COUCH_SEATS: &str = "CREATE TABLE IF NOT EXISTS couch_seats ( actor_member_pubkey BLOB NOT NULL, session_id BLOB NOT NULL, seated INTEGER NOT NULL DEFAULT 0, updated_at INTEGER NOT NULL DEFAULT 0, actor_device_pubkey BLOB NOT NULL, envelope_digest BLOB NOT NULL, payload BLOB NOT NULL, PRIMARY KEY (actor_member_pubkey, session_id));";
-const CREATE_COUCH_SEATS_META: &str = "CREATE TABLE IF NOT EXISTS couch_seats_meta ( key TEXT PRIMARY KEY, value INTEGER NOT NULL);";
-const CREATE_COUCH_CHAT: &str = "CREATE TABLE IF NOT EXISTS couch_chat ( id INTEGER PRIMARY KEY AUTOINCREMENT, session_id BLOB NOT NULL, message_id BLOB NOT NULL, kind TEXT NOT NULL DEFAULT '', text TEXT NOT NULL DEFAULT '', created_at INTEGER NOT NULL DEFAULT 0, actor_member_pubkey BLOB NOT NULL, actor_device_pubkey BLOB NOT NULL, envelope_digest BLOB NOT NULL, payload BLOB NOT NULL);";
-const CREATE_COUCH_CHAT_META: &str = "CREATE TABLE IF NOT EXISTS couch_chat_meta ( key TEXT PRIMARY KEY, value INTEGER NOT NULL);";
-const CREATE_IDX_COUCH_CHAT_SESSION: &str = "CREATE INDEX IF NOT EXISTS idx_couch_chat_session ON couch_chat(session_id, created_at, message_id);";
-const CREATE_MISSED_NOTES: &str = "CREATE TABLE IF NOT EXISTS missed_notes ( id INTEGER PRIMARY KEY AUTOINCREMENT, call_id BLOB NOT NULL, caller_member_pubkey BLOB NOT NULL, caller_device_pubkey BLOB NOT NULL, callee_member_pubkey BLOB NOT NULL, created_at INTEGER NOT NULL DEFAULT 0, voice_blob_id BLOB, voice_duration_seconds INTEGER NOT NULL DEFAULT 0, voice_format TEXT NOT NULL DEFAULT '', envelope_digest BLOB NOT NULL, payload_bytes BLOB NOT NULL);";
-const CREATE_MISSED_NOTES_META: &str = "CREATE TABLE IF NOT EXISTS missed_notes_meta ( key TEXT PRIMARY KEY, value INTEGER NOT NULL);";
-const CREATE_IDX_MISSED_NOTES_CALLEE: &str = "CREATE INDEX IF NOT EXISTS idx_missed_notes_callee ON missed_notes(callee_member_pubkey, created_at DESC);";
-const CREATE_GAME_RECORDS: &str = "CREATE TABLE IF NOT EXISTS game_records ( id INTEGER PRIMARY KEY AUTOINCREMENT, game_id BLOB NOT NULL, seq INTEGER NOT NULL, kind TEXT NOT NULL DEFAULT '', game_kind TEXT NOT NULL DEFAULT '', actor_member_pubkey BLOB NOT NULL, actor_device_pubkey BLOB NOT NULL, players BLOB NOT NULL, payload BLOB NOT NULL, created_at INTEGER NOT NULL DEFAULT 0, envelope_digest BLOB NOT NULL, payload_bytes BLOB NOT NULL);";
-const CREATE_GAME_RECORDS_META: &str = "CREATE TABLE IF NOT EXISTS game_records_meta ( key TEXT PRIMARY KEY, value INTEGER NOT NULL);";
-const CREATE_IDX_GAME_RECORDS_GAME: &str = "CREATE INDEX IF NOT EXISTS idx_game_records_game ON game_records(game_id, seq);";
-const CREATE_GAME_CHATS: &str = "CREATE TABLE IF NOT EXISTS game_chats ( id INTEGER PRIMARY KEY AUTOINCREMENT, game_id BLOB NOT NULL, chat_id BLOB NOT NULL, text TEXT NOT NULL DEFAULT '', created_at INTEGER NOT NULL DEFAULT 0, actor_member_pubkey BLOB NOT NULL, actor_device_pubkey BLOB NOT NULL, envelope_digest BLOB NOT NULL, payload BLOB NOT NULL);";
-const CREATE_GAME_CHATS_META: &str = "CREATE TABLE IF NOT EXISTS game_chats_meta ( key TEXT PRIMARY KEY, value INTEGER NOT NULL);";
-const CREATE_IDX_GAME_CHATS_GAME: &str = "CREATE INDEX IF NOT EXISTS idx_game_chats_game ON game_chats(game_id, created_at, chat_id);";
-const CREATE_PHOTO_COMMENTS: &str = "CREATE TABLE IF NOT EXISTS photo_comments ( id INTEGER PRIMARY KEY AUTOINCREMENT, photo_blob_id BLOB NOT NULL, comment_id BLOB NOT NULL, text TEXT NOT NULL DEFAULT '', created_at INTEGER NOT NULL DEFAULT 0, actor_member_pubkey BLOB NOT NULL, actor_device_pubkey BLOB NOT NULL, envelope_id INTEGER NOT NULL DEFAULT 0, envelope_digest BLOB NOT NULL, payload BLOB NOT NULL);";
-const CREATE_PHOTO_COMMENTS_META: &str = "CREATE TABLE IF NOT EXISTS photo_comments_meta ( key TEXT PRIMARY KEY, value INTEGER NOT NULL);";
-const CREATE_IDX_PHOTO_COMMENTS: &str = "CREATE INDEX IF NOT EXISTS idx_photo_comments_photo ON photo_comments(photo_blob_id, envelope_id);";
-const CREATE_PHOTO_POSTS: &str = "CREATE TABLE IF NOT EXISTS photo_posts ( blob_id BLOB PRIMARY KEY, post_id BLOB NOT NULL, caption TEXT NOT NULL DEFAULT '', poster_member_pubkey BLOB NOT NULL, poster_device_pubkey BLOB NOT NULL, created_at INTEGER NOT NULL DEFAULT 0, envelope_id INTEGER NOT NULL DEFAULT 0, envelope_digest BLOB NOT NULL, payload BLOB NOT NULL);";
-const CREATE_PHOTO_POSTS_META: &str = "CREATE TABLE IF NOT EXISTS photo_posts_meta ( key TEXT PRIMARY KEY, value INTEGER NOT NULL);";
-const CREATE_LOBBY_PRESENCE: &str = "CREATE TABLE IF NOT EXISTS lobby_presence ( room TEXT NOT NULL, actor_member_pubkey BLOB NOT NULL, action TEXT NOT NULL DEFAULT '', ts INTEGER NOT NULL DEFAULT 0, actor_device_pubkey BLOB NOT NULL, envelope_digest BLOB NOT NULL, payload BLOB NOT NULL, PRIMARY KEY (room, actor_member_pubkey));";
-const CREATE_LOBBY_PRESENCE_META: &str = "CREATE TABLE IF NOT EXISTS lobby_presence_meta ( key TEXT PRIMARY KEY, value INTEGER NOT NULL);";
-const CREATE_LOBBY_SIGNALS: &str = "CREATE TABLE IF NOT EXISTS lobby_signals ( id INTEGER PRIMARY KEY AUTOINCREMENT, room TEXT NOT NULL, kind TEXT NOT NULL DEFAULT '', to_device_pubkey BLOB NOT NULL, to_member_pubkey BLOB NOT NULL, from_member_pubkey BLOB NOT NULL, from_device_pubkey BLOB NOT NULL, data TEXT NOT NULL DEFAULT '', ts INTEGER NOT NULL DEFAULT 0, envelope_digest BLOB NOT NULL, payload BLOB NOT NULL);";
-const CREATE_LOBBY_SIGNALS_META: &str = "CREATE TABLE IF NOT EXISTS lobby_signals_meta ( key TEXT PRIMARY KEY, value INTEGER NOT NULL);";
-const CREATE_IDX_LOBBY_SIGNALS_TO: &str = "CREATE INDEX IF NOT EXISTS idx_lobby_signals_to ON lobby_signals(to_member_pubkey, to_device_pubkey, ts);";
-const CREATE_HOUSE_ANNOUNCEMENTS: &str = "CREATE TABLE IF NOT EXISTS house_announcements ( id INTEGER PRIMARY KEY AUTOINCREMENT, text TEXT NOT NULL DEFAULT '', created_at INTEGER NOT NULL DEFAULT 0, actor_member_pubkey BLOB NOT NULL, actor_device_pubkey BLOB NOT NULL, envelope_id INTEGER NOT NULL DEFAULT 0, envelope_digest BLOB NOT NULL, payload BLOB NOT NULL);";
-const CREATE_HOUSE_ANNOUNCEMENTS_META: &str = "CREATE TABLE IF NOT EXISTS house_announcements_meta ( key TEXT PRIMARY KEY, value INTEGER NOT NULL);";
-const CREATE_IDX_HOUSE_ANNOUNCEMENTS: &str = "CREATE INDEX IF NOT EXISTS idx_house_announcements_created ON house_announcements(envelope_id);";
-const CREATE_MONITORING_FLAGS: &str = "CREATE TABLE IF NOT EXISTS monitoring_flags ( flag_id TEXT PRIMARY KEY, child_member BLOB NOT NULL, group_id BLOB NOT NULL, message_id BLOB NOT NULL, sender_member BLOB NOT NULL, category TEXT NOT NULL, score REAL NOT NULL, created_at INTEGER NOT NULL DEFAULT 0, envelope_id INTEGER NOT NULL DEFAULT 0, envelope_digest BLOB NOT NULL, payload BLOB NOT NULL, UNIQUE (message_id, category, child_member));";
-const CREATE_MONITORING_FLAGS_META: &str = "CREATE TABLE IF NOT EXISTS monitoring_flags_meta ( key TEXT PRIMARY KEY, value INTEGER NOT NULL);";
-const CREATE_IDX_MONITORING_FLAGS_CHILD: &str = "CREATE INDEX IF NOT EXISTS idx_monitoring_flags_child ON monitoring_flags(child_member, created_at);";
-const CREATE_EVENT_RSVPS: &str = "CREATE TABLE IF NOT EXISTS event_rsvps ( event_id BLOB NOT NULL, actor_member_pubkey BLOB NOT NULL, status TEXT NOT NULL DEFAULT '', updated_at INTEGER NOT NULL DEFAULT 0, actor_device_pubkey BLOB NOT NULL, envelope_digest BLOB NOT NULL, payload BLOB NOT NULL, PRIMARY KEY (event_id, actor_member_pubkey));";
-const CREATE_EVENT_RSVPS_META: &str = "CREATE TABLE IF NOT EXISTS event_rsvps_meta ( key TEXT PRIMARY KEY, value INTEGER NOT NULL);";
-const CREATE_IDX_EVENT_RSVPS: &str = "CREATE INDEX IF NOT EXISTS idx_event_rsvps_event ON event_rsvps(event_id, actor_member_pubkey);";
-const CREATE_CHORE_DEFINITIONS: &str = "CREATE TABLE IF NOT EXISTS chore_definitions ( chore_id INTEGER PRIMARY KEY, title TEXT NOT NULL DEFAULT '', kid_member_pubkey BLOB NOT NULL, repeat TEXT NOT NULL DEFAULT 'none', created_at INTEGER NOT NULL DEFAULT 0, creator_member_pubkey BLOB NOT NULL, creator_device_pubkey BLOB NOT NULL, deleted INTEGER NOT NULL DEFAULT 0, envelope_digest BLOB NOT NULL, payload BLOB NOT NULL);";
-const CREATE_CHORE_UPDATES: &str = "CREATE TABLE IF NOT EXISTS chore_updates ( id INTEGER PRIMARY KEY AUTOINCREMENT, chore_id INTEGER NOT NULL, action TEXT NOT NULL DEFAULT '', created_at INTEGER NOT NULL DEFAULT 0, actor_member_pubkey BLOB NOT NULL, actor_device_pubkey BLOB NOT NULL, envelope_id INTEGER NOT NULL DEFAULT 0, envelope_digest BLOB NOT NULL, payload BLOB NOT NULL);";
-const CREATE_CHORES_META: &str = "CREATE TABLE IF NOT EXISTS chores_meta ( key TEXT PRIMARY KEY, value INTEGER NOT NULL);";
-const CREATE_IDX_CHORE_UPDATES: &str = "CREATE INDEX IF NOT EXISTS idx_chore_updates_chore ON chore_updates(chore_id, envelope_id);";
 /// The base Apps enabled by default (Phase D1
 /// `GET /household/config`): every base App on. A parent
 /// replaces the list with `Store::household_set_enabled_apps`.
@@ -2157,77 +1974,6 @@ pub const DEFAULT_ENABLED_APPS: &[&str] = &[
     "files",
 ];
 
-/// Statements of `gossip_store_init`, in C execution order.
-const GOSSIP_SCHEMA: &[&str] = &[
-    CREATE_GOSSIP_MESSAGES,
-    CREATE_IDX_GOSSIP_EXPIRES,
-    CREATE_IDX_GOSSIP_SENDER,
-    CREATE_GOSSIP_ENVELOPES,
-    CREATE_IDX_ENV_EXPIRES,
-    CREATE_IDX_ENV_SENDER,
-    CREATE_ENVELOPE_RECIPIENTS,
-    CREATE_IDX_ENV_RECIPIENT,
-    CREATE_USERS,
-    CREATE_ROLES,
-    CREATE_PERMISSIONS,
-    CREATE_USER_ROLES,
-    CREATE_ROLE_PERMISSIONS,
-    CREATE_TRANSACTION_PERMISSIONS,
-    CREATE_GOSSIP_SEEN,
-    CREATE_NODES,
-    CREATE_IDX_USERS_PUBKEY,
-    CREATE_IDX_ROLES_NAME,
-    CREATE_IDX_USER_ROLES_USER,
-    CREATE_IDX_USER_ROLES_ROLE,
-    CREATE_IDX_ROLE_PERMS_ROLE,
-    CREATE_IDX_SEEN_EXPIRES,
-    CREATE_IDX_NODES_ID,
-];
-
-/// Statements of `schema_migrate` 0 -> 1. Note: like the C code,
-/// this omits `gossip_envelope_recipients` and `nodes`.
-const MIGRATE_0_TO_1: &[&str] = &[
-    CREATE_GOSSIP_MESSAGES,
-    CREATE_IDX_GOSSIP_EXPIRES,
-    CREATE_IDX_GOSSIP_SENDER,
-    CREATE_GOSSIP_ENVELOPES,
-    CREATE_IDX_ENV_EXPIRES,
-    CREATE_IDX_ENV_SENDER,
-    CREATE_USERS,
-    CREATE_ROLES,
-    CREATE_PERMISSIONS,
-    CREATE_USER_ROLES,
-    CREATE_ROLE_PERMISSIONS,
-    CREATE_TRANSACTION_PERMISSIONS,
-    CREATE_GOSSIP_SEEN,
-    CREATE_IDX_USERS_PUBKEY,
-    CREATE_IDX_ROLES_NAME,
-    CREATE_IDX_USER_ROLES_USER,
-    CREATE_IDX_USER_ROLES_ROLE,
-    CREATE_IDX_ROLE_PERMS_ROLE,
-    CREATE_IDX_SEEN_EXPIRES,
-];
-
-const MESSAGE_SCHEMA: &[&str] = &[
-    CREATE_USER_MESSAGES,
-    CREATE_MESSAGE_RECIPIENTS,
-    CREATE_MESSAGE_SESSIONS,
-    CREATE_IDX_MSG_TIMESTAMP,
-    CREATE_IDX_MSG_SENDER,
-    CREATE_IDX_MSG_RECIPIENT,
-    CREATE_IDX_MSG_CONVERSATION,
-    CREATE_IDX_MSG_GROUP,
-    CREATE_IDX_MSG_EXPIRES,
-    CREATE_IDX_MSG_RECIPIENTS,
-];
-
-const LOCATION_SCHEMA: &[&str] = &[
-    CREATE_LOCATION_UPDATES,
-    CREATE_LOCATION_KEYWRAPS,
-    CREATE_IDX_LOC_USER_TS,
-    CREATE_IDX_LOC_EXPIRES,
-    CREATE_IDX_LOC_KEYWRAPS,
-];
 // ---------------------------------------------------------------------------
 // Store (`database_gossip.c` global handle, as an owned connection)
 // ---------------------------------------------------------------------------
@@ -2331,69 +2077,21 @@ impl Store {
         &self.conn
     }
 
-    fn exec_all(&self, statements: &[&str]) -> Result<()> {
-        for sql in statements {
-            self.conn.execute_batch(sql)?;
-        }
+    /// Make the database ready for use. Every [`Store::open`] is
+    /// followed by this, before anything else.
+    pub fn init_schema(&self) -> Result<()> {
+        schema::upgrade(&self.conn)?;
+        self.users_member_role_bootstrap()?;
+        self.heal_blob_pubkeys()?;
         Ok(())
     }
 
-    /// Create every table of the package (convenience combining
-    /// `gossip_store_init` + `message_store_init` +
-    /// `location_store_init` + `gossip_peers_init`, the combination
-    /// the C test harness sets up). Idempotent.
-    pub fn init_schema(&self) -> Result<()> {
-        // Every table the code uses, idempotently (all DDL is
-        // IF NOT EXISTS / duplicate-tolerant), so opening any
-        // existing database vintage — e.g. a Pi DB with no
-        // household_config — self-heals at startup instead of
-        // failing later with "no such table". Startup (main)
-        // calls this on both paths; it also stamps schema_version.
-        self.gossip_store_init()?;
-        self.message_store_init()?;
-        self.location_store_init()?;
-        self.gossip_peers_init()?;
-        self.node_trust_init()?;
-        self.box_pair_init()?;
-        self.neighborhood_members_init()?;
-        self.devices_init()?;
-        self.pairings_init()?;
-        self.household_settings_init()?;
-        self.users_fledgling_columns_init()?;
-        self.enrollments_init()?;
-        self.recovery_approvers_init()?;
-        self.presence_challenges_init()?;
-        self.stream_tokens_init()?;
-        self.push_tokens_init()?;
-        self.call_stats_init()?;
-        self.message_sessions_init()?;
-        self.sessions_init()?;
-        self.groups_init()?;
-        self.monitoring_flags_init()?;
-        self.events_init()?;
-        self.reactions_init()?;
-        self.locations_init()?;
-        self.blobs_init()?;
-        self.watch_init()?;
-        self.call_signals_init()?;
-        self.missed_notes_init()?;
-        self.games_init()?;
-        self.photo_comments_init()?;
-        self.photo_posts_init()?;
-        self.house_announcements_init()?;
-        self.event_rsvps_init()?;
-        self.chores_init()?;
-        self.lobby_init()?;
-        self.tv_init()?;
-        self.household_config_init()?;
-        // nodes table (schema v2) — part of gossip DDL on fresh DBs
-        // but ensure it exists on migrated ones too.
-        self.conn.execute_batch(CREATE_NODES)?;
-        self.conn.execute_batch(CREATE_IDX_NODES_ID)?;
-        self.users_member_role_bootstrap()?;
-        self.heal_blob_pubkeys()?;
-        self.schema_set_version(CURRENT_SCHEMA_VERSION)?;
-        Ok(())
+    /// Upgrade this database again from the very start, for tests that
+    /// put it in an older shape by hand.
+    #[cfg(test)]
+    pub fn upgrade_from_start(&self) {
+        self.conn.pragma_update(None, "user_version", 0).unwrap();
+        self.init_schema().unwrap();
     }
 
     /// Heal pubkeys stored in the wrong SQLite storage class.
@@ -2423,8 +2121,6 @@ impl Store {
     /// Returns how many values were rewritten (duplicates dropped
     /// count as rewritten: they no longer sit in the wrong class).
     pub fn heal_blob_pubkeys(&self) -> Result<usize> {
-        self.users_fledgling_columns_init()?;
-        self.users_member_role_init()?;
         let mut healed = 0usize;
         // users.pubkey is UNIQUE: if the hex text row already
         // exists, the blob row is a duplicate and is deleted
@@ -2493,41 +2189,6 @@ impl Store {
     }
 
     // -- schema.c: gossip store -------------------------------------
-
-    /// `gossip_store_init`: gossip_messages/gossip_envelopes/
-    /// recipients, users/roles/permissions family, gossip_seen, nodes.
-    pub fn gossip_store_init(&self) -> Result<()> {
-        self.exec_all(GOSSIP_SCHEMA)
-    }
-
-    /// `message_store_init`.
-    pub fn message_store_init(&self) -> Result<()> {
-        self.exec_all(MESSAGE_SCHEMA)?;
-        self.message_recipients_ord_init()
-    }
-
-    /// Ensure `message_recipients.ord` exists (lazy migration,
-    /// duplicate-column tolerant like the other ALTER precedents)
-    /// and backfill NULL ords from rowid order within each
-    /// message: the old save path inserted recipients in header
-    /// order, so rowid order is the signed order. Only NULL rows
-    /// are touched, so re-running never disturbs existing ords
-    /// and a partial backfill heals.
-    fn message_recipients_ord_init(&self) -> Result<()> {
-        self.conn.execute_batch(CREATE_MESSAGE_RECIPIENTS)?;
-        match self.conn.execute_batch(ADD_MESSAGE_RECIPIENTS_ORD) {
-            Ok(()) => {}
-            Err(e) if e.to_string().contains("duplicate column name") => {}
-            Err(e) => return Err(e.into()),
-        }
-        self.conn.execute_batch(BACKFILL_MESSAGE_RECIPIENTS_ORD)?;
-        Ok(())
-    }
-
-    /// `location_store_init`.
-    pub fn location_store_init(&self) -> Result<()> {
-        self.exec_all(LOCATION_SCHEMA)
-    }
 
     /// `gossip_store_cleanup`: delete rows with
     /// `expires_at <= now_epoch` from gossip_envelopes and
@@ -3153,66 +2814,6 @@ impl Store {
 
     // -- schema.c: versioning and nodes ------------------------------
 
-    /// `schema_check_version`: 0 when no `schema_version` table/row.
-    pub fn schema_check_version(&self) -> Result<i32> {
-        let mut stmt = self.conn.prepare(
-            "SELECT name FROM sqlite_master WHERE type='table' AND name='schema_version';",
-        )?;
-        let exists = stmt.query(params![])?.next()?.is_some();
-        drop(stmt);
-        if !exists {
-            return Ok(0);
-        }
-        let mut stmt = self
-            .conn
-            .prepare("SELECT version FROM schema_version WHERE id = 1;")?;
-        let mut rows = stmt.query(params![])?;
-        match rows.next()? {
-            Some(row) => Ok(row.get::<_, i64>(0)? as i32),
-            None => Ok(0),
-        }
-    }
-
-    /// `schema_set_version`.
-    pub fn schema_set_version(&self, version: i32) -> Result<()> {
-        self.conn.execute_batch(
-            "CREATE TABLE IF NOT EXISTS schema_version (    id INTEGER PRIMARY KEY,    version INTEGER NOT NULL,    updated_at INTEGER NOT NULL DEFAULT (strftime('%s','now')));",
-        )?;
-        self.conn.execute(
-            "INSERT OR REPLACE INTO schema_version (id, version, updated_at) VALUES (1, ?, strftime('%s','now'));",
-            params![version as i64],
-        )?;
-        Ok(())
-    }
-
-    /// `schema_migrate`: chain 0 -> 1 -> 2 (a 0 -> 2 request now
-    /// reaches 2, unlike the C quirk that stopped at 1). Startup
-    /// follows migration with `init_schema`, which creates any
-    /// table the stepwise lists omit (recipients, nodes, ...).
-    pub fn schema_migrate(&self, from_version: i32, to_version: i32) -> Result<()> {
-        if from_version == to_version && (0..=CURRENT_SCHEMA_VERSION).contains(&from_version) {
-            return Ok(());
-        }
-        if from_version == 0 && to_version >= 1 {
-            self.exec_all(MIGRATE_0_TO_1)?;
-            self.schema_set_version(1)?;
-            if to_version >= 2 {
-                return self.schema_migrate(1, to_version);
-            }
-            return Ok(());
-        }
-        if from_version == 1 && to_version >= 2 {
-            self.conn.execute_batch(CREATE_NODES)?;
-            self.conn.execute_batch(CREATE_IDX_NODES_ID)?;
-            self.schema_set_version(2)?;
-            return Ok(());
-        }
-        Err(Error::NoMigrationPath {
-            from: from_version,
-            to: to_version,
-        })
-    }
-
     /// `nodes_insert_or_update`. `None` prefix/domain bind as the
     /// empty string, exactly as the C code does.
     pub fn nodes_insert_or_update(&self, node: &NodeRecord) -> Result<()> {
@@ -3258,8 +2859,6 @@ impl Store {
     /// individual keywrap insert failures are logged-and-skipped
     /// in C and likewise ignored here.
     pub fn message_store_save(&mut self, message: &Message, expires_at: u64) -> Result<()> {
-        self.message_recipients_ord_init()?;
-        self.message_sessions_init()?;
         let header = message
             .header
             .as_ref()
@@ -3404,7 +3003,6 @@ impl Store {
         // Signed order first (ord, backfilled above from rowid
         // order for legacy rows); any row still NULL falls back
         // to the old recipient_pubkey order.
-        let _ = self.message_recipients_ord_init();
         let mut stmt = self.conn.prepare(
             "SELECT recipient_pubkey, key_nonce, wrapped_key FROM message_recipients WHERE message_id = ? ORDER BY (ord IS NULL), ord, recipient_pubkey;",
         )?;
@@ -3431,7 +3029,6 @@ impl Store {
         }
         // Sender-session fields (Phase B4), when this message
         // was stored with them.
-        self.message_sessions_init()?;
         let (session_id, message_index) = {
             let mut stmt = self.conn.prepare(
                 "SELECT session_id, message_index FROM message_sessions WHERE message_id = ?",
@@ -3501,7 +3098,6 @@ impl Store {
         user_pubkey: &[u8; PUBKEY_SIZE],
         limit: u32,
     ) -> Result<Vec<Message>> {
-        self.message_sessions_init()?;
         let raw = self.query_message_rows(
             "SELECT id, version, timestamp, sender_pubkey, recipient_pubkey, group_id, payload_nonce, ephemeral_pubkey, encrypted_payload, signature FROM user_messages WHERE sender_pubkey = ? OR recipient_pubkey = ? OR id IN (SELECT message_id FROM message_recipients WHERE recipient_pubkey = ?) OR id IN (SELECT message_id FROM message_session_recipients WHERE recipient_pubkey = ?) ORDER BY timestamp DESC LIMIT ?;",
             &[
@@ -3525,7 +3121,6 @@ impl Store {
         user2_pubkey: &[u8; PUBKEY_SIZE],
         limit: u32,
     ) -> Result<Vec<Message>> {
-        self.message_sessions_init()?;
         let raw = self.query_message_rows(
             "SELECT DISTINCT m.id, m.version, m.timestamp, m.sender_pubkey, m.recipient_pubkey, m.group_id, m.payload_nonce, m.ephemeral_pubkey, m.encrypted_payload, m.signature FROM user_messages m LEFT JOIN message_recipients mr ON m.id = mr.message_id LEFT JOIN message_session_recipients msr ON m.id = msr.message_id WHERE ((m.sender_pubkey = ? AND m.recipient_pubkey = ?) OR (m.sender_pubkey = ? AND m.recipient_pubkey = ?)) OR ((m.sender_pubkey = ? AND mr.recipient_pubkey = ?) OR (m.sender_pubkey = ? AND mr.recipient_pubkey = ?)) OR ((m.sender_pubkey = ? AND msr.recipient_pubkey = ?) OR (m.sender_pubkey = ? AND msr.recipient_pubkey = ?)) ORDER BY m.timestamp DESC LIMIT ?;",
             &[
@@ -3555,7 +3150,6 @@ impl Store {
         user_pubkey: &[u8; PUBKEY_SIZE],
         limit: u32,
     ) -> Result<ConversationList> {
-        self.message_sessions_init()?;
         let mut stmt = self.conn.prepare(
             "SELECT partner, MAX(timestamp) as last_ts FROM (  SELECT * FROM (SELECT recipient_pubkey as partner, timestamp FROM user_messages WHERE sender_pubkey = ? ORDER BY timestamp DESC LIMIT 1000)  UNION ALL  SELECT * FROM (SELECT sender_pubkey as partner, timestamp FROM user_messages WHERE recipient_pubkey = ? ORDER BY timestamp DESC LIMIT 1000)  UNION ALL  SELECT * FROM (SELECT sender_pubkey as partner, timestamp FROM user_messages WHERE id IN (SELECT message_id FROM message_recipients WHERE recipient_pubkey = ?) ORDER BY timestamp DESC LIMIT 1000)  UNION ALL  SELECT * FROM (SELECT sender_pubkey as partner, timestamp FROM user_messages WHERE id IN (SELECT message_id FROM message_session_recipients WHERE recipient_pubkey = ?) ORDER BY timestamp DESC LIMIT 1000)) GROUP BY partner ORDER BY last_ts DESC LIMIT ?;",
         )?;
@@ -3592,7 +3186,6 @@ impl Store {
     }
     /// Every stored message, oldest first (message sync).
     fn message_store_all_messages(&self) -> Result<Vec<Message>> {
-        self.message_sessions_init()?;
         let raw = self.query_message_rows(
             "SELECT id, version, timestamp, sender_pubkey, recipient_pubkey, group_id, payload_nonce, ephemeral_pubkey, encrypted_payload, signature FROM user_messages ORDER BY id ASC LIMIT ?;",
             &[],
@@ -3915,31 +3508,8 @@ impl Store {
     }
     // -- gossip_peers.c ------------------------------------------------
 
-    /// `gossip_peers_init` (C `ensure_initialized`): create the table
-    /// and indexes, adding `api_port` to pre-existing tables. The
-    /// duplicate-column error from the `ALTER TABLE` is ignored,
-    /// exactly as in C. Every peer operation calls this first, as
-    /// the C `ensure_initialized` does.
-    pub fn gossip_peers_init(&self) -> Result<()> {
-        self.conn.execute_batch(CREATE_GOSSIP_PEERS)?;
-        match self.conn.execute_batch(ADD_PEERS_API_PORT) {
-            Ok(()) => {}
-            Err(e) if e.to_string().contains("duplicate column name") => {}
-            Err(e) => return Err(e.into()),
-        }
-        self.conn.execute_batch(CREATE_IDX_PEERS_LAST_SEEN)?;
-        self.conn.execute_batch(CREATE_IDX_PEERS_PUBKEY)?;
-        match self.conn.execute_batch(ADD_PEER_TLS_CERT_SHA256) {
-            Ok(()) => {}
-            Err(e) if e.to_string().contains("duplicate column name") => {}
-            Err(e) => return Err(e.into()),
-        }
-        self.node_trust_init()
-    }
-
     /// Stored TLS certificate pin for a gossip peer, if any.
     pub fn gossip_peers_tls_pin_get(&self, hostname: &str) -> Result<Option<String>> {
-        self.gossip_peers_init()?;
         let mut stmt = self
             .conn
             .prepare("SELECT tls_cert_sha256 FROM gossip_peers WHERE hostname = ?")?;
@@ -3961,7 +3531,6 @@ impl Store {
         if !crate::tls::is_tls_pin_hex(tls_cert_sha256) {
             return Err(invalid("tls_cert_sha256 is not valid hex"));
         }
-        self.gossip_peers_init()?;
         let changed = self.conn.execute(
             "UPDATE gossip_peers SET tls_cert_sha256 = ? WHERE hostname = ?",
             params![tls_cert_sha256, hostname],
@@ -3969,41 +3538,6 @@ impl Store {
         if changed == 0 {
             return Err(invalid("unknown gossip peer hostname"));
         }
-        Ok(())
-    }
-
-    /// Create the `node_trust` table and migrate any legacy
-    /// `gossip_peers.node_pubkey` values into it (DESIGN.md §10).
-    /// The migration is one-way and idempotent: rows already in
-    /// `node_trust` win, and the legacy column is left in place
-    /// (nothing reads or writes it from now on). Every trust
-    /// operation calls this first, like the C
-    /// `ensure_initialized`.
-    pub fn node_trust_init(&self) -> Result<()> {
-        // The migration reads gossip_peers, so make sure it
-        // exists even when a trust call comes first.
-        self.conn.execute_batch(CREATE_GOSSIP_PEERS)?;
-        match self.conn.execute_batch(ADD_PEER_TLS_CERT_SHA256) {
-            Ok(()) => {}
-            Err(e) if e.to_string().contains("duplicate column name") => {}
-            Err(e) => return Err(e.into()),
-        }
-        self.conn.execute_batch(CREATE_NODE_TRUST)?;
-        let pk_len = PUBKEY_SIZE as i64;
-        // Pinned-cert peers are real pairings; cert-less rows are discovery.
-        self.conn.execute(
-            "INSERT OR IGNORE INTO node_trust (node_pubkey, hostname, trusted_at, source) SELECT node_pubkey, hostname, first_seen, 'pairing' FROM gossip_peers WHERE node_pubkey IS NOT NULL AND length(node_pubkey) = ? AND tls_cert_sha256 IS NOT NULL AND tls_cert_sha256 != ''",
-            params![pk_len],
-        )?;
-        self.conn.execute(
-            "INSERT OR IGNORE INTO node_trust (node_pubkey, hostname, trusted_at, source) SELECT node_pubkey, hostname, first_seen, 'migrated' FROM gossip_peers WHERE node_pubkey IS NOT NULL AND length(node_pubkey) = ? AND (tls_cert_sha256 IS NULL OR tls_cert_sha256 = '')",
-            params![pk_len],
-        )?;
-        // Databases that already ran the old all-'migrated' migration.
-        self.conn.execute(
-            "UPDATE node_trust SET source = 'pairing' WHERE source = 'migrated' AND node_pubkey IN (SELECT node_pubkey FROM gossip_peers WHERE node_pubkey IS NOT NULL AND length(node_pubkey) = ? AND tls_cert_sha256 IS NOT NULL AND tls_cert_sha256 != '')",
-            params![pk_len],
-        )?;
         Ok(())
     }
 
@@ -4023,7 +3557,6 @@ impl Store {
         if hostname.is_empty() {
             return Err(invalid("hostname is empty"));
         }
-        self.gossip_peers_init()?;
         let now = now_epoch() as i64;
         let tags: Option<&str> = tags.filter(|t| !t.is_empty());
         self.conn.execute(
@@ -4046,7 +3579,6 @@ impl Store {
         if hostname.is_empty() {
             return Err(invalid("hostname is empty"));
         }
-        self.gossip_peers_init()?;
         let changed = self.conn.execute(
             "UPDATE gossip_peers SET last_seen = ? WHERE hostname = ?",
             params![now_epoch() as i64, hostname],
@@ -4064,7 +3596,6 @@ impl Store {
     /// data has not covered), or all-zero when the peer is not
     /// trusted.
     pub fn gossip_peers_fetch_all(&self) -> Result<Vec<GossipPeerInfo>> {
-        self.gossip_peers_init()?;
         let mut stmt = self.conn.prepare(
             "SELECT hostname, gossip_port, api_port, COALESCE((SELECT node_pubkey FROM node_trust WHERE node_trust.hostname = gossip_peers.hostname ORDER BY trusted_at ASC LIMIT 1), node_pubkey), first_seen, last_seen, COALESCE(tags, ''), COALESCE(tls_cert_sha256, '') FROM gossip_peers ORDER BY hostname",
         )?;
@@ -4089,7 +3620,6 @@ impl Store {
         hostname: Option<&str>,
         source: &str,
     ) -> Result<()> {
-        self.node_trust_init()?;
         let hostname: Option<&str> = hostname.filter(|h| !h.is_empty());
         self.conn.execute(
             "INSERT INTO node_trust (node_pubkey, hostname, trusted_at, source) VALUES (?, ?, ?, ?) ON CONFLICT(node_pubkey) DO UPDATE SET hostname=COALESCE(excluded.hostname, node_trust.hostname), source=excluded.source",
@@ -4118,7 +3648,6 @@ impl Store {
 
     /// Whether `node_pubkey` is currently trusted.
     pub fn node_trust_is_trusted(&self, node_pubkey: &[u8; PUBKEY_SIZE]) -> Result<bool> {
-        self.node_trust_init()?;
         let mut stmt = self
             .conn
             .prepare("SELECT 1 FROM node_trust WHERE node_pubkey = ?")?;
@@ -4138,7 +3667,6 @@ impl Store {
         &self,
         sender_pubkey: &[u8; PUBKEY_SIZE],
     ) -> Result<bool> {
-        self.gossip_peers_init()?;
         if self.membership().is_member(sender_pubkey)? {
             return Ok(true);
         }
@@ -4169,7 +3697,6 @@ impl Store {
         &self,
         node_pubkey: &[u8; PUBKEY_SIZE],
     ) -> Result<Option<NodeTrustEntry>> {
-        self.node_trust_init()?;
         let mut stmt = self.conn.prepare(
             "SELECT node_pubkey, COALESCE(hostname, ''), trusted_at, source FROM node_trust WHERE node_pubkey = ?",
         )?;
@@ -4183,7 +3710,6 @@ impl Store {
     /// Revoke trust for `node_pubkey`; returns whether an entry
     /// was removed.
     pub fn node_trust_remove(&self, node_pubkey: &[u8; PUBKEY_SIZE]) -> Result<bool> {
-        self.node_trust_init()?;
         let changed = self.conn.execute(
             "DELETE FROM node_trust WHERE node_pubkey = ?",
             params![&node_pubkey[..]],
@@ -4193,7 +3719,6 @@ impl Store {
 
     /// All trust entries, oldest grant first.
     pub fn node_trust_list(&self) -> Result<Vec<NodeTrustEntry>> {
-        self.node_trust_init()?;
         let mut stmt = self.conn.prepare(
             "SELECT node_pubkey, COALESCE(hostname, ''), trusted_at, source FROM node_trust ORDER BY trusted_at ASC, node_pubkey ASC",
         )?;
@@ -4212,7 +3737,6 @@ impl Store {
     /// [`Self::ROSTER_TRUST_SOURCE`] so they cannot satisfy node auth.
     /// A locally pairing-grade row is never downgraded by an import.
     pub fn node_trust_merge(&self, entry: &NodeTrustEntry) -> Result<bool> {
-        self.node_trust_init()?;
         if let Some(local) = self.node_trust_get(&entry.node_pubkey)? {
             if matches!(local.source.as_str(), "pairing" | "seed" | "migrated") {
                 return Ok(false);
@@ -4247,17 +3771,6 @@ impl Store {
 
     // -- box pairing (sync /sync/pair/*) ----------------------------
 
-    /// Create the `box_pair_requests` table if needed.
-    pub fn box_pair_init(&self) -> Result<()> {
-        self.conn.execute_batch(CREATE_BOX_PAIR_REQUESTS)?;
-        match self.conn.execute_batch(ADD_BOX_PAIR_TLS) {
-            Ok(()) => {}
-            Err(e) if e.to_string().contains("duplicate column name") => {}
-            Err(e) => return Err(e.into()),
-        }
-        Ok(())
-    }
-
     /// Open or refresh a pending box-pair request for `node_pubkey`.
     /// A duplicate from the same key while `pending` updates
     /// address/ports and `requested_at`. After `denied`, a new
@@ -4272,7 +3785,6 @@ impl Store {
         tls_cert_sha256: Option<&str>,
         now: u64,
     ) -> Result<i64> {
-        self.box_pair_init()?;
         if address.is_empty() {
             return Err(invalid("box pair address is empty"));
         }
@@ -4317,7 +3829,6 @@ impl Store {
     }
 
     pub fn box_pair_get_by_id(&self, id: i64) -> Result<Option<BoxPairRequest>> {
-        self.box_pair_init()?;
         let mut stmt = self.conn.prepare(
             "SELECT id, node_pubkey, address, gossip_port, api_port, tls_cert_sha256, status, requested_at, resolved_at FROM box_pair_requests WHERE id = ?",
         )?;
@@ -4332,7 +3843,6 @@ impl Store {
         &self,
         node_pubkey: &[u8; PUBKEY_SIZE],
     ) -> Result<Option<BoxPairRequest>> {
-        self.box_pair_init()?;
         let mut stmt = self.conn.prepare(
             "SELECT id, node_pubkey, address, gossip_port, api_port, tls_cert_sha256, status, requested_at, resolved_at FROM box_pair_requests WHERE node_pubkey = ?",
         )?;
@@ -4344,7 +3854,6 @@ impl Store {
     }
 
     pub fn box_pair_list_pending(&self) -> Result<Vec<BoxPairRequest>> {
-        self.box_pair_init()?;
         let mut stmt = self.conn.prepare(
             "SELECT id, node_pubkey, address, gossip_port, api_port, tls_cert_sha256, status, requested_at, resolved_at FROM box_pair_requests WHERE status = 'pending' ORDER BY requested_at ASC, id ASC",
         )?;
@@ -4360,7 +3869,6 @@ impl Store {
     /// `node_trust` and `gossip_peers`. Returns `false` when no
     /// matching pending row exists.
     pub fn box_pair_approve(&self, id: i64, now: u64) -> Result<bool> {
-        self.box_pair_init()?;
         let Some(req) = self.box_pair_get_by_id(id)? else {
             return Ok(false);
         };
@@ -4410,7 +3918,6 @@ impl Store {
     /// Mark a pending request denied. Returns `false` when no
     /// matching pending row exists.
     pub fn box_pair_deny(&self, id: i64, now: u64) -> Result<bool> {
-        self.box_pair_init()?;
         let changed = self.conn.execute(
             "UPDATE box_pair_requests SET status = 'denied', resolved_at = ? WHERE id = ? AND status = 'pending'",
             params![now as i64, id],
@@ -4419,18 +3926,6 @@ impl Store {
     }
 
     // -- neighborhood member households (P2) ----------------------
-
-    pub fn neighborhood_members_init(&self) -> Result<()> {
-        self.conn.execute_batch(CREATE_NEIGHBORHOOD_MEMBERS)?;
-        for ddl in [ADD_NBH_REMOVED_AT, ADD_NBH_REMOVED_SIG] {
-            match self.conn.execute_batch(ddl) {
-                Ok(()) => {}
-                Err(e) if e.to_string().contains("duplicate column name") => {}
-                Err(e) => return Err(e.into()),
-            }
-        }
-        Ok(())
-    }
 
     /// Record (or refresh a still-pending) admission. An already
     /// `active` row is never downgraded.
@@ -4442,7 +3937,6 @@ impl Store {
         admitted_at: u64,
         admit_signature: &[u8],
     ) -> Result<()> {
-        self.neighborhood_members_init()?;
         self.conn.execute(
             "INSERT INTO neighborhood_members (household_founder_pubkey, household_name, neighborhood_founder_pubkey, status, admitted_at, admit_signature) VALUES (?, ?, ?, 'pending', ?, ?) ON CONFLICT(household_founder_pubkey) DO UPDATE SET household_name=excluded.household_name, neighborhood_founder_pubkey=excluded.neighborhood_founder_pubkey, status='pending', admitted_at=excluded.admitted_at, admit_signature=excluded.admit_signature, accepted_at=NULL, accept_signature=X'', removed_at=NULL, removed_signature=X'' WHERE neighborhood_members.status != 'active'",
             params![&household_founder[..], household_name, &neighborhood_founder[..], admitted_at as i64, admit_signature],
@@ -4458,7 +3952,6 @@ impl Store {
         accepted_at: u64,
         accept_signature: &[u8],
     ) -> Result<bool> {
-        self.neighborhood_members_init()?;
         let changed = self.conn.execute(
             "UPDATE neighborhood_members SET status='active', accepted_at=?, accept_signature=?, removed_at=NULL, removed_signature=X'' WHERE household_founder_pubkey=? AND status='pending'",
             params![accepted_at as i64, accept_signature, &household_founder[..]],
@@ -4476,7 +3969,6 @@ impl Store {
     /// sync. A precedence refusal is a normal merge outcome
     /// (`Ok`), matching this function's historical contract.
     pub fn neighborhood_member_merge(&self, m: &NeighborhoodMember) -> Result<()> {
-        self.neighborhood_members_init()?;
         if m.status == "removed" || m.status == "withdrawn" {
             return match self.neighborhood_household_remove_safe(m) {
                 Ok(_) => Ok(()),
@@ -4550,7 +4042,6 @@ impl Store {
             return Err(invalid("neighborhood tombstone missing removed_at"));
         };
         let household_id = &member.household_founder_pubkey;
-        self.neighborhood_members_init()?;
         let mut report = NeighborhoodHouseholdRemovalReport::default();
         let write_tombstone = |store: &Self| -> Result<()> {
             store.conn.execute(
@@ -4609,7 +4100,6 @@ impl Store {
         &self,
         household_founder: &[u8; PUBKEY_SIZE],
     ) -> Result<bool> {
-        self.neighborhood_members_init()?;
         let changed = self.conn.execute(
             "DELETE FROM neighborhood_members WHERE household_founder_pubkey=? AND status='pending'",
             params![&household_founder[..]],
@@ -4637,9 +4127,6 @@ impl Store {
             .filter(|p| p.node_pubkey == *node_pubkey)
             .map(|p| p.hostname.clone())
             .collect();
-        // The gossip rows go first: `node_trust_init` grants trust to
-        // every key still in `gossip_peers`, so with a row left behind
-        // the trust would come straight back.
         let mut dropped = 0usize;
         for hostname in &hostnames {
             if self.gossip_peers_remove(hostname)? {
@@ -4683,7 +4170,6 @@ impl Store {
         &self,
         household_founder: &[u8; PUBKEY_SIZE],
     ) -> Result<Option<NeighborhoodMember>> {
-        self.neighborhood_members_init()?;
         let mut stmt = self.conn.prepare(
             "SELECT household_founder_pubkey, household_name, neighborhood_founder_pubkey, status, admitted_at, admit_signature, accepted_at, accept_signature, removed_at, removed_signature FROM neighborhood_members WHERE household_founder_pubkey = ?",
         )?;
@@ -4695,7 +4181,6 @@ impl Store {
     }
 
     pub fn neighborhood_members_list(&self) -> Result<Vec<NeighborhoodMember>> {
-        self.neighborhood_members_init()?;
         let mut stmt = self.conn.prepare(
             "SELECT household_founder_pubkey, household_name, neighborhood_founder_pubkey, status, admitted_at, admit_signature, accepted_at, accept_signature, removed_at, removed_signature FROM neighborhood_members ORDER BY household_founder_pubkey ASC",
         )?;
@@ -4707,11 +4192,6 @@ impl Store {
         Ok(out)
     }
 
-    pub fn neighborhood_family_rosters_init(&self) -> Result<()> {
-        self.conn.execute_batch(CREATE_NEIGHBORHOOD_FAMILY_ROSTERS)?;
-        Ok(())
-    }
-
     /// Store (replace) one family's roster record in this hood
     /// store. Member keys are sorted and deduplicated, and the
     /// household founder is always included.
@@ -4719,7 +4199,6 @@ impl Store {
         &self,
         roster: &NeighborhoodFamilyRoster,
     ) -> Result<()> {
-        self.neighborhood_family_rosters_init()?;
         let mut members = roster.member_pubkeys.clone();
         if !members.contains(&roster.household_founder_pubkey) {
             members.push(roster.household_founder_pubkey);
@@ -4741,7 +4220,6 @@ impl Store {
         &self,
         household_founder: &[u8; PUBKEY_SIZE],
     ) -> Result<Option<NeighborhoodFamilyRoster>> {
-        self.neighborhood_family_rosters_init()?;
         let mut stmt = self.conn.prepare(
             "SELECT household_founder_pubkey, member_pubkeys, updated_at, signature FROM neighborhood_family_rosters WHERE household_founder_pubkey = ?",
         )?;
@@ -4759,7 +4237,6 @@ impl Store {
         &self,
         household_founder: &[u8; PUBKEY_SIZE],
     ) -> Result<bool> {
-        self.neighborhood_family_rosters_init()?;
         let changed = self.conn.execute(
             "DELETE FROM neighborhood_family_rosters WHERE household_founder_pubkey = ?",
             params![&household_founder[..]],
@@ -4802,7 +4279,6 @@ impl Store {
     }
 
     pub fn neighborhood_family_rosters_list(&self) -> Result<Vec<NeighborhoodFamilyRoster>> {
-        self.neighborhood_family_rosters_init()?;
         let mut stmt = self.conn.prepare(
             "SELECT household_founder_pubkey, member_pubkeys, updated_at, signature FROM neighborhood_family_rosters ORDER BY household_founder_pubkey ASC",
         )?;
@@ -5164,16 +4640,10 @@ impl Store {
 
     // -- neighborhood guest visits (Dec 15 brief) -----------------
 
-    pub fn neighborhood_guest_visits_init(&self) -> Result<()> {
-        self.conn.execute_batch(CREATE_NEIGHBORHOOD_GUEST_VISITS)?;
-        Ok(())
-    }
-
     pub fn neighborhood_guest_visit_knock(
         &self,
         visit: &NeighborhoodGuestVisit,
     ) -> Result<()> {
-        self.neighborhood_guest_visits_init()?;
         self.conn.execute(
             "INSERT INTO neighborhood_guest_visits (visit_id, visitor_member_pubkey, visitor_household_founder_pubkey, host_household_founder_pubkey, status, knocked_at, admitted_at, expires_at, closed_at, knock_signature, admit_signature, closed_by, close_reason) VALUES (?, ?, ?, ?, 'pending', ?, NULL, ?, NULL, ?, NULL, NULL, NULL)",
             params![
@@ -5193,7 +4663,6 @@ impl Store {
         &self,
         visit_id: &str,
     ) -> Result<Option<NeighborhoodGuestVisit>> {
-        self.neighborhood_guest_visits_init()?;
         let mut stmt = self.conn.prepare(
             "SELECT visit_id, visitor_member_pubkey, visitor_household_founder_pubkey, host_household_founder_pubkey, status, knocked_at, admitted_at, expires_at, closed_at, knock_signature, admit_signature, closed_by, close_reason FROM neighborhood_guest_visits WHERE visit_id = ?",
         )?;
@@ -5205,7 +4674,6 @@ impl Store {
     }
 
     pub fn neighborhood_guest_visits_list(&self) -> Result<Vec<NeighborhoodGuestVisit>> {
-        self.neighborhood_guest_visits_init()?;
         let mut stmt = self.conn.prepare(
             "SELECT visit_id, visitor_member_pubkey, visitor_household_founder_pubkey, host_household_founder_pubkey, status, knocked_at, admitted_at, expires_at, closed_at, knock_signature, admit_signature, closed_by, close_reason FROM neighborhood_guest_visits ORDER BY knocked_at ASC, visit_id ASC",
         )?;
@@ -5264,7 +4732,6 @@ impl Store {
         expires_at: Option<u64>,
         admit_signature: &[u8],
     ) -> Result<bool> {
-        self.neighborhood_guest_visits_init()?;
         let changed = self.conn.execute(
             "UPDATE neighborhood_guest_visits SET status='active', admitted_at=?, expires_at=?, admit_signature=? WHERE visit_id=? AND status='pending'",
             params![
@@ -5287,7 +4754,6 @@ impl Store {
         closed_by: Option<&[u8; PUBKEY_SIZE]>,
         close_reason: Option<&str>,
     ) -> Result<bool> {
-        self.neighborhood_guest_visits_init()?;
         let changed = self.conn.execute(
             "UPDATE neighborhood_guest_visits SET status=?, closed_at=?, closed_by=?, close_reason=? WHERE visit_id=? AND status IN ('pending','active')",
             params![
@@ -5307,7 +4773,6 @@ impl Store {
         closed_at: u64,
         closed_by: Option<&[u8; PUBKEY_SIZE]>,
     ) -> Result<usize> {
-        self.neighborhood_guest_visits_init()?;
         let changed = self.conn.execute(
             "UPDATE neighborhood_guest_visits SET status='closed_membership', closed_at=?, closed_by=?, close_reason='membership_ended' WHERE (visitor_household_founder_pubkey=? OR host_household_founder_pubkey=?) AND status IN ('pending','active')",
             params![
@@ -5398,7 +4863,6 @@ impl Store {
     /// Private: the only reader is [`Self::clan_config_get`], so no
     /// caller outside Store parses or forwards the raw blob.
     fn clan_config_raw_get(&self) -> Result<Option<String>> {
-        self.household_config_init()?;
         let mut stmt = self
             .conn
             .prepare("SELECT value FROM household_config WHERE key = 'clan_config'")?;
@@ -5427,7 +4891,6 @@ impl Store {
     /// [`ClanConfig::signature_valid`]), as for the sibling typed
     /// setters.
     pub fn clan_config_set(&self, config: &ClanConfig) -> Result<()> {
-        self.household_config_init()?;
         let raw = config.to_json_value().to_string();
         self.conn.execute(
             "INSERT INTO household_config (key, value, updated_by, updated_at) VALUES ('clan_config', ?, ?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_by = excluded.updated_by, updated_at = excluded.updated_at",
@@ -5444,7 +4907,6 @@ impl Store {
     /// founding in an already-served dataset). The sole deleter of
     /// the record; callers must not SQL-delete the key themselves.
     pub fn clan_config_clear(&self) -> Result<()> {
-        self.household_config_init()?;
         self.conn.execute(
             "DELETE FROM household_config WHERE key = 'clan_config'",
             [],
@@ -5478,9 +4940,6 @@ impl Store {
                 }
             };
         }
-        attempt!(self.household_config_init());
-        attempt!(self.neighborhood_members_init());
-        attempt!(self.neighborhood_family_rosters_init());
         attempt!(self.clan_config_clear());
         attempt!(self.conn.execute(
             "DELETE FROM neighborhood_members WHERE household_founder_pubkey = ?1",
@@ -5496,13 +4955,7 @@ impl Store {
         }
     }
 
-    pub fn frontdoor_invites_init(&self) -> Result<()> {
-        self.conn.execute_batch(CREATE_FRONTDOOR_INVITES)?;
-        Ok(())
-    }
-
     pub fn founding_invite_create(&self, invite: &FoundingInvite) -> Result<()> {
-        self.frontdoor_invites_init()?;
         self.conn.execute(
             "INSERT INTO frontdoor_invites (invite_id, direction, neighborhood_name, neighborhood_dataset, neighborhood_founder_pubkey, neighborhood_household_id, founding_box_url, founding_tls_cert_sha256, invited_household_founder_pubkey, invited_household_name, member_families_json, target_box_url, transport, status, verifier_hash, sealed_payload, failed_attempts, signature, created_at, expires_at, resolved_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
             params![invite.invite_id, invite.direction, invite.neighborhood_name, invite.neighborhood_dataset, &invite.neighborhood_founder_pubkey[..], invite.neighborhood_household_id, invite.founding_box_url, invite.founding_tls_cert_sha256, invite.invited_household_founder_pubkey.map(|k| k.to_vec()), invite.invited_household_name, invite.member_families_json, invite.target_box_url, invite.transport, invite.status, &invite.verifier_hash[..], invite.sealed_payload, invite.failed_attempts as i64, &invite.signature[..], invite.created_at as i64, invite.expires_at as i64, invite.resolved_at.map(|v| v as i64)],
@@ -5511,7 +4964,6 @@ impl Store {
     }
 
     pub fn founding_invite_get(&self, invite_id: &str) -> Result<Option<FoundingInvite>> {
-        self.frontdoor_invites_init()?;
         let mut stmt = self.conn.prepare(
             "SELECT * FROM frontdoor_invites WHERE invite_id = ?",
         )?;
@@ -5523,7 +4975,6 @@ impl Store {
     }
 
     pub fn founding_invites_list(&self) -> Result<Vec<FoundingInvite>> {
-        self.frontdoor_invites_init()?;
         let mut stmt = self.conn.prepare(
             "SELECT * FROM frontdoor_invites ORDER BY created_at ASC, invite_id ASC",
         )?;
@@ -5543,7 +4994,6 @@ impl Store {
         status: &str,
         resolved_at: Option<u64>,
     ) -> Result<bool> {
-        self.frontdoor_invites_init()?;
         let changed = self.conn.execute(
             "UPDATE frontdoor_invites SET status=?, resolved_at=? WHERE invite_id=? AND status IN ('pending','delivered')",
             params![status, resolved_at.map(|v| v as i64), invite_id],
@@ -5553,7 +5003,6 @@ impl Store {
 
     /// Record successful box-to-box delivery of an outgoing invite.
     pub fn founding_invite_mark_delivered(&self, invite_id: &str) -> Result<bool> {
-        self.frontdoor_invites_init()?;
         let changed = self.conn.execute(
             "UPDATE frontdoor_invites SET transport='direct', status='delivered' WHERE invite_id=? AND status='pending'",
             params![invite_id],
@@ -5570,7 +5019,6 @@ impl Store {
         invite_id: &str,
         max_failures: u32,
     ) -> Result<(u32, bool)> {
-        self.frontdoor_invites_init()?;
         self.conn.execute(
             "UPDATE frontdoor_invites SET failed_attempts = failed_attempts + 1 WHERE invite_id = ? AND status IN ('pending','delivered')",
             params![invite_id],
@@ -5593,8 +5041,6 @@ impl Store {
 
     /// Every user row for a roster snapshot export.
     pub fn roster_users_list(&self) -> Result<Vec<RosterUserRow>> {
-        self.users_fledgling_columns_init()?;
-        self.users_member_role_init()?;
         let mut stmt = self.conn.prepare(
             "SELECT pubkey, username, is_active, created_at, updated_at, is_fledgling, fledgling_sponsor_pubkey, role, removed_at, removed_by, membership_kind FROM users ORDER BY pubkey ASC",
         )?;
@@ -5645,7 +5091,6 @@ impl Store {
     /// SQL statement — the flag is the only difference between
     /// the two routes.
     pub fn active_users_list(&self, include_helpers: bool) -> Result<Vec<ActiveUserRow>> {
-        self.users_member_role_init()?;
         let mut stmt = self.conn.prepare(
             "SELECT pubkey, username, age FROM users WHERE is_active = 1 AND (?1 = 1 OR COALESCE(membership_kind, 'resident') != 'helper') ORDER BY username",
         )?;
@@ -5668,7 +5113,6 @@ impl Store {
 
     /// Every device row for a roster snapshot export.
     pub fn roster_devices_list(&self) -> Result<Vec<DeviceEntry>> {
-        self.devices_init()?;
         let mut stmt = self.conn.prepare(
             "SELECT member_pubkey, device_pubkey, label, cert, cert_hash, status, issued_at, expires_at, revoked_at, created_at, updated_at, backup_pubkey FROM devices ORDER BY member_pubkey ASC, device_pubkey ASC",
         )?;
@@ -5685,7 +5129,6 @@ impl Store {
     /// box node keys are omitted — trust in those comes from
     /// pairing, not roster merge.
     pub fn roster_sender_trust_list(&self) -> Result<Vec<NodeTrustEntry>> {
-        self.gossip_peers_init()?;
         let peer_node_keys: std::collections::BTreeSet<[u8; PUBKEY_SIZE]> = self
             .gossip_peers_fetch_all()?
             .into_iter()
@@ -5743,7 +5186,6 @@ impl Store {
 
     /// Whether a `users` row exists at all (active or removed).
     pub fn member_is_registered(&self, member_pubkey: &[u8; PUBKEY_SIZE]) -> Result<bool> {
-        self.users_fledgling_columns_init()?;
         let hex = hex_encode_pubkey(member_pubkey);
         let count: i64 = self.conn.query_row(
             "SELECT COUNT(*) FROM users WHERE pubkey = ?",
@@ -5758,7 +5200,6 @@ impl Store {
         &self,
         member_pubkey: &[u8; PUBKEY_SIZE],
     ) -> Result<Option<MemberRemoval>> {
-        self.users_fledgling_columns_init()?;
         let hex = hex_encode_pubkey(member_pubkey);
         let mut stmt = self
             .conn
@@ -5796,7 +5237,6 @@ impl Store {
         member_pubkey: &[u8; PUBKEY_SIZE],
         revoked_at: u64,
     ) -> Result<usize> {
-        self.devices_init()?;
         // Collect the member's device keys first so their trust rows
         // can be deleted with the revocation (H6).
         let device_keys: Vec<[u8; PUBKEY_SIZE]> = self
@@ -5826,7 +5266,6 @@ impl Store {
         member_pubkey: &[u8; PUBKEY_SIZE],
         now: u64,
     ) -> Result<usize> {
-        self.groups_init()?;
         let changed = self.conn.execute(
             "UPDATE groups SET archived_at=? WHERE creator_pubkey=? AND archived_at IS NULL AND is_bulletin = 0",
             params![now as i64, &member_pubkey[..]],
@@ -5848,7 +5287,6 @@ impl Store {
         removed_by: &[u8; PUBKEY_SIZE],
         now: u64,
     ) -> Result<MemberRemoval> {
-        self.users_fledgling_columns_init()?;
         if let Some(existing) = self.member_removal_get(member_pubkey)? {
             return Ok(existing);
         }
@@ -5868,7 +5306,6 @@ impl Store {
                 hex_encode_pubkey(member_pubkey)
             );
         }
-        self.sessions_init()?;
         self.conn.execute(
             "DELETE FROM conversation_members WHERE member_pubkey = ?",
             params![&member_pubkey[..]],
@@ -5888,7 +5325,6 @@ impl Store {
     /// and an incoming removal applies to an active local member
     /// regardless of ordinary last-writer-wins ordering.
     pub fn roster_merge_user(&self, row: &RosterUserRow) -> Result<bool> {
-        self.users_fledgling_columns_init()?;
         let hex = hex_encode_pubkey(&row.pubkey);
         let incoming_removed = row.removed_at.is_some();
         if let Some(local_updated) = self.roster_local_user_updated_at(&row.pubkey)? {
@@ -5902,7 +5338,6 @@ impl Store {
                 self.roster_merge_user_fields(row)?;
                 let at = row.removed_at.unwrap_or(row.updated_at);
                 self.device_revoke_all(&row.pubkey, at)?;
-                self.sessions_init()?;
                 self.conn.execute(
                     "DELETE FROM conversation_members WHERE member_pubkey = ?",
                     params![&row.pubkey[..]],
@@ -5940,7 +5375,6 @@ impl Store {
         } else {
             row.membership_kind
         };
-        self.users_member_role_init()?;
         self.conn.execute(
             "INSERT INTO users (pubkey, username, is_active, created_at, updated_at, is_fledgling, fledgling_sponsor_pubkey, role, removed_at, removed_by, membership_kind) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
             params![
@@ -6032,7 +5466,6 @@ impl Store {
 
     /// Merge one device row from a peer roster snapshot.
     pub fn roster_merge_device(&self, entry: &DeviceEntry, now: u64) -> Result<bool> {
-        self.devices_init()?;
         let cert = crate::proto::DeviceCertificate::decode(entry.cert.as_slice())
             .map_err(|e| invalid(&format!("roster device cert decode: {e}")))?;
         if cert.member_pubkey != entry.member_pubkey[..]
@@ -6332,7 +5765,6 @@ impl Store {
 
     /// Every parent–child link held locally (roster export / API list).
     pub fn parent_links_list(&self) -> Result<Vec<ParentLinkRow>> {
-        self.sessions_init()?;
         let mut stmt = self.conn.prepare(
             "SELECT parent_member_pubkey, child_member_pubkey FROM parent_links ORDER BY parent_member_pubkey ASC, child_member_pubkey ASC",
         )?;
@@ -6379,23 +5811,6 @@ impl Store {
 
     // -- devices (DESIGN.md §3.1) ------------------------------------
 
-    /// Create the `devices` table. Every device operation calls
-    /// this first, like the C `ensure_initialized`.
-    pub fn devices_init(&self) -> Result<()> {
-        self.conn.execute_batch(CREATE_DEVICES)?;
-        match self.conn.execute_batch(ADD_DEVICES_BACKUP_PUBKEY) {
-            Ok(()) => {}
-            Err(e) if e.to_string().contains("duplicate column name") => {}
-            Err(e) => return Err(e.into()),
-        }
-        Ok(())
-    }
-
-    pub fn backup_keys_init(&self) -> Result<()> {
-        self.conn.execute_batch(CREATE_BACKUP_KEYS)?;
-        Ok(())
-    }
-
     /// Record a member's device certificate (enrollment's write
     /// path). The certificate is verified first — signature and
     /// expiry at `now` — and an invalid one is rejected (the
@@ -6407,7 +5822,6 @@ impl Store {
     /// the member key is exactly what re-issuance means. The
     /// original `created_at` is kept.
     pub fn device_add(&self, cert: &DeviceCertificate, now: u64) -> Result<()> {
-        self.devices_init()?;
         crate::identity::verify_device_certificate(cert, now).map_err(|e| {
             invalid(&format!("device certificate rejected: {e}"))
         })?;
@@ -6424,7 +5838,6 @@ impl Store {
         member_pubkey: &[u8; PUBKEY_SIZE],
         device_pubkey: &[u8; PUBKEY_SIZE],
     ) -> Result<Option<DeviceEntry>> {
-        self.devices_init()?;
         let mut stmt = self.conn.prepare(
             "SELECT member_pubkey, device_pubkey, label, cert, cert_hash, status, issued_at, expires_at, revoked_at, created_at, updated_at, backup_pubkey FROM devices WHERE member_pubkey = ? AND device_pubkey = ?",
         )?;
@@ -6441,7 +5854,6 @@ impl Store {
         &self,
         device_pubkey: &[u8; PUBKEY_SIZE],
     ) -> Result<Option<[u8; PUBKEY_SIZE]>> {
-        self.devices_init()?;
         let mut stmt = self.conn.prepare(
             "SELECT member_pubkey FROM devices WHERE device_pubkey = ? AND status = 'active' LIMIT 1",
         )?;
@@ -6458,7 +5870,6 @@ impl Store {
     /// All devices recorded for a member, oldest certificate
     /// first, including revoked ones (the audit trail).
     pub fn device_list(&self, member_pubkey: &[u8; PUBKEY_SIZE]) -> Result<Vec<DeviceEntry>> {
-        self.devices_init()?;
         let mut stmt = self.conn.prepare(
             "SELECT member_pubkey, device_pubkey, label, cert, cert_hash, status, issued_at, expires_at, revoked_at, created_at, updated_at, backup_pubkey FROM devices WHERE member_pubkey = ? ORDER BY issued_at ASC, device_pubkey ASC",
         )?;
@@ -6481,7 +5892,6 @@ impl Store {
         device_pubkey: &[u8; PUBKEY_SIZE],
         revoked_at: u64,
     ) -> Result<bool> {
-        self.devices_init()?;
         let changed = self.conn.execute(
             "UPDATE devices SET status='revoked', revoked_at=?, updated_at=? WHERE member_pubkey=? AND device_pubkey=? AND status='active'",
             params![
@@ -6591,74 +6001,8 @@ impl Store {
 
     // -- enrollment (Phase B3, DESIGN.md §3.2) --------------------
 
-    /// Create the `pairing_codes` table if needed (lazy, like
-    /// [`Store::devices_init`]).
-    pub fn pairings_init(&self) -> Result<()> {
-        self.conn.execute_batch(CREATE_PAIRING_CODES)?;
-        for ddl in [
-            ADD_PAIRING_INVITE_ID,
-            ADD_PAIRING_IS_FLEDGLING,
-            ADD_PAIRING_FLEDGLING_SPONSOR,
-            ADD_PAIRING_REMOTE_INVITE_ID,
-        ] {
-            match self.conn.execute_batch(ddl) {
-                Ok(()) => {}
-                Err(e) if e.to_string().contains("duplicate column name") => {}
-                Err(e) => return Err(e.into()),
-            }
-        }
-        Ok(())
-    }
-
-    /// Ensure `users` has removal tombstone columns (lazy migration).
-    pub fn users_removal_columns_init(&self) -> Result<()> {
-        self.conn.execute_batch(CREATE_USERS)?;
-        for ddl in [ADD_USERS_REMOVED_AT, ADD_USERS_REMOVED_BY] {
-            match self.conn.execute_batch(ddl) {
-                Ok(()) => {}
-                Err(e) if e.to_string().contains("duplicate column name") => {}
-                Err(e) => return Err(e.into()),
-            }
-        }
-        Ok(())
-    }
-
-    /// Ensure `users` has fledgling columns (lazy migration).
-    pub fn users_fledgling_columns_init(&self) -> Result<()> {
-        self.conn.execute_batch(CREATE_USERS)?;
-        for ddl in [ADD_USERS_IS_FLEDGLING, ADD_USERS_FLEDGLING_SPONSOR] {
-            match self.conn.execute_batch(ddl) {
-                Ok(()) => {}
-                Err(e) if e.to_string().contains("duplicate column name") => {}
-                Err(e) => return Err(e.into()),
-            }
-        }
-        self.users_removal_columns_init()?;
-        self.users_member_role_init()?;
-        Ok(())
-    }
-
-    /// Ensure `users.role` exists and run the one-time role migration.
-    pub fn users_member_role_init(&self) -> Result<()> {
-        self.conn.execute_batch(CREATE_USERS)?;
-        match self.conn.execute_batch(ADD_USERS_ROLE) {
-            Ok(()) => {}
-            Err(e) if e.to_string().contains("duplicate column name") => {}
-            Err(e) => return Err(e.into()),
-        }
-        match self.conn.execute_batch(ADD_USERS_MEMBERSHIP_KIND) {
-            Ok(()) => {}
-            Err(e) if e.to_string().contains("duplicate column name") => {}
-            Err(e) => return Err(e.into()),
-        }
-        self.users_removal_columns_init()?;
-        Ok(())
-    }
-
     /// One-time founder/fledgling role backfill at startup only.
     pub fn users_member_role_bootstrap(&self) -> Result<()> {
-        self.users_member_role_init()?;
-        self.household_settings_init()?;
         let already: Option<String> = self
             .conn
             .query_row(
@@ -6716,7 +6060,6 @@ impl Store {
 
     /// Assigned role for a registered member (`user` when unknown).
     pub fn member_role_get(&self, member_pubkey: &[u8; PUBKEY_SIZE]) -> Result<HouseholdMemberRole> {
-        self.users_member_role_init()?;
         let hex = hex_encode_pubkey(member_pubkey);
         let mut stmt = self.conn.prepare("SELECT role FROM users WHERE pubkey = ?")?;
         let mut rows = stmt.query(params![hex])?;
@@ -6731,7 +6074,6 @@ impl Store {
 
     /// Membership kind for a registered member (`resident` when unknown).
     pub fn member_kind_get(&self, member_pubkey: &[u8; PUBKEY_SIZE]) -> Result<MembershipKind> {
-        self.users_member_role_init()?;
         let hex = hex_encode_pubkey(member_pubkey);
         let mut stmt = self
             .conn
@@ -6763,7 +6105,6 @@ impl Store {
         fledgling_sponsor: Option<[u8; PUBKEY_SIZE]>,
         updated_at: u64,
     ) -> Result<()> {
-        self.users_member_role_init()?;
         let hex = hex_encode_pubkey(member_pubkey);
         let (is_fledgling, sponsor_hex) = if role == HouseholdMemberRole::Fledgling {
             let sponsor = fledgling_sponsor.ok_or_else(|| {
@@ -6813,7 +6154,6 @@ impl Store {
         kind: MembershipKind,
         now: u64,
     ) -> Result<()> {
-        self.users_member_role_init()?;
         if kind.is_helper() && self.member_role_get(member_pubkey)? == HouseholdMemberRole::Fledgling {
             eprintln!(
                 "store membership: refused helper kind for fledgling member={}",
@@ -6845,9 +6185,6 @@ impl Store {
             Option<u64>,
         )>,
     > {
-        self.users_member_role_init()?;
-        self.users_fledgling_columns_init()?;
-        self.users_remote_columns_init()?;
         let mut stmt = self.conn.prepare(
             "SELECT pubkey, role, fledgling_sponsor_pubkey, membership_kind, remote_added, remote_cleared_at FROM users ORDER BY pubkey ASC",
         )?;
@@ -6885,7 +6222,6 @@ impl Store {
     /// deterministically. This is the one home-founder
     /// derivation; handlers must not re-derive it by listing.
     pub fn member_role_founders_pubkey(&self) -> Result<Option<[u8; PUBKEY_SIZE]>> {
-        self.users_fledgling_columns_init()?;
         let mut stmt = self.conn.prepare(
             "SELECT pubkey FROM users WHERE role = 'founder' AND is_fledgling = 0 ORDER BY pubkey ASC LIMIT 1",
         )?;
@@ -6905,7 +6241,6 @@ impl Store {
         &self,
         member_pubkey: &[u8; PUBKEY_SIZE],
     ) -> Result<bool> {
-        self.users_fledgling_columns_init()?;
         let hex = hex_encode_pubkey(member_pubkey);
         let mut stmt = self.conn.prepare(
             "SELECT 1 FROM users WHERE pubkey = ? AND role = 'founder' AND is_fledgling = 0 LIMIT 1",
@@ -6916,7 +6251,6 @@ impl Store {
 
     /// Whether `member_pubkey` is a fledgling (limited) member.
     pub fn member_is_fledgling(&self, member_pubkey: &[u8; PUBKEY_SIZE]) -> Result<bool> {
-        self.users_fledgling_columns_init()?;
         let hex = hex_encode_pubkey(member_pubkey);
         let mut stmt = self
             .conn
@@ -6935,7 +6269,6 @@ impl Store {
         member_pubkey: &[u8; PUBKEY_SIZE],
         sponsor_member_pubkey: &[u8; PUBKEY_SIZE],
     ) -> Result<()> {
-        self.users_fledgling_columns_init()?;
         let now = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map(|d| d.as_secs())
@@ -6946,18 +6279,6 @@ impl Store {
             Some(*sponsor_member_pubkey),
             now,
         )
-    }
-
-    /// Create the `enrollments` table if needed.
-    pub fn enrollments_init(&self) -> Result<()> {
-        self.conn.execute_batch(CREATE_ENROLLMENTS)?;
-        Ok(())
-    }
-
-    /// Create the `recovery_approvers` table if needed.
-    pub fn recovery_approvers_init(&self) -> Result<()> {
-        self.conn.execute_batch(CREATE_RECOVERY_APPROVERS)?;
-        Ok(())
     }
 
     /// Open a pending pairing for a joining device (the store
@@ -6980,7 +6301,6 @@ impl Store {
         is_fledgling: bool,
         fledgling_sponsor_member_pubkey: Option<&[u8; PUBKEY_SIZE]>,
     ) -> Result<()> {
-        self.pairings_init()?;
         crate::identity::verify_device_certificate(cert, now).map_err(|e| {
             invalid(&format!("device certificate rejected: {e}"))
         })?;
@@ -7013,7 +6333,6 @@ impl Store {
     /// The pairing recorded for a code hash, `Ok(None)` when the
     /// code is unknown.
     pub fn pairing_get(&self, code_hash: &[u8; 32]) -> Result<Option<PairingRecord>> {
-        self.pairings_init()?;
         let mut stmt = self.conn.prepare(
             "SELECT code_hash, member_pubkey, device_pubkey, display_name, cert, cert_hash, status, created_at, expires_at, used_at, invite_id, is_fledgling, fledgling_sponsor_member_pubkey, remote_invite_id FROM pairing_codes WHERE code_hash = ?",
         )?;
@@ -7026,7 +6345,6 @@ impl Store {
 
     /// Count still-pending pairings (for enrollment begin caps).
     pub fn pairing_pending_count(&self) -> Result<usize> {
-        self.pairings_init()?;
         let count: i64 = self.conn.query_row(
             "SELECT COUNT(*) FROM pairing_codes WHERE status = 'pending'",
             [],
@@ -7040,7 +6358,6 @@ impl Store {
         &self,
         member_pubkey: &[u8; PUBKEY_SIZE],
     ) -> Result<usize> {
-        self.pairings_init()?;
         let count: i64 = self.conn.query_row(
             "SELECT COUNT(*) FROM pairing_codes WHERE status = 'pending' AND member_pubkey = ?",
             params![&member_pubkey[..]],
@@ -7053,7 +6370,6 @@ impl Store {
     /// applied here: the caller marks a pairing expired when it
     /// notices it past `expires_at` (as `pairing_get` callers do).
     pub fn pairing_list_pending(&self) -> Result<Vec<PairingRecord>> {
-        self.pairings_init()?;
         let mut stmt = self.conn.prepare(
             "SELECT code_hash, member_pubkey, device_pubkey, display_name, cert, cert_hash, status, created_at, expires_at, used_at, invite_id, is_fledgling, fledgling_sponsor_member_pubkey, remote_invite_id FROM pairing_codes WHERE status = 'pending' ORDER BY created_at, code_hash",
         )?;
@@ -7068,18 +6384,11 @@ impl Store {
     /// Mark a still-pending pairing expired. Returns whether a
     /// row changed.
     pub fn pairing_mark_expired(&self, code_hash: &[u8; 32]) -> Result<bool> {
-        self.pairings_init()?;
         let changed = self.conn.execute(
             "UPDATE pairing_codes SET status='expired' WHERE code_hash = ? AND status = 'pending'",
             params![&code_hash[..]],
         )?;
         Ok(changed > 0)
-    }
-
-    /// Create the `presence_challenges` table if needed.
-    pub fn presence_challenges_init(&self) -> Result<()> {
-        self.conn.execute_batch(CREATE_PRESENCE_CHALLENGES)?;
-        Ok(())
     }
 
     /// Mint (or replace) the live presence challenge for an
@@ -7095,7 +6404,6 @@ impl Store {
         now: u64,
         expires_at: u64,
     ) -> Result<()> {
-        self.presence_challenges_init()?;
         self.conn.execute(
             "INSERT INTO presence_challenges (code_hash, nonce_hash, status, created_at, expires_at, used_at) VALUES (?, ?, 'pending', ?, ?, NULL) ON CONFLICT(code_hash) DO UPDATE SET nonce_hash=excluded.nonce_hash, status='pending', created_at=excluded.created_at, expires_at=excluded.expires_at, used_at=NULL",
             params![&code_hash[..], &nonce_hash[..], now as i64, expires_at as i64],
@@ -7108,7 +6416,6 @@ impl Store {
         &self,
         code_hash: &[u8; 32],
     ) -> Result<Option<PresenceChallengeRecord>> {
-        self.presence_challenges_init()?;
         let mut stmt = self.conn.prepare(
             "SELECT code_hash, nonce_hash, status, created_at, expires_at, used_at FROM presence_challenges WHERE code_hash = ?",
         )?;
@@ -7121,7 +6428,6 @@ impl Store {
 
     /// Mark a still-pending presence challenge expired.
     pub fn presence_challenge_mark_expired(&self, code_hash: &[u8; 32]) -> Result<bool> {
-        self.presence_challenges_init()?;
         let changed = self.conn.execute(
             "UPDATE presence_challenges SET status='expired' WHERE code_hash = ? AND status = 'pending'",
             params![&code_hash[..]],
@@ -7131,25 +6437,7 @@ impl Store {
 
     // -- remote invites + remote-add switch -------------------
 
-    pub fn remote_invites_init(&self) -> Result<()> {
-        self.conn.execute_batch(CREATE_REMOTE_INVITES)?;
-        for ddl in [
-            ADD_REMOTE_INVITE_ISSUER,
-            ADD_REMOTE_INVITE_VERIFIER_HASH,
-            ADD_REMOTE_INVITE_SEALED_PAYLOAD,
-            ADD_REMOTE_INVITE_FAILED_ATTEMPTS,
-        ] {
-            match self.conn.execute_batch(ddl) {
-                Ok(()) => {}
-                Err(e) if e.to_string().contains("duplicate column name") => {}
-                Err(e) => return Err(e.into()),
-            }
-        }
-        Ok(())
-    }
-
     pub fn remote_invite_create(&self, invite: &RemoteInvite) -> Result<()> {
-        self.remote_invites_init()?;
         self.conn.execute(
             "INSERT INTO remote_invites (invite_id, joiner_member_pubkey, role, sponsor, membership_kind, household_id, expires_at, created_at, signature, status, used_at, issuer, verifier_hash, sealed_payload, failed_attempts) VALUES (?, NULL, ?, ?, ?, ?, ?, ?, ?, 'pending', NULL, ?, ?, ?, 0)",
             params![invite.invite_id, invite.role.as_str(), &invite.sponsor[..], invite.membership_kind.as_str(), invite.household_id, invite.expires_at as i64, invite.created_at as i64, &invite.signature[..], &invite.issuer[..], &invite.verifier_hash[..], invite.sealed_payload],
@@ -7158,7 +6446,6 @@ impl Store {
     }
 
     pub fn remote_invite_get(&self, invite_id: &str) -> Result<Option<RemoteInvite>> {
-        self.remote_invites_init()?;
         let mut stmt = self.conn.prepare(
             "SELECT invite_id, joiner_member_pubkey, role, sponsor, membership_kind, household_id, expires_at, created_at, signature, status, used_at, issuer, verifier_hash, sealed_payload, failed_attempts FROM remote_invites WHERE invite_id = ?",
         )?;
@@ -7171,7 +6458,6 @@ impl Store {
 
     /// The one outstanding (pending, unexpired) invite, if any.
     pub fn remote_invite_outstanding(&self, now: u64) -> Result<Option<RemoteInvite>> {
-        self.remote_invites_init()?;
         let mut stmt = self.conn.prepare(
             "SELECT invite_id, joiner_member_pubkey, role, sponsor, membership_kind, household_id, expires_at, created_at, signature, status, used_at, issuer, verifier_hash, sealed_payload, failed_attempts FROM remote_invites WHERE status = 'pending' AND expires_at > ? ORDER BY created_at DESC LIMIT 1",
         )?;
@@ -7185,7 +6471,6 @@ impl Store {
     /// Founder cancels the outstanding invite. Only a pending
     /// invite can be cancelled; returns whether a row changed.
     pub fn remote_invite_cancel(&self, invite_id: &str) -> Result<bool> {
-        self.remote_invites_init()?;
         let changed = self.conn.execute(
             "UPDATE remote_invites SET status='cancelled' WHERE invite_id = ? AND status = 'pending'",
             params![invite_id],
@@ -7201,7 +6486,6 @@ impl Store {
         invite_id: &str,
         max_failures: u32,
     ) -> Result<(u32, bool)> {
-        self.remote_invites_init()?;
         self.conn.execute(
             "UPDATE remote_invites SET failed_attempts = failed_attempts + 1 WHERE invite_id = ? AND status = 'pending'",
             params![invite_id],
@@ -7223,7 +6507,6 @@ impl Store {
     }
 
     pub fn remote_invite_mark_expired(&self, invite_id: &str) -> Result<bool> {
-        self.remote_invites_init()?;
         let changed = self.conn.execute(
             "UPDATE remote_invites SET status='expired' WHERE invite_id = ? AND status = 'pending'",
             params![invite_id],
@@ -7233,7 +6516,6 @@ impl Store {
 
     /// Remote enrollments completed since `since` (daily cap).
     pub fn remote_invite_used_count_since(&self, since: u64) -> Result<usize> {
-        self.remote_invites_init()?;
         let count: i64 = self.conn.query_row(
             "SELECT COUNT(*) FROM remote_invites WHERE status = 'used' AND used_at >= ?",
             params![since as i64],
@@ -7245,7 +6527,6 @@ impl Store {
     /// Founder-signed remote-add switch (default OFF), stored as
     /// `household_config` key `remote_add_enabled`.
     pub fn remote_add_get(&self) -> Result<MonitoringSetting> {
-        self.household_config_init()?;
         let mut stmt = self.conn.prepare(
             "SELECT value, updated_by, updated_at FROM household_config WHERE key = 'remote_add_enabled'",
         )?;
@@ -7266,7 +6547,6 @@ impl Store {
     }
 
     pub fn remote_add_set(&self, enabled: bool, set_by: &[u8; PUBKEY_SIZE], now: u64) -> Result<()> {
-        self.household_config_init()?;
         self.conn.execute(
             "INSERT INTO household_config (key, value, updated_by, updated_at) VALUES ('remote_add_enabled', ?, ?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_by = excluded.updated_by, updated_at = excluded.updated_at",
             params![if enabled { "1" } else { "0" }, &set_by[..], now as i64],
@@ -7278,21 +6558,7 @@ impl Store {
         Ok(self.remote_add_get()?.enabled)
     }
 
-    /// Ensure `users` has the remote-added flag columns.
-    pub fn users_remote_columns_init(&self) -> Result<()> {
-        self.conn.execute_batch(CREATE_USERS)?;
-        for ddl in [ADD_USERS_REMOTE_ADDED, ADD_USERS_REMOTE_CLEARED_AT] {
-            match self.conn.execute_batch(ddl) {
-                Ok(()) => {}
-                Err(e) if e.to_string().contains("duplicate column name") => {}
-                Err(e) => return Err(e.into()),
-            }
-        }
-        Ok(())
-    }
-
     pub fn member_remote_status(&self, member: &[u8; PUBKEY_SIZE]) -> Result<(bool, Option<u64>)> {
-        self.users_remote_columns_init()?;
         let hex = hex_encode_pubkey(member);
         let mut stmt = self
             .conn
@@ -7309,12 +6575,6 @@ impl Store {
 
     // -- stream tokens (Watch playback) ----------------------
 
-    /// Create the `stream_tokens` table if needed.
-    pub fn stream_tokens_init(&self) -> Result<()> {
-        self.conn.execute_batch(CREATE_STREAM_TOKENS)?;
-        Ok(())
-    }
-
     /// Store a newly issued stream token (the store half of
     /// `POST /watch/stream-token`). `token_hash` is SHA-256 of
     /// the 32-byte token; the token itself is never stored.
@@ -7326,7 +6586,6 @@ impl Store {
         now: u64,
         expires_at: u64,
     ) -> Result<()> {
-        self.stream_tokens_init()?;
         self.conn.execute(
             "INSERT INTO stream_tokens (token_hash, member_pubkey, blob_id, created_at, expires_at) VALUES (?, ?, ?, ?, ?)",
             params![&token_hash[..], &member_pubkey[..], blob_id, now as i64, expires_at as i64],
@@ -7340,7 +6599,6 @@ impl Store {
         &self,
         token_hash: &[u8; 32],
     ) -> Result<Option<StreamTokenRecord>> {
-        self.stream_tokens_init()?;
         let mut stmt = self.conn.prepare(
             "SELECT token_hash, member_pubkey, blob_id, created_at, expires_at FROM stream_tokens WHERE token_hash = ?",
         )?;
@@ -7352,12 +6610,6 @@ impl Store {
     }
 
     // -- push tokens (call wake-ups) --------------------------
-
-    /// Create the `push_tokens` table if needed.
-    pub fn push_tokens_init(&self) -> Result<()> {
-        self.conn.execute_batch(CREATE_PUSH_TOKENS)?;
-        Ok(())
-    }
 
     /// Upsert one device's push token on (device, platform):
     /// a re-registration replaces token/environment/member and
@@ -7372,7 +6624,6 @@ impl Store {
         environment: &str,
         now: u64,
     ) -> Result<()> {
-        self.push_tokens_init()?;
         self.conn.execute(
             "INSERT INTO push_tokens (member_pubkey, device_pubkey, platform, token, environment, updated_at) VALUES (?, ?, ?, ?, ?, ?) \
              ON CONFLICT(device_pubkey, platform) DO UPDATE SET member_pubkey = excluded.member_pubkey, token = excluded.token, environment = excluded.environment, updated_at = excluded.updated_at",
@@ -7388,7 +6639,6 @@ impl Store {
         device_pubkey: &[u8; PUBKEY_SIZE],
         platform: &str,
     ) -> Result<Option<PushTokenRecord>> {
-        self.push_tokens_init()?;
         let mut stmt = self.conn.prepare(
             "SELECT member_pubkey, device_pubkey, platform, token, environment, updated_at FROM push_tokens WHERE device_pubkey = ? AND platform = ?",
         )?;
@@ -7405,7 +6655,6 @@ impl Store {
         &self,
         member_pubkey: &[u8; PUBKEY_SIZE],
     ) -> Result<Vec<PushTokenRecord>> {
-        self.push_tokens_init()?;
         let mut stmt = self.conn.prepare(
             "SELECT member_pubkey, device_pubkey, platform, token, environment, updated_at FROM push_tokens WHERE member_pubkey = ? ORDER BY device_pubkey ASC, platform ASC",
         )?;
@@ -7424,7 +6673,6 @@ impl Store {
         device_pubkey: &[u8; PUBKEY_SIZE],
         platform: &str,
     ) -> Result<bool> {
-        self.push_tokens_init()?;
         let changed = self.conn.execute(
             "DELETE FROM push_tokens WHERE device_pubkey = ? AND platform = ?",
             params![&device_pubkey[..], platform],
@@ -7434,15 +6682,8 @@ impl Store {
 
     // -- call stats (finished-call summaries) ---------------
 
-    /// Create the `call_stats` table if needed.
-    pub fn call_stats_init(&self) -> Result<()> {
-        self.conn.execute_batch(CREATE_CALL_STATS)?;
-        Ok(())
-    }
-
     /// Insert one finished-call summary (`POST /calls/stats`).
     pub fn call_stats_insert(&self, record: &CallStatsRecord) -> Result<i64> {
-        self.call_stats_init()?;
         self.conn.execute(
             "INSERT INTO call_stats (call_id, role, duration_seconds, path, packets_lost_pct, jitter_ms, rtt_ms, ended_reason, member_pubkey, device_pubkey, received_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
             params![
@@ -7467,7 +6708,6 @@ impl Store {
         &self,
         member_pubkey: &[u8; PUBKEY_SIZE],
     ) -> Result<Vec<CallStatsRecord>> {
-        self.call_stats_init()?;
         let mut stmt = self.conn.prepare(
             "SELECT id, call_id, role, duration_seconds, path, packets_lost_pct, jitter_ms, rtt_ms, ended_reason, member_pubkey, device_pubkey, received_at FROM call_stats WHERE member_pubkey = ? ORDER BY received_at ASC, id ASC",
         )?;
@@ -7482,7 +6722,6 @@ impl Store {
     /// Delete one stream token (lazy sweep of an expired
     /// token on lookup). Returns whether a row changed.
     pub fn stream_token_delete(&self, token_hash: &[u8; 32]) -> Result<bool> {
-        self.stream_tokens_init()?;
         let changed = self.conn.execute(
             "DELETE FROM stream_tokens WHERE token_hash = ?",
             params![&token_hash[..]],
@@ -7542,10 +6781,6 @@ impl Store {
         consume_presence: bool,
         remote_invite_id: Option<String>,
     ) -> Result<PairingCompleteOutcome> {
-        self.pairings_init()?;
-        self.enrollments_init()?;
-        self.devices_init()?;
-        self.users_fledgling_columns_init()?;
         let Some(record) = self.pairing_get(code_hash)? else {
             return Ok(PairingCompleteOutcome::UnknownCode);
         };
@@ -7588,7 +6823,6 @@ impl Store {
         let kind = enroll_role.membership_kind;
         let tx = self.conn.unchecked_transaction()?;
         if consume_presence {
-            self.presence_challenges_init()?;
             let changed = tx.execute(
                 "UPDATE presence_challenges SET status='used', used_at = ? WHERE code_hash = ? AND status = 'pending'",
                 params![now as i64, &code_hash[..]],
@@ -7608,7 +6842,6 @@ impl Store {
                 &code_hash[..],
             ],
         )?;
-        self.users_member_role_init()?;
         let created = tx.execute(
             "INSERT INTO users (pubkey, username, is_active, is_fledgling, fledgling_sponsor_pubkey, role, membership_kind) VALUES (?, ?, 1, ?, ?, ?, ?) ON CONFLICT(pubkey) DO NOTHING",
             params![
@@ -7637,7 +6870,6 @@ impl Store {
             )?;
         }
         if let Some(invite_id) = &remote_invite_id {
-            self.remote_invites_init()?;
             let changed = tx.execute(
                 "UPDATE remote_invites SET status='used', used_at = ? WHERE invite_id = ? AND status = 'pending'",
                 params![now as i64, invite_id],
@@ -7646,7 +6878,6 @@ impl Store {
                 return Err(invalid("remote invite not available at enrollment completion"));
             }
         }
-        self.users_remote_columns_init()?;
         if remote_invite_id.is_some() {
             tx.execute(
                 "UPDATE users SET remote_added = 1, remote_cleared_at = NULL WHERE pubkey = ?",
@@ -7713,10 +6944,6 @@ impl Store {
         }
         crate::identity::verify_device_certificate(cert, now)
             .map_err(|e| invalid(&format!("device certificate rejected: {e}")))?;
-        self.users_member_role_init()?;
-        self.devices_init()?;
-        self.recovery_approvers_init()?;
-        self.enrollments_init()?;
         let tx = self.conn.unchecked_transaction()?;
         let existing: i64 = tx.query_row("SELECT COUNT(*) FROM users", [], |row| row.get(0))?;
         if existing > 0 {
@@ -7769,7 +6996,6 @@ impl Store {
         &self,
         member_pubkey: &[u8; PUBKEY_SIZE],
     ) -> Result<Vec<EnrollmentRecord>> {
-        self.enrollments_init()?;
         let mut stmt = self.conn.prepare(
             "SELECT id, member_pubkey, device_pubkey, cert_hash, approver_kind, approver_member_pubkey, approver_device_pubkey, approval_signature, approval_timestamp, created_at FROM enrollments WHERE member_pubkey = ? ORDER BY id ASC",
         )?;
@@ -7792,7 +7018,6 @@ impl Store {
         label: &str,
         now: u64,
     ) -> Result<()> {
-        self.recovery_approvers_init()?;
         self.conn.execute(
             "INSERT INTO recovery_approvers (recovery_pubkey, label, created_at) VALUES (?, ?, ?) ON CONFLICT(recovery_pubkey) DO NOTHING",
             params![&recovery_pubkey[..], label, now as i64],
@@ -7801,34 +7026,6 @@ impl Store {
     }
 
     // -- sender sessions, shares, visibility (Phase B4, DESIGN.md §9) --
-
-    /// Create the `message_sessions` table (lazy, like
-    /// [`Store::devices_init`]); also part of `MESSAGE_SCHEMA`.
-    pub fn message_sessions_init(&self) -> Result<()> {
-        self.conn.execute_batch(CREATE_MESSAGE_SESSIONS)?;
-        self.conn.execute_batch(CREATE_MESSAGE_SESSION_RECIPIENTS)?;
-        Ok(())
-    }
-
-    /// Create the Phase B4 tables: sessions, skipped keys,
-    /// share audit, parent links, visibility settings and
-    /// conversation members. Every B4 operation calls this
-    /// first, like the C `ensure_initialized`.
-    pub fn sessions_init(&self) -> Result<()> {
-        self.conn.execute_batch(CREATE_SESSIONS)?;
-        self.conn.execute_batch(CREATE_SESSION_SKIPPED_KEYS)?;
-        self.conn.execute_batch(CREATE_GROUP_KEY_SHARES)?;
-        self.conn.execute_batch(CREATE_PARENT_LINKS)?;
-        self.conn.execute_batch(CREATE_VISIBILITY_SETTINGS)?;
-        match self.conn.execute_batch(ADD_VISIBILITY_MONITORED) {
-            Ok(()) => {}
-            Err(e) if e.to_string().contains("duplicate column name") => {}
-            Err(e) => return Err(e.into()),
-        }
-        self.conn.execute_batch(CREATE_HOUSEHOLD_SETTINGS)?;
-        self.conn.execute_batch(CREATE_CONVERSATION_MEMBERS)?;
-        Ok(())
-    }
 
     /// Insert or replace one device's ratchet state for a
     /// session. Saving is how a session is created (with
@@ -7847,7 +7044,6 @@ impl Store {
         next_index: u64,
         now: u64,
     ) -> Result<()> {
-        self.sessions_init()?;
         self.conn.execute(
             "INSERT INTO sessions (session_id, owner_device_pubkey, group_id, sender_member_pubkey, sender_device_pubkey, direction, chain_key, next_index, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(session_id, owner_device_pubkey) DO UPDATE SET chain_key = excluded.chain_key, next_index = excluded.next_index, updated_at = excluded.updated_at",
             params![
@@ -7874,7 +7070,6 @@ impl Store {
         session_id: &[u8],
         owner_device_pubkey: &[u8; PUBKEY_SIZE],
     ) -> Result<Option<SessionRecord>> {
-        self.sessions_init()?;
         let mut stmt = self.conn.prepare(
             "SELECT session_id, owner_device_pubkey, group_id, sender_member_pubkey, sender_device_pubkey, direction, chain_key, next_index, created_at, updated_at FROM sessions WHERE session_id = ? AND owner_device_pubkey = ?",
         )?;
@@ -7888,7 +7083,6 @@ impl Store {
     /// Whether any device holds ratchet state for this
     /// session (any row for the session id, any owner).
     pub fn session_exists(&self, session_id: &[u8]) -> Result<bool> {
-        self.sessions_init()?;
         let count: i64 = self.conn.query_row(
             "SELECT COUNT(*) FROM sessions WHERE session_id = ?",
             params![session_id],
@@ -7908,7 +7102,6 @@ impl Store {
         next_index: u64,
         now: u64,
     ) -> Result<bool> {
-        self.sessions_init()?;
         let changed = self.conn.execute(
             "UPDATE sessions SET chain_key = ?, next_index = ?, updated_at = ? WHERE session_id = ? AND owner_device_pubkey = ?",
             params![
@@ -7932,7 +7125,6 @@ impl Store {
         message_index: u64,
         message_key: &[u8],
     ) -> Result<()> {
-        self.sessions_init()?;
         self.conn.execute(
             "INSERT OR REPLACE INTO session_skipped_keys (session_id, owner_device_pubkey, message_index, message_key) VALUES (?, ?, ?, ?)",
             params![
@@ -7953,7 +7145,6 @@ impl Store {
         owner_device_pubkey: &[u8; PUBKEY_SIZE],
         message_index: u64,
     ) -> Result<Option<Vec<u8>>> {
-        self.sessions_init()?;
         let mut stmt = self.conn.prepare(
             "SELECT message_key FROM session_skipped_keys WHERE session_id = ? AND owner_device_pubkey = ? AND message_index = ?",
         )?;
@@ -7976,7 +7167,6 @@ impl Store {
         owner_device_pubkey: &[u8; PUBKEY_SIZE],
         message_index: u64,
     ) -> Result<()> {
-        self.sessions_init()?;
         self.conn.execute(
             "DELETE FROM session_skipped_keys WHERE session_id = ? AND owner_device_pubkey = ? AND message_index = ?",
             params![
@@ -7995,7 +7185,6 @@ impl Store {
         session_id: &[u8],
         owner_device_pubkey: &[u8; PUBKEY_SIZE],
     ) -> Result<u64> {
-        self.sessions_init()?;
         let count: i64 = self.conn.query_row(
             "SELECT COUNT(*) FROM session_skipped_keys WHERE session_id = ? AND owner_device_pubkey = ?",
             params![session_id, &owner_device_pubkey[..]],
@@ -8020,7 +7209,6 @@ impl Store {
         recipient_device_pubkey: &[u8; PUBKEY_SIZE],
         envelope_bytes: &[u8],
     ) -> Result<()> {
-        self.sessions_init()?;
         self.conn.execute(
             "INSERT INTO group_key_shares (session_id, group_id, sender_member_pubkey, sender_device_pubkey, recipient_member_pubkey, recipient_device_pubkey, envelope) VALUES (?, ?, ?, ?, ?, ?, ?)",
             params![
@@ -8039,7 +7227,6 @@ impl Store {
     /// All recorded share envelopes for one session, oldest
     /// first, as serialized `Envelope` bytes.
     pub fn shares_for_session(&self, session_id: &[u8]) -> Result<Vec<Vec<u8>>> {
-        self.sessions_init()?;
         let mut stmt = self
             .conn
             .prepare("SELECT envelope FROM group_key_shares WHERE session_id = ? ORDER BY id ASC")?;
@@ -8058,7 +7245,6 @@ impl Store {
         parent_member_pubkey: &[u8; PUBKEY_SIZE],
         child_member_pubkey: &[u8; PUBKEY_SIZE],
     ) -> Result<()> {
-        self.sessions_init()?;
         self.conn.execute(
             "INSERT INTO parent_links (parent_member_pubkey, child_member_pubkey) VALUES (?, ?) ON CONFLICT(parent_member_pubkey, child_member_pubkey) DO NOTHING",
             params![&parent_member_pubkey[..], &child_member_pubkey[..]],
@@ -8072,7 +7258,6 @@ impl Store {
         parent_member_pubkey: &[u8; PUBKEY_SIZE],
         child_member_pubkey: &[u8; PUBKEY_SIZE],
     ) -> Result<bool> {
-        self.sessions_init()?;
         let n = self.conn.execute(
             "INSERT INTO parent_links (parent_member_pubkey, child_member_pubkey) VALUES (?, ?) ON CONFLICT(parent_member_pubkey, child_member_pubkey) DO NOTHING",
             params![&parent_member_pubkey[..], &child_member_pubkey[..]],
@@ -8086,7 +7271,6 @@ impl Store {
         parent_member_pubkey: &[u8; PUBKEY_SIZE],
         child_member_pubkey: &[u8; PUBKEY_SIZE],
     ) -> Result<()> {
-        self.sessions_init()?;
         self.conn.execute(
             "DELETE FROM parent_links WHERE parent_member_pubkey = ? AND child_member_pubkey = ?",
             params![&parent_member_pubkey[..], &child_member_pubkey[..]],
@@ -8099,7 +7283,6 @@ impl Store {
         &self,
         child_member_pubkey: &[u8; PUBKEY_SIZE],
     ) -> Result<Vec<[u8; PUBKEY_SIZE]>> {
-        self.sessions_init()?;
         let mut stmt = self.conn.prepare(
             "SELECT parent_member_pubkey FROM parent_links WHERE child_member_pubkey = ? ORDER BY parent_member_pubkey ASC",
         )?;
@@ -8137,7 +7320,6 @@ impl Store {
             );
             return Err(invalid("helper members cannot be monitoring targets"));
         }
-        self.sessions_init()?;
         self.conn.execute(
             "INSERT INTO visibility_settings (child_member_pubkey, level, monitored, set_by, updated_at) VALUES (?, ?, ?, ?, ?) ON CONFLICT(child_member_pubkey) DO UPDATE SET level = excluded.level, monitored = excluded.monitored, set_by = excluded.set_by, updated_at = excluded.updated_at",
             params![
@@ -8158,7 +7340,6 @@ impl Store {
         &self,
         child_member_pubkey: &[u8; PUBKEY_SIZE],
     ) -> Result<VisibilityLevel> {
-        self.sessions_init()?;
         let mut stmt = self
             .conn
             .prepare("SELECT level FROM visibility_settings WHERE child_member_pubkey = ?")?;
@@ -8176,7 +7357,6 @@ impl Store {
         &self,
         child_member_pubkey: &[u8; PUBKEY_SIZE],
     ) -> Result<bool> {
-        self.sessions_init()?;
         let mut stmt = self
             .conn
             .prepare("SELECT monitored FROM visibility_settings WHERE child_member_pubkey = ?")?;
@@ -8193,7 +7373,6 @@ impl Store {
         &self,
         child_member_pubkey: &[u8; PUBKEY_SIZE],
     ) -> Result<Option<VisibilitySettingRow>> {
-        self.sessions_init()?;
         let mut stmt = self.conn.prepare(
             "SELECT child_member_pubkey, level, monitored, set_by, updated_at FROM visibility_settings WHERE child_member_pubkey = ?",
         )?;
@@ -8229,7 +7408,6 @@ impl Store {
         &self,
         child: &[u8; PUBKEY_SIZE],
     ) -> Result<Option<u64>> {
-        self.sessions_init()?;
         let mut stmt = self
             .conn
             .prepare("SELECT updated_at FROM visibility_settings WHERE child_member_pubkey = ?")?;
@@ -8242,7 +7420,6 @@ impl Store {
 
     /// Every visibility row for roster export.
     pub fn visibility_settings_list(&self) -> Result<Vec<VisibilitySettingRow>> {
-        self.sessions_init()?;
         let mut stmt = self.conn.prepare(
             "SELECT child_member_pubkey, level, monitored, set_by, updated_at FROM visibility_settings ORDER BY child_member_pubkey ASC",
         )?;
@@ -8281,7 +7458,6 @@ impl Store {
     /// Merge one visibility row from a peer roster (latest timestamp
     /// wins; on ties keep the stricter level).
     pub fn roster_merge_visibility(&self, row: &VisibilitySettingRow) -> Result<bool> {
-        self.sessions_init()?;
         let local = self.visibility_local_updated_at(&row.child_member_pubkey)?;
         if let Some(local_at) = local {
             if row.updated_at < local_at {
@@ -8304,14 +7480,8 @@ impl Store {
         Ok(true)
     }
 
-    pub fn household_settings_init(&self) -> Result<()> {
-        self.conn.execute_batch(CREATE_HOUSEHOLD_SETTINGS)?;
-        Ok(())
-    }
-
     /// Current monitoring switch; absent row reads OFF.
     pub fn monitoring_get(&self) -> Result<MonitoringSetting> {
-        self.household_settings_init()?;
         let mut stmt = self.conn.prepare(
             "SELECT value, set_by, updated_at FROM household_settings WHERE key = 'monitoring_enabled'",
         )?;
@@ -8332,7 +7502,6 @@ impl Store {
     }
 
     pub fn monitoring_set(&self, enabled: bool, set_by: &[u8; PUBKEY_SIZE], now: u64) -> Result<()> {
-        self.household_settings_init()?;
         self.conn.execute(
             "INSERT INTO household_settings (key, value, set_by, updated_at) VALUES ('monitoring_enabled', ?, ?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value, set_by = excluded.set_by, updated_at = excluded.updated_at",
             params![if enabled { "1" } else { "0" }, &set_by[..], now as i64],
@@ -8362,7 +7531,6 @@ impl Store {
 
     /// Active household admins as a class (founder + super users + helpers).
     pub fn admin_member_pubkeys(&self) -> Result<Vec<[u8; PUBKEY_SIZE]>> {
-        self.users_member_role_init()?;
         let mut stmt = self.conn.prepare(
             "SELECT pubkey FROM users WHERE (role IN ('founder', 'super_user') OR membership_kind = 'helper') AND is_active = 1 ORDER BY pubkey ASC",
         )?;
@@ -8404,7 +7572,6 @@ impl Store {
         updated_at: u64,
         signature: &[u8],
     ) -> Result<()> {
-        self.backup_keys_init()?;
         self.conn.execute(
             "INSERT INTO backup_keys (member_pubkey, backup_pubkey, set_by, updated_at, signature) VALUES (?, ?, ?, ?, ?) ON CONFLICT(member_pubkey) DO UPDATE SET backup_pubkey=excluded.backup_pubkey, set_by=excluded.set_by, updated_at=excluded.updated_at, signature=excluded.signature",
             params![&member_pubkey[..], &backup_pubkey[..], &set_by[..], updated_at as i64, signature],
@@ -8418,7 +7585,6 @@ impl Store {
         &self,
         member_pubkey: &[u8; PUBKEY_SIZE],
     ) -> Result<Option<BackupKeyRow>> {
-        self.backup_keys_init()?;
         let mut stmt = self.conn.prepare(
             "SELECT member_pubkey, backup_pubkey, set_by, updated_at, signature FROM backup_keys WHERE member_pubkey = ?",
         )?;
@@ -8456,7 +7622,6 @@ impl Store {
 
     /// Every backup-key row (including tombstones) for roster export.
     pub fn backup_keys_list(&self) -> Result<Vec<BackupKeyRow>> {
-        self.backup_keys_init()?;
         let mut stmt = self.conn.prepare(
             "SELECT member_pubkey, backup_pubkey, set_by, updated_at, signature FROM backup_keys ORDER BY member_pubkey ASC",
         )?;
@@ -8491,7 +7656,6 @@ impl Store {
         set_by: &[u8; PUBKEY_SIZE],
         now: u64,
     ) -> Result<bool> {
-        self.backup_keys_init()?;
         if self.backup_key_get(member_pubkey)?.is_none() {
             return Ok(false);
         }
@@ -8509,7 +7673,6 @@ impl Store {
     /// A clear tombstone is accepted only from the member or
     /// the founder. Strictly newer `updated_at` wins.
     pub fn roster_merge_backup_key(&self, row: &BackupKeyRow) -> Result<bool> {
-        self.backup_keys_init()?;
         if let Some(local) = self.backup_key_record_get(&row.member_pubkey)? {
             if row.updated_at <= local.updated_at {
                 return Ok(false);
@@ -8586,8 +7749,6 @@ impl Store {
         signature: &[u8],
         now: u64,
     ) -> Result<()> {
-        self.devices_init()?;
-        self.enrollments_init()?;
         let Some(row) = self.backup_key_get(member_pubkey)? else {
             return Err(invalid("no backup key registered for member"));
         };
@@ -8650,7 +7811,6 @@ impl Store {
         member_pubkey: &[u8; PUBKEY_SIZE],
         now: u64,
     ) -> Result<()> {
-        self.sessions_init()?;
         self.conn.execute(
             "INSERT INTO conversation_members (group_id, member_pubkey, joined_at) VALUES (?, ?, ?) ON CONFLICT(group_id, member_pubkey) DO NOTHING",
             params![group_id, &member_pubkey[..], now as i64],
@@ -8665,7 +7825,6 @@ impl Store {
         group_id: &[u8],
         member_pubkey: &[u8; PUBKEY_SIZE],
     ) -> Result<bool> {
-        self.sessions_init()?;
         let changed = self.conn.execute(
             "DELETE FROM conversation_members WHERE group_id = ? AND member_pubkey = ?",
             params![group_id, &member_pubkey[..]],
@@ -8678,7 +7837,6 @@ impl Store {
         &self,
         group_id: &[u8],
     ) -> Result<Vec<[u8; PUBKEY_SIZE]>> {
-        self.sessions_init()?;
         let mut stmt = self.conn.prepare(
             "SELECT member_pubkey FROM conversation_members WHERE group_id = ? ORDER BY joined_at ASC, member_pubkey ASC",
         )?;
@@ -8704,8 +7862,6 @@ impl Store {
         child: &[u8; PUBKEY_SIZE],
         group_id: &[u8],
     ) -> Result<bool> {
-        self.sessions_init()?;
-        self.message_sessions_init()?;
         if self.conversation_members(group_id)?.contains(child) {
             return Ok(true);
         }
@@ -8724,9 +7880,6 @@ impl Store {
         &self,
         child: &[u8; PUBKEY_SIZE],
     ) -> Result<Vec<MonitoringConversation>> {
-        self.sessions_init()?;
-        self.groups_init()?;
-        self.message_sessions_init()?;
         let mut group_ids: Vec<Vec<u8>> = Vec::new();
         let push_gid = |gid: Vec<u8>, group_ids: &mut Vec<Vec<u8>>| {
             if !gid.is_empty() && !group_ids.contains(&gid) {
@@ -8827,7 +7980,6 @@ impl Store {
         limit: u32,
         before: Option<i64>,
     ) -> Result<Vec<MonitoringMessageRecord>> {
-        self.message_sessions_init()?;
         let rows: Vec<RawMessageRow> = {
             let mut stmt = self.conn.prepare(
                 "SELECT id, version, timestamp, sender_pubkey, recipient_pubkey, group_id, payload_nonce, ephemeral_pubkey, encrypted_payload, signature FROM user_messages WHERE group_id = ? AND (? IS NULL OR id < ?) ORDER BY timestamp DESC, id DESC LIMIT ?",
@@ -8867,8 +8019,6 @@ impl Store {
         child: &[u8; PUBKEY_SIZE],
         limit: u32,
     ) -> Result<Vec<MonitoringMessageRecord>> {
-        self.sessions_init()?;
-        self.message_sessions_init()?;
         let rows: Vec<RawMessageRow> = {
             let mut stmt = self.conn.prepare(
                 "SELECT id, version, timestamp, sender_pubkey, recipient_pubkey, group_id, payload_nonce, ephemeral_pubkey, encrypted_payload, signature FROM user_messages WHERE sender_pubkey = ? OR recipient_pubkey = ? OR id IN (SELECT message_id FROM message_recipients WHERE recipient_pubkey = ?) OR id IN (SELECT message_id FROM message_session_recipients WHERE recipient_pubkey = ?) OR group_id IN (SELECT group_id FROM conversation_members WHERE member_pubkey = ?) ORDER BY timestamp DESC, id DESC LIMIT ?",
@@ -8921,7 +8071,6 @@ impl Store {
         score: f64,
         created_at: u64,
     ) -> Result<()> {
-        self.monitoring_flags_init()?;
         self.conn.execute(
             "INSERT INTO monitoring_flags (flag_id, child_member, group_id, message_id, sender_member, category, score, created_at, envelope_id, envelope_digest, payload) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
             params![
@@ -8946,7 +8095,6 @@ impl Store {
         &self,
         child: &[u8; PUBKEY_SIZE],
     ) -> Result<Vec<MonitoringFlag>> {
-        self.monitoring_flags_init()?;
         let mut stmt = self.conn.prepare(
             "SELECT flag_id, child_member, group_id, message_id, sender_member, category, score, created_at FROM monitoring_flags WHERE child_member = ? ORDER BY created_at DESC, flag_id ASC",
         )?;
@@ -8991,27 +8139,6 @@ impl Store {
 
     // -- groups (Phase C1, DESIGN.md §5) -------------------------
 
-    /// Create the Phase C1 group tables: the group records
-    /// themselves and the retired-session registry the rotation
-    /// trigger writes. Every group operation calls this first,
-    /// like the other lazy inits.
-    pub fn groups_init(&self) -> Result<()> {
-        self.conn.execute_batch(CREATE_GROUPS)?;
-        match self.conn.execute_batch(ADD_GROUPS_ARCHIVED_AT) {
-            Ok(()) => {}
-            Err(e) if e.to_string().contains("duplicate column name") => {}
-            Err(e) => return Err(e.into()),
-        }
-        match self.conn.execute_batch(ADD_GROUPS_IS_BULLETIN) {
-            Ok(()) => {}
-            Err(e) if e.to_string().contains("duplicate column name") => {}
-            Err(e) => return Err(e.into()),
-        }
-        self.conn.execute_batch(CREATE_GROUPS_ONE_BULLETIN)?;
-        self.conn.execute_batch(CREATE_GROUP_RETIRED_SESSIONS)?;
-        Ok(())
-    }
-
     /// Record a new group. Membership rows are written
     /// separately via [`Store::conversation_member_add`].
     pub fn group_create(
@@ -9021,7 +8148,6 @@ impl Store {
         creator_pubkey: &[u8; PUBKEY_SIZE],
         now: u64,
     ) -> Result<()> {
-        self.groups_init()?;
         self.conn.execute(
             "INSERT INTO groups (group_id, name, creator_pubkey, created_at) VALUES (?, ?, ?, ?)",
             params![group_id, name, &creator_pubkey[..], now as i64],
@@ -9031,7 +8157,6 @@ impl Store {
 
     /// One group record, `Ok(None)` when the id is unknown.
     pub fn group_get(&self, group_id: &[u8]) -> Result<Option<GroupRecord>> {
-        self.groups_init()?;
         let mut stmt = self.conn.prepare(
             "SELECT group_id, name, creator_pubkey, created_at, archived_at, is_bulletin FROM groups WHERE group_id = ?",
         )?;
@@ -9045,7 +8170,6 @@ impl Store {
     /// The dataset's bulletin group, `Ok(None)` until the box
     /// has created it. One per dataset (unique index).
     pub fn group_bulletin_get(&self) -> Result<Option<GroupRecord>> {
-        self.groups_init()?;
         let mut stmt = self.conn.prepare(
             "SELECT group_id, name, creator_pubkey, created_at, archived_at, is_bulletin FROM groups WHERE is_bulletin = 1",
         )?;
@@ -9066,7 +8190,6 @@ impl Store {
         creator_pubkey: &[u8; PUBKEY_SIZE],
         now: u64,
     ) -> Result<()> {
-        self.groups_init()?;
         self.conn.execute(
             "INSERT INTO groups (group_id, name, creator_pubkey, created_at, is_bulletin) VALUES (?, ?, ?, ?, 1)",
             params![group_id, name, &creator_pubkey[..], now as i64],
@@ -9079,8 +8202,6 @@ impl Store {
         &self,
         member_pubkey: &[u8; PUBKEY_SIZE],
     ) -> Result<Vec<GroupRecord>> {
-        self.groups_init()?;
-        self.sessions_init()?;
         let mut stmt = self.conn.prepare(
             "SELECT g.group_id, g.name, g.creator_pubkey, g.created_at, g.archived_at, g.is_bulletin FROM groups g JOIN conversation_members cm ON cm.group_id = g.group_id WHERE cm.member_pubkey = ? ORDER BY g.created_at ASC, g.group_id ASC",
         )?;
@@ -9099,7 +8220,6 @@ impl Store {
         &self,
         group_id: &[u8],
     ) -> Result<Vec<([u8; PUBKEY_SIZE], [u8; PUBKEY_SIZE])>> {
-        self.sessions_init()?;
         let mut stmt = self.conn.prepare(
             "SELECT DISTINCT sender_member_pubkey, sender_device_pubkey FROM sessions WHERE group_id = ? AND direction = 'own' ORDER BY sender_member_pubkey ASC, sender_device_pubkey ASC",
         )?;
@@ -9138,9 +8258,6 @@ impl Store {
         group_id: &[u8],
         now: u64,
     ) -> Result<Vec<Vec<u8>>> {
-        self.groups_init()?;
-        self.sessions_init()?;
-        self.message_sessions_init()?;
         let mut stmt = self.conn.prepare(
             "SELECT session_id FROM sessions WHERE group_id = ?
              UNION SELECT session_id FROM group_key_shares WHERE group_id = ?
@@ -9173,7 +8290,6 @@ impl Store {
     /// Whether a session id has been retired by a group
     /// membership change (the submit path's rotation check).
     pub fn group_session_is_retired(&self, session_id: &[u8]) -> Result<bool> {
-        self.groups_init()?;
         let count: i64 = self.conn.query_row(
             "SELECT COUNT(*) FROM group_retired_sessions WHERE session_id = ?",
             params![session_id],
@@ -9183,16 +8299,6 @@ impl Store {
     }
 
     // -- calendar events (Phase C3) ------------------------------
-
-    /// Create the events projection tables if needed (lazy,
-    /// like [`Store::groups_init`]). The projection is derived
-    /// state: `gossip_envelopes` stays the source of truth.
-    pub fn events_init(&self) -> Result<()> {
-        self.conn.execute_batch(CREATE_EVENTS)?;
-        self.conn.execute_batch(CREATE_EVENTS_META)?;
-        self.conn.execute_batch(CREATE_IDX_EVENTS_START)?;
-        Ok(())
-    }
 
     /// Fold every `CONTENT_CALENDAR_EVENT` envelope stored
     /// since the last projection pass into the events table,
@@ -9205,7 +8311,6 @@ impl Store {
     /// re-running this rebuilds the calendar from the envelope
     /// store alone.
     pub fn events_project_pending(&self) -> Result<usize> {
-        self.events_init()?;
         let watermark: i64 = {
             let mut stmt = self
                 .conn
@@ -9302,7 +8407,6 @@ impl Store {
         event: &CalendarEvent,
         envelope_digest: &[u8; GOSSIP_SEEN_DIGEST_SIZE],
     ) -> Result<bool> {
-        self.events_init()?;
         if let Some(current) = self.event_row(&event.event_id)? {
             // The creator is immutable: a version naming a
             // different creator is not this event, whatever its
@@ -9357,7 +8461,6 @@ impl Store {
     /// The projection row for one event, without running the
     /// pending projection pass.
     fn event_row(&self, event_id: &[u8]) -> Result<Option<EventRecord>> {
-        self.events_init()?;
         let mut stmt = self.conn.prepare(
             "SELECT event_id, title, notes, location, start_unix, end_unix, timezone, all_day, rrule, created_by, created_at, updated_at, deleted, envelope_digest, payload FROM events WHERE event_id = ?",
         )?;
@@ -9407,16 +8510,6 @@ impl Store {
 
     // -- message reactions --------------------------------------
 
-    /// Create the reactions projection tables if needed (lazy,
-    /// like [`Store::events_init`]). The projection is derived
-    /// state: `gossip_envelopes` stays the source of truth.
-    pub fn reactions_init(&self) -> Result<()> {
-        self.conn.execute_batch(CREATE_REACTIONS)?;
-        self.conn.execute_batch(CREATE_REACTIONS_META)?;
-        self.conn.execute_batch(CREATE_IDX_REACTIONS_CONTEXT)?;
-        Ok(())
-    }
-
     /// Fold every `CONTENT_MESSAGE_REACTION` envelope stored
     /// since the last projection pass into the reactions table,
     /// in envelope order. Returns how many versions actually
@@ -9425,7 +8518,6 @@ impl Store {
     /// arrived via gossip are projected exactly like envelopes
     /// submitted over the API.
     pub fn reactions_project_pending(&self) -> Result<usize> {
-        self.reactions_init()?;
         let watermark: i64 = {
             let mut stmt = self
                 .conn
@@ -9523,7 +8615,6 @@ impl Store {
         reaction: &MessageReaction,
         envelope_digest: &[u8; GOSSIP_SEEN_DIGEST_SIZE],
     ) -> Result<bool> {
-        self.reactions_init()?;
         if reaction.actor_member_pubkey.len() != PUBKEY_SIZE {
             return Ok(false);
         }
@@ -9563,7 +8654,6 @@ impl Store {
         target_id: &str,
         actor_member_pubkey: &[u8; PUBKEY_SIZE],
     ) -> Result<Option<ReactionRecord>> {
-        self.reactions_init()?;
         let mut stmt = self.conn.prepare(
             "SELECT target_id, context, emoji, removed, actor_member_pubkey, updated_at, envelope_digest, payload FROM reactions WHERE target_id = ? AND actor_member_pubkey = ?",
         )?;
@@ -9629,16 +8719,6 @@ impl Store {
 
     // -- member locations ---------------------------------------
 
-    /// Create the member-locations projection tables if needed
-    /// (lazy, like [`Store::reactions_init`]). The projection
-    /// is derived state: `gossip_envelopes` stays the source
-    /// of truth.
-    pub fn locations_init(&self) -> Result<()> {
-        self.conn.execute_batch(CREATE_MEMBER_LOCATIONS)?;
-        self.conn.execute_batch(CREATE_MEMBER_LOCATIONS_META)?;
-        Ok(())
-    }
-
     /// Fold every `CONTENT_MEMBER_LOCATION` envelope stored
     /// since the last projection pass into the member_locations
     /// table, in envelope order. Returns how many versions
@@ -9647,7 +8727,6 @@ impl Store {
     /// envelopes that arrived via gossip are projected exactly
     /// like envelopes submitted over the API.
     pub fn locations_project_pending(&self) -> Result<usize> {
-        self.locations_init()?;
         let watermark: i64 = {
             let mut stmt = self
                 .conn
@@ -9747,7 +8826,6 @@ impl Store {
         location: &MemberLocation,
         envelope_digest: &[u8; GOSSIP_SEEN_DIGEST_SIZE],
     ) -> Result<bool> {
-        self.locations_init()?;
         if location.actor_member_pubkey.len() != PUBKEY_SIZE {
             return Ok(false);
         }
@@ -9786,7 +8864,6 @@ impl Store {
         &self,
         actor_member_pubkey: &[u8; PUBKEY_SIZE],
     ) -> Result<Option<LocationRecord>> {
-        self.locations_init()?;
         let mut stmt = self.conn.prepare(
             "SELECT actor_member_pubkey, latitude, longitude, accuracy, sharing_off, updated_at, envelope_digest, payload FROM member_locations WHERE actor_member_pubkey = ?",
         )?;
@@ -9830,15 +8907,6 @@ impl Store {
 
     // -- blob announcements (Phase D1) ----------------------
 
-    /// Create the blobs projection tables if needed (lazy,
-    /// like [`Store::locations_init`]). The projection is
-    /// derived state: `gossip_envelopes` stays the truth.
-    pub fn blobs_init(&self) -> Result<()> {
-        self.conn.execute_batch(CREATE_BLOBS)?;
-        self.conn.execute_batch(CREATE_BLOBS_META)?;
-        Ok(())
-    }
-
     /// Fold every `CONTENT_BLOB_ANNOUNCEMENT` envelope stored
     /// since the last projection pass into the blobs table,
     /// in envelope order. Returns how many versions changed
@@ -9846,7 +8914,6 @@ impl Store {
     /// every blob verification, so gossip arrivals project
     /// exactly like API submissions.
     pub fn blobs_project_pending(&self) -> Result<usize> {
-        self.blobs_init()?;
         let watermark: i64 = {
             let mut stmt = self
                 .conn
@@ -9927,7 +8994,6 @@ impl Store {
         record: &BlobAnnouncement,
         envelope_digest: &[u8; GOSSIP_SEEN_DIGEST_SIZE],
     ) -> Result<bool> {
-        self.blobs_init()?;
         if record.blob_id.len() != crate::blobs::BLOB_ID_SIZE {
             return Ok(false);
         }
@@ -9970,7 +9036,6 @@ impl Store {
     }
 
     fn blob_row(&self, blob_id: &[u8]) -> Result<Option<BlobRecord>> {
-        self.blobs_init()?;
         let mut stmt = self.conn.prepare(
             "SELECT blob_id, size, kind, filename, sender_member_pubkey, sender_device_pubkey, group_id, session_id, created_at, updated_at, deleted, envelope_digest, payload FROM blobs WHERE blob_id = ?",
         )?;
@@ -10005,14 +9070,6 @@ impl Store {
     }
 
     // -- watch library items + progress --------------------
-
-    pub fn watch_init(&self) -> Result<()> {
-        self.conn.execute_batch(CREATE_WATCH_ITEMS)?;
-        self.conn.execute_batch(CREATE_WATCH_ITEMS_META)?;
-        self.conn.execute_batch(CREATE_WATCH_PROGRESS)?;
-        self.conn.execute_batch(CREATE_WATCH_PROGRESS_META)?;
-        Ok(())
-    }
 
     fn watch_project_generic(
         &self,
@@ -10051,7 +9108,6 @@ impl Store {
     }
 
     pub fn watch_items_project_pending(&self) -> Result<usize> {
-        self.watch_init()?;
         self.watch_project_generic(crate::watch::CONTENT_WATCH_LIBRARY_ITEM, "watch_items_meta", &|payload, digest| {
             let record = match WatchLibraryItem::decode(payload) { Ok(r) => r, Err(e) => { eprintln!("watch: projection skipped: {e}"); return Ok(false); } };
             self.watch_item_apply_version(&record, digest)
@@ -10059,7 +9115,6 @@ impl Store {
     }
 
     pub fn watch_progress_project_pending(&self) -> Result<usize> {
-        self.watch_init()?;
         self.watch_project_generic(crate::watch::CONTENT_WATCH_PROGRESS, "watch_progress_meta", &|payload, digest| {
             let record = match WatchProgress::decode(payload) { Ok(r) => r, Err(e) => { eprintln!("watch: projection skipped: {e}"); return Ok(false); } };
             self.watch_progress_apply_version(&record, digest)
@@ -10067,7 +9122,6 @@ impl Store {
     }
 
     pub fn watch_item_apply_version(&self, record: &WatchLibraryItem, envelope_digest: &[u8; GOSSIP_SEEN_DIGEST_SIZE]) -> Result<bool> {
-        self.watch_init()?;
         if record.item_id.len() != 16 { return Ok(false); }
         if let Some(current) = self.watch_item_row(&record.item_id)? {
             if record.updated_at < current.updated_at { return Ok(false); }
@@ -10084,7 +9138,6 @@ impl Store {
     }
 
     fn watch_item_row(&self, item_id: &[u8]) -> Result<Option<WatchItemRecord>> {
-        self.watch_init()?;
         let mut stmt = self.conn.prepare("SELECT item_id, title, kind, show_title, season, episode, runtime_seconds, media_blob_id, poster_blob_id, format, added_by_member_pubkey, added_by_device_pubkey, created_at, updated_at, deleted, envelope_digest, payload FROM watch_items WHERE item_id = ?")?;
         let mut rows = stmt.query(params![item_id])?;
         match rows.next()? { Some(row) => Ok(Some(watch_item_from_row(row)?)), None => Ok(None) }
@@ -10128,7 +9181,6 @@ impl Store {
     }
 
     pub fn watch_progress_apply_version(&self, record: &WatchProgress, envelope_digest: &[u8; GOSSIP_SEEN_DIGEST_SIZE]) -> Result<bool> {
-        self.watch_init()?;
         if record.item_id.len() != 16 || record.actor_member_pubkey.len() != PUBKEY_SIZE { return Ok(false); }
         if let Some(current) = self.watch_progress_row(&record.actor_member_pubkey, &record.item_id)? {
             if record.updated_at < current.updated_at { return Ok(false); }
@@ -10145,7 +9197,6 @@ impl Store {
     }
 
     fn watch_progress_row(&self, member: &[u8], item_id: &[u8]) -> Result<Option<WatchProgressRecord>> {
-        self.watch_init()?;
         let mut stmt = self.conn.prepare("SELECT actor_member_pubkey, item_id, position_seconds, watched, updated_at, actor_device_pubkey, envelope_digest, payload FROM watch_progress WHERE actor_member_pubkey = ? AND item_id = ?")?;
         let mut rows = stmt.query(params![member, item_id])?;
         match rows.next()? { Some(row) => Ok(Some(watch_progress_from_row(row)?)), None => Ok(None) }
@@ -10168,13 +9219,6 @@ impl Store {
 
     // -- call signals (Calls C1) ---------------------------
 
-    pub fn call_signals_init(&self) -> Result<()> {
-        self.conn.execute_batch(CREATE_CALL_SIGNALS)?;
-        self.conn.execute_batch(CREATE_CALL_SIGNALS_META)?;
-        self.conn.execute_batch(CREATE_IDX_CALL_SIGNALS_TO)?;
-        Ok(())
-    }
-
     /// Fold every held call-signal envelope not yet projected
     /// into `call_signals`, in envelope order. Append-only: a
     /// re-projected envelope is never duplicated (guarded by
@@ -10182,7 +9226,6 @@ impl Store {
     /// the newest projected `created_at`) are pruned here, so
     /// the table holds no call history.
     pub fn call_signals_project_pending(&self) -> Result<usize> {
-        self.call_signals_init()?;
         let watermark: i64 = {
             let mut stmt = self
                 .conn
@@ -10313,19 +9356,11 @@ impl Store {
 
     // -- missed-call notes --------------------------------
 
-    pub fn missed_notes_init(&self) -> Result<()> {
-        self.conn.execute_batch(CREATE_MISSED_NOTES)?;
-        self.conn.execute_batch(CREATE_MISSED_NOTES_META)?;
-        self.conn.execute_batch(CREATE_IDX_MISSED_NOTES_CALLEE)?;
-        Ok(())
-    }
-
     /// Fold every held missed-note envelope not yet projected
     /// into `missed_notes`, in envelope order. Append-only: a
     /// re-projected envelope is never duplicated (guarded by
     /// envelope digest). Notes are sticky — no pruning.
     pub fn missed_notes_project_pending(&self) -> Result<usize> {
-        self.missed_notes_init()?;
         let watermark: i64 = {
             let mut stmt = self
                 .conn
@@ -10453,18 +9488,7 @@ impl Store {
 
     // -- games: records and match chat ----------------------
 
-    pub fn games_init(&self) -> Result<()> {
-        self.conn.execute_batch(CREATE_GAME_RECORDS)?;
-        self.conn.execute_batch(CREATE_GAME_RECORDS_META)?;
-        self.conn.execute_batch(CREATE_IDX_GAME_RECORDS_GAME)?;
-        self.conn.execute_batch(CREATE_GAME_CHATS)?;
-        self.conn.execute_batch(CREATE_GAME_CHATS_META)?;
-        self.conn.execute_batch(CREATE_IDX_GAME_CHATS_GAME)?;
-        Ok(())
-    }
-
     pub fn game_records_project_pending(&self) -> Result<usize> {
-        self.games_init()?;
         self.watch_project_generic(crate::games::CONTENT_GAME_RECORD, "game_records_meta", &|payload, digest| {
             let record = match GameRecord::decode(payload) { Ok(r) => r, Err(e) => { eprintln!("games: projection skipped: {e}"); return Ok(false); } };
             self.game_record_apply(&record, digest)
@@ -10472,7 +9496,6 @@ impl Store {
     }
 
     pub fn game_chats_project_pending(&self) -> Result<usize> {
-        self.games_init()?;
         self.watch_project_generic(crate::games::CONTENT_GAME_CHAT, "game_chats_meta", &|payload, digest| {
             let record = match GameChat::decode(payload) { Ok(r) => r, Err(e) => { eprintln!("games: projection skipped: {e}"); return Ok(false); } };
             self.game_chat_apply(&record, digest)
@@ -10480,7 +9503,6 @@ impl Store {
     }
 
     pub fn game_record_apply(&self, record: &GameRecord, envelope_digest: &[u8; GOSSIP_SEEN_DIGEST_SIZE]) -> Result<bool> {
-        self.games_init()?;
         if record.game_id.len() != crate::games::GAME_ID_SIZE { return Ok(false); }
         if record.players.iter().any(|p| p.len() != PUBKEY_SIZE) { return Ok(false); }
         let exists: bool = {
@@ -10499,7 +9521,6 @@ impl Store {
     }
 
     pub fn game_chat_apply(&self, record: &GameChat, envelope_digest: &[u8; GOSSIP_SEEN_DIGEST_SIZE]) -> Result<bool> {
-        self.games_init()?;
         if record.game_id.len() != crate::games::GAME_ID_SIZE || record.chat_id.len() != crate::games::CHAT_ID_SIZE { return Ok(false); }
         let exists: bool = {
             let mut stmt = self.conn.prepare("SELECT 1 FROM game_chats WHERE envelope_digest = ? LIMIT 1")?;
@@ -10572,15 +9593,7 @@ impl Store {
 
     // -- photo comments -----------------------------------------
 
-    pub fn photo_comments_init(&self) -> Result<()> {
-        self.conn.execute_batch(CREATE_PHOTO_COMMENTS)?;
-        self.conn.execute_batch(CREATE_PHOTO_COMMENTS_META)?;
-        self.conn.execute_batch(CREATE_IDX_PHOTO_COMMENTS)?;
-        Ok(())
-    }
-
     pub fn photo_comments_project_pending(&self) -> Result<usize> {
-        self.photo_comments_init()?;
         let watermark: i64 = {
             let mut stmt = self
                 .conn
@@ -10658,7 +9671,6 @@ impl Store {
         envelope_id: i64,
         envelope_digest: &[u8; GOSSIP_SEEN_DIGEST_SIZE],
     ) -> Result<bool> {
-        self.photo_comments_init()?;
         let exists: bool = {
             let mut stmt = self
                 .conn
@@ -10714,14 +9726,7 @@ impl Store {
         Ok(out)
     }
 
-    pub fn photo_posts_init(&self) -> Result<()> {
-        self.conn.execute_batch(CREATE_PHOTO_POSTS)?;
-        self.conn.execute_batch(CREATE_PHOTO_POSTS_META)?;
-        Ok(())
-    }
-
     pub fn photo_posts_project_pending(&self) -> Result<usize> {
-        self.photo_posts_init()?;
         let watermark: i64 = {
             let mut stmt = self
                 .conn
@@ -10799,7 +9804,6 @@ impl Store {
         envelope_id: i64,
         envelope_digest: &[u8; GOSSIP_SEEN_DIGEST_SIZE],
     ) -> Result<bool> {
-        self.photo_posts_init()?;
         let exists: bool = {
             let mut stmt = self
                 .conn
@@ -10904,15 +9908,7 @@ impl Store {
 
     // -- house announcements ------------------------------------
 
-    pub fn house_announcements_init(&self) -> Result<()> {
-        self.conn.execute_batch(CREATE_HOUSE_ANNOUNCEMENTS)?;
-        self.conn.execute_batch(CREATE_HOUSE_ANNOUNCEMENTS_META)?;
-        self.conn.execute_batch(CREATE_IDX_HOUSE_ANNOUNCEMENTS)?;
-        Ok(())
-    }
-
     pub fn house_announcements_project_pending(&self) -> Result<usize> {
-        self.house_announcements_init()?;
         let watermark: i64 = {
             let mut stmt = self
                 .conn
@@ -11001,7 +9997,6 @@ impl Store {
         envelope_digest: &[u8; GOSSIP_SEEN_DIGEST_SIZE],
         payload: &[u8],
     ) -> Result<bool> {
-        self.house_announcements_init()?;
         {
             let mut stmt = self
                 .conn
@@ -11055,13 +10050,6 @@ impl Store {
 
     // -- monitoring flags (Brief S3) ------------------------------
 
-    pub fn monitoring_flags_init(&self) -> Result<()> {
-        self.conn.execute_batch(CREATE_MONITORING_FLAGS)?;
-        self.conn.execute_batch(CREATE_MONITORING_FLAGS_META)?;
-        self.conn.execute_batch(CREATE_IDX_MONITORING_FLAGS_CHILD)?;
-        Ok(())
-    }
-
     /// Fold every `CONTENT_MONITORING_FLAG` envelope stored since
     /// the last projection pass into the `monitoring_flags` table,
     /// in envelope order. Dedupe is by (message, category, child):
@@ -11069,7 +10057,6 @@ impl Store {
     /// deterministic record, so it lands once. Returns how many
     /// flags actually landed.
     pub fn monitoring_flags_project_pending(&self) -> Result<usize> {
-        self.monitoring_flags_init()?;
         let watermark: i64 = {
             let mut stmt = self
                 .conn
@@ -11148,7 +10135,6 @@ impl Store {
         envelope_digest: &[u8; GOSSIP_SEEN_DIGEST_SIZE],
         payload: &[u8],
     ) -> Result<bool> {
-        self.monitoring_flags_init()?;
         {
             let mut stmt = self.conn.prepare(
                 "SELECT 1 FROM monitoring_flags WHERE message_id = ? AND category = ? AND child_member = ? LIMIT 1",
@@ -11238,15 +10224,7 @@ impl Store {
 
     // -- event RSVPs --------------------------------------------
 
-    pub fn event_rsvps_init(&self) -> Result<()> {
-        self.conn.execute_batch(CREATE_EVENT_RSVPS)?;
-        self.conn.execute_batch(CREATE_EVENT_RSVPS_META)?;
-        self.conn.execute_batch(CREATE_IDX_EVENT_RSVPS)?;
-        Ok(())
-    }
-
     pub fn event_rsvps_project_pending(&self) -> Result<usize> {
-        self.event_rsvps_init()?;
         let watermark: i64 = {
             let mut stmt = self
                 .conn
@@ -11347,7 +10325,6 @@ impl Store {
         record: &crate::rsvp::EventRsvpRecord,
         envelope_digest: &[u8; GOSSIP_SEEN_DIGEST_SIZE],
     ) -> Result<bool> {
-        self.event_rsvps_init()?;
         let payload = crate::rsvp::event_rsvp_payload_json(&record.event_id, &record.status);
         if let Some(current) = self.event_rsvp_row(&record.event_id, &record.actor_member_pubkey)? {
             if record.updated_at < current.updated_at {
@@ -11382,7 +10359,6 @@ impl Store {
         event_id: &[u8; crate::events::EVENT_ID_SIZE],
         actor_member_pubkey: &[u8; PUBKEY_SIZE],
     ) -> Result<Option<EventRsvpRow>> {
-        self.event_rsvps_init()?;
         let mut stmt = self.conn.prepare(
             "SELECT event_id, status, updated_at, actor_member_pubkey, actor_device_pubkey, envelope_digest, payload FROM event_rsvps WHERE event_id = ? AND actor_member_pubkey = ?",
         )?;
@@ -11438,14 +10414,6 @@ impl Store {
 
     // -- household chores ---------------------------------------
 
-    pub fn chores_init(&self) -> Result<()> {
-        self.conn.execute_batch(CREATE_CHORE_DEFINITIONS)?;
-        self.conn.execute_batch(CREATE_CHORE_UPDATES)?;
-        self.conn.execute_batch(CREATE_CHORES_META)?;
-        self.conn.execute_batch(CREATE_IDX_CHORE_UPDATES)?;
-        Ok(())
-    }
-
     fn chores_meta_watermark(&self, key: &str) -> Result<i64> {
         let mut stmt = self
             .conn
@@ -11466,7 +10434,6 @@ impl Store {
     }
 
     pub fn chores_definitions_project_pending(&self) -> Result<usize> {
-        self.chores_init()?;
         let watermark = self.chores_meta_watermark("def_last_envelope_id")?;
         let mut stmt = self.conn.prepare(
             "SELECT id, version, content_type, schema_version, timestamp, sender, group_id, payload_nonce, ephemeral_pubkey, encrypted_payload, signature FROM gossip_envelopes WHERE content_type = ? AND id > ? ORDER BY id ASC",
@@ -11535,7 +10502,6 @@ impl Store {
         envelope_digest: &[u8; GOSSIP_SEEN_DIGEST_SIZE],
         payload: &[u8],
     ) -> Result<bool> {
-        self.chores_init()?;
         {
             let mut stmt = self
                 .conn
@@ -11563,7 +10529,6 @@ impl Store {
     }
 
     pub fn chores_updates_project_pending(&self) -> Result<usize> {
-        self.chores_init()?;
         let _ = self.chores_definitions_project_pending()?;
         let watermark = self.chores_meta_watermark("update_last_envelope_id")?;
         let mut stmt = self.conn.prepare(
@@ -11633,7 +10598,6 @@ impl Store {
         envelope_digest: &[u8; GOSSIP_SEEN_DIGEST_SIZE],
         payload: &[u8],
     ) -> Result<bool> {
-        self.chores_init()?;
         {
             let mut stmt = self
                 .conn
@@ -11806,17 +10770,7 @@ impl Store {
 
     // -- voice lobby --------------------------------------------
 
-    pub fn lobby_init(&self) -> Result<()> {
-        self.conn.execute_batch(CREATE_LOBBY_PRESENCE)?;
-        self.conn.execute_batch(CREATE_LOBBY_PRESENCE_META)?;
-        self.conn.execute_batch(CREATE_LOBBY_SIGNALS)?;
-        self.conn.execute_batch(CREATE_LOBBY_SIGNALS_META)?;
-        self.conn.execute_batch(CREATE_IDX_LOBBY_SIGNALS_TO)?;
-        Ok(())
-    }
-
     pub fn lobby_presence_project_pending(&self) -> Result<usize> {
-        self.lobby_init()?;
         let watermark: i64 = {
             let mut stmt = self
                 .conn
@@ -11892,7 +10846,6 @@ impl Store {
         record: &crate::lobby::LobbyPresenceRecord,
         envelope_digest: &[u8; GOSSIP_SEEN_DIGEST_SIZE],
     ) -> Result<bool> {
-        self.lobby_init()?;
         let current_ts: Option<i64> = {
             let mut stmt = self.conn.prepare(
                 "SELECT ts FROM lobby_presence WHERE room = ? AND actor_member_pubkey = ?",
@@ -11953,7 +10906,6 @@ impl Store {
     }
 
     pub fn lobby_signals_project_pending(&self) -> Result<usize> {
-        self.lobby_init()?;
         let watermark: i64 = {
             let mut stmt = self
                 .conn
@@ -12144,24 +11096,7 @@ impl Store {
 
     // -- Watch Together: TV state, couch seats, couch chat --
 
-    pub fn tv_init(&self) -> Result<()> {
-        self.conn.execute_batch(CREATE_TV_STATE)?;
-        match self.conn.execute_batch(ADD_TV_STATE_PLAYBACK_RATE) {
-            Ok(()) => {}
-            Err(e) if e.to_string().contains("duplicate column name") => {}
-            Err(e) => return Err(e.into()),
-        }
-        self.conn.execute_batch(CREATE_TV_STATE_META)?;
-        self.conn.execute_batch(CREATE_COUCH_SEATS)?;
-        self.conn.execute_batch(CREATE_COUCH_SEATS_META)?;
-        self.conn.execute_batch(CREATE_COUCH_CHAT)?;
-        self.conn.execute_batch(CREATE_COUCH_CHAT_META)?;
-        self.conn.execute_batch(CREATE_IDX_COUCH_CHAT_SESSION)?;
-        Ok(())
-    }
-
     pub fn tv_state_project_pending(&self) -> Result<usize> {
-        self.tv_init()?;
         self.watch_project_generic(crate::tv::CONTENT_TV_STATE, "tv_state_meta", &|payload, digest| {
             let record = match TvState::decode(payload) { Ok(r) => r, Err(e) => { eprintln!("tv: projection skipped: {e}"); return Ok(false); } };
             self.tv_state_apply_version(&record, digest)
@@ -12169,7 +11104,6 @@ impl Store {
     }
 
     pub fn couch_seats_project_pending(&self) -> Result<usize> {
-        self.tv_init()?;
         self.watch_project_generic(crate::tv::CONTENT_COUCH_SEAT, "couch_seats_meta", &|payload, digest| {
             let record = match CouchSeat::decode(payload) { Ok(r) => r, Err(e) => { eprintln!("tv: projection skipped: {e}"); return Ok(false); } };
             self.couch_seat_apply_version(&record, digest)
@@ -12177,7 +11111,6 @@ impl Store {
     }
 
     pub fn couch_chat_project_pending(&self) -> Result<usize> {
-        self.tv_init()?;
         self.watch_project_generic(crate::tv::CONTENT_COUCH_CHAT, "couch_chat_meta", &|payload, digest| {
             let record = match CouchChat::decode(payload) { Ok(r) => r, Err(e) => { eprintln!("tv: projection skipped: {e}"); return Ok(false); } };
             self.couch_chat_apply(&record, digest)
@@ -12185,7 +11118,6 @@ impl Store {
     }
 
     pub fn tv_state_apply_version(&self, record: &TvState, envelope_digest: &[u8; GOSSIP_SEEN_DIGEST_SIZE]) -> Result<bool> {
-        self.tv_init()?;
         if let Some(current) = self.tv_state_row()? {
             if record.updated_at < current.updated_at { return Ok(false); }
             if record.updated_at == current.updated_at {
@@ -12201,7 +11133,6 @@ impl Store {
     }
 
     fn tv_state_row(&self) -> Result<Option<TvStateRecord>> {
-        self.tv_init()?;
         let mut stmt = self.conn.prepare("SELECT item_id, status, position_seconds, playback_rate, stamped_at, remote_member_pubkey, remote_device_pubkey, session_id, updated_at, actor_member_pubkey, actor_device_pubkey, envelope_digest, payload FROM tv_state WHERE id = 1")?;
         let mut rows = stmt.query(params![])?;
         match rows.next()? { Some(row) => Ok(Some(tv_state_from_row(row)?)), None => Ok(None) }
@@ -12215,7 +11146,6 @@ impl Store {
     }
 
     pub fn couch_seat_apply_version(&self, record: &CouchSeat, envelope_digest: &[u8; GOSSIP_SEEN_DIGEST_SIZE]) -> Result<bool> {
-        self.tv_init()?;
         if record.session_id.len() != crate::tv::ID_SIZE || record.actor_member_pubkey.len() != PUBKEY_SIZE { return Ok(false); }
         if let Some(current) = self.couch_seat_row(&record.actor_member_pubkey, &record.session_id)? {
             if record.updated_at < current.updated_at { return Ok(false); }
@@ -12232,7 +11162,6 @@ impl Store {
     }
 
     fn couch_seat_row(&self, member: &[u8], session_id: &[u8]) -> Result<Option<CouchSeatRecord>> {
-        self.tv_init()?;
         let mut stmt = self.conn.prepare("SELECT session_id, seated, updated_at, actor_member_pubkey, actor_device_pubkey, envelope_digest, payload FROM couch_seats WHERE actor_member_pubkey = ? AND session_id = ?")?;
         let mut rows = stmt.query(params![member, session_id])?;
         match rows.next()? { Some(row) => Ok(Some(couch_seat_from_row(row)?)), None => Ok(None) }
@@ -12260,7 +11189,6 @@ impl Store {
     }
 
     pub fn couch_chat_apply(&self, record: &CouchChat, envelope_digest: &[u8; GOSSIP_SEEN_DIGEST_SIZE]) -> Result<bool> {
-        self.tv_init()?;
         if record.session_id.len() != crate::tv::ID_SIZE || record.message_id.len() != crate::tv::ID_SIZE { return Ok(false); }
         let exists: bool = {
             let mut stmt = self.conn.prepare("SELECT 1 FROM couch_chat WHERE envelope_digest = ? LIMIT 1")?;
@@ -12289,19 +11217,12 @@ impl Store {
 
     // -- household config (Phase D1) ------------------------
 
-    /// Create the household-config table if needed.
-    pub fn household_config_init(&self) -> Result<()> {
-        self.conn.execute_batch(CREATE_HOUSEHOLD_CONFIG)?;
-        Ok(())
-    }
-
     /// The household's enabled Apps: the parent-set list
     /// when one is stored, otherwise every base App
     /// ([`DEFAULT_ENABLED_APPS`], the pre-publish state only).
     /// A stored value that does not parse is `Err` (fail closed),
     /// never the defaults.
     pub fn household_enabled_apps(&self) -> Result<Vec<String>> {
-        self.household_config_init()?;
         let mut stmt = self
             .conn
             .prepare("SELECT value FROM household_config WHERE key = 'enabled_apps'")?;
@@ -12331,7 +11252,6 @@ impl Store {
     /// Malformed stored values are logged and read as empty
     /// (fail closed: no box is a key holder).
     pub fn household_box_capabilities(&self) -> Result<BTreeMap<String, BoxCapability>> {
-        self.household_config_init()?;
         let mut stmt = self
             .conn
             .prepare("SELECT value FROM household_config WHERE key = 'box_capabilities'")?;
@@ -12397,7 +11317,6 @@ impl Store {
 
     /// The capability map with its founder-attribution metadata.
     pub fn household_box_capabilities_setting(&self) -> Result<BoxCapabilitiesSetting> {
-        self.household_config_init()?;
         let caps = self.household_box_capabilities()?;
         let mut stmt = self.conn.prepare(
             "SELECT updated_by, updated_at FROM household_config WHERE key = 'box_capabilities'",
@@ -12424,7 +11343,6 @@ impl Store {
         updated_by: Option<&[u8; PUBKEY_SIZE]>,
         now: u64,
     ) -> Result<()> {
-        self.household_config_init()?;
         let mut object = serde_json::Map::new();
         for (key, cap) in caps {
             let Some(pubkey) = hex_text_to_pubkey(key) else {
@@ -12537,7 +11455,6 @@ impl Store {
         updated_by: &[u8; PUBKEY_SIZE],
         now: u64,
     ) -> Result<()> {
-        self.household_config_init()?;
         let raw = serde_json::to_string(apps)
             .map_err(|e| Error::InvalidArgument(format!("enabled_apps does not serialize: {e}")))?;
         self.conn.execute(
@@ -12553,7 +11470,6 @@ impl Store {
     /// empty value as "unnamed" and must surface it as unset,
     /// never invent a name.
     pub fn household_name(&self) -> Result<String> {
-        self.household_config_init()?;
         let mut stmt = self
             .conn
             .prepare("SELECT value FROM household_config WHERE key = 'household_name'")?;
@@ -12572,7 +11488,6 @@ impl Store {
         updated_by: &[u8; PUBKEY_SIZE],
         now: u64,
     ) -> Result<()> {
-        self.household_config_init()?;
         self.conn.execute(
             "INSERT INTO household_config (key, value, updated_by, updated_at) VALUES ('household_name', ?, ?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_by = excluded.updated_by, updated_at = excluded.updated_at",
             params![name, &updated_by[..], now as i64],
@@ -12600,7 +11515,6 @@ impl Store {
         username: &str,
         role: HouseholdMemberRole,
     ) -> Result<()> {
-        self.users_member_role_init()?;
         self.conn.execute(
             "INSERT INTO users (pubkey, username, is_active, role) VALUES (?, ?, 1, ?) ON CONFLICT(pubkey) DO NOTHING",
             params![hex_encode_pubkey(user_pubkey), username, role.as_str()],
@@ -12623,7 +11537,6 @@ impl Store {
     /// task asks for add/list/remove coverage. It is a plain
     /// `DELETE FROM gossip_peers WHERE hostname = ?`.
     pub fn gossip_peers_remove(&self, hostname: &str) -> Result<bool> {
-        self.gossip_peers_init()?;
         let changed = self.conn.execute(
             "DELETE FROM gossip_peers WHERE hostname = ?",
             params![hostname],
@@ -13413,6 +12326,8 @@ struct RawLocationRow {
     is_envelope: bool,
 }
 #[cfg(test)]
+mod schema_tests;
+#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -13730,53 +12645,6 @@ mod tests {
     }
 
     #[test]
-    fn schema_creation_idempotent_and_migration() {
-        let store = Store::open_in_memory().unwrap();
-        store.init_schema().unwrap();
-        // Running schema creation twice must succeed (IF NOT EXISTS).
-        store.init_schema().unwrap();
-        for table in [
-            "gossip_messages",
-            "gossip_envelopes",
-            "gossip_envelope_recipients",
-            "users",
-            "roles",
-            "permissions",
-            "user_roles",
-            "role_permissions",
-            "transaction_permissions",
-            "gossip_seen",
-            "nodes",
-            "user_messages",
-            "message_recipients",
-            "location_updates",
-            "location_keywraps",
-            "gossip_peers",
-            "node_trust",
-        ] {
-            assert!(table_exists(&store, table), "missing table {table}");
-        }
-        // Schema versioning: init_schema stamps the current version.
-        assert_eq!(store.schema_check_version().unwrap(), CURRENT_SCHEMA_VERSION);
-        store.schema_set_version(CURRENT_SCHEMA_VERSION).unwrap();
-        assert_eq!(store.schema_check_version().unwrap(), 2);
-
-        // Migration path on a fresh database: 0 -> 1, then 1 -> 2.
-        let fresh = Store::open_in_memory().unwrap();
-        fresh.schema_migrate(0, 1).unwrap();
-        assert_eq!(fresh.schema_check_version().unwrap(), 1);
-        assert!(table_exists(&fresh, "gossip_envelopes"));
-        fresh.schema_migrate(1, 2).unwrap();
-        assert_eq!(fresh.schema_check_version().unwrap(), 2);
-        assert!(table_exists(&fresh, "nodes"));
-        assert!(fresh.schema_migrate(2, 3).is_err());
-        // A direct 0 -> 2 request chains through 1.
-        let direct = Store::open_in_memory().unwrap();
-        direct.schema_migrate(0, CURRENT_SCHEMA_VERSION).unwrap();
-        assert_eq!(direct.schema_check_version().unwrap(), 2);
-    }
-
-    #[test]
     fn old_shaped_db_self_heals_on_init_schema() {
         // Minimal old-shaped DB: a `users` table with none of the
         // later columns, and no household_config / nodes / etc.
@@ -13795,7 +12663,6 @@ mod tests {
         assert!(table_exists(&store, "nodes"));
         assert!(table_exists(&store, "box_pair_requests"));
         assert!(table_exists(&store, "devices"));
-        assert_eq!(store.schema_check_version().unwrap(), CURRENT_SCHEMA_VERSION);
         // Accessors that hard-failed with "no such table" on the Pi.
         let apps = store.household_enabled_apps().unwrap();
         assert!(!apps.is_empty());
@@ -14419,7 +13286,7 @@ mod tests {
     #[test]
     fn message_recipient_legacy_null_ord_healed_to_rowid_order() {
         // Rows NULLed back to the legacy shape are healed by the
-        // migration that reconstruction runs: their rowid order
+        // upgrade: their rowid order
         // is the insertion (signed) order, not pubkey order.
         let mut store = test_store();
         let low = [0x01u8; 32];
@@ -14430,6 +13297,7 @@ mod tests {
             .connection()
             .execute("UPDATE message_recipients SET ord = NULL", [])
             .unwrap();
+        store.upgrade_from_start();
         let all = store.message_store_all_messages().unwrap();
         assert_eq!(all.len(), 1);
         assert_eq!(
@@ -14544,7 +13412,7 @@ mod tests {
                     params![&low[..]],
                 )
                 .unwrap();
-            store.message_store_init().unwrap();
+            store.upgrade_from_start();
             assert_eq!(ord_snapshot(&store), expected_ords);
         }
         // A second open does not disturb ord values.
@@ -15063,8 +13931,8 @@ mod tests {
     }
 
     /// A database written by the pre-fix code (pubkey in the
-    /// peers table) keeps its trust after the split: the first
-    /// trust/peer operation migrates the legacy values.
+    /// peers table) keeps its trust after the split: the
+    /// upgrade copies the legacy values.
     #[test]
     fn node_trust_migrates_legacy_peer_pubkeys() {
         let store = test_store();
@@ -15076,6 +13944,7 @@ mod tests {
                 params![&key[..]],
             )
             .unwrap();
+        store.upgrade_from_start();
         assert!(store.node_trust_is_trusted(&key).unwrap());
         let entry = store.node_trust_get(&key).unwrap().unwrap();
         assert_eq!(entry.source, "migrated");
@@ -15103,6 +13972,7 @@ mod tests {
                 params![&key[..], TEST_TLS_PIN],
             )
             .unwrap();
+        store.upgrade_from_start();
         assert!(store.node_trust_is_trusted(&key).unwrap());
         let entry = store.node_trust_get(&key).unwrap().unwrap();
         assert_eq!(entry.source, "pairing");
@@ -15143,7 +14013,7 @@ mod tests {
             )
             .unwrap();
         assert_eq!(pre, "migrated");
-        store.node_trust_init().unwrap();
+        store.upgrade_from_start();
         let entry = store.node_trust_get(&key).unwrap().unwrap();
         assert_eq!(entry.source, "pairing");
         assert!(store.gossip_ingest_sender_is_authorized(&key).unwrap());
@@ -15162,6 +14032,22 @@ mod tests {
         store.neighborhood_drop_mesh_peer(&key).unwrap();
         assert!(!store.node_trust_is_trusted(&key).unwrap());
         assert!(store.gossip_peers_fetch_all().unwrap().is_empty());
+    }
+
+    /// Taking trust away lasts, even while the box is still listed as
+    /// a peer.
+    #[test]
+    fn removed_trust_does_not_come_back() {
+        let store = test_store();
+        let key = [0x28u8; 32];
+        let id = store
+            .box_pair_upsert_request(&key, "listed-box", 9000, 8000, Some(TEST_TLS_PIN), 100)
+            .unwrap();
+        assert!(store.box_pair_approve(id, 200).unwrap());
+        assert!(store.node_trust_remove(&key).unwrap());
+        assert_eq!(store.gossip_peers_fetch_all().unwrap().len(), 1);
+        store.init_schema().unwrap();
+        assert!(!store.node_trust_is_trusted(&key).unwrap());
     }
 
     /// The Wave 2 smoke scenario at store level (DESIGN.md
@@ -15724,6 +14610,7 @@ mod tests {
                 "DROP TABLE pairing_codes; CREATE TABLE pairing_codes ( code_hash BLOB PRIMARY KEY, member_pubkey BLOB NOT NULL, device_pubkey BLOB NOT NULL, display_name TEXT NOT NULL DEFAULT '', cert BLOB NOT NULL, cert_hash BLOB NOT NULL, status TEXT NOT NULL DEFAULT 'pending', created_at INTEGER NOT NULL, expires_at INTEGER NOT NULL, used_at INTEGER);",
             )
             .unwrap();
+        store.upgrade_from_start();
         let (_member, cert, _member_pk, _device_pk) = member_with_cert("phone", NOW);
         let code_hash = [0xF6; 32];
         store
@@ -16037,7 +14924,6 @@ mod tests {
                 )
                 .unwrap_or(0)
         };
-        store.recovery_approvers_init().unwrap();
         assert_eq!(count(&key), 0);
         store.recovery_approver_add(&key, "backup card", 1_700_000_000).unwrap();
         assert_eq!(count(&key), 1);
@@ -16263,7 +15149,7 @@ mod tests {
                 params![&child[..], &founder[..]],
             )
             .unwrap();
-        // Any visibility operation runs the migration.
+        store.upgrade_from_start();
         assert_eq!(store.visibility_get(&child).unwrap(), VisibilityLevel::Full);
         assert!(!store.visibility_monitored_get(&child).unwrap());
         let rows = store.visibility_settings_list().unwrap();
@@ -16933,7 +15819,6 @@ mod tests {
         let caller: [u8; 32] = [0xC3; 32];
         let callee: [u8; 32] = [0xC4; 32];
         let digest: [u8; 32] = [0xC5; 32];
-        store.missed_notes_init().unwrap();
         store
             .connection()
             .execute(
