@@ -35,12 +35,13 @@ use serde_json::json;
 use sha2::{Digest, Sha256};
 
 use crate::gossip::GossipService;
+use crate::membership::{FamilyMembership, Membership};
 use crate::proto::{
     BlobAnnouncement, CalendarEvent, ClientRequest, ConversationList, DeviceCertificate,
     Envelope, GroupKeyShare, MemberLocation, Message, MessageList, MessageReaction,
 };
 use crate::store::{
-    DeviceStatus, EventRecord, GroupRecord, LocationRecord, PairingRecord,
+    DatasetKind, DeviceStatus, EventRecord, GroupRecord, LocationRecord, PairingRecord,
     PermissionScope, ReactionRecord, Store, DEFAULT_ENABLED_APPS, PERMISSION_VIEW_LOCATION,
     PUBKEY_SIZE,
 };
@@ -357,22 +358,6 @@ pub fn validate_request_auth(
     validate_request_auth_at(request, store, replay, now_epoch())
 }
 
-/// [`validate_request_auth`] as of `now` (deterministic core for
-/// tests; the C function reads `time(NULL)` internally).
-///
-/// Check order matches C: pubkey header, timestamp window,
-/// signature header, Ed25519 verification over
-/// [`compute_request_digest`], then the registered-user check
-/// against the store.
-pub fn validate_request_auth_at(
-    request: &Request,
-    store: &Store,
-    replay: &RequestReplayCache,
-    now: u64,
-) -> Result<[u8; PUBKEY_SIZE], RequestAuthResult> {
-    validate_request_auth_at_for_dataset(request, store, replay, now, false)
-}
-
 /// Shared-space routes an active neighborhood guest may use
 /// (brief §2/§3.2): bulletin/groups and messages, photo wall,
 /// events and RSVPs, and announcements read. Every other hood
@@ -411,17 +396,6 @@ fn guest_shared_route(r: &Route, method: &str) -> bool {
 fn withdrawn_readable_route(r: &Route, method: &str) -> bool {
     method == "GET"
         && matches!(r, Route::NeighborhoodClan | Route::NeighborhoodMembers)
-}
-
-/// Whether `pubkey` passes hood auth only as a guest (not as a
-/// member-family key) at `now`.
-fn hood_guest_only(
-    store: &Store,
-    pubkey: &[u8; PUBKEY_SIZE],
-    now: u64,
-) -> crate::store::Result<bool> {
-    Ok(!store.hood_family_member_authorized(pubkey)?
-        && store.hood_guest_authorized(pubkey, now)?)
 }
 
 /// Shared-space content types a guest-only caller may submit
@@ -467,18 +441,18 @@ fn hood_pair_bootstrap_open(store: &Store) -> crate::store::Result<bool> {
     Ok(store.clan_config_get().is_none())
 }
 
-/// [`validate_request_auth_at`] with the dataset kind: on a
-/// neighborhood (hood) dataset the step-6 membership check is
-/// family membership in the hood store (see
-/// `Store::hood_family_member_authorized`) instead of the
-/// per-person `user_exists` check; on every other dataset the
-/// check is exactly `user_exists`.
-pub fn validate_request_auth_at_for_dataset(
+/// [`validate_request_auth`] as of `now` (deterministic core for
+/// tests; the C function reads `time(NULL)` internally).
+///
+/// Check order matches C: pubkey header, timestamp window,
+/// signature header, Ed25519 verification over
+/// [`compute_request_digest`], then membership of the store's
+/// dataset ([`Store::membership`]).
+pub fn validate_request_auth_at(
     request: &Request,
     store: &Store,
     replay: &RequestReplayCache,
     now: u64,
-    is_neighborhood: bool,
 ) -> Result<[u8; PUBKEY_SIZE], RequestAuthResult> {
     // 1. Public key header.
     let pubkey_hex = match request.header("X-User-Pubkey") {
@@ -560,12 +534,10 @@ pub fn validate_request_auth_at_for_dataset(
     // clan/members GET, via `hood_withdrawn_household_founder`),
     // so the flagged record stays readable locally while every
     // other route refuses as for a non-member. On a hood
-    // dataset there are no hood users (William, Dec 14, 2026):
-    // membership is family membership — a member household's founder
-    // or a key in a member family's stored roster. Every other
-    // dataset keeps the per-person `user_exists` check exactly as
-    // before.
-    let pair_bootstrap_route = if is_neighborhood
+    // dataset there are no hood users (William, Dec 14, 2026).
+    // Who is a member is the dataset's membership owner's answer
+    // (`Store::membership`).
+    let pair_bootstrap_route = if store.dataset_kind() == DatasetKind::Neighborhood
         && matches!(route(&request.path), Route::SyncPairApprove)
     {
         match hood_pair_bootstrap_open(store) {
@@ -585,60 +557,23 @@ pub fn validate_request_auth_at_for_dataset(
         );
     // Storage failure is its own outcome (CS-4 taxonomy): never
     // collapsed to `UserNotRegistered`.
-    let member_ok = if bootstrap_route {
-        true
-    } else if is_neighborhood {
-        match store.hood_family_member_authorized(&pubkey) {
-            Err(e) => {
-                eprintln!(
-                    "request_auth: membership read failed for {}: {e}",
-                    hex_encode(&pubkey)
-                );
-                return Err(RequestAuthResult::Error);
-            }
-            Ok(true) => true,
-            Ok(false) => {
-                // Withdrawn-founder local reads (clan/members
-                // GET) pass step 6 through the store flag
-                // predicate; signature/digest/replay checks
-                // above are unchanged. A storage failure is
-                // its own outcome, never a silent pass/refusal.
-                (withdrawn_readable_route(&route(&request.path), &request.method)
-                    && match store.hood_withdrawn_household_founder(&pubkey) {
-                        Ok(v) => v,
-                        Err(e) => {
-                            eprintln!(
-                                "request_auth: withdrawn read failed for {}: {e}",
-                                hex_encode(&pubkey)
-                            );
-                            return Err(RequestAuthResult::Error);
-                        }
-                    })
-                    || (guest_shared_route(&route(&request.path), &request.method)
-                        && match store.hood_guest_authorized(&pubkey, now) {
-                            Ok(v) => v,
-                            Err(e) => {
-                                eprintln!(
-                                    "request_auth: guest read failed for {}: {e}",
-                                    hex_encode(&pubkey)
-                                );
-                                return Err(RequestAuthResult::Error);
-                            }
-                        })
-            }
-        }
-    } else {
-        match store.user_exists(&pubkey) {
-            Ok(v) => v,
-            Err(e) => {
-                eprintln!(
-                    "request_auth: membership read failed for {}: {e}",
-                    hex_encode(&pubkey)
-                );
-                return Err(RequestAuthResult::Error);
-            }
-        }
-    };
+    let membership = store.membership();
+    let member_ok = bootstrap_route
+        || (|| -> crate::store::Result<bool> {
+            let r = route(&request.path);
+            Ok(membership.is_member(&pubkey)?
+                || (withdrawn_readable_route(&r, &request.method)
+                    && membership.is_withdrawn_founder(&pubkey)?)
+                || (guest_shared_route(&r, &request.method)
+                    && membership.is_active_guest(&pubkey, now)?))
+        })()
+        .map_err(|e| {
+            eprintln!(
+                "request_auth: membership read failed for {}: {e}",
+                hex_encode(&pubkey)
+            );
+            RequestAuthResult::Error
+        })?;
     if !member_ok {
         return Err(RequestAuthResult::UserNotRegistered);
     }
@@ -954,8 +889,6 @@ pub enum Route {
     EnrollRemoteRedeem,
     /// `GET|PUT /family/remote-add` — founder-only remote-add switch.
     FamilyRemoteAdd,
-    /// `GET|PUT /neighborhood/organizer` — designated organizer key.
-    NeighborhoodOrganizer,
     /// `GET|POST|DELETE /members/backup-key` — per-member backup key (Brief BK1).
     MembersBackupKey,
     /// `POST /setup/founder` (first-run setup)
@@ -1165,7 +1098,6 @@ pub fn route(path: &str) -> Route {
         "/enroll/remote-invite/cancel" => Route::EnrollRemoteInviteCancel,
         "/enroll/remote-redeem" => Route::EnrollRemoteRedeem,
         "/family/remote-add" => Route::FamilyRemoteAdd,
-        "/neighborhood/organizer" => Route::NeighborhoodOrganizer,
         "/members/backup-key" => Route::MembersBackupKey,
         "/setup/founder" => Route::SetupFounder,
         "/setup/status" => Route::SetupStatus,
@@ -1339,7 +1271,6 @@ fn allowed_methods_for(path: &str) -> &'static str {
         "/enroll/remote-invite" => "GET, POST, OPTIONS",
         "/enroll/remote-invite/cancel" => "POST, OPTIONS",
         "/enroll/remote-redeem" => "POST, OPTIONS",
-        "/neighborhood/organizer" => "GET, PUT, OPTIONS",
         "/family/box-capabilities" => "GET, PUT, OPTIONS",
         "/family/remove" => "POST, OPTIONS",
         "/watch/items" | "/watch/progress" => "GET, OPTIONS",
@@ -1587,10 +1518,11 @@ impl ApiState {
     /// P5: mark this dataset as a neighborhood space.
     pub fn with_neighborhood(mut self, neighborhood: bool) -> Self {
         self.is_neighborhood = neighborhood;
-        if neighborhood {
-            crate::store::lock_store(&self.store)
-                .set_dataset_kind(crate::store::DatasetKind::Neighborhood);
-        }
+        crate::store::lock_store(&self.store).set_dataset_kind(if neighborhood {
+            DatasetKind::Neighborhood
+        } else {
+            DatasetKind::Home
+        });
         self
     }
 
@@ -4382,11 +4314,6 @@ pub fn handle_request(state: &ApiState, request: &Request) -> Response {
             "PUT" => handle_family_remote_add_put(state, request),
             _ => Response::json_error(405, "Method Not Allowed"),
         },
-        Route::NeighborhoodOrganizer => match request.method.as_str() {
-            "GET" => handle_neighborhood_organizer_get(state, request),
-            "PUT" => handle_neighborhood_organizer_put(state, request),
-            _ => Response::json_error(405, "Method Not Allowed"),
-        },
         Route::MembersBackupKey => match request.method.as_str() {
             "POST" => handle_backup_key_register(state, request),
             "DELETE" => handle_backup_key_delete(state, request),
@@ -4776,12 +4703,11 @@ fn authenticate(
     request: &Request,
 ) -> Result<[u8; PUBKEY_SIZE], Response> {
     let store = crate::mutex_hold::lock_store_site(&state.store, crate::mutex_hold::SITE_AUTH);
-    validate_request_auth_at_for_dataset(
+    validate_request_auth_at(
         request,
         &store,
         &state.request_replay_cache,
         now_epoch(),
-        state.is_neighborhood,
     )
     .map_err(|e| {
         if matches!(e, RequestAuthResult::Error) {
@@ -4790,24 +4716,6 @@ fn authenticate(
             Response::json_error(401, e.error_string())
         }
     })
-}
-
-/// Whether a key is a member of this dataset for per-record
-/// checks: family membership on a hood dataset, the registered
-/// user check everywhere else.
-fn dataset_member_exists(
-    state: &ApiState,
-    store: &Store,
-    pubkey: &[u8; PUBKEY_SIZE],
-) -> crate::store::Result<bool> {
-    if state.is_neighborhood {
-        // Message submit is a shared-space route: an active
-        // guest counts as a sender/recipient here, nowhere else.
-        Ok(store.hood_family_member_authorized(pubkey)?
-            || store.hood_guest_authorized(pubkey, now_epoch())?)
-    } else {
-        store.user_exists(pubkey)
-    }
 }
 
 fn query_pubkey(request: &Request, name: &str) -> Option<[u8; PUBKEY_SIZE]> {
@@ -4975,7 +4883,7 @@ fn handle_submit_message(state: &ApiState, request: &Request) -> Response {
     }
     {
         let store = crate::store::lock_store(&state.store);
-        match dataset_member_exists(state, &store, &sender) {
+        match store.membership().is_member_or_guest(&sender, now_epoch()) {
             Ok(true) => {}
             Ok(false) => return Response::json_error(403, "Sender not registered"),
             Err(_) => return Response::json_error(500, "Store error"),
@@ -4986,7 +4894,7 @@ fn handle_submit_message(state: &ApiState, request: &Request) -> Response {
             else {
                 return Response::json_error(403, "Recipient not registered");
             };
-            match dataset_member_exists(state, &store, &recipient_key) {
+            match store.membership().is_member_or_guest(&recipient_key, now_epoch()) {
                 Ok(true) => {}
                 Ok(false) => return Response::json_error(403, "Recipient not registered"),
                 Err(_) => return Response::json_error(500, "Store error"),
@@ -5034,7 +4942,7 @@ fn handle_submit_message(state: &ApiState, request: &Request) -> Response {
             }
         } else {
         let store = crate::store::lock_store(&state.store);
-        if reconcile_if_bulletin(state, &store, &header.group_id, now_epoch()).is_err() {
+        if reconcile_if_bulletin(&store, &header.group_id, now_epoch()).is_err() {
             return Response::json_error(500, "Store error");
         }
         let members = match store.conversation_members(&header.group_id) {
@@ -5180,12 +5088,14 @@ fn handle_get_conversation(state: &ApiState, request: &Request) -> Response {
     }
     {
         let store = crate::store::lock_store(&state.store);
-        match dataset_member_exists(state, &store, &user) {
+        let membership = store.membership();
+        let now = now_epoch();
+        match membership.is_member_or_guest(&user, now) {
             Ok(true) => {}
             Ok(false) => return Response::json_error(403, "User not registered"),
             Err(_) => return Response::json_error(500, "Store error"),
         }
-        match dataset_member_exists(state, &store, &with) {
+        match membership.is_member_or_guest(&with, now) {
             Ok(true) => {}
             Ok(false) => {
                 return Response::json_error(403, "Conversation partner not registered")
@@ -5462,7 +5372,8 @@ fn handle_login(state: &ApiState, request: &Request) -> Response {
     // C re-checks registration after auth (auth already enforces it).
     {
         let store = crate::store::lock_store(&state.store);
-        match store.user_exists(&requester) {
+        let member = store.membership().is_member(&requester);
+        match member {
             Ok(true) => {}
             Ok(false) => return Response::json_error(403, "User not registered"),
             Err(_) => return Response::json_error(500, "Store error"),
@@ -5944,12 +5855,11 @@ fn handle_enroll_begin(state: &ApiState, request: &Request) -> Response {
 fn handle_enroll_presence_challenge(state: &ApiState, request: &Request) -> Response {
     let now = now_epoch();
     let store = crate::store::lock_store(&state.store);
-    let requester = match validate_request_auth_at_for_dataset(
+    let requester = match validate_request_auth_at(
         request,
         &store,
         &state.request_replay_cache,
         now,
-        state.is_neighborhood,
     ) {
         Ok(k) => k,
         Err(e) => {
@@ -5963,7 +5873,7 @@ fn handle_enroll_presence_challenge(state: &ApiState, request: &Request) -> Resp
             return Response::json_error(401, e.error_string());
         }
     };
-    let is_admin = match store.is_parent_class_member(&requester) {
+    let is_admin = match store.membership().is_parent_class(&requester) {
         Ok(v) => v,
         Err(e) => {
             enroll_reject(
@@ -6993,12 +6903,11 @@ fn pending_entry(record: &PairingRecord) -> Result<serde_json::Value, String> {
 fn handle_enroll_pending(state: &ApiState, request: &Request) -> Response {
     let now = now_epoch();
     let store = crate::store::lock_store(&state.store);
-    let requester = match validate_request_auth_at_for_dataset(
+    let requester = match validate_request_auth_at(
         request,
         &store,
         &state.request_replay_cache,
         now,
-        state.is_neighborhood,
     ) {
         Ok(k) => k,
         Err(e) => {
@@ -7009,7 +6918,7 @@ fn handle_enroll_pending(state: &ApiState, request: &Request) -> Response {
             return Response::json_error(401, e.error_string());
         }
     };
-    match dataset_is_enrolled(state, &store, &requester) {
+    match store.membership().is_enrolled(&requester, now_epoch()) {
         Ok(true) => {}
         Ok(false) => {
             enroll_reject(
@@ -7345,23 +7254,6 @@ fn group_json(store: &Store, record: &GroupRecord) -> serde_json::Value {
     })
 }
 
-/// "Enrolled": a registered user with at least one currently
-/// trusted device (active, unexpired, cert verifies). Revoked
-/// or expired devices do not count, so revoking a lost phone
-/// cuts off enrolled-gated endpoints.
-fn is_enrolled(store: &Store, member: &[u8; PUBKEY_SIZE]) -> crate::store::Result<bool> {
-    if !store.user_exists(member)? {
-        return Ok(false);
-    }
-    let now = now_epoch();
-    for device in store.device_list(member)? {
-        if store.device_is_trusted(member, &device.device_pubkey, now)? {
-            return Ok(true);
-        }
-    }
-    Ok(false)
-}
-
 /// Fire the Phase B4 rotation trigger for one group after a
 /// membership change. Retiring is the store half (see
 /// [`Store::group_retire_sessions`]): every session the store
@@ -7430,55 +7322,6 @@ fn bulletin_group_id(founder: &[u8; PUBKEY_SIZE]) -> [u8; crate::sessions::GROUP
     id
 }
 
-/// Who belongs in the dataset bulletin, read from the dataset's
-/// own membership owner — never a copy:
-/// - a family dataset: every active member that is enrolled,
-///   helpers included (`active_users_list(true)`, the whole
-///   household directory; William, Dec 18: helpers are in the
-///   family chat);
-/// - a neighborhood dataset: every key the roster gate
-///   ([`Store::hood_member_role`]) admits — household founders of
-///   active member families, their registered rosters, and the
-///   neighborhood founder. There are no hood users; the `users`
-///   table is never read here. Guests on a visit are not roster
-///   members and are not on the board (William, Dec 18).
-/// Sorted and deduplicated.
-fn dataset_bulletin_members(
-    state: &ApiState,
-    store: &Store,
-) -> crate::store::Result<Vec<[u8; PUBKEY_SIZE]>> {
-    let mut out: Vec<[u8; PUBKEY_SIZE]> = Vec::new();
-    if state.is_neighborhood {
-        let mut candidates: Vec<[u8; PUBKEY_SIZE]> = Vec::new();
-        for row in store.neighborhood_members_list()? {
-            candidates.push(row.household_founder_pubkey);
-            candidates.push(row.neighborhood_founder_pubkey);
-        }
-        for roster in store.neighborhood_family_rosters_list()? {
-            candidates.extend(roster.member_pubkeys);
-        }
-        if let Some(founder) = store.hood_neighborhood_founder_pubkey() {
-            candidates.push(founder);
-        }
-        candidates.sort();
-        candidates.dedup();
-        for pk in candidates {
-            if store.hood_member_role(&pk)?.is_some() {
-                out.push(pk);
-            }
-        }
-    } else {
-        for row in store.active_users_list(true)? {
-            if is_enrolled(store, &row.pubkey)? {
-                out.push(row.pubkey);
-            }
-        }
-        out.sort();
-        out.dedup();
-    }
-    Ok(out)
-}
-
 /// Bring the dataset bulletin in line with the dataset's
 /// membership: create it once the dataset has a founder, then
 /// add members who joined and drop members who left, firing the
@@ -7488,27 +7331,22 @@ fn dataset_bulletin_members(
 /// or remove bulletin members (`handle_add_group_member` /
 /// `handle_remove_group_member` refuse) — and the membership is
 /// derived, at the moment it is read or written to, from the
-/// one owner [`dataset_bulletin_members`] reads.
+/// dataset's membership owner ([`Store::membership`]): helpers are
+/// in the family chat, visiting guests are not on the board
+/// (William, Dec 18).
 /// Returns the bulletin, or `None` while the dataset has no
 /// founder (nothing to name it after, nobody to hold it).
 fn reconcile_dataset_bulletin(
-    state: &ApiState,
     store: &Store,
     now: u64,
 ) -> crate::store::Result<Option<crate::store::GroupRecord>> {
     let record = match store.group_bulletin_get()? {
         Some(r) => r,
         None => {
-            let founder = if state.is_neighborhood {
-                store.hood_neighborhood_founder_pubkey()
-            } else {
-                store.member_role_founders_pubkey()?
-            };
-            let Some(founder) = founder else { return Ok(None) };
-            let name = if state.is_neighborhood {
-                NEIGHBORHOOD_BULLETIN_NAME
-            } else {
-                FAMILY_BULLETIN_NAME
+            let Some(founder) = store.membership().founder()? else { return Ok(None) };
+            let name = match store.dataset_kind() {
+                DatasetKind::Home => FAMILY_BULLETIN_NAME,
+                DatasetKind::Neighborhood => NEIGHBORHOOD_BULLETIN_NAME,
             };
             store.group_create_bulletin(&bulletin_group_id(&founder), name, &founder, now)?;
             eprintln!(
@@ -7521,7 +7359,7 @@ fn reconcile_dataset_bulletin(
             }
         }
     };
-    let want = dataset_bulletin_members(state, store)?;
+    let want = store.membership().enrolled_members(now)?;
     let have = store.conversation_members(&record.group_id)?;
     let mut changed = false;
     for pk in &want {
@@ -7546,14 +7384,13 @@ fn reconcile_dataset_bulletin(
 /// group is left alone. Used by the group-message paths so a
 /// post to the bulletin always checks the current membership.
 fn reconcile_if_bulletin(
-    state: &ApiState,
     store: &Store,
     group_id: &[u8],
     now: u64,
 ) -> crate::store::Result<()> {
     if let Some(b) = store.group_bulletin_get()? {
         if b.group_id == group_id {
-            reconcile_dataset_bulletin(state, store, now)?;
+            reconcile_dataset_bulletin(store, now)?;
         }
     }
     Ok(())
@@ -7625,7 +7462,7 @@ fn handle_create_group(state: &ApiState, request: &Request) -> Response {
     let store = crate::store::lock_store(&state.store);
     for pk in &members {
         if *pk != requester {
-            match dataset_is_enrolled(state, &store, pk) {
+            match store.membership().is_enrolled(pk, now_epoch()) {
                 Ok(true) => {}
                 Ok(false) => {
                     groups_reject(
@@ -7669,7 +7506,7 @@ fn handle_list_groups(state: &ApiState, request: &Request) -> Response {
         Err(r) => return r,
     };
     let store = crate::store::lock_store(&state.store);
-    if let Err(e) = reconcile_dataset_bulletin(state, &store, now_epoch()) {
+    if let Err(e) = reconcile_dataset_bulletin(&store, now_epoch()) {
         groups_reject("list", &format!("bulletin reconcile failed: {e}"));
         return Response::json_error(500, "Store error");
     }
@@ -7755,7 +7592,7 @@ fn handle_add_group_member(
         out["status"] = json!("already_member");
         return Response::json(200, out.to_string());
     }
-    match dataset_is_enrolled(state, &store, &target) {
+    match store.membership().is_enrolled(&target, now_epoch()) {
         Ok(true) => {}
         Ok(false) => {
             groups_reject(
@@ -7964,7 +7801,7 @@ fn handle_household_devices(state: &ApiState, request: &Request) -> Response {
             return Response::json_error(401, e.error_string());
         }
     };
-    match is_enrolled(&store, &requester) {
+    match store.membership().is_enrolled(&requester, now_epoch()) {
         Ok(true) => {}
         Ok(false) => {
             devices_reject(
@@ -8352,10 +8189,11 @@ fn handle_content_submit(state: &ApiState, request: &Request) -> Response {
     // may submit only shared-space content. Announcements stay
     // read-only for guests, and games, calls, watch, lobby, and
     // every house-only type stay refused.
-    if state.is_neighborhood {
+    {
         let guest_only = {
             let store = crate::store::lock_store(&state.store);
-            match hood_guest_only(&store, &requester, now_epoch()) {
+            let standing = store.membership().is_guest_only(&requester, now_epoch());
+            match standing {
                 Ok(v) => v,
                 Err(e) => {
                     content_reject(
@@ -8646,12 +8484,7 @@ fn handle_content_submit(state: &ApiState, request: &Request) -> Response {
                     else {
                         return Response::json_error(403, "Recipient not registered");
                     };
-                    let recipient_enrolled = if state.is_neighborhood {
-                        store.hood_family_member_authorized(&recipient_key)
-                    } else {
-                        store.user_exists(&recipient_key)
-                    };
-                    match recipient_enrolled {
+                    match store.membership().is_member(&recipient_key) {
                         Ok(true) => {}
                         Ok(false) => {
                             content_reject(
@@ -9083,7 +8916,7 @@ fn handle_content_submit(state: &ApiState, request: &Request) -> Response {
                 None
             }
             crate::intercom::CONTENT_HOUSE_ANNOUNCEMENT => {
-                match store.is_parent_class_member(&requester) {
+                match store.membership().is_parent_class(&requester) {
                     Ok(true) => {}
                     Ok(false) => {
                         content_reject(
@@ -9427,25 +9260,6 @@ fn parse_blob_id(context: &str, blob_id_hex: &str) -> Result<[u8; 32], Response>
 /// Authenticate + require enrollment (a registered member
 /// with a device on record), the gate for blob transfer and
 /// household config reads.
-/// Enrolled on this dataset: a registered user with a trusted
-/// device, or — on a neighborhood dataset, which holds no users
-/// or devices by design — a member of a family with a home here
-/// (see `Store::hood_family_member_authorized`: member rows,
-/// verified family rosters including a replicated household
-/// founder, and the neighborhood founder through the single
-/// Store resolver). A storage failure on either read propagates
-/// as `Err` (CS-4): never collapsed to not-enrolled.
-fn dataset_is_enrolled(
-    state: &ApiState,
-    store: &Store,
-    member: &[u8; PUBKEY_SIZE],
-) -> crate::store::Result<bool> {
-    if state.is_neighborhood && store.hood_family_member_authorized(member)? {
-        return Ok(true);
-    }
-    is_enrolled(store, member)
-}
-
 fn authenticate_enrolled(
     state: &ApiState,
     request: &Request,
@@ -9455,22 +9269,15 @@ fn authenticate_enrolled(
     // An active guest on a hood dataset has no hood enrollment
     // (their devices live at home); the visit record is their
     // session, so the enrolled check does not apply to them.
-    if state.is_neighborhood {
-        let store =
-            crate::mutex_hold::lock_store_site(&state.store, crate::mutex_hold::SITE_AUTH);
-        match store.hood_guest_authorized(&requester, now_epoch()) {
-            Ok(true) => return Ok(requester),
-            Ok(false) => {}
-            Err(_) => return Err(Response::json_error(500, "Store error")),
-        }
-    }
     let enrolled = {
         let store =
             crate::mutex_hold::lock_store_site(&state.store, crate::mutex_hold::SITE_AUTH);
-        match dataset_is_enrolled(state, &store, &requester) {
-            Ok(v) => v,
-            Err(_) => return Err(Response::json_error(500, "Store error")),
-        }
+        let membership = store.membership();
+        let now = now_epoch();
+        membership
+            .is_active_guest(&requester, now)
+            .and_then(|guest| Ok(guest || membership.is_enrolled(&requester, now)?))
+            .map_err(|_| Response::json_error(500, "Store error"))?
     };
     if !enrolled {
         blobs_reject(
@@ -9530,9 +9337,9 @@ fn stream_token_member(
     if record.blob_id != blob_id[..] {
         return Ok(None);
     }
-    if !store.user_exists(&record.member_pubkey)?
-        || !is_enrolled(&store, &record.member_pubkey)?
-    {
+    // Family only: a neighborhood stream token has never resolved
+    // (it needed a `users` row), and this keeps it that way.
+    if !FamilyMembership::new(&store).is_enrolled(&record.member_pubkey, now)? {
         return Ok(None);
     }
     Ok(Some(record.member_pubkey))
@@ -10629,7 +10436,7 @@ fn handle_sync_pair_approve(state: &ApiState, request: &Request) -> Response {
         };
         let is_parent = {
             let store = crate::store::lock_store(&state.store);
-            let result = store.is_parent_class_member(&requester);
+            let result = store.membership().is_parent_class(&requester);
             match result {
                 Ok(v) => v,
                 Err(e) => {
@@ -11039,9 +10846,7 @@ fn handle_neighborhood_members(state: &ApiState, request: &Request) -> Response 
         Ok(rows) => {
             let members: Vec<serde_json::Value> = rows.iter().map(neighborhood_member_json).collect();
             let count = members.len();
-            let organizer = store.neighborhood_organizer_get().ok().flatten()
-                .or_else(|| rows.first().map(|r| r.neighborhood_founder_pubkey));
-            Response::json(200, json!({ "members": members, "count": count, "organizer_pubkey": organizer.map(|k| hex_encode(&k)) }).to_string())
+            Response::json(200, json!({ "members": members, "count": count }).to_string())
         }
         Err(e) => {
             neighborhood_reject(&format!("store error listing members: {e}"));
@@ -11084,20 +10889,12 @@ fn handle_neighborhood_admit(state: &ApiState, request: &Request) -> Response {
         neighborhood_reject("admit missing admit_signature");
         return Response::json_error(400, "Missing or invalid admit_signature");
     };
-    let remote_pairing = body.get("remote").and_then(|v| v.as_bool()).unwrap_or(false);
-    let organizer_arg = match body.get("organizer_pubkey") {
-        None | Some(serde_json::Value::Null) => None,
-        Some(_) => match json_hex_32(&body, "organizer_pubkey") {
-            Some(k) => Some(k),
-            None => {
-                neighborhood_reject("admit missing or invalid organizer_pubkey");
-                return Response::json_error(400, "Missing or invalid organizer_pubkey");
-            }
-        },
-    };
-    let dataset_founder = {
-        let store0 = crate::store::lock_store(&state.store);
-        store0.hood_neighborhood_founder_pubkey()
+    let dataset_founder = match crate::store::lock_store(&state.store).membership().founder() {
+        Ok(f) => f,
+        Err(e) => {
+            neighborhood_reject(&format!("admit: store error reading the founder: {e}"));
+            return Response::json_error(500, "Store error");
+        }
     };
     let Some(dataset_founder) = dataset_founder else {
         neighborhood_reject("admit on unfounded dataset");
@@ -11106,19 +10903,6 @@ fn handle_neighborhood_admit(state: &ApiState, request: &Request) -> Response {
     if neighborhood_founder != dataset_founder {
         neighborhood_reject("admit signer is not the dataset founder");
         return Response::json_error(403, "Admit signature must be by the neighborhood founder");
-    }
-    if let Some(organizer) = organizer_arg {
-        let store0 = crate::store::lock_store(&state.store);
-        if store0.neighborhood_organizer_set(&organizer, &neighborhood_founder, admitted_at).is_err() {
-            return Response::json_error(500, "Internal error");
-        }
-    }
-    if remote_pairing {
-        let organizer = neighborhood_organizer_effective(state, &neighborhood_founder);
-        if organizer != neighborhood_founder && organizer != household_founder {
-            neighborhood_reject("remote admit refused: organizer is not one of the two approving founders");
-            return Response::json_error(403, "Remote neighborhood pairing requires the designated organizer as one of the two approvers");
-        }
     }
     if let Err(e) = crate::identity::verify_neighborhood_admit(&neighborhood_founder, &household_founder, &household_name, admitted_at, &admit_signature) {
         neighborhood_reject(&format!("admit signature rejected: {e}"));
@@ -11177,14 +10961,6 @@ fn handle_neighborhood_accept(state: &ApiState, request: &Request) -> Response {
         Ok(roster) => roster,
         Err(r) => return r,
     };
-    let remote_pairing = body.get("remote").and_then(|v| v.as_bool()).unwrap_or(false);
-    if remote_pairing {
-        let organizer = neighborhood_organizer_effective(state, &neighborhood_founder);
-        if organizer != neighborhood_founder && organizer != household_founder {
-            neighborhood_reject("remote accept refused: organizer is not one of the two approving founders");
-            return Response::json_error(403, "Remote neighborhood pairing requires the designated organizer as one of the two approvers");
-        }
-    }
     // Bootstrap TWREQUEST (optional): box-to-box forwarding sends
     // no auth headers and is authorized by the body signatures
     // below; when a caller does present TWREQUEST headers, the
@@ -11205,6 +10981,19 @@ fn handle_neighborhood_accept(state: &ApiState, request: &Request) -> Response {
         return Response::json_error(401, "Invalid accept signature");
     }
     let store = crate::store::lock_store(&state.store);
+    // Only the neighborhood's founder approves a new family (William,
+    // Dec 18, 2026).
+    match store.membership().founder() {
+        Ok(Some(founder)) if founder == neighborhood_founder => {}
+        Ok(_) => {
+            neighborhood_reject("accept names someone other than the neighborhood founder");
+            return Response::json_error(403, "Only the neighborhood founder may approve a new family");
+        }
+        Err(e) => {
+            neighborhood_reject(&format!("accept: store error reading the founder: {e}"));
+            return Response::json_error(500, "Store error");
+        }
+    }
     let pending = match store.neighborhood_member_get(&household_founder) {
         Ok(Some(row)) if row.status == "pending" => row,
         Ok(Some(_)) => {
@@ -11906,7 +11695,7 @@ fn handle_neighborhood_visit_leave(state: &ApiState, request: &Request) -> Respo
             &requester,
         ) {
             Ok(false) => false,
-            Ok(true) => match store.hood_family_member_authorized(&requester) {
+            Ok(true) => match store.membership().is_member(&requester) {
                 Ok(v) => v,
                 Err(e) => {
                     neighborhood_reject(&format!("visit leave: store error reading membership: {e}"));
@@ -11955,7 +11744,7 @@ fn handle_neighborhood_visits(state: &ApiState, request: &Request) -> Response {
     let visitor = query_pubkey(request, "visitor_member_pubkey");
     let (rows, restricted) = {
         let store = crate::store::lock_store(&state.store);
-        let guest_only = match hood_guest_only(&store, &requester, now_epoch()) {
+        let guest_only = match store.membership().is_guest_only(&requester, now_epoch()) {
             Ok(v) => v,
             Err(e) => {
                 neighborhood_reject(&format!("visits: store error reading guest standing: {e}"));
@@ -12271,13 +12060,12 @@ fn require_neighborhood_founder(
     context: &str,
 ) -> std::result::Result<[u8; PUBKEY_SIZE], Response> {
     let requester = authenticate_enrolled(state, request, context)?;
-    let expected = if state.is_neighborhood {
-        let store = crate::store::lock_store(&state.store);
-        store.hood_neighborhood_founder_pubkey()
-    } else {
-        // Front Door founding invite runs on the home dataset;
-        // the neighborhood founder is the primary household founder.
-        dataset_founder_pubkey(state).and_then(|h| hex_decode_32(&h))
+    let expected = match crate::store::lock_store(&state.store).membership().founder() {
+        Ok(f) => f,
+        Err(e) => {
+            founding_reject(&format!("{context}: store error reading the founder: {e}"));
+            return Err(Response::json_error(500, "Store error"));
+        }
     };
     if expected != Some(requester) {
         founding_reject(&format!("{context}: requester is not the neighborhood founder"));
@@ -15209,77 +14997,6 @@ fn handle_remote_invite_get(state: &ApiState, request: &Request) -> Response {
     }).to_string())
 }
 
-/// Effective neighborhood organizer: stored config, else the
-/// neighborhood founder (the founding organizer by default).
-fn neighborhood_organizer_effective(state: &ApiState, neighborhood_founder: &[u8; PUBKEY_SIZE]) -> [u8; PUBKEY_SIZE] {
-    let store = crate::store::lock_store(&state.store);
-    store.neighborhood_organizer_get().ok().flatten().unwrap_or(*neighborhood_founder)
-}
-
-fn handle_neighborhood_organizer_get(state: &ApiState, request: &Request) -> Response {
-    if let Err(r) = authenticate_enrolled(state, request, "neighborhood organizer get") { return r; }
-    // Default organizer is this dataset's founder: the neighborhood
-    // founder (single Store resolver) on a hood dataset, the primary
-    // household founder on the home dataset.
-    let founder = if state.is_neighborhood {
-        let store = crate::store::lock_store(&state.store);
-        store.hood_neighborhood_founder_pubkey()
-    } else {
-        dataset_founder_pubkey(state).and_then(|h| hex_decode_32(&h))
-    };
-    let store = crate::store::lock_store(&state.store);
-    let stored = store.neighborhood_organizer_get().ok().flatten();
-    let effective = stored.or(founder);
-    Response::json(200, json!({
-        "organizer_pubkey": effective.map(|k| hex_encode(&k)),
-        "configured": stored.is_some(),
-    }).to_string())
-}
-
-/// `PUT /neighborhood/organizer` — dataset founder designates the
-/// organizer key (named config, never a hardcoded person).
-fn handle_neighborhood_organizer_put(state: &ApiState, request: &Request) -> Response {
-    let requester = match authenticate_enrolled(state, request, "neighborhood organizer put") {
-        Ok(k) => k,
-        Err(r) => return r,
-    };
-    let store = crate::store::lock_store(&state.store);
-    let is_founder = if state.is_neighborhood {
-        match store.hood_member_role(&requester) {
-            Ok(role) => role == Some(crate::store::HouseholdMemberRole::Founder),
-            Err(e) => {
-                neighborhood_reject(&format!("organizer: store error reading hood role: {e}"));
-                return Response::json_error(500, "Store error");
-            }
-        }
-    } else {
-        match store.member_role_get(&requester) {
-            Ok(role) => role == crate::store::HouseholdMemberRole::Founder,
-            Err(e) => {
-                neighborhood_reject(&format!("organizer: store error reading founder standing: {e}"));
-                return Response::json_error(500, "Store error");
-            }
-        }
-    };
-    if !is_founder {
-        neighborhood_reject("organizer set by non-founder");
-        return Response::json_error(403, "Only the founder may set the neighborhood organizer");
-    }
-    let Some(body) = json_body(request) else {
-        neighborhood_reject("organizer body is not valid JSON");
-        return Response::json_error(400, "Invalid JSON body");
-    };
-    let Some(organizer) = json_hex_32(&body, "organizer_pubkey") else {
-        neighborhood_reject("organizer missing organizer_pubkey");
-        return Response::json_error(400, "Missing or invalid organizer_pubkey");
-    };
-    let now = now_epoch();
-    if store.neighborhood_organizer_set(&organizer, &requester, now).is_err() {
-        return Response::json_error(500, "Store error");
-    }
-    Response::json(200, json!({ "organizer_pubkey": hex_encode(&organizer), "configured": true }).to_string())
-}
-
 fn box_capabilities_reject(context: &str, reason: &str) {
     eprintln!("api box-capabilities: rejected {context}: {reason}");
 }
@@ -16802,8 +16519,8 @@ fn handle_content_recent(state: &ApiState, request: &Request) -> Response {
         // this fence the broadcast branch below would hand a
         // guest every watch/TV/game/call record on the hood
         // store, above the fledgling ceiling.
-        if state.is_neighborhood && !guest_shared_read_content_type(content_type) {
-            match hood_guest_only(&store, &requester, now_epoch()) {
+        if !guest_shared_read_content_type(content_type) {
+            match store.membership().is_guest_only(&requester, now_epoch()) {
                 Ok(true) => {
                     content_reject(
                         "recent",
@@ -17637,13 +17354,13 @@ mod tests {
         let device = SigningKey::from_bytes(&[6u8; 32]).verifying_key().to_bytes();
         let device2 = SigningKey::from_bytes(&[8u8; 32]).verifying_key().to_bytes();
         let store = state.store.lock().unwrap();
-        assert!(!is_enrolled(&store, &pubkey).unwrap());
+        assert!(!store.membership().is_enrolled(&pubkey, now_epoch()).unwrap());
         insert_test_device(&store, &pubkey, &device, &signing);
-        assert!(is_enrolled(&store, &pubkey).unwrap());
+        assert!(store.membership().is_enrolled(&pubkey, now_epoch()).unwrap());
         store.device_revoke(&pubkey, &device, now_epoch()).unwrap();
-        assert!(!is_enrolled(&store, &pubkey).unwrap(), "revoked device must not count");
+        assert!(!store.membership().is_enrolled(&pubkey, now_epoch()).unwrap(), "revoked device must not count");
         insert_test_device(&store, &pubkey, &device2, &signing);
-        assert!(is_enrolled(&store, &pubkey).unwrap(), "second trusted device counts");
+        assert!(store.membership().is_enrolled(&pubkey, now_epoch()).unwrap(), "second trusted device counts");
     }
 
     #[test]
@@ -18901,6 +18618,28 @@ mod tests {
     }
 
     #[test]
+    fn neighborhood_login_goes_by_the_roster_not_users() {
+        let hood = empty_state().with_neighborhood(true);
+        let neighbor = group_test_member(&hood, "Neighbor");
+        let stranger = group_test_member(&hood, "Stranger");
+        seed_hood_family(&hood, &neighbor.member_pk, &neighbor.member_pk, &[neighbor.member_pk]);
+        // Only the stranger has a users row; it must not help.
+        hood.store
+            .lock()
+            .unwrap()
+            .connection()
+            .execute("DELETE FROM users WHERE username = 'Neighbor'", [])
+            .unwrap();
+        let login = |m: &GroupTestMember| {
+            let now = now_epoch();
+            let req = signed_request(&m.signing, &m.member_pk, "POST", "/auth/login", "", now);
+            handle_request(&hood, &req).status
+        };
+        assert_eq!(login(&neighbor), 200);
+        assert_ne!(login(&stranger), 200);
+    }
+
+    #[test]
     fn p5_neighborhood_cross_household_chat_photo_event_rsvp_game_and_exclusions() {
         let hood = empty_state().with_neighborhood(true);
         let cousin_a = p5_member(&hood, "CousinA", crate::store::HouseholdMemberRole::User);
@@ -19802,7 +19541,7 @@ mod tests {
     }
 
     #[test]
-    fn remote_neighborhood_pairing_requires_organizer_among_approvers() {
+    fn only_the_neighborhood_founder_approves_a_new_family() {
         use ed25519_dalek::Signer as _;
         let router = test_router_with_hood_home_carry();
         let now = now_epoch();
@@ -19811,48 +19550,39 @@ mod tests {
         let third = make_identity(81, 82, "phone", now);
         let recovery_pk = SigningKey::from_bytes(&[99u8; 32]).verifying_key().to_bytes();
         test_found_hood_via_primary(&router, &nf, &recovery_pk, now, "Pair Clan", "Founding Household");
-        let admit = |organizer: Option<&TestIdentity>, remote: bool| {
+        let admit = |approver: &TestIdentity| {
             let at = now_epoch();
-            let sig = nf.member.sign(&crate::identity::neighborhood_admit_digest(&nf.member_pk, &hf.member_pk, "Household A", at)).to_bytes();
-            let mut b = json!({
-                "neighborhood_founder_pubkey": hex_encode(&nf.member_pk),
+            let sig = approver.member.sign(&crate::identity::neighborhood_admit_digest(&approver.member_pk, &hf.member_pk, "Household A", at)).to_bytes();
+            let mut r = bare_request("POST", "/neighborhood/admit");
+            r.body = json!({
+                "neighborhood_founder_pubkey": hex_encode(&approver.member_pk),
                 "household_founder_pubkey": hex_encode(&hf.member_pk),
                 "household_name": "Household A", "admitted_at": at,
-                "admit_signature": hex_encode(&sig), "remote": remote,
-            });
-            if let Some(o) = organizer { b["organizer_pubkey"] = json!(hex_encode(&o.member_pk)); }
-            let mut r = bare_request("POST", "/neighborhood/admit");
-            r.body = b.to_string().into_bytes();
-            router.handle(&prefixed(r, "/d/hood"))
+                "admit_signature": hex_encode(&sig), "remote": true,
+            }).to_string().into_bytes();
+            router.handle(&prefixed(r, "/d/hood")).status
         };
-        // Remote with a third-party organizer: refused.
-        assert_eq!(admit(Some(&third), true).status, 403);
-        // Remote with the organizer among the approvers: accepted.
-        let resp = admit(Some(&nf), true);
-        assert_eq!(resp.status, 200, "remote admit with organizer: {}", String::from_utf8_lossy(&resp.body));
-        // Remote accept is refused while the organizer is a third party.
-        let org_body = json!({ "organizer_pubkey": hex_encode(&third.member_pk) }).to_string().into_bytes();
-        let resp = router.handle(&prefixed(signed_request_with_body(&nf.member, &nf.member_pk, "PUT", "/neighborhood/organizer", "", now_epoch(), &org_body), "/d/hood"));
-        // signed_request_with_body signs the stripped path; router prefix needs the same helper the members test uses.
-        assert_eq!(resp.status, 200, "set organizer: {}", String::from_utf8_lossy(&resp.body));
-        let accept = |remote: bool| {
+        let accept = |approver: &TestIdentity| {
             let at = now_epoch();
-            let sig = hf.member.sign(&crate::identity::neighborhood_accept_digest(&nf.member_pk, &hf.member_pk, "Household A", at)).to_bytes();
+            let sig = hf.member.sign(&crate::identity::neighborhood_accept_digest(&approver.member_pk, &hf.member_pk, "Household A", at)).to_bytes();
             let mut r = bare_request("POST", "/neighborhood/accept");
             r.body = json!({
-                "neighborhood_founder_pubkey": hex_encode(&nf.member_pk),
+                "neighborhood_founder_pubkey": hex_encode(&approver.member_pk),
                 "household_founder_pubkey": hex_encode(&hf.member_pk),
                 "household_name": "Household A", "accepted_at": at,
-                "accept_signature": hex_encode(&sig), "remote": remote,
+                "accept_signature": hex_encode(&sig), "remote": true,
             }).to_string().into_bytes();
-            router.handle(&prefixed(r, "/d/hood"))
+            router.handle(&prefixed(r, "/d/hood")).status
         };
-        assert_eq!(accept(true).status, 403);
-        let org_body = json!({ "organizer_pubkey": hex_encode(&hf.member_pk) }).to_string().into_bytes();
-        let resp = router.handle(&prefixed(signed_request_with_body(&nf.member, &nf.member_pk, "PUT", "/neighborhood/organizer", "", now_epoch(), &org_body), "/d/hood"));
-        assert_eq!(resp.status, 200);
-        let resp = accept(true);
-        assert_eq!(resp.status, 200, "remote accept with organizer: {}", String::from_utf8_lossy(&resp.body));
+        assert_eq!(admit(&third), 403);
+        assert_eq!(admit(&hf), 403, "a family cannot approve itself");
+        assert_eq!(admit(&nf), 200);
+        assert_eq!(accept(&third), 403);
+        assert_eq!(accept(&nf), 200);
+        // The hand-off-able organizer is gone.
+        let body = json!({ "organizer_pubkey": hex_encode(&third.member_pk) }).to_string().into_bytes();
+        let put = prefixed(signed_request_with_body(&nf.member, &nf.member_pk, "PUT", "/neighborhood/organizer", "", now_epoch(), &body), "/d/hood");
+        assert_eq!(router.handle(&put).status, 404);
     }
 
     #[test]
@@ -25538,7 +25268,7 @@ mod tests {
     fn no_bulletin_before_the_family_has_a_founder() {
         let state = empty_state();
         let store = state.store.lock().unwrap();
-        assert!(reconcile_dataset_bulletin(&state, &store, now_epoch()).unwrap().is_none());
+        assert!(reconcile_dataset_bulletin(&store, now_epoch()).unwrap().is_none());
         assert!(store.group_bulletin_get().unwrap().is_none());
     }
 

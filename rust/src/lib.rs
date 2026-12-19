@@ -9,6 +9,7 @@ pub mod hood_homes;
 pub mod identity;
 pub mod keystore;
 pub mod locations;
+pub mod membership;
 pub mod missed;
 pub mod mutex_hold;
 pub mod games;
