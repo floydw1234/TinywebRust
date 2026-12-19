@@ -1792,27 +1792,17 @@ fn dataset_founder_pubkey(state: &ApiState) -> Option<String> {
         .map(|pk| hex_encode(&pk))
 }
 
-/// Founding authorization for `POST /neighborhood/found`: on an
-/// already-founded hood the requester must be the clan founder;
-/// on an empty hood store (fresh box) the requester must be the
-/// primary dataset's founder, read through the hood state's home
-/// store (wired by `run()` for every extra dataset). A hood state
-/// with neither falls back to the handler's signed founding
-/// proofs as the gate.
-fn founding_founder_authorized(
+/// May `requester` found this neighborhood? Reads who leads it, or on
+/// an empty store who leads a family on this box. A hood state with no
+/// home stores falls back to the handler's signed founding proofs.
+fn may_found_neighborhood(
     state: &ApiState,
     requester: &[u8; PUBKEY_SIZE],
-) -> crate::store::Result<bool> {
-    if let Some(founder) = {
-        let store = crate::store::lock_store(&state.store);
-        store.hood_neighborhood_founder_pubkey()
-    } {
-        return Ok(founder == *requester);
-    }
-    if state.hood_homes.local_household_founders().is_empty() {
-        return Ok(true);
-    }
-    hood_home_founder_authorized(state, requester)
+) -> crate::store::Result<crate::policy::Verdict> {
+    let founder = crate::store::lock_store(&state.store).membership().founder()?;
+    let leads_family = state.hood_homes.local_household_founders().is_empty()
+        || hood_home_founder_authorized(state, requester)?;
+    Ok(crate::policy::neighborhood::found(requester, founder.as_ref(), leads_family))
 }
 
 /// Whether `requester` is a founder in any box-local home store this
@@ -3150,6 +3140,26 @@ impl DatasetRouter {
         self.handle_neighborhood_found_create(&body, &requester)
     }
 
+    /// Starting or joining a neighborhood is the family founder's call.
+    /// A box with no family yet has nobody to ask.
+    fn require_family_representative(
+        &self,
+        requester: &[u8; PUBKEY_SIZE],
+        context: &str,
+    ) -> Result<(), Response> {
+        let store = crate::store::lock_store(&self.primary.store);
+        let founded = store
+            .membership()
+            .founder()
+            .map_err(|_| Response::json_error(500, "Store error"))?
+            .is_some();
+        if !founded {
+            return Ok(());
+        }
+        let person = load_person(&store, requester)?;
+        enforce(context, requester, crate::policy::family::represent_in_neighborhoods(&person))
+    }
+
     fn handle_neighborhood_found_create(
         &self,
         body: &serde_json::Value,
@@ -3157,20 +3167,8 @@ impl DatasetRouter {
     ) -> Response {
         // Primary-founder gate: the caller must be the primary
         // dataset's founder (same gate founding uses on a fresh hood).
-        {
-            let store = crate::store::lock_store(&self.primary.store);
-            match store.member_role_founders_pubkey() {
-                Ok(Some(founder)) => {
-                    if founder != *requester {
-                        return Response::json_error(
-                            403,
-                            "Only the neighborhood founder may found the neighborhood",
-                        );
-                    }
-                }
-                Ok(None) => {}
-                Err(_) => return Response::json_error(500, "Store error"),
-            }
+        if let Err(r) = self.require_family_representative(requester, "neighborhood create") {
+            return r;
         }
         let Some(neighborhood_name) = body
             .get("neighborhood_name")
@@ -3281,7 +3279,7 @@ impl DatasetRouter {
                         "neighborhood_dataset": name,
                         "dataset": name,
                         "clan_config": config.as_ref().map(|c| c.to_json_value()),
-                        "member": neighborhood_member_json(&row),
+                        "member": neighborhood_member_json(&row, requester, Some(requester)),
                     })
                     .to_string(),
                 ),
@@ -3420,7 +3418,7 @@ impl DatasetRouter {
                 "neighborhood_dataset": dataset_name,
                 "dataset": dataset_name,
                 "clan_config": config.to_json_value(),
-                "member": neighborhood_member_json(&founded_member),
+                "member": neighborhood_member_json(&founded_member, requester, Some(requester)),
             })
             .to_string(),
         )
@@ -3432,17 +3430,8 @@ impl DatasetRouter {
         requester: &[u8; PUBKEY_SIZE],
     ) -> Response {
         // The joining caller must be its own primary founder.
-        {
-            let store = crate::store::lock_store(&self.primary.store);
-            match store.member_role_founders_pubkey() {
-                Ok(Some(founder)) => {
-                    if founder != *requester {
-                        return Response::json_error(403, "Only the founder may do this");
-                    }
-                }
-                Ok(None) => {}
-                Err(_) => return Response::json_error(500, "Store error"),
-            }
+        if let Err(r) = self.require_family_representative(requester, "neighborhood join") {
+            return r;
         }
         let Some(neighborhood_name) = body
             .get("neighborhood_name")
@@ -10540,11 +10529,21 @@ fn neighborhood_reject(reason: &str) {
     eprintln!("api neighborhood: rejected: {reason}");
 }
 
+/// One visit as `viewer` sees it, with what they may do about it.
 fn neighborhood_guest_visit_json(
+    state: &ApiState,
+    store: &Store,
     v: &crate::store::NeighborhoodGuestVisit,
+    viewer: &[u8; PUBKEY_SIZE],
     now: u64,
-) -> serde_json::Value {
-    json!({
+) -> crate::store::Result<serde_json::Value> {
+    use crate::policy::{allowed, neighborhood};
+    let host_role = host_family_role(state, store, &v.host_household_founder_pubkey, viewer)?;
+    Ok(json!({
+        "capabilities": {
+            "can_decide": allowed(neighborhood::decide_visit(host_role)),
+            "can_end": allowed(may_end_visit(store, v, viewer)?),
+        },
         "visit_id": v.visit_id,
         "visitor_member_pubkey": hex_encode(&v.visitor_member_pubkey),
         "visitor_household_founder_pubkey": hex_encode(&v.visitor_household_founder_pubkey),
@@ -10558,11 +10557,23 @@ fn neighborhood_guest_visit_json(
         "admit_signature": if v.admit_signature.is_empty() { serde_json::Value::Null } else { json!(hex_encode(&v.admit_signature)) },
         "closed_by": v.closed_by.map(|k| hex_encode(&k)),
         "close_reason": v.close_reason,
-    })
+    }))
 }
 
-fn neighborhood_member_json(m: &crate::store::NeighborhoodMember) -> serde_json::Value {
+/// One member family as `viewer` sees it. `founder` is the
+/// neighborhood's. The flags say who may, not whether the row is
+/// still live; `status` says that.
+fn neighborhood_member_json(
+    m: &crate::store::NeighborhoodMember,
+    viewer: &[u8; PUBKEY_SIZE],
+    founder: Option<&[u8; PUBKEY_SIZE]>,
+) -> serde_json::Value {
+    use crate::policy::{allowed, neighborhood};
     json!({
+        "capabilities": {
+            "can_remove": allowed(neighborhood::remove_family(viewer, founder)),
+            "can_withdraw": allowed(neighborhood::act_as_family(viewer, &m.household_founder_pubkey)),
+        },
         "household_founder_pubkey": hex_encode(&m.household_founder_pubkey),
         "household_name": m.household_name,
         "neighborhood_founder_pubkey": hex_encode(&m.neighborhood_founder_pubkey),
@@ -10574,6 +10585,24 @@ fn neighborhood_member_json(m: &crate::store::NeighborhoodMember) -> serde_json:
         "removed_at": m.removed_at,
         "removed_signature": hex_encode(&m.removed_signature),
     })
+}
+
+/// The stored row for one family, as the reply to `viewer` changing it.
+fn member_row_response(
+    store: &Store,
+    household_founder: &[u8; PUBKEY_SIZE],
+    viewer: &[u8; PUBKEY_SIZE],
+) -> Response {
+    match (store.neighborhood_member_get(household_founder), store.membership().founder()) {
+        (Ok(Some(row)), Ok(founder)) => Response::json(
+            200,
+            neighborhood_member_json(&row, viewer, founder.as_ref()).to_string(),
+        ),
+        (row, founder) => {
+            neighborhood_reject(&format!("member row read-back failed: {row:?} / {founder:?}"));
+            Response::json_error(500, "Internal error")
+        }
+    }
 }
 
 fn founding_invite_json(invite: &crate::store::FoundingInvite) -> serde_json::Value {
@@ -10799,21 +10828,37 @@ fn founding_reject(reason: &str) {
 /// caller is a member household's founder or a key in a member
 /// family's stored roster; there are no hood users.
 fn handle_neighborhood_members(state: &ApiState, request: &Request) -> Response {
-    if let Err(r) = authenticate(state, request) {
-        return r;
-    }
+    let requester = match authenticate(state, request) {
+        Ok(k) => k,
+        Err(r) => return r,
+    };
     let store = crate::store::lock_store(&state.store);
-    match store.neighborhood_members_list() {
-        Ok(rows) => {
-            let members: Vec<serde_json::Value> = rows.iter().map(neighborhood_member_json).collect();
-            let count = members.len();
-            Response::json(200, json!({ "members": members, "count": count }).to_string())
-        }
+    match neighborhood_members_json(&store, &requester) {
+        Ok(body) => Response::json(200, body.to_string()),
         Err(e) => {
             neighborhood_reject(&format!("store error listing members: {e}"));
             Response::json_error(500, "Internal error")
         }
     }
+}
+
+/// The member families, and what `viewer` may do here.
+fn neighborhood_members_json(
+    store: &Store,
+    viewer: &[u8; PUBKEY_SIZE],
+) -> crate::store::Result<serde_json::Value> {
+    let founder = store.membership().founder()?;
+    let members: Vec<serde_json::Value> = store
+        .neighborhood_members_list()?
+        .iter()
+        .map(|m| neighborhood_member_json(m, viewer, founder.as_ref()))
+        .collect();
+    let may_approve = crate::policy::neighborhood::approve_family(viewer, founder.as_ref());
+    Ok(json!({
+        "count": members.len(),
+        "members": members,
+        "capabilities": { "can_approve_families": crate::policy::allowed(may_approve) },
+    }))
 }
 
 /// `POST /neighborhood/admit` — the neighborhood founder admits
@@ -10861,9 +10906,12 @@ fn handle_neighborhood_admit(state: &ApiState, request: &Request) -> Response {
         neighborhood_reject("admit on unfounded dataset");
         return Response::json_error(409, "Dataset has no founder yet");
     };
-    if neighborhood_founder != dataset_founder {
-        neighborhood_reject("admit signer is not the dataset founder");
-        return Response::json_error(403, "Admit signature must be by the neighborhood founder");
+    if let Err(r) = enforce(
+        "neighborhood admit",
+        &neighborhood_founder,
+        crate::policy::neighborhood::approve_family(&neighborhood_founder, Some(&dataset_founder)),
+    ) {
+        return r;
     }
     if let Err(e) = crate::identity::verify_neighborhood_admit(&neighborhood_founder, &household_founder, &household_name, admitted_at, &admit_signature) {
         neighborhood_reject(&format!("admit signature rejected: {e}"));
@@ -10871,13 +10919,7 @@ fn handle_neighborhood_admit(state: &ApiState, request: &Request) -> Response {
     }
     let store = crate::store::lock_store(&state.store);
     match store.neighborhood_member_admit(&household_founder, &household_name, &neighborhood_founder, admitted_at, &admit_signature) {
-        Ok(()) => match store.neighborhood_member_get(&household_founder) {
-            Ok(Some(row)) => Response::json(200, neighborhood_member_json(&row).to_string()),
-            other => {
-                neighborhood_reject(&format!("admit read-back failed: {other:?}"));
-                Response::json_error(500, "Internal error")
-            }
-        },
+        Ok(()) => member_row_response(&store, &household_founder, &neighborhood_founder),
         Err(e) => {
             neighborhood_reject(&format!("admit store error: {e}"));
             Response::json_error(500, "Internal error")
@@ -10932,9 +10974,12 @@ fn handle_neighborhood_accept(state: &ApiState, request: &Request) -> Response {
             Ok(k) => k,
             Err(r) => return r,
         };
-        if caller != household_founder {
-            neighborhood_reject("accept caller is not the household founder");
-            return Response::json_error(403, "Accept caller must be the household founder");
+        if let Err(r) = enforce(
+            "neighborhood accept",
+            &caller,
+            crate::policy::neighborhood::act_as_family(&caller, &household_founder),
+        ) {
+            return r;
         }
     }
     if let Err(e) = crate::identity::verify_neighborhood_accept(&neighborhood_founder, &household_founder, &household_name, accepted_at, &accept_signature) {
@@ -10944,16 +10989,19 @@ fn handle_neighborhood_accept(state: &ApiState, request: &Request) -> Response {
     let store = crate::store::lock_store(&state.store);
     // Only the neighborhood's founder approves a new family (William,
     // Dec 18, 2026).
-    match store.membership().founder() {
-        Ok(Some(founder)) if founder == neighborhood_founder => {}
-        Ok(_) => {
-            neighborhood_reject("accept names someone other than the neighborhood founder");
-            return Response::json_error(403, "Only the neighborhood founder may approve a new family");
-        }
+    let founder = match store.membership().founder() {
+        Ok(f) => f,
         Err(e) => {
             neighborhood_reject(&format!("accept: store error reading the founder: {e}"));
             return Response::json_error(500, "Store error");
         }
+    };
+    if let Err(r) = enforce(
+        "neighborhood accept",
+        &neighborhood_founder,
+        crate::policy::neighborhood::approve_family(&neighborhood_founder, founder.as_ref()),
+    ) {
+        return r;
     }
     let pending = match store.neighborhood_member_get(&household_founder) {
         Ok(Some(row)) if row.status == "pending" => row,
@@ -10977,10 +11025,7 @@ fn handle_neighborhood_accept(state: &ApiState, request: &Request) -> Response {
     match store.neighborhood_member_accept(&household_founder, accepted_at, &accept_signature) {
         Ok(true) => {
             record_family_home(state, &store, &household_founder, &household_name, family_roster, accepted_at);
-            match store.neighborhood_member_get(&household_founder) {
-                Ok(Some(row)) => Response::json(200, neighborhood_member_json(&row).to_string()),
-                _ => Response::json_error(500, "Internal error"),
-            }
+            member_row_response(&store, &household_founder, &household_founder)
         }
         Ok(false) => Response::json_error(409, "Household admission is not pending"),
         Err(e) => {
@@ -11081,16 +11126,15 @@ fn handle_neighborhood_found(state: &ApiState, request: &Request) -> Response {
         Ok(roster) => roster,
         Err(r) => return r,
     };
-    match founding_founder_authorized(state, &requester) {
-        Ok(true) => {}
-        Ok(false) => {
-            founding_reject("found requester is not the dataset founder");
-            return Response::json_error(403, "Only the neighborhood founder may found the neighborhood");
-        }
+    let verdict = match may_found_neighborhood(state, &requester) {
+        Ok(v) => v,
         Err(e) => {
             founding_reject(&format!("found founder authorization store error: {e}"));
             return Response::json_error(500, "Store error");
         }
+    };
+    if let Err(r) = enforce("neighborhood found", &requester, verdict) {
+        return r;
     }
     // The typed founding record; verified through the one
     // Store-owned signature mapping.
@@ -11123,7 +11167,7 @@ fn handle_neighborhood_found(state: &ApiState, request: &Request) -> Response {
             return match store.neighborhood_member_get(&requester) {
                 Ok(Some(row)) => Response::json(
                     200,
-                    json!({ "clan_config": existing.to_json_value(), "member": neighborhood_member_json(&row) }).to_string(),
+                    json!({ "clan_config": existing.to_json_value(), "member": neighborhood_member_json(&row, &requester, Some(&requester)) }).to_string(),
                 ),
                 _ => Response::json_error(500, "Internal error"),
             };
@@ -11147,7 +11191,7 @@ fn handle_neighborhood_found(state: &ApiState, request: &Request) -> Response {
     match store.neighborhood_member_get(&requester) {
         Ok(Some(row)) => Response::json(
             200,
-            json!({ "clan_config": config.to_json_value(), "member": neighborhood_member_json(&row) }).to_string(),
+            json!({ "clan_config": config.to_json_value(), "member": neighborhood_member_json(&row, &requester, Some(&requester)) }).to_string(),
         ),
         _ => Response::json_error(500, "Internal error"),
     }
@@ -11226,21 +11270,20 @@ fn handle_neighborhood_clan(state: &ApiState, request: &Request) -> Response {
     if !state.is_neighborhood {
         return Response::json_error(404, "Not Found in the neighborhood");
     }
-    if let Err(r) = authenticate(state, request) {
-        return r;
-    }
+    let requester = match authenticate(state, request) {
+        Ok(k) => k,
+        Err(r) => return r,
+    };
     let store = crate::store::lock_store(&state.store);
-    let clan = store.clan_config_get();
-    match store.neighborhood_members_list() {
-        Ok(rows) => {
-            let members: Vec<serde_json::Value> =
-                rows.iter().map(neighborhood_member_json).collect();
-            Response::json(
-                200,
-                json!({ "clan_config": clan.as_ref().map(|c| c.to_json_value()), "members": members, "count": members.len() }).to_string(),
-            )
+    match neighborhood_members_json(&store, &requester) {
+        Ok(mut body) => {
+            body["clan_config"] = json!(store.clan_config_get().map(|c| c.to_json_value()));
+            Response::json(200, body.to_string())
         }
-        Err(_) => Response::json_error(500, "Internal error"),
+        Err(e) => {
+            neighborhood_reject(&format!("store error reading the clan: {e}"));
+            Response::json_error(500, "Internal error")
+        }
     }
 }
 
@@ -11265,40 +11308,35 @@ fn hood_family_key(
     Ok(matches!(store.neighborhood_family_roster_get(founder)?, Some(r) if r.member_pubkeys.contains(key)))
 }
 
-/// Host approvers for a guest visit (FINAL knock model,
-/// Dec 15, 2026): the host household founder plus ALL super
-/// users of the host family. A knock is routed to every one of
-/// them, and any one of them may admit, deny, or revoke —
-/// remotely, by signed TWREQUEST only; no presence is required
-/// or checked. Standing is proven on the hood store
-/// (`hood_host_approver`: host roster key with a founder or
-/// super-user role), or, on the host family's own box, against
-/// that family's home store (`state.hood_homes`), where home
-/// roles live in production.
-fn is_host_approver(
+/// `key`'s role in the host family, for deciding a guest visit. Read
+/// from the neighborhood's roster, or, on the host family's own box,
+/// from that family's home store, where home roles live.
+fn host_family_role(
     state: &ApiState,
     store: &Store,
+    host_founder: &[u8; PUBKEY_SIZE],
+    key: &[u8; PUBKEY_SIZE],
+) -> crate::store::Result<Option<crate::store::HouseholdMemberRole>> {
+    let here = store.hood_family_role(host_founder, key)?;
+    if matches!(here, Some(role) if role.is_admin()) {
+        return Ok(here);
+    }
+    match state.hood_homes.get(host_founder) {
+        Some((home_store, _)) => {
+            Ok(Some(crate::store::lock_store(&home_store).member_role_get(key)?))
+        }
+        None => Ok(here),
+    }
+}
+
+fn may_end_visit(
+    store: &Store,
     visit: &crate::store::NeighborhoodGuestVisit,
-    requester: &[u8; PUBKEY_SIZE],
-) -> Result<bool, Response> {
-    match store.hood_host_approver(&visit.host_household_founder_pubkey, requester) {
-        Ok(true) => return Ok(true),
-        Ok(false) => {}
-        Err(_) => return Err(Response::json_error(500, "Store error")),
-    }
-    if let Some((home_store, _)) = state
-        .hood_homes
-        .get(&visit.host_household_founder_pubkey)
-    {
-        let home = crate::store::lock_store(&home_store);
-        return match home.member_role_get(requester) {
-            Ok(crate::store::HouseholdMemberRole::Founder
-            | crate::store::HouseholdMemberRole::SuperUser) => Ok(true),
-            Ok(_) => Ok(false),
-            Err(_) => Err(Response::json_error(500, "Store error")),
-        };
-    }
-    Ok(false)
+    key: &[u8; PUBKEY_SIZE],
+) -> crate::store::Result<crate::policy::Verdict> {
+    let in_family = hood_family_key(store, &visit.visitor_household_founder_pubkey, key)?
+        && store.membership().is_member(key)?;
+    Ok(crate::policy::neighborhood::end_visit(key, &visit.visitor_member_pubkey, in_family))
 }
 
 fn require_host_approver(
@@ -11307,27 +11345,29 @@ fn require_host_approver(
     visit: &crate::store::NeighborhoodGuestVisit,
     requester: &[u8; PUBKEY_SIZE],
 ) -> Result<(), Response> {
-    if is_host_approver(state, store, visit, requester)? {
-        Ok(())
-    } else {
-        neighborhood_reject("guest visit host action by a non-approver");
-        Err(Response::json_error(
-            403,
-            "Only the host founder or a host super user may admit, deny, or revoke a guest visit",
-        ))
-    }
+    let role = host_family_role(state, store, &visit.host_household_founder_pubkey, requester)
+        .map_err(|e| {
+            neighborhood_reject(&format!("visit: store error reading host standing: {e}"));
+            Response::json_error(500, "Store error")
+        })?;
+    enforce("guest visit", requester, crate::policy::neighborhood::decide_visit(role))
 }
 
 fn visit_row_response(
+    state: &ApiState,
     store: &Store,
     visit_id: &str,
+    viewer: &[u8; PUBKEY_SIZE],
 ) -> Response {
-    match store.neighborhood_guest_visit_get(visit_id) {
-        Ok(Some(v)) => Response::json(
-            200,
-            neighborhood_guest_visit_json(&v, now_epoch()).to_string(),
-        ),
-        _ => Response::json_error(500, "Internal error"),
+    let row = store.neighborhood_guest_visit_get(visit_id).and_then(|v| {
+        v.map(|v| neighborhood_guest_visit_json(state, store, &v, viewer, now_epoch())).transpose()
+    });
+    match row {
+        Ok(Some(v)) => Response::json(200, v.to_string()),
+        other => {
+            neighborhood_reject(&format!("visit read-back failed: {other:?}"));
+            Response::json_error(500, "Internal error")
+        }
     }
 }
 
@@ -11417,12 +11457,12 @@ fn handle_neighborhood_visit_knock(state: &ApiState, request: &Request) -> Respo
             return Response::json_error(500, "Internal error");
         }
     };
-    if !signer_ok {
-        neighborhood_reject("visit knock signer is not the visitor or a sponsor in their family roster");
-        return Response::json_error(
-            403,
-            "Knock signer must be the visitor or a sponsoring member of the visitor's family",
-        );
+    if let Err(r) = enforce(
+        "visit knock",
+        &signer,
+        crate::policy::neighborhood::ask_to_visit(signer_ok),
+    ) {
+        return r;
     }
     if crate::identity::verify_neighborhood_visit_knock(
         &signer,
@@ -11443,10 +11483,7 @@ fn handle_neighborhood_visit_knock(state: &ApiState, request: &Request) -> Respo
     {
         // One live visit per visitor per host: a second knock
         // returns the live (pending or active) visit.
-        return Response::json(
-            200,
-            neighborhood_guest_visit_json(&live, now).to_string(),
-        );
+        return visit_row_response(state, &store, &live.visit_id, &signer);
     }
     let mut id_bytes = [0u8; 16];
     if getrandom::getrandom(&mut id_bytes).is_err() {
@@ -11470,7 +11507,7 @@ fn handle_neighborhood_visit_knock(state: &ApiState, request: &Request) -> Respo
         close_reason: None,
     };
     match store.neighborhood_guest_visit_knock(&visit) {
-        Ok(()) => visit_row_response(&store, &visit.visit_id),
+        Ok(()) => visit_row_response(state, &store, &visit.visit_id, &signer),
         Err(e) => {
             neighborhood_reject(&format!("visit knock store error: {e}"));
             Response::json_error(500, "Internal error")
@@ -11569,7 +11606,7 @@ fn handle_neighborhood_visit_admit(state: &ApiState, request: &Request) -> Respo
         effective_expires_at,
         &admit_signature,
     ) {
-        Ok(true) => visit_row_response(&store, &visit.visit_id),
+        Ok(true) => visit_row_response(state, &store, &visit.visit_id, &requester),
         Ok(false) => Response::json_error(409, "Guest visit is not pending"),
         Err(_) => Response::json_error(500, "Internal error"),
     }
@@ -11605,7 +11642,7 @@ fn handle_neighborhood_visit_close_as(
         Some(&requester),
         Some(status),
     ) {
-        Ok(true) => visit_row_response(&store, &visit.visit_id),
+        Ok(true) => visit_row_response(state, &store, &visit.visit_id, &requester),
         Ok(false) => Response::json_error(409, "Guest visit is not live"),
         Err(_) => Response::json_error(500, "Internal error"),
     }
@@ -11649,32 +11686,15 @@ fn handle_neighborhood_visit_leave(state: &ApiState, request: &Request) -> Respo
         Ok(None) => return Response::json_error(404, "No guest visit with that id"),
         Err(_) => return Response::json_error(500, "Internal error"),
     };
-    let leaver_ok = requester == visit.visitor_member_pubkey || {
-        match hood_family_key(
-            &store,
-            &visit.visitor_household_founder_pubkey,
-            &requester,
-        ) {
-            Ok(false) => false,
-            Ok(true) => match store.membership().is_member(&requester) {
-                Ok(v) => v,
-                Err(e) => {
-                    neighborhood_reject(&format!("visit leave: store error reading membership: {e}"));
-                    return Response::json_error(500, "Internal error");
-                }
-            },
-            Err(e) => {
-                neighborhood_reject(&format!("visit leave: store error reading family roster: {e}"));
-                return Response::json_error(500, "Internal error");
-            }
+    let verdict = match may_end_visit(&store, &visit, &requester) {
+        Ok(v) => v,
+        Err(e) => {
+            neighborhood_reject(&format!("visit leave: store error reading family: {e}"));
+            return Response::json_error(500, "Internal error");
         }
     };
-    if !leaver_ok {
-        neighborhood_reject("visit leave by someone other than the guest or their sponsor");
-        return Response::json_error(
-            403,
-            "Only the guest or their sponsoring parent may end this visit",
-        );
+    if let Err(r) = enforce("visit leave", &requester, verdict) {
+        return r;
     }
     match store.neighborhood_guest_visit_close(
         &visit.visit_id,
@@ -11683,7 +11703,7 @@ fn handle_neighborhood_visit_leave(state: &ApiState, request: &Request) -> Respo
         Some(&requester),
         Some("guest_left"),
     ) {
-        Ok(true) => visit_row_response(&store, &visit.visit_id),
+        Ok(true) => visit_row_response(state, &store, &visit.visit_id, &requester),
         Ok(false) => Response::json_error(409, "Guest visit is not live"),
         Err(_) => Response::json_error(500, "Internal error"),
     }
@@ -11703,41 +11723,47 @@ fn handle_neighborhood_visits(state: &ApiState, request: &Request) -> Response {
     };
     let host = query_pubkey(request, "host_household_founder_pubkey");
     let visitor = query_pubkey(request, "visitor_member_pubkey");
-    let (rows, restricted) = {
-        let store = crate::store::lock_store(&state.store);
-        let guest_only = match store.membership().is_guest_only(&requester, now_epoch()) {
-            Ok(v) => v,
-            Err(e) => {
-                neighborhood_reject(&format!("visits: store error reading guest standing: {e}"));
-                return Response::json_error(500, "Internal error");
-            }
-        };
-        let rows = match (host, visitor) {
-            (Some(h), None) => store.neighborhood_guest_visits_by_host(&h),
-            (None, Some(v)) => store.neighborhood_guest_visits_by_visitor(&v),
-            _ => {
-                return Response::json_error(
-                    400,
-                    "Give exactly one of host_household_founder_pubkey or visitor_member_pubkey",
-                )
-            }
-        };
-        (rows, guest_only)
+    let store = crate::store::lock_store(&state.store);
+    let now = now_epoch();
+    let guest_only = match store.membership().is_guest_only(&requester, now) {
+        Ok(v) => v,
+        Err(e) => {
+            neighborhood_reject(&format!("visits: store error reading guest standing: {e}"));
+            return Response::json_error(500, "Internal error");
+        }
     };
-    if restricted && visitor != Some(requester) {
-        return Response::json_error(403, "A guest may read only their own visits");
+    if host.is_some() == visitor.is_some() {
+        return Response::json_error(
+            400,
+            "Give exactly one of host_household_founder_pubkey or visitor_member_pubkey",
+        );
     }
-    match rows {
-        Ok(rows) => {
-            let now = now_epoch();
-            let visits: Vec<serde_json::Value> = rows
-                .iter()
-                .map(|v| neighborhood_guest_visit_json(v, now))
-                .collect();
+    if let Err(r) = enforce(
+        "visits read",
+        &requester,
+        crate::policy::neighborhood::read_visits(&requester, guest_only, visitor.as_ref()),
+    ) {
+        return r;
+    }
+    let rows = match (host, visitor) {
+        (Some(h), _) => store.neighborhood_guest_visits_by_host(&h),
+        (_, Some(v)) => store.neighborhood_guest_visits_by_visitor(&v),
+        _ => Ok(Vec::new()),
+    };
+    let visits: crate::store::Result<Vec<serde_json::Value>> = rows.and_then(|rows| {
+        rows.iter()
+            .map(|v| neighborhood_guest_visit_json(state, &store, v, &requester, now))
+            .collect()
+    });
+    match visits {
+        Ok(visits) => {
             let count = visits.len();
             Response::json(200, json!({ "visits": visits, "count": count }).to_string())
         }
-        Err(_) => Response::json_error(500, "Internal error"),
+        Err(e) => {
+            neighborhood_reject(&format!("visits: store error: {e}"));
+            Response::json_error(500, "Internal error")
+        }
     }
 }
 
@@ -11832,10 +11858,8 @@ fn neighborhood_remove_common(
                     }
                 }
             }
-            match store.neighborhood_member_get(&household_founder) {
-                Ok(Some(row)) => Response::json(200, neighborhood_member_json(&row).to_string()),
-                _ => Response::json_error(500, "Internal error"),
-            }
+            let signer = if withdrawn { household_founder } else { neighborhood_founder };
+            member_row_response(&store, &household_founder, &signer)
         }
         // Typed store errors only — never match message text:
         // precedence/not-live refusals are conflicts, malformed
@@ -11883,17 +11907,19 @@ fn handle_neighborhood_remove(state: &ApiState, request: &Request) -> Response {
         founding_reject("remove body malformed");
         return Response::json_error(400, "Invalid remove body");
     };
-    // The one neighborhood-founder resolver (Store): clan config,
-    // else active member rows — the same gate admit/invite/founding
-    // use, so a founder authorized on one path is authorized on
-    // remove.
-    let clan_founder = {
-        let store = crate::store::lock_store(&state.store);
-        store.hood_neighborhood_founder_pubkey()
+    let founder = match crate::store::lock_store(&state.store).membership().founder() {
+        Ok(f) => f,
+        Err(e) => {
+            founding_reject(&format!("remove: store error reading the founder: {e}"));
+            return Response::json_error(500, "Store error");
+        }
     };
-    if clan_founder != Some(neighborhood_founder) {
-        founding_reject("remove signer is not the neighborhood founder");
-        return Response::json_error(403, "Only the neighborhood founder may remove a household");
+    if let Err(r) = enforce(
+        "neighborhood remove",
+        &neighborhood_founder,
+        crate::policy::neighborhood::remove_family(&neighborhood_founder, founder.as_ref()),
+    ) {
+        return r;
     }
     neighborhood_remove_common(state, neighborhood_founder, household_founder, removed_at, &signature, false, json_hex_32(&body, "peer_node_pubkey"))
 }
@@ -11989,52 +12015,17 @@ fn frontdoor_refuse_neighborhood(state: &ApiState) -> Option<Response> {
     None
 }
 
-fn require_primary_founder(
+/// The Front Door, both ways: only the family's founder speaks for it
+/// in a neighborhood. Whether an invited family is let in is decided
+/// on the neighborhood itself (`/neighborhood/admit`).
+fn require_family_representative(
     state: &ApiState,
     request: &Request,
     context: &str,
 ) -> std::result::Result<[u8; PUBKEY_SIZE], Response> {
     let requester = authenticate_enrolled(state, request, context)?;
-    let store = crate::store::lock_store(&state.store);
-    match store.member_role_get(&requester) {
-        Ok(crate::store::HouseholdMemberRole::Founder) => Ok(requester),
-        Ok(_) => {
-            founding_reject(&format!("{context}: requester is not the founder"));
-            Err(Response::json_error(403, "Only the founder may do this"))
-        }
-        Err(e) => {
-            founding_reject(&format!("{context}: store error reading founder standing: {e}"));
-            Err(Response::json_error(500, "Store error"))
-        }
-    }
-}
-
-/// Neighborhood-founder gate for the founding invite (William,
-/// Dec 15, 2026: neighborhood invite/admit requires NEIGHBORHOOD
-/// founder status only). The requester must be this dataset's
-/// neighborhood founder — on a hood dataset, the clan-config
-/// founder; on the home dataset (Front Door invite), the primary
-/// household founder — and enrolled on that dataset.
-fn require_neighborhood_founder(
-    state: &ApiState,
-    request: &Request,
-    context: &str,
-) -> std::result::Result<[u8; PUBKEY_SIZE], Response> {
-    let requester = authenticate_enrolled(state, request, context)?;
-    let expected = match crate::store::lock_store(&state.store).membership().founder() {
-        Ok(f) => f,
-        Err(e) => {
-            founding_reject(&format!("{context}: store error reading the founder: {e}"));
-            return Err(Response::json_error(500, "Store error"));
-        }
-    };
-    if expected != Some(requester) {
-        founding_reject(&format!("{context}: requester is not the neighborhood founder"));
-        return Err(Response::json_error(
-            403,
-            "Only the neighborhood founder may do this",
-        ));
-    }
+    let person = load_person(&crate::store::lock_store(&state.store), &requester)?;
+    enforce(context, &requester, crate::policy::family::represent_in_neighborhoods(&person))?;
     Ok(requester)
 }
 
@@ -12058,7 +12049,7 @@ fn handle_neighborhood_invite(state: &ApiState, request: &Request) -> Response {
     if let Some(r) = frontdoor_refuse_neighborhood(state) {
         return r;
     }
-    let requester = match require_neighborhood_founder(state, request, "neighborhood invite") {
+    let requester = match require_family_representative(state, request, "neighborhood invite") {
         Ok(k) => k,
         Err(r) => return r,
     };
@@ -12311,7 +12302,7 @@ fn handle_frontdoor_inbox(state: &ApiState, request: &Request) -> Response {
     if let Some(r) = frontdoor_refuse_neighborhood(state) {
         return r;
     }
-    if let Err(r) = require_primary_founder(state, request, "frontdoor inbox") {
+    if let Err(r) = require_family_representative(state, request, "frontdoor inbox") {
         return r;
     }
     let now = now_epoch();
@@ -12353,7 +12344,7 @@ fn handle_frontdoor_accept(state: &ApiState, request: &Request) -> Response {
     if let Some(r) = frontdoor_refuse_neighborhood(state) {
         return r;
     }
-    let requester = match require_primary_founder(state, request, "frontdoor accept") {
+    let requester = match require_family_representative(state, request, "frontdoor accept") {
         Ok(k) => k,
         Err(r) => return r,
     };
@@ -12477,7 +12468,7 @@ fn handle_frontdoor_decline(state: &ApiState, request: &Request) -> Response {
     if let Some(r) = frontdoor_refuse_neighborhood(state) {
         return r;
     }
-    let requester = match require_primary_founder(state, request, "frontdoor decline") {
+    let requester = match require_family_representative(state, request, "frontdoor decline") {
         Ok(k) => k,
         Err(r) => return r,
     };
@@ -15654,7 +15645,7 @@ fn handle_household_config_get(state: &ApiState, request: &Request) -> Response 
     };
     match (apps, name) {
         (Ok(apps), Ok(name)) => {
-            Response::json(200, json!({ "enabled_apps": apps, "household_name": name, "dataset_kind": if state.is_neighborhood { "neighborhood" } else { "home" }, "capabilities": { "can_edit": crate::policy::allowed(crate::policy::family::edit_house_config(&viewer)) } }).to_string())
+            Response::json(200, json!({ "enabled_apps": apps, "household_name": name, "dataset_kind": if state.is_neighborhood { "neighborhood" } else { "home" }, "capabilities": { "can_edit": crate::policy::allowed(crate::policy::family::edit_house_config(&viewer)), "can_represent_family": !state.is_neighborhood && crate::policy::allowed(crate::policy::family::represent_in_neighborhoods(&viewer)) } }).to_string())
         }
         _ => Response::json_error(500, "Store error"),
     }
@@ -19040,6 +19031,159 @@ mod tests {
         // Visit routes do not exist on a home dataset.
         let home = empty_state();
         assert_eq!(handle_request(&home, &bare_request("POST", "/neighborhood/visit/knock")).status, 404);
+    }
+
+    /// What the member list tells each person about each family is what
+    /// the box then does, by the real endpoints.
+    #[test]
+    fn neighborhood_family_flags_match_what_the_box_allows() {
+        use crate::identity::{neighborhood_admit_digest, neighborhood_remove_digest, neighborhood_withdraw_digest};
+        let people = ["host_founder", "host_parent", "host_member", "visitor_founder"];
+        let pick = |sc: &GuestScenario, name: &str| match name {
+            "host_founder" => (sc.host_founder.member_pk, sc.host_founder.signing.clone()),
+            "host_parent" => (sc.host_parent.member_pk, sc.host_parent.signing.clone()),
+            "host_member" => (sc.host_member.member_pk, sc.host_member.signing.clone()),
+            _ => (sc.visitor_founder.member_pk, sc.visitor_founder.signing.clone()),
+        };
+        let mut granted = Vec::new();
+        for name in people {
+            for family in ["host", "visitor"] {
+                for action in ["remove", "withdraw", "admit"] {
+                    let sc = guest_scenario();
+                    let (key, signing) = pick(&sc, name);
+                    let household = if family == "host" { sc.host_founder.member_pk } else { sc.visitor_founder.member_pk };
+                    let founder = sc.host_founder.member_pk;
+                    let read = |path: &str| -> serde_json::Value {
+                        let resp = handle_request(&sc.hood, &signed_request(&signing, &key, "GET", path, "", now_epoch()));
+                        assert_eq!(resp.status, 200, "{name} {path}");
+                        serde_json::from_slice(&resp.body).unwrap()
+                    };
+                    let listed = read("/neighborhood/members");
+                    let clan = read("/neighborhood/clan");
+                    assert_eq!(listed["capabilities"], clan["capabilities"]);
+                    assert_eq!(listed["members"], clan["members"]);
+                    let row = listed["members"].as_array().unwrap().iter()
+                        .find(|m| m["household_founder_pubkey"] == hex_encode(&household)).unwrap();
+                    let at = now_epoch() + 5;
+                    let (told, body) = match action {
+                        "admit" => {
+                            let newcomer = [0x77u8; 32];
+                            let sig = signing.sign(&neighborhood_admit_digest(&key, &newcomer, "New", at)).to_bytes();
+                            (&listed["capabilities"]["can_approve_families"], json!({
+                                "neighborhood_founder_pubkey": hex_encode(&key), "household_founder_pubkey": hex_encode(&newcomer),
+                                "household_name": "New", "admitted_at": at, "admit_signature": hex_encode(&sig),
+                            }))
+                        }
+                        "remove" => {
+                            let sig = signing.sign(&neighborhood_remove_digest(&key, &household, at)).to_bytes();
+                            (&row["capabilities"]["can_remove"], json!({
+                                "neighborhood_founder_pubkey": hex_encode(&key), "household_founder_pubkey": hex_encode(&household),
+                                "removed_at": at, "signature": hex_encode(&sig),
+                            }))
+                        }
+                        _ => {
+                            let sig = signing.sign(&neighborhood_withdraw_digest(&founder, &household, at)).to_bytes();
+                            (&row["capabilities"]["can_withdraw"], json!({
+                                "neighborhood_founder_pubkey": hex_encode(&founder), "household_founder_pubkey": hex_encode(&household),
+                                "removed_at": at, "signature": hex_encode(&sig),
+                            }))
+                        }
+                    };
+                    let told = told.as_bool().unwrap();
+                    let mut req = bare_request("POST", &format!("/neighborhood/{action}"));
+                    req.body = body.to_string().into_bytes();
+                    let resp = handle_request(&sc.hood, &req);
+                    let text = String::from_utf8_lossy(&resp.body).to_string();
+                    assert_eq!(told, resp.status == 200, "{name} {action} {family}: {} {text}", resp.status);
+                    if told {
+                        granted.push(format!("{name} {action} {family}"));
+                        assert!(text.contains("\"capabilities\""), "replies carry flags too: {text}");
+                    } else if action != "withdraw" {
+                        assert!(text.contains("neighborhood_founder_only"), "{text}");
+                    }
+                }
+            }
+        }
+        // Spelled out, so a rule that says no to everyone cannot pass.
+        assert_eq!(granted, [
+            "host_founder remove host", "host_founder withdraw host", "host_founder admit host",
+            "host_founder remove visitor", "host_founder admit visitor",
+            "visitor_founder withdraw visitor",
+        ]);
+    }
+
+    /// The same for visits: each person, each thing that can be done.
+    /// `home_parent` is a super user only on the host family's own home
+    /// store, which is where home roles really live.
+    #[test]
+    fn visit_flags_match_what_the_box_allows() {
+        let mut granted = Vec::new();
+        for who in ["host_founder", "host_parent", "host_member", "home_parent", "visitor_founder", "guest"] {
+            for action in ["admit", "deny", "revoke", "leave"] {
+                let mut sc = guest_scenario();
+                let home_parent = group_test_member(&sc.hood, "HomeParent");
+                let home = empty_state();
+                {
+                    let store = home.store.lock().unwrap();
+                    store.user_register_with_role(&sc.host_founder.member_pk, "HostFounder", crate::store::HouseholdMemberRole::Founder).unwrap();
+                    store.user_register_with_role(&home_parent.member_pk, "HomeParent", crate::store::HouseholdMemberRole::SuperUser).unwrap();
+                }
+                sc.hood = sc.hood.with_home_carry(Some(home.store.clone()), None);
+                sc.hood.store.lock().unwrap().neighborhood_family_roster_set(&crate::store::NeighborhoodFamilyRoster {
+                    household_founder_pubkey: sc.host_founder.member_pk,
+                    member_pubkeys: vec![sc.host_founder.member_pk, sc.host_parent.member_pk, sc.host_member.member_pk, home_parent.member_pk],
+                    updated_at: now_epoch() + 1,
+                    signature: Vec::new(),
+                }).unwrap();
+                let hood = &sc.hood;
+                let (s, knock) = guest_knock(hood, &sc.guest, &sc.visitor_founder, &sc.visitor_founder.member_pk, &sc.host_founder.member_pk);
+                assert_eq!(s, 200, "{knock}");
+                assert_eq!(knock["capabilities"], json!({"can_decide": false, "can_end": true}), "the sponsor who knocked");
+                let visit_id = knock["visit_id"].as_str().unwrap().to_string();
+                // A guest can sign in only while a visit is running.
+                if who == "guest" || action == "revoke" {
+                    assert_eq!(guest_admit(hood, &sc.host_founder, &sc.guest, &visit_id, None).0, 200);
+                    if action == "admit" || action == "deny" {
+                        continue;
+                    }
+                }
+                let person = match who {
+                    "host_founder" => &sc.host_founder,
+                    "host_parent" => &sc.host_parent,
+                    "host_member" => &sc.host_member,
+                    "home_parent" => &home_parent,
+                    "visitor_founder" => &sc.visitor_founder,
+                    _ => &sc.guest,
+                };
+                let query = format!("visitor_member_pubkey={}", hex_encode(&sc.guest.member_pk));
+                let resp = handle_request(hood, &signed_get(person, "/neighborhood/visits", &query));
+                assert_eq!(resp.status, 200, "{who}");
+                let listed: serde_json::Value = serde_json::from_slice(&resp.body).unwrap();
+                let caps = &listed["visits"][0]["capabilities"];
+                let told = caps[if action == "leave" { "can_end" } else { "can_decide" }].as_bool().unwrap();
+                let (status, reply) = if action == "admit" {
+                    guest_admit_as(hood, person, &sc.host_founder.member_pk, &sc.guest, &visit_id, None)
+                } else {
+                    guest_host_close(hood, person, &format!("/neighborhood/visit/{action}"), &visit_id)
+                };
+                assert_eq!(told, status == 200, "{who} {action}: {status} {reply}");
+                if told {
+                    assert_eq!(reply["capabilities"], *caps, "{who} {action}");
+                    granted.push(format!("{who} {action}"));
+                } else if who == "guest" {
+                    assert_eq!(status, 401, "guests are stopped at sign-in, before the rule");
+                } else {
+                    let code = if action == "leave" { "visitor_family_only" } else { "host_parent_only" };
+                    assert_eq!((status, reply["code"].as_str()), (403, Some(code)), "{who} {action}");
+                }
+            }
+        }
+        assert_eq!(granted, [
+            "host_founder admit", "host_founder deny", "host_founder revoke",
+            "host_parent admit", "host_parent deny", "host_parent revoke",
+            "home_parent admit", "home_parent deny", "home_parent revoke",
+            "visitor_founder leave", "guest leave",
+        ]);
     }
 
     #[test]
@@ -31091,6 +31235,13 @@ mod tests {
                 &signed_json(who, "POST", "/household/config", json!({"household_name": "Ours"})),
             );
             assert_eq!(told, resp.status == 200, "{name} config");
+
+            let told = get_json(&state, who, "/household/config")["capabilities"]["can_represent_family"].as_bool().unwrap();
+            let inbox = handle_request(&state, &signed_get(who, "/frontdoor/inbox", ""));
+            assert_eq!(told, inbox.status == 200, "{name} front door");
+            // An empty invite gets past the rule and no further.
+            let invite = handle_request(&state, &signed_json(who, "POST", "/neighborhood/invite", json!({})));
+            assert_eq!(invite.status, if told { 400 } else { 403 }, "{name} invite");
 
             for (target_name, target) in &people {
                 let query = format!("member={}", hex_encode(&target.member_pk));
