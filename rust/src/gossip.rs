@@ -64,7 +64,7 @@ use prost::Message as _;
 
 use crate::discovery::{DiscoveryError, Peer, PeerSink};
 use crate::proto::{
-    CalendarEvent, EmergencyAlert, Envelope, Message, NodeRegistration,
+    EmergencyAlert, Envelope, Message, NodeRegistration,
 };
 use crate::store::{self, Store, GOSSIP_SEEN_DIGEST_SIZE};
 use crate::validation::{
@@ -195,20 +195,12 @@ fn source_label(source: Option<SocketAddr>) -> String {
 
 /// Best-effort record id for ingest dispatch log lines.
 fn gossip_ingest_record_id_hint(envelope: &Envelope) -> String {
-    use prost::Message as _;
     let Some(header) = envelope.header.as_ref() else {
         return "none".into();
     };
-    if let Some(kind) = crate::content::kind(header.content_type) {
-        return kind.record_id(envelope);
-    }
-    match header.content_type {
-        crate::events::CONTENT_CALENDAR_EVENT => {
-            CalendarEvent::decode(envelope.payload_ciphertext.as_slice())
-                .map(|e| hex(&e.event_id))
-                .unwrap_or_else(|_| "?".into())
-        }
-        _ => hex(&validation::compute_envelope_signing_digest(envelope).unwrap_or([0u8; 32])),
+    match crate::content::kind(header.content_type) {
+        Some(kind) => kind.record_id(envelope),
+        None => hex(&validation::compute_envelope_signing_digest(envelope).unwrap_or([0u8; 32])),
     }
 }
 
@@ -1091,74 +1083,10 @@ impl IngestPipeline {
                 .map_err(|e| Error::Validation(format!("group key share rejected: {e}")))?;
         }
 
-        // 2c. Calendar events (Phase C3) get the same
-        // content-level verification before anything is stored
-        // or forwarded: the record signature must verify, the
-        // acting device must be enrolled and currently
-        // trusted, the actor must be the creator or a recorded
-        // parent of the creator, and the version must not
-        // regress what this node already holds. (Like shares,
-        // event envelopes name a device key as sender, so the
-        // step-2 node-trust check above still gates which
-        // *nodes* may relay them; cross-box event sync rides
-        // the Phase E linking work, as share sync does.)
-        if header.content_type == crate::events::CONTENT_CALENDAR_EVENT {
-            let store = crate::store::lock_store(&self.store);
-            crate::events::verify_event_envelope(&store, envelope, now_epoch())
-                .map_err(|e| Error::Validation(format!("calendar event rejected: {e}")))?;
-        }
-
-        // 2f. Blob announcements get the same content-level
-        // verification: record signature, acting device
-        // enrolled/trusted, sender/parent authorization, and
-        // the per-blob version rule. (The blob bytes never
-        // travel by gossip; only this announcement does.)
-        if header.content_type == crate::blobs::CONTENT_BLOB_ANNOUNCEMENT {
-            let store = crate::store::lock_store(&self.store);
-            crate::blobs::verify_blob_envelope(&store, envelope, now_epoch())
-                .map_err(|e| Error::Validation(format!("blob announcement rejected: {e}")))?;
-        }
-
-        if header.content_type == crate::watch::CONTENT_WATCH_LIBRARY_ITEM {
-            let store = crate::store::lock_store(&self.store);
-            crate::watch::verify_watch_item_envelope(&store, envelope, now_epoch())
-                .map_err(|e| Error::Validation(format!("watch item rejected: {e}")))?;
-        }
-
-        if header.content_type == crate::calls::CONTENT_CALL_SIGNAL {
-            let store = crate::store::lock_store(&self.store);
-            crate::calls::verify_call_signal_envelope(&store, envelope, now_epoch())
-                .map_err(|e| Error::Validation(format!("call signal rejected: {e}")))?;
-        }
-
         if let Some(kind) = crate::content::kind(header.content_type) {
             let store = crate::store::lock_store(&self.store);
             kind.check_record(&store, envelope, now_epoch())
                 .map_err(|e| Error::Validation(format!("{} rejected: {e}", kind.rules().name)))?;
-        }
-
-        if header.content_type == crate::lobby::CONTENT_LOBBY_PRESENCE {
-            let store = crate::store::lock_store(&self.store);
-            crate::lobby::verify_lobby_presence_envelope(&store, envelope, now_epoch())
-                .map_err(|e| Error::Validation(format!("lobby presence rejected: {e}")))?;
-        }
-
-        if header.content_type == crate::lobby::CONTENT_LOBBY_SIGNAL {
-            let store = crate::store::lock_store(&self.store);
-            crate::lobby::verify_lobby_signal_envelope(&store, envelope, now_epoch())
-                .map_err(|e| Error::Validation(format!("lobby signal rejected: {e}")))?;
-        }
-
-        if header.content_type == crate::intercom::CONTENT_HOUSE_ANNOUNCEMENT {
-            let store = crate::store::lock_store(&self.store);
-            crate::intercom::verify_house_announcement_envelope(&store, envelope, now_epoch())
-                .map_err(|e| Error::Validation(format!("house announcement rejected: {e}")))?;
-        }
-
-        if header.content_type == crate::rsvp::CONTENT_EVENT_RSVP {
-            let store = crate::store::lock_store(&self.store);
-            crate::rsvp::verify_event_rsvp_envelope(&store, envelope, now_epoch())
-                .map_err(|e| Error::Validation(format!("event rsvp rejected: {e}")))?;
         }
 
         // Monitoring flags (Brief S3): the signed JSON record

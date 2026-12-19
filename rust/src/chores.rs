@@ -11,7 +11,7 @@ use ed25519_dalek::{Signer, SigningKey};
 use serde_json::{json, Value};
 
 use crate::policy::family;
-use crate::content::{ContentKind, ReadTable, Rejection, Rules};
+use crate::content::{ContentKind, ReadTable, Rejection, Rules, Sound};
 use crate::keystore::{self, MemberKeystore};
 use crate::proto::{Envelope, EnvelopeHeader};
 use crate::store::{Store, PUBKEY_SIZE};
@@ -534,9 +534,9 @@ impl ContentKind for DefinitionKind {
         store: &Store,
         envelope: &Envelope,
         now: u64,
-    ) -> std::result::Result<Vec<u8>, Rejection> {
+    ) -> std::result::Result<Sound, Rejection> {
         let record = verify_chore_definition_envelope(store, envelope, now).map_err(Rejection::from)?;
-        Ok(record.actor_member_pubkey.to_vec())
+        Ok(Sound::by(record.actor_member_pubkey))
     }
 }
 
@@ -568,9 +568,9 @@ impl ContentKind for UpdateKind {
         store: &Store,
         envelope: &Envelope,
         now: u64,
-    ) -> std::result::Result<Vec<u8>, Rejection> {
+    ) -> std::result::Result<Sound, Rejection> {
         let record = verify_chore_update_envelope(store, envelope, now).map_err(Rejection::from)?;
-        Ok(record.actor_member_pubkey.to_vec())
+        Ok(Sound::by(record.actor_member_pubkey))
     }
 }
 

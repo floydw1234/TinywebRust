@@ -14,6 +14,7 @@ use ed25519_dalek::{Signature, Signer, SigningKey, Verifier, VerifyingKey};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 
+use crate::content::{ContentKind, Keep, ReadTable, Rejection, Rules, Sound};
 use crate::keystore::{self, MemberKeystore};
 use crate::proto::{Envelope, EnvelopeHeader};
 use crate::store::{Store, PUBKEY_SIZE};
@@ -588,6 +589,75 @@ fn verify_lobby_signal_envelope_inner(
 
 pub fn lobby_member_present(action: &str, ts: u64, now: u64) -> bool {
   matches!(action, "join" | "heartbeat") && now.saturating_sub(ts) < LOBBY_PRESENCE_TTL_SECONDS
+}
+
+/// A member entering, staying in or leaving a room
+/// (`CONTENT_LOBBY_PRESENCE`).
+pub struct LobbyPresenceKind;
+
+impl ContentKind for LobbyPresenceKind {
+    fn rules(&self) -> &'static Rules {
+        &Rules {
+            content_type: CONTENT_LOBBY_PRESENCE,
+            name: "lobby presence",
+            title: "Lobby presence",
+            author: "Lobby presence actor",
+            table: Some(ReadTable {
+                name: "lobby_presence",
+                project: Store::lobby_presence_project_pending,
+            }),
+            house_only: false,
+            guests_may_submit: false,
+            guests_may_read: false,
+            relayed: false,
+            members_read_all: false,
+        }
+    }
+
+    fn check_record(
+        &self,
+        store: &Store,
+        envelope: &Envelope,
+        now: u64,
+    ) -> std::result::Result<Sound, Rejection> {
+        let record = verify_lobby_presence_envelope(store, envelope, now).map_err(Rejection::record)?;
+        Ok(Sound::by(record.actor_member_pubkey))
+    }
+}
+
+/// One step in connecting two phones in a room
+/// (`CONTENT_LOBBY_SIGNAL`). Passing traffic, so kept only briefly.
+pub struct LobbySignalKind;
+
+impl ContentKind for LobbySignalKind {
+    fn rules(&self) -> &'static Rules {
+        &Rules {
+            content_type: CONTENT_LOBBY_SIGNAL,
+            name: "lobby signal",
+            title: "Lobby signal",
+            author: "Lobby signal sender",
+            table: Some(ReadTable {
+                name: "lobby_signals",
+                project: Store::lobby_signals_project_pending,
+            }),
+            house_only: false,
+            guests_may_submit: false,
+            guests_may_read: false,
+            relayed: false,
+            members_read_all: false,
+        }
+    }
+
+    fn check_record(
+        &self,
+        store: &Store,
+        envelope: &Envelope,
+        now: u64,
+    ) -> std::result::Result<Sound, Rejection> {
+        let signal = verify_lobby_signal_envelope(store, envelope, now).map_err(Rejection::record)?;
+        let keep = Keep::Until(signal.ts.saturating_add(LOBBY_SIGNAL_RETENTION_SECONDS));
+        Ok(Sound::by(signal.from_member_pubkey).keeping(keep))
+    }
 }
 
 #[cfg(test)]

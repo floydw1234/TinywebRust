@@ -2891,20 +2891,7 @@ impl Store {
     /// is the set of currently held versions (projection) rather
     /// than every envelope row in `gossip_envelopes`.
     pub fn gossip_store_uses_projection_for_sync(content_type: u32) -> bool {
-        if let Some(kind) = crate::content::kind(content_type) {
-            return kind.rules().table.is_some();
-        }
-        matches!(
-            content_type,
-            crate::events::CONTENT_CALENDAR_EVENT
-                | crate::blobs::CONTENT_BLOB_ANNOUNCEMENT
-                | crate::watch::CONTENT_WATCH_LIBRARY_ITEM
-                | crate::calls::CONTENT_CALL_SIGNAL
-                | crate::lobby::CONTENT_LOBBY_PRESENCE
-                | crate::lobby::CONTENT_LOBBY_SIGNAL
-                | crate::intercom::CONTENT_HOUSE_ANNOUNCEMENT
-                | crate::rsvp::CONTENT_EVENT_RSVP
-        )
+        crate::content::kind(content_type).is_some_and(|k| k.rules().table.is_some())
     }
 
     /// Seen digests (serialized-envelope SHA-256) for every
@@ -2920,14 +2907,6 @@ impl Store {
                 eprintln!("sync projection {name} failed: {e:?}");
             }
         };
-        run("events", self.events_project_pending());
-        run("blobs", self.blobs_project_pending());
-        run("watch_items", self.watch_items_project_pending());
-        run("call_signals", self.call_signals_project_pending());
-        run("lobby_presence", self.lobby_presence_project_pending());
-        run("lobby_signals", self.lobby_signals_project_pending());
-        run("house_announcements", self.house_announcements_project_pending());
-        run("event_rsvps", self.event_rsvps_project_pending());
         for table in crate::content::read_tables() {
             run(table.name, (table.project)(self));
         }
@@ -2936,20 +2915,9 @@ impl Store {
                 "{projection_failures} projection passes failed; sync fingerprint unavailable"
             )));
         }
-        let tables = [
-            "events",
-            "blobs",
-            "watch_items",
-            "call_signals",
-            "lobby_presence",
-            "lobby_signals",
-            "house_announcements",
-            "event_rsvps",
-        ];
         let mut out = std::collections::BTreeSet::new();
-        let moved = crate::content::read_tables().map(|t| t.name);
-        for table in tables.into_iter().chain(moved) {
-            for digest in self.envelope_digests_from_table(table)? {
+        for table in crate::content::read_tables() {
+            for digest in self.envelope_digests_from_table(table.name)? {
                 out.insert(digest);
             }
         }
@@ -3005,32 +2973,8 @@ impl Store {
             return Ok(true);
         }
         match content_type {
-            crate::events::CONTENT_CALENDAR_EVENT => {
-                self.events_project_pending()?;
-            }
-            crate::blobs::CONTENT_BLOB_ANNOUNCEMENT => {
-                self.blobs_project_pending()?;
-            }
-            crate::watch::CONTENT_WATCH_LIBRARY_ITEM => {
-                self.watch_items_project_pending()?;
-            }
-            crate::calls::CONTENT_CALL_SIGNAL => {
-                self.call_signals_project_pending()?;
-            }
-            crate::lobby::CONTENT_LOBBY_PRESENCE => {
-                self.lobby_presence_project_pending()?;
-            }
-            crate::lobby::CONTENT_LOBBY_SIGNAL => {
-                self.lobby_signals_project_pending()?;
-            }
-            crate::intercom::CONTENT_HOUSE_ANNOUNCEMENT => {
-                self.house_announcements_project_pending()?;
-            }
             crate::scanner::CONTENT_MONITORING_FLAG => {
                 self.monitoring_flags_project_pending()?;
-            }
-            crate::rsvp::CONTENT_EVENT_RSVP => {
-                self.event_rsvps_project_pending()?;
             }
             _ => return Ok(false),
         }

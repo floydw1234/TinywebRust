@@ -40,6 +40,7 @@ use ed25519_dalek::{Signature, Signer, SigningKey, Verifier, VerifyingKey};
 use prost::Message as _;
 use sha2::{Digest, Sha256};
 
+use crate::content::{ContentKind, Keep, ReadTable, Rejection, Rules, Sound};
 use crate::keystore::{self, MemberKeystore};
 use crate::proto::{CalendarEvent, Envelope, EnvelopeHeader};
 use crate::store::{Store, PUBKEY_SIZE};
@@ -264,15 +265,18 @@ pub fn build_event_envelope_with_keys(
 /// horizon — its end plus the retention grace — whichever is
 /// later (DESIGN.md §4.3).
 pub fn event_expires_at(event: &CalendarEvent, default_expires_at: u64) -> u64 {
+    default_expires_at.max(event_kept_until(event))
+}
+
+/// The end of an event, or its last edit if later, plus the grace
+/// period.
+fn event_kept_until(event: &CalendarEvent) -> u64 {
     let end = if event.end_unix > 0 {
         event.end_unix as u64
     } else {
         0
     };
-    let horizon = end
-        .max(event.updated_at)
-        .saturating_add(EVENT_RETENTION_GRACE_SECONDS);
-    default_expires_at.max(horizon)
+    end.max(event.updated_at).saturating_add(EVENT_RETENTION_GRACE_SECONDS)
 }
 
 /// Verify an event envelope for ingest (gossip) or submission
@@ -446,6 +450,47 @@ fn verify_event_envelope_inner(
         }
     }
     Ok(event)
+}
+
+/// One version of a calendar event (`CONTENT_CALENDAR_EVENT`). Kept
+/// until well after it ends.
+pub struct EventKind;
+
+impl ContentKind for EventKind {
+    fn rules(&self) -> &'static Rules {
+        &Rules {
+            content_type: CONTENT_CALENDAR_EVENT,
+            name: "calendar event",
+            title: "Calendar event",
+            author: "Event actor",
+            table: Some(ReadTable {
+                name: "events",
+                project: Store::events_project_pending,
+            }),
+            house_only: false,
+            guests_may_submit: true,
+            guests_may_read: true,
+            relayed: false,
+            members_read_all: true,
+        }
+    }
+
+    fn check_record(
+        &self,
+        store: &Store,
+        envelope: &Envelope,
+        now: u64,
+    ) -> std::result::Result<Sound, Rejection> {
+        let event = verify_event_envelope(store, envelope, now).map_err(Rejection::record)?;
+        let keep = Keep::AtLeastUntil(event_kept_until(&event));
+        Ok(Sound::by(event.actor_member_pubkey).keeping(keep))
+    }
+
+    fn record_id(&self, envelope: &Envelope) -> String {
+        CalendarEvent::decode(envelope.payload_ciphertext.as_slice())
+            .map(|e| hex(&e.event_id))
+            .unwrap_or_else(|_| "?".into())
+    }
 }
 
 #[cfg(test)]

@@ -251,6 +251,7 @@ fn with_payload(member: &GroupTestMember, mut envelope: Envelope, payload: Vec<u
 }
 
 const SESSION: [u8; 16] = [0x53; 16];
+const EVENT: [u8; 16] = [0x45; 16];
 const PHOTO: [u8; 32] = [0x50; 32];
 
 fn tv(member: &GroupTestMember, status: &str, at: u64) -> Envelope {
@@ -387,6 +388,48 @@ fn chore(member: &GroupTestMember, kid: &[u8; 32]) -> Envelope {
 fn chore_delete(member: &GroupTestMember, chore_id: i64) -> Envelope {
     let action = crate::chores::ChoreAction::Delete;
     crate::chores::build_chore_update_envelope(&member.ks, "phone", chore_id, action, now_epoch()).unwrap()
+}
+
+fn event(member: &GroupTestMember, title: &str, end: i64) -> Envelope {
+    let event = CalendarEvent {
+        event_id: EVENT.to_vec(),
+        title: title.to_string(),
+        notes: String::new(),
+        location: String::new(),
+        start_unix: end - 60,
+        end_unix: end,
+        timezone: "UTC".to_string(),
+        all_day: false,
+        rrule: String::new(),
+        created_by: Vec::new(),
+        actor_member_pubkey: Vec::new(),
+        actor_device_pubkey: Vec::new(),
+        created_at: now_epoch(),
+        updated_at: now_epoch(),
+        deleted: false,
+        signature: Vec::new(),
+    };
+    crate::events::build_event_envelope(&member.ks, "phone", &event).unwrap()
+}
+
+fn rsvp(member: &GroupTestMember) -> Envelope {
+    crate::rsvp::build_event_rsvp_envelope(&member.ks, "phone", EVENT, "yes", now_epoch()).unwrap()
+}
+
+fn announcement(member: &GroupTestMember) -> Envelope {
+    crate::intercom::build_house_announcement_envelope(&member.ks, "phone", "Dinner", now_epoch()).unwrap()
+}
+
+fn lobby_presence(member: &GroupTestMember) -> Envelope {
+    crate::lobby::build_lobby_presence_envelope(&member.ks, "phone", "den", "join", now_epoch()).unwrap()
+}
+
+fn lobby_signal(member: &GroupTestMember, to: &([u8; 32], [u8; 32])) -> Envelope {
+    let (to_member, to_device) = *to;
+    crate::lobby::build_lobby_signal_envelope(
+        &member.ks, "phone", "den", to_device, to_member, "offer", "sdp", now_epoch(),
+    )
+    .unwrap()
 }
 
 /// Alice's photo, on the box and not yet on the wall.
@@ -547,6 +590,69 @@ fn simple_types(alice: &GroupTestMember, bob: &GroupTestMember) -> Vec<Simple> {
         "Chore update actor must be the requesting member",
         Box::new(|s| s.chores_list().unwrap().is_empty() as usize),
     );
+    add(
+        "calendar event",
+        Box::new(|m, _| event(m, "Picnic", now_epoch() as i64 + 3600)),
+        Box::new(|m| event(m, "", now_epoch() as i64 + 3600)),
+        broken("Calendar event", "calendar event", "event title is empty"),
+        "Event actor must be the requesting member",
+        Box::new(|s| s.events_list_range(0, i64::MAX, false).unwrap().len()),
+    );
+    add(
+        "event rsvp",
+        Box::new(|m, _| rsvp(m)),
+        Box::new(|m| with_payload(m, rsvp(m), b"{}".to_vec())),
+        broken("Event RSVP", "event rsvp", "rsvp payload must contain only event and status"),
+        "Event RSVP actor must be the requesting member",
+        Box::new(|s| s.event_rsvps_for_event(&EVENT).unwrap().len()),
+    );
+    add(
+        "house announcement",
+        Box::new(|m, _| announcement(m)),
+        Box::new(|m| with_payload(m, announcement(m), b"{}".to_vec())),
+        broken("House announcement", "house announcement", "announcement missing text field"),
+        "House announcement actor must be the requesting member",
+        Box::new(|s| s.house_announcements_list(10).unwrap().len()),
+    );
+    let bob_phone = (bob.member_pk, bob.device_pk);
+    let to_bob = move |kind: &str| crate::proto::CallSignal {
+        call_id: vec![3; 16],
+        kind: kind.to_string(),
+        to_member_pubkey: bob_phone.0.to_vec(),
+        to_device_pubkey: bob_phone.1.to_vec(),
+        from_member_pubkey: Vec::new(),
+        from_device_pubkey: Vec::new(),
+        media_fingerprint: "fp".to_string(),
+        payload: "sdp".to_string(),
+        created_at: now_epoch(),
+        signature: Vec::new(),
+    };
+    add(
+        "call signal",
+        Box::new(move |m, _| build_call_for(m, &to_bob("invite"))),
+        Box::new(move |m| build_call_for(m, &to_bob("shout"))),
+        broken("Call signal", "call signal", "kind \"shout\" is not a call signal kind"),
+        "Call signal sender must be the requesting member",
+        Box::new(move |s| s.call_signals_for_device(&bob_phone.0, &bob_phone.1, 0).unwrap().len()),
+    );
+    add(
+        "lobby presence",
+        Box::new(|m, _| lobby_presence(m)),
+        Box::new(|m| with_payload(m, lobby_presence(m), b"{}".to_vec())),
+        broken("Lobby presence", "lobby presence", "presence missing room field"),
+        "Lobby presence actor must be the requesting member",
+        Box::new(|s| s.lobby_presence_for_room("den", now_epoch()).unwrap().len()),
+    );
+    add(
+        "lobby signal",
+        Box::new(move |m, _| lobby_signal(m, &bob_phone)),
+        Box::new(move |m| with_payload(m, lobby_signal(m, &bob_phone), b"{}".to_vec())),
+        broken("Lobby signal", "lobby signal", "lobby signal missing room field"),
+        "Lobby signal sender must be the requesting member",
+        Box::new(move |s| {
+            s.lobby_signals_for_device(&bob_phone.0, &bob_phone.1, 0, now_epoch()).unwrap().len()
+        }),
+    );
     types
 }
 
@@ -557,6 +663,7 @@ fn simple_types_refuse_broken_and_borrowed_records() {
     let bob = group_test_member(&home, "Bob");
     add_photo(&home, &alice);
     make_parent(&home, &alice);
+    make_parent(&home, &bob);
     for ty in simple_types(&alice, &bob) {
         let good = || (ty.good)(&alice, &home.store.lock().unwrap());
         let before = stored_envelopes(&home);
@@ -576,6 +683,7 @@ fn simple_types_are_checked_when_passed_on_by_a_box() {
     let bob = group_test_member(&home, "Bob");
     add_photo(&home, &alice);
     make_parent(&home, &alice);
+    make_parent(&home, &bob);
     let mut service = crate::gossip::GossipService::new(0, None, None);
     let pipeline = service.attach_ingest(home.store.clone(), home.validation_config.clone(), None);
     for ty in simple_types(&alice, &bob) {
@@ -633,4 +741,186 @@ fn house_only_types_are_absent_from_a_neighborhood() {
     assert_eq!(answer(&hood, &alice, &chore(&alice, &alice.member_pk)), absent);
     assert_eq!(answer(&hood, &alice, &chore_delete(&alice, 1)), absent);
     assert_eq!(stored_envelopes(&hood), 0);
+}
+
+/// Submits `envelope` to a fresh family as Alice, and checks the box
+/// keeps it until `until` and no longer.
+fn kept_until(build: impl Fn(&GroupTestMember, &GroupTestMember) -> Envelope, until: impl Fn(u64) -> u64) {
+    let home = empty_state();
+    let alice = group_test_member(&home, "Alice");
+    let bob = group_test_member(&home, "Bob");
+    let envelope = build(&alice, &bob);
+    let made = envelope.header.as_ref().unwrap().timestamp;
+    assert_eq!(answer(&home, &alice, &envelope), refused(202, ""));
+    home.store.lock().unwrap().gossip_store_cleanup(until(made) - 1).unwrap();
+    assert_eq!(stored_envelopes(&home), 1, "kept until then");
+    home.store.lock().unwrap().gossip_store_cleanup(until(made)).unwrap();
+    assert_eq!(stored_envelopes(&home), 0, "and no longer");
+}
+
+#[test]
+fn each_type_is_kept_for_its_own_time() {
+    const DAY: u64 = 24 * 60 * 60;
+    // Most records: the box's message time, 30 days in `empty_state`.
+    kept_until(|a, _| reaction(a, "msg-1"), |made| made + 30 * DAY);
+    kept_until(|a, b| build_call_for(a, &sample_call_signal(b, "invite", "sdp", now_epoch())), |made| made + 3600);
+    kept_until(|a, b| lobby_signal(a, &(b.member_pk, b.device_pk)), |made| made + 600);
+    // An event: 30 days after it ends, when that is later.
+    let end = now_epoch() + 90 * DAY;
+    kept_until(|a, _| event(a, "Trip", end as i64), |_| end + 30 * DAY);
+    kept_until(|a, _| event(a, "Past", 1_700_000_000), |made| made + 30 * DAY);
+}
+
+#[test]
+fn announcements_are_for_parents_at_home_and_founders_in_the_neighborhood() {
+    let post = |state: &ApiState, sender: &GroupTestMember, envelope: &Envelope| {
+        let resp = submit_content(state, sender, envelope);
+        (resp.status, serde_json::from_slice::<serde_json::Value>(&resp.body).unwrap())
+    };
+    let home = empty_state();
+    let alice = group_test_member(&home, "Alice");
+    let kid = group_test_member(&home, "Kid");
+    home.store.lock().unwrap().parent_link_add(&alice.member_pk, &kid.member_pk).unwrap();
+    let parent_only =
+        json!({"error": "Only a parent may post a house announcement", "code": "parent_only"});
+    assert_eq!(post(&home, &kid, &announcement(&kid)), (403, parent_only.clone()));
+    // Standing is asked first, so a broken one gets the same answer.
+    let broken = with_payload(&kid, announcement(&kid), b"{}".to_vec());
+    assert_eq!(post(&home, &kid, &broken), (403, parent_only));
+
+    let hood = empty_state().with_neighborhood(true);
+    let founder = p5_member(&hood, "Founder", HouseholdMemberRole::User);
+    let child = p5_member(&hood, "Child", HouseholdMemberRole::User);
+    let other = p5_member(&hood, "Other", HouseholdMemberRole::User);
+    seed_hood_family(&hood, &founder.member_pk, &founder.member_pk, &[founder.member_pk, child.member_pk]);
+    seed_hood_family(&hood, &founder.member_pk, &other.member_pk, &[other.member_pk]);
+    let refusal = json!({
+        "error": "Only a family's founder can post announcements in the neighborhood",
+        "code": "family_founder_only",
+    });
+    assert_eq!(post(&hood, &child, &announcement(&child)), (403, refusal));
+    assert_eq!(post(&hood, &founder, &announcement(&founder)).0, 202);
+    // A neighborhood holds no devices to look a sender up by, so a
+    // record is taken as the requester's and must be from their phone.
+    for borrowed in [announcement(&founder), rsvp(&founder)] {
+        let (status, body) = post(&hood, &other, &borrowed);
+        let error = body["error"].as_str().unwrap();
+        assert_eq!(status, 403);
+        assert!(error.contains("rejected: acting device not enrolled/trusted: member="), "{error}");
+    }
+    assert_eq!(answer(&hood, &child, &rsvp(&child)), refused(202, ""));
+}
+
+fn blob(sender: &GroupTestMember, record: &BlobAnnouncement) -> Envelope {
+    crate::blobs::build_blob_envelope(&sender.ks, "phone", record).unwrap()
+}
+
+#[test]
+fn blob_announcements_and_their_files() {
+    let (home, alice, bob) = blob_state("kinds-blob");
+    let file = b"a photo".to_vec();
+    let now = now_epoch();
+    let photo = blob_announcement(&alice, &file, now, false);
+    let id = hex_encode(&photo.blob_id);
+
+    let mut broken = photo.clone();
+    broken.kind = String::new();
+    assert_eq!(
+        answer(&home, &alice, &blob(&alice, &broken)),
+        refused(403, "Blob announcement rejected: malformed: blob kind is empty")
+    );
+    assert_eq!(
+        answer(&home, &bob, &blob(&alice, &photo)),
+        refused(403, "Blob actor must be the requesting member")
+    );
+    assert_eq!(stored_envelopes(&home), 0);
+    assert_eq!(answer(&home, &alice, &blob(&alice, &photo)), refused(202, ""));
+    assert_eq!(put_blob(&home, &alice, &id, &file).status, 200);
+
+    // Announcing it again keeps the file; deleting it frees the file.
+    let mut renamed = blob_announcement(&alice, &file, now + 1, false);
+    renamed.filename = "dog.jpg".to_string();
+    assert_eq!(answer(&home, &alice, &blob(&alice, &renamed)), refused(202, ""));
+    assert!(crate::blobs::blob_has_bytes(&home.blob_dir, &photo.blob_id));
+    let gone = blob_announcement(&alice, &file, now + 2, true);
+    assert_eq!(answer(&home, &alice, &blob(&alice, &gone)), refused(202, ""));
+    assert!(!crate::blobs::blob_has_bytes(&home.blob_dir, &photo.blob_id));
+    let _ = std::fs::remove_dir_all(&home.blob_dir);
+}
+
+#[test]
+fn a_watch_item_needs_its_film_on_the_box() {
+    let (home, alice, bob) = blob_state("kinds-watch");
+    let file = b"a film".to_vec();
+    let now = now_epoch();
+    let film = library_announcement(&alice, &file, now);
+    let item = |title: &str| {
+        let mut item = sample_watch_item(film.blob_id.clone(), now);
+        item.title = title.to_string();
+        crate::watch::build_watch_item_envelope(&alice.ks, "phone", &item).unwrap()
+    };
+    assert_eq!(answer(&home, &alice, &blob(&alice, &film)), refused(202, ""));
+    let before = stored_envelopes(&home);
+    assert_eq!(
+        answer(&home, &alice, &item("")),
+        refused(403, "Watch item rejected: malformed: title is empty")
+    );
+    assert_eq!(
+        answer(&home, &bob, &item("Film")),
+        refused(403, "Watch item actor must be the requesting member")
+    );
+    assert_eq!(
+        answer(&home, &alice, &item("Film")),
+        refused(400, "Media blob is not held by this node")
+    );
+    assert_eq!(stored_envelopes(&home), before);
+
+    // Passed on by another box, it may arrive before its film.
+    let mut service = crate::gossip::GossipService::new(0, None, None);
+    let pipeline = service.attach_ingest(home.store.clone(), home.validation_config.clone(), None);
+    let error = pipeline.ingest_envelope(&item(""), None).unwrap_err().to_string();
+    assert!(error.ends_with("watch item rejected: malformed: title is empty"), "{error}");
+    let mut broken = film.clone();
+    broken.kind = String::new();
+    let error = pipeline.ingest_envelope(&blob(&alice, &broken), None).unwrap_err().to_string();
+    assert!(error.ends_with("blob announcement rejected: malformed: blob kind is empty"), "{error}");
+    pipeline.ingest_envelope(&item("Film"), None).unwrap();
+    assert!(home.store.lock().unwrap().watch_item_get(&[7; 16]).unwrap().is_some());
+
+    assert_eq!(put_blob(&home, &alice, &hex_encode(&film.blob_id), &file).status, 200);
+    let mut other = sample_watch_item(film.blob_id.clone(), now);
+    other.item_id = vec![8; 16];
+    let other = crate::watch::build_watch_item_envelope(&alice.ks, "phone", &other).unwrap();
+    assert_eq!(answer(&home, &alice, &other), refused(202, ""));
+    let _ = std::fs::remove_dir_all(&home.blob_dir);
+}
+
+/// The box cannot read metadata, so it checks who sends it and to whom.
+#[test]
+fn conversation_metadata_comes_from_a_member_of_the_group() {
+    let home = empty_state();
+    let alice = group_test_member(&home, "Alice");
+    let bob = group_test_member(&home, "Bob");
+    let carol = group_test_member(&home, "Carol");
+    let (status, created) = create_group(&home, &alice, "Us", &[&bob]);
+    assert_eq!(status, 200);
+    let (group, _) = group_id_of(&created);
+    let metadata = |sender: &GroupTestMember, to: &[u8; 32]| {
+        let store = home.store.lock().unwrap();
+        crate::sessions::build_metadata_envelope(&store, &sender.ks, &group, &[0x31; 16], 0, now_epoch(), to)
+            .unwrap()
+    };
+    let before = stored_envelopes(&home);
+    let to_stranger = metadata(&alice, &make_identity(91, 92, "phone", now_epoch()).member_pk);
+    assert_eq!(answer(&home, &alice, &to_stranger), refused(403, "Recipient not registered"));
+    let outsider = metadata(&carol, &bob.member_pk);
+    assert_eq!(answer(&home, &carol, &outsider), refused(403, "Sender is not a group member"));
+    let sound = metadata(&alice, &bob.member_pk);
+    assert_eq!(
+        answer(&home, &bob, &sound),
+        refused(403, "Metadata sender must be the requesting member")
+    );
+    assert_eq!(stored_envelopes(&home), before);
+    assert_eq!(answer(&home, &alice, &sound), refused(202, ""));
+    assert_eq!(stored_envelopes(&home), before + 1);
 }

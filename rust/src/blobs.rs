@@ -65,6 +65,7 @@ use ed25519_dalek::{Signature, Signer, SigningKey, Verifier, VerifyingKey};
 use prost::Message as _;
 use sha2::{Digest, Sha256};
 
+use crate::content::{ContentKind, ReadTable, Rejection, Rules, Sound, Then};
 use crate::keystore::{self, MemberKeystore};
 use crate::proto::{BlobAnnouncement, Envelope, EnvelopeHeader};
 use crate::sessions::{GROUP_ID_SIZE, SESSION_ID_SIZE};
@@ -678,6 +679,41 @@ pub fn sweep_tombstoned_blobs(store: &Store, dir: &Path) -> Result<usize> {
         }
     }
     Ok(swept)
+}
+
+/// What a file is and who it is for (`CONTENT_BLOB_ANNOUNCEMENT`). The
+/// file itself is uploaded separately.
+pub struct BlobKind;
+
+impl ContentKind for BlobKind {
+    fn rules(&self) -> &'static Rules {
+        &Rules {
+            content_type: CONTENT_BLOB_ANNOUNCEMENT,
+            name: "blob announcement",
+            title: "Blob announcement",
+            author: "Blob actor",
+            table: Some(ReadTable {
+                name: "blobs",
+                project: Store::blobs_project_pending,
+            }),
+            house_only: false,
+            guests_may_submit: true,
+            guests_may_read: true,
+            relayed: true,
+            members_read_all: true,
+        }
+    }
+
+    fn check_record(
+        &self,
+        store: &Store,
+        envelope: &Envelope,
+        now: u64,
+    ) -> std::result::Result<Sound, Rejection> {
+        let blob = verify_blob_envelope(store, envelope, now).map_err(Rejection::record)?;
+        let then = blob.deleted.then_some(Then::FreeFiles);
+        Ok(Sound::by(blob.actor_member_pubkey).then(then))
+    }
 }
 
 #[cfg(test)]

@@ -11,6 +11,7 @@
 //! and `store.rs`, and in exactly one of the two places.
 
 use std::fmt;
+use std::path::Path;
 
 use crate::policy;
 use crate::proto::Envelope;
@@ -18,18 +19,27 @@ use crate::store::{Store, PUBKEY_SIZE};
 
 /// Every content type that has moved.
 static KINDS: &[&dyn ContentKind] = &[
+    &crate::sessions::MetadataKind,
+    &crate::events::EventKind,
     &crate::reactions::ReactionKind,
     &crate::locations::LocationKind,
+    &crate::blobs::BlobKind,
+    &crate::watch::ItemKind,
     &crate::watch::ProgressKind,
     &crate::tv::StateKind,
     &crate::tv::SeatKind,
     &crate::tv::ChatKind,
+    &crate::calls::CallSignalKind,
     &crate::missed::NoteKind,
     &crate::groupcalls::NoteKind,
     &crate::games::RecordKind,
     &crate::games::ChatKind,
     &crate::photocomments::CommentKind,
     &crate::photoposts::PostKind,
+    &crate::lobby::LobbyPresenceKind,
+    &crate::lobby::LobbySignalKind,
+    &crate::intercom::AnnouncementKind,
+    &crate::rsvp::RsvpKind,
     &crate::chores::DefinitionKind,
     &crate::chores::UpdateKind,
 ];
@@ -84,6 +94,68 @@ pub struct ReadTable {
     /// Fold stored records that are not in the table yet, returning how
     /// many were new.
     pub project: fn(&Store) -> crate::store::Result<usize>,
+}
+
+/// The box a member submits a record to.
+pub struct Here<'a> {
+    pub store: &'a Store,
+    /// Where uploaded files are kept.
+    pub blob_dir: &'a Path,
+}
+
+/// A record that stands up, and what follows from it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Sound {
+    /// The member it belongs to.
+    pub owner: Vec<u8>,
+    /// How long this box keeps it, when a member submits it here.
+    pub keep: Keep,
+    /// What to do once it is stored, when a member submits it here.
+    pub then: Option<Then>,
+}
+
+impl Sound {
+    /// A record by `owner`, kept for the usual time, with nothing more to do.
+    pub fn by(owner: impl Into<Vec<u8>>) -> Self {
+        Sound { owner: owner.into(), keep: Keep::Usual, then: None }
+    }
+
+    pub fn keeping(self, keep: Keep) -> Self {
+        Sound { keep, ..self }
+    }
+
+    pub fn then(self, then: Option<Then>) -> Self {
+        Sound { then, ..self }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Then {
+    /// Wake this member's phones.
+    Wake([u8; PUBKEY_SIZE]),
+    /// Delete the files of blobs that are gone.
+    FreeFiles,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Keep {
+    /// As long as the box keeps messages.
+    Usual,
+    /// Until this time, however long messages are kept.
+    Until(u64),
+    /// As long as messages, and at least until this time.
+    AtLeastUntil(u64),
+}
+
+impl Keep {
+    /// When the record expires, given when a message would.
+    pub fn expires_at(self, usual: u64) -> u64 {
+        match self {
+            Keep::Usual => usual,
+            Keep::Until(time) => time,
+            Keep::AtLeastUntil(time) => usual.max(time),
+        }
+    }
 }
 
 /// Why a record does not stand up.
@@ -141,14 +213,35 @@ pub trait ContentKind: Sync {
     fn rules(&self) -> &'static Rules;
 
     /// Check one record, whichever way it got here: well formed, signed
-    /// by the device it names, and allowed. Returns the member it
-    /// belongs to. This is all that is asked of a record another box
+    /// by the device it names, and allowed. This is all that is asked of a record another box
     /// passes on, since those can arrive in any order.
-    fn check_record(&self, store: &Store, envelope: &Envelope, now: u64) -> Result<Vec<u8>, Rejection>;
+    fn check_record(&self, store: &Store, envelope: &Envelope, now: u64) -> Result<Sound, Rejection>;
+
+    /// [`ContentKind::check_record`] for a record `requester` submits.
+    /// Differs only for a type whose records name no member.
+    fn check_record_from(
+        &self,
+        store: &Store,
+        envelope: &Envelope,
+        _requester: &[u8; PUBKEY_SIZE],
+        now: u64,
+    ) -> Result<Sound, Rejection> {
+        self.check_record(store, envelope, now)
+    }
+
+    /// Whether this member may submit this type at all, asked before
+    /// looking at the record. Most types are open to every member.
+    fn may_submit(
+        &self,
+        _store: &Store,
+        _requester: &[u8; PUBKEY_SIZE],
+    ) -> crate::store::Result<policy::Verdict> {
+        Ok(Ok(()))
+    }
 
     /// Whether a sound record a member submits may follow what this box
-    /// already holds. Most types have no order to keep.
-    fn check_follows(&self, _store: &Store, _envelope: &Envelope) -> Result<(), Refusal> {
+    /// already holds. Most types have nothing to follow.
+    fn check_follows(&self, _here: &Here, _envelope: &Envelope) -> Result<(), Refusal> {
         Ok(())
     }
 
@@ -156,20 +249,22 @@ pub trait ContentKind: Sync {
     /// next in order.
     fn check_submitted(
         &self,
-        store: &Store,
+        here: &Here,
         envelope: &Envelope,
         requester: &[u8; PUBKEY_SIZE],
         now: u64,
-    ) -> Result<(), Refusal> {
+    ) -> Result<Sound, Refusal> {
+        self.may_submit(here.store, requester)??;
         let Rules { title, author, .. } = self.rules();
-        let owner = self.check_record(store, envelope, now).map_err(|e| match e {
+        let sound = self.check_record_from(here.store, envelope, requester, now).map_err(|e| match e {
             Rejection::Record(reason) => Refusal::new(403, format!("{title} rejected: {reason}")),
             Rejection::Rule(refusal) => refusal.into(),
         })?;
-        if owner != requester {
+        if sound.owner != requester {
             return Err(Refusal::new(403, format!("{author} must be the requesting member")));
         }
-        self.check_follows(store, envelope)
+        self.check_follows(here, envelope)?;
+        Ok(sound)
     }
 
     /// Which record this is, for log lines. Never its content.

@@ -73,6 +73,7 @@ use zeroize::Zeroizing;
 use crate::encryption::{
     self, wrap_key_for_recipient, SYMMETRIC_KEY_SIZE,
 };
+use crate::content::{ContentKind, Here, Refusal, Rejection, Rules, Sound};
 use crate::keystore::{self, fill_random, Keystore, MemberKeystore};
 use crate::proto::{
     ConversationMetadata, Envelope, EnvelopeHeader, GroupKeyShare, Message, MessageHeader,
@@ -1176,6 +1177,63 @@ pub fn skipped_key_count(
     owner_device: &[u8; PUBKEY_SIZE],
 ) -> Result<u64> {
     Ok(store.session_skipped_key_count(session_id, owner_device)?)
+}
+
+/// Who talked to whom and when, sealed to a parent who is not in the
+/// conversation (`CONTENT_CONVERSATION_METADATA`). The box cannot read
+/// it, so every check is on the envelope.
+pub struct MetadataKind;
+
+impl ContentKind for MetadataKind {
+    fn rules(&self) -> &'static Rules {
+        &Rules {
+            content_type: CONTENT_CONVERSATION_METADATA,
+            name: "conversation metadata",
+            title: "Conversation metadata",
+            author: "Metadata sender",
+            table: None,
+            house_only: false,
+            guests_may_submit: true,
+            guests_may_read: true,
+            relayed: false,
+            members_read_all: false,
+        }
+    }
+
+    fn check_record(
+        &self,
+        _store: &Store,
+        envelope: &Envelope,
+        _now: u64,
+    ) -> std::result::Result<Sound, Rejection> {
+        let header = envelope
+            .header
+            .as_ref()
+            .ok_or_else(|| Rejection::record("metadata envelope has no header"))?;
+        Ok(Sound::by(header.sender_pubkey.as_slice()))
+    }
+
+    /// Sent from inside the group, to people who belong here.
+    fn check_follows(&self, here: &Here, envelope: &Envelope) -> std::result::Result<(), Refusal> {
+        let Some(header) = envelope.header.as_ref() else {
+            return Err(Refusal::new(400, "metadata envelope has no header"));
+        };
+        let members = here.store.conversation_members(&header.group_id)?;
+        if !members.iter().any(|m| m.as_slice() == header.sender_pubkey) {
+            return Err(Refusal::new(403, "Sender is not a group member"));
+        }
+        let membership = here.store.membership();
+        for recipient in &header.recipients_pubkey {
+            let known = match <[u8; PUBKEY_SIZE]>::try_from(recipient.as_slice()) {
+                Ok(key) => membership.is_member(&key)?,
+                Err(_) => false,
+            };
+            if !known {
+                return Err(Refusal::new(403, "Recipient not registered"));
+            }
+        }
+        Ok(())
+    }
 }
 
 #[cfg(test)]

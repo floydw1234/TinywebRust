@@ -30,6 +30,7 @@ use ed25519_dalek::{Signature, Signer, SigningKey, Verifier, VerifyingKey};
 use prost::Message as _;
 use sha2::{Digest, Sha256};
 
+use crate::content::{ContentKind, Keep, ReadTable, Rejection, Rules, Sound, Then};
 use crate::keystore::{self, MemberKeystore};
 use crate::proto::{CallSignal, Envelope, EnvelopeHeader};
 use crate::store::{Store, PUBKEY_SIZE};
@@ -361,6 +362,44 @@ fn verify_call_signal_envelope_inner(
         .check_actor(to_member, to_device, now)
         .map_err(|e| Error::ActorNotEnrolled(crate::store::actor_gate_message(e)))?;
     Ok(signal)
+}
+
+/// One step in setting up or ending a call (`CONTENT_CALL_SIGNAL`).
+/// Passing traffic, so kept only briefly. An invite wakes the phones of
+/// the member being called.
+pub struct CallSignalKind;
+
+impl ContentKind for CallSignalKind {
+    fn rules(&self) -> &'static Rules {
+        &Rules {
+            content_type: CONTENT_CALL_SIGNAL,
+            name: "call signal",
+            title: "Call signal",
+            author: "Call signal sender",
+            table: Some(ReadTable {
+                name: "call_signals",
+                project: Store::call_signals_project_pending,
+            }),
+            house_only: false,
+            guests_may_submit: false,
+            guests_may_read: false,
+            relayed: true,
+            members_read_all: false,
+        }
+    }
+
+    fn check_record(
+        &self,
+        store: &Store,
+        envelope: &Envelope,
+        now: u64,
+    ) -> std::result::Result<Sound, Rejection> {
+        let signal = verify_call_signal_envelope(store, envelope, now).map_err(Rejection::record)?;
+        let keep = Keep::Until(signal.created_at.saturating_add(CALL_SIGNAL_RETENTION_SECONDS));
+        let callee = *key_arg(&signal.to_member_pubkey, "to_member_pubkey").map_err(Rejection::record)?;
+        let then = (signal.kind == "invite").then_some(Then::Wake(callee));
+        Ok(Sound::by(signal.from_member_pubkey).keeping(keep).then(then))
+    }
 }
 
 #[cfg(test)]
