@@ -198,11 +198,9 @@ fn gossip_ingest_record_id_hint(envelope: &Envelope) -> String {
     let Some(header) = envelope.header.as_ref() else {
         return "none".into();
     };
-    if let Some(kind) = crate::content::kind(header.content_type) {
-        return kind.record_id(envelope);
-    }
-    match header.content_type {
-        _ => hex(&validation::compute_envelope_signing_digest(envelope).unwrap_or([0u8; 32])),
+    match crate::content::kind(header.content_type) {
+        Some(kind) => kind.record_id(envelope),
+        None => hex(&validation::compute_envelope_signing_digest(envelope).unwrap_or([0u8; 32])),
     }
 }
 
