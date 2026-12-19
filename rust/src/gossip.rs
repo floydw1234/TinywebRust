@@ -1158,30 +1158,6 @@ impl IngestPipeline {
                 .map_err(|e| Error::Validation(format!("call signal rejected: {e}")))?;
         }
 
-        if header.content_type == crate::tv::CONTENT_TV_STATE {
-            let store = crate::store::lock_store(&self.store);
-            crate::tv::verify_tv_state_envelope(&store, envelope, now_epoch())
-                .map_err(|e| Error::Validation(format!("tv state rejected: {e}")))?;
-        }
-
-        if header.content_type == crate::tv::CONTENT_COUCH_SEAT {
-            let store = crate::store::lock_store(&self.store);
-            crate::tv::verify_couch_seat_envelope(&store, envelope, now_epoch())
-                .map_err(|e| Error::Validation(format!("couch seat rejected: {e}")))?;
-        }
-
-        if header.content_type == crate::tv::CONTENT_COUCH_CHAT {
-            let store = crate::store::lock_store(&self.store);
-            crate::tv::verify_couch_chat_envelope(&store, envelope, now_epoch())
-                .map_err(|e| Error::Validation(format!("couch chat rejected: {e}")))?;
-        }
-
-        if header.content_type == crate::missed::CONTENT_MISSED_CALL_NOTE {
-            let store = crate::store::lock_store(&self.store);
-            crate::missed::verify_missed_note_envelope(&store, envelope, now_epoch())
-                .map_err(|e| Error::Validation(format!("missed-call note rejected: {e}")))?;
-        }
-
         if header.content_type == crate::groupcalls::CONTENT_GROUP_CALL_NOTE {
             let store = crate::store::lock_store(&self.store);
             crate::groupcalls::verify_group_call_note_envelope(&store, envelope, now_epoch())
@@ -1190,20 +1166,8 @@ impl IngestPipeline {
 
         if let Some(kind) = crate::content::kind(header.content_type) {
             let store = crate::store::lock_store(&self.store);
-            kind.check_passed_on(&store, envelope, now_epoch())
+            kind.check_record(&store, envelope, now_epoch())
                 .map_err(|e| Error::Validation(format!("{} rejected: {e}", kind.rules().name)))?;
-        }
-
-        if header.content_type == crate::photocomments::CONTENT_PHOTO_COMMENT {
-            let store = crate::store::lock_store(&self.store);
-            crate::photocomments::verify_photo_comment_envelope(&store, envelope, now_epoch())
-                .map_err(|e| Error::Validation(format!("photo comment rejected: {e}")))?;
-        }
-
-        if header.content_type == crate::photoposts::CONTENT_PHOTO_POST {
-            let store = crate::store::lock_store(&self.store);
-            crate::photoposts::verify_photo_post_envelope(&store, envelope, now_epoch())
-                .map_err(|e| Error::Validation(format!("photo post rejected: {e}")))?;
         }
 
         if header.content_type == crate::lobby::CONTENT_LOBBY_PRESENCE {

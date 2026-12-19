@@ -2903,18 +2903,12 @@ impl Store {
                 | crate::watch::CONTENT_WATCH_LIBRARY_ITEM
                 | crate::watch::CONTENT_WATCH_PROGRESS
                 | crate::calls::CONTENT_CALL_SIGNAL
-                | crate::missed::CONTENT_MISSED_CALL_NOTE
-                | crate::photocomments::CONTENT_PHOTO_COMMENT
-                | crate::photoposts::CONTENT_PHOTO_POST
                 | crate::lobby::CONTENT_LOBBY_PRESENCE
                 | crate::lobby::CONTENT_LOBBY_SIGNAL
                 | crate::intercom::CONTENT_HOUSE_ANNOUNCEMENT
                 | crate::rsvp::CONTENT_EVENT_RSVP
                 | crate::chores::CONTENT_CHORE_DEFINITION
                 | crate::chores::CONTENT_CHORE_UPDATE
-                | crate::tv::CONTENT_TV_STATE
-                | crate::tv::CONTENT_COUCH_SEAT
-                | crate::tv::CONTENT_COUCH_CHAT
         )
     }
 
@@ -2938,18 +2932,12 @@ impl Store {
         run("watch_items", self.watch_items_project_pending());
         run("watch_progress", self.watch_progress_project_pending());
         run("call_signals", self.call_signals_project_pending());
-        run("missed_notes", self.missed_notes_project_pending());
-        run("photo_comments", self.photo_comments_project_pending());
-        run("photo_posts", self.photo_posts_project_pending());
         run("lobby_presence", self.lobby_presence_project_pending());
         run("lobby_signals", self.lobby_signals_project_pending());
         run("house_announcements", self.house_announcements_project_pending());
         run("event_rsvps", self.event_rsvps_project_pending());
         run("chores_definitions", self.chores_definitions_project_pending());
         run("chores_updates", self.chores_updates_project_pending());
-        run("tv_state", self.tv_state_project_pending());
-        run("couch_seats", self.couch_seats_project_pending());
-        run("couch_chat", self.couch_chat_project_pending());
         for kind in crate::content::kinds() {
             run(kind.rules().table, kind.project(self));
         }
@@ -2966,18 +2954,12 @@ impl Store {
             "watch_items",
             "watch_progress",
             "call_signals",
-            "missed_notes",
-            "photo_comments",
-            "photo_posts",
             "lobby_presence",
             "lobby_signals",
             "house_announcements",
             "event_rsvps",
             "chore_definitions",
             "chore_updates",
-            "tv_state",
-            "couch_seats",
-            "couch_chat",
         ];
         let mut out = std::collections::BTreeSet::new();
         let moved = crate::content::kinds().map(|k| k.rules().table);
@@ -3057,24 +3039,6 @@ impl Store {
             }
             crate::calls::CONTENT_CALL_SIGNAL => {
                 self.call_signals_project_pending()?;
-            }
-            crate::tv::CONTENT_TV_STATE => {
-                self.tv_state_project_pending()?;
-            }
-            crate::tv::CONTENT_COUCH_SEAT => {
-                self.couch_seats_project_pending()?;
-            }
-            crate::tv::CONTENT_COUCH_CHAT => {
-                self.couch_chat_project_pending()?;
-            }
-            crate::missed::CONTENT_MISSED_CALL_NOTE => {
-                self.missed_notes_project_pending()?;
-            }
-            crate::photocomments::CONTENT_PHOTO_COMMENT => {
-                self.photo_comments_project_pending()?;
-            }
-            crate::photoposts::CONTENT_PHOTO_POST => {
-                self.photo_posts_project_pending()?;
             }
             crate::lobby::CONTENT_LOBBY_PRESENCE => {
                 self.lobby_presence_project_pending()?;

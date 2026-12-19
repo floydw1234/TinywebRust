@@ -21,6 +21,7 @@ use ed25519_dalek::{Signature, Signer, SigningKey, Verifier, VerifyingKey};
 use prost::Message as _;
 use sha2::{Digest, Sha256};
 
+use crate::content::{ContentKind, Rejection, Rules};
 use crate::keystore::{self, MemberKeystore};
 use crate::proto::{Envelope, EnvelopeHeader, MissedCallNote};
 use crate::store::{Store, PUBKEY_SIZE};
@@ -299,6 +300,41 @@ fn verify_missed_note_envelope_inner(
         .check_actor_member(callee_member)
         .map_err(|e| Error::ActorNotEnrolled(crate::store::actor_gate_message(e)))?;
     Ok(note)
+}
+
+/// A missed call, with or without a voice note
+/// (`CONTENT_MISSED_CALL_NOTE`).
+pub struct NoteKind;
+
+impl ContentKind for NoteKind {
+    fn rules(&self) -> &'static Rules {
+        &Rules {
+            content_type: CONTENT_MISSED_CALL_NOTE,
+            name: "missed-call note",
+            title: "Missed-call note",
+            author: "caller",
+            table: "missed_notes",
+            house_only: false,
+            guests_may_submit: false,
+            guests_may_read: false,
+            relayed: false,
+            members_read_all: true,
+        }
+    }
+
+    fn check_record(
+        &self,
+        store: &Store,
+        envelope: &Envelope,
+        now: u64,
+    ) -> std::result::Result<Vec<u8>, Rejection> {
+        let record = verify_missed_note_envelope(store, envelope, now).map_err(Rejection::record)?;
+        Ok(record.caller_member_pubkey)
+    }
+
+    fn project(&self, store: &Store) -> crate::store::Result<usize> {
+        store.missed_notes_project_pending()
+    }
 }
 
 #[cfg(test)]

@@ -26,7 +26,7 @@ use ed25519_dalek::{Signature, Signer, SigningKey, Verifier, VerifyingKey};
 use prost::Message as _;
 use sha2::{Digest, Sha256};
 
-use crate::content::{ContentKind, Refusal, Rules};
+use crate::content::{ContentKind, Refusal, Rejection, Rules};
 use crate::keystore::{self, MemberKeystore};
 use crate::proto::{Envelope, EnvelopeHeader, GameChat, GameRecord};
 use crate::store::{Store, PUBKEY_SIZE};
@@ -516,6 +516,8 @@ impl ContentKind for RecordKind {
         &Rules {
             content_type: CONTENT_GAME_RECORD,
             name: "game record",
+            title: "Game record",
+            author: "actor",
             table: "game_records",
             house_only: false,
             guests_may_submit: false,
@@ -525,28 +527,20 @@ impl ContentKind for RecordKind {
         }
     }
 
-    fn check_submitted(
+    fn check_record(
         &self,
         store: &Store,
         envelope: &Envelope,
-        requester: &[u8; PUBKEY_SIZE],
         now: u64,
-    ) -> std::result::Result<(), Refusal> {
-        let record = verify_game_record_envelope(store, envelope, now)
-            .map_err(|e| Refusal::new(403, format!("Game record rejected: {e}")))?;
-        if record.actor_member_pubkey != requester.as_slice() {
-            return Err(Refusal::new(403, "Game record actor must be the requesting member"));
-        }
-        check_chain(store, &record)
+    ) -> std::result::Result<Vec<u8>, Rejection> {
+        let record = verify_game_record_envelope(store, envelope, now).map_err(Rejection::record)?;
+        Ok(record.actor_member_pubkey)
     }
 
-    fn check_passed_on(
-        &self,
-        store: &Store,
-        envelope: &Envelope,
-        now: u64,
-    ) -> std::result::Result<(), String> {
-        verify_game_record_envelope(store, envelope, now).map(|_| ()).map_err(|e| e.to_string())
+    fn check_follows(&self, store: &Store, envelope: &Envelope) -> std::result::Result<(), Refusal> {
+        let record = GameRecord::decode(envelope.payload_ciphertext.as_slice())
+            .map_err(|e| Refusal::new(403, format!("Game record rejected: {e}")))?;
+        check_chain(store, &record)
     }
 
     fn project(&self, store: &Store) -> crate::store::Result<usize> {
@@ -569,6 +563,8 @@ impl ContentKind for ChatKind {
         &Rules {
             content_type: CONTENT_GAME_CHAT,
             name: "game chat",
+            title: "Game chat",
+            author: "actor",
             table: "game_chats",
             house_only: false,
             guests_may_submit: false,
@@ -578,28 +574,14 @@ impl ContentKind for ChatKind {
         }
     }
 
-    fn check_submitted(
-        &self,
-        store: &Store,
-        envelope: &Envelope,
-        requester: &[u8; PUBKEY_SIZE],
-        now: u64,
-    ) -> std::result::Result<(), Refusal> {
-        let chat = verify_game_chat_envelope(store, envelope, now)
-            .map_err(|e| Refusal::new(403, format!("Game chat rejected: {e}")))?;
-        if chat.actor_member_pubkey != requester.as_slice() {
-            return Err(Refusal::new(403, "Game chat actor must be the requesting member"));
-        }
-        Ok(())
-    }
-
-    fn check_passed_on(
+    fn check_record(
         &self,
         store: &Store,
         envelope: &Envelope,
         now: u64,
-    ) -> std::result::Result<(), String> {
-        verify_game_chat_envelope(store, envelope, now).map(|_| ()).map_err(|e| e.to_string())
+    ) -> std::result::Result<Vec<u8>, Rejection> {
+        let record = verify_game_chat_envelope(store, envelope, now).map_err(Rejection::record)?;
+        Ok(record.actor_member_pubkey)
     }
 
     fn project(&self, store: &Store) -> crate::store::Result<usize> {
