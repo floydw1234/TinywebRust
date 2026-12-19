@@ -19,7 +19,7 @@ use ed25519_dalek::{Signature, Signer, SigningKey, Verifier, VerifyingKey};
 use prost::Message as _;
 use sha2::{Digest, Sha256};
 
-use crate::content::{ContentKind, ReadTable, Rejection, Rules, Sound};
+use crate::content::{ContentKind, Here, ReadTable, Refusal, Rejection, Rules, Sound};
 use crate::keystore::{self, MemberKeystore};
 use crate::proto::{Envelope, EnvelopeHeader, WatchLibraryItem, WatchProgress};
 use crate::store::{Store, PUBKEY_SIZE};
@@ -320,6 +320,50 @@ impl ContentKind for ProgressKind {
     ) -> std::result::Result<Sound, Rejection> {
         let record = verify_watch_progress_envelope(store, envelope, now).map_err(Rejection::record)?;
         Ok(Sound::by(record.actor_member_pubkey))
+    }
+}
+
+/// A film or episode on the family's shelf
+/// (`CONTENT_WATCH_LIBRARY_ITEM`).
+pub struct ItemKind;
+
+impl ContentKind for ItemKind {
+    fn rules(&self) -> &'static Rules {
+        &Rules {
+            content_type: CONTENT_WATCH_LIBRARY_ITEM,
+            name: "watch item",
+            title: "Watch item",
+            author: "Watch item actor",
+            table: Some(ReadTable {
+                name: "watch_items",
+                project: Store::watch_items_project_pending,
+            }),
+            house_only: false,
+            guests_may_submit: false,
+            guests_may_read: false,
+            relayed: false,
+            members_read_all: true,
+        }
+    }
+
+    fn check_record(
+        &self,
+        store: &Store,
+        envelope: &Envelope,
+        now: u64,
+    ) -> std::result::Result<Sound, Rejection> {
+        let record = verify_watch_item_envelope(store, envelope, now).map_err(Rejection::record)?;
+        Ok(Sound::by(record.actor_member_pubkey))
+    }
+
+    /// The film must be uploaded before it goes on the shelf.
+    fn check_follows(&self, here: &Here, envelope: &Envelope) -> std::result::Result<(), Refusal> {
+        let item = WatchLibraryItem::decode(envelope.payload_ciphertext.as_slice())
+            .map_err(|e| Refusal::new(403, format!("Watch item rejected: {e}")))?;
+        if item.deleted || crate::blobs::blob_has_bytes(here.blob_dir, &item.media_blob_id) {
+            return Ok(());
+        }
+        Err(Refusal::new(400, "Media blob is not held by this node"))
     }
 }
 
