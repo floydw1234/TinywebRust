@@ -28,6 +28,7 @@ use ed25519_dalek::{Signature, Signer, SigningKey, Verifier, VerifyingKey};
 use prost::Message as _;
 use sha2::{Digest, Sha256};
 
+use crate::policy::family::{self, Person, Remote};
 use crate::keystore::{self, MemberKeystore};
 use crate::proto::{CouchChat, CouchSeat, Envelope, EnvelopeHeader, TvState};
 use crate::store::{Store, TvStateRecord, PUBKEY_SIZE};
@@ -71,6 +72,8 @@ pub enum Error {
     BadSignature,
     ActorNotEnrolled(String),
     NotAuthorized(String),
+    /// A permission rule said no.
+    Refused(crate::policy::Refusal),
     StaleVersion(String),
 }
 impl fmt::Display for Error {
@@ -82,10 +85,17 @@ impl fmt::Display for Error {
             Error::BadSignature => write!(f, "signature does not verify"),
             Error::ActorNotEnrolled(m) => write!(f, "acting device not enrolled/trusted: {m}"),
             Error::NotAuthorized(m) => write!(f, "actor not authorized: {m}"),
+            Error::Refused(r) => write!(f, "{}", r.message),
             Error::StaleVersion(m) => write!(f, "stale tv version: {m}"),
         }
     }
 }
+impl From<crate::policy::Refusal> for Error {
+    fn from(r: crate::policy::Refusal) -> Self {
+        Error::Refused(r)
+    }
+}
+
 impl std::error::Error for Error {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self { Error::Keystore(e) => Some(e), Error::Store(e) => Some(e), _ => None }
@@ -309,31 +319,24 @@ fn verify_tv_state_inner(store: &Store, envelope: &Envelope, now: u64) -> Result
         if state.updated_at == current.updated_at && state.encode_to_vec() != current.payload { return Err(Error::StaleVersion(format!("tv state already has a different version at {}", state.updated_at))); }
     }
     let tv_on = current.as_ref().map(|c| c.status != "off" && !c.item_id.is_empty()).unwrap_or(false);
-    // Parent: the same determination the node uses for
-    // parent-only household config (Store::is_household_parent:
-    // a recorded parent of any household member, or the
-    // founding first-registered member).
-    let is_parent = store.is_household_parent(actor_member)?;
-    if tv_on {
-        let current = current.as_ref().unwrap();
-        let is_holder = current.remote_member_pubkey == state.actor_member_pubkey && current.remote_device_pubkey == state.actor_device_pubkey;
-        if !is_holder && !is_parent {
-            return Err(Error::NotAuthorized("only the remote holder or a parent may control the TV while it is on".into()));
+    let passes_remote = state.remote_member_pubkey != state.actor_member_pubkey;
+    let actor = Person::load(store, actor_member)?;
+    match &current {
+        Some(current) if tv_on => {
+            let mine = current.remote_member_pubkey == state.actor_member_pubkey
+                && current.remote_device_pubkey == state.actor_device_pubkey;
+            let remote = if mine { Remote::Mine } else { Remote::Theirs };
+            family::control_tv(&actor, remote)?;
+            if passes_remote {
+                family::hand_over_remote(&actor, remote)?;
+            }
         }
-        // A pass (remote_* naming a different member) is
-        // allowed only from the holder or a parent — already
-        // enforced above; keep the explicit check so the rule
-        // reads in one place.
-        if state.remote_member_pubkey != state.actor_member_pubkey && !is_holder && !is_parent {
-            return Err(Error::NotAuthorized("only the remote holder or a parent may pass the remote".into()));
-        }
-    } else {
-        // TV off (or none): any enrolled member may turn it
-        // on and becomes the holder. Naming a different
-        // member as remote holder is a pass, allowed only
-        // from a parent (there is no current holder).
-        if state.status != "off" && state.remote_member_pubkey != state.actor_member_pubkey && !is_parent {
-            return Err(Error::NotAuthorized("only a parent may turn the TV on for another member".into()));
+        // TV off (or none): whoever turns it on becomes the holder,
+        // unless they name someone else.
+        _ => {
+            if state.status != "off" && passes_remote {
+                family::hand_over_remote(&actor, Remote::TvOff)?;
+            }
         }
     }
     // The named remote holder must be a real, enrolled pair
@@ -378,19 +381,11 @@ fn check_fledgling_tv_state(
     state: &TvState,
     current: &Option<TvStateRecord>,
 ) -> Result<()> {
-    if !store.member_is_fledgling(actor_member)? {
-        return Ok(());
-    }
-    let remote_member = <[u8; PUBKEY_SIZE]>::try_from(state.remote_member_pubkey.as_slice()).ok();
-    if remote_member == Some(*actor_member) {
-        return Err(Error::NotAuthorized(
-            "fledgling members may not hold the TV remote".into(),
-        ));
-    }
-    if tv_state_would_change_playback(state, current) {
-        return Err(Error::NotAuthorized(
-            "fledgling members may not change TV playback".into(),
-        ));
+    // A fledgling's phone may still report a state that changes nothing.
+    let actor = Person::load(store, actor_member)?;
+    let takes_remote = state.remote_member_pubkey == actor_member.as_slice();
+    if takes_remote || tv_state_would_change_playback(state, current) {
+        family::use_remote(&actor)?;
     }
     Ok(())
 }
@@ -526,7 +521,7 @@ mod tests {
 
         // Control rejected from non-holder non-parent while on.
         let e_carol = build_tv_state_envelope(&carol, "phone", &tv(7, "paused", 5, 1, Some(&carol), 1_700_000_200)).unwrap();
-        assert!(matches!(verify_tv_state_envelope(&store, &e_carol, now), Err(Error::NotAuthorized(_))));
+        assert!(matches!(verify_tv_state_envelope(&store, &e_carol, now), Err(Error::Refused(_))));
 
         // Holder pause/seek accepted.
         let e2 = build_tv_state_envelope(&bob, "phone", &tv(7, "paused", 42, 1, Some(&bob), 1_700_000_200)).unwrap();
@@ -545,7 +540,7 @@ mod tests {
         verify_tv_state_envelope(&store, &e4, now).unwrap();
         save(&store, &e4);
         let e_bob = build_tv_state_envelope(&bob, "phone", &tv(7, "paused", 9, 1, Some(&bob), 1_700_000_500)).unwrap();
-        assert!(matches!(verify_tv_state_envelope(&store, &e_bob, now), Err(Error::NotAuthorized(_))));
+        assert!(matches!(verify_tv_state_envelope(&store, &e_bob, now), Err(Error::Refused(_))));
 
         // Parent takeover: parent takes remote and pauses.
         let e5 = build_tv_state_envelope(&parent, "phone", &tv(7, "paused", 50, 1, Some(&parent), 1_700_000_500)).unwrap();
@@ -664,7 +659,7 @@ mod tests {
         )
         .unwrap();
         let err = verify_tv_state_envelope(&store, &turn_on, now).unwrap_err();
-        assert!(matches!(err, Error::NotAuthorized(_)), "got {err}");
+        assert!(matches!(err, Error::Refused(_)), "got {err}");
 
         let seat_at = 1_700_000_150u64;
         let seat_env = build_couch_seat_envelope(&guest, "phone", &seat(1, true, seat_at)).unwrap();

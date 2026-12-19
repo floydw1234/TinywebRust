@@ -238,7 +238,8 @@ fn verify_item_inner(store: &Store, envelope: &Envelope, now: u64) -> Result<Wat
         .check_actor(actor_member, actor_device, now)
         .map_err(|e| Error::ActorNotEnrolled(crate::store::actor_gate_message(e)))?;
     // Only the adder may issue versions of their item.
-    if actor_member != added_by { return Err(Error::NotAuthorized("watch item actor is not its adder".into())); }
+    crate::policy::family::edit_watch_item(actor_member, added_by)
+        .map_err(|refusal| Error::NotAuthorized(refusal.message.into()))?;
     store.watch_items_project_pending()?;
     store.blobs_project_pending()?;
     if let Some(current) = store.watch_item_get(&item.item_id)? {

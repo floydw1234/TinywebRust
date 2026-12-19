@@ -15,7 +15,7 @@ pub mod family;
 pub mod neighborhood;
 
 use crate::membership::MemberKey;
-use crate::store::{DatasetKind, Result, Store};
+use crate::store::{DatasetKind, HouseholdMemberRole, Result, Store};
 
 /// Why not, in words a person can read. `code` is stable, for the
 /// phone to act on (refresh its flags, explain in place).
@@ -39,15 +39,30 @@ pub fn allowed(verdict: Verdict) -> bool {
     verdict.is_ok()
 }
 
+/// The actions families and neighborhoods both have, each with its
+/// own rule.
 impl Store {
-    /// May `key` post an announcement here? The one action families
-    /// and neighborhoods both have, each with its own rule.
     pub fn may_post_announcement(&self, key: &MemberKey) -> Result<Verdict> {
+        self.by_kind(key, family::post_announcement, neighborhood::post_announcement)
+    }
+
+    pub fn may_decide_box_pairing(&self, key: &MemberKey) -> Result<Verdict> {
+        self.by_kind(key, family::decide_box_pairing, neighborhood::decide_box_pairing)
+    }
+
+    pub fn may_approve_newcomer(&self, key: &MemberKey) -> Result<Verdict> {
+        self.by_kind(key, family::approve_newcomer, neighborhood::approve_newcomer)
+    }
+
+    fn by_kind(
+        &self,
+        key: &MemberKey,
+        family_rule: fn(&family::Person) -> Verdict,
+        neighborhood_rule: fn(Option<HouseholdMemberRole>) -> Verdict,
+    ) -> Result<Verdict> {
         Ok(match self.dataset_kind() {
-            DatasetKind::Home => family::post_announcement(&family::Person::load(self, key)?),
-            DatasetKind::Neighborhood => {
-                neighborhood::post_announcement(self.membership().role(key)?)
-            }
+            DatasetKind::Home => family_rule(&family::Person::load(self, key)?),
+            DatasetKind::Neighborhood => neighborhood_rule(self.membership().role(key)?),
         })
     }
 }
