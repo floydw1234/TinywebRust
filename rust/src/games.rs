@@ -26,7 +26,7 @@ use ed25519_dalek::{Signature, Signer, SigningKey, Verifier, VerifyingKey};
 use prost::Message as _;
 use sha2::{Digest, Sha256};
 
-use crate::content::{ContentKind, ReadTable, Refusal, Rejection, Rules, Sound};
+use crate::content::{ContentKind, Here, ReadTable, Refusal, Rejection, Rules, Sound};
 use crate::keystore::{self, MemberKeystore};
 use crate::proto::{Envelope, EnvelopeHeader, GameChat, GameRecord};
 use crate::store::{Store, PUBKEY_SIZE};
@@ -540,10 +540,10 @@ impl ContentKind for RecordKind {
         Ok(Sound::by(record.actor_member_pubkey))
     }
 
-    fn check_follows(&self, store: &Store, envelope: &Envelope) -> std::result::Result<(), Refusal> {
+    fn check_follows(&self, here: &Here, envelope: &Envelope) -> std::result::Result<(), Refusal> {
         let record = GameRecord::decode(envelope.payload_ciphertext.as_slice())
             .map_err(|e| Refusal::new(403, format!("Game record rejected: {e}")))?;
-        check_chain(store, &record)
+        check_chain(here.store, &record)
     }
 
     fn record_id(&self, envelope: &Envelope) -> String {

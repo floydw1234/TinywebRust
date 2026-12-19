@@ -1083,23 +1083,6 @@ impl IngestPipeline {
                 .map_err(|e| Error::Validation(format!("group key share rejected: {e}")))?;
         }
 
-        // 2f. Blob announcements get the same content-level
-        // verification: record signature, acting device
-        // enrolled/trusted, sender/parent authorization, and
-        // the per-blob version rule. (The blob bytes never
-        // travel by gossip; only this announcement does.)
-        if header.content_type == crate::blobs::CONTENT_BLOB_ANNOUNCEMENT {
-            let store = crate::store::lock_store(&self.store);
-            crate::blobs::verify_blob_envelope(&store, envelope, now_epoch())
-                .map_err(|e| Error::Validation(format!("blob announcement rejected: {e}")))?;
-        }
-
-        if header.content_type == crate::watch::CONTENT_WATCH_LIBRARY_ITEM {
-            let store = crate::store::lock_store(&self.store);
-            crate::watch::verify_watch_item_envelope(&store, envelope, now_epoch())
-                .map_err(|e| Error::Validation(format!("watch item rejected: {e}")))?;
-        }
-
         if let Some(kind) = crate::content::kind(header.content_type) {
             let store = crate::store::lock_store(&self.store);
             kind.check_record(&store, envelope, now_epoch())

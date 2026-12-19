@@ -30,7 +30,7 @@ use ed25519_dalek::{Signature, Signer, SigningKey, Verifier, VerifyingKey};
 use prost::Message as _;
 use sha2::{Digest, Sha256};
 
-use crate::content::{ContentKind, Keep, ReadTable, Rejection, Rules, Sound};
+use crate::content::{ContentKind, Keep, ReadTable, Rejection, Rules, Sound, Then};
 use crate::keystore::{self, MemberKeystore};
 use crate::proto::{CallSignal, Envelope, EnvelopeHeader};
 use crate::store::{Store, PUBKEY_SIZE};
@@ -397,8 +397,8 @@ impl ContentKind for CallSignalKind {
         let signal = verify_call_signal_envelope(store, envelope, now).map_err(Rejection::record)?;
         let keep = Keep::Until(signal.created_at.saturating_add(CALL_SIGNAL_RETENTION_SECONDS));
         let callee = *key_arg(&signal.to_member_pubkey, "to_member_pubkey").map_err(Rejection::record)?;
-        let wake = (signal.kind == "invite").then_some(callee);
-        Ok(Sound::by(signal.from_member_pubkey).keeping(keep).waking(wake))
+        let then = (signal.kind == "invite").then_some(Then::Wake(callee));
+        Ok(Sound::by(signal.from_member_pubkey).keeping(keep).then(then))
     }
 }
 

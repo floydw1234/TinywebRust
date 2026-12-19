@@ -11,6 +11,7 @@
 //! and `store.rs`, and in exactly one of the two places.
 
 use std::fmt;
+use std::path::Path;
 
 use crate::policy;
 use crate::proto::Envelope;
@@ -18,9 +19,12 @@ use crate::store::{Store, PUBKEY_SIZE};
 
 /// Every content type that has moved.
 static KINDS: &[&dyn ContentKind] = &[
+    &crate::sessions::MetadataKind,
     &crate::events::EventKind,
     &crate::reactions::ReactionKind,
     &crate::locations::LocationKind,
+    &crate::blobs::BlobKind,
+    &crate::watch::ItemKind,
     &crate::watch::ProgressKind,
     &crate::tv::StateKind,
     &crate::tv::SeatKind,
@@ -92,6 +96,13 @@ pub struct ReadTable {
     pub project: fn(&Store) -> crate::store::Result<usize>,
 }
 
+/// The box a member submits a record to.
+pub struct Here<'a> {
+    pub store: &'a Store,
+    /// Where uploaded files are kept.
+    pub blob_dir: &'a Path,
+}
+
 /// A record that stands up, and what follows from it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Sound {
@@ -99,23 +110,31 @@ pub struct Sound {
     pub owner: Vec<u8>,
     /// How long this box keeps it, when a member submits it here.
     pub keep: Keep,
-    /// The member whose phones to wake, when a member submits it here.
-    pub wake: Option<[u8; PUBKEY_SIZE]>,
+    /// What to do once it is stored, when a member submits it here.
+    pub then: Option<Then>,
 }
 
 impl Sound {
-    /// A record by `owner`, kept for the usual time, waking nobody.
+    /// A record by `owner`, kept for the usual time, with nothing more to do.
     pub fn by(owner: impl Into<Vec<u8>>) -> Self {
-        Sound { owner: owner.into(), keep: Keep::Usual, wake: None }
+        Sound { owner: owner.into(), keep: Keep::Usual, then: None }
     }
 
     pub fn keeping(self, keep: Keep) -> Self {
         Sound { keep, ..self }
     }
 
-    pub fn waking(self, member: Option<[u8; PUBKEY_SIZE]>) -> Self {
-        Sound { wake: member, ..self }
+    pub fn then(self, then: Option<Then>) -> Self {
+        Sound { then, ..self }
     }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Then {
+    /// Wake this member's phones.
+    Wake([u8; PUBKEY_SIZE]),
+    /// Delete the files of blobs that are gone.
+    FreeFiles,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -221,8 +240,8 @@ pub trait ContentKind: Sync {
     }
 
     /// Whether a sound record a member submits may follow what this box
-    /// already holds. Most types have no order to keep.
-    fn check_follows(&self, _store: &Store, _envelope: &Envelope) -> Result<(), Refusal> {
+    /// already holds. Most types have nothing to follow.
+    fn check_follows(&self, _here: &Here, _envelope: &Envelope) -> Result<(), Refusal> {
         Ok(())
     }
 
@@ -230,21 +249,21 @@ pub trait ContentKind: Sync {
     /// next in order.
     fn check_submitted(
         &self,
-        store: &Store,
+        here: &Here,
         envelope: &Envelope,
         requester: &[u8; PUBKEY_SIZE],
         now: u64,
     ) -> Result<Sound, Refusal> {
-        self.may_submit(store, requester)??;
+        self.may_submit(here.store, requester)??;
         let Rules { title, author, .. } = self.rules();
-        let sound = self.check_record_from(store, envelope, requester, now).map_err(|e| match e {
+        let sound = self.check_record_from(here.store, envelope, requester, now).map_err(|e| match e {
             Rejection::Record(reason) => Refusal::new(403, format!("{title} rejected: {reason}")),
             Rejection::Rule(refusal) => refusal.into(),
         })?;
         if sound.owner != requester {
             return Err(Refusal::new(403, format!("{author} must be the requesting member")));
         }
-        self.check_follows(store, envelope)?;
+        self.check_follows(here, envelope)?;
         Ok(sound)
     }
 

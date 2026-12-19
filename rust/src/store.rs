@@ -2891,14 +2891,7 @@ impl Store {
     /// is the set of currently held versions (projection) rather
     /// than every envelope row in `gossip_envelopes`.
     pub fn gossip_store_uses_projection_for_sync(content_type: u32) -> bool {
-        if let Some(kind) = crate::content::kind(content_type) {
-            return kind.rules().table.is_some();
-        }
-        matches!(
-            content_type,
-            crate::blobs::CONTENT_BLOB_ANNOUNCEMENT
-                | crate::watch::CONTENT_WATCH_LIBRARY_ITEM
-        )
+        crate::content::kind(content_type).is_some_and(|k| k.rules().table.is_some())
     }
 
     /// Seen digests (serialized-envelope SHA-256) for every
@@ -2914,8 +2907,6 @@ impl Store {
                 eprintln!("sync projection {name} failed: {e:?}");
             }
         };
-        run("blobs", self.blobs_project_pending());
-        run("watch_items", self.watch_items_project_pending());
         for table in crate::content::read_tables() {
             run(table.name, (table.project)(self));
         }
@@ -2924,14 +2915,9 @@ impl Store {
                 "{projection_failures} projection passes failed; sync fingerprint unavailable"
             )));
         }
-        let tables = [
-            "blobs",
-            "watch_items",
-        ];
         let mut out = std::collections::BTreeSet::new();
-        let moved = crate::content::read_tables().map(|t| t.name);
-        for table in tables.into_iter().chain(moved) {
-            for digest in self.envelope_digests_from_table(table)? {
+        for table in crate::content::read_tables() {
+            for digest in self.envelope_digests_from_table(table.name)? {
                 out.insert(digest);
             }
         }
@@ -2987,12 +2973,6 @@ impl Store {
             return Ok(true);
         }
         match content_type {
-            crate::blobs::CONTENT_BLOB_ANNOUNCEMENT => {
-                self.blobs_project_pending()?;
-            }
-            crate::watch::CONTENT_WATCH_LIBRARY_ITEM => {
-                self.watch_items_project_pending()?;
-            }
             crate::scanner::CONTENT_MONITORING_FLAG => {
                 self.monitoring_flags_project_pending()?;
             }

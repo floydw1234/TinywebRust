@@ -34,10 +34,11 @@ use prost::Message as _;
 use serde_json::json;
 use sha2::{Digest, Sha256};
 
+use crate::content::{Here, Then};
 use crate::gossip::GossipService;
 use crate::membership::{FamilyMembership, Membership};
 use crate::proto::{
-    BlobAnnouncement, CalendarEvent, ClientRequest, ConversationList, DeviceCertificate,
+    CalendarEvent, ClientRequest, ConversationList, DeviceCertificate,
     Envelope, GroupKeyShare, Message, MessageList,
 };
 use crate::store::{
@@ -405,12 +406,7 @@ fn guest_shared_submit_content_type(content_type: u32) -> bool {
     if let Some(kind) = crate::content::kind(content_type) {
         return kind.rules().guests_may_submit;
     }
-    matches!(
-        content_type,
-        crate::sessions::CONTENT_GROUP_KEY_SHARE
-            | crate::sessions::CONTENT_CONVERSATION_METADATA
-            | crate::blobs::CONTENT_BLOB_ANNOUNCEMENT
-    )
+    content_type == crate::sessions::CONTENT_GROUP_KEY_SHARE
 }
 
 /// Content types that exist only in a family's own dataset: a
@@ -4022,11 +4018,7 @@ pub fn relay_allows_content_type(content_type: u32) -> bool {
     if let Some(kind) = crate::content::kind(content_type) {
         return kind.rules().relayed;
     }
-    matches!(
-        content_type,
-        crate::sessions::CONTENT_GROUP_KEY_SHARE
-            | crate::blobs::CONTENT_BLOB_ANNOUNCEMENT
-    )
+    content_type == crate::sessions::CONTENT_GROUP_KEY_SHARE
 }
 
 /// Whether the relay serves this route at all (relay gate).
@@ -8082,21 +8074,6 @@ fn content_project_or_fail(
 ///   trusted). The share is also written to the share audit
 ///   table, as `sessions::start_session` does for node-local
 ///   senders.
-/// - 35 (`CONTENT_CONVERSATION_METADATA`): the recipients-and-
-///   times visibility record for a non-member parent. The
-///   envelope sender must be the requester (the envelope is
-///   signed by the sender's member key), the requester must be
-///   a member of the envelope's group, and every recipient
-///   must be a registered user. (The payload is encrypted to
-///   the parent; the node checks headers only.)
-/// - 165 (`CONTENT_BLOB_ANNOUNCEMENT`): a blob announcement
-///   version, verified in full by
-///   [`crate::blobs::verify_blob_envelope`]; the requester
-///   must be the record's acting member. The stored envelope
-///   is folded into the blobs projection before replying,
-///   and a tombstone sweeps the blob's bytes. (Signed but
-///   not encrypted, like events/reactions/locations; the
-///   blob bytes themselves move via `PUT /blobs/:id`.)
 /// - Types that have moved to [`crate::content`] state their
 ///   rules there.
 /// Anything else is refused and logged — the typed endpoints
@@ -8181,8 +8158,6 @@ fn handle_content_submit(state: &ApiState, request: &Request) -> Response {
     // Per-type authorization and content verification, under
     // one store lock; storage happens below on success.
     let mut sound: Option<crate::content::Sound> = None;
-    let mut blob_submit: Option<BlobAnnouncement> = None;
-    let mut watch_item_submit: Option<crate::proto::WatchLibraryItem> = None;
     let share_audit: Option<(GroupKeyShare, [u8; PUBKEY_SIZE], [u8; PUBKEY_SIZE], [u8; PUBKEY_SIZE], [u8; PUBKEY_SIZE])> = {
         let store = crate::store::lock_store(&state.store);
         match content_type {
@@ -8384,121 +8359,6 @@ fn handle_content_submit(state: &ApiState, request: &Request) -> Response {
                     Some((share, sm, sd, rm, rd))
                 }
             }
-            crate::sessions::CONTENT_CONVERSATION_METADATA => {
-                if header.sender_pubkey != requester.as_slice() {
-                    content_reject(
-                        "submit metadata",
-                        "envelope sender is not the requester",
-                    );
-                    return Response::json_error(
-                        403,
-                        "Metadata sender must be the requesting member",
-                    );
-                }
-                // The metadata payload itself is encrypted to
-                // the parent's member key, so the node cannot
-                // (and must not) inspect it; the checks here are
-                // the header-level ones: signed by the requester
-                // (gossip validation above), requester is a
-                // group member, recipients are registered users.
-                let members = match store.conversation_members(&header.group_id) {
-                    Ok(m) => m,
-                    Err(_) => return Response::json_error(500, "Store error"),
-                };
-                if !members.contains(&requester) {
-                    content_reject(
-                        "submit metadata",
-                        &format!(
-                            "requester {} is not a member of group {}",
-                            hex_encode(&requester),
-                            hex_encode(&header.group_id)
-                        ),
-                    );
-                    return Response::json_error(403, "Sender is not a group member");
-                }
-                for recipient in &header.recipients_pubkey {
-                    let Ok(recipient_key) =
-                        <[u8; PUBKEY_SIZE]>::try_from(recipient.as_slice())
-                    else {
-                        return Response::json_error(403, "Recipient not registered");
-                    };
-                    match store.membership().is_member(&recipient_key) {
-                        Ok(true) => {}
-                        Ok(false) => {
-                            content_reject(
-                                "submit metadata",
-                                &format!(
-                                    "recipient {} is not registered",
-                                    hex_encode(&recipient_key)
-                                ),
-                            );
-                            return Response::json_error(403, "Recipient not registered");
-                        }
-                        Err(e) => {
-                            content_reject(
-                                "submit metadata",
-                                &format!("store error reading recipient: {e}"),
-                            );
-                            return Response::json_error(500, "Store error");
-                        }
-                    }
-                }
-                None
-            }
-            crate::blobs::CONTENT_BLOB_ANNOUNCEMENT => {
-                let blob =
-                    match crate::blobs::verify_blob_envelope(&store, &envelope, now) {
-                        Ok(b) => b,
-                        Err(e) => {
-                            content_reject("submit blob", &format!("blob rejected: {e}"));
-                            return Response::json_error(
-                                403,
-                                &format!("Blob announcement rejected: {e}"),
-                            );
-                        }
-                    };
-                if blob.actor_member_pubkey != requester.as_slice() {
-                    content_reject(
-                        "submit blob",
-                        &format!(
-                            "blob actor member {} is not the requester {}",
-                            hex_encode(&blob.actor_member_pubkey),
-                            hex_encode(&requester)
-                        ),
-                    );
-                    return Response::json_error(
-                        403,
-                        "Blob actor must be the requesting member",
-                    );
-                }
-                blob_submit = Some(blob);
-                None
-            }
-            crate::watch::CONTENT_WATCH_LIBRARY_ITEM => {
-                let item = match crate::watch::verify_watch_item_envelope(&store, &envelope, now) {
-                    Ok(i) => i,
-                    Err(e) => {
-                        content_reject("submit watch item", &format!("watch item rejected: {e}"));
-                        return Response::json_error(403, &format!("Watch item rejected: {e}"));
-                    }
-                };
-                if item.actor_member_pubkey != requester.as_slice() {
-                    content_reject("submit watch item", "item actor is not the requester");
-                    return Response::json_error(403, "Watch item actor must be the requesting member");
-                }
-                // Byte-level hold check (announcement check is in
-                // verify): creation refuses media not yet uploaded.
-                if !item.deleted {
-                    let mut mid = [0u8; 32];
-                    mid.copy_from_slice(&item.media_blob_id);
-                    if !crate::blobs::blob_has_bytes(&state.blob_dir, &mid) {
-                        content_reject("submit watch item", &format!("media blob {} bytes not held", hex_encode(&mid)));
-                        return Response::json_error(400, "Media blob is not held by this node");
-                    }
-                }
-                watch_item_submit = Some(item);
-                None
-            }
             other => {
                 let Some(kind) = kind else {
                     content_reject(
@@ -8510,7 +8370,8 @@ fn handle_content_submit(state: &ApiState, request: &Request) -> Response {
                         &format!("Content type {other} is not accepted here"),
                     );
                 };
-                match kind.check_submitted(&store, &envelope, &requester, now) {
+                let here = Here { store: &store, blob_dir: &state.blob_dir };
+                match kind.check_submitted(&here, &envelope, &requester, now) {
                     Ok(record) => sound = Some(record),
                     Err(refusal) => {
                         content_reject(&format!("submit {}", kind.rules().name), &refusal.message);
@@ -8554,38 +8415,33 @@ fn handle_content_submit(state: &ApiState, request: &Request) -> Response {
                 return Response::json_error(500, "Store error");
             }
         }
-        macro_rules! project_if {
-            ($cond:expr, $label:expr, $call:expr) => {
-                if $cond {
-                    if let Err(r) = content_project_or_fail($label, $call) {
-                        return r;
-                    }
-                }
-            };
-        }
         if let Some(table) = kind.and_then(|k| k.rules().table) {
             if let Err(r) = content_project_or_fail(table.name, (table.project)(&store)) {
                 return r;
             }
         }
-        project_if!(blob_submit.is_some(), "blobs", store.blobs_project_pending());
-        project_if!(watch_item_submit.is_some(), "watch_items", store.watch_items_project_pending());
     }
-    // Wake the phones an accepted record asks for (a call invite).
-    // Fire-and-forget on a spawned thread, never on this request
-    // path: a wake failure never changes this response.
-    if let (Some(member), Some(service)) = (sound.and_then(|s| s.wake), &state.wake_service) {
-        crate::push::WakeService::spawn_wake_member(service.clone(), state.store.clone(), member);
-    }
-    // A blob tombstone reclaims the out-of-band bytes at once
-    // (the sweep is idempotent and also runs lazily on blob
-    // reads/writes, so a tombstone that arrived by gossip is
-    // swept on the next blob request too).
-    if blob_submit.as_ref().map(|b| b.deleted).unwrap_or(false) {
-        let store = crate::store::lock_store(&state.store);
-        if let Err(e) = crate::blobs::sweep_tombstoned_blobs(&store, &state.blob_dir) {
-            eprintln!("api blobs: tombstone sweep failed: {e}");
+    match sound.and_then(|s| s.then) {
+        // Fire-and-forget on a spawned thread, never on this request
+        // path: a wake failure never changes this response.
+        Some(Then::Wake(member)) => {
+            if let Some(service) = &state.wake_service {
+                crate::push::WakeService::spawn_wake_member(
+                    service.clone(),
+                    state.store.clone(),
+                    member,
+                );
+            }
         }
+        // The sweep is idempotent and also runs on blob reads and
+        // writes, so a failure here is only logged.
+        Some(Then::FreeFiles) => {
+            let store = crate::store::lock_store(&state.store);
+            if let Err(e) = crate::blobs::sweep_tombstoned_blobs(&store, &state.blob_dir) {
+                eprintln!("api blobs: tombstone sweep failed: {e}");
+            }
+        }
+        None => {}
     }
     // Rebroadcast to peer nodes, as the message path does; the
     // outcome is identical from the client's view.
@@ -15693,14 +15549,7 @@ fn handle_list_locations(state: &ApiState, request: &Request) -> Response {
 /// with no per-recipient keywraps, readable by every
 /// enrolled member (see handle_content_recent).
 fn is_broadcast_content_type(content_type: u32) -> bool {
-    if let Some(kind) = crate::content::kind(content_type) {
-        return kind.rules().members_read_all;
-    }
-    matches!(
-        content_type,
-        crate::blobs::CONTENT_BLOB_ANNOUNCEMENT
-            | crate::watch::CONTENT_WATCH_LIBRARY_ITEM
-    )
+    crate::content::kind(content_type).is_some_and(|k| k.rules().members_read_all)
 }
 
 fn handle_content_recent(state: &ApiState, request: &Request) -> Response {
@@ -15962,7 +15811,7 @@ mod tests {
     mod content_kinds;
 
     use super::*;
-    use crate::proto::{MemberLocation, MessageReaction};
+    use crate::proto::{BlobAnnouncement, MemberLocation, MessageReaction};
     use ed25519_dalek::{Signer, SigningKey};
     use std::net::TcpStream;
 
