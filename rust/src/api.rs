@@ -415,6 +415,17 @@ fn guest_shared_submit_content_type(content_type: u32) -> bool {
     )
 }
 
+/// Content types that exist only in a family's own dataset: a
+/// neighborhood answers 404 for them.
+fn house_only_content_type(content_type: u32) -> bool {
+    matches!(
+        content_type,
+        crate::chores::CONTENT_CHORE_DEFINITION
+            | crate::chores::CONTENT_CHORE_UPDATE
+            | crate::locations::CONTENT_MEMBER_LOCATION
+    )
+}
+
 /// Shared-space content types a guest-only caller may read via
 /// `handle_content_recent`: the submit allowlist plus the house
 /// announcement (read-only for guests). Every other type —
@@ -8172,14 +8183,7 @@ fn handle_content_submit(state: &ApiState, request: &Request) -> Response {
     }
     let header = envelope.header.as_ref().expect("validated envelope has header");
     let content_type = header.content_type;
-    if state.is_neighborhood
-        && matches!(
-            content_type,
-            crate::chores::CONTENT_CHORE_DEFINITION
-                | crate::chores::CONTENT_CHORE_UPDATE
-                | crate::locations::CONTENT_MEMBER_LOCATION
-        )
-    {
+    if state.is_neighborhood && house_only_content_type(content_type) {
         content_reject(
             "submit",
             &format!("content type {content_type} is house-only and absent in the neighborhood"),
@@ -16619,6 +16623,8 @@ fn handle_group_share_recipients(
 
 #[cfg(test)]
 mod tests {
+    mod content_kinds;
+
     use super::*;
     use ed25519_dalek::{Signer, SigningKey};
     use std::net::TcpStream;
