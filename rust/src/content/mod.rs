@@ -18,20 +18,31 @@ use crate::store::{Store, PUBKEY_SIZE};
 
 /// Every content type that has moved.
 static KINDS: &[&dyn ContentKind] = &[
+    &crate::reactions::ReactionKind,
+    &crate::locations::LocationKind,
+    &crate::watch::ProgressKind,
     &crate::tv::StateKind,
     &crate::tv::SeatKind,
     &crate::tv::ChatKind,
     &crate::missed::NoteKind,
+    &crate::groupcalls::NoteKind,
     &crate::games::RecordKind,
     &crate::games::ChatKind,
     &crate::photocomments::CommentKind,
     &crate::photoposts::PostKind,
+    &crate::chores::DefinitionKind,
+    &crate::chores::UpdateKind,
 ];
 
 /// The owner of `content_type`, or `None` if it has not moved here (or
 /// is not a type this box knows).
 pub fn kind(content_type: u32) -> Option<&'static dyn ContentKind> {
     KINDS.iter().copied().find(|k| k.rules().content_type == content_type)
+}
+
+/// The read table of every content type that has moved and has one.
+pub fn read_tables() -> impl Iterator<Item = ReadTable> {
+    kinds().filter_map(|k| k.rules().table)
 }
 
 /// Every content type that has moved.
@@ -48,11 +59,11 @@ pub struct Rules {
     pub name: &'static str,
     /// The same at the start of a refusal a phone shows: "Game record".
     pub title: &'static str,
-    /// What refusals call the member a record belongs to: "actor".
+    /// What refusals call the member a record belongs to: "Game record
+    /// actor".
     pub author: &'static str,
-    /// The read table its records are folded into. Box sync compares
-    /// the records this table holds.
-    pub table: &'static str,
+    /// `None` for a type phones read straight from the stored envelopes.
+    pub table: Option<ReadTable>,
     /// Exists only in a family's own dataset, never in a neighborhood.
     pub house_only: bool,
     /// A visiting guest may submit it.
@@ -63,6 +74,16 @@ pub struct Rules {
     pub relayed: bool,
     /// Every member may read every record, whoever sent it.
     pub members_read_all: bool,
+}
+
+/// Where a type's records are read from. Box sync compares the records
+/// this table holds.
+#[derive(Debug, Clone, Copy)]
+pub struct ReadTable {
+    pub name: &'static str,
+    /// Fold stored records that are not in the table yet, returning how
+    /// many were new.
+    pub project: fn(&Store) -> crate::store::Result<usize>,
 }
 
 /// Why a record does not stand up.
@@ -146,14 +167,10 @@ pub trait ContentKind: Sync {
             Rejection::Rule(refusal) => refusal.into(),
         })?;
         if owner != requester {
-            return Err(Refusal::new(403, format!("{title} {author} must be the requesting member")));
+            return Err(Refusal::new(403, format!("{author} must be the requesting member")));
         }
         self.check_follows(store, envelope)
     }
-
-    /// Fold stored records of this type into [`Rules::table`],
-    /// returning how many were new.
-    fn project(&self, store: &Store) -> crate::store::Result<usize>;
 
     /// Which record this is, for log lines. Never its content.
     fn record_id(&self, envelope: &Envelope) -> String {

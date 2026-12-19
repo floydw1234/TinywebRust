@@ -18,6 +18,7 @@ use ed25519_dalek::{Signature, Signer, SigningKey, Verifier, VerifyingKey};
 use prost::Message as _;
 use sha2::{Digest, Sha256};
 
+use crate::content::{ContentKind, Rejection, Rules};
 use crate::keystore::{self, MemberKeystore};
 use crate::proto::{Envelope, EnvelopeHeader, GroupCallNote};
 use crate::store::{Store, PUBKEY_SIZE};
@@ -269,6 +270,36 @@ fn verify_group_call_note_envelope_inner(
         .check_actor(actor_member, actor_device, now)
         .map_err(|e| Error::ActorNotEnrolled(crate::store::actor_gate_message(e)))?;
     Ok(note)
+}
+
+/// One entry in a group call's life (`CONTENT_GROUP_CALL_NOTE`).
+pub struct NoteKind;
+
+impl ContentKind for NoteKind {
+    fn rules(&self) -> &'static Rules {
+        &Rules {
+            content_type: CONTENT_GROUP_CALL_NOTE,
+            name: "group call note",
+            title: "Group call note",
+            author: "Group call note actor",
+            table: None,
+            house_only: false,
+            guests_may_submit: false,
+            guests_may_read: false,
+            relayed: false,
+            members_read_all: true,
+        }
+    }
+
+    fn check_record(
+        &self,
+        store: &Store,
+        envelope: &Envelope,
+        now: u64,
+    ) -> std::result::Result<Vec<u8>, Rejection> {
+        let record = verify_group_call_note_envelope(store, envelope, now).map_err(Rejection::record)?;
+        Ok(record.actor_member_pubkey)
+    }
 }
 
 #[cfg(test)]

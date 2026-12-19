@@ -19,6 +19,7 @@ use ed25519_dalek::{Signature, Signer, SigningKey, Verifier, VerifyingKey};
 use prost::Message as _;
 use sha2::{Digest, Sha256};
 
+use crate::content::{ContentKind, ReadTable, Rejection, Rules};
 use crate::keystore::{self, MemberKeystore};
 use crate::proto::{Envelope, EnvelopeHeader, WatchLibraryItem, WatchProgress};
 use crate::store::{Store, PUBKEY_SIZE};
@@ -287,6 +288,39 @@ fn verify_progress_inner(store: &Store, envelope: &Envelope, now: u64) -> Result
         if p.updated_at == current.updated_at && p.encode_to_vec() != current.payload { return Err(Error::StaleVersion(format!("progress already has a different version at {}", p.updated_at))); }
     }
     Ok(p)
+}
+
+/// How far a member has watched (`CONTENT_WATCH_PROGRESS`).
+pub struct ProgressKind;
+
+impl ContentKind for ProgressKind {
+    fn rules(&self) -> &'static Rules {
+        &Rules {
+            content_type: CONTENT_WATCH_PROGRESS,
+            name: "watch progress",
+            title: "Watch progress",
+            author: "Watch progress actor",
+            table: Some(ReadTable {
+                name: "watch_progress",
+                project: Store::watch_progress_project_pending,
+            }),
+            house_only: false,
+            guests_may_submit: false,
+            guests_may_read: false,
+            relayed: false,
+            members_read_all: true,
+        }
+    }
+
+    fn check_record(
+        &self,
+        store: &Store,
+        envelope: &Envelope,
+        now: u64,
+    ) -> std::result::Result<Vec<u8>, Rejection> {
+        let record = verify_watch_progress_envelope(store, envelope, now).map_err(Rejection::record)?;
+        Ok(record.actor_member_pubkey)
+    }
 }
 
 #[cfg(test)]

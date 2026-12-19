@@ -38,7 +38,7 @@ use crate::gossip::GossipService;
 use crate::membership::{FamilyMembership, Membership};
 use crate::proto::{
     BlobAnnouncement, CalendarEvent, ClientRequest, ConversationList, DeviceCertificate,
-    Envelope, GroupKeyShare, MemberLocation, Message, MessageList, MessageReaction,
+    Envelope, GroupKeyShare, Message, MessageList,
 };
 use crate::store::{
     DatasetKind, DeviceStatus, EventRecord, GroupRecord, LocationRecord, PairingRecord,
@@ -410,7 +410,6 @@ fn guest_shared_submit_content_type(content_type: u32) -> bool {
         crate::sessions::CONTENT_GROUP_KEY_SHARE
             | crate::sessions::CONTENT_CONVERSATION_METADATA
             | crate::events::CONTENT_CALENDAR_EVENT
-            | crate::reactions::CONTENT_MESSAGE_REACTION
             | crate::blobs::CONTENT_BLOB_ANNOUNCEMENT
             | crate::rsvp::CONTENT_EVENT_RSVP
     )
@@ -419,15 +418,7 @@ fn guest_shared_submit_content_type(content_type: u32) -> bool {
 /// Content types that exist only in a family's own dataset: a
 /// neighborhood answers 404 for them.
 fn house_only_content_type(content_type: u32) -> bool {
-    if let Some(kind) = crate::content::kind(content_type) {
-        return kind.rules().house_only;
-    }
-    matches!(
-        content_type,
-        crate::chores::CONTENT_CHORE_DEFINITION
-            | crate::chores::CONTENT_CHORE_UPDATE
-            | crate::locations::CONTENT_MEMBER_LOCATION
-    )
+    crate::content::kind(content_type).is_some_and(|k| k.rules().house_only)
 }
 
 /// Shared-space content types a guest-only caller may read via
@@ -8107,19 +8098,6 @@ fn content_project_or_fail(
 ///   [`crate::events::verify_event_envelope`]; the requester
 ///   must be the record's acting member. The stored envelope
 ///   is folded into the events projection before replying.
-/// - 163 (`CONTENT_MESSAGE_REACTION`): a message reaction
-///   version, verified in full by
-///   [`crate::reactions::verify_reaction_envelope`]; the
-///   requester must be the reacting member. The stored
-///   envelope is folded into the reactions projection before
-///   replying. (Signed but not encrypted, like events.)
-/// - 164 (`CONTENT_MEMBER_LOCATION`): a member location
-///   version, verified in full by
-///   [`crate::locations::verify_location_envelope`]; the
-///   requester must be the publishing member (a member
-///   publishes only their own location). The stored envelope
-///   is folded into the locations projection before replying.
-///   (Signed but not encrypted, like events/reactions.)
 /// - 165 (`CONTENT_BLOB_ANNOUNCEMENT`): a blob announcement
 ///   version, verified in full by
 ///   [`crate::blobs::verify_blob_envelope`]; the requester
@@ -8135,12 +8113,6 @@ fn content_project_or_fail(
 ///   stored envelope is folded into the call-signals
 ///   projection before replying and kept only briefly
 ///   (transient relay traffic, never content).
-/// - 173 (`CONTENT_GROUP_CALL_NOTE`): one entry in a group
-///   call's life, verified in full by
-///   [`crate::groupcalls::verify_group_call_note_envelope`];
-///   the requester must be the note's acting member. Read
-///   back through `/content/recent`; no projection. (Signed
-///   but not encrypted.)
 /// - Types that have moved to [`crate::content`] state their
 ///   rules there.
 /// Anything else is refused and logged — the typed endpoints
@@ -8225,18 +8197,13 @@ fn handle_content_submit(state: &ApiState, request: &Request) -> Response {
     // Per-type authorization and content verification, under
     // one store lock; storage happens below on success.
     let mut event_submit: Option<CalendarEvent> = None;
-    let mut reaction_submit: Option<MessageReaction> = None;
-    let mut location_submit: Option<MemberLocation> = None;
     let mut blob_submit: Option<BlobAnnouncement> = None;
     let mut watch_item_submit: Option<crate::proto::WatchLibraryItem> = None;
-    let mut watch_progress_submit: Option<crate::proto::WatchProgress> = None;
     let mut call_signal_submit: Option<crate::proto::CallSignal> = None;
     let mut lobby_presence_submit: Option<crate::lobby::LobbyPresenceRecord> = None;
     let mut lobby_signal_submit: Option<crate::lobby::LobbySignalRecord> = None;
     let mut house_announcement_submit: Option<crate::intercom::HouseAnnouncementRecord> = None;
     let mut event_rsvp_submit: Option<crate::rsvp::EventRsvpRecord> = None;
-    let mut chore_definition_submit: Option<crate::chores::ChoreDefinitionRecord> = None;
-    let mut chore_update_submit: Option<crate::chores::ChoreUpdateRecord> = None;
     let share_audit: Option<(GroupKeyShare, [u8; PUBKEY_SIZE], [u8; PUBKEY_SIZE], [u8; PUBKEY_SIZE], [u8; PUBKEY_SIZE])> = {
         let store = crate::store::lock_store(&state.store);
         match content_type {
@@ -8533,64 +8500,6 @@ fn handle_content_submit(state: &ApiState, request: &Request) -> Response {
                 event_submit = Some(event);
                 None
             }
-            crate::reactions::CONTENT_MESSAGE_REACTION => {
-                let reaction =
-                    match crate::reactions::verify_reaction_envelope(&store, &envelope, now) {
-                        Ok(r) => r,
-                        Err(e) => {
-                            content_reject("submit reaction", &format!("reaction rejected: {e}"));
-                            return Response::json_error(
-                                403,
-                                &format!("Message reaction rejected: {e}"),
-                            );
-                        }
-                    };
-                if reaction.actor_member_pubkey != requester.as_slice() {
-                    content_reject(
-                        "submit reaction",
-                        &format!(
-                            "reaction actor member {} is not the requester {}",
-                            hex_encode(&reaction.actor_member_pubkey),
-                            hex_encode(&requester)
-                        ),
-                    );
-                    return Response::json_error(
-                        403,
-                        "Reaction actor must be the requesting member",
-                    );
-                }
-                reaction_submit = Some(reaction);
-                None
-            }
-            crate::locations::CONTENT_MEMBER_LOCATION => {
-                let location =
-                    match crate::locations::verify_location_envelope(&store, &envelope, now) {
-                        Ok(l) => l,
-                        Err(e) => {
-                            content_reject("submit location", &format!("location rejected: {e}"));
-                            return Response::json_error(
-                                403,
-                                &format!("Member location rejected: {e}"),
-                            );
-                        }
-                    };
-                if location.actor_member_pubkey != requester.as_slice() {
-                    content_reject(
-                        "submit location",
-                        &format!(
-                            "location actor member {} is not the requester {}",
-                            hex_encode(&location.actor_member_pubkey),
-                            hex_encode(&requester)
-                        ),
-                    );
-                    return Response::json_error(
-                        403,
-                        "Location actor must be the requesting member",
-                    );
-                }
-                location_submit = Some(location);
-                None
-            }
             crate::blobs::CONTENT_BLOB_ANNOUNCEMENT => {
                 let blob =
                     match crate::blobs::verify_blob_envelope(&store, &envelope, now) {
@@ -8645,21 +8554,6 @@ fn handle_content_submit(state: &ApiState, request: &Request) -> Response {
                 watch_item_submit = Some(item);
                 None
             }
-            crate::watch::CONTENT_WATCH_PROGRESS => {
-                let progress = match crate::watch::verify_watch_progress_envelope(&store, &envelope, now) {
-                    Ok(p) => p,
-                    Err(e) => {
-                        content_reject("submit watch progress", &format!("watch progress rejected: {e}"));
-                        return Response::json_error(403, &format!("Watch progress rejected: {e}"));
-                    }
-                };
-                if progress.actor_member_pubkey != requester.as_slice() {
-                    content_reject("submit watch progress", "progress actor is not the requester");
-                    return Response::json_error(403, "Watch progress actor must be the requesting member");
-                }
-                watch_progress_submit = Some(progress);
-                None
-            }
             crate::calls::CONTENT_CALL_SIGNAL => {
                 let signal = match crate::calls::verify_call_signal_envelope(&store, &envelope, now) {
                     Ok(s) => s,
@@ -8673,20 +8567,6 @@ fn handle_content_submit(state: &ApiState, request: &Request) -> Response {
                     return Response::json_error(403, "Call signal sender must be the requesting member");
                 }
                 call_signal_submit = Some(signal);
-                None
-            }
-            crate::groupcalls::CONTENT_GROUP_CALL_NOTE => {
-                let note = match crate::groupcalls::verify_group_call_note_envelope(&store, &envelope, now) {
-                    Ok(n) => n,
-                    Err(e) => {
-                        content_reject("submit group call note", &format!("group call note rejected: {e}"));
-                        return Response::json_error(403, &format!("Group call note rejected: {e}"));
-                    }
-                };
-                if note.actor_member_pubkey != requester.as_slice() {
-                    content_reject("submit group call note", "note actor is not the requester");
-                    return Response::json_error(403, "Group call note actor must be the requesting member");
-                }
                 None
             }
             crate::lobby::CONTENT_LOBBY_PRESENCE => {
@@ -8812,67 +8692,6 @@ fn handle_content_submit(state: &ApiState, request: &Request) -> Response {
                 event_rsvp_submit = Some(rsvp);
                 None
             }
-            crate::chores::CONTENT_CHORE_DEFINITION => {
-                let definition = match crate::chores::verify_chore_definition_envelope(
-                    &store, &envelope, now,
-                ) {
-                    Ok(d) => d,
-                    Err(e) => {
-                        content_reject(
-                            "submit chore definition",
-                            &format!("chore definition rejected: {e}"),
-                        );
-                        if let crate::chores::Error::Refused(refusal) = &e {
-                            return Response::refused(refusal);
-                        }
-                        return Response::json_error(
-                            403,
-                            &format!("Chore definition rejected: {e}"),
-                        );
-                    }
-                };
-                if definition.actor_member_pubkey != requester.as_slice() {
-                    content_reject(
-                        "submit chore definition",
-                        "definition actor is not the requester",
-                    );
-                    return Response::json_error(
-                        403,
-                        "Chore definition actor must be the requesting member",
-                    );
-                }
-                chore_definition_submit = Some(definition);
-                None
-            }
-            crate::chores::CONTENT_CHORE_UPDATE => {
-                let update = match crate::chores::verify_chore_update_envelope(
-                    &store, &envelope, now,
-                ) {
-                    Ok(u) => u,
-                    Err(e) => {
-                        content_reject(
-                            "submit chore update",
-                            &format!("chore update rejected: {e}"),
-                        );
-                        if let crate::chores::Error::Refused(refusal) = &e {
-                            return Response::refused(refusal);
-                        }
-                        return Response::json_error(403, &format!("Chore update rejected: {e}"));
-                    }
-                };
-                if update.actor_member_pubkey != requester.as_slice() {
-                    content_reject(
-                        "submit chore update",
-                        "update actor is not the requester",
-                    );
-                    return Response::json_error(
-                        403,
-                        "Chore update actor must be the requesting member",
-                    );
-                }
-                chore_update_submit = Some(update);
-                None
-            }
             other => {
                 let Some(kind) = kind else {
                     content_reject(
@@ -8953,21 +8772,14 @@ fn handle_content_submit(state: &ApiState, request: &Request) -> Response {
                 }
             };
         }
-        if let Some(kind) = kind {
-            if let Err(r) = content_project_or_fail(kind.rules().table, kind.project(&store)) {
+        if let Some(table) = kind.and_then(|k| k.rules().table) {
+            if let Err(r) = content_project_or_fail(table.name, (table.project)(&store)) {
                 return r;
             }
         }
         project_if!(event_submit.is_some(), "events", store.events_project_pending());
-        project_if!(reaction_submit.is_some(), "reactions", store.reactions_project_pending());
-        project_if!(location_submit.is_some(), "locations", store.locations_project_pending());
         project_if!(blob_submit.is_some(), "blobs", store.blobs_project_pending());
         project_if!(watch_item_submit.is_some(), "watch_items", store.watch_items_project_pending());
-        project_if!(
-            watch_progress_submit.is_some(),
-            "watch_progress",
-            store.watch_progress_project_pending()
-        );
         project_if!(
             call_signal_submit.is_some(),
             "call_signals",
@@ -8989,16 +8801,6 @@ fn handle_content_submit(state: &ApiState, request: &Request) -> Response {
             store.house_announcements_project_pending()
         );
         project_if!(event_rsvp_submit.is_some(), "event_rsvps", store.event_rsvps_project_pending());
-        project_if!(
-            chore_definition_submit.is_some(),
-            "chores_definitions",
-            store.chores_definitions_project_pending()
-        );
-        project_if!(
-            chore_update_submit.is_some(),
-            "chores_updates",
-            store.chores_updates_project_pending()
-        );
     }
     // Push wake-up: an accepted INVITE wakes the addressee's
     // devices via the control plane. Fire-and-forget on a
@@ -16142,16 +15944,10 @@ fn is_broadcast_content_type(content_type: u32) -> bool {
     matches!(
         content_type,
         crate::events::CONTENT_CALENDAR_EVENT
-            | crate::reactions::CONTENT_MESSAGE_REACTION
-            | crate::locations::CONTENT_MEMBER_LOCATION
             | crate::blobs::CONTENT_BLOB_ANNOUNCEMENT
             | crate::watch::CONTENT_WATCH_LIBRARY_ITEM
-            | crate::watch::CONTENT_WATCH_PROGRESS
-            | crate::groupcalls::CONTENT_GROUP_CALL_NOTE
             | crate::intercom::CONTENT_HOUSE_ANNOUNCEMENT
             | crate::rsvp::CONTENT_EVENT_RSVP
-            | crate::chores::CONTENT_CHORE_DEFINITION
-            | crate::chores::CONTENT_CHORE_UPDATE
     )
 }
 
@@ -16414,6 +16210,7 @@ mod tests {
     mod content_kinds;
 
     use super::*;
+    use crate::proto::{MemberLocation, MessageReaction};
     use ed25519_dalek::{Signer, SigningKey};
     use std::net::TcpStream;
 

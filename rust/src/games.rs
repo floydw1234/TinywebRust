@@ -26,7 +26,7 @@ use ed25519_dalek::{Signature, Signer, SigningKey, Verifier, VerifyingKey};
 use prost::Message as _;
 use sha2::{Digest, Sha256};
 
-use crate::content::{ContentKind, Refusal, Rejection, Rules};
+use crate::content::{ContentKind, ReadTable, Refusal, Rejection, Rules};
 use crate::keystore::{self, MemberKeystore};
 use crate::proto::{Envelope, EnvelopeHeader, GameChat, GameRecord};
 use crate::store::{Store, PUBKEY_SIZE};
@@ -517,8 +517,11 @@ impl ContentKind for RecordKind {
             content_type: CONTENT_GAME_RECORD,
             name: "game record",
             title: "Game record",
-            author: "actor",
-            table: "game_records",
+            author: "Game record actor",
+            table: Some(ReadTable {
+                name: "game_records",
+                project: Store::game_records_project_pending,
+            }),
             house_only: false,
             guests_may_submit: false,
             guests_may_read: false,
@@ -543,10 +546,6 @@ impl ContentKind for RecordKind {
         check_chain(store, &record)
     }
 
-    fn project(&self, store: &Store) -> crate::store::Result<usize> {
-        store.game_records_project_pending()
-    }
-
     fn record_id(&self, envelope: &Envelope) -> String {
         GameRecord::decode(envelope.payload_ciphertext.as_slice())
             .map(|r| format!("game={} seq={}", hex(&r.game_id), r.seq))
@@ -564,8 +563,11 @@ impl ContentKind for ChatKind {
             content_type: CONTENT_GAME_CHAT,
             name: "game chat",
             title: "Game chat",
-            author: "actor",
-            table: "game_chats",
+            author: "Game chat actor",
+            table: Some(ReadTable {
+                name: "game_chats",
+                project: Store::game_chats_project_pending,
+            }),
             house_only: false,
             guests_may_submit: false,
             guests_may_read: false,
@@ -582,10 +584,6 @@ impl ContentKind for ChatKind {
     ) -> std::result::Result<Vec<u8>, Rejection> {
         let record = verify_game_chat_envelope(store, envelope, now).map_err(Rejection::record)?;
         Ok(record.actor_member_pubkey)
-    }
-
-    fn project(&self, store: &Store) -> crate::store::Result<usize> {
-        store.game_chats_project_pending()
     }
 
     fn record_id(&self, envelope: &Envelope) -> String {

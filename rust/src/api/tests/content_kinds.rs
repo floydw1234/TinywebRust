@@ -229,8 +229,9 @@ fn game_records_passed_on_by_a_box_are_checked_but_not_for_order() {
 /// and "it is your own", with the sentences for breaking each.
 struct Simple {
     name: &'static str,
-    /// A sound record by this member; each call makes a new one.
-    good: Box<dyn Fn(&GroupTestMember) -> Envelope>,
+    /// A sound record by this member, given what the box holds; each
+    /// call makes a new one.
+    good: Box<dyn Fn(&GroupTestMember, &Store) -> Envelope>,
     /// A signed record that breaks one of the type's rules.
     bad: Box<dyn Fn(&GroupTestMember) -> Envelope>,
     bad_answer: String,
@@ -321,6 +322,73 @@ fn photo_post(member: &GroupTestMember, photo: [u8; 32]) -> Envelope {
     crate::photoposts::build_photo_post_envelope(&member.ks, "phone", photo, "us", now_epoch()).unwrap()
 }
 
+fn reaction(member: &GroupTestMember, target: &str) -> Envelope {
+    let reaction = MessageReaction {
+        target_id: target.to_string(),
+        context: "group-1".to_string(),
+        emoji: "👍".to_string(),
+        removed: false,
+        updated_at: now_epoch(),
+        actor_member_pubkey: Vec::new(),
+        actor_device_pubkey: Vec::new(),
+        signature: Vec::new(),
+    };
+    crate::reactions::build_reaction_envelope(&member.ks, "phone", &reaction).unwrap()
+}
+
+fn location(member: &GroupTestMember, latitude: f64) -> Envelope {
+    let location = MemberLocation {
+        latitude,
+        longitude: 2.0,
+        accuracy: 5.0,
+        updated_at: now_epoch(),
+        actor_member_pubkey: Vec::new(),
+        actor_device_pubkey: Vec::new(),
+        signature: Vec::new(),
+        sharing_off: false,
+    };
+    crate::locations::build_location_envelope(&member.ks, "phone", &location).unwrap()
+}
+
+fn progress(member: &GroupTestMember, item: &[u8]) -> Envelope {
+    let progress = crate::proto::WatchProgress {
+        item_id: item.to_vec(),
+        position_seconds: 5,
+        watched: false,
+        updated_at: now_epoch(),
+        actor_member_pubkey: Vec::new(),
+        actor_device_pubkey: Vec::new(),
+        signature: Vec::new(),
+    };
+    crate::watch::build_watch_progress_envelope(&member.ks, "phone", &progress).unwrap()
+}
+
+fn group_call_note(member: &GroupTestMember, call_id: &[u8]) -> Envelope {
+    let note = crate::proto::GroupCallNote {
+        group_id: vec![7; 16],
+        group_call_id: call_id.to_vec(),
+        kind: "started".to_string(),
+        actor_member_pubkey: Vec::new(),
+        actor_device_pubkey: Vec::new(),
+        created_at: now_epoch(),
+        participant_count: 0,
+        duration_seconds: 0,
+        signature: Vec::new(),
+    };
+    crate::groupcalls::build_group_call_note_envelope(&member.ks, "phone", &note).unwrap()
+}
+
+fn chore(member: &GroupTestMember, kid: &[u8; 32]) -> Envelope {
+    let repeat = crate::chores::ChoreRepeat::None;
+    crate::chores::build_chore_definition_envelope(&member.ks, "phone", "Dishes", kid, repeat, now_epoch())
+        .unwrap()
+}
+
+fn chore_delete(member: &GroupTestMember, chore_id: i64) -> Envelope {
+    let action = crate::chores::ChoreAction::Delete;
+    crate::chores::build_chore_update_envelope(&member.ks, "phone", chore_id, action, now_epoch()).unwrap()
+}
+
 /// Alice's photo, on the box and not yet on the wall.
 fn add_photo(state: &ApiState, owner: &GroupTestMember) {
     let photo = crate::proto::BlobAnnouncement {
@@ -351,6 +419,11 @@ fn add_photo(state: &ApiState, owner: &GroupTestMember) {
     assert_eq!(submit_content(state, owner, &envelope).status, 202);
 }
 
+fn make_parent(state: &ApiState, member: &GroupTestMember) {
+    let store = state.store.lock().unwrap();
+    store.member_role_set(&member.member_pk, HouseholdMemberRole::SuperUser, None, now_epoch()).unwrap();
+}
+
 fn simple_types(alice: &GroupTestMember, bob: &GroupTestMember) -> Vec<Simple> {
     let callee = bob.member_pk;
     let alice_pk = alice.member_pk;
@@ -371,7 +444,7 @@ fn simple_types(alice: &GroupTestMember, bob: &GroupTestMember) -> Vec<Simple> {
     };
     add(
         "tv state",
-        Box::new(|m: &GroupTestMember| tv(m, "playing", now_epoch())) as Box<dyn Fn(&GroupTestMember) -> Envelope>,
+        Box::new(|m: &GroupTestMember, _: &Store| tv(m, "playing", now_epoch())) as Box<dyn Fn(&GroupTestMember, &Store) -> Envelope>,
         Box::new(|m: &GroupTestMember| tv(m, "loud", now_epoch())) as Box<dyn Fn(&GroupTestMember) -> Envelope>,
         broken("TV state", "tv state", "status is not playing|paused|off"),
         "TV state actor must be the requesting member",
@@ -379,7 +452,7 @@ fn simple_types(alice: &GroupTestMember, bob: &GroupTestMember) -> Vec<Simple> {
     );
     add(
         "couch seat",
-        Box::new(|m| seat(m, &SESSION)),
+        Box::new(|m, _| seat(m, &SESSION)),
         Box::new(|m| seat(m, b"short")),
         broken("Couch seat", "couch seat", "session_id is not 16 bytes"),
         "Couch seat actor must be the requesting member",
@@ -387,7 +460,7 @@ fn simple_types(alice: &GroupTestMember, bob: &GroupTestMember) -> Vec<Simple> {
     );
     add(
         "couch chat",
-        Box::new(|m| couch_line(m, "text")),
+        Box::new(|m, _| couch_line(m, "text")),
         Box::new(|m| couch_line(m, "shout")),
         broken("Couch chat", "couch chat", "kind is not text|remote_request"),
         "Couch chat actor must be the requesting member",
@@ -395,7 +468,7 @@ fn simple_types(alice: &GroupTestMember, bob: &GroupTestMember) -> Vec<Simple> {
     );
     add(
         "missed-call note",
-        Box::new(move |m| missed_call(m, &callee, random_bytes::<16>())),
+        Box::new(move |m, _| missed_call(m, &callee, random_bytes::<16>())),
         Box::new(move |m| missed_call(m, &callee, vec![1])),
         broken("Missed-call note", "missed-call note", "call_id is not 16 bytes"),
         "Missed-call note caller must be the requesting member",
@@ -403,7 +476,7 @@ fn simple_types(alice: &GroupTestMember, bob: &GroupTestMember) -> Vec<Simple> {
     );
     add(
         "photo comment",
-        Box::new(comment),
+        Box::new(|m, _| comment(m)),
         Box::new(|m| with_payload(m, comment(m), b"{}".to_vec())),
         broken("Photo comment", "photo comment", "comment missing photo field"),
         "Photo comment actor must be the requesting member",
@@ -412,7 +485,7 @@ fn simple_types(alice: &GroupTestMember, bob: &GroupTestMember) -> Vec<Simple> {
     add(
         "photo post",
         // Only a photo's owner may put it on the wall.
-        Box::new(move |m| {
+        Box::new(move |m, _| {
             assert_eq!(m.member_pk, alice_pk);
             photo_post(m, PHOTO)
         }),
@@ -420,6 +493,59 @@ fn simple_types(alice: &GroupTestMember, bob: &GroupTestMember) -> Vec<Simple> {
         broken("Photo post", "photo post", &format!("blob {} not found", hex_encode(&[9; 32]))),
         "Photo post poster must be the requesting member",
         Box::new(|s| s.photo_posts_list().unwrap().len()),
+    );
+    add(
+        "message reaction",
+        Box::new(|m, _| reaction(m, "msg-1")),
+        Box::new(|m| reaction(m, "")),
+        broken("Message reaction", "message reaction", "reaction target_id is empty"),
+        "Reaction actor must be the requesting member",
+        Box::new(|s| s.reactions_for_context("group-1", false).unwrap().len()),
+    );
+    add(
+        "member location",
+        Box::new(|m, _| location(m, 1.0)),
+        Box::new(|m| location(m, 91.0)),
+        broken("Member location", "member location", "latitude is not in -90..=90"),
+        "Location actor must be the requesting member",
+        Box::new(|s| s.locations_list().unwrap().len()),
+    );
+    add(
+        "watch progress",
+        Box::new(|m, _| progress(m, &[7; 16])),
+        Box::new(|m| progress(m, b"short")),
+        broken("Watch progress", "watch progress", "item_id is not 16 bytes"),
+        "Watch progress actor must be the requesting member",
+        Box::new(move |s| s.watch_progress_for_member(&alice_pk).unwrap().len()),
+    );
+    add(
+        "group call note",
+        Box::new(|m, _| group_call_note(m, &[9; 16])),
+        Box::new(|m| group_call_note(m, b"short")),
+        broken("Group call note", "group call note", "group_call_id is not 16 bytes"),
+        "Group call note actor must be the requesting member",
+        // Has no read table: phones read the stored envelopes.
+        Box::new(|s| {
+            let stored = s.gossip_store_envelopes_with_digests().unwrap();
+            stored.iter().filter(|(ct, _, _)| *ct == crate::groupcalls::CONTENT_GROUP_CALL_NOTE).count()
+        }),
+    );
+    add(
+        "chore definition",
+        Box::new(move |m, _| chore(m, &callee)),
+        Box::new(|m| chore(m, &[1; 32])),
+        broken("Chore definition", "chore definition", "assigned kid is not a registered member"),
+        "Chore definition actor must be the requesting member",
+        Box::new(|s| s.chores_list().unwrap().len()),
+    );
+    // Deletes the chore above, so it leaves none.
+    add(
+        "chore update",
+        Box::new(|m, s| chore_delete(m, s.chores_list().unwrap()[0].chore_id)),
+        Box::new(|m| chore_delete(m, 999)),
+        broken("Chore update", "chore update", "chore definition does not exist"),
+        "Chore update actor must be the requesting member",
+        Box::new(|s| s.chores_list().unwrap().is_empty() as usize),
     );
     types
 }
@@ -430,12 +556,14 @@ fn simple_types_refuse_broken_and_borrowed_records() {
     let alice = group_test_member(&home, "Alice");
     let bob = group_test_member(&home, "Bob");
     add_photo(&home, &alice);
+    make_parent(&home, &alice);
     for ty in simple_types(&alice, &bob) {
+        let good = || (ty.good)(&alice, &home.store.lock().unwrap());
         let before = stored_envelopes(&home);
         assert_eq!(answer(&home, &alice, &(ty.bad)(&alice)), refused(403, &ty.bad_answer), "{}", ty.name);
-        assert_eq!(answer(&home, &bob, &(ty.good)(&alice)), refused(403, ty.not_yours), "{}", ty.name);
+        assert_eq!(answer(&home, &bob, &good()), refused(403, ty.not_yours), "{}", ty.name);
         assert_eq!(stored_envelopes(&home), before, "{}: a refused record is not stored", ty.name);
-        assert_eq!(answer(&home, &alice, &(ty.good)(&alice)), refused(202, ""), "{}", ty.name);
+        assert_eq!(answer(&home, &alice, &good()), refused(202, ""), "{}", ty.name);
         assert_eq!(stored_envelopes(&home), before + 1, "{}", ty.name);
         assert_eq!((ty.held)(&home.store.lock().unwrap()), 1, "{}", ty.name);
     }
@@ -447,14 +575,16 @@ fn simple_types_are_checked_when_passed_on_by_a_box() {
     let alice = group_test_member(&home, "Alice");
     let bob = group_test_member(&home, "Bob");
     add_photo(&home, &alice);
+    make_parent(&home, &alice);
     let mut service = crate::gossip::GossipService::new(0, None, None);
     let pipeline = service.attach_ingest(home.store.clone(), home.validation_config.clone(), None);
     for ty in simple_types(&alice, &bob) {
+        let good = || (ty.good)(&alice, &home.store.lock().unwrap());
         let before = stored_envelopes(&home);
         let error = pipeline.ingest_envelope(&(ty.bad)(&alice), None).unwrap_err().to_string();
         assert!(error.ends_with(&ty.passed_on_error), "{}: {error}", ty.name);
         assert_eq!(stored_envelopes(&home), before, "{}: a refused record is not stored", ty.name);
-        pipeline.ingest_envelope(&(ty.good)(&alice), None).unwrap();
+        pipeline.ingest_envelope(&good(), None).unwrap();
         assert_eq!((ty.held)(&home.store.lock().unwrap()), 1, "{}", ty.name);
     }
 }
@@ -462,7 +592,7 @@ fn simple_types_are_checked_when_passed_on_by_a_box() {
 /// A refusal that comes from a permission rule keeps its code, so the
 /// phone can explain it in place.
 #[test]
-fn taking_the_remote_without_leave_is_refused_with_its_code() {
+fn a_permission_refusal_carries_its_code() {
     let home = empty_state();
     let alice = group_test_member(&home, "Alice");
     let bob = group_test_member(&home, "Bob");
@@ -474,4 +604,33 @@ fn taking_the_remote_without_leave_is_refused_with_its_code() {
         "error": "Only the remote holder or a parent may control the TV while it is on",
         "code": "parent_only",
     })));
+
+    home.store
+        .lock()
+        .unwrap()
+        .parent_link_add(&alice.member_pk, &bob.member_pk)
+        .unwrap();
+    let parent_only = json!({"error": "Only a parent may manage chores", "code": "parent_only"});
+    assert_eq!(submit_chore(&home, &bob, &chore(&bob, &bob.member_pk)), (403, parent_only.clone()));
+    assert_eq!(submit_chore(&home, &alice, &chore(&alice, &bob.member_pk)).0, 202);
+    let id = home.store.lock().unwrap().chores_list().unwrap()[0].chore_id;
+    assert_eq!(submit_chore(&home, &bob, &chore_delete(&bob, id)), (403, parent_only));
+}
+
+fn submit_chore(state: &ApiState, sender: &GroupTestMember, envelope: &Envelope) -> (u16, serde_json::Value) {
+    let resp = submit_content(state, sender, envelope);
+    (resp.status, serde_json::from_slice(&resp.body).unwrap())
+}
+
+/// Chores and locations stay in the family.
+#[test]
+fn house_only_types_are_absent_from_a_neighborhood() {
+    let hood = empty_state().with_neighborhood(true);
+    let alice = p5_member(&hood, "Alice", HouseholdMemberRole::SuperUser);
+    seed_hood_family(&hood, &alice.member_pk, &alice.member_pk, &[alice.member_pk]);
+    let absent = refused(404, "Not Found in the neighborhood");
+    assert_eq!(answer(&hood, &alice, &location(&alice, 1.0)), absent);
+    assert_eq!(answer(&hood, &alice, &chore(&alice, &alice.member_pk)), absent);
+    assert_eq!(answer(&hood, &alice, &chore_delete(&alice, 1)), absent);
+    assert_eq!(stored_envelopes(&hood), 0);
 }
