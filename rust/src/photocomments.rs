@@ -8,6 +8,9 @@
 //! Append-only — every box converges on the same comment
 //! stream per photo via the `photo_comments` projection.
 
+pub(crate) mod routes;
+pub(crate) mod tables;
+
 use std::fmt;
 
 use ed25519_dalek::{Signature, Signer, SigningKey, Verifier, VerifyingKey};

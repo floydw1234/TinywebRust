@@ -24,6 +24,9 @@
 //! projection prunes rows past the same horizon. Signals
 //! never appear in any content listing.
 
+pub(crate) mod routes;
+pub(crate) mod tables;
+
 use std::fmt;
 
 use ed25519_dalek::{Signature, Signer, SigningKey, Verifier, VerifyingKey};

@@ -235,7 +235,7 @@ fn hex_encode(data: &[u8]) -> String {
     data.iter().map(|b| format!("{b:02x}")).collect()
 }
 
-fn hex_decode(hex: &str) -> Option<Vec<u8>> {
+pub(crate) fn hex_decode(hex: &str) -> Option<Vec<u8>> {
     // Byte-wise (the api.rs pattern): slicing a &str at byte offsets
     // panics on non-ASCII peer input. Reject non-ASCII up front.
     if !hex.is_ascii() {
@@ -258,7 +258,7 @@ fn hex_decode(hex: &str) -> Option<Vec<u8>> {
 /// [`crate::store::lock_store`].
 pub use crate::store::lock_store;
 
-fn hex_decode_32(hex: &str) -> Option<[u8; 32]> {
+pub(crate) fn hex_decode_32(hex: &str) -> Option<[u8; 32]> {
     let bytes = hex_decode(hex)?;
     <[u8; 32]>::try_from(bytes.as_slice()).ok()
 }

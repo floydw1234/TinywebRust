@@ -58,6 +58,9 @@
 //! inspected here. (Any format allowlist belongs to a Watch
 //! feature at add time, not to this layer.)
 
+pub(crate) mod routes;
+pub(crate) mod tables;
+
 use std::fmt;
 use std::path::{Path, PathBuf};
 

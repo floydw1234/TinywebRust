@@ -5,6 +5,9 @@
 //! State folds from the update stream in the `chores`
 //! projection (`GET /chores`).
 
+pub(crate) mod routes;
+pub(crate) mod tables;
+
 use std::fmt;
 
 use ed25519_dalek::{Signer, SigningKey};

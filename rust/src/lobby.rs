@@ -8,6 +8,9 @@
 //! member per room; signals are ephemeral relay traffic in
 //! `lobby_signals`, pruned after ten minutes on read.
 
+pub(crate) mod routes;
+pub(crate) mod tables;
+
 use std::fmt;
 
 use ed25519_dalek::{Signature, Signer, SigningKey, Verifier, VerifyingKey};
