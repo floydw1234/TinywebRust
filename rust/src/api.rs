@@ -15577,6 +15577,7 @@ fn handle_group_share_recipients(
 #[cfg(test)]
 mod tests {
     mod content_kinds;
+    mod game_routes;
 
     use super::*;
     use crate::proto::{BlobAnnouncement, MemberLocation, MessageReaction};
