@@ -28,7 +28,7 @@ use ed25519_dalek::{Signature, Signer, SigningKey, Verifier, VerifyingKey};
 use prost::Message as _;
 use sha2::{Digest, Sha256};
 
-use crate::content::{ContentKind, Rejection, Rules};
+use crate::content::{ContentKind, ReadTable, Rejection, Rules};
 use crate::policy::family::{self, Person, Remote};
 use crate::keystore::{self, MemberKeystore};
 use crate::proto::{CouchChat, CouchSeat, Envelope, EnvelopeHeader, TvState};
@@ -470,8 +470,11 @@ impl ContentKind for StateKind {
             content_type: CONTENT_TV_STATE,
             name: "tv state",
             title: "TV state",
-            author: "actor",
-            table: "tv_state",
+            author: "TV state actor",
+            table: Some(ReadTable {
+                name: "tv_state",
+                project: Store::tv_state_project_pending,
+            }),
             house_only: false,
             guests_may_submit: false,
             guests_may_read: false,
@@ -489,10 +492,6 @@ impl ContentKind for StateKind {
         let record = verify_tv_state_envelope(store, envelope, now).map_err(Rejection::from)?;
         Ok(record.actor_member_pubkey)
     }
-
-    fn project(&self, store: &Store) -> crate::store::Result<usize> {
-        store.tv_state_project_pending()
-    }
 }
 
 /// A member sitting down to watch, or getting up
@@ -505,8 +504,11 @@ impl ContentKind for SeatKind {
             content_type: CONTENT_COUCH_SEAT,
             name: "couch seat",
             title: "Couch seat",
-            author: "actor",
-            table: "couch_seats",
+            author: "Couch seat actor",
+            table: Some(ReadTable {
+                name: "couch_seats",
+                project: Store::couch_seats_project_pending,
+            }),
             house_only: false,
             guests_may_submit: false,
             guests_may_read: false,
@@ -524,10 +526,6 @@ impl ContentKind for SeatKind {
         let record = verify_couch_seat_envelope(store, envelope, now).map_err(Rejection::from)?;
         Ok(record.actor_member_pubkey)
     }
-
-    fn project(&self, store: &Store) -> crate::store::Result<usize> {
-        store.couch_seats_project_pending()
-    }
 }
 
 /// One line of couch chat (`CONTENT_COUCH_CHAT`).
@@ -539,8 +537,11 @@ impl ContentKind for ChatKind {
             content_type: CONTENT_COUCH_CHAT,
             name: "couch chat",
             title: "Couch chat",
-            author: "actor",
-            table: "couch_chat",
+            author: "Couch chat actor",
+            table: Some(ReadTable {
+                name: "couch_chat",
+                project: Store::couch_chat_project_pending,
+            }),
             house_only: false,
             guests_may_submit: false,
             guests_may_read: false,
@@ -557,10 +558,6 @@ impl ContentKind for ChatKind {
     ) -> std::result::Result<Vec<u8>, Rejection> {
         let record = verify_couch_chat_envelope(store, envelope, now).map_err(Rejection::from)?;
         Ok(record.actor_member_pubkey)
-    }
-
-    fn project(&self, store: &Store) -> crate::store::Result<usize> {
-        store.couch_chat_project_pending()
     }
 }
 

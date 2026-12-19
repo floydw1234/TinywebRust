@@ -33,6 +33,7 @@ use ed25519_dalek::{Signature, Signer, SigningKey, Verifier, VerifyingKey};
 use prost::Message as _;
 use sha2::{Digest, Sha256};
 
+use crate::content::{ContentKind, ReadTable, Rejection, Rules};
 use crate::keystore::{self, MemberKeystore};
 use crate::proto::{Envelope, EnvelopeHeader, MessageReaction};
 use crate::store::{Store, PUBKEY_SIZE};
@@ -346,6 +347,39 @@ fn verify_reaction_envelope_inner(
         }
     }
     Ok(reaction)
+}
+
+/// A reaction to a message (`CONTENT_MESSAGE_REACTION`).
+pub struct ReactionKind;
+
+impl ContentKind for ReactionKind {
+    fn rules(&self) -> &'static Rules {
+        &Rules {
+            content_type: CONTENT_MESSAGE_REACTION,
+            name: "message reaction",
+            title: "Message reaction",
+            author: "Reaction actor",
+            table: Some(ReadTable {
+                name: "reactions",
+                project: Store::reactions_project_pending,
+            }),
+            house_only: false,
+            guests_may_submit: true,
+            guests_may_read: true,
+            relayed: false,
+            members_read_all: true,
+        }
+    }
+
+    fn check_record(
+        &self,
+        store: &Store,
+        envelope: &Envelope,
+        now: u64,
+    ) -> std::result::Result<Vec<u8>, Rejection> {
+        let record = verify_reaction_envelope(store, envelope, now).map_err(Rejection::record)?;
+        Ok(record.actor_member_pubkey)
+    }
 }
 
 #[cfg(test)]

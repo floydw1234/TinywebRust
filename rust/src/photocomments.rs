@@ -14,7 +14,7 @@ use ed25519_dalek::{Signature, Signer, SigningKey, Verifier, VerifyingKey};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 
-use crate::content::{ContentKind, Rejection, Rules};
+use crate::content::{ContentKind, ReadTable, Rejection, Rules};
 use crate::keystore::{self, MemberKeystore};
 use crate::proto::{Envelope, EnvelopeHeader};
 use crate::store::{Store, PUBKEY_SIZE};
@@ -375,8 +375,11 @@ impl ContentKind for CommentKind {
             content_type: CONTENT_PHOTO_COMMENT,
             name: "photo comment",
             title: "Photo comment",
-            author: "actor",
-            table: "photo_comments",
+            author: "Photo comment actor",
+            table: Some(ReadTable {
+                name: "photo_comments",
+                project: Store::photo_comments_project_pending,
+            }),
             house_only: false,
             guests_may_submit: true,
             guests_may_read: true,
@@ -393,10 +396,6 @@ impl ContentKind for CommentKind {
     ) -> std::result::Result<Vec<u8>, Rejection> {
         let record = verify_photo_comment_envelope(store, envelope, now).map_err(Rejection::record)?;
         Ok(record.actor_member_pubkey.to_vec())
-    }
-
-    fn project(&self, store: &Store) -> crate::store::Result<usize> {
-        store.photo_comments_project_pending()
     }
 }
 

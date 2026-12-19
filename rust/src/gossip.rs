@@ -1108,27 +1108,6 @@ impl IngestPipeline {
                 .map_err(|e| Error::Validation(format!("calendar event rejected: {e}")))?;
         }
 
-        // 2d. Message reactions get the same content-level
-        // verification: record signature, acting device
-        // enrolled/trusted, and the per-(target, member)
-        // version rule.
-        if header.content_type == crate::reactions::CONTENT_MESSAGE_REACTION {
-            let store = crate::store::lock_store(&self.store);
-            crate::reactions::verify_reaction_envelope(&store, envelope, now_epoch())
-                .map_err(|e| Error::Validation(format!("message reaction rejected: {e}")))?;
-        }
-
-        // 2e. Member locations get the same content-level
-        // verification: record signature, acting device
-        // enrolled/trusted (which also means a member can only
-        // publish their own location), and the per-member
-        // version rule.
-        if header.content_type == crate::locations::CONTENT_MEMBER_LOCATION {
-            let store = crate::store::lock_store(&self.store);
-            crate::locations::verify_location_envelope(&store, envelope, now_epoch())
-                .map_err(|e| Error::Validation(format!("member location rejected: {e}")))?;
-        }
-
         // 2f. Blob announcements get the same content-level
         // verification: record signature, acting device
         // enrolled/trusted, sender/parent authorization, and
@@ -1146,22 +1125,10 @@ impl IngestPipeline {
                 .map_err(|e| Error::Validation(format!("watch item rejected: {e}")))?;
         }
 
-        if header.content_type == crate::watch::CONTENT_WATCH_PROGRESS {
-            let store = crate::store::lock_store(&self.store);
-            crate::watch::verify_watch_progress_envelope(&store, envelope, now_epoch())
-                .map_err(|e| Error::Validation(format!("watch progress rejected: {e}")))?;
-        }
-
         if header.content_type == crate::calls::CONTENT_CALL_SIGNAL {
             let store = crate::store::lock_store(&self.store);
             crate::calls::verify_call_signal_envelope(&store, envelope, now_epoch())
                 .map_err(|e| Error::Validation(format!("call signal rejected: {e}")))?;
-        }
-
-        if header.content_type == crate::groupcalls::CONTENT_GROUP_CALL_NOTE {
-            let store = crate::store::lock_store(&self.store);
-            crate::groupcalls::verify_group_call_note_envelope(&store, envelope, now_epoch())
-                .map_err(|e| Error::Validation(format!("group call note rejected: {e}")))?;
         }
 
         if let Some(kind) = crate::content::kind(header.content_type) {
@@ -1192,18 +1159,6 @@ impl IngestPipeline {
             let store = crate::store::lock_store(&self.store);
             crate::rsvp::verify_event_rsvp_envelope(&store, envelope, now_epoch())
                 .map_err(|e| Error::Validation(format!("event rsvp rejected: {e}")))?;
-        }
-
-        if header.content_type == crate::chores::CONTENT_CHORE_DEFINITION {
-            let store = crate::store::lock_store(&self.store);
-            crate::chores::verify_chore_definition_envelope(&store, envelope, now_epoch())
-                .map_err(|e| Error::Validation(format!("chore definition rejected: {e}")))?;
-        }
-
-        if header.content_type == crate::chores::CONTENT_CHORE_UPDATE {
-            let store = crate::store::lock_store(&self.store);
-            crate::chores::verify_chore_update_envelope(&store, envelope, now_epoch())
-                .map_err(|e| Error::Validation(format!("chore update rejected: {e}")))?;
         }
 
         // Monitoring flags (Brief S3): the signed JSON record

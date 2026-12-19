@@ -21,7 +21,7 @@ use ed25519_dalek::{Signature, Signer, SigningKey, Verifier, VerifyingKey};
 use prost::Message as _;
 use sha2::{Digest, Sha256};
 
-use crate::content::{ContentKind, Rejection, Rules};
+use crate::content::{ContentKind, ReadTable, Rejection, Rules};
 use crate::keystore::{self, MemberKeystore};
 use crate::proto::{Envelope, EnvelopeHeader, MissedCallNote};
 use crate::store::{Store, PUBKEY_SIZE};
@@ -312,8 +312,11 @@ impl ContentKind for NoteKind {
             content_type: CONTENT_MISSED_CALL_NOTE,
             name: "missed-call note",
             title: "Missed-call note",
-            author: "caller",
-            table: "missed_notes",
+            author: "Missed-call note caller",
+            table: Some(ReadTable {
+                name: "missed_notes",
+                project: Store::missed_notes_project_pending,
+            }),
             house_only: false,
             guests_may_submit: false,
             guests_may_read: false,
@@ -330,10 +333,6 @@ impl ContentKind for NoteKind {
     ) -> std::result::Result<Vec<u8>, Rejection> {
         let record = verify_missed_note_envelope(store, envelope, now).map_err(Rejection::record)?;
         Ok(record.caller_member_pubkey)
-    }
-
-    fn project(&self, store: &Store) -> crate::store::Result<usize> {
-        store.missed_notes_project_pending()
     }
 }
 

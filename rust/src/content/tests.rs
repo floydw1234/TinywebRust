@@ -3,14 +3,14 @@ use super::*;
 #[test]
 fn each_type_and_table_has_one_owner() {
     let mut types: Vec<u32> = kinds().map(|k| k.rules().content_type).collect();
-    let mut tables: Vec<&str> = kinds().map(|k| k.rules().table).collect();
-    let count = types.len();
+    let mut tables: Vec<&str> = read_tables().map(|t| t.name).collect();
+    let (type_count, table_count) = (types.len(), tables.len());
     types.sort();
     types.dedup();
     tables.sort();
     tables.dedup();
-    assert_eq!(types.len(), count);
-    assert_eq!(tables.len(), count);
+    assert_eq!(types.len(), type_count);
+    assert_eq!(tables.len(), table_count);
 }
 
 #[test]

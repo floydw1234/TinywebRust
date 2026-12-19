@@ -40,6 +40,7 @@ use ed25519_dalek::{Signature, Signer, SigningKey, Verifier, VerifyingKey};
 use prost::Message as _;
 use sha2::{Digest, Sha256};
 
+use crate::content::{ContentKind, ReadTable, Rejection, Rules};
 use crate::keystore::{self, MemberKeystore};
 use crate::proto::{Envelope, EnvelopeHeader, MemberLocation};
 use crate::store::{Store, PUBKEY_SIZE};
@@ -379,6 +380,40 @@ fn verify_location_envelope_inner(
         }
     }
     Ok(location)
+}
+
+/// Where a member is (`CONTENT_MEMBER_LOCATION`). Never leaves the
+/// family.
+pub struct LocationKind;
+
+impl ContentKind for LocationKind {
+    fn rules(&self) -> &'static Rules {
+        &Rules {
+            content_type: CONTENT_MEMBER_LOCATION,
+            name: "member location",
+            title: "Member location",
+            author: "Location actor",
+            table: Some(ReadTable {
+                name: "member_locations",
+                project: Store::locations_project_pending,
+            }),
+            house_only: true,
+            guests_may_submit: false,
+            guests_may_read: false,
+            relayed: false,
+            members_read_all: true,
+        }
+    }
+
+    fn check_record(
+        &self,
+        store: &Store,
+        envelope: &Envelope,
+        now: u64,
+    ) -> std::result::Result<Vec<u8>, Rejection> {
+        let record = verify_location_envelope(store, envelope, now).map_err(Rejection::record)?;
+        Ok(record.actor_member_pubkey)
+    }
 }
 
 #[cfg(test)]

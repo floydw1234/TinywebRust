@@ -2891,24 +2891,19 @@ impl Store {
     /// is the set of currently held versions (projection) rather
     /// than every envelope row in `gossip_envelopes`.
     pub fn gossip_store_uses_projection_for_sync(content_type: u32) -> bool {
-        if crate::content::kind(content_type).is_some() {
-            return true;
+        if let Some(kind) = crate::content::kind(content_type) {
+            return kind.rules().table.is_some();
         }
         matches!(
             content_type,
             crate::events::CONTENT_CALENDAR_EVENT
-                | crate::reactions::CONTENT_MESSAGE_REACTION
-                | crate::locations::CONTENT_MEMBER_LOCATION
                 | crate::blobs::CONTENT_BLOB_ANNOUNCEMENT
                 | crate::watch::CONTENT_WATCH_LIBRARY_ITEM
-                | crate::watch::CONTENT_WATCH_PROGRESS
                 | crate::calls::CONTENT_CALL_SIGNAL
                 | crate::lobby::CONTENT_LOBBY_PRESENCE
                 | crate::lobby::CONTENT_LOBBY_SIGNAL
                 | crate::intercom::CONTENT_HOUSE_ANNOUNCEMENT
                 | crate::rsvp::CONTENT_EVENT_RSVP
-                | crate::chores::CONTENT_CHORE_DEFINITION
-                | crate::chores::CONTENT_CHORE_UPDATE
         )
     }
 
@@ -2926,20 +2921,15 @@ impl Store {
             }
         };
         run("events", self.events_project_pending());
-        run("reactions", self.reactions_project_pending());
-        run("locations", self.locations_project_pending());
         run("blobs", self.blobs_project_pending());
         run("watch_items", self.watch_items_project_pending());
-        run("watch_progress", self.watch_progress_project_pending());
         run("call_signals", self.call_signals_project_pending());
         run("lobby_presence", self.lobby_presence_project_pending());
         run("lobby_signals", self.lobby_signals_project_pending());
         run("house_announcements", self.house_announcements_project_pending());
         run("event_rsvps", self.event_rsvps_project_pending());
-        run("chores_definitions", self.chores_definitions_project_pending());
-        run("chores_updates", self.chores_updates_project_pending());
-        for kind in crate::content::kinds() {
-            run(kind.rules().table, kind.project(self));
+        for table in crate::content::read_tables() {
+            run(table.name, (table.project)(self));
         }
         if projection_failures > 0 {
             return Err(invalid(&format!(
@@ -2948,21 +2938,16 @@ impl Store {
         }
         let tables = [
             "events",
-            "reactions",
-            "member_locations",
             "blobs",
             "watch_items",
-            "watch_progress",
             "call_signals",
             "lobby_presence",
             "lobby_signals",
             "house_announcements",
             "event_rsvps",
-            "chore_definitions",
-            "chore_updates",
         ];
         let mut out = std::collections::BTreeSet::new();
-        let moved = crate::content::kinds().map(|k| k.rules().table);
+        let moved = crate::content::read_tables().map(|t| t.name);
         for table in tables.into_iter().chain(moved) {
             for digest in self.envelope_digests_from_table(table)? {
                 out.insert(digest);
@@ -3015,27 +3000,19 @@ impl Store {
         content_type: u32,
     ) -> Result<bool> {
         if let Some(kind) = crate::content::kind(content_type) {
-            kind.project(self)?;
+            let Some(table) = kind.rules().table else { return Ok(false) };
+            (table.project)(self)?;
             return Ok(true);
         }
         match content_type {
             crate::events::CONTENT_CALENDAR_EVENT => {
                 self.events_project_pending()?;
             }
-            crate::reactions::CONTENT_MESSAGE_REACTION => {
-                self.reactions_project_pending()?;
-            }
-            crate::locations::CONTENT_MEMBER_LOCATION => {
-                self.locations_project_pending()?;
-            }
             crate::blobs::CONTENT_BLOB_ANNOUNCEMENT => {
                 self.blobs_project_pending()?;
             }
             crate::watch::CONTENT_WATCH_LIBRARY_ITEM => {
                 self.watch_items_project_pending()?;
-            }
-            crate::watch::CONTENT_WATCH_PROGRESS => {
-                self.watch_progress_project_pending()?;
             }
             crate::calls::CONTENT_CALL_SIGNAL => {
                 self.call_signals_project_pending()?;
@@ -3054,12 +3031,6 @@ impl Store {
             }
             crate::rsvp::CONTENT_EVENT_RSVP => {
                 self.event_rsvps_project_pending()?;
-            }
-            crate::chores::CONTENT_CHORE_DEFINITION => {
-                self.chores_definitions_project_pending()?;
-            }
-            crate::chores::CONTENT_CHORE_UPDATE => {
-                self.chores_updates_project_pending()?;
             }
             _ => return Ok(false),
         }

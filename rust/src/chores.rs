@@ -11,6 +11,7 @@ use ed25519_dalek::{Signer, SigningKey};
 use serde_json::{json, Value};
 
 use crate::policy::family;
+use crate::content::{ContentKind, ReadTable, Rejection, Rules};
 use crate::keystore::{self, MemberKeystore};
 use crate::proto::{Envelope, EnvelopeHeader};
 use crate::store::{Store, PUBKEY_SIZE};
@@ -495,6 +496,82 @@ pub fn fold_chore_state(updates: &[ChoreAction]) -> String {
         };
     }
     state
+}
+
+impl From<Error> for Rejection {
+    fn from(e: Error) -> Self {
+        match e {
+            Error::Refused(refusal) => Rejection::Rule(refusal),
+            other => Rejection::record(other),
+        }
+    }
+}
+
+/// A chore given to someone (`CONTENT_CHORE_DEFINITION`).
+pub struct DefinitionKind;
+
+impl ContentKind for DefinitionKind {
+    fn rules(&self) -> &'static Rules {
+        &Rules {
+            content_type: CONTENT_CHORE_DEFINITION,
+            name: "chore definition",
+            title: "Chore definition",
+            author: "Chore definition actor",
+            table: Some(ReadTable {
+                name: "chore_definitions",
+                project: Store::chores_definitions_project_pending,
+            }),
+            house_only: true,
+            guests_may_submit: false,
+            guests_may_read: false,
+            relayed: false,
+            members_read_all: true,
+        }
+    }
+
+    fn check_record(
+        &self,
+        store: &Store,
+        envelope: &Envelope,
+        now: u64,
+    ) -> std::result::Result<Vec<u8>, Rejection> {
+        let record = verify_chore_definition_envelope(store, envelope, now).map_err(Rejection::from)?;
+        Ok(record.actor_member_pubkey.to_vec())
+    }
+}
+
+/// A chore done, confirmed, reopened or deleted
+/// (`CONTENT_CHORE_UPDATE`).
+pub struct UpdateKind;
+
+impl ContentKind for UpdateKind {
+    fn rules(&self) -> &'static Rules {
+        &Rules {
+            content_type: CONTENT_CHORE_UPDATE,
+            name: "chore update",
+            title: "Chore update",
+            author: "Chore update actor",
+            table: Some(ReadTable {
+                name: "chore_updates",
+                project: Store::chores_updates_project_pending,
+            }),
+            house_only: true,
+            guests_may_submit: false,
+            guests_may_read: false,
+            relayed: false,
+            members_read_all: true,
+        }
+    }
+
+    fn check_record(
+        &self,
+        store: &Store,
+        envelope: &Envelope,
+        now: u64,
+    ) -> std::result::Result<Vec<u8>, Rejection> {
+        let record = verify_chore_update_envelope(store, envelope, now).map_err(Rejection::from)?;
+        Ok(record.actor_member_pubkey.to_vec())
+    }
 }
 
 #[cfg(test)]
