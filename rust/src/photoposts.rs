@@ -15,6 +15,7 @@ use ed25519_dalek::{Signature, Signer, SigningKey, Verifier, VerifyingKey};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 
+use crate::content::{ContentKind, Rejection, Rules};
 use crate::keystore::{self, MemberKeystore};
 use crate::proto::{Envelope, EnvelopeHeader};
 use crate::store::{Store, PUBKEY_SIZE};
@@ -407,6 +408,40 @@ fn verify_photo_post_envelope_inner(
         )));
     }
     Ok(record)
+}
+
+/// A photo put on the wall by its owner (`CONTENT_PHOTO_POST`).
+pub struct PostKind;
+
+impl ContentKind for PostKind {
+    fn rules(&self) -> &'static Rules {
+        &Rules {
+            content_type: CONTENT_PHOTO_POST,
+            name: "photo post",
+            title: "Photo post",
+            author: "poster",
+            table: "photo_posts",
+            house_only: false,
+            guests_may_submit: true,
+            guests_may_read: true,
+            relayed: false,
+            members_read_all: true,
+        }
+    }
+
+    fn check_record(
+        &self,
+        store: &Store,
+        envelope: &Envelope,
+        now: u64,
+    ) -> std::result::Result<Vec<u8>, Rejection> {
+        let record = verify_photo_post_envelope(store, envelope, now).map_err(Rejection::record)?;
+        Ok(record.poster_member_pubkey.to_vec())
+    }
+
+    fn project(&self, store: &Store) -> crate::store::Result<usize> {
+        store.photo_posts_project_pending()
+    }
 }
 
 #[cfg(test)]

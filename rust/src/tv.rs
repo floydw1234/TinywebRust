@@ -28,6 +28,7 @@ use ed25519_dalek::{Signature, Signer, SigningKey, Verifier, VerifyingKey};
 use prost::Message as _;
 use sha2::{Digest, Sha256};
 
+use crate::content::{ContentKind, Rejection, Rules};
 use crate::policy::family::{self, Person, Remote};
 use crate::keystore::{self, MemberKeystore};
 use crate::proto::{CouchChat, CouchSeat, Envelope, EnvelopeHeader, TvState};
@@ -448,6 +449,119 @@ fn verify_couch_chat_inner(store: &Store, envelope: &Envelope, now: u64) -> Resu
         .check_actor(actor_member, actor_device, now)
         .map_err(|e| Error::ActorNotEnrolled(crate::store::actor_gate_message(e)))?;
     Ok(chat)
+}
+
+impl From<Error> for Rejection {
+    fn from(e: Error) -> Self {
+        match e {
+            Error::Refused(refusal) => Rejection::Rule(refusal),
+            other => Rejection::record(other),
+        }
+    }
+}
+
+/// What the family TV is doing and who holds the remote
+/// (`CONTENT_TV_STATE`).
+pub struct StateKind;
+
+impl ContentKind for StateKind {
+    fn rules(&self) -> &'static Rules {
+        &Rules {
+            content_type: CONTENT_TV_STATE,
+            name: "tv state",
+            title: "TV state",
+            author: "actor",
+            table: "tv_state",
+            house_only: false,
+            guests_may_submit: false,
+            guests_may_read: false,
+            relayed: false,
+            members_read_all: true,
+        }
+    }
+
+    fn check_record(
+        &self,
+        store: &Store,
+        envelope: &Envelope,
+        now: u64,
+    ) -> std::result::Result<Vec<u8>, Rejection> {
+        let record = verify_tv_state_envelope(store, envelope, now).map_err(Rejection::from)?;
+        Ok(record.actor_member_pubkey)
+    }
+
+    fn project(&self, store: &Store) -> crate::store::Result<usize> {
+        store.tv_state_project_pending()
+    }
+}
+
+/// A member sitting down to watch, or getting up
+/// (`CONTENT_COUCH_SEAT`).
+pub struct SeatKind;
+
+impl ContentKind for SeatKind {
+    fn rules(&self) -> &'static Rules {
+        &Rules {
+            content_type: CONTENT_COUCH_SEAT,
+            name: "couch seat",
+            title: "Couch seat",
+            author: "actor",
+            table: "couch_seats",
+            house_only: false,
+            guests_may_submit: false,
+            guests_may_read: false,
+            relayed: false,
+            members_read_all: true,
+        }
+    }
+
+    fn check_record(
+        &self,
+        store: &Store,
+        envelope: &Envelope,
+        now: u64,
+    ) -> std::result::Result<Vec<u8>, Rejection> {
+        let record = verify_couch_seat_envelope(store, envelope, now).map_err(Rejection::from)?;
+        Ok(record.actor_member_pubkey)
+    }
+
+    fn project(&self, store: &Store) -> crate::store::Result<usize> {
+        store.couch_seats_project_pending()
+    }
+}
+
+/// One line of couch chat (`CONTENT_COUCH_CHAT`).
+pub struct ChatKind;
+
+impl ContentKind for ChatKind {
+    fn rules(&self) -> &'static Rules {
+        &Rules {
+            content_type: CONTENT_COUCH_CHAT,
+            name: "couch chat",
+            title: "Couch chat",
+            author: "actor",
+            table: "couch_chat",
+            house_only: false,
+            guests_may_submit: false,
+            guests_may_read: false,
+            relayed: false,
+            members_read_all: true,
+        }
+    }
+
+    fn check_record(
+        &self,
+        store: &Store,
+        envelope: &Envelope,
+        now: u64,
+    ) -> std::result::Result<Vec<u8>, Rejection> {
+        let record = verify_couch_chat_envelope(store, envelope, now).map_err(Rejection::from)?;
+        Ok(record.actor_member_pubkey)
+    }
+
+    fn project(&self, store: &Store) -> crate::store::Result<usize> {
+        store.couch_chat_project_pending()
+    }
 }
 
 #[cfg(test)]

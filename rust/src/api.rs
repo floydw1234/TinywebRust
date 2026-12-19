@@ -412,8 +412,6 @@ fn guest_shared_submit_content_type(content_type: u32) -> bool {
             | crate::events::CONTENT_CALENDAR_EVENT
             | crate::reactions::CONTENT_MESSAGE_REACTION
             | crate::blobs::CONTENT_BLOB_ANNOUNCEMENT
-            | crate::photocomments::CONTENT_PHOTO_COMMENT
-            | crate::photoposts::CONTENT_PHOTO_POST
             | crate::rsvp::CONTENT_EVENT_RSVP
     )
 }
@@ -836,6 +834,15 @@ impl Response {
             refusal.status,
             json!({ "error": refusal.message, "code": refusal.code }).to_string(),
         )
+    }
+    fn content_refused(refusal: &crate::content::Refusal) -> Self {
+        match refusal.code {
+            Some(code) => Response::json(
+                refusal.status,
+                json!({ "error": refusal.message, "code": code }).to_string(),
+            ),
+            None => Response::json_error(refusal.status, &refusal.message),
+        }
     }
     fn plain(status: u16, body: &str) -> Self {
         Response {
@@ -8128,26 +8135,14 @@ fn content_project_or_fail(
 ///   stored envelope is folded into the call-signals
 ///   projection before replying and kept only briefly
 ///   (transient relay traffic, never content).
-/// - 169/170/171 (`CONTENT_TV_STATE` /
-///   `CONTENT_COUCH_SEAT` / `CONTENT_COUCH_CHAT`): Watch
-///   Together records, verified in full by the `tv` module;
-///   the requester must be the record's acting member. The
-///   stored envelope is folded into the tv/couch projection
-///   before replying. (Signed but not encrypted.)
-/// - 172 (`CONTENT_MISSED_CALL_NOTE`): a missed-call note,
-///   verified in full by
-///   [`crate::missed::verify_missed_note_envelope`]; the
-///   requester must be the note's caller member. The stored
-///   envelope is folded into the missed-notes projection
-///   before replying. (Signed but not encrypted.)
 /// - 173 (`CONTENT_GROUP_CALL_NOTE`): one entry in a group
 ///   call's life, verified in full by
 ///   [`crate::groupcalls::verify_group_call_note_envelope`];
 ///   the requester must be the note's acting member. Read
 ///   back through `/content/recent`; no projection. (Signed
 ///   but not encrypted.)
-/// - Types that have moved to [`crate::content`] (games) state
-///   their rules there.
+/// - Types that have moved to [`crate::content`] state their
+///   rules there.
 /// Anything else is refused and logged — the typed endpoints
 /// (messages, location) remain the path for their own types.
 fn handle_content_submit(state: &ApiState, request: &Request) -> Response {
@@ -8236,12 +8231,6 @@ fn handle_content_submit(state: &ApiState, request: &Request) -> Response {
     let mut watch_item_submit: Option<crate::proto::WatchLibraryItem> = None;
     let mut watch_progress_submit: Option<crate::proto::WatchProgress> = None;
     let mut call_signal_submit: Option<crate::proto::CallSignal> = None;
-    let mut tv_state_submit: Option<crate::proto::TvState> = None;
-    let mut couch_seat_submit: Option<crate::proto::CouchSeat> = None;
-    let mut couch_chat_submit: Option<crate::proto::CouchChat> = None;
-    let mut missed_note_submit: Option<crate::proto::MissedCallNote> = None;
-    let mut photo_comment_submit: Option<crate::photocomments::PhotoCommentRecord> = None;
-    let mut photo_post_submit: Option<crate::photoposts::PhotoPostRecord> = None;
     let mut lobby_presence_submit: Option<crate::lobby::LobbyPresenceRecord> = None;
     let mut lobby_signal_submit: Option<crate::lobby::LobbySignalRecord> = None;
     let mut house_announcement_submit: Option<crate::intercom::HouseAnnouncementRecord> = None;
@@ -8686,69 +8675,6 @@ fn handle_content_submit(state: &ApiState, request: &Request) -> Response {
                 call_signal_submit = Some(signal);
                 None
             }
-            crate::tv::CONTENT_TV_STATE => {
-                let state_rec = match crate::tv::verify_tv_state_envelope(&store, &envelope, now) {
-                    Ok(s) => s,
-                    Err(e) => {
-                        content_reject("submit tv state", &format!("tv state rejected: {e}"));
-                        if let crate::tv::Error::Refused(refusal) = &e {
-                            return Response::refused(refusal);
-                        }
-                        return Response::json_error(403, &format!("TV state rejected: {e}"));
-                    }
-                };
-                if state_rec.actor_member_pubkey != requester.as_slice() {
-                    content_reject("submit tv state", "tv actor is not the requester");
-                    return Response::json_error(403, "TV state actor must be the requesting member");
-                }
-                tv_state_submit = Some(state_rec);
-                None
-            }
-            crate::tv::CONTENT_COUCH_SEAT => {
-                let seat = match crate::tv::verify_couch_seat_envelope(&store, &envelope, now) {
-                    Ok(s) => s,
-                    Err(e) => {
-                        content_reject("submit couch seat", &format!("couch seat rejected: {e}"));
-                        return Response::json_error(403, &format!("Couch seat rejected: {e}"));
-                    }
-                };
-                if seat.actor_member_pubkey != requester.as_slice() {
-                    content_reject("submit couch seat", "seat actor is not the requester");
-                    return Response::json_error(403, "Couch seat actor must be the requesting member");
-                }
-                couch_seat_submit = Some(seat);
-                None
-            }
-            crate::tv::CONTENT_COUCH_CHAT => {
-                let chat = match crate::tv::verify_couch_chat_envelope(&store, &envelope, now) {
-                    Ok(c) => c,
-                    Err(e) => {
-                        content_reject("submit couch chat", &format!("couch chat rejected: {e}"));
-                        return Response::json_error(403, &format!("Couch chat rejected: {e}"));
-                    }
-                };
-                if chat.actor_member_pubkey != requester.as_slice() {
-                    content_reject("submit couch chat", "chat actor is not the requester");
-                    return Response::json_error(403, "Couch chat actor must be the requesting member");
-                }
-                couch_chat_submit = Some(chat);
-                None
-            }
-            crate::missed::CONTENT_MISSED_CALL_NOTE => {
-                let note = match crate::missed::verify_missed_note_envelope(&store, &envelope, now) {
-                    Ok(n) => n,
-                    Err(e) => {
-                        content_reject("submit missed note", &format!("missed note rejected: {e}"));
-                        return Response::json_error(403, &format!("Missed-call note rejected: {e}"));
-                    }
-                };
-                if note.caller_member_pubkey != requester.as_slice() {
-                    content_reject("submit missed note", "note caller is not the requester");
-                    return Response::json_error(403, "Missed-call note caller must be the requesting member");
-                }
-                missed_note_submit = Some(note);
-                None
-            }
             crate::groupcalls::CONTENT_GROUP_CALL_NOTE => {
                 let note = match crate::groupcalls::verify_group_call_note_envelope(&store, &envelope, now) {
                     Ok(n) => n,
@@ -8761,57 +8687,6 @@ fn handle_content_submit(state: &ApiState, request: &Request) -> Response {
                     content_reject("submit group call note", "note actor is not the requester");
                     return Response::json_error(403, "Group call note actor must be the requesting member");
                 }
-                None
-            }
-            crate::photocomments::CONTENT_PHOTO_COMMENT => {
-                let comment =
-                    match crate::photocomments::verify_photo_comment_envelope(&store, &envelope, now)
-                    {
-                        Ok(c) => c,
-                        Err(e) => {
-                            content_reject(
-                                "submit photo comment",
-                                &format!("photo comment rejected: {e}"),
-                            );
-                            return Response::json_error(
-                                403,
-                                &format!("Photo comment rejected: {e}"),
-                            );
-                        }
-                    };
-                if comment.actor_member_pubkey != requester.as_slice() {
-                    content_reject("submit photo comment", "comment actor is not the requester");
-                    return Response::json_error(
-                        403,
-                        "Photo comment actor must be the requesting member",
-                    );
-                }
-                photo_comment_submit = Some(comment);
-                None
-            }
-            crate::photoposts::CONTENT_PHOTO_POST => {
-                let post =
-                    match crate::photoposts::verify_photo_post_envelope(&store, &envelope, now) {
-                        Ok(p) => p,
-                        Err(e) => {
-                            content_reject(
-                                "submit photo post",
-                                &format!("photo post rejected: {e}"),
-                            );
-                            return Response::json_error(
-                                403,
-                                &format!("Photo post rejected: {e}"),
-                            );
-                        }
-                    };
-                if post.poster_member_pubkey != requester.as_slice() {
-                    content_reject("submit photo post", "post poster is not the requester");
-                    return Response::json_error(
-                        403,
-                        "Photo post poster must be the requesting member",
-                    );
-                }
-                photo_post_submit = Some(post);
                 None
             }
             crate::lobby::CONTENT_LOBBY_PRESENCE => {
@@ -9011,7 +8886,7 @@ fn handle_content_submit(state: &ApiState, request: &Request) -> Response {
                 };
                 if let Err(refusal) = kind.check_submitted(&store, &envelope, &requester, now) {
                     content_reject(&format!("submit {}", kind.rules().name), &refusal.message);
-                    return Response::json_error(refusal.status, &refusal.message);
+                    return Response::content_refused(&refusal);
                 }
                 None
             }
@@ -9097,32 +8972,6 @@ fn handle_content_submit(state: &ApiState, request: &Request) -> Response {
             call_signal_submit.is_some(),
             "call_signals",
             store.call_signals_project_pending()
-        );
-        project_if!(tv_state_submit.is_some(), "tv_state", store.tv_state_project_pending());
-        project_if!(
-            couch_seat_submit.is_some(),
-            "couch_seats",
-            store.couch_seats_project_pending()
-        );
-        project_if!(
-            couch_chat_submit.is_some(),
-            "couch_chat",
-            store.couch_chat_project_pending()
-        );
-        project_if!(
-            missed_note_submit.is_some(),
-            "missed_notes",
-            store.missed_notes_project_pending()
-        );
-        project_if!(
-            photo_comment_submit.is_some(),
-            "photo_comments",
-            store.photo_comments_project_pending()
-        );
-        project_if!(
-            photo_post_submit.is_some(),
-            "photo_posts",
-            store.photo_posts_project_pending()
         );
         project_if!(
             lobby_presence_submit.is_some(),
@@ -16298,13 +16147,7 @@ fn is_broadcast_content_type(content_type: u32) -> bool {
             | crate::blobs::CONTENT_BLOB_ANNOUNCEMENT
             | crate::watch::CONTENT_WATCH_LIBRARY_ITEM
             | crate::watch::CONTENT_WATCH_PROGRESS
-            | crate::tv::CONTENT_TV_STATE
-            | crate::tv::CONTENT_COUCH_SEAT
-            | crate::tv::CONTENT_COUCH_CHAT
-            | crate::missed::CONTENT_MISSED_CALL_NOTE
             | crate::groupcalls::CONTENT_GROUP_CALL_NOTE
-            | crate::photocomments::CONTENT_PHOTO_COMMENT
-            | crate::photoposts::CONTENT_PHOTO_POST
             | crate::intercom::CONTENT_HOUSE_ANNOUNCEMENT
             | crate::rsvp::CONTENT_EVENT_RSVP
             | crate::chores::CONTENT_CHORE_DEFINITION

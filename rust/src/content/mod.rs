@@ -10,11 +10,23 @@
 //! still listed in the old per-type matches in `api.rs`, `gossip.rs`
 //! and `store.rs`, and in exactly one of the two places.
 
+use std::fmt;
+
+use crate::policy;
 use crate::proto::Envelope;
 use crate::store::{Store, PUBKEY_SIZE};
 
 /// Every content type that has moved.
-static KINDS: &[&dyn ContentKind] = &[&crate::games::RecordKind, &crate::games::ChatKind];
+static KINDS: &[&dyn ContentKind] = &[
+    &crate::tv::StateKind,
+    &crate::tv::SeatKind,
+    &crate::tv::ChatKind,
+    &crate::missed::NoteKind,
+    &crate::games::RecordKind,
+    &crate::games::ChatKind,
+    &crate::photocomments::CommentKind,
+    &crate::photoposts::PostKind,
+];
 
 /// The owner of `content_type`, or `None` if it has not moved here (or
 /// is not a type this box knows).
@@ -32,8 +44,12 @@ pub fn kinds() -> impl Iterator<Item = &'static dyn ContentKind> {
 #[derive(Debug, Clone, Copy)]
 pub struct Rules {
     pub content_type: u32,
-    /// What log lines and refusals call one of these: "game record".
+    /// What log lines call one of these: "game record".
     pub name: &'static str,
+    /// The same at the start of a refusal a phone shows: "Game record".
+    pub title: &'static str,
+    /// What refusals call the member a record belongs to: "actor".
+    pub author: &'static str,
     /// The read table its records are folded into. Box sync compares
     /// the records this table holds.
     pub table: &'static str,
@@ -49,17 +65,48 @@ pub struct Rules {
     pub members_read_all: bool,
 }
 
-/// Why a submitted record is refused: the HTTP status and the sentence
-/// the phone gets.
+/// Why a record does not stand up.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Rejection {
+    /// Something is wrong with the record.
+    Record(String),
+    /// The record is sound, but a permission rule said no.
+    Rule(policy::Refusal),
+}
+
+impl Rejection {
+    pub fn record(reason: impl fmt::Display) -> Self {
+        Rejection::Record(reason.to_string())
+    }
+}
+
+impl fmt::Display for Rejection {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Rejection::Record(reason) => f.write_str(reason),
+            Rejection::Rule(refusal) => f.write_str(refusal.message),
+        }
+    }
+}
+
+/// The answer to a member whose record is refused.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Refusal {
     pub status: u16,
     pub message: String,
+    /// Set when a permission rule said no: see [`policy::Refusal`].
+    pub code: Option<&'static str>,
 }
 
 impl Refusal {
     pub fn new(status: u16, message: impl Into<String>) -> Self {
-        Refusal { status, message: message.into() }
+        Refusal { status, message: message.into(), code: None }
+    }
+}
+
+impl From<policy::Refusal> for Refusal {
+    fn from(r: policy::Refusal) -> Self {
+        Refusal { status: r.status, message: r.message.to_string(), code: Some(r.code) }
     }
 }
 
@@ -72,26 +119,47 @@ impl From<crate::store::Error> for Refusal {
 pub trait ContentKind: Sync {
     fn rules(&self) -> &'static Rules;
 
-    /// A member submits this envelope: check the record, that it is
-    /// their own, and that it may follow what this box already holds.
+    /// Check one record, whichever way it got here: well formed, signed
+    /// by the device it names, and allowed. Returns the member it
+    /// belongs to. This is all that is asked of a record another box
+    /// passes on, since those can arrive in any order.
+    fn check_record(&self, store: &Store, envelope: &Envelope, now: u64) -> Result<Vec<u8>, Rejection>;
+
+    /// Whether a sound record a member submits may follow what this box
+    /// already holds. Most types have no order to keep.
+    fn check_follows(&self, _store: &Store, _envelope: &Envelope) -> Result<(), Refusal> {
+        Ok(())
+    }
+
+    /// A member submits this envelope: it must be sound, their own, and
+    /// next in order.
     fn check_submitted(
         &self,
         store: &Store,
         envelope: &Envelope,
         requester: &[u8; PUBKEY_SIZE],
         now: u64,
-    ) -> Result<(), Refusal>;
-
-    /// Another box passes this envelope on: check the record. Records
-    /// can arrive in any order, so order is not checked here.
-    fn check_passed_on(&self, store: &Store, envelope: &Envelope, now: u64) -> Result<(), String>;
+    ) -> Result<(), Refusal> {
+        let Rules { title, author, .. } = self.rules();
+        let owner = self.check_record(store, envelope, now).map_err(|e| match e {
+            Rejection::Record(reason) => Refusal::new(403, format!("{title} rejected: {reason}")),
+            Rejection::Rule(refusal) => refusal.into(),
+        })?;
+        if owner != requester {
+            return Err(Refusal::new(403, format!("{title} {author} must be the requesting member")));
+        }
+        self.check_follows(store, envelope)
+    }
 
     /// Fold stored records of this type into [`Rules::table`],
     /// returning how many were new.
     fn project(&self, store: &Store) -> crate::store::Result<usize>;
 
     /// Which record this is, for log lines. Never its content.
-    fn record_id(&self, envelope: &Envelope) -> String;
+    fn record_id(&self, envelope: &Envelope) -> String {
+        let digest = crate::validation::compute_envelope_signing_digest(envelope).unwrap_or_default();
+        digest.iter().map(|b| format!("{b:02x}")).collect()
+    }
 }
 
 #[cfg(test)]
