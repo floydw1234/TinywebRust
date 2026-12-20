@@ -178,30 +178,9 @@ fn ensure_keys_dir(keys_dir: &Path) -> std::io::Result<()> {
 fn load_or_generate_node_key(keys_dir: &Path) -> Result<([u8; 32], SigningKey), String> {
     tinyweb::keystore::keystore_init().map_err(|e| e.to_string())?;
     let key_path = keys_dir.join("node_private.key");
-    match std::fs::read(&key_path) {
-        Ok(bytes) if bytes.len() == 64 => {
-            let mut secret = [0u8; 64];
-            secret.copy_from_slice(&bytes);
-            tinyweb::keystore::keystore_load_raw_ed25519_keypair(&secret)
-                .map_err(|e| e.to_string())?;
-            println!("relay: loaded node keypair from {}", key_path.display());
-        }
-        Ok(bytes) => {
-            return Err(format!(
-                "invalid node key file {} (got {} bytes, expected 64)",
-                key_path.display(),
-                bytes.len()
-            ));
-        }
-        Err(_) => {
-            tinyweb::keystore::keystore_generate_keypair().map_err(|e| e.to_string())?;
-            let secret = tinyweb::keystore::keystore_get_private_key()
-                .map_err(|e| e.to_string())?;
-            tinyweb::keystore::write_key_bytes(&key_path, &secret)
-                .map_err(|e| e.to_string())?;
-            println!("relay: generated node keypair at {}", key_path.display());
-        }
-    }
+    let created = tinyweb::keystore::ensure_node_keypair(&key_path).map_err(|e| e.to_string())?;
+    let how = if created { "generated" } else { "loaded" };
+    println!("relay: {how} node keypair: {}", key_path.display());
     let pubkey = tinyweb::keystore::keystore_get_public_key().map_err(|e| e.to_string())?;
     let secret = tinyweb::keystore::keystore_get_private_key().map_err(|e| e.to_string())?;
     let signing = SigningKey::from_keypair_bytes(&secret)

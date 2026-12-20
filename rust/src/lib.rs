@@ -1585,47 +1585,28 @@ pub fn run() -> i32 {
         });
     }
 
-    // Keystore + raw node key (`keystore_init` + the key-file
-    // load in main.c: a missing key disables announcements but
-    // the node still runs).
+    // Keystore + this box's own signing identity, created on first
+    // start. Without it the box cannot scan messages or pair with
+    // another box, so a failure is said plainly; the rest still runs.
     if let Err(e) = keystore::keystore_init() {
         eprintln!("error: failed to initialise keystore: {e}");
         return 1;
     }
     let key_path = private_key_path();
-    let mut key_loaded = false;
-    match std::fs::read(&key_path) {
-        Ok(bytes) => {
-            if bytes.len() == 64 {
-                let mut secret = [0u8; 64];
-                secret.copy_from_slice(&bytes);
-                match keystore::keystore_load_raw_ed25519_keypair(&secret) {
-                    Ok(()) => {
-                        println!("Loaded node keypair from {}", key_path.display());
-                        key_loaded = true;
-                    }
-                    Err(e) => {
-                        eprintln!(
-                            "error: failed to load node keypair from {}: {e}",
-                            key_path.display()
-                        );
-                    }
-                }
-            } else {
-                eprintln!(
-                    "error: invalid key file size in {} (got {}, expected 64)",
-                    key_path.display(),
-                    bytes.len()
-                );
-            }
+    let key_loaded = match keystore::ensure_node_keypair(&key_path) {
+        Ok(created) => {
+            let how = if created { "Generated" } else { "Loaded" };
+            println!("{how} node keypair: {}", key_path.display());
+            true
         }
-        Err(_) => {
-            println!(
-                "No node keypair found at {} (node announcements disabled)",
+        Err(e) => {
+            eprintln!(
+                "error: node keypair unavailable ({}): {e}. This box cannot scan messages or connect to other boxes until that is fixed.",
                 key_path.display()
             );
+            false
         }
-    }
+    };
 
     // Reader (box encryption) keypair: a SEPARATE Ed25519 keypair
     // from the node signing key, loaded from the state dir or
