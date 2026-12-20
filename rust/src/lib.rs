@@ -515,7 +515,7 @@ fn print_usage(program: &str) {
     println!("  -h, --help               Show this help message");
     println!();
     println!("Subcommands:");
-    println!("  bootstrap-founder [--name <display name>] [--label <device label>]");
+    println!("  bootstrap-founder [--household <family name>] [--name <display name>] [--label <device label>]");
     println!("                           Set up the founding member + first device +");
     println!("                           backup-card recovery key on an empty node");
     println!("                           (setup-time only; refuses once a member exists)");
@@ -977,12 +977,13 @@ pub fn bootstrap_founder_in_store(
     })
 }
 
-/// `tinyweb bootstrap-founder [--name N] [--label L]`: the
+/// `tinyweb bootstrap-founder [--household H] [--name N] [--label L]`: the
 /// setup-time-only founding path. Runs against the same
 /// `state/storage/tinyweb.db` the node serves (run it from the
 /// node's home directory, with the node stopped or running —
 /// the store is WAL and the write is one short burst).
 fn bootstrap_founder(args: &[String]) -> i32 {
+    let mut household: Option<String> = None;
     let mut name = "Founder".to_string();
     let mut label = "phone".to_string();
     let mut i = 0;
@@ -996,6 +997,19 @@ fn bootstrap_founder(args: &[String]) -> i32 {
                 name = value.clone();
                 i += 2;
             }
+            "--household" => {
+                let Some(value) = args.get(i + 1).map(|v| v.trim()).filter(|v| !v.is_empty()) else {
+                    eprintln!("error: --household needs a value");
+                    return 1;
+                };
+                // Before anything is founded.
+                if let Err(e) = household::routes::HOUSEHOLD_NAME.check(value) {
+                    eprintln!("error: {e}");
+                    return 1;
+                }
+                household = Some(value.to_string());
+                i += 2;
+            }
             "--label" => {
                 let Some(value) = args.get(i + 1) else {
                     eprintln!("error: --label needs a value");
@@ -1005,7 +1019,7 @@ fn bootstrap_founder(args: &[String]) -> i32 {
                 i += 2;
             }
             "-h" | "--help" => {
-                println!("Usage: tinyweb bootstrap-founder [--name <display name>] [--label <device label>]");
+                println!("Usage: tinyweb bootstrap-founder [--household <family name>] [--name <display name>] [--label <device label>]");
                 println!("Creates the founding member, their first device, and the backup-card");
                 println!("recovery key on an empty node. Prints the secrets ONCE; the node");
                 println!("stores only public keys. Refuses if any member already exists.");
@@ -1043,6 +1057,13 @@ fn bootstrap_founder(args: &[String]) -> i32 {
             return 1;
         }
     };
+    if let Some(household) = household {
+        match store.household_set_name(&household, &boot.member_pubkey, now_epoch()) {
+            Ok(()) => println!("Family name:           {household}"),
+            // The secrets below are shown once, so carry on to them.
+            Err(e) => eprintln!("error: the family name was not saved ({e}); set it in the app"),
+        }
+    }
     println!("=================================================================");
     println!("FOUNDING MEMBER CREATED");
     println!("The secrets below are shown ONCE and are not stored on this node.");

@@ -55,7 +55,7 @@ Options:
                       (default: search ./tinyweb, ./artifacts/,
                       ./rust/target/release/tinyweb)
   --prefix DIR        Install directory (default: ~/tinyweb-box)
-  --household NAME    Household/family name recorded at setup
+  --household NAME    Family name, saved on the box (fresh state only)
   --founder NAME      Founding member display name (default: Founder)
   --api-port N        HTTPS API port (default: 8000)
   --gossip-port N     Gossip UDP port (default: 9000)
@@ -379,8 +379,8 @@ write_environ() {
             echo "TINYWEB_CLASSIFIER=$(shell_quote "$CLASSIFIER")"
         fi
         # G7: no TINYWEB_HOUSEHOLD_NAME / TINYWEB_FOUNDER_NAME lines.
-        # Nothing in the repo reads them; the founder name reaches
-        # the node via `bootstrap-founder --name`, its one real path.
+        # Nothing in the repo reads them; both names reach the node
+        # via `bootstrap-founder`, their one real path.
     } > "$f"
     chmod 644 "$f"
 }
@@ -505,7 +505,6 @@ main() {
     write_stop_script
     write_environ
     info "installed: $PREFIX/tinyweb + start.sh + stop.sh + .node-environ"
-    [ -n "$HOUSEHOLD" ] && info "household: $HOUSEHOLD (founder: $FOUNDER)"
 
     # Household founding on a fresh state dir only. bootstrap-founder
     # itself refuses once any member exists, so an already-founded
@@ -515,7 +514,9 @@ main() {
     if [ "$DO_FOUNDER" = "1" ] && [ "$fresh" = "1" ]; then
         info "founding household founder '$FOUNDER' (one-time secrets follow)"
         local secrets="$PREFIX/FOUNDING-SECRETS.txt"
-        if (cd "$PREFIX" && ./tinyweb bootstrap-founder --name "$FOUNDER") \
+        local names=(--name "$FOUNDER")
+        [ -n "$HOUSEHOLD" ] && names+=(--household "$HOUSEHOLD")
+        if (cd "$PREFIX" && ./tinyweb bootstrap-founder "${names[@]}") \
             | tee "$secrets"; then
             chmod 600 "$secrets"
             echo "install: WARNING: move the member/device secrets from the output above"
