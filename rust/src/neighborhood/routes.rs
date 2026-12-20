@@ -11,6 +11,8 @@ use crate::api::datasets::{
     family_roster_json, may_found_neighborhood, parse_family_roster_body, record_family_home,
     replicate_hood_family_devices_from_home,
 };
+use crate::boxpairing::routes::{introduced_box, own_box_json};
+use crate::frontdoor::routes::founding_post_json;
 use crate::hex_encode;
 use crate::enroll::routes::is_valid_invite_id;
 
@@ -232,8 +234,26 @@ pub(crate) fn handle_neighborhood_accept(state: &ApiState, request: &Request) ->
         Ok(roster) => roster,
         Err(r) => return r,
     };
+    // The family's own box, when it forwards this: accepting also pairs
+    // the two boxes for this neighborhood (William, Dec 20, 2026).
+    let joining_box = match introduced_box(request, &body) {
+        Ok(joining) => joining,
+        Err(r) => return r,
+    };
+    if joining_box.is_some() {
+        if state.node_pubkey.is_none() {
+            neighborhood_reject("accept: this box has no node key to pair with");
+            return Response::json_error(500, "Node key unavailable");
+        }
+        // Every box in the neighborhood can read an old acceptance, so
+        // only a fresh one may bring a box in.
+        if now_epoch().abs_diff(accepted_at) > crate::sync::NODE_AUTH_WINDOW_SECONDS {
+            neighborhood_reject("accept: accepted_at is not current");
+            return Response::json_error(400, "accepted_at is not current; check the date and time on both boxes");
+        }
+    }
     // Bootstrap TWREQUEST (optional): box-to-box forwarding sends
-    // no auth headers and is authorized by the body signatures
+    // no TWREQUEST headers and is authorized by the body signatures
     // below; when a caller does present TWREQUEST headers, the
     // `user_exists` step is exempt for this route and the signed
     // caller must be the household founder named in the body.
@@ -273,6 +293,16 @@ pub(crate) fn handle_neighborhood_accept(state: &ApiState, request: &Request) ->
     }
     let pending = match store.neighborhood_member_get(&household_founder) {
         Ok(Some(row)) if row.status == "pending" => row,
+        // Accepted already, but the family's box never heard back and
+        // asks again with a newer signature: pair it all the same.
+        Ok(Some(row))
+            if row.status == "active"
+                && joining_box.is_some()
+                && row.household_name == household_name
+                && row.accepted_at.is_some_and(|before| accepted_at > before) =>
+        {
+            return pair_and_answer(state, &store, &household_founder, joining_box.as_ref());
+        }
         Ok(Some(_)) => {
             neighborhood_reject("accept on non-pending admission");
             return Response::json_error(409, "Household admission is not pending");
@@ -293,7 +323,7 @@ pub(crate) fn handle_neighborhood_accept(state: &ApiState, request: &Request) ->
     match store.neighborhood_member_accept(&household_founder, accepted_at, &accept_signature) {
         Ok(true) => {
             record_family_home(state, &store, &household_founder, &household_name, family_roster, accepted_at);
-            member_row_response(&store, &household_founder, &household_founder)
+            pair_and_answer(state, &store, &household_founder, joining_box.as_ref())
         }
         Ok(false) => Response::json_error(409, "Household admission is not pending"),
         Err(e) => {
@@ -301,6 +331,35 @@ pub(crate) fn handle_neighborhood_accept(state: &ApiState, request: &Request) ->
             Response::json_error(500, "Internal error")
         }
     }
+}
+
+/// Answer an acceptance with the member row and, for a family that came
+/// through its own box, pair that box and say how to reach this one.
+fn pair_and_answer(
+    state: &ApiState,
+    store: &crate::store::Store,
+    household_founder: &[u8; PUBKEY_SIZE],
+    joining_box: Option<&crate::boxpairing::tables::FamilyBox>,
+) -> Response {
+    let mut response = member_row_response(store, household_founder, household_founder);
+    let Some(joining) = joining_box.filter(|_| response.status == 200) else {
+        return response;
+    };
+    // A family hosted on this very box has nothing to pair.
+    if state.node_pubkey != Some(joining.node_pubkey) {
+        if let Err(e) = store.box_pair_for_family(household_founder, joining, now_epoch()) {
+            neighborhood_reject(&format!("accept: pairing the family's box failed: {e}"));
+            return Response::json_error(500, "Store error");
+        }
+        // Once the other box has recorded this one.
+        state.request_sync(5);
+    }
+    let Ok(mut body) = serde_json::from_slice::<serde_json::Value>(&response.body) else {
+        return Response::json_error(500, "Internal error");
+    };
+    body["box"] = own_box_json(state, &state.node_address, state.node_api_port);
+    response.body = body.to_string().into_bytes();
+    response
 }
 
 /// `POST /neighborhood/found` — an authenticated household
@@ -427,6 +486,14 @@ pub(crate) fn handle_neighborhood_found(state: &ApiState, request: &Request) -> 
         return Response::json_error(401, "Invalid accept signature");
     }
     let store = crate::store::lock_store(&state.store);
+    match store.neighborhood_join_get() {
+        Ok(None) => {}
+        Ok(Some(_)) => {
+            founding_reject("found in a dataset that holds a joined neighborhood");
+            return Response::json_error(409, "Neighborhood is already founded");
+        }
+        Err(_) => return Response::json_error(500, "Store error"),
+    }
     if let Some(existing) = store.clan_config_get() {
         if existing.neighborhood_founder_pubkey == requester
             && existing.neighborhood_name == neighborhood_name
@@ -637,6 +704,25 @@ fn neighborhood_remove_common(
             // through the store's single per-peer drop owner;
             // failures surface as 500, never swallowed.
             if !withdrawn {
+                // The box the family joined with, known here without
+                // the app naming it.
+                match store.box_pair_drop_family(&household_founder, now_epoch()) {
+                    Ok(Some(paired)) => tell_removed_family(
+                        &store,
+                        paired,
+                        json!({
+                            "neighborhood_founder_pubkey": hex_encode(&neighborhood_founder),
+                            "household_founder_pubkey": hex_encode(&household_founder),
+                            "removed_at": removed_at,
+                            "signature": hex_encode(signature),
+                        }),
+                    ),
+                    Ok(None) => {}
+                    Err(e) => {
+                        eprintln!("api neighborhood remove: peer unpair failed: {e}");
+                        return Response::json_error(500, "Internal error");
+                    }
+                }
                 if let Some(peer_key) = peer_node_pubkey {
                     if let Err(e) = store.neighborhood_drop_mesh_peer(&peer_key) {
                         eprintln!(
@@ -662,6 +748,36 @@ fn neighborhood_remove_common(
         }
         Err(_) => Response::json_error(500, "Internal error"),
     }
+}
+
+/// Hand the signed removal to the box just dropped. It can no longer
+/// sync it from here, and would go on showing the neighborhood. Best
+/// effort: a box that is off misses it, and the log says so.
+fn tell_removed_family(
+    store: &crate::store::Store,
+    paired: crate::boxpairing::tables::BoxPairRequest,
+    removal: serde_json::Value,
+) {
+    let dataset = match crate::sync::dataset_sync_prefix(store, crate::STRUCTURAL_HOOD_DATASET) {
+        Ok(prefix) => prefix,
+        Err(e) => {
+            eprintln!("api neighborhood remove: the removed family's box was not told: {e}");
+            return;
+        }
+    };
+    let url = format!(
+        "https://{}:{}{dataset}/neighborhood/remove",
+        paired.address, paired.api_port
+    );
+    std::thread::spawn(move || {
+        match founding_post_json(&url, &removal, paired.tls_cert_sha256.as_deref()) {
+            Ok((200, _)) => {}
+            Ok((code, body)) => {
+                eprintln!("api neighborhood remove: the removed family's box answered {code}: {body}")
+            }
+            Err(e) => eprintln!("api neighborhood remove: the removed family's box was not told: {e}"),
+        }
+    });
 }
 
 fn neighborhood_remove_body(

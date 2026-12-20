@@ -1,0 +1,155 @@
+#!/usr/bin/env python3
+"""Two real boxes: joining a neighborhood from the Front Door, several at once.
+
+Starts two scratch boxes of its own (127.0.0.1 and 127.0.0.2) and stops only
+those. Both families found a neighborhood first, so every box already has a
+`hood` of its own. The script never sends a pairing request and never restarts
+a box: accepting an invite has to do all of it.
+
+  python3 scripts/labproof_neighborhood_join.py <tinyweb binary> <empty dir>
+"""
+import os, subprocess, sys, time
+from nacl.signing import SigningKey
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import labproof_p2p3 as h
+import labproof_founding as f
+
+BIN, ROOT = os.path.abspath(sys.argv[1]), os.path.abspath(sys.argv[2])
+A, B = "https://127.0.0.1:19331", "https://127.0.0.2:19332"
+# Longer than an accept waits, so a neighborhood that is there when the
+# accept returns did not come from the timer.
+INTERVAL = 15
+FA, FB = f.FA, f.FB
+RESULTS = []
+
+def check(name, ok, detail=""):
+    RESULTS.append(ok)
+    print(f"{'PASS' if ok else 'FAIL'}  {name}  {'' if ok else detail}", flush=True)
+
+def start(name, api, gossip):
+    home = f"{ROOT}/{name}"
+    os.makedirs(f"{home}/state/keys", mode=0o700)
+    node = SigningKey.generate()
+    with open(f"{home}/state/keys/node_private.key", "wb") as key:
+        key.write(bytes(node) + bytes(node.verify_key))
+    os.chmod(f"{home}/state/keys/node_private.key", 0o600)
+    env = dict(os.environ, TINYWEB_CLASSIFIER="off", TINYWEB_API_PORT=str(api),
+               TINYWEB_GOSSIP_PORT=str(gossip), TINYWEB_SYNC_INTERVAL_SECONDS=str(INTERVAL))
+    return subprocess.Popen([BIN], cwd=home, env=env, stdout=open(f"{home}/node.log", "w"),
+                            stderr=subprocess.STDOUT)
+
+def until(what, seconds):
+    end = time.time() + seconds
+    while time.time() < end:
+        if what(): return True
+        time.sleep(0.5)
+    return False
+
+def found(base, who, name):
+    at = h.now()
+    hid = who.member_pk.hex()
+    sign = lambda d: who.member.sign(f.sha(d)).signature.hex()
+    pair = who.member_pk + who.member_pk + f.le64(at) + f.sha(b"Home")
+    s, v = h.req(who, "POST", base, "/neighborhoods/create", {
+        "neighborhood_name": name, "household_id": hid, "founding_household_name": "Home", "founded_at": at,
+        "signature": sign(b"TWCLANFOUND\0" + who.member_pk + f.sha(hid.encode()) + f.sha(name.encode()) + f.le64(at)),
+        "admit_signature": sign(b"TWNBHADMIT\0" + pair), "accept_signature": sign(b"TWNBHACCEPT\0" + pair),
+        "family_roster": f.roster_body(who, [who.member_pk], at)})
+    check(f"{name} founded", s == 200, f"{s} {v}")
+    return v.get("neighborhood_dataset")
+
+def invite_b(name, dataset, label):
+    sig = h.neighborhood_sig(b"TWNBHADMIT\0", FA, FA.member_pk, FB.member_pk, "Household B", h.now())
+    s, v = h.jhttp("POST", A, f"/d/{dataset}/neighborhood/admit", {
+        "neighborhood_founder_pubkey": FA.member_pk.hex(), "household_founder_pubkey": FB.member_pk.hex(),
+        "household_name": "Household B", "admitted_at": h.now(), "admit_signature": sig})
+    invite, _ = f.make_invite(label, h.now() + 3600)
+    invite.update(neighborhood_name=name, neighborhood_dataset=dataset, founding_box_url=A, target_box_url=B)
+    s2, v2 = h.req(FA, "POST", A, "/neighborhood/invite", invite)
+    check(f"{name}: invite delivered to B", s == 200 and v2.get("delivered") is True, f"{s} {v} {s2} {v2}")
+    return invite["invite_id"]
+
+def accept(invite_id):
+    at = h.now()
+    sig = h.neighborhood_sig(b"TWNBHACCEPT\0", FB, FA.member_pk, FB.member_pk, "Household B", at)
+    return h.req(FB, "POST", B, "/frontdoor/inbox/accept", {
+        "invite_id": invite_id, "accepted_at": at, "accept_signature": sig,
+        "family_roster": f.roster_body(FB, [FB.member_pk], at)})
+
+def join(name, dataset, label):
+    invite = invite_b(name, dataset, label)
+    s, v = accept(invite)
+    check(f"{name}: accepted, and already synced when the accept returns", s == 200 and v.get("synced") is True, f"{s} {v}")
+    local = v.get("neighborhood_dataset")
+    s, v = accept(invite)
+    check(f"{name}: accepting again, as after a lost reply, gives the same answer",
+          s == 200 and v.get("neighborhood_dataset") == local and v.get("synced") is True, f"{s} {v}")
+    s, v = h.req(FB, "GET", B, f"/d/{local}/neighborhood/clan")
+    check(f"{name}: B's own box shows {name} with both families",
+          s == 200 and (v.get("clan_config") or {}).get("neighborhood_name") == name and v.get("count") == 2, f"{s} {v}")
+    return local
+
+def node_status(dataset):
+    ask = lambda: h.node_req(f"{ROOT}/b/state/keys/node_private.key", "GET", A, f"{dataset}/sync/fingerprint")[0]
+    status = ask()
+    if status == 401:
+        # This signs as B's real box: when B syncs in the same second the
+        # two requests are identical and the second is refused as a replay.
+        time.sleep(1.1)
+        status = ask()
+    return status
+
+def titles(base, dataset, who):
+    return h.list_event_titles(base, f"/d/{dataset}", who)[1]
+
+def run():
+    ready = until(lambda: all(h.http("GET", x, "/health")[0] == 200 for x in (A, B)), 40)
+    check("both boxes up", ready)
+    if not ready: return
+    h.setup_founder(A, "", FA, "Founder A"); h.setup_founder(B, "", FB, "Founder B")
+    maple, birch = found(A, FA, "Maple"), found(B, FB, "Birch")
+    cedar = found(A, FA, "Cedar")
+    check("first neighborhoods are both called hood", maple == birch == "hood" and cedar != "hood", f"{maple} {birch} {cedar}")
+    check("B may not sync Maple before accepting", node_status(f"/d/{maple}") == 401)
+
+    b_maple = join("Maple", maple, "join-maple")
+    check("Maple did not land on B's own Birch", b_maple not in (None, birch), f"{b_maple}")
+    s, v = h.req(FB, "GET", B, f"/d/{birch}/neighborhood/clan")
+    check("Birch is untouched", s == 200 and v["clan_config"]["neighborhood_name"] == "Birch" and v["count"] == 1, f"{s} {v}")
+    check("B may sync Maple", node_status(f"/d/{maple}") == 200)
+    check("B may not sync Cedar or A's home", (node_status(f"/d/{cedar}"), node_status("")) == (401, 401))
+    b_cedar = join("Cedar", cedar, "join-cedar")
+
+    s, _ = h.create_event(A, f"/d/{maple}", FA, "from A", "join-a")
+    s2, _ = h.create_event(B, f"/d/{b_maple}", FB, "from B", "join-b")
+    check("an event posted on each box", s in (200, 202) and s2 in (200, 202), f"{s} {s2}")
+    check("A's event reaches B", until(lambda: "from A" in titles(B, b_maple, FB), 3 * INTERVAL))
+    check("B's event reaches A", until(lambda: "from B" in titles(A, maple, FA), 3 * INTERVAL))
+    check("neither shows up in Cedar or Birch",
+          not {"from A", "from B"} & set(titles(B, b_cedar, FB) + titles(B, birch, FB) + titles(A, cedar, FA)))
+
+    at = h.now()
+    sig = FA.member.sign(f.sha(b"TWNBHREMOVE\0" + FA.member_pk + FB.member_pk + f.le64(at))).signature.hex()
+    s, v = h.jhttp("POST", A, f"/d/{maple}/neighborhood/remove", {
+        "neighborhood_founder_pubkey": FA.member_pk.hex(), "household_founder_pubkey": FB.member_pk.hex(),
+        "removed_at": at, "signature": sig})
+    check("A removes B from Maple, without naming its box", s == 200 and v.get("status") == "removed", f"{s} {v}")
+    check("B may no longer sync Maple", node_status(f"/d/{maple}") == 401)
+    gone = lambda: h.req(FB, "GET", B, f"/d/{b_maple}/neighborhood/clan")[0] == 404
+    check("B's copy of Maple goes", until(gone, 10))
+    check("B still syncs Cedar", node_status(f"/d/{cedar}") == 200)
+    s, v = h.req(FB, "GET", B, f"/d/{b_cedar}/neighborhood/clan")
+    check("Cedar is untouched", s == 200 and v.get("count") == 2, f"{s} {v}")
+
+os.makedirs(ROOT, exist_ok=True)
+if os.listdir(ROOT): sys.exit(f"{ROOT} is not empty")
+boxes = [start("a", 19331, 19341), start("b", 19332, 19342)]
+try:
+    run()
+finally:
+    for box in boxes: box.terminate()
+    for box in boxes:
+        try: box.wait(15)
+        except subprocess.TimeoutExpired: box.kill()
+print(f"NEIGHBORHOOD JOIN LIVE: {sum(RESULTS)}/{len(RESULTS)} passed")
+sys.exit(0 if all(RESULTS) else 1)

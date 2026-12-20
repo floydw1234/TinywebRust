@@ -10,6 +10,9 @@ use crate::store::{now_epoch, PUBKEY_SIZE};
 use crate::api::auth::{authenticate_enrolled, enforce, load_person};
 use crate::api::datasets::DatasetRouter;
 use crate::neighborhood::routes::founding_reject;
+use crate::boxpairing::routes::{family_box_from_json, own_box_json};
+use crate::boxpairing::tables::FamilyBox;
+use crate::neighborhood::tables::NeighborhoodIdentity;
 use crate::hex_encode;
 use crate::remoteinvites::routes::{REMOTE_INVITE_MAX_FAILED_ATTEMPTS, REMOTE_INVITE_TTL_SECONDS};
 
@@ -171,13 +174,41 @@ fn founding_agent(pin: Option<&str>) -> ureq::Agent {
     }
 }
 
-fn founding_post_json(
+pub(crate) fn founding_post_json(
     url: &str,
     body: &serde_json::Value,
     pin: Option<&str>,
 ) -> std::result::Result<(u16, serde_json::Value), String> {
-    let agent = founding_agent(pin);
-    match agent.post(url).send_json(body.clone()) {
+    founding_reply(founding_agent(pin).post(url).send_json(body.clone()))
+}
+
+/// [`founding_post_json`], signed with this box's node key over `path`:
+/// the part of `url` the other box's handler sees.
+fn founding_post_signed(
+    url: &str,
+    path: &str,
+    body: &serde_json::Value,
+    pin: Option<&str>,
+    node: &([u8; 32], ed25519_dalek::SigningKey),
+) -> std::result::Result<(u16, serde_json::Value), String> {
+    let bytes = body.to_string().into_bytes();
+    let now = now_epoch();
+    let signature = crate::sync::node_auth_sign(&node.1, "POST", path, "", now, &bytes);
+    founding_reply(
+        founding_agent(pin)
+            .post(url)
+            .set("Content-Type", "application/json")
+            .set("X-Node-Pubkey", &hex_encode(&node.0))
+            .set("X-Node-Signature", &hex_encode(&signature))
+            .set("X-Node-Timestamp", &now.to_string())
+            .send_bytes(&bytes),
+    )
+}
+
+fn founding_reply(
+    reply: std::result::Result<ureq::Response, ureq::Error>,
+) -> std::result::Result<(u16, serde_json::Value), String> {
+    match reply {
         Ok(resp) => {
             let status = resp.status();
             Ok((status, resp.into_json().unwrap_or(serde_json::Value::Null)))
@@ -224,6 +255,24 @@ fn founding_validate_box(
         .map(|s| s.to_string());
     let pin = observed.lock().ok().and_then(|slot| slot.clone());
     Ok((founder, pin))
+}
+
+/// Host and port of a box URL that other boxes can dial. `None` for one
+/// with a path: boxes sync at the root of a host and port.
+pub(crate) fn box_url_endpoint(url: &str) -> Option<(String, u16)> {
+    let rest = url.trim().trim_end_matches('/').strip_prefix("https://")?;
+    if rest.is_empty() || rest.contains(['/', '?', '#', '@']) {
+        return None;
+    }
+    let bracket = rest.rfind(']').unwrap_or(0);
+    match rest[bracket..].rfind(':') {
+        Some(at) => {
+            let (host, port) = rest.split_at(bracket + at);
+            Some((host.to_string(), port[1..].parse().ok().filter(|p| *p != 0)?))
+                .filter(|(host, _)| !host.is_empty())
+        }
+        None => Some((rest.to_string(), 443)),
+    }
 }
 
 fn frontdoor_refuse_neighborhood(state: &ApiState) -> Option<Response> {
@@ -577,7 +626,16 @@ pub(crate) fn handle_frontdoor_inbox(state: &ApiState, request: &Request) -> Res
 /// (`POST /d/<dataset>/neighborhood/accept`, the P2/P3
 /// precedent) and marks the invite accepted only when the
 /// founding box records it.
-pub(crate) fn handle_frontdoor_accept(state: &ApiState, request: &Request) -> Response {
+///
+/// Accepting also brings the neighborhood here: a dataset of its own on
+/// this box, and the two boxes paired for that dataset only (William,
+/// Dec 20, 2026). The reply's `neighborhood_dataset` is its name here,
+/// and `synced` whether its records have arrived yet.
+pub(crate) fn handle_frontdoor_accept(
+    state: &ApiState,
+    request: &Request,
+    on_box: Option<&DatasetRouter>,
+) -> Response {
     if let Some(r) = frontdoor_refuse_neighborhood(state) {
         return r;
     }
@@ -622,6 +680,29 @@ pub(crate) fn handle_frontdoor_accept(state: &ApiState, request: &Request) -> Re
             Err(_) => return Response::json_error(500, "Store error"),
         }
     };
+    let joining = NeighborhoodIdentity {
+        founder_pubkey: invite.neighborhood_founder_pubkey,
+        name: invite.neighborhood_name.clone(),
+        household_id: invite.neighborhood_household_id.clone(),
+    };
+    // Accepted already, but the app never heard where it is.
+    if invite.status == "accepted"
+        && invite.invited_household_founder_pubkey.is_none_or(|invited| invited == requester)
+    {
+        if let Some((name, hood)) = on_box.and_then(|router| router.held_neighborhood(&joining)) {
+            let synced = crate::store::lock_store(&hood.store).clan_config_get().is_some();
+            return Response::json(
+                200,
+                json!({
+                    "status": "accepted",
+                    "invite_id": invite_id,
+                    "neighborhood_dataset": name,
+                    "synced": synced,
+                })
+                .to_string(),
+            );
+        }
+    }
     if invite.status != "pending" && invite.status != "delivered" {
         founding_reject("accept of a resolved invite");
         return Response::json_error(409, "Invite is not pending");
@@ -656,6 +737,18 @@ pub(crate) fn handle_frontdoor_accept(state: &ApiState, request: &Request) -> Re
         founding_reject("accept without a founding box URL");
         return Response::json_error(502, "Founding box unreachable (no founding_box_url); submit the accept signature to the founding box directly");
     }
+    let Some(router) = on_box else {
+        founding_reject("accept on a box that serves no neighborhoods");
+        return Response::json_error(500, "Neighborhoods are unavailable on this box");
+    };
+    let Some(node) = crate::sync::own_node_key() else {
+        founding_reject("accept: this box has no node key to pair with");
+        return Response::json_error(500, "Node key unavailable");
+    };
+    let joined = match router.join_neighborhood(&joining, &invite.neighborhood_dataset) {
+        Ok(joined) => joined,
+        Err(r) => return r,
+    };
     let mut accept_body = json!({
         "neighborhood_founder_pubkey": hex_encode(&invite.neighborhood_founder_pubkey),
         "household_founder_pubkey": hex_encode(&requester),
@@ -663,6 +756,12 @@ pub(crate) fn handle_frontdoor_accept(state: &ApiState, request: &Request) -> Re
         "accepted_at": accepted_at,
         "accept_signature": hex_encode(&accept_signature),
     });
+    // How the founding box reaches this one: the address it was invited
+    // at, else this box's own.
+    let (address, port) = box_url_endpoint(&invite.target_box_url)
+        .unwrap_or_else(|| (state.node_address.clone(), state.node_api_port));
+    accept_body["box"] = own_box_json(state, &address, port);
+    accept_body["box"]["node_pubkey"] = json!(hex_encode(&node.0));
     // Forward a founder-signed family roster when the client
     // supplied one, so the founding hood records the family's
     // HOME (its member roster), not a hood user.
@@ -673,25 +772,93 @@ pub(crate) fn handle_frontdoor_accept(state: &ApiState, request: &Request) -> Re
         "{}/d/{}/neighborhood/accept",
         invite.founding_box_url, invite.neighborhood_dataset
     );
-    let member = match founding_post_json(&url, &accept_body, invite.founding_tls_cert_sha256.as_deref()) {
+    let pin = invite.founding_tls_cert_sha256.as_deref();
+    let sent = founding_post_signed(&url, "/neighborhood/accept", &accept_body, pin, &node);
+    let member = match sent {
         Ok((200, member)) => member,
         Ok((code, resp)) => {
             founding_reject(&format!("accept forwarding refused {code}: {resp}"));
+            router.undo_join(&joined);
             return Response::json_error(502, "Founding box refused the acceptance");
         }
         Err(e) => {
             founding_reject(&format!("accept forwarding failed: {e}"));
+            router.undo_join(&joined);
             return Response::json_error(502, "Founding box unreachable; try again when it is reachable");
         }
     };
+    // The founding box has the family now, so nothing below undoes the
+    // join; a retry of the acceptance finishes what failed.
+    let Some(hood) = router.dataset_state(&joined.name) else {
+        return Response::json_error(500, "Internal error");
+    };
+    match founding_box(&invite, &member) {
+        Some(founding) if founding.node_pubkey == node.0 => {}
+        Some(founding) => {
+            let paired = crate::store::lock_store(&hood.store).box_pair_for_family(
+                &invite.neighborhood_founder_pubkey,
+                &founding,
+                now_epoch(),
+            );
+            if let Err(e) = paired {
+                founding_reject(&format!("accept: pairing the founding box failed: {e}"));
+                return Response::json_error(500, "Store error");
+            }
+            hood.request_sync(0);
+        }
+        None => {
+            founding_reject("accept: the founding box did not say how to reach it");
+            return Response::json_error(502, "Founding box did not connect; update it and try again");
+        }
+    }
     {
         let store = crate::store::lock_store(&state.store);
         let _ = store.founding_invite_set_status(&invite_id, "accepted", Some(accepted_at));
     }
     Response::json(
         200,
-        json!({ "status": "accepted", "invite_id": invite_id, "member": member }).to_string(),
+        json!({
+            "status": "accepted",
+            "invite_id": invite_id,
+            "member": member,
+            "neighborhood_dataset": joined.name,
+            "synced": wait_for_neighborhood(router, &hood),
+        })
+        .to_string(),
     )
+}
+
+/// The founding box as this one will dial it: at the address the invite
+/// came from, else the one it gives for itself.
+fn founding_box(
+    invite: &crate::frontdoor::tables::FoundingInvite,
+    reply: &serde_json::Value,
+) -> Option<FamilyBox> {
+    let mut founding = family_box_from_json(reply.get("box")?)?;
+    if let Some((address, port)) = box_url_endpoint(&invite.founding_box_url) {
+        if port != founding.api_port {
+            founding.tls_cert_sha256 = invite.founding_tls_cert_sha256.clone();
+        }
+        founding.address = address;
+        founding.api_port = port;
+    }
+    Some(founding)
+}
+
+/// Give the first sync a few seconds, so the app opens a neighborhood
+/// that is there. Says whether its record arrived. Kept short: apps give
+/// up on a reply after 15 seconds, and reaching the other box may take 10.
+fn wait_for_neighborhood(router: &DatasetRouter, hood: &ApiState) -> bool {
+    let arrived = || crate::store::lock_store(&hood.store).clan_config_get().is_some();
+    if router.syncs_datasets() {
+        for _ in 0..8 {
+            if arrived() {
+                return true;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(500));
+        }
+    }
+    arrived()
 }
 
 /// `POST /frontdoor/inbox/decline` — the invited household's
@@ -889,5 +1056,25 @@ pub(crate) fn handle_frontdoor_declined(state: &ApiState, request: &Request) -> 
             json!({ "status": "declined", "invite_id": invite_id }).to_string(),
         ),
         Err(_) => Response::json_error(500, "Store error"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::box_url_endpoint;
+
+    #[test]
+    fn a_box_url_gives_the_host_and_port_to_sync_with() {
+        let at = |host: &str, port| Some((host.to_string(), port));
+        assert_eq!(box_url_endpoint("https://10.0.0.2:8000"), at("10.0.0.2", 8000));
+        assert_eq!(box_url_endpoint(" https://box.example/ "), at("box.example", 443));
+        assert_eq!(box_url_endpoint("https://[fd00::1]:8000"), at("[fd00::1]", 8000));
+        assert_eq!(box_url_endpoint("https://[fd00::1]"), at("[fd00::1]", 443));
+        for not_dialable in [
+            "", "box.example:8000", "http://box.example", "https://box.example/api",
+            "https://user@box.example", "https://box.example:0", "https://box.example:99999", "https://:8000",
+        ] {
+            assert_eq!(box_url_endpoint(not_dialable), None, "{not_dialable}");
+        }
     }
 }

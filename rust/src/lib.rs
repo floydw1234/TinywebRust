@@ -1174,8 +1174,6 @@ struct ExtraDataset {
     name: String,
     store: Arc<Mutex<Store>>,
     blob_dir: PathBuf,
-    posture: DatasetPosture,
-    validator_off: bool,
 }
 
 /// Box-owned values startup hands to dataset construction:
@@ -1306,6 +1304,73 @@ fn build_dataset_router(
             neighborhood_manifest_path(),
         )
         .with_dev_bench(config.bench_dir.clone(), config.dev_key.clone()))
+}
+
+/// Sync one dataset with its own peers until the box stops or the
+/// dataset is retired: every interval, and early when asked
+/// ([`api::ApiState::request_sync`]). Its ingest pipeline is its own,
+/// with no UDP gossip.
+fn start_dataset_sync_loop(
+    name: String,
+    state: api::ApiState,
+    validation_config: GossipValidationConfig,
+    decryptor: gossip::EnvelopeDecryptor,
+    hood_homes: hood_homes::HoodHomeStores,
+    hostname: String,
+    running: Arc<AtomicBool>,
+) {
+    if state.validator_off {
+        println!("sync: dataset \"{name}\" sync loop skipped (validator off on this box)");
+        return;
+    }
+    let mut service = GossipService::new(0, None, None);
+    let pipeline = service.attach_ingest(state.store.clone(), validation_config, Some(decryptor));
+    arm_dataset_pipeline(&pipeline, false);
+    // Set only when this box reads the dataset (FULL).
+    if let Some(scanner) = state.scanner.clone() {
+        pipeline.set_scanner(scanner);
+    }
+    println!("sync: dataset \"{name}\" sync loop started (/d/{name})");
+    std::thread::spawn(move || {
+        let interval = std::env::var("TINYWEB_SYNC_INTERVAL_SECONDS")
+            .ok()
+            .and_then(|v| v.parse::<u64>().ok())
+            .filter(|n| *n >= 5)
+            .unwrap_or(300);
+        let mut waited = 0u64;
+        while running.load(Ordering::SeqCst) && !state.is_retired() {
+            std::thread::sleep(std::time::Duration::from_secs(1));
+            // Retired while asleep: another loop may already have its place.
+            if state.is_retired() {
+                break;
+            }
+            waited += 1;
+            if waited < interval && !state.take_due_sync() {
+                continue;
+            }
+            waited = 0;
+            let prefix = {
+                let store = crate::store::lock_store(&state.store);
+                crate::sync::dataset_sync_prefix(&store, &name)
+            };
+            let prefix = match prefix {
+                Ok(prefix) => prefix,
+                Err(e) => {
+                    eprintln!("sync: dataset \"{name}\" round skipped: {e}");
+                    continue;
+                }
+            };
+            crate::sync::run_dataset_sync_rounds_with_home_validator(
+                &state.store,
+                hood_homes.clone(),
+                &pipeline,
+                &hostname,
+                state.blob_dir.clone(),
+                &prefix,
+                true,
+            );
+        }
+    });
 }
 
 /// STUN is optional (calls fall back to TURN/direct): try to start
@@ -1462,6 +1527,7 @@ pub fn run() -> i32 {
         founder_pubkey_hex(&s)
     };
     let mut extra_datasets: Vec<ExtraDataset> = Vec::new();
+    let mut any_full = false;
     for name in &config.datasets {
         if let Err(e) = ensure_dataset_directories(name) {
             eprintln!("error: failed to create directories for dataset \"{name}\": {e}");
@@ -1503,6 +1569,7 @@ pub fn run() -> i32 {
             primary_founder_id.as_deref(),
         );
         log_dataset_line(name, &extra_db_path, founder_id.as_deref(), posture, posture_reason);
+        any_full |= posture == DatasetPosture::Full;
         let validator_off = !validator_enabled_for(&config, name);
         if validator_off {
             println!(
@@ -1515,8 +1582,6 @@ pub fn run() -> i32 {
             name: name.clone(),
             store: extra_store,
             blob_dir: dataset_blob_dir(name),
-            posture,
-            validator_off,
         });
     }
 
@@ -1631,8 +1696,7 @@ pub fn run() -> i32 {
     // key there is nothing to sign flags with, so scanning stays
     // off and the node says so once, plainly. No message content
     // is ever logged.
-    let any_full = posture == DatasetPosture::Full
-        || extra_datasets.iter().any(|d| d.posture == DatasetPosture::Full);
+    any_full |= posture == DatasetPosture::Full;
     let mut box_signing_key: Option<SigningKey> = None;
     let mut shared_classifier: Option<Arc<dyn scanner::TextClassifier>> = None;
     if !any_full {
@@ -1761,8 +1825,7 @@ pub fn run() -> i32 {
     // the sync loops below so each extra dataset's ingest pipeline
     // takes that dataset's own scanner from its built state
     // (`build_dataset_state` derives it); extras get no gossip
-    // service (P1: API only). The sync loops iterate a clone of the
-    // extras opened above.
+    // service (P1: API only).
     let shared_api = SharedApiServices {
         wake_service,
         turn_service,
@@ -1779,7 +1842,6 @@ pub fn run() -> i32 {
         node_pubkey: keystore::keystore_get_public_key().ok(),
         tls_cert_sha256: tls_identity.cert_sha256.clone(),
     };
-    let sync_extras = extra_datasets.clone();
     let router = match build_dataset_router(
         &shared_api,
         &config,
@@ -1940,64 +2002,19 @@ pub fn run() -> i32 {
         // prefix. LIGHT datasets sync without a scanner.
         let box_hood_homes =
             hood_homes::HoodHomeStores::register(store.clone(), box_scanner.clone());
-        for extra in &sync_extras {
-            if extra.validator_off {
-                println!(
-                    "sync: dataset \"{}\" sync loop skipped (validator off on this box)",
-                    extra.name
-                );
-                continue;
-            }
-            let mut ds_service = GossipService::new(0, None, None);
-            let ds_pipeline = ds_service.attach_ingest(
-                extra.store.clone(),
+        let ds_running = cleanup_running.clone();
+        let ds_hostname = config.hostname.clone();
+        router.start_dataset_sync(Arc::new(move |name, state| {
+            start_dataset_sync_loop(
+                name,
+                state,
                 validation_config,
-                Some(decryptor.clone()),
+                decryptor.clone(),
+                box_hood_homes.clone(),
+                ds_hostname.clone(),
+                ds_running.clone(),
             );
-            arm_dataset_pipeline(&ds_pipeline, extra.validator_off);
-            let ds_validator_enabled = !extra.validator_off;
-            // This dataset's own scanner, built by
-            // `build_dataset_state` on its own reader keypair.
-            if extra.posture == DatasetPosture::Full {
-                if let Some(scanner) =
-                    router.dataset_state(&extra.name).and_then(|s| s.scanner.clone())
-                {
-                    ds_pipeline.set_scanner(scanner);
-                }
-            }
-            let ds_store = extra.store.clone();
-            let ds_hood_homes = box_hood_homes.clone();
-            let ds_running = cleanup_running.clone();
-            let ds_hostname = config.hostname.clone();
-            let ds_blob_dir = extra.blob_dir.clone();
-            let ds_prefix = format!("/d/{}", extra.name);
-            let ds_name = extra.name.clone();
-            std::thread::spawn(move || {
-                let interval = std::env::var("TINYWEB_SYNC_INTERVAL_SECONDS")
-                    .ok()
-                    .and_then(|v| v.parse::<u64>().ok())
-                    .filter(|n| *n >= 5)
-                    .unwrap_or(300);
-                let mut waited = 0u64;
-                while ds_running.load(Ordering::SeqCst) {
-                    std::thread::sleep(std::time::Duration::from_secs(1));
-                    waited += 1;
-                    if waited >= interval {
-                        waited = 0;
-                        crate::sync::run_dataset_sync_rounds_with_home_validator(
-                            &ds_store,
-                            ds_hood_homes.clone(),
-                            &ds_pipeline,
-                            &ds_hostname,
-                            ds_blob_dir.clone(),
-                            &ds_prefix,
-                            ds_validator_enabled,
-                        );
-                    }
-                }
-            });
-            println!("sync: dataset \"{ds_name}\" sync loop started (/d/{ds_name})");
-        }
+        }));
     }
 
     // HTTP API (C `start_http_api` / `gossip_api_start`): the
@@ -2380,8 +2397,6 @@ mod tests {
                 name: name.clone(),
                 store: fresh_store(),
                 blob_dir: dataset_blob_dir(name),
-                posture: DatasetPosture::Full,
-                validator_off: !validator_enabled_for(config, name),
             })
             .collect();
         build_dataset_router(

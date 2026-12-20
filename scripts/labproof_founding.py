@@ -29,14 +29,8 @@ found/accept each founder supplies a founder-signed family_roster
 copies replicate — the peer merge refuses unsigned box-derived
 placeholders by design.
 
-Current model (CB-1): primary founder setup only (hood founder
-setup retired Dec 16); found/admit/accept run before pairing.
-Pair approval on B's still-empty hood store goes through the
-box-local home founder bootstrap (FB approves; FA, a non-local
-founder on B, must be refused); if neither approver succeeds the
-script stops there with an explicit bootstrap message (exit 2)
-instead of seeding any workaround. The replication steps after
-pairing run only when pairing approves on both boxes.
+Accepting the invite pairs the two boxes for that neighborhood
+(William, Dec 20, 2026); this script sends no pairing request.
 """
 import hashlib, json, os, struct, sys, time
 from urllib.parse import urlparse
@@ -155,41 +149,6 @@ def wait_status(base, founder_pk, want, timeout=240):
         time.sleep(5)
     return False, last
 
-def pair_hood():
-    _, ha = h.jhttp("GET", A, "/health"); _, hb = h.jhttp("GET", B, "/health")
-    from nacl.signing import SigningKey
-    a_pk = bytes(SigningKey(open(A_NODE_KEY, 'rb').read()[:32]).verify_key).hex()
-    b_pk = bytes(SigningKey(open(B_NODE_KEY, 'rb').read()[:32]).verify_key).hex()
-    s, v = h.node_req(A_NODE_KEY, "POST", B, "/d/hood/sync/pair/request",
-                      {"node_pubkey": a_pk, "address": A_HOST, "api_port": A_PORT,
-                       "gossip_port": 19021, "tls_cert_sha256": ha.get("tls_cert_sha256")})
-    report("pair: A->B hood pair request", s == 200, f"{s} {v}")
-    b_results = []
-    rid = v.get("request_id")
-    if rid:
-        # FA is a non-local founder on B and must be refused (401);
-        # FB is B's box-local home founder and approves on B's
-        # still-empty hood store through the pair bootstrap. Both
-        # outcomes are checked exactly; neither is a pass-by-default.
-        s2, v2 = h.req(FA, "POST", B, "/d/hood/sync/pair/approve", {"request_id": rid})
-        b_results.append(("FA", s2))
-        report("pair: B refuses FA approver (non-local founder, by design)", s2 == 401, f"{s2} {v2}")
-        s2, v2 = h.req(FB, "POST", B, "/d/hood/sync/pair/approve", {"request_id": rid})
-        b_results.append(("FB", s2))
-        report("pair: B approves A (hood, by FB)", s2 == 200, f"{s2} {v2}")
-    s, v = h.node_req(B_NODE_KEY, "POST", A, "/d/hood/sync/pair/request",
-                      {"node_pubkey": b_pk, "address": B_HOST, "api_port": B_PORT,
-                       "gossip_port": 19022, "tls_cert_sha256": hb.get("tls_cert_sha256")})
-    report("pair: B->A hood pair request", s == 200, f"{s} {v}")
-    a_ok = False
-    rid = v.get("request_id")
-    if rid:
-        s2, v2 = h.req(FA, "POST", A, "/d/hood/sync/pair/approve", {"request_id": rid})
-        a_ok = s2 == 200
-        report("pair: A approves B (hood, by FA)", a_ok, f"{s2} {v2}")
-    b_ok = any(s2 == 200 for _, s2 in b_results)
-    return hb, a_ok, b_ok, b_results
-
 def main():
     # Setup (current model, CB-1): primary founder setup only, on A and
     # B. Hood datasets hold families, not seeded founder rows; hood
@@ -261,23 +220,8 @@ def main():
     hs, st = member_status(A, FB.member_pk.hex())
     report("accept: B active on founding hood (A)", hs == 200 and st == "active", f"members HTTP {hs} status for B on A={st}")
 
-    # Pair hood datasets only after found/admit/accept (current model).
-    # On B's still-empty hood store the box-local home founder (FB)
-    # approves through the pair bootstrap; if both approvers refuse,
-    # stop explicitly there, with no seeded workaround and no silent
-    # pass. Replication steps below run only when pairing approves
-    # on both boxes.
-    hb_health, a_ok, b_ok, b_results = pair_hood()
-    b_both_401 = len(b_results) == 2 and all(s2 == 401 for _, s2 in b_results)
-    if not b_ok and b_both_401:
-        print("STOP bootstrap: POST /d/hood/sync/pair/approve on B (empty hood store) has no authorized pair-approver: FA and FB both 401 User not registered. Pairing bootstrap missing on this server; replication-dependent founding steps not run.", flush=True)
-        print("FOUNDING LIVE: STOPPED at pair-approve bootstrap (exit 2; not a pass)", flush=True)
-        return 2
-    if not (a_ok and b_ok):
-        failed = [n for n, ok in RESULTS if not ok]
-        print(f"FOUNDING LIVE: {len(RESULTS) - len(failed)}/{len(RESULTS)} passed")
-        return 1
-    time.sleep(8)
+    # Accepting paired the two boxes; this script never does.
+    _, hb_health = h.jhttp("GET", B, "/health")
 
     # Clan-config replicates to B's hood.
     clan_ok, last = False, None

@@ -43,7 +43,7 @@ pub use self::http::{inbound_body_byte_limit, MAX_BODY_BYTES, Request, Response}
 pub use self::paths::{route, Route};
 pub use self::server::{ApiServer, RelayServer};
 
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -264,6 +264,9 @@ pub struct ApiState {
     /// self-withdrawal, whose flagged copy stays). Once set,
     /// every request on this state refuses 404.
     pub retired: Arc<AtomicBool>,
+    /// When this dataset should next sync ahead of its interval, in
+    /// unix seconds; 0 when nothing asked for it.
+    pub sync_due: Arc<AtomicU64>,
 }
 
 impl ApiState {
@@ -296,6 +299,7 @@ impl ApiState {
             enroll_begin_throttle: Arc::new(EnrollBeginThrottle::new()),
             tls_cert_sha256: None,
             retired: Arc::new(AtomicBool::new(false)),
+            sync_due: Arc::new(AtomicU64::new(0)),
         }
     }
 
@@ -330,6 +334,7 @@ impl ApiState {
             enroll_begin_throttle: Arc::new(EnrollBeginThrottle::new()),
             tls_cert_sha256: None,
             retired: Arc::new(AtomicBool::new(false)),
+            sync_due: Arc::new(AtomicU64::new(0)),
         }
     }
 
@@ -436,6 +441,23 @@ impl ApiState {
 
     pub fn is_retired(&self) -> bool {
         self.retired.load(Ordering::SeqCst)
+    }
+
+    /// Ask this dataset's sync loop for a round `in_seconds` from now.
+    pub fn request_sync(&self, in_seconds: u64) {
+        self.sync_due
+            .store(now_epoch().saturating_add(in_seconds), Ordering::SeqCst);
+    }
+
+    /// Whether an early round is due. Answers yes once per request.
+    pub fn take_due_sync(&self) -> bool {
+        let due = self.sync_due.load(Ordering::SeqCst);
+        due != 0
+            && now_epoch() >= due
+            && self
+                .sync_due
+                .compare_exchange(due, 0, Ordering::SeqCst, Ordering::SeqCst)
+                .is_ok()
     }
 
     pub fn mark_retired(&self) {
@@ -1029,7 +1051,7 @@ fn handle_box_request(
             _ => Response::json_error(405, "Method Not Allowed"),
         },
         Route::FrontdoorAccept => match request.method.as_str() {
-            "POST" => handle_frontdoor_accept(state, request),
+            "POST" => handle_frontdoor_accept(state, request, on_box),
             _ => Response::json_error(405, "Method Not Allowed"),
         },
         Route::FrontdoorDecline => match request.method.as_str() {

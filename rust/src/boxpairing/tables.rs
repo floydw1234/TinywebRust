@@ -22,6 +22,16 @@ pub struct BoxPairRequest {
     pub resolved_at: Option<u64>,
 }
 
+/// A family's box, as the other one will reach it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FamilyBox {
+    pub node_pubkey: [u8; PUBKEY_SIZE],
+    pub address: String,
+    pub api_port: u16,
+    pub gossip_port: u16,
+    pub tls_cert_sha256: Option<String>,
+}
+
 impl Store {
     /// Open or refresh a pending box-pair request for `node_pubkey`.
     /// A duplicate from the same key while `pending` updates
@@ -165,6 +175,73 @@ impl Store {
         }
         self.conn.execute_batch("COMMIT")?;
         Ok(true)
+    }
+
+    /// Pair the box a family joined with, on the strength of both
+    /// founders' signatures (William, Dec 20, 2026): accepting the
+    /// invite is the approval, in this neighborhood's dataset only.
+    /// The box is remembered as `household_founder`'s, so removing the
+    /// family drops it; it replaces any earlier box of theirs.
+    pub fn box_pair_for_family(
+        &self,
+        household_founder: &[u8; PUBKEY_SIZE],
+        joining: &FamilyBox,
+        now: u64,
+    ) -> Result<()> {
+        self.box_pair_drop_family(household_founder, now)?;
+        self.neighborhood_drop_mesh_peer(&joining.node_pubkey)?;
+        self.conn.execute(
+            "UPDATE box_pair_requests SET status = 'pending', tls_cert_sha256 = NULL WHERE node_pubkey = ?",
+            params![&joining.node_pubkey[..]],
+        )?;
+        let id = self.box_pair_upsert_request(
+            &joining.node_pubkey,
+            &joining.address,
+            joining.gossip_port,
+            joining.api_port,
+            joining.tls_cert_sha256.as_deref(),
+            now,
+        )?;
+        if !self.box_pair_approve(id, now)? {
+            return Err(invalid("the joining box could not be paired"));
+        }
+        self.conn.execute(
+            "UPDATE box_pair_requests SET household_founder_pubkey = ? WHERE id = ?",
+            params![&household_founder[..], id],
+        )?;
+        Ok(())
+    }
+
+    /// The box `household_founder`'s family joined with, while paired.
+    pub fn box_pair_of_family(
+        &self,
+        household_founder: &[u8; PUBKEY_SIZE],
+    ) -> Result<Option<BoxPairRequest>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT id, node_pubkey, address, gossip_port, api_port, tls_cert_sha256, status, requested_at, resolved_at FROM box_pair_requests WHERE household_founder_pubkey = ? AND status = 'approved'",
+        )?;
+        let mut rows = stmt.query(params![&household_founder[..]])?;
+        match rows.next()? {
+            Some(row) => Ok(Some(box_pair_from_row(row)?)),
+            None => Ok(None),
+        }
+    }
+
+    /// Stop trusting the box a family joined with. Returns it.
+    pub fn box_pair_drop_family(
+        &self,
+        household_founder: &[u8; PUBKEY_SIZE],
+        now: u64,
+    ) -> Result<Option<BoxPairRequest>> {
+        let Some(paired) = self.box_pair_of_family(household_founder)? else {
+            return Ok(None);
+        };
+        self.neighborhood_drop_mesh_peer(&paired.node_pubkey)?;
+        self.conn.execute(
+            "UPDATE box_pair_requests SET status = 'denied', resolved_at = ?, household_founder_pubkey = NULL WHERE id = ?",
+            params![now as i64, paired.id],
+        )?;
+        Ok(Some(paired))
     }
 
     /// Mark a pending request denied. Returns `false` when no
