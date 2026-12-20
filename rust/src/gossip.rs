@@ -1074,15 +1074,24 @@ impl IngestPipeline {
         // stored or forwarded: signed, by a device trusted here, and
         // allowed. (Records name a device key as sender, so step 2
         // still gates which *nodes* may relay them.)
-        if let Some(kind) = crate::content::kind(header.content_type) {
-            let store = crate::store::lock_store(&self.store);
-            kind.check_record(&store, envelope, now_epoch())
-                .map_err(|e| Error::Validation(format!("{} rejected: {e}", kind.rules().name)))?;
-        }
+        // The check also says how long its type is kept, the same
+        // answer the submit path uses; unknown types keep the usual time.
+        let keep = match crate::content::kind(header.content_type) {
+            Some(kind) => {
+                let store = crate::store::lock_store(&self.store);
+                kind.check_record(&store, envelope, now_epoch())
+                    .map_err(|e| {
+                        Error::Validation(format!("{} rejected: {e}", kind.rules().name))
+                    })?
+                    .keep
+            }
+            None => crate::content::Keep::Usual,
+        };
 
         // 3. Deduplication: SHA-256 of the serialized envelope.
         let digest = store::location_store_compute_digest_envelope(envelope);
-        let expires_at = validation::gossip_validation_expiration(envelope, &self.config);
+        let usual = validation::gossip_validation_expiration(envelope, &self.config);
+        let expires_at = keep.expires_at(usual);
         {
             let store = crate::store::lock_store(&self.store);
             if store.gossip_store_has_seen(&digest)? {
@@ -1091,6 +1100,19 @@ impl IngestPipeline {
                     source_label(source),
                     hex(&header.sender_pubkey)
                 );
+                return Ok(());
+            }
+            // Already past its type's keep time (an old call signal
+            // passed on late): not stored, shown or forwarded. It is
+            // marked seen for the usual time so repeats stay quiet.
+            if expires_at <= now_epoch() {
+                eprintln!(
+                    "gossip ingest: dropped expired envelope from {} sender={} content_type={} (kept until {expires_at})",
+                    source_label(source),
+                    hex(&header.sender_pubkey),
+                    header.content_type
+                );
+                store.gossip_store_mark_seen(&digest, usual.max(now_epoch().saturating_add(1)))?;
                 return Ok(());
             }
             // 4. Store envelope + recipients, then mark seen.
@@ -2004,6 +2026,149 @@ mod tests {
     /// Sync ingest (source `None`) must fold signed household
     /// records into the same read tables the API submit path
     /// updates — not only store them in `gossip_envelopes`.
+    /// A member with one phone, whose device key the box trusts as
+    /// a sender, as when a paired box passes its records on.
+    fn passing_member(
+        store: &Arc<Mutex<Store>>,
+        name: &str,
+    ) -> crate::keystore::MemberKeystore {
+        let mut ks = crate::keystore::MemberKeystore::new();
+        ks.generate_member_key().unwrap();
+        let device_pk = ks.add_device_key("phone").unwrap();
+        let member_pk = ks.member_public_key().unwrap();
+        let now = now_epoch().saturating_sub(10_000);
+        let cert = crate::identity::issue_device_certificate(&ks, "phone", now, 0).unwrap();
+        {
+            let guard = store.lock().unwrap();
+            guard.user_register(&member_pk, name).unwrap();
+            guard.device_add(&cert, now).unwrap();
+            guard.node_trust_add(&device_pk, None, "seed").unwrap();
+        }
+        ks
+    }
+
+    fn passed_on_call_signal(
+        store: &Arc<Mutex<Store>>,
+        created_at: u64,
+    ) -> Envelope {
+        let alice = passing_member(store, "Alice");
+        let bob = passing_member(store, "Bob");
+        let signal = crate::proto::CallSignal {
+            call_id: vec![7u8; 16],
+            kind: "end".to_string(),
+            from_member_pubkey: Vec::new(),
+            from_device_pubkey: Vec::new(),
+            to_member_pubkey: bob.member_public_key().unwrap().to_vec(),
+            to_device_pubkey: bob.device_public_key("phone").unwrap().to_vec(),
+            media_fingerprint: "AA:BB:CC".to_string(),
+            payload: String::new(),
+            created_at,
+            signature: Vec::new(),
+        };
+        crate::calls::build_call_signal_envelope(&alice, "phone", &signal).unwrap()
+    }
+
+    fn stored_expiry(store: &Arc<Mutex<Store>>, content_type: u32) -> Vec<u64> {
+        store
+            .lock()
+            .unwrap()
+            .gossip_store_fetch_recent_envelopes_by_type(content_type, 10)
+            .unwrap()
+            .iter()
+            .map(|e| e.expires_at)
+            .collect()
+    }
+
+    /// A call signal passed on by another box is kept an hour from
+    /// when it was made, as on the box it was submitted to, not the
+    /// usual message time.
+    #[test]
+    fn passed_on_call_signal_keeps_its_hour() {
+        let store = test_store();
+        let created_at = now_epoch().saturating_sub(60);
+        let env = passed_on_call_signal(&store, created_at);
+        let mut service = GossipService::new(0, None, None);
+        let pipeline = service.attach_ingest(store.clone(), test_config(), None);
+        pipeline.ingest_envelope(&env, None).unwrap();
+        assert_eq!(
+            stored_expiry(&store, crate::calls::CONTENT_CALL_SIGNAL),
+            vec![created_at + crate::calls::CALL_SIGNAL_RETENTION_SECONDS]
+        );
+    }
+
+    /// One that arrives already past its hour is not stored, and a
+    /// second delivery of it is a quiet duplicate.
+    #[test]
+    fn passed_on_call_signal_past_its_hour_is_not_stored() {
+        let store = test_store();
+        let created_at = now_epoch().saturating_sub(2 * 3_600);
+        let env = passed_on_call_signal(&store, created_at);
+        let mut service = GossipService::new(0, None, None);
+        let pipeline = service.attach_ingest(store.clone(), test_config(), None);
+        pipeline.ingest_envelope(&env, None).unwrap();
+        assert!(stored_expiry(&store, crate::calls::CONTENT_CALL_SIGNAL).is_empty());
+        assert!(store
+            .lock()
+            .unwrap()
+            .gossip_store_has_seen(&store::location_store_compute_digest_envelope(&env))
+            .unwrap());
+        pipeline.ingest_envelope(&env, None).unwrap();
+        assert!(stored_expiry(&store, crate::calls::CONTENT_CALL_SIGNAL).is_empty());
+    }
+
+    /// An event passed on by another box is kept at least until a
+    /// while after it ends, even when that is past the usual time.
+    #[test]
+    fn passed_on_event_keeps_until_after_it_ends() {
+        use crate::events::{build_event_envelope, EVENT_ID_SIZE};
+        let store = test_store();
+        let alice = passing_member(&store, "Alice");
+        let now = now_epoch();
+        let end = now + 60 * 86_400;
+        let event = crate::proto::CalendarEvent {
+            event_id: vec![0xE6; EVENT_ID_SIZE],
+            title: "Far picnic".to_string(),
+            notes: String::new(),
+            location: String::new(),
+            start_unix: (end - 3_600) as i64,
+            end_unix: end as i64,
+            timezone: "America/Denver".to_string(),
+            all_day: false,
+            rrule: String::new(),
+            created_by: Vec::new(),
+            actor_member_pubkey: Vec::new(),
+            actor_device_pubkey: Vec::new(),
+            created_at: now,
+            updated_at: now,
+            deleted: false,
+            signature: Vec::new(),
+        };
+        let env = build_event_envelope(&alice, "phone", &event).unwrap();
+        let mut service = GossipService::new(0, None, None);
+        let pipeline = service.attach_ingest(store.clone(), test_config(), None);
+        pipeline.ingest_envelope(&env, None).unwrap();
+        let kept = stored_expiry(&store, crate::events::CONTENT_CALENDAR_EVENT);
+        assert_eq!(kept.len(), 1);
+        let usual = now + test_config().message_ttl_seconds;
+        assert!(kept[0] > end && kept[0] > usual, "kept until {}", kept[0]);
+    }
+
+    /// Types without their own keep time still get the usual time.
+    #[test]
+    fn passed_on_message_keeps_the_usual_time() {
+        let store = test_store();
+        let (env, sender) = signed_envelope(0x73, 999);
+        trust_sender(&store, &sender);
+        let mut service = GossipService::new(0, None, None);
+        let pipeline = service.attach_ingest(store.clone(), test_config(), None);
+        pipeline.ingest_envelope(&env, None).unwrap();
+        let ts = env.header.as_ref().unwrap().timestamp;
+        assert_eq!(
+            stored_expiry(&store, 999),
+            vec![ts + test_config().message_ttl_seconds]
+        );
+    }
+
     #[test]
     fn sync_ingest_folds_event_game_and_chat_into_read_tables() {
         use crate::events::{build_event_envelope, EVENT_ID_SIZE};

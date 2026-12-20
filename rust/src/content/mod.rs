@@ -120,7 +120,8 @@ pub struct Here<'a> {
 pub struct Sound {
     /// The member it belongs to.
     pub owner: Vec<u8>,
-    /// How long this box keeps it, when a member submits it here.
+    /// How long this box keeps it, whether a member submits it here
+    /// or another box passes it on.
     pub keep: Keep,
     /// What to do once it is stored, when a member submits it here.
     pub then: Option<Then>,
