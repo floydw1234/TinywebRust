@@ -59,7 +59,7 @@ Options:
   --founder NAME      Founding member display name (default: Founder)
   --api-port N        HTTPS API port (default: 8000)
   --gossip-port N     Gossip UDP port (default: 9000)
-  --classifier off    Disable the ONNX box classifier at startup
+  --classifier off    Turn off scanning of monitored kids' messages
   --skip-founder      Do not run bootstrap-founder (fresh state only)
   --no-start          Install and configure, but do not start/verify
   --force             Replace an existing install (state/ is kept)
@@ -456,6 +456,25 @@ verify_health() {
     return 1
 }
 
+# Which message scanner the node says it started, in plain words, from
+# the part of its log after line $2. Boxes differ, and parents should
+# not have to read a log to learn what theirs does.
+scanner_report() {
+    local said
+    said="$(tail -n "+$(($2 + 1))" "$1" 2>/dev/null \
+        | grep -oE 'classifier=[a-z-]+|classifier: disabled by config' | tail -n 1 || true)"
+    case "$said" in
+        classifier=onnx-minilm)
+            echo "full. It flags messages to monitored kids by their meaning." ;;
+        classifier=wordlist-fallback)
+            echo "word list. It flags messages to monitored kids that use words on its list, and will miss others. The full scanner is not available on this box." ;;
+        "classifier: disabled by config")
+            echo "OFF, as chosen with --classifier off. Messages to monitored kids are not scanned." ;;
+        *)
+            echo "NOT RUNNING. Messages to monitored kids are not scanned. See $1." ;;
+    esac
+}
+
 main() {
     detect_platform
     if [ -z "$HOST_ARCH" ]; then
@@ -538,6 +557,8 @@ main() {
         die "API port $API_PORT is already in use on this host; pick another with --api-port (the installed box is in $PREFIX)"
     fi
 
+    local log_lines=0
+    [ -f "$PREFIX/node.log" ] && log_lines="$(wc -l < "$PREFIX/node.log")"
     info "starting node via $PREFIX/start.sh ..."
     (cd "$PREFIX" || exit 1; nohup ./start.sh </dev/null >>node.log 2>&1 & echo $! > tinyweb.pid)
     local pid
@@ -550,6 +571,7 @@ main() {
         echo "  Box dir:   $PREFIX"
         echo "  Health:    https://127.0.0.1:${API_PORT}/health"
         echo "  Log:       $PREFIX/node.log"
+        echo "  Scanner:   $(scanner_report "$PREFIX/node.log" "$log_lines")"
         echo "  Stop it:   $PREFIX/stop.sh"
         echo "  Start it:  $PREFIX/start.sh"
     else
