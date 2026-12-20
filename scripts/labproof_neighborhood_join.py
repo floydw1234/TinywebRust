@@ -4,12 +4,12 @@
 Starts two scratch boxes of its own (127.0.0.1 and 127.0.0.2) and stops only
 those. Both families found a neighborhood first, so every box already has a
 `hood` of its own. The script never sends a pairing request and never restarts
-a box: accepting an invite has to do all of it.
+a box: accepting an invite has to do all of it. Nor does it give the boxes
+keys: each makes its own, as a newly installed one does.
 
   python3 scripts/labproof_neighborhood_join.py <tinyweb binary> <empty dir>
 """
 import os, subprocess, sys, time
-from nacl.signing import SigningKey
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import labproof_p2p3 as h
 import labproof_founding as f
@@ -28,11 +28,7 @@ def check(name, ok, detail=""):
 
 def start(name, api, gossip):
     home = f"{ROOT}/{name}"
-    os.makedirs(f"{home}/state/keys", mode=0o700)
-    node = SigningKey.generate()
-    with open(f"{home}/state/keys/node_private.key", "wb") as key:
-        key.write(bytes(node) + bytes(node.verify_key))
-    os.chmod(f"{home}/state/keys/node_private.key", 0o600)
+    os.makedirs(home)
     env = dict(os.environ, TINYWEB_CLASSIFIER="off", TINYWEB_API_PORT=str(api),
                TINYWEB_GOSSIP_PORT=str(gossip), TINYWEB_SYNC_INTERVAL_SECONDS=str(INTERVAL))
     return subprocess.Popen([BIN], cwd=home, env=env, stdout=open(f"{home}/node.log", "w"),

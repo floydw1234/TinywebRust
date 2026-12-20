@@ -55,7 +55,7 @@ readelf -V /out/tinyweb-aarch64-debian-12 \
 EOF
 
 echo "== building tinyweb-aarch64-debian-12 in debian:bookworm =="
-docker run --name bw-artifact-build \
+docker run --platform linux/arm64 --name bw-artifact-build \
     -v "$REPO_ROOT:/src:ro" -v "$WORK/build.sh:/build.sh:ro" \
     -v "$REPO_ROOT/artifacts:/out" \
     debian:bookworm bash /build.sh
@@ -85,7 +85,7 @@ cat /tmp/health.json; echo
 echo "SMOKE OK: bookworm artifact runs and answers /health 200"
 EOF
     echo "== verifying artifact on stock debian:bookworm =="
-    docker run --name bw-artifact-smoke \
+    docker run --platform linux/arm64 --name bw-artifact-smoke \
         -v "$REPO_ROOT/artifacts:/bin-in:ro" \
         -v "$WORK/smoke.sh:/smoke.sh:ro" \
         debian:bookworm bash /smoke.sh

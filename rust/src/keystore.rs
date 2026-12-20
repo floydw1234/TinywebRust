@@ -746,6 +746,32 @@ impl Keystore {
         Ok(())
     }
 
+    /// [`ensure_node_keypair`], on this keystore.
+    fn ensure_raw_keypair(&mut self, key_path: &Path) -> Result<bool> {
+        let (mut secret, created) = match std::fs::read(key_path) {
+            Ok(bytes) => {
+                let secret = bytes.as_slice().try_into().map_err(|_| {
+                    invalid(&format!(
+                        "key file has invalid size {} (expected {SIGN_SECRET_SIZE})",
+                        bytes.len()
+                    ))
+                })?;
+                (secret, false)
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                let mut fresh = Keystore::new();
+                fresh.generate_keypair()?;
+                let secret = fresh.get_private_key()?;
+                write_key_bytes(key_path, &secret)?;
+                (secret, true)
+            }
+            Err(e) => return Err(Error::Io(e)),
+        };
+        let loaded = self.load_raw_ed25519_keypair(&secret);
+        secret.zeroize();
+        loaded.map(|()| created)
+    }
+
     /// Load a raw 64-byte Ed25519 secret key (C
     /// `keystore_load_raw_ed25519_keypair`); the public key is the
     /// upper 32 bytes of the secret, as with libsodium
@@ -1282,6 +1308,15 @@ pub fn keystore_load_user_key(base_keys_path: impl AsRef<Path>, user_id: &str) -
     global_keystore_lock().load_user_key(base_keys_path, user_id)
 }
 
+/// Load this box's own signing identity into the process keystore,
+/// creating it (0600) on first start. Returns whether it was created.
+/// Only a missing file is ever written: one that cannot be read, or is
+/// damaged, is an error, because a new identity would cut the box off
+/// from every box it is paired with.
+pub fn ensure_node_keypair(key_path: &Path) -> Result<bool> {
+    global_keystore_lock().ensure_raw_keypair(key_path)
+}
+
 /// C `keystore_get_public_key`, on the module-level keystore.
 pub fn keystore_get_public_key() -> Result<[u8; SIGN_PUBKEY_SIZE]> {
     global_keystore_lock().get_public_key()
@@ -1709,6 +1744,30 @@ mod tests {
         other.generate_keypair().expect("other keypair");
         assert_ne!(other.get_public_key().expect("other pk"), first_pk);
         assert!(crate::encryption::unwrap_wrapped_key(&ephemeral, &wrap, &other).is_err());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn node_key_is_created_once_and_never_replaced() {
+        let dir = std::env::temp_dir()
+            .join(format!("tinyweb-keystore-test-{}-node", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let path = dir.join("node_private.key");
+        let mut keystore = Keystore::new();
+        assert!(keystore.ensure_raw_keypair(&path).expect("first start"));
+        let created = std::fs::read(&path).unwrap();
+        assert_eq!(created.len(), 64);
+        assert_eq!(keystore.get_private_key().unwrap()[..], created[..]);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(std::fs::metadata(&path).unwrap().permissions().mode() & 0o777, 0o600);
+        }
+        assert!(!keystore.ensure_raw_keypair(&path).expect("restart"));
+        assert_eq!(std::fs::read(&path).unwrap(), created);
+        std::fs::write(&path, b"damaged").unwrap();
+        assert!(keystore.ensure_raw_keypair(&path).is_err());
+        assert_eq!(std::fs::read(&path).unwrap(), b"damaged", "left for a person to look at");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

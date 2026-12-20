@@ -517,6 +517,24 @@ else
     echo "skip - cases K-M: no curl or wget on the test host" >&2
 fi
 
+# ---------------------------------------------------------------------------
+# Case N: the installer names the message scanner this start came up
+# with, never one from an earlier start in the same log.
+# ---------------------------------------------------------------------------
+eval "$(sed -n '/^scanner_report() {/,/^}/p' "$INSTALL_SH")"
+LOG_N="$TMP/node-n.log"
+scanner_case() { # scanner_case <label> <expected start> <log line>
+    printf '%s\n' "Box auto-scan ready (classifier=onnx-minilm)" "$3" > "$LOG_N"
+    case "$(scanner_report "$LOG_N" 1)" in
+        "$2"*) ok "$1" ;;
+        *) bad "$1 (got: $(scanner_report "$LOG_N" 1))" ;;
+    esac
+}
+scanner_case "full scanner is named" "full." "Box auto-scan ready (classifier=onnx-minilm)"
+scanner_case "word list says it will miss some" "word list." "Box auto-scan ready (classifier=wordlist-fallback)"
+scanner_case "switched off is said" "OFF" "classifier: disabled by config"
+scanner_case "no scanner is never passed off as one" "NOT RUNNING" "Box auto-scan disabled (no node keypair loaded)"
+
 echo ""
 echo "test_install: $PASS passed, $FAIL failed"
 [ "$FAIL" -eq 0 ]

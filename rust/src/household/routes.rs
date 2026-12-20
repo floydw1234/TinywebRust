@@ -146,7 +146,7 @@ pub(crate) fn handle_family_box_capabilities_put(state: &ApiState, request: &Req
 }
 
 /// A family's display name (P4).
-const HOUSEHOLD_NAME: TextLimit = TextLimit { what: "family name", longest: Length::Characters(80) };
+pub(crate) const HOUSEHOLD_NAME: TextLimit = TextLimit { what: "family name", longest: Length::Characters(80) };
 
 /// `GET /household/config` — `{"enabled_apps": [...],
 /// "household_name": "..."}`: the family's enabled Apps and
