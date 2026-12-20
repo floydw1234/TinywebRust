@@ -18,7 +18,7 @@ use ed25519_dalek::{Signature, Signer, SigningKey, Verifier, VerifyingKey};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 
-use crate::content::{ContentKind, ReadTable, Rejection, Rules, Sound};
+use crate::content::{ContentKind, Length, ReadTable, Rejection, Rules, Sound, TextLimit, TooLong};
 use crate::keystore::{self, MemberKeystore};
 use crate::proto::{Envelope, EnvelopeHeader};
 use crate::store::{Store, PUBKEY_SIZE};
@@ -30,7 +30,7 @@ pub const CONTENT_PHOTO_POST: u32 = 184;
 pub const PHOTO_POST_DOMAIN: &[u8] = b"TWPOST\0";
 pub const POST_ID_DOMAIN: &[u8] = b"TWPOSTID\0";
 pub const POST_ID_SIZE: usize = 16;
-pub const MAX_CAPTION_BYTES: usize = 2_000;
+pub const CAPTION: TextLimit = TextLimit { what: "caption", longest: Length::Bytes(2_000) };
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PhotoPostRecord {
@@ -48,6 +48,7 @@ pub enum Error {
     Keystore(keystore::Error),
     Store(crate::store::Error),
     Malformed(String),
+    TooLong(TooLong),
     BadSignature,
     ActorNotEnrolled(String),
 }
@@ -58,6 +59,7 @@ impl fmt::Display for Error {
             Error::Keystore(e) => write!(f, "keystore error: {e}"),
             Error::Store(e) => write!(f, "store error: {e}"),
             Error::Malformed(m) => write!(f, "malformed: {m}"),
+            Error::TooLong(e) => e.fmt(f),
             Error::BadSignature => write!(f, "signature does not verify"),
             Error::ActorNotEnrolled(m) => write!(f, "acting device not enrolled/trusted: {m}"),
         }
@@ -84,8 +86,20 @@ impl From<crate::store::Error> for Error {
         Error::Store(e)
     }
 }
+impl From<TooLong> for Error {
+    fn from(e: TooLong) -> Self { Error::TooLong(e) }
+}
 
 pub type Result<T> = std::result::Result<T, Error>;
+
+impl From<Error> for Rejection {
+    fn from(e: Error) -> Self {
+        match e {
+            Error::TooLong(e) => Rejection::TooLong(e),
+            other => Rejection::record(other),
+        }
+    }
+}
 
 fn malformed(msg: &str) -> Error {
     Error::Malformed(msg.to_string())
@@ -196,9 +210,7 @@ pub fn parse_photo_post_payload(payload: &[u8]) -> Result<PhotoPostRecord> {
         .get("caption")
         .and_then(|x| x.as_str())
         .ok_or_else(|| malformed("post missing caption field"))?;
-    if caption.len() > MAX_CAPTION_BYTES {
-        return Err(malformed("post caption is too long"));
-    }
+    CAPTION.check(caption)?;
     let member_hex = v
         .get("poster_member_pubkey")
         .and_then(|x| x.as_str())
@@ -282,9 +294,7 @@ pub fn build_photo_post_envelope_with_keys(
     caption: &str,
     created_at: u64,
 ) -> Result<Envelope> {
-    if caption.len() > MAX_CAPTION_BYTES {
-        return Err(malformed("post caption is too long"));
-    }
+    CAPTION.check(caption)?;
     let poster_device_pubkey = device_signing.verifying_key().to_bytes();
     let post_id = derive_post_id(&blob_id);
     let mut record = PhotoPostRecord {
@@ -443,7 +453,7 @@ impl ContentKind for PostKind {
         envelope: &Envelope,
         now: u64,
     ) -> std::result::Result<Sound, Rejection> {
-        let record = verify_photo_post_envelope(store, envelope, now).map_err(Rejection::record)?;
+        let record = verify_photo_post_envelope(store, envelope, now).map_err(Rejection::from)?;
         Ok(Sound::by(record.poster_member_pubkey))
     }
 }
@@ -642,10 +652,10 @@ mod tests {
         let store = test_store();
         let alice = make_member(&store, "Alice");
         let blob_id = make_photo_blob(&store, &alice, b"ciphertext-8", 1_700_000_050);
-        let ok_caption = "a".repeat(MAX_CAPTION_BYTES);
+        let ok_caption = "a".repeat(2_000);
         let env = build_photo_post_envelope(&alice, "phone", blob_id, &ok_caption, 1_700_000_100).unwrap();
         assert!(verify_photo_post_envelope(&store, &env, 1_700_000_200).is_ok());
-        let too_long = "a".repeat(MAX_CAPTION_BYTES + 1);
+        let too_long = "a".repeat(2_001);
         assert!(build_photo_post_envelope(&alice, "phone", blob_id, &too_long, 1_700_000_100).is_err());
         // Also via parse path: hand-built payload with 2001 bytes rejected.
         let mut rec = parse_photo_post_payload(&env.payload_ciphertext).unwrap();

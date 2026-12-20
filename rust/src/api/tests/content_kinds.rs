@@ -140,7 +140,7 @@ fn game_rules_hold(state: &ApiState, alice: &GroupTestMember, bob: &GroupTestMem
     );
     assert_eq!(
         answer(state, alice, &chat(alice, "")),
-        refused(403, "Game chat rejected: malformed: chat text is empty or too long")
+        refused(403, "Game chat rejected: malformed: chat text is empty")
     );
     // Watching is allowed, so anyone here may talk beside the game.
     assert_eq!(answer(state, carol, &chat(carol, "nice move")), accepted);
@@ -1062,4 +1062,58 @@ fn an_unknown_type_is_not_accepted() {
     let payload = envelope.payload_ciphertext.clone();
     let envelope = with_payload(&alice, envelope, payload);
     assert_eq!(answer(&home, &alice, &envelope), refused(400, "Content type 40 is not accepted here"));
+}
+
+/// The box alone says how long a text may be, and says so in words the
+/// phones show as they are.
+#[test]
+fn text_over_its_limit_is_refused_in_plain_words() {
+    let home = empty_state();
+    let alice = group_test_member(&home, "Alice");
+    make_parent(&home, &alice);
+    add_photo(&home, &alice);
+    let json_with = |envelope: Envelope, field: &str, text: &str| {
+        let mut payload: serde_json::Value = serde_json::from_slice(&envelope.payload_ciphertext).unwrap();
+        payload[field] = json!(text);
+        with_payload(&alice, envelope, payload.to_string().into_bytes())
+    };
+    let couch = |text: &str| {
+        let line = crate::proto::CouchChat {
+            session_id: SESSION.to_vec(),
+            message_id: random_bytes::<16>(),
+            kind: "text".to_string(),
+            text: text.to_string(),
+            created_at: now_epoch(),
+            actor_member_pubkey: Vec::new(),
+            actor_device_pubkey: Vec::new(),
+            signature: Vec::new(),
+        };
+        crate::tv::build_couch_chat_envelope(&alice.ks, "phone", &line).unwrap()
+    };
+    type Build<'a> = Box<dyn Fn(&str) -> Envelope + 'a>;
+    // What it is called, a text just short enough, and how to send one.
+    let texts: [(&str, String, Build); 6] = [
+        ("announcement", "é".repeat(500), Box::new(|t| json_with(announcement(&alice), "text", t))),
+        ("message", "é".repeat(500), Box::new(couch)),
+        ("message", "x".repeat(4_096), Box::new(|t| chat(&alice, t))),
+        ("caption", "x".repeat(2_000), Box::new(|t| json_with(photo_post(&alice, PHOTO), "caption", t))),
+        ("comment", "x".repeat(4_096), Box::new(|t| json_with(comment(&alice), "text", t))),
+        ("chore name", "x".repeat(512), Box::new(|t| json_with(chore(&alice, &alice.member_pk), "title", t))),
+    ];
+    let mut service = crate::gossip::GossipService::new(0, None, None);
+    let pipeline = service.attach_ingest(home.store.clone(), home.validation_config.clone(), None);
+    for (what, fits, build) in &texts {
+        let sentence = format!("That {what} is too long.");
+        let long = build(&format!("{fits}x"));
+        let resp = submit_content(&home, &alice, &long);
+        let body: serde_json::Value = serde_json::from_slice(&resp.body).unwrap();
+        assert_eq!((resp.status, body), (400, json!({"error": sentence, "code": "too_long"})));
+        let passed_on = pipeline.ingest_envelope(&long, None).unwrap_err().to_string();
+        assert!(passed_on.ends_with(&sentence), "{what}: {passed_on}");
+        // Only the length was wrong: whatever else is said of the
+        // shorter one, it is not that.
+        let (_, error) = answer(&home, &alice, &build(fits));
+        assert_ne!(error, sentence, "{what}");
+    }
+    assert_eq!(answer(&home, &alice, &texts[0].2(&texts[0].1)), refused(202, ""));
 }

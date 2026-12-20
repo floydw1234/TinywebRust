@@ -12460,7 +12460,7 @@ fn watch_tv_couch_and_chat_flow() {
     // Over-long chat rejected.
     let chat = crate::proto::CouchChat { session_id: vec![1u8; 16], message_id: vec![9u8; 16], kind: "text".into(), text: "x".repeat(501), created_at: base + 4, actor_member_pubkey: Vec::new(), actor_device_pubkey: Vec::new(), signature: Vec::new() };
     let env = crate::tv::build_couch_chat_envelope(&child.ks, "phone", &chat).unwrap();
-    assert_eq!(submit_content(&state, &child, &env).status, 403);
+    assert_eq!(submit_content(&state, &child, &env).status, 400);
     // The flag agrees with what the box does for each of them.
     let may_take = |member: &GroupTestMember| get_json(member, "/watch/tv", "").1["capabilities"]["can_take_remote"].as_bool().unwrap();
     assert!(may_take(&parent));
@@ -15431,6 +15431,18 @@ fn household_config_name_admin_set_nonadmin_refused() {
     let resp = handle_request(&state, &signed_get(&child, "/household/config", ""));
     let v: serde_json::Value = serde_json::from_slice(&resp.body).unwrap();
     assert_eq!(v["household_name"], json!("Lab House A"));
+    // Eighty characters fit, however many bytes they take.
+    for (name, status) in [("é".repeat(80), 200), ("é".repeat(81), 400)] {
+        let resp = handle_request(
+            &state,
+            &signed_json(&parent, "POST", "/household/config", json!({ "household_name": name })),
+        );
+        assert_eq!(resp.status, status, "{}", String::from_utf8_lossy(&resp.body));
+        let v: serde_json::Value = serde_json::from_slice(&resp.body).unwrap();
+        if status == 400 {
+            assert_eq!(v, json!({ "error": "That family name is too long.", "code": "too_long" }));
+        }
+    }
     // Empty name and empty body are real 400s, never silent.
     for body in [json!({ "household_name": "   " }), json!({})] {
         let resp = handle_request(

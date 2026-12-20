@@ -15,7 +15,7 @@ use std::fmt;
 use ed25519_dalek::{Signer, SigningKey};
 use serde_json::{json, Value};
 
-use crate::content::{ContentKind, ReadTable, Rejection, Rules, Sound};
+use crate::content::{ContentKind, Length, ReadTable, Rejection, Rules, Sound, TextLimit, TooLong};
 use crate::keystore::{self, MemberKeystore};
 use crate::proto::{Envelope, EnvelopeHeader};
 use crate::store::{DatasetKind, Store, PUBKEY_SIZE};
@@ -24,7 +24,7 @@ use crate::validation;
 /// `CONTENT_HOUSE_ANNOUNCEMENT`. Next free after `CONTENT_LOBBY_SIGNAL` (178).
 pub const CONTENT_HOUSE_ANNOUNCEMENT: u32 = 179;
 
-pub const MAX_TEXT_BYTES: usize = 4_096;
+pub const TEXT: TextLimit = TextLimit { what: "announcement", longest: Length::Characters(500) };
 pub const ANNOUNCEMENTS_LIST_CAP: usize = 20;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -40,6 +40,7 @@ pub enum Error {
     Keystore(keystore::Error),
     Store(crate::store::Error),
     Malformed(String),
+    TooLong(TooLong),
     BadSignature,
     ActorNotEnrolled(String),
     NotAuthorized(String),
@@ -51,6 +52,7 @@ impl fmt::Display for Error {
             Error::Keystore(e) => write!(f, "keystore error: {e}"),
             Error::Store(e) => write!(f, "store error: {e}"),
             Error::Malformed(m) => write!(f, "malformed: {m}"),
+            Error::TooLong(e) => e.fmt(f),
             Error::BadSignature => write!(f, "signature does not verify"),
             Error::ActorNotEnrolled(m) => write!(f, "acting device not enrolled/trusted: {m}"),
             Error::NotAuthorized(m) => write!(f, "not authorized: {m}"),
@@ -78,8 +80,20 @@ impl From<crate::store::Error> for Error {
         Error::Store(e)
     }
 }
+impl From<TooLong> for Error {
+    fn from(e: TooLong) -> Self { Error::TooLong(e) }
+}
 
 pub type Result<T> = std::result::Result<T, Error>;
+
+impl From<Error> for Rejection {
+    fn from(e: Error) -> Self {
+        match e {
+            Error::TooLong(e) => Rejection::TooLong(e),
+            other => Rejection::record(other),
+        }
+    }
+}
 
 fn malformed(msg: &str) -> Error {
     Error::Malformed(msg.to_string())
@@ -113,9 +127,10 @@ pub fn parse_house_announcement_payload(payload: &[u8]) -> Result<String> {
         .get("text")
         .and_then(|x| x.as_str())
         .ok_or_else(|| malformed("announcement missing text field"))?;
-    if text.is_empty() || text.len() > MAX_TEXT_BYTES {
-        return Err(malformed("announcement text is empty or too long"));
+    if text.is_empty() {
+        return Err(malformed("announcement text is empty"));
     }
+    TEXT.check(text)?;
     if v.as_object().map(|o| o.len()).unwrap_or(0) != 1 {
         return Err(malformed("announcement payload must contain only text"));
     }
@@ -145,9 +160,10 @@ pub fn build_house_announcement_envelope_with_keys(
     text: &str,
     created_at: u64,
 ) -> Result<Envelope> {
-    if text.is_empty() || text.len() > MAX_TEXT_BYTES {
-        return Err(malformed("announcement text is empty or too long"));
+    if text.is_empty() {
+        return Err(malformed("announcement text is empty"));
     }
+    TEXT.check(text)?;
     let actor_device_pubkey = device_signing.verifying_key().to_bytes();
     let payload = house_announcement_payload_json(text);
     let mut envelope = Envelope {
@@ -334,7 +350,7 @@ impl ContentKind for AnnouncementKind {
         envelope: &Envelope,
         now: u64,
     ) -> std::result::Result<Sound, Rejection> {
-        let record = verify_house_announcement_envelope(store, envelope, now).map_err(Rejection::record)?;
+        let record = verify_house_announcement_envelope(store, envelope, now).map_err(Rejection::from)?;
         Ok(Sound::by(record.actor_member_pubkey))
     }
 
@@ -352,7 +368,7 @@ impl ContentKind for AnnouncementKind {
             DatasetKind::Home => self.check_record(store, envelope, now),
             DatasetKind::Neighborhood => {
                 let record = verify_house_announcement_envelope_for_member(store, envelope, now, requester)
-                    .map_err(Rejection::record)?;
+                    .map_err(Rejection::from)?;
                 Ok(Sound::by(record.actor_member_pubkey))
             }
         }

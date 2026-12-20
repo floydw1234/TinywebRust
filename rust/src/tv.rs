@@ -31,7 +31,7 @@ use ed25519_dalek::{Signature, Signer, SigningKey, Verifier, VerifyingKey};
 use prost::Message as _;
 use sha2::{Digest, Sha256};
 
-use crate::content::{ContentKind, ReadTable, Rejection, Rules, Sound};
+use crate::content::{ContentKind, Length, ReadTable, Rejection, Rules, Sound, TextLimit, TooLong};
 use crate::policy::family::{self, Person, Remote};
 use crate::keystore::{self, MemberKeystore};
 use crate::proto::{CouchChat, CouchSeat, Envelope, EnvelopeHeader, TvState};
@@ -55,8 +55,7 @@ pub const COUCH_CHAT_DOMAIN: &[u8] = b"TWCHAT\0";
 
 /// `item_id` / `session_id` / `message_id` length in bytes.
 pub const ID_SIZE: usize = 16;
-/// Couch chat text cap, in characters (not bytes).
-pub const COUCH_CHAT_MAX_CHARS: usize = 500;
+pub const COUCH_CHAT_TEXT: TextLimit = TextLimit { what: "message", longest: Length::Characters(500) };
 /// Seat freshness window in seconds (`GET /watch/couch`).
 pub const COUCH_SEAT_FRESH_SECONDS: u64 = 120;
 /// The TV playback statuses a client may publish.
@@ -74,6 +73,7 @@ pub enum Error {
     Keystore(keystore::Error),
     Store(crate::store::Error),
     Malformed(String),
+    TooLong(TooLong),
     BadSignature,
     ActorNotEnrolled(String),
     NotAuthorized(String),
@@ -87,6 +87,7 @@ impl fmt::Display for Error {
             Error::Keystore(e) => write!(f, "keystore error: {e}"),
             Error::Store(e) => write!(f, "store error: {e}"),
             Error::Malformed(m) => write!(f, "malformed: {m}"),
+            Error::TooLong(e) => e.fmt(f),
             Error::BadSignature => write!(f, "signature does not verify"),
             Error::ActorNotEnrolled(m) => write!(f, "acting device not enrolled/trusted: {m}"),
             Error::NotAuthorized(m) => write!(f, "actor not authorized: {m}"),
@@ -113,6 +114,9 @@ fn malformed(msg: &str) -> Error { Error::Malformed(msg.to_string()) }
 fn hex(bytes: &[u8]) -> String { bytes.iter().map(|b| format!("{b:02x}")).collect() }
 fn key_arg<'a>(field: &'a [u8], name: &str) -> Result<&'a [u8; PUBKEY_SIZE]> {
     <&[u8; PUBKEY_SIZE]>::try_from(field).map_err(|_| malformed(&format!("{name} is not {PUBKEY_SIZE} bytes")))
+}
+impl From<TooLong> for Error {
+    fn from(e: TooLong) -> Self { Error::TooLong(e) }
 }
 
 fn sign_digest_with(signing: &SigningKey, digest: &[u8; 32]) -> Vec<u8> { signing.sign(digest).to_bytes().to_vec() }
@@ -444,7 +448,7 @@ fn verify_couch_chat_inner(store: &Store, envelope: &Envelope, now: u64) -> Resu
     if chat.session_id.len() != ID_SIZE { return Err(malformed("session_id is not 16 bytes")); }
     if chat.message_id.len() != ID_SIZE { return Err(malformed("message_id is not 16 bytes")); }
     if !COUCH_CHAT_KINDS.contains(&chat.kind.as_str()) { return Err(malformed("kind is not text|remote_request")); }
-    if chat.text.chars().count() > COUCH_CHAT_MAX_CHARS { return Err(malformed("text is longer than 500 characters")); }
+    COUCH_CHAT_TEXT.check(&chat.text)?;
     let actor_member = key_arg(&chat.actor_member_pubkey, "actor_member_pubkey")?;
     let actor_device = key_arg(&chat.actor_device_pubkey, "actor_device_pubkey")?;
     if chat.signature.len() != 64 { return Err(malformed("signature is not 64 bytes")); }
@@ -461,6 +465,7 @@ impl From<Error> for Rejection {
     fn from(e: Error) -> Self {
         match e {
             Error::Refused(refusal) => Rejection::Rule(refusal),
+            Error::TooLong(e) => Rejection::TooLong(e),
             other => Rejection::record(other),
         }
     }
