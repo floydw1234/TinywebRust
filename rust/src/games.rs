@@ -30,7 +30,7 @@ use ed25519_dalek::{Signature, Signer, SigningKey, Verifier, VerifyingKey};
 use prost::Message as _;
 use sha2::{Digest, Sha256};
 
-use crate::content::{ContentKind, Here, ReadTable, Refusal, Rejection, Rules, Sound};
+use crate::content::{ContentKind, Here, Length, ReadTable, Refusal, Rejection, Rules, Sound, TextLimit, TooLong};
 use crate::keystore::{self, MemberKeystore};
 use crate::proto::{Envelope, EnvelopeHeader, GameChat, GameRecord};
 use crate::store::{Store, PUBKEY_SIZE};
@@ -57,8 +57,8 @@ pub const MAX_PLAYERS: usize = 6;
 /// Largest game-record payload (moves are a few bytes; the
 /// cap leaves room for richer games like drawing telephone).
 pub const MAX_PAYLOAD_BYTES: usize = 262_144;
-/// Largest match-chat line, in bytes.
-pub const MAX_CHAT_BYTES: usize = 4_096;
+/// A match-chat line.
+pub const CHAT_TEXT: TextLimit = TextLimit { what: "message", longest: Length::Bytes(4_096) };
 
 /// The record kinds that make up a game chain.
 pub const RECORD_KINDS: [&str; 4] = ["setout", "move", "resign", "finish"];
@@ -69,6 +69,7 @@ pub enum Error {
     Keystore(keystore::Error),
     Store(crate::store::Error),
     Malformed(String),
+    TooLong(TooLong),
     BadSignature,
     ActorNotEnrolled(String),
 }
@@ -79,6 +80,7 @@ impl fmt::Display for Error {
             Error::Keystore(e) => write!(f, "keystore error: {e}"),
             Error::Store(e) => write!(f, "store error: {e}"),
             Error::Malformed(m) => write!(f, "malformed: {m}"),
+            Error::TooLong(e) => e.fmt(f),
             Error::BadSignature => write!(f, "signature does not verify"),
             Error::ActorNotEnrolled(m) => {
                 write!(f, "acting device not enrolled/trusted: {m}")
@@ -103,8 +105,20 @@ impl From<keystore::Error> for Error {
 impl From<crate::store::Error> for Error {
     fn from(e: crate::store::Error) -> Self { Error::Store(e) }
 }
+impl From<TooLong> for Error {
+    fn from(e: TooLong) -> Self { Error::TooLong(e) }
+}
 
 pub type Result<T> = std::result::Result<T, Error>;
+
+impl From<Error> for Rejection {
+    fn from(e: Error) -> Self {
+        match e {
+            Error::TooLong(e) => Rejection::TooLong(e),
+            other => Rejection::record(other),
+        }
+    }
+}
 
 fn malformed(msg: &str) -> Error { Error::Malformed(msg.to_string()) }
 fn hex(bytes: &[u8]) -> String { bytes.iter().map(|b| format!("{b:02x}")).collect() }
@@ -479,9 +493,10 @@ fn verify_game_chat_envelope_inner(
     if chat.chat_id.len() != CHAT_ID_SIZE {
         return Err(malformed("chat_id is not 16 bytes"));
     }
-    if chat.text.is_empty() || chat.text.len() > MAX_CHAT_BYTES {
-        return Err(malformed("chat text is empty or too long"));
+    if chat.text.is_empty() {
+        return Err(malformed("chat text is empty"));
     }
+    CHAT_TEXT.check(&chat.text)?;
     let actor_member = key_arg(&chat.actor_member_pubkey, "actor_member_pubkey")?;
     let actor_device = key_arg(&chat.actor_device_pubkey, "actor_device_pubkey")?;
     if chat.signature.len() != 64 {
@@ -546,7 +561,7 @@ impl ContentKind for RecordKind {
         envelope: &Envelope,
         now: u64,
     ) -> std::result::Result<Sound, Rejection> {
-        let record = verify_game_record_envelope(store, envelope, now).map_err(Rejection::record)?;
+        let record = verify_game_record_envelope(store, envelope, now).map_err(Rejection::from)?;
         Ok(Sound::by(record.actor_member_pubkey))
     }
 
@@ -594,7 +609,7 @@ impl ContentKind for ChatKind {
         envelope: &Envelope,
         now: u64,
     ) -> std::result::Result<Sound, Rejection> {
-        let record = verify_game_chat_envelope(store, envelope, now).map_err(Rejection::record)?;
+        let record = verify_game_chat_envelope(store, envelope, now).map_err(Rejection::from)?;
         Ok(Sound::by(record.actor_member_pubkey))
     }
 

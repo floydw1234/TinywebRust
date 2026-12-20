@@ -14,7 +14,7 @@ use ed25519_dalek::{Signer, SigningKey};
 use serde_json::{json, Value};
 
 use crate::policy::family;
-use crate::content::{ContentKind, ReadTable, Rejection, Rules, Sound};
+use crate::content::{ContentKind, Length, ReadTable, Rejection, Rules, Sound, TextLimit, TooLong};
 use crate::keystore::{self, MemberKeystore};
 use crate::proto::{Envelope, EnvelopeHeader};
 use crate::store::{Store, PUBKEY_SIZE};
@@ -25,7 +25,7 @@ pub const CONTENT_CHORE_DEFINITION: u32 = 181;
 /// Chore update envelope.
 pub const CONTENT_CHORE_UPDATE: u32 = 182;
 
-pub const MAX_TITLE_BYTES: usize = 512;
+pub const TITLE: TextLimit = TextLimit { what: "chore name", longest: Length::Bytes(512) };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ChoreRepeat {
@@ -117,6 +117,7 @@ pub enum Error {
     Keystore(keystore::Error),
     Store(crate::store::Error),
     Malformed(String),
+    TooLong(TooLong),
     BadSignature,
     ActorNotEnrolled(String),
     NotAuthorized(String),
@@ -130,6 +131,7 @@ impl fmt::Display for Error {
             Error::Keystore(e) => write!(f, "keystore error: {e}"),
             Error::Store(e) => write!(f, "store error: {e}"),
             Error::Malformed(m) => write!(f, "malformed: {m}"),
+            Error::TooLong(e) => e.fmt(f),
             Error::BadSignature => write!(f, "signature does not verify"),
             Error::ActorNotEnrolled(m) => write!(f, "acting device not enrolled/trusted: {m}"),
             Error::NotAuthorized(m) => write!(f, "not authorized: {m}"),
@@ -163,6 +165,9 @@ impl From<crate::store::Error> for Error {
     fn from(e: crate::store::Error) -> Self {
         Error::Store(e)
     }
+}
+impl From<TooLong> for Error {
+    fn from(e: TooLong) -> Self { Error::TooLong(e) }
 }
 
 pub type Result<T> = std::result::Result<T, Error>;
@@ -221,9 +226,10 @@ pub fn parse_chore_definition_payload(payload: &[u8]) -> Result<(String, [u8; PU
         .get("title")
         .and_then(|x| x.as_str())
         .ok_or_else(|| malformed("chore definition missing title field"))?;
-    if title.is_empty() || title.len() > MAX_TITLE_BYTES {
-        return Err(malformed("chore title is empty or too long"));
+    if title.is_empty() {
+        return Err(malformed("chore title is empty"));
     }
+    TITLE.check(title)?;
     let kid_hex = v
         .get("kid")
         .and_then(|x| x.as_str())
@@ -292,9 +298,10 @@ pub fn build_chore_definition_envelope_with_keys(
     created_at: u64,
     device_signing: &SigningKey,
 ) -> Result<Envelope> {
-    if title.is_empty() || title.len() > MAX_TITLE_BYTES {
-        return Err(malformed("chore title is empty or too long"));
+    if title.is_empty() {
+        return Err(malformed("chore title is empty"));
     }
+    TITLE.check(title)?;
     let actor_device_pubkey = device_signing.verifying_key().to_bytes();
     let payload = chore_definition_payload_json(title, kid, repeat);
     let mut envelope = Envelope {
@@ -505,6 +512,7 @@ impl From<Error> for Rejection {
     fn from(e: Error) -> Self {
         match e {
             Error::Refused(refusal) => Rejection::Rule(refusal),
+            Error::TooLong(e) => Rejection::TooLong(e),
             other => Rejection::record(other),
         }
     }

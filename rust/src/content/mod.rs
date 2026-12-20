@@ -172,6 +172,50 @@ impl Keep {
     }
 }
 
+/// The longest text a person may put in one place. Phones show the
+/// refusal instead of keeping limits of their own.
+pub struct TextLimit {
+    /// What the person calls it: "announcement".
+    pub what: &'static str,
+    pub longest: Length,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub enum Length {
+    Characters(usize),
+    Bytes(usize),
+}
+
+impl TextLimit {
+    pub fn check(&self, text: &str) -> Result<(), TooLong> {
+        let fits = match self.longest {
+            Length::Characters(most) => text.chars().count() <= most,
+            Length::Bytes(most) => text.len() <= most,
+        };
+        if fits { Ok(()) } else { Err(TooLong { what: self.what }) }
+    }
+}
+
+/// Text over its [`TextLimit`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TooLong {
+    what: &'static str,
+}
+
+/// In words a person can read. It leaves the number out: phones take a
+/// number like 500 for an error code and hide the sentence.
+impl fmt::Display for TooLong {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "That {} is too long.", self.what)
+    }
+}
+
+impl From<TooLong> for Refusal {
+    fn from(e: TooLong) -> Self {
+        Refusal { status: 400, message: e.to_string(), code: Some("too_long") }
+    }
+}
+
 /// Why a record does not stand up.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Rejection {
@@ -179,6 +223,8 @@ pub enum Rejection {
     Record(String),
     /// The record is sound, but a permission rule said no.
     Rule(policy::Refusal),
+    /// The record is sound, but a person wrote too much in it.
+    TooLong(TooLong),
 }
 
 impl Rejection {
@@ -192,6 +238,7 @@ impl Rejection {
         match self {
             Rejection::Record(reason) => Refusal::new(403, format!("{title} rejected: {reason}")),
             Rejection::Rule(refusal) => refusal.into(),
+            Rejection::TooLong(e) => e.into(),
         }
     }
 }
@@ -201,6 +248,7 @@ impl fmt::Display for Rejection {
         match self {
             Rejection::Record(reason) => f.write_str(reason),
             Rejection::Rule(refusal) => f.write_str(refusal.message),
+            Rejection::TooLong(e) => e.fmt(f),
         }
     }
 }

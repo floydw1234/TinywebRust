@@ -9,6 +9,7 @@ use crate::api::http::{Request, Response};
 use crate::api::auth::{authenticate_enrolled, enforce, load_person};
 use crate::store::now_epoch;
 use crate::household::tables::DEFAULT_ENABLED_APPS;
+use crate::content::{Length, TextLimit};
 
 fn household_reject(context: &str, reason: &str) {
     eprintln!("api household: rejected {context}: {reason}");
@@ -144,8 +145,8 @@ pub(crate) fn handle_family_box_capabilities_put(state: &ApiState, request: &Req
     }
 }
 
-/// Maximum household display-name length (P4), in chars.
-const HOUSEHOLD_NAME_MAX_LEN: usize = 80;
+/// A family's display name (P4).
+const HOUSEHOLD_NAME: TextLimit = TextLimit { what: "family name", longest: Length::Characters(80) };
 
 /// `GET /household/config` — `{"enabled_apps": [...],
 /// "household_name": "..."}`: the family's enabled Apps and
@@ -210,9 +211,9 @@ pub(crate) fn handle_household_config_set(state: &ApiState, request: &Request) -
             household_reject("config set", "missing or invalid household_name");
             return Response::json_error(400, "Missing or invalid household_name");
         };
-        if name.chars().count() > HOUSEHOLD_NAME_MAX_LEN {
+        if let Err(e) = HOUSEHOLD_NAME.check(&name) {
             household_reject("config set", "household_name is too long");
-            return Response::json_error(400, "household_name is too long");
+            return Response::content_refused(&e.into());
         }
         Some(name)
     } else {
