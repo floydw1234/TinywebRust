@@ -202,6 +202,7 @@ const ADDED_COLUMNS: &[(&str, &str, &str)] = &[
     ("groups", "archived_at", "INTEGER"),
     ("groups", "is_bulletin", "INTEGER NOT NULL DEFAULT 0"),
     ("tv_state", "playback_rate", "REAL NOT NULL DEFAULT 1.0"),
+    ("box_pair_requests", "household_founder_pubkey", "BLOB"),
 ];
 
 const INDEXES: &str = "

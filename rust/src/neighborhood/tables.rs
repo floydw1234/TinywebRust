@@ -83,6 +83,47 @@ pub struct ClanConfig {
     pub signature: Vec<u8>,
 }
 
+/// What tells one neighborhood from another on every box, whatever
+/// each box calls its own copy.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NeighborhoodIdentity {
+    pub founder_pubkey: [u8; PUBKEY_SIZE],
+    pub name: String,
+    pub household_id: String,
+}
+
+impl NeighborhoodIdentity {
+    /// The dataset name every box answers to for this neighborhood.
+    pub fn shared_dataset_name(&self) -> String {
+        crate::derive_joined_neighborhood_dataset_name(
+            &self.founder_pubkey,
+            &self.name,
+            &self.household_id,
+        )
+    }
+
+    fn to_json(&self) -> String {
+        serde_json::json!({
+            "neighborhood_founder_pubkey": crate::hex_encode(&self.founder_pubkey),
+            "neighborhood_name": self.name,
+            "household_id": self.household_id,
+        })
+        .to_string()
+    }
+
+    fn from_json_str(raw: &str) -> Option<Self> {
+        let v: serde_json::Value = serde_json::from_str(raw).ok()?;
+        Some(NeighborhoodIdentity {
+            founder_pubkey: v
+                .get("neighborhood_founder_pubkey")
+                .and_then(|x| x.as_str())
+                .and_then(hex_text_to_pubkey)?,
+            name: v.get("neighborhood_name")?.as_str()?.to_string(),
+            household_id: v.get("household_id")?.as_str()?.to_string(),
+        })
+    }
+}
+
 impl ClanConfig {
     /// THE clan-config JSON parse — the only one, owned by Store.
     /// The stored blob ([`Store::clan_config_get`]), the sync wire
@@ -937,6 +978,50 @@ impl Store {
             [],
         )?;
         Ok(())
+    }
+
+    /// Which neighborhood this family joined here, until the
+    /// neighborhood's own record arrives by sync. Never replicated.
+    pub fn neighborhood_join_get(&self) -> Result<Option<NeighborhoodIdentity>> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT value FROM household_config WHERE key = 'neighborhood_join'")?;
+        let mut rows = stmt.query([])?;
+        let Some(row) = rows.next()? else {
+            return Ok(None);
+        };
+        let raw: String = row.get(0)?;
+        NeighborhoodIdentity::from_json_str(&raw)
+            .map(Some)
+            .ok_or_else(|| invalid("stored neighborhood_join is not readable"))
+    }
+
+    pub fn neighborhood_join_set(&self, joined: &NeighborhoodIdentity, now: u64) -> Result<()> {
+        self.conn.execute(
+            "INSERT INTO household_config (key, value, updated_by, updated_at) VALUES ('neighborhood_join', ?, ?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_by = excluded.updated_by, updated_at = excluded.updated_at",
+            params![joined.to_json(), &joined.founder_pubkey[..], now as i64],
+        )?;
+        Ok(())
+    }
+
+    pub fn neighborhood_join_clear(&self) -> Result<()> {
+        self.conn
+            .execute("DELETE FROM household_config WHERE key = 'neighborhood_join'", [])?;
+        Ok(())
+    }
+
+    /// The neighborhood this dataset holds: by its founding record, or
+    /// by what this family joined while that record is on its way.
+    /// `None` when nothing has claimed the dataset.
+    pub fn neighborhood_identity(&self) -> Result<Option<NeighborhoodIdentity>> {
+        if let Some(clan) = self.clan_config_get() {
+            return Ok(Some(NeighborhoodIdentity {
+                founder_pubkey: clan.neighborhood_founder_pubkey,
+                name: clan.neighborhood_name,
+                household_id: clan.household_id,
+            }));
+        }
+        self.neighborhood_join_get()
     }
 
     /// Undo a partial founding in this neighborhood dataset:

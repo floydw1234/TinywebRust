@@ -1581,8 +1581,18 @@ fn apply_peer_roster_snapshot_verified(
                     .signature_valid()
                     .then_some((existing.neighborhood_founder_pubkey, existing.founded_at))
             });
+            let joined = store
+                .neighborhood_join_get()
+                .map_err(|e| format!("roster merge store error: {e:?}"))?;
             let apply = match local {
-                None => true,
+                None => joined.is_none_or(|joined| {
+                    let same = joined.founder_pubkey == config.neighborhood_founder_pubkey
+                        && joined.name == config.neighborhood_name;
+                    if !same {
+                        eprintln!("sync roster: refused clan config: not the neighborhood this family joined");
+                    }
+                    same
+                }),
                 Some((founder, founded_at)) => {
                     founder == config.neighborhood_founder_pubkey
                         && config.founded_at >= founded_at
@@ -2103,6 +2113,23 @@ impl HttpSyncTransport {
     }
 }
 
+/// This box's node key, when it has one.
+pub(crate) fn own_node_key() -> Option<([u8; 32], SigningKey)> {
+    let pubkey = crate::keystore::keystore_get_public_key().ok()?;
+    let secret = crate::keystore::keystore_get_private_key().ok()?;
+    let key = SigningKey::from_keypair_bytes(&secret).ok()?;
+    Some((pubkey, key))
+}
+
+/// The `/d/<name>` every peer box answers to for this dataset: the name
+/// a neighborhood's boxes share, else the dataset's own.
+pub fn dataset_sync_prefix(store: &Store, name: &str) -> crate::store::Result<String> {
+    let shared = store
+        .neighborhood_identity()?
+        .map(|held| held.shared_dataset_name());
+    Ok(format!("/d/{}", shared.as_deref().unwrap_or(name)))
+}
+
 /// Ask a peer box to pair with this node: POST `/sync/pair/request`
 /// with this transport's node identity. The peer's founder approves
 /// (or denies) the request on the box.
@@ -2345,17 +2372,8 @@ pub fn run_dataset_sync_rounds_with_home_validator(
             }
         }
     };
-    let (node_pubkey, signing_key) = {
-        let Ok(pubkey) = crate::keystore::keystore_get_public_key() else {
-            return;
-        };
-        let Ok(secret) = crate::keystore::keystore_get_private_key() else {
-            return;
-        };
-        let Ok(key) = SigningKey::from_keypair_bytes(&secret) else {
-            return;
-        };
-        (pubkey, key)
+    let Some((node_pubkey, signing_key)) = own_node_key() else {
+        return;
     };
     let blob_store = DirBlobStore { dir: blob_dir };
     for peer in &peers {
@@ -4115,6 +4133,19 @@ mod tests {
         wire_paired_peer(&peer3, "box-a", &node_pk);
         apply_peer_roster_snapshot(&peer3, &forged_snapshot).unwrap();
         assert!(peer3.clan_config_get().is_none());
+        // A dataset joined for one neighborhood takes that one only.
+        for (joined, arrives) in [("Birch Clan", false), ("Maple Clan", true)] {
+            let joiner = test_store();
+            wire_paired_peer(&joiner, "box-a", &node_pk);
+            let joining = crate::neighborhood::tables::NeighborhoodIdentity {
+                founder_pubkey: nf_pk,
+                name: joined.to_string(),
+                household_id: household_id.clone(),
+            };
+            joiner.neighborhood_join_set(&joining, now).unwrap();
+            apply_peer_roster_snapshot(&joiner, &snapshot).unwrap();
+            assert_eq!(joiner.clan_config_get().is_some(), arrives, "{joined}");
+        }
     }
 
     #[test]

@@ -2,7 +2,7 @@
 //! the right one.
 
 use serde_json::json;
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::{Arc, Mutex, OnceLock, RwLock};
 
 use crate::api::{
     ApiState, handle_box_request, hex_decode, hex_decode_32, hex_encode, json_body, json_hex_32,
@@ -11,6 +11,7 @@ use crate::api::{
 use crate::neighborhood::routes::neighborhood_reject;
 use crate::neighborhood::routes::neighborhood_member_json;
 use crate::neighborhood::routes::hood_retirement_due;
+use crate::neighborhood::tables::NeighborhoodIdentity;
 use crate::store::{PUBKEY_SIZE, Store};
 use crate::api::http::{Request, Response};
 use crate::api::bench::{
@@ -336,6 +337,11 @@ pub fn dataset_founder_id(store: &Store, is_neighborhood: bool) -> Option<String
     if is_neighborhood {
         return store
             .hood_neighborhood_founder_pubkey()
+            .or_else(|| {
+                // Joined, record still on its way: foreign all the same.
+                let joined = store.neighborhood_join_get().ok().flatten()?;
+                Some(joined.founder_pubkey)
+            })
             .map(|pk| hex_encode(&pk));
     }
     store
@@ -401,6 +407,36 @@ impl Default for DatasetBuildPolicy {
     }
 }
 
+/// Which neighborhood `state` holds, if any. A store that cannot say is
+/// logged and reads as none; [`dataset_unclaimed`] refuses instead.
+fn dataset_identity(state: &ApiState) -> Option<NeighborhoodIdentity> {
+    crate::store::lock_store(&state.store)
+        .neighborhood_identity()
+        .unwrap_or_else(|e| {
+            eprintln!("api neighborhoods: reading a dataset's neighborhood failed: {e}");
+            None
+        })
+}
+
+fn dataset_unclaimed(state: &ApiState) -> Result<bool, Response> {
+    crate::store::lock_store(&state.store)
+        .neighborhood_identity()
+        .map(|held| held.is_none())
+        .map_err(|_| Response::json_error(500, "Store error"))
+}
+
+fn write_join(
+    store: &Arc<Mutex<Store>>,
+    joining: Option<&NeighborhoodIdentity>,
+) -> Result<(), String> {
+    let store = crate::store::lock_store(store);
+    match joining {
+        Some(joining) => store.neighborhood_join_set(joining, now_epoch()),
+        None => store.neighborhood_join_clear(),
+    }
+    .map_err(|e| format!("join record: {e}"))
+}
+
 #[derive(Clone)]
 pub struct DatasetRouter {
     primary: ApiState,
@@ -410,6 +446,27 @@ pub struct DatasetRouter {
     hood_homes: crate::hood_homes::HoodHomeStores,
     dataset_policy: DatasetBuildPolicy,
     box_identity: BoxIdentity,
+    /// Starts one dataset's sync loop; unset until the box syncs.
+    dataset_sync: Arc<OnceLock<DatasetSyncStarter>>,
+    /// One join at a time, so two cannot claim the same dataset.
+    joining: Arc<Mutex<()>>,
+}
+
+/// Starts the sync loop of the dataset with this name and state.
+pub type DatasetSyncStarter = Arc<dyn Fn(String, ApiState) + Send + Sync>;
+
+/// The dataset a join settled on, and what undoing it takes.
+pub(crate) struct JoinedDataset {
+    pub name: String,
+    change: JoinChange,
+}
+
+enum JoinChange {
+    /// Already this neighborhood's.
+    None,
+    /// An empty dataset was taken over.
+    Claimed,
+    Created,
 }
 
 impl DatasetRouter {
@@ -422,6 +479,8 @@ impl DatasetRouter {
             bench: None,
             dataset_policy: DatasetBuildPolicy::default(),
             box_identity: BoxIdentity::default(),
+            dataset_sync: Arc::new(OnceLock::new()),
+            joining: Arc::new(Mutex::new(())),
         }
     }
 
@@ -654,8 +713,71 @@ impl DatasetRouter {
         if extras.iter().any(|(n, _)| n == &name) {
             return false;
         }
-        extras.push((name, state));
+        extras.push((name.clone(), state.clone()));
+        drop(extras);
+        self.sync_dataset(name, state);
         true
+    }
+
+    /// Serve `state` in place of the dataset now called `name`.
+    fn replace_dataset(&self, name: &str, state: ApiState) {
+        {
+            let mut extras = self.extras.write().unwrap();
+            let Some(slot) = extras.iter_mut().find(|(n, _)| n == name) else {
+                return;
+            };
+            // Ends the old state's sync loop.
+            slot.1.mark_retired();
+            slot.1 = state.clone();
+        }
+        self.sync_dataset(name.to_string(), state);
+    }
+
+    /// Sync every dataset served now, and each one added later.
+    pub fn start_dataset_sync(&self, starter: DatasetSyncStarter) {
+        if self.dataset_sync.set(starter).is_err() {
+            return;
+        }
+        let serving: Vec<(String, ApiState)> = self.extras.read().unwrap().clone();
+        for (name, state) in serving {
+            self.sync_dataset(name, state);
+        }
+    }
+
+    pub(crate) fn syncs_datasets(&self) -> bool {
+        self.dataset_sync.get().is_some()
+    }
+
+    fn sync_dataset(&self, name: String, state: ApiState) {
+        if let Some(start) = self.dataset_sync.get() {
+            start(name, state);
+        }
+    }
+
+    /// The dataset a request addresses, and its name here. Boxes may
+    /// each call their copy of a neighborhood something else, so a
+    /// neighborhood also answers to the name they share
+    /// ([`NeighborhoodIdentity::shared_dataset_name`]).
+    fn addressed_dataset(&self, name: &str) -> Option<(String, ApiState)> {
+        if let Some(state) = self.dataset_state(name) {
+            return Some((name.to_string(), state));
+        }
+        if !name.starts_with("hood-") {
+            return None;
+        }
+        self.neighborhoods().into_iter().find(|(_, state)| {
+            dataset_identity(state).is_some_and(|held| held.shared_dataset_name() == name)
+        })
+    }
+
+    fn neighborhoods(&self) -> Vec<(String, ApiState)> {
+        self.extras
+            .read()
+            .unwrap()
+            .iter()
+            .filter(|(_, state)| state.is_neighborhood)
+            .cloned()
+            .collect()
     }
 
     pub fn has_dataset(&self, name: &str) -> bool {
@@ -723,19 +845,147 @@ impl DatasetRouter {
         }
     }
 
-    /// Join identity of a held dataset: `Some(true)` when its clan
-    /// is the joined neighborhood, `Some(false)` when its clan is a
-    /// different neighborhood, `None` when it has no clan yet.
-    fn dataset_join_identity(
+    /// The local dataset for a neighborhood this family is joining:
+    /// the one that already holds it, else the founding box's own name
+    /// for it when that is free here, else the name every box shares.
+    pub(crate) fn join_neighborhood(
+        &self,
+        joining: &NeighborhoodIdentity,
+        remote_dataset: &str,
+    ) -> Result<JoinedDataset, Response> {
+        // The remote name is untrusted: the rule for local names, before
+        // any filesystem or store use.
+        let remote = remote_dataset.trim().to_ascii_lowercase();
+        if remote == "primary" || !crate::dataset_name_valid(&remote) {
+            return Err(Response::json_error(400, "Missing or invalid neighborhood_dataset"));
+        }
+        let _one_at_a_time = self
+            .joining
+            .lock()
+            .map_err(|_| Response::json_error(500, "Internal error"))?;
+        if let Some((name, _)) = self
+            .neighborhoods()
+            .into_iter()
+            .find(|(_, state)| dataset_identity(state).as_ref() == Some(joining))
+        {
+            self.persist_joined(&name);
+            return Ok(JoinedDataset { name, change: JoinChange::None });
+        }
+        for name in [remote, joining.shared_dataset_name()] {
+            match self.dataset_state(&name) {
+                None => {
+                    self.create_joined(&name, joining)?;
+                    self.persist_joined(&name);
+                    return Ok(JoinedDataset { name, change: JoinChange::Created });
+                }
+                Some(state) if state.is_neighborhood && dataset_unclaimed(&state)? => {
+                    self.claim_for_join(&name, &state, Some(joining))?;
+                    self.persist_joined(&name);
+                    return Ok(JoinedDataset { name, change: JoinChange::Claimed });
+                }
+                Some(_) => {}
+            }
+        }
+        Err(Response::json_error(
+            409,
+            "Neighborhood dataset already exists for a different neighborhood",
+        ))
+    }
+
+    /// Put things back when the founding box did not take the family.
+    pub(crate) fn undo_join(&self, joined: &JoinedDataset) {
+        match joined.change {
+            JoinChange::None => {}
+            JoinChange::Claimed => {
+                let Some(state) = self.dataset_state(&joined.name) else {
+                    return;
+                };
+                if self.claim_for_join(&joined.name, &state, None).is_err() {
+                    eprintln!("api neighborhoods: undoing the join in {} failed", joined.name);
+                }
+                self.forget_created(&joined.name);
+            }
+            JoinChange::Created => {
+                if let Some(state) = self.unregister_dataset(&joined.name) {
+                    state.mark_retired();
+                }
+                self.forget_created(&joined.name);
+                self.discard_neighborhood_files(&joined.name);
+            }
+        }
+    }
+
+    fn create_joined(&self, name: &str, joining: &NeighborhoodIdentity) -> Result<(), Response> {
+        let (store, blob_dir) = self.open_created_neighborhood_store(name)?;
+        let state = write_join(&store, Some(joining)).and_then(|()| {
+            self.build_dataset_state(
+                name,
+                store,
+                blob_dir,
+                true,
+                Some(&hex_encode(&joining.founder_pubkey)),
+            )
+        });
+        let state = match state {
+            Ok(state) => state,
+            Err(e) => {
+                eprintln!("api neighborhoods: joining in {name} failed: {e}");
+                self.discard_neighborhood_files(name);
+                return Err(Response::json_error(500, "Dataset identity failed"));
+            }
+        };
+        if !self.register_dataset(name, state) {
+            return Err(Response::json_error(409, "Neighborhood dataset already exists"));
+        }
+        Ok(())
+    }
+
+    /// Mark an empty dataset as `joining`'s, or as nobody's again. Its
+    /// state is rebuilt: whether this box may hold reading keys depends
+    /// on whose neighborhood it is.
+    fn claim_for_join(
+        &self,
+        name: &str,
         state: &ApiState,
-        founder: &[u8; PUBKEY_SIZE],
-        neighborhood_name: &str,
-    ) -> Option<bool> {
-        let store = crate::store::lock_store(&state.store);
-        store.clan_config_get().map(|config| {
-            config.neighborhood_founder_pubkey == *founder
-                && config.neighborhood_name == neighborhood_name
-        })
+        joining: Option<&NeighborhoodIdentity>,
+    ) -> Result<(), Response> {
+        let rebuilt = write_join(&state.store, joining).and_then(|()| {
+            self.build_dataset_state(name, state.store.clone(), state.blob_dir.clone(), true, None)
+        });
+        match rebuilt {
+            Ok(rebuilt) => {
+                self.replace_dataset(name, rebuilt);
+                Ok(())
+            }
+            Err(e) => {
+                eprintln!("api neighborhoods: claiming {name} failed: {e}");
+                if joining.is_some() {
+                    if let Err(e) = write_join(&state.store, None) {
+                        eprintln!("api neighborhoods: releasing {name} failed: {e}");
+                    }
+                }
+                Err(Response::json_error(500, "Dataset identity failed"))
+            }
+        }
+    }
+
+    /// Remember a joined dataset across restarts; the structural one is
+    /// always served.
+    fn persist_joined(&self, name: &str) {
+        if name != crate::STRUCTURAL_HOOD_DATASET {
+            self.persist_created(name);
+        }
+    }
+
+    fn forget_created(&self, name: &str) {
+        if name == crate::STRUCTURAL_HOOD_DATASET {
+            return;
+        }
+        if let Some(path) = &self.neighborhood_storage.manifest_path {
+            if let Err(e) = crate::remove_created_neighborhood_dataset(path, name) {
+                eprintln!("api neighborhoods: manifest removal failed for {name}: {e}");
+            }
+        }
     }
 
     pub fn dataset_names(&self) -> Vec<String> {
@@ -870,9 +1120,9 @@ impl DatasetRouter {
             if name.is_empty() {
                 return Response::json_error(404, "Not Found");
             }
-            let state = self.dataset_state(name);
-            return match state {
-                Some(state) => {
+            return match self.addressed_dataset(name) {
+                Some((name, state)) => {
+                    let name = name.as_str();
                     // Hood-removal purge: a copy already due for
                     // retirement (`hood_purge_due`: local `removed`,
                     // or founding household tombstoned elsewhere;
@@ -1217,11 +1467,11 @@ impl DatasetRouter {
         let (dataset_name, state, is_new) =
             match self.dataset_state(crate::STRUCTURAL_HOOD_DATASET) {
                 Some(hood) => {
-                    let unfounded = {
-                        let store = crate::store::lock_store(&hood.store);
-                        store.clan_config_get().is_none()
+                    let unclaimed = match dataset_unclaimed(&hood) {
+                        Ok(unclaimed) => unclaimed,
+                        Err(r) => return r,
                     };
-                    if unfounded {
+                    if unclaimed {
                         (crate::STRUCTURAL_HOOD_DATASET.to_string(), hood, false)
                     } else {
                         let name = crate::derive_neighborhood_dataset_name(
@@ -1230,11 +1480,11 @@ impl DatasetRouter {
                             founded_at,
                         );
                         if let Some(existing) = self.dataset_state(&name) {
-                            let has_clan = {
-                                let store = crate::store::lock_store(&existing.store);
-                                store.clan_config_get().is_some()
+                            let unclaimed = match dataset_unclaimed(&existing) {
+                                Ok(unclaimed) => unclaimed,
+                                Err(r) => return r,
                             };
-                            if has_clan {
+                            if !unclaimed {
                                 return Response::json_error(
                                     409,
                                     "Neighborhood dataset already exists",
@@ -1373,13 +1623,6 @@ impl DatasetRouter {
         else {
             return Response::json_error(400, "Missing or invalid neighborhood_dataset");
         };
-        // The remote name is untrusted: apply the same validity
-        // rule as local dataset names (and refuse the reserved
-        // `primary`) before any filesystem or store use, so it can
-        // never escape the datasets root or vanish on restart.
-        if remote_dataset == "primary" || !crate::dataset_name_valid(&remote_dataset) {
-            return Response::json_error(400, "Missing or invalid neighborhood_dataset");
-        }
         let Some(neighborhood_founder) = json_hex_32(body, "neighborhood_founder_pubkey") else {
             return Response::json_error(400, "Missing or invalid neighborhood_founder_pubkey");
         };
@@ -1391,87 +1634,22 @@ impl DatasetRouter {
         else {
             return Response::json_error(400, "Missing or invalid neighborhood_household_id");
         };
-        // Same neighborhood already held locally: idempotent. A
-        // dataset with no clan yet is unclaimed, so holding it
-        // under the remote name serves this join; a dataset whose
-        // clan is a different neighborhood never counts as success.
-        if let Some(state) = self.dataset_state(&remote_dataset) {
-            match Self::dataset_join_identity(&state, &neighborhood_founder, &neighborhood_name) {
-                Some(false) => {}
-                _ => {
-                    if remote_dataset != crate::STRUCTURAL_HOOD_DATASET {
-                        self.persist_created(&remote_dataset);
-                    }
-                    return Response::json(
-                        200,
-                        json!({
-                            "neighborhood_dataset": remote_dataset,
-                            "dataset": remote_dataset,
-                        })
-                        .to_string(),
-                    );
-                }
-            }
-        }
-        let local_name = if !self.has_dataset(&remote_dataset) {
-            remote_dataset.clone()
-        } else {
-            crate::derive_joined_neighborhood_dataset_name(
-                &neighborhood_founder,
-                &neighborhood_name,
-                &neighborhood_household_id,
-            )
+        let joining = NeighborhoodIdentity {
+            founder_pubkey: neighborhood_founder,
+            name: neighborhood_name,
+            household_id: neighborhood_household_id,
         };
-        if let Some(state) = self.dataset_state(&local_name) {
-            return match Self::dataset_join_identity(
-                &state,
-                &neighborhood_founder,
-                &neighborhood_name,
-            ) {
-                Some(false) => Response::json_error(
-                    409,
-                    "Neighborhood dataset already exists for a different neighborhood",
-                ),
-                _ => {
-                    if local_name != crate::STRUCTURAL_HOOD_DATASET {
-                        self.persist_created(&local_name);
-                    }
-                    Response::json(
-                        200,
-                        json!({
-                            "neighborhood_dataset": local_name,
-                            "dataset": local_name,
-                        })
-                        .to_string(),
-                    )
-                }
-            };
+        match self.join_neighborhood(&joining, &remote_dataset) {
+            Ok(joined) => Response::json(
+                200,
+                json!({
+                    "neighborhood_dataset": joined.name,
+                    "dataset": joined.name,
+                })
+                .to_string(),
+            ),
+            Err(r) => r,
         }
-        let (store, blob_dir) = match self.open_created_neighborhood_store(&local_name) {
-            Ok(opened) => opened,
-            Err(r) => return r,
-        };
-        let founder = hex_encode(&neighborhood_founder);
-        let state = match self.build_dataset_state(&local_name, store, blob_dir, true, Some(&founder)) {
-            Ok(state) => state,
-            Err(e) => {
-                eprintln!("api neighborhoods: dataset identity failed for {local_name}: {e}");
-                return Response::json_error(500, "Dataset identity failed");
-            }
-        };
-        if !self.register_dataset(local_name.clone(), state) {
-            self.discard_neighborhood_files(&local_name);
-            return Response::json_error(409, "Neighborhood dataset already exists");
-        }
-        self.persist_created(&local_name);
-        Response::json(
-            200,
-            json!({
-                "neighborhood_dataset": local_name,
-                "dataset": local_name,
-            })
-            .to_string(),
-        )
     }
 
     fn dataset_entry(id: &str, state: &ApiState) -> serde_json::Value {
