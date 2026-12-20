@@ -770,6 +770,16 @@ impl DatasetRouter {
         })
     }
 
+    /// The dataset here that holds `wanted`, synced or still joining.
+    pub(crate) fn held_neighborhood(
+        &self,
+        wanted: &NeighborhoodIdentity,
+    ) -> Option<(String, ApiState)> {
+        self.neighborhoods()
+            .into_iter()
+            .find(|(_, state)| dataset_identity(state).as_ref() == Some(wanted))
+    }
+
     fn neighborhoods(&self) -> Vec<(String, ApiState)> {
         self.extras
             .read()
@@ -863,11 +873,7 @@ impl DatasetRouter {
             .joining
             .lock()
             .map_err(|_| Response::json_error(500, "Internal error"))?;
-        if let Some((name, _)) = self
-            .neighborhoods()
-            .into_iter()
-            .find(|(_, state)| dataset_identity(state).as_ref() == Some(joining))
-        {
+        if let Some((name, _)) = self.held_neighborhood(joining) {
             self.persist_joined(&name);
             return Ok(JoinedDataset { name, change: JoinChange::None });
         }
@@ -1244,40 +1250,6 @@ impl DatasetRouter {
         }
     }
 
-    /// Exact-replay lookup: only the identical founding proof
-    /// (same founder, name, household, household name, time and
-    /// founding signature) reuses an existing dataset. A different
-    /// founding of the same name is a new founding, never a replay.
-    fn existing_founded_neighborhood(
-        &self,
-        founder: &[u8; PUBKEY_SIZE],
-        neighborhood_name: &str,
-        household_id: &str,
-        founding_household_name: &str,
-        founded_at: u64,
-        signature: &[u8],
-    ) -> Option<(String, ApiState)> {
-        let extras = self.extras.read().unwrap();
-        for (name, state) in extras.iter() {
-            if !state.is_neighborhood {
-                continue;
-            }
-            let store = crate::store::lock_store(&state.store);
-            if let Some(config) = store.clan_config_get() {
-                if config.neighborhood_founder_pubkey == *founder
-                    && config.neighborhood_name == neighborhood_name
-                    && config.household_id == household_id
-                    && config.founding_household_name == founding_household_name
-                    && config.founded_at == founded_at
-                    && config.signature == signature
-                {
-                    return Some((name.clone(), state.clone()));
-                }
-            }
-        }
-        None
-    }
-
     /// Undo a partial founding in an already-served dataset so a
     /// failed founding leaves it unfounded again.
     fn rollback_unfounded(state: &ApiState, founder: &[u8; PUBKEY_SIZE]) {
@@ -1435,15 +1407,14 @@ impl DatasetRouter {
         {
             return Response::json_error(401, "Invalid accept signature");
         }
-        // Idempotent replay of the identical founding only.
-        if let Some((name, state)) = self.existing_founded_neighborhood(
-            requester,
-            &neighborhood_name,
-            &household_id,
-            &founding_household_name,
-            founded_at,
-            &config.signature,
-        ) {
+        // Founding the same one again, as after a reply that got lost,
+        // answers with it. A twin would share its name between boxes.
+        let founding = NeighborhoodIdentity {
+            founder_pubkey: *requester,
+            name: neighborhood_name.clone(),
+            household_id: household_id.clone(),
+        };
+        if let Some((name, state)) = self.held_neighborhood(&founding) {
             let store = crate::store::lock_store(&state.store);
             let config = store.clan_config_get();
             return match store.neighborhood_member_get(requester) {

@@ -5649,6 +5649,23 @@ fn joined_neighborhoods_with_the_same_remote_name_stay_apart() {
 }
 
 #[test]
+fn founding_the_same_neighborhood_again_makes_no_twin() {
+    let now = now_epoch();
+    let (router, fa, _ma, _hb, _mb) = multi_hood_router();
+    let mut answers = Vec::new();
+    for (name, at) in [("Maple Clan", now), ("Birch Clan", now), ("Maple Clan", now + 5), ("Birch Clan", now + 5)] {
+        let resp = multi_hood_create(&router, &fa, name, at);
+        assert_eq!(resp.status, 200, "{}", String::from_utf8_lossy(&resp.body));
+        let v: serde_json::Value = serde_json::from_slice(&resp.body).unwrap();
+        assert_eq!(v["clan_config"]["founded_at"], now, "the first founding stands");
+        answers.push(v["neighborhood_dataset"].as_str().unwrap().to_string());
+    }
+    assert_ne!(answers[0], answers[1]);
+    assert_eq!(answers[..2], answers[2..]);
+    assert_eq!(router.dataset_names().len(), 2);
+}
+
+#[test]
 fn a_neighborhood_answers_to_the_name_its_boxes_share() {
     let now = now_epoch();
     let (router, fa, _ma, _hb, _mb) = multi_hood_router();
@@ -5887,38 +5904,6 @@ fn join_create_derived_collision_with_different_neighborhood_conflicts_and_same_
     let second: serde_json::Value = serde_json::from_slice(&resp.body).unwrap();
     assert_eq!(second["neighborhood_dataset"], first["neighborhood_dataset"]);
     assert_eq!(router.dataset_names(), names_after_first);
-}
-
-#[test]
-fn found_create_exact_replay_reuses_and_new_founding_time_creates_distinct() {
-    let now = now_epoch();
-    let (router, fa, _ma, _hb, _mb) = multi_hood_router();
-    let resp = multi_hood_found_hood(&router, &fa, "Maple Clan", now);
-    assert_eq!(resp.status, 200);
-    let resp = multi_hood_create(&router, &fa, "Birch Clan", now + 100);
-    assert_eq!(resp.status, 200, "create: {}", String::from_utf8_lossy(&resp.body));
-    let created: serde_json::Value = serde_json::from_slice(&resp.body).unwrap();
-    let first = created["neighborhood_dataset"].as_str().unwrap().to_string();
-    let names_before = router.dataset_names();
-    // Replaying the identical founding returns the same dataset.
-    let resp = multi_hood_create(&router, &fa, "Birch Clan", now + 100);
-    assert_eq!(resp.status, 200, "replay: {}", String::from_utf8_lossy(&resp.body));
-    let replayed: serde_json::Value = serde_json::from_slice(&resp.body).unwrap();
-    assert_eq!(replayed["neighborhood_dataset"], first);
-    assert_eq!(replayed["clan_config"]["founded_at"], now + 100);
-    assert_eq!(router.dataset_names(), names_before, "replay must not create another dataset");
-    // The same name with a new founding time is a new founding,
-    // never a silent reuse of the first dataset.
-    let resp = multi_hood_create(&router, &fa, "Birch Clan", now + 999);
-    assert_eq!(resp.status, 200, "new founding: {}", String::from_utf8_lossy(&resp.body));
-    let renewed: serde_json::Value = serde_json::from_slice(&resp.body).unwrap();
-    let second = renewed["neighborhood_dataset"].as_str().unwrap().to_string();
-    assert_ne!(second, first);
-    assert_eq!(second, crate::derive_neighborhood_dataset_name(&fa.member_pk, "Birch Clan", now + 999));
-    assert_eq!(renewed["clan_config"]["founded_at"], now + 999);
-    let held = router.dataset_state(&first).unwrap();
-    let store = held.store.lock().unwrap();
-    assert_eq!(store.clan_config_get().unwrap().founded_at, now + 100, "first founding stays untouched");
 }
 
 #[test]

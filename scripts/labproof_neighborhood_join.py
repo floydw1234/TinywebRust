@@ -77,9 +77,13 @@ def accept(invite_id):
         "family_roster": f.roster_body(FB, [FB.member_pk], at)})
 
 def join(name, dataset, label):
-    s, v = accept(invite_b(name, dataset, label))
+    invite = invite_b(name, dataset, label)
+    s, v = accept(invite)
     check(f"{name}: accepted, and already synced when the accept returns", s == 200 and v.get("synced") is True, f"{s} {v}")
     local = v.get("neighborhood_dataset")
+    s, v = accept(invite)
+    check(f"{name}: accepting again, as after a lost reply, gives the same answer",
+          s == 200 and v.get("neighborhood_dataset") == local and v.get("synced") is True, f"{s} {v}")
     s, v = h.req(FB, "GET", B, f"/d/{local}/neighborhood/clan")
     check(f"{name}: B's own box shows {name} with both families",
           s == 200 and (v.get("clan_config") or {}).get("neighborhood_name") == name and v.get("count") == 2, f"{s} {v}")

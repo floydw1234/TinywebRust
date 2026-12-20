@@ -680,6 +680,29 @@ pub(crate) fn handle_frontdoor_accept(
             Err(_) => return Response::json_error(500, "Store error"),
         }
     };
+    let joining = NeighborhoodIdentity {
+        founder_pubkey: invite.neighborhood_founder_pubkey,
+        name: invite.neighborhood_name.clone(),
+        household_id: invite.neighborhood_household_id.clone(),
+    };
+    // Accepted already, but the app never heard where it is.
+    if invite.status == "accepted"
+        && invite.invited_household_founder_pubkey.is_none_or(|invited| invited == requester)
+    {
+        if let Some((name, hood)) = on_box.and_then(|router| router.held_neighborhood(&joining)) {
+            let synced = crate::store::lock_store(&hood.store).clan_config_get().is_some();
+            return Response::json(
+                200,
+                json!({
+                    "status": "accepted",
+                    "invite_id": invite_id,
+                    "neighborhood_dataset": name,
+                    "synced": synced,
+                })
+                .to_string(),
+            );
+        }
+    }
     if invite.status != "pending" && invite.status != "delivered" {
         founding_reject("accept of a resolved invite");
         return Response::json_error(409, "Invite is not pending");
@@ -721,11 +744,6 @@ pub(crate) fn handle_frontdoor_accept(
     let Some(node) = crate::sync::own_node_key() else {
         founding_reject("accept: this box has no node key to pair with");
         return Response::json_error(500, "Node key unavailable");
-    };
-    let joining = NeighborhoodIdentity {
-        founder_pubkey: invite.neighborhood_founder_pubkey,
-        name: invite.neighborhood_name.clone(),
-        household_id: invite.neighborhood_household_id.clone(),
     };
     let joined = match router.join_neighborhood(&joining, &invite.neighborhood_dataset) {
         Ok(joined) => joined,
@@ -828,11 +846,12 @@ fn founding_box(
 }
 
 /// Give the first sync a few seconds, so the app opens a neighborhood
-/// that is there. Says whether its record arrived.
+/// that is there. Says whether its record arrived. Kept short: apps give
+/// up on a reply after 15 seconds, and reaching the other box may take 10.
 fn wait_for_neighborhood(router: &DatasetRouter, hood: &ApiState) -> bool {
     let arrived = || crate::store::lock_store(&hood.store).clan_config_get().is_some();
     if router.syncs_datasets() {
-        for _ in 0..16 {
+        for _ in 0..8 {
             if arrived() {
                 return true;
             }
