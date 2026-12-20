@@ -1340,6 +1340,10 @@ fn start_dataset_sync_loop(
         let mut waited = 0u64;
         while running.load(Ordering::SeqCst) && !state.is_retired() {
             std::thread::sleep(std::time::Duration::from_secs(1));
+            // Retired while asleep: another loop may already have its place.
+            if state.is_retired() {
+                break;
+            }
             waited += 1;
             if waited < interval && !state.take_due_sync() {
                 continue;
