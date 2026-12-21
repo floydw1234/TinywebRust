@@ -68,22 +68,18 @@ impl Store {
                 );
                 continue;
             };
+            // The one verify path is the only attribution: an
+            // envelope it refuses is skipped, never re-attributed.
             let record = match crate::intercom::verify_house_announcement_envelope(
                 self,
                 &envelope,
                 u64::MAX,
             ) {
                 Ok(r) => r,
-                Err(e) => match crate::intercom::hood_house_announcement_record(&envelope) {
-                    // The API layer accepted this envelope under a
-                    // member-bound hood verification; project it
-                    // with its signing key as actor.
-                    Some(r) if self.has_active_hood_families()? => r,
-                    _ => {
-                        eprintln!("house_announcements: projection skipped envelope {id}: {e}");
-                        continue;
-                    }
-                },
+                Err(e) => {
+                    eprintln!("house_announcements: projection skipped envelope {id}: {e}");
+                    continue;
+                }
             };
             let digest = location_store_compute_digest_envelope(&envelope);
             if self.house_announcement_apply(&record, *id, &digest, &envelope.payload_ciphertext)? {
