@@ -119,15 +119,31 @@ pub(crate) fn submit_envelope(
         );
         return Err(Response::json_error(404, "Not Found in the neighborhood"));
     }
-    // Guest-only callers (active visit, not a member-family key)
-    // may submit only shared-space content. Announcements stay
-    // read-only for guests, and games, calls, watch, lobby, and
-    // every house-only type stay refused.
-    {
-        let guest_only = {
-            let store = crate::store::lock_store(&state.store);
+    // Dedup digest and usual expiry are pure functions of the
+    // envelope; compute them before taking the lock.
+    let digest = crate::store::location_store_compute_digest_envelope(envelope);
+    let usual = validation::gossip_validation_expiration(envelope, &state.validation_config);
+    // One lock for guest standing, the chain check, and the save:
+    // `state.store` (`Arc<Mutex<Store>>`, taken only via
+    // `crate::store::lock_store`) is the existing single owner of the
+    // envelope store and of every projection the chain check reads
+    // (e.g. `game_records`, via `Store::game_setout` /
+    // `game_chain_len`). Holding that one guard from
+    // `kind.check_submitted` (which runs `check_chain` against the
+    // projection) through save + mark-seen + projection makes
+    // check-and-save atomic: a second submit with the same seq can
+    // only run its chain check after the first has saved and
+    // projected, so it sees the new chain length and is refused. No
+    // second lock or writer is added.
+    let record = {
+        let store = crate::store::lock_store(&state.store);
+        // Guest-only callers (active visit, not a member-family key)
+        // may submit only shared-space content. Announcements stay
+        // read-only for guests, and games, calls, watch, lobby, and
+        // every house-only type stay refused.
+        {
             let standing = store.membership().is_guest_only(requester, now_epoch());
-            match standing {
+            let guest_only = match standing {
                 Ok(v) => v,
                 Err(e) => {
                     content_reject(
@@ -136,58 +152,49 @@ pub(crate) fn submit_envelope(
                     );
                     return Err(Response::json_error(500, "Store error"));
                 }
+            };
+            if guest_only && !guest_shared_submit_content_type(content_type) {
+                content_reject(
+                    "submit",
+                    &format!("content type {content_type} is not a guest shared-space type"),
+                );
+                return Err(Response::json_error(403, "Guests may only use shared spaces"));
             }
-        };
-        if guest_only && !guest_shared_submit_content_type(content_type) {
+        }
+        if state.relay_mode && !relay_allows_content_type(content_type) {
+            eprintln!(
+                "relay: refused content type {} ({}) — unencrypted records are not carried by the relay; nothing stored",
+                content_type,
+                crate::gossip::envelope_content_type_name(content_type)
+            );
+            return Err(Response::json_error(403, "relay serves encrypted traffic only"));
+        }
+        let Some(kind) = kind.filter(|k| k.rules().members_may_submit) else {
             content_reject(
                 "submit",
-                &format!("content type {content_type} is not a guest shared-space type"),
+                &format!("content type {content_type} is not one members submit"),
             );
-            return Err(Response::json_error(403, "Guests may only use shared spaces"));
-        }
-    }
-    if state.relay_mode && !relay_allows_content_type(content_type) {
-        eprintln!(
-            "relay: refused content type {} ({}) — unencrypted records are not carried by the relay; nothing stored",
-            content_type,
-            crate::gossip::envelope_content_type_name(content_type)
-        );
-        return Err(Response::json_error(403, "relay serves encrypted traffic only"));
-    }
-    let Some(kind) = kind.filter(|k| k.rules().members_may_submit) else {
-        content_reject(
-            "submit",
-            &format!("content type {content_type} is not one members submit"),
-        );
-        return Err(Response::json_error(
-            400,
-            &format!("Content type {content_type} is not accepted here"),
-        ));
-    };
-    let checked = {
-        let store = crate::store::lock_store(&state.store);
+            return Err(Response::json_error(
+                400,
+                &format!("Content type {content_type} is not accepted here"),
+            ));
+        };
         let here = Here {
             store: &store,
             blob_dir: &state.blob_dir,
             scanner: state.scanner.as_deref(),
             light: state.dataset_light,
         };
-        kind.check_submitted(&here, envelope, requester, now_epoch())
-    };
-    let record = match checked {
-        Ok(record) => record,
-        Err(refusal) => {
-            content_reject(&format!("submit {}", kind.rules().name), &refusal.message);
-            return Err(Response::content_refused(&refusal));
-        }
-    };
-
-    // Dedup + store, mirroring gossip ingest steps 3-4.
-    let digest = crate::store::location_store_compute_digest_envelope(envelope);
-    let usual = validation::gossip_validation_expiration(envelope, &state.validation_config);
-    let expires_at = record.keep.expires_at(usual);
-    {
-        let store = crate::store::lock_store(&state.store);
+        let record = match kind.check_submitted(&here, envelope, requester, now_epoch()) {
+            Ok(record) => record,
+            Err(refusal) => {
+                content_reject(&format!("submit {}", kind.rules().name), &refusal.message);
+                return Err(Response::content_refused(&refusal));
+            }
+        };
+        // Dedup + store, mirroring gossip ingest steps 3-4, still
+        // under the same guard as the chain check above.
+        let expires_at = record.keep.expires_at(usual);
         match store.gossip_store_has_seen(&digest) {
             Ok(true) => return Ok(Submitted::Duplicate),
             Ok(false) => {}
@@ -209,7 +216,8 @@ pub(crate) fn submit_envelope(
         if let Some(table) = kind.rules().table {
             content_project_or_fail(table.name, (table.project)(&store))?;
         }
-    }
+        record
+    };
     match record.then {
         // Fire-and-forget on a spawned thread, never on this request
         // path: a wake failure never changes this response.
