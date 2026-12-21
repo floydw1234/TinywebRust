@@ -874,6 +874,55 @@ impl Store {
         Ok(())
     }
 
+    /// Resolve the member a device-signed record belongs to, for a
+    /// record that arrives with no caller to bind (one another box
+    /// passes on). `Ok(Some(member))` when a device binding this box
+    /// holds maps the device to a member and [`Self::check_actor`]
+    /// passes for that pair — on a neighborhood dataset that gate is
+    /// roster membership for the member, never a hood `users` row.
+    /// `Ok(None)` when this box holds no binding for the device at
+    /// all; the caller decides what that means for its dataset.
+    /// `Err` when a binding is held but the actor gate refuses it
+    /// (member not on this dataset, or device not trusted): a held
+    /// binding that fails the gate is a refusal, never a fallback.
+    pub fn actor_member_for_device(
+        &self,
+        device_pubkey: &[u8; PUBKEY_SIZE],
+        now: u64,
+    ) -> Result<Option<[u8; PUBKEY_SIZE]>> {
+        let Some(member) = self.member_for_device_pubkey(device_pubkey)? else {
+            return Ok(None);
+        };
+        self.check_actor(&member, device_pubkey, now)?;
+        Ok(Some(member))
+    }
+
+    /// Whether a passed-on record signed by `device_pubkey`, whose
+    /// device binding this neighborhood box does not hold, may be
+    /// taken with the signing device as its actor. A neighborhood
+    /// holds no enrolled devices for the paired families: a roster
+    /// member's device exists only in their home family, so the
+    /// binding cannot survive the pass-on, and the record (already
+    /// signature-verified by the caller, and gated by the origin
+    /// box when it was submitted there) is attributed to the device
+    /// that signed it — the same attribution the announcement
+    /// projection already uses for hood records. This is true only
+    /// on a neighborhood dataset that holds an active member
+    /// family; anywhere else an unbound device is simply unknown.
+    pub fn hood_passed_on_device_actor(
+        &self,
+        device_pubkey: &[u8; PUBKEY_SIZE],
+    ) -> Result<Option<[u8; PUBKEY_SIZE]>> {
+        if self.dataset_kind() != crate::store::DatasetKind::Neighborhood {
+            return Ok(None);
+        }
+        if self.has_active_hood_families()? {
+            Ok(Some(*device_pubkey))
+        } else {
+            Ok(None)
+        }
+    }
+
     /// Member-only half of [`Self::check_actor`] (e.g. call peer
     /// that is named without a device on the record).
     pub fn check_actor_member(&self, member_pubkey: &[u8; PUBKEY_SIZE]) -> Result<()> {
