@@ -150,6 +150,75 @@ fn only_enrolled_members_read_games_and_only_with_get() {
     }
 }
 
+/// Regression (submit-chain-double-lock): chain-check + save must be
+/// atomic under the one store lock. Two (here: eight, over four games)
+/// concurrent submits carrying the same next seq must not both land:
+/// exactly one is accepted, the rest get the chain refusal, and the
+/// chain afterwards holds setout + exactly one move. On the old split
+/// (check under one lock acquisition, save under a second) every
+/// thread could pass `check_chain` before any of them saved, so this
+/// failed with several accepted.
+#[test]
+fn concurrent_submits_with_the_same_seq_only_one_lands() {
+    use crate::content::routes::{Submitted, submit_envelope};
+    let home = empty_state();
+    let alice = group_test_member(&home, "Alice");
+    let bob = group_test_member(&home, "Bob");
+    for game in [21u8, 22, 23, 24] {
+        let setout = record(&alice, game, 0, &[&alice, &bob], b"");
+        assert!(
+            matches!(submit_envelope(&home, &alice.member_pk, &setout), Ok(Submitted::Accepted)),
+            "game {game} setout"
+        );
+        // Eight distinct envelopes (distinct payloads, alternating the
+        // two players as actor), all claiming seq 1.
+        let moves: Vec<([u8; 32], Envelope)> = (0..8u8)
+            .map(|i| {
+                let actor = if i % 2 == 0 { &alice } else { &bob };
+                (actor.member_pk, record(actor, game, 1, &[], &[i]))
+            })
+            .collect();
+        let barrier = std::sync::Arc::new(std::sync::Barrier::new(moves.len()));
+        let results: Vec<(u16, String)> = std::thread::scope(|scope| {
+            let handles: Vec<_> = moves
+                .iter()
+                .map(|(requester, envelope)| {
+                    let barrier = barrier.clone();
+                    let state = home.clone();
+                    scope.spawn(move || {
+                        barrier.wait();
+                        match submit_envelope(&state, requester, envelope) {
+                            Ok(Submitted::Accepted) => (202, "accepted".to_string()),
+                            Ok(Submitted::Duplicate) => (202, "duplicate".to_string()),
+                            Err(resp) => (
+                                resp.status,
+                                String::from_utf8_lossy(&resp.body).into_owned(),
+                            ),
+                        }
+                    })
+                })
+                .collect();
+            handles.into_iter().map(|h| h.join().unwrap()).collect()
+        });
+        let accepted = results.iter().filter(|(_, s)| s == "accepted").count();
+        assert_eq!(accepted, 1, "game {game}: only one seq-1 move may land, got {results:?}");
+        for (status, text) in results.iter().filter(|(_, s)| s != "accepted") {
+            assert_eq!(*status, 400, "game {game}: loser must be the chain refusal, got {text}");
+            assert!(
+                text.contains("Record seq is not the next chain position"),
+                "game {game}: loser must keep the identical chain refusal, got {text}"
+            );
+        }
+        let store = home.store.lock().unwrap();
+        assert_eq!(store.game_chain_len(&[game; 16]).unwrap(), 2, "game {game}");
+        assert_eq!(
+            store.game_records_all().unwrap().iter().filter(|r| r.game_id == vec![game; 16]).count(),
+            2,
+            "game {game}: setout + exactly one move stored"
+        );
+    }
+}
+
 /// A broken table is an error, never an empty game room.
 #[test]
 fn a_store_failure_is_not_an_empty_list() {
