@@ -279,14 +279,16 @@ fn founding_reply(
 }
 
 /// Validate that `base_url` resolves to a tinyweb box (`GET
-/// /node/info` service + `GET /datasets`); returns the primary
-/// founder pubkey hex (when founded) and the observed TLS pin.
+/// /node/info` service + `GET /datasets`); returns the observed
+/// TLS pin. Validation is not the owner of the invited household's
+/// founder pubkey — that fact is learned from the invited box's
+/// delivery response — so no dataset row is read for it here.
 /// A public-name target has no pin to learn (that kind of route
 /// is CA-trusted), so the observed fingerprint is dropped there;
 /// direct-route targets keep the observed pin for delivery.
 fn founding_validate_box(
     base_url: &str,
-) -> std::result::Result<(Option<String>, Option<String>), String> {
+) -> std::result::Result<Option<String>, String> {
     let observed = std::sync::Arc::new(std::sync::Mutex::new(None));
     let agent = ureq::AgentBuilder::new()
         .timeout(std::time::Duration::from_secs(10))
@@ -302,24 +304,18 @@ fn founding_validate_box(
     if info.get("service").and_then(|v| v.as_str()) != Some("tinyweb") {
         return Err("target /node/info is not a tinyweb box".to_string());
     }
-    let datasets: serde_json::Value = agent
+    let _datasets: serde_json::Value = agent
         .get(&format!("{base}/datasets"))
         .call()
         .map_err(|e| format!("target /datasets: {e}"))?
         .into_json()
         .map_err(|e| format!("target /datasets bad JSON: {e}"))?;
-    let founder = datasets
-        .as_array()
-        .and_then(|rows| rows.first())
-        .and_then(|row| row.get("founder_pubkey"))
-        .and_then(|v| v.as_str())
-        .map(|s| s.to_string());
     let pin = if is_public_hostname_url(base) {
         None
     } else {
         observed.lock().ok().and_then(|slot| slot.clone())
     };
-    Ok((founder, pin))
+    Ok(pin)
 }
 
 /// Host and port of a box URL that other boxes can dial. `None` for one
@@ -369,7 +365,8 @@ fn require_family_representative(
 /// `neighborhood_name`, `neighborhood_dataset`,
 /// `neighborhood_household_id`, `founding_box_url`,
 /// `target_box_url` (optional), `invited_household_founder_pubkey`
-/// (optional; learned from the target box when omitted),
+/// (optional; when omitted, learned from the invited box's
+/// delivery response, never guessed from its dataset listing),
 /// `invited_household_name`, `member_families`,
 /// `expires_at`, `verifier_hash`, `sealed_payload`,
 /// `signature`. With a target URL the box validates it
@@ -435,16 +432,15 @@ pub(crate) fn handle_neighborhood_invite(
         return Response::json_error(401, "Invalid invite signature");
     }
     // Box-URL addressing: validate the target resolves to a
-    // tinyweb box and learn the invited founder when unknown.
+    // tinyweb box and learn its TLS pin. A client-supplied
+    // invited founder pubkey is untouched; when the client
+    // supplies none, the delivery response below is the only
+    // source the founding box learns it from.
     let mut target_pin: Option<String> = None;
     if !invite.target_box_url.is_empty() {
         match founding_validate_box(&invite.target_box_url) {
-            Ok((founder_hex, pin)) => {
+            Ok(pin) => {
                 target_pin = pin;
-                if invite.invited_household_founder_pubkey.is_none() {
-                    invite.invited_household_founder_pubkey =
-                        founder_hex.and_then(|h| hex_decode_32(&h));
-                }
             }
             Err(e) => {
                 founding_reject(&format!("invite target validation failed: {e}"));
@@ -477,21 +473,35 @@ pub(crate) fn handle_neighborhood_invite(
         match founding_post_json(&url, &payload, target_pin.as_deref()) {
             Ok((200, resp)) => {
                 delivered = true;
-                // The invited box resolved the household name from
-                // its own record and hands it back in this response
-                // (the idempotent re-delivery body is the same 200
-                // JSON): keep it on the outgoing row so the invite
-                // response names the household the founder's app
-                // must admit.
-                if let Some(name) = resp
+                // The invited box resolved the household name and
+                // its founder pubkey from its own record and hands
+                // both back in this response (the idempotent
+                // re-delivery body is the same 200 JSON): keep both
+                // on the outgoing row, through its one writer, so
+                // the invite response carries the household and
+                // founder the founder's app must admit.
+                let handed_name = resp
                     .get("invited_household_name")
                     .and_then(|v| v.as_str())
                     .map(|s| s.trim().to_string())
-                    .filter(|s| !s.is_empty())
-                {
+                    .filter(|s| !s.is_empty());
+                let handed_pubkey = resp
+                    .get("invited_household_founder_pubkey")
+                    .and_then(|v| v.as_str())
+                    .and_then(hex_decode_32);
+                if handed_name.is_some() || handed_pubkey.is_some() {
                     let store = crate::store::lock_store(&state.store);
-                    let _ = store.founding_invite_record_household_name(&invite.invite_id, &name);
-                    invite.invited_household_name = name;
+                    let _ = store.founding_invite_record_household_name(
+                        &invite.invite_id,
+                        handed_name.as_deref(),
+                        handed_pubkey.as_ref(),
+                    );
+                    if let Some(name) = handed_name {
+                        invite.invited_household_name = name;
+                    }
+                    if let Some(pubkey) = handed_pubkey {
+                        invite.invited_household_founder_pubkey = Some(pubkey);
+                    }
                 }
                 let store = crate::store::lock_store(&state.store);
                 let _ = store.founding_invite_mark_delivered(&invite.invite_id);
@@ -1453,15 +1463,16 @@ mod tests {
     }
 
     /// S5, direct half: validation still learns the observed pin
-    /// for a direct-route target, alongside the invited founder.
+    /// for a direct-route target. It no longer sources the invited
+    /// founder from the `/datasets` first row (the test box serves
+    /// one) — that fact comes from the delivery response.
     /// (The public half is the same `is_public_hostname_url` gate
     /// returning no pin; it needs public DNS, so it is covered by
     /// `the_address_kind_test_separates_public_names_from_direct_routes`.)
     #[test]
     fn validation_of_a_direct_route_learns_the_observed_pin() {
         let server = start_test_box();
-        let (founder, pin) = founding_validate_box(&server.base_url).unwrap();
-        assert_eq!(founder.as_deref(), Some("ab".repeat(32).as_str()));
+        let pin = founding_validate_box(&server.base_url).unwrap();
         assert_eq!(pin.as_deref(), Some(server.pin.as_str()));
     }
 }
