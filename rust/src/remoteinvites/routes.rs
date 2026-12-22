@@ -21,8 +21,6 @@ pub const REMOTE_INVITE_TTL_SECONDS: u64 = 24 * 60 * 60;
 
 pub const REMOTE_ENROLLMENTS_PER_DAY_MAX: usize = 3;
 
-pub const REMOTE_INVITES_OUTSTANDING_MAX: usize = 1;
-
 /// Wrong-words redemption attempts that burn an invite.
 pub const REMOTE_INVITE_MAX_FAILED_ATTEMPTS: u32 = 5;
 
