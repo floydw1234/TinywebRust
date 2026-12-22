@@ -1530,6 +1530,20 @@ fn node_trust_add_get_list_remove() {
 }
 
 #[test]
+fn node_trust_for_hostname_finds_peer_record_or_none() {
+    let store = test_store();
+    let key = [0x07u8; 32];
+    assert!(store.node_trust_for_hostname("host-a").unwrap().is_none());
+    store
+        .node_trust_add(&key, Some("host-a"), "pairing")
+        .unwrap();
+    let entry = store.node_trust_for_hostname("host-a").unwrap().unwrap();
+    assert_eq!(entry.node_pubkey, key);
+    assert_eq!(entry.source, "pairing");
+    assert!(store.node_trust_for_hostname("other-host").unwrap().is_none());
+}
+
+#[test]
 fn roster_imported_trust_is_filtered_and_never_pairing_grade() {
     let store = test_store();
     let member = [0x71u8; 32];

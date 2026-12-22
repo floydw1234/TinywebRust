@@ -299,6 +299,26 @@ impl Store {
         }
     }
 
+    /// The trusted record recorded for a peer hostname, if any:
+    /// the `node_trust` entry whose hostname hint names this peer,
+    /// earliest grant first — the same link
+    /// [`Self::gossip_peers_fetch_all`] uses to resolve a peer's
+    /// node key. `Ok(None)` when this box holds no trusted record
+    /// for the hostname.
+    pub fn node_trust_for_hostname(
+        &self,
+        hostname: &str,
+    ) -> Result<Option<NodeTrustEntry>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT node_pubkey, COALESCE(hostname, ''), trusted_at, source FROM node_trust WHERE COALESCE(hostname, '') = ? ORDER BY trusted_at ASC LIMIT 1",
+        )?;
+        let mut rows = stmt.query(params![hostname])?;
+        match rows.next()? {
+            Some(row) => Ok(Some(trust_from_row(row)?)),
+            None => Ok(None),
+        }
+    }
+
     /// Revoke trust for `node_pubkey`; returns whether an entry
     /// was removed.
     pub fn node_trust_remove(&self, node_pubkey: &[u8; PUBKEY_SIZE]) -> Result<bool> {
