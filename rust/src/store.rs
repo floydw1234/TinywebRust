@@ -405,6 +405,7 @@ impl Store {
     /// followed by this, before anything else.
     pub fn init_schema(&self) -> Result<()> {
         schema::upgrade(&self.conn)?;
+        self.node_trust_drop_pairing_without_peer()?;
         self.users_member_role_bootstrap()?;
         self.heal_blob_pubkeys()?;
         Ok(())
