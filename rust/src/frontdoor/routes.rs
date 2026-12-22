@@ -160,17 +160,75 @@ fn parse_founding_payload(
     })
 }
 
-fn founding_agent(pin: Option<&str>) -> ureq::Agent {
+/// Host of an `https://` (or `http://`) URL, without port or
+/// brackets; `None` when the URL carries no usable authority.
+fn url_host(url: &str) -> Option<String> {
+    let url = url.trim();
+    let rest = url
+        .strip_prefix("https://")
+        .or_else(|| url.strip_prefix("http://"))?;
+    let authority = rest.split(['/', '?', '#']).next()?;
+    let hostport = authority.rsplit('@').next()?;
+    if let Some(bracketed) = hostport.strip_prefix('[') {
+        return bracketed
+            .split(']')
+            .next()
+            .filter(|h| !h.is_empty())
+            .map(|h| h.to_string());
+    }
+    hostport
+        .split(':')
+        .next()
+        .filter(|h| !h.is_empty())
+        .map(|h| h.to_string())
+}
+
+/// The one address-kind test for the founding transport: `url`
+/// names a public hostname when its host is a DNS name a public
+/// CA can issue for — two or more labels, and not an IP literal,
+/// not single-label, and not under a special-use suffix
+/// (`localhost`, `.local`) no public CA issues for. Every other
+/// shape — IP literal, `host:port` pairing-style address, local
+/// name — is a direct route. An unparseable URL is never public
+/// (fail closed: callers then need a pin, and the dial fails).
+fn is_public_hostname_url(url: &str) -> bool {
+    let Some(host) = url_host(url) else {
+        return false;
+    };
+    if host.parse::<std::net::IpAddr>().is_ok() {
+        return false;
+    }
+    let host = host.trim_end_matches('.').to_ascii_lowercase();
+    if host == "localhost" || host.ends_with(".localhost") || host.ends_with(".local") {
+        return false;
+    }
+    let labels: Vec<&str> = host.split('.').collect();
+    labels.len() >= 2 && labels.iter().all(|label| !label.is_empty())
+}
+
+/// The founding transport's single verifier decision, shared by
+/// every founding post. A public hostname is trusted the normal
+/// web way (CA roots; a passed pin is not consulted — box identity
+/// there is proven by the box key in the setup code). A direct
+/// route verifies the caller's stored pin. A direct route with no
+/// valid pin fails plainly: never accept-any, never a discarded
+/// observed fingerprint.
+fn founding_agent(url: &str, pin: Option<&str>) -> std::result::Result<ureq::Agent, String> {
     let builder = ureq::AgentBuilder::new().timeout(std::time::Duration::from_secs(10));
+    if is_public_hostname_url(url) {
+        return Ok(builder
+            .tls_config(crate::tls_ureq::ca_client_config())
+            .build());
+    }
     match pin.filter(|p| crate::tls::is_tls_pin_hex(p)) {
-        Some(p) => builder
+        Some(p) => Ok(builder
             .tls_config(crate::tls_ureq::pinned_client_config(&p.to_ascii_lowercase()))
-            .build(),
-        None => builder
-            .tls_config(crate::tls_ureq::observed_client_config(std::sync::Arc::new(
-                std::sync::Mutex::new(None),
-            )))
-            .build(),
+            .build()),
+        None => Err(
+            "no stored certificate pin for this direct founding address; \
+             refusing to send without verification"
+                .to_string(),
+        ),
     }
 }
 
@@ -179,7 +237,7 @@ pub(crate) fn founding_post_json(
     body: &serde_json::Value,
     pin: Option<&str>,
 ) -> std::result::Result<(u16, serde_json::Value), String> {
-    founding_reply(founding_agent(pin).post(url).send_json(body.clone()))
+    founding_reply(founding_agent(url, pin)?.post(url).send_json(body.clone()))
 }
 
 /// [`founding_post_json`], signed with this box's node key over `path`:
@@ -195,7 +253,7 @@ fn founding_post_signed(
     let now = now_epoch();
     let signature = crate::sync::node_auth_sign(&node.1, "POST", path, "", now, &bytes);
     founding_reply(
-        founding_agent(pin)
+        founding_agent(url, pin)?
             .post(url)
             .set("Content-Type", "application/json")
             .set("X-Node-Pubkey", &hex_encode(&node.0))
@@ -223,6 +281,9 @@ fn founding_reply(
 /// Validate that `base_url` resolves to a tinyweb box (`GET
 /// /node/info` service + `GET /datasets`); returns the primary
 /// founder pubkey hex (when founded) and the observed TLS pin.
+/// A public-name target has no pin to learn (that kind of route
+/// is CA-trusted), so the observed fingerprint is dropped there;
+/// direct-route targets keep the observed pin for delivery.
 fn founding_validate_box(
     base_url: &str,
 ) -> std::result::Result<(Option<String>, Option<String>), String> {
@@ -253,7 +314,11 @@ fn founding_validate_box(
         .and_then(|row| row.get("founder_pubkey"))
         .and_then(|v| v.as_str())
         .map(|s| s.to_string());
-    let pin = observed.lock().ok().and_then(|slot| slot.clone());
+    let pin = if is_public_hostname_url(base) {
+        None
+    } else {
+        observed.lock().ok().and_then(|slot| slot.clone())
+    };
     Ok((founder, pin))
 }
 
@@ -1194,7 +1259,76 @@ pub(crate) fn handle_frontdoor_declined(state: &ApiState, request: &Request) -> 
 
 #[cfg(test)]
 mod tests {
-    use super::box_url_endpoint;
+    use super::{box_url_endpoint, founding_agent, founding_post_json, founding_validate_box, is_public_hostname_url};
+    use std::io::{Read, Write};
+    use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+    use std::sync::Arc;
+
+    /// A loopback HTTPS box with a self-signed cert: counts TCP
+    /// connections and completed HTTP requests, answers
+    /// `/node/info` and `/datasets`, and replies `{}` to posts.
+    struct TestBox {
+        base_url: String,
+        pin: String,
+        connections: Arc<AtomicUsize>,
+        requests: Arc<AtomicUsize>,
+    }
+
+    fn start_test_box() -> TestBox {
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        let n = NEXT.fetch_add(1, Ordering::SeqCst);
+        let dir = std::env::temp_dir().join(format!(
+            "tinyweb-founding-test-{}-{n}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let identity = crate::tls::ensure_node_tls_identity(&dir).unwrap();
+        let pin = identity.cert_sha256.clone();
+        let config = identity.server_config();
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let connections = Arc::new(AtomicUsize::new(0));
+        let requests = Arc::new(AtomicUsize::new(0));
+        {
+            let connections = Arc::clone(&connections);
+            let requests = Arc::clone(&requests);
+            std::thread::spawn(move || {
+                for stream in listener.incoming() {
+                    let Ok(stream) = stream else { continue };
+                    connections.fetch_add(1, Ordering::SeqCst);
+                    let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(5)));
+                    let Ok(mut tls) = crate::tls::accept_tls_connection(&config, stream) else {
+                        continue;
+                    };
+                    let mut buf = vec![0u8; 16384];
+                    let got = tls.read(&mut buf).unwrap_or(0);
+                    if got == 0 {
+                        continue;
+                    }
+                    requests.fetch_add(1, Ordering::SeqCst);
+                    let req = String::from_utf8_lossy(&buf[..got]).into_owned();
+                    let body = if req.contains("/node/info") {
+                        "{\"service\":\"tinyweb\"}".to_string()
+                    } else if req.contains("/datasets") {
+                        format!("[{{\"founder_pubkey\":\"{}\"}}]", "ab".repeat(32))
+                    } else {
+                        "{}".to_string()
+                    };
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = tls.write_all(resp.as_bytes());
+                }
+            });
+        }
+        TestBox {
+            base_url: format!("https://127.0.0.1:{port}"),
+            pin,
+            connections,
+            requests,
+        }
+    }
 
     #[test]
     fn a_box_url_gives_the_host_and_port_to_sync_with() {
@@ -1209,5 +1343,109 @@ mod tests {
         ] {
             assert_eq!(box_url_endpoint(not_dialable), None, "{not_dialable}");
         }
+    }
+
+    #[test]
+    fn the_address_kind_test_separates_public_names_from_direct_routes() {
+        // Public hostnames: DNS names a public CA can issue for,
+        // with or without an explicit port or a path. A pin passed
+        // for one of these is never consulted (S7/S6).
+        for public in [
+            "https://founding.example.org/d/hood/neighborhood/accept",
+            "https://box.example/frontdoor/inbox/deliver",
+            "https://BOX.Example.COM:8443/frontdoor/inbox/declined",
+            "https://tunnel.trycloudflare.com/",
+        ] {
+            assert!(is_public_hostname_url(public), "{public}");
+        }
+        // Direct routes: IP literals and host:port pairing-style
+        // addresses, local and single-label names, and anything
+        // unparseable (fail closed).
+        for direct in [
+            "https://10.0.0.2:8000/neighborhood/remove",
+            "https://192.168.1.20:8016/d/hood/neighborhood/remove",
+            "https://[fd00::1]:8000/neighborhood/remove",
+            "https://box2.local:8000/neighborhood/remove",
+            "https://myserver/neighborhood/remove",
+            "https://localhost:8000/node/info",
+            "not a url",
+            "",
+        ] {
+            assert!(!is_public_hostname_url(direct), "{direct}");
+        }
+    }
+
+    /// S7/S6: on a public hostname the stored/observed pin is not
+    /// consulted at all, so a CA-trusted edge cert that cannot
+    /// match the founding box's own pin still carries the post;
+    /// with no pin the CA-trusting agent is still built.
+    #[test]
+    fn a_public_hostname_never_consults_the_pin() {
+        let url = "https://founding.example.org/d/hood/neighborhood/accept";
+        let bogus_pin = "00".repeat(32);
+        assert!(founding_agent(url, Some(&bogus_pin)).is_ok());
+        assert!(founding_agent(url, Some("not-a-pin")).is_ok());
+        assert!(founding_agent(url, None).is_ok());
+    }
+
+    /// S4: a direct route with no valid pin fails plainly at the
+    /// one owner, before any agent exists to send with.
+    #[test]
+    fn a_direct_route_without_a_valid_pin_fails_plainly() {
+        let url = "https://10.0.0.2:8000/neighborhood/remove";
+        let err = founding_agent(url, None).unwrap_err();
+        assert!(err.contains("pin"), "{err}");
+        assert!(founding_agent(url, Some("not-a-pin")).is_err());
+        let pin = "ab".repeat(32);
+        assert!(founding_agent(url, Some(&pin)).is_ok());
+        assert!(founding_agent(url, Some(&pin.to_uppercase())).is_ok());
+    }
+
+    /// S4 over the wire: no-pin and bad-pin founding posts to a
+    /// direct route send nothing at all.
+    #[test]
+    fn a_direct_route_post_without_a_pin_sends_nothing() {
+        let server = start_test_box();
+        let url = format!("{}/neighborhood/remove", server.base_url);
+        let body = serde_json::json!({"removed": true});
+        for pin in [None, Some("not-a-pin")] {
+            let err = founding_post_json(&url, &body, pin).unwrap_err();
+            assert!(err.contains("pin"), "{err}");
+        }
+        assert_eq!(server.connections.load(Ordering::SeqCst), 0);
+        assert_eq!(server.requests.load(Ordering::SeqCst), 0);
+    }
+
+    /// Direct routes (the S11 removal-notice shape included) keep
+    /// verifying the stored pin: the stored pin delivers, any
+    /// other certificate is refused before a request is read.
+    #[test]
+    fn a_direct_route_post_verifies_the_stored_pin() {
+        let server = start_test_box();
+        let url = format!("{}/neighborhood/remove", server.base_url);
+        let body = serde_json::json!({"removed": true});
+        let (status, _) = founding_post_json(&url, &body, Some(&server.pin)).unwrap();
+        assert_eq!(status, 200);
+        assert_eq!(server.requests.load(Ordering::SeqCst), 1);
+
+        let mut wrong = server.pin.clone().into_bytes();
+        wrong[0] = if wrong[0] == b'0' { b'1' } else { b'0' };
+        let wrong = String::from_utf8(wrong).unwrap();
+        let before = server.requests.load(Ordering::SeqCst);
+        assert!(founding_post_json(&url, &body, Some(&wrong)).is_err());
+        assert_eq!(server.requests.load(Ordering::SeqCst), before);
+    }
+
+    /// S5, direct half: validation still learns the observed pin
+    /// for a direct-route target, alongside the invited founder.
+    /// (The public half is the same `is_public_hostname_url` gate
+    /// returning no pin; it needs public DNS, so it is covered by
+    /// `the_address_kind_test_separates_public_names_from_direct_routes`.)
+    #[test]
+    fn validation_of_a_direct_route_learns_the_observed_pin() {
+        let server = start_test_box();
+        let (founder, pin) = founding_validate_box(&server.base_url).unwrap();
+        assert_eq!(founder.as_deref(), Some("ab".repeat(32).as_str()));
+        assert_eq!(pin.as_deref(), Some(server.pin.as_str()));
     }
 }
