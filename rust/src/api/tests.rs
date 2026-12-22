@@ -3710,14 +3710,18 @@ fn nameless_phone_invite_resolves_to_own_household_and_accepts() {
     assert!(String::from_utf8_lossy(&resp.body).contains("Invite does not name this household"));
 }
 
-/// Hood founder admission, phone-shaped end to end (brief
-/// hood-founder-admission): the founding box founds a hood; the
-/// founder creates an invite with only a target box URL against a
-/// real second box over localhost HTTPS; the invite response and
-/// the outgoing row name the invited household; the founder's
-/// app-shaped admission lands pending; the invited founder's
-/// inbox accept then succeeds (200, not 502), the founding hood's
-/// member row is active, and the boxes are paired for that hood.
+/// Hood founder admission, phone-shaped end to end (briefs
+/// hood-founder-admission + hood-invite-pubkey): the founding box
+/// founds a hood; the founder creates an invite with only a target
+/// box URL against a real second box over localhost HTTPS whose
+/// primary dataset is not the invited home; the founding side
+/// learns the invited household name and founder pubkey only
+/// through the delivery exchange; the invite response and the
+/// outgoing row carry both; the founder's app-shaped admission
+/// (pubkey taken from that row, the way the phone does) lands
+/// pending; the invited founder's inbox accept then succeeds
+/// (200, not 502), the founding hood's member row is active, and
+/// the boxes are paired for that hood.
 #[test]
 fn phone_invite_names_household_admits_and_accepts_end_to_end() {
     use ed25519_dalek::Signer as _;
@@ -3773,16 +3777,26 @@ fn phone_invite_names_household_admits_and_accepts_end_to_end() {
     test_found_hood_via_primary(&router_a, &fa, &recovery_pk, now, "Maple Clan", "Founding Household");
     let household_id = hex_encode(&fa.member_pk);
 
-    // Invited box: founder hb, own household record "Household B".
+    // Invited box: the PRIMARY dataset is not the invited home
+    // (unfounded, mirroring the live lab box, so target validation's
+    // first-row `GET /datasets` read yields no founder pubkey for the
+    // invited household), and the invited home is a founded home
+    // dataset ("parents") on the same box, reached through the real
+    // `frontdoor_home_state` delivery resolution.
     let invited_primary = empty_state()
         .with_tls_cert_sha256(Some(pin_b.clone()))
         .with_node_identity("127.0.0.1".to_string(), port_b, 9002, Some(node_b_pk));
-    seed_founder(&invited_primary, &hb, &recovery_pk, now);
+    let invited_primary_store = invited_primary.store.clone();
+    let invited_home = empty_state()
+        .with_tls_cert_sha256(Some(pin_b.clone()))
+        .with_node_identity("127.0.0.1".to_string(), port_b, 9002, Some(node_b_pk));
+    seed_founder(&invited_home, &hb, &recovery_pk, now);
     {
-        let store = invited_primary.store.lock().unwrap();
+        let store = invited_home.store.lock().unwrap();
         store.household_set_name("Household B", &hb.member_pk, now).unwrap();
     }
-    let router_b = DatasetRouter::new(invited_primary).with_box_identity(
+    let invited_home_store = invited_home.store.clone();
+    let router_b = DatasetRouter::new(invited_primary).with_dataset("parents", invited_home).with_box_identity(
         crate::api::datasets::BoxIdentity {
             tls_cert_sha256: Some(pin_b.clone()),
             node_address: "127.0.0.1".to_string(),
@@ -3837,17 +3851,43 @@ fn phone_invite_names_household_admits_and_accepts_end_to_end() {
     let v: serde_json::Value = serde_json::from_slice(&resp.body).unwrap();
     assert_eq!(v["delivered"], true, "invite reply: {v}");
     assert_eq!(v["transport"], "direct");
-    // The reply now names the household the founding box learned
-    // from the delivery response.
-    assert_eq!(v["invited_household_founder_pubkey"], hex_encode(&hb.member_pk), "invite reply: {v}");
-    assert_eq!(v["invited_household_name"], "Household B", "invite reply: {v}");
+    // The reply now names the household and its founder, both
+    // learned by the founding box only from the delivery response.
+    // The admit step below takes the pubkey from this reply / the
+    // stored outgoing row, the way the phone does — never from the
+    // test's own knowledge of the invited founder key.
+    let learned_pubkey_hex = v["invited_household_founder_pubkey"]
+        .as_str()
+        .expect("invite reply carries the invited founder pubkey")
+        .to_string();
+    let learned_pubkey: [u8; 32] = hex_decode(&learned_pubkey_hex)
+        .expect("learned pubkey is hex")
+        .try_into()
+        .expect("learned pubkey is 32 bytes");
+    assert_eq!(learned_pubkey, hb.member_pk, "invite reply: {v}");
+    let learned_name = v["invited_household_name"]
+        .as_str()
+        .expect("invite reply carries the invited household name")
+        .to_string();
+    assert_eq!(learned_name, "Household B", "invite reply: {v}");
     {
         let store = founding_primary_store.lock().unwrap();
         let kept = store.founding_invite_get(&invite_id).unwrap().unwrap();
         assert_eq!(kept.direction, "outgoing");
         assert_eq!(kept.status, "delivered");
-        assert_eq!(kept.invited_household_founder_pubkey, Some(hb.member_pk));
-        assert_eq!(kept.invited_household_name, "Household B");
+        assert_eq!(kept.invited_household_founder_pubkey, Some(learned_pubkey));
+        assert_eq!(kept.invited_household_name, learned_name);
+    }
+    // Delivery landed in the invited home dataset, not the
+    // unfounded primary, and the stored incoming row there carries
+    // both fields the invited box resolved from its own record.
+    assert!(invited_primary_store.lock().unwrap().founding_invite_get(&invite_id).unwrap().is_none());
+    {
+        let store = invited_home_store.lock().unwrap();
+        let kept = store.founding_invite_get(&invite_id).unwrap().unwrap();
+        assert_eq!(kept.direction, "incoming");
+        assert_eq!(kept.invited_household_founder_pubkey, Some(learned_pubkey));
+        assert_eq!(kept.invited_household_name, learned_name);
     }
 
     // No admission yet: the hood accept still refuses (404) —
@@ -3855,13 +3895,13 @@ fn phone_invite_names_household_admits_and_accepts_end_to_end() {
     {
         let probe_at = now_epoch();
         let probe_sig = hb.member.sign(&crate::identity::neighborhood_accept_digest(
-            &fa.member_pk, &hb.member_pk, "Household B", probe_at,
+            &fa.member_pk, &learned_pubkey, &learned_name, probe_at,
         )).to_bytes();
         let mut req = bare_request("POST", "/neighborhood/accept");
         req.body = json!({
             "neighborhood_founder_pubkey": household_id,
-            "household_founder_pubkey": hex_encode(&hb.member_pk),
-            "household_name": "Household B", "accepted_at": probe_at,
+            "household_founder_pubkey": learned_pubkey_hex,
+            "household_name": learned_name, "accepted_at": probe_at,
             "accept_signature": hex_encode(&probe_sig),
         }).to_string().into_bytes();
         let resp = router_a.handle(&prefixed(req, "/d/hood"));
@@ -3870,25 +3910,26 @@ fn phone_invite_names_household_admits_and_accepts_end_to_end() {
     }
 
     // The founder's app completes the approval in the same action:
-    // sign the admit digest, POST to the hood dataset's admit.
+    // sign the admit digest over the pubkey learned from the
+    // outgoing row / invite reply, POST to the hood dataset's admit.
     let admitted_at = now_epoch();
     let admit_sig = fa.member.sign(&crate::identity::neighborhood_admit_digest(
-        &fa.member_pk, &hb.member_pk, "Household B", admitted_at,
+        &fa.member_pk, &learned_pubkey, &learned_name, admitted_at,
     )).to_bytes();
     let mut req = bare_request("POST", "/neighborhood/admit");
     req.body = json!({
         "neighborhood_founder_pubkey": household_id,
-        "household_founder_pubkey": hex_encode(&hb.member_pk),
-        "household_name": "Household B", "admitted_at": admitted_at,
+        "household_founder_pubkey": learned_pubkey_hex,
+        "household_name": learned_name, "admitted_at": admitted_at,
         "admit_signature": hex_encode(&admit_sig),
     }).to_string().into_bytes();
     let resp = router_a.handle(&prefixed(req, "/d/hood"));
     assert_eq!(resp.status, 200, "admit: {}", String::from_utf8_lossy(&resp.body));
     {
         let store = founding_hood_store.lock().unwrap();
-        let row = store.neighborhood_member_get(&hb.member_pk).unwrap().unwrap();
+        let row = store.neighborhood_member_get(&learned_pubkey).unwrap().unwrap();
         assert_eq!(row.status, "pending");
-        assert_eq!(row.household_name, "Household B");
+        assert_eq!(row.household_name, learned_name);
     }
 
     // The invited founder buys in from their inbox. This box's
@@ -3900,15 +3941,17 @@ fn phone_invite_names_household_admits_and_accepts_end_to_end() {
     crate::keystore::keystore_load_raw_ed25519_keypair(&node_b_secret).unwrap();
     let accepted_at = now_epoch();
     let accept_sig = hb.member.sign(&crate::identity::neighborhood_accept_digest(
-        &fa.member_pk, &hb.member_pk, "Household B", accepted_at,
+        &fa.member_pk, &learned_pubkey, &learned_name, accepted_at,
     )).to_bytes();
     let accept_body = json!({
         "invite_id": invite_id, "accepted_at": accepted_at,
         "accept_signature": hex_encode(&accept_sig),
     }).to_string().into_bytes();
-    let resp = router_b.handle(&signed_request_with_body(
+    // The invited founder answers through their own home dataset,
+    // where delivery landed the invite.
+    let resp = router_b.handle(&prefixed(signed_request_with_body(
         &hb.member, &hb.member_pk, "POST", "/frontdoor/inbox/accept", "", now_epoch(), &accept_body,
-    ));
+    ), "/d/parents"));
     crate::keystore::keystore_cleanup();
     assert_eq!(resp.status, 200, "frontdoor accept: {}", String::from_utf8_lossy(&resp.body));
     let v: serde_json::Value = serde_json::from_slice(&resp.body).unwrap();
@@ -3918,9 +3961,9 @@ fn phone_invite_names_household_admits_and_accepts_end_to_end() {
     // box is paired for this neighborhood.
     {
         let store = founding_hood_store.lock().unwrap();
-        let row = store.neighborhood_member_get(&hb.member_pk).unwrap().unwrap();
+        let row = store.neighborhood_member_get(&learned_pubkey).unwrap().unwrap();
         assert_eq!(row.status, "active");
-        let paired = store.box_pair_of_family(&hb.member_pk).unwrap().unwrap();
+        let paired = store.box_pair_of_family(&learned_pubkey).unwrap().unwrap();
         assert_eq!(paired.node_pubkey, node_b_pk);
         assert_eq!(paired.status, "approved");
     }

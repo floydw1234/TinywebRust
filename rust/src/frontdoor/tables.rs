@@ -21,8 +21,9 @@ pub struct FoundingInvite {
     pub neighborhood_household_id: String,
     pub founding_box_url: String,
     pub founding_tls_cert_sha256: Option<String>,
-    /// Invited household founder, when known (box-URL delivery
-    /// learns it from the target's `GET /datasets`).
+    /// Invited household founder, when known (the invited box
+    /// resolves it from its own home record at delivery insert;
+    /// the founding box learns it from the delivery response).
     pub invited_household_founder_pubkey: Option<[u8; PUBKEY_SIZE]>,
     pub invited_household_name: String,
     /// JSON array snapshot of member families shown in the
@@ -55,13 +56,27 @@ impl Store {
     /// trusted. A non-empty name is never overwritten, outgoing
     /// invites are never resolved this way, and when this box has
     /// no household name the row keeps its empty name so the
-    /// accept path refuses it honestly.
+    /// accept path refuses it honestly. In the same incoming
+    /// branch, an invite that carries no invited founder pubkey
+    /// is filled from this store's own founder record
+    /// (`member_role_founders_pubkey`) — the invited household's
+    /// name and founder are facts of that household, resolved
+    /// once here by their owner. A supplied pubkey is never
+    /// overwritten, and when this box has no founder the row
+    /// keeps its absent pubkey.
     pub fn founding_invite_create(&self, invite: &mut FoundingInvite) -> Result<()> {
-        if invite.direction == "incoming" && invite.invited_household_name.trim().is_empty() {
-            let own = self.household_name()?;
-            let own = own.trim();
-            if !own.is_empty() {
-                invite.invited_household_name = own.to_string();
+        if invite.direction == "incoming" {
+            if invite.invited_household_name.trim().is_empty() {
+                let own = self.household_name()?;
+                let own = own.trim();
+                if !own.is_empty() {
+                    invite.invited_household_name = own.to_string();
+                }
+            }
+            if invite.invited_household_founder_pubkey.is_none() {
+                if let Some(founder) = self.member_role_founders_pubkey()? {
+                    invite.invited_household_founder_pubkey = Some(founder);
+                }
             }
         }
         self.conn.execute(
@@ -109,20 +124,23 @@ impl Store {
         Ok(changed > 0)
     }
 
-    /// Record the household name the invited box resolved for an
-    /// outgoing invite, as handed back in its delivery response:
-    /// the founding box keeps the name it is handed so the founder's
-    /// app can complete the admission. Sibling of
+    /// Record the household name and invited founder pubkey the
+    /// invited box resolved for an outgoing invite, as handed back
+    /// in its delivery response: the founding box keeps what it is
+    /// handed so the founder's app can complete the admission. One
+    /// call records both fields; a field the response did not hand
+    /// back (`None`) leaves the stored value untouched. Sibling of
     /// [`Self::founding_invite_mark_delivered`]; the invite record
     /// keeps this one writer module.
     pub fn founding_invite_record_household_name(
         &self,
         invite_id: &str,
-        household_name: &str,
+        household_name: Option<&str>,
+        founder_pubkey: Option<&[u8; PUBKEY_SIZE]>,
     ) -> Result<bool> {
         let changed = self.conn.execute(
-            "UPDATE frontdoor_invites SET invited_household_name=? WHERE invite_id=?",
-            params![household_name, invite_id],
+            "UPDATE frontdoor_invites SET invited_household_name=COALESCE(?, invited_household_name), invited_household_founder_pubkey=COALESCE(?, invited_household_founder_pubkey) WHERE invite_id=?",
+            params![household_name, founder_pubkey.map(|k| k.to_vec()), invite_id],
         )?;
         Ok(changed > 0)
     }
