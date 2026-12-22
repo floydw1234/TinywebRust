@@ -1530,6 +1530,42 @@ fn node_trust_add_get_list_remove() {
 }
 
 #[test]
+fn node_trust_for_hostname_finds_peer_record_or_none() {
+    let store = test_store();
+    let key = [0x07u8; 32];
+    assert!(store.node_trust_for_hostname("host-a").unwrap().is_none());
+    store
+        .node_trust_add(&key, Some("host-a"), "pairing")
+        .unwrap();
+    let entry = store.node_trust_for_hostname("host-a").unwrap().unwrap();
+    assert_eq!(entry.node_pubkey, key);
+    assert_eq!(entry.source, "pairing");
+    assert!(store.node_trust_for_hostname("other-host").unwrap().is_none());
+}
+
+#[test]
+fn node_trust_for_hostname_ignores_non_pairing_sources() {
+    let store = test_store();
+    let roster_key = [0x08u8; 32];
+    store
+        .node_trust_add(&roster_key, Some("host-a"), "roster")
+        .unwrap();
+    assert!(store.node_trust_for_hostname("host-a").unwrap().is_none());
+    let enrollment_key = [0x09u8; 32];
+    store
+        .node_trust_add(&enrollment_key, Some("host-b"), "enrollment")
+        .unwrap();
+    assert!(store.node_trust_for_hostname("host-b").unwrap().is_none());
+    for source in ["seed", "migrated"] {
+        let key = [0x0Au8; 32];
+        let host = format!("host-{source}");
+        store.node_trust_add(&key, Some(&host), source).unwrap();
+        let entry = store.node_trust_for_hostname(&host).unwrap().unwrap();
+        assert_eq!(entry.source, source);
+    }
+}
+
+#[test]
 fn roster_imported_trust_is_filtered_and_never_pairing_grade() {
     let store = test_store();
     let member = [0x71u8; 32];

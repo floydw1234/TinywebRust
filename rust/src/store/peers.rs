@@ -299,6 +299,29 @@ impl Store {
         }
     }
 
+    /// The pairing-grade trusted record recorded for a peer
+    /// hostname, if any: the earliest `node_trust` entry whose
+    /// hostname hint names this peer and whose source is pairing
+    /// grade (`pairing` | `seed` | `migrated`, mirroring
+    /// [`Self::node_trust_is_pairing_trusted`]). Roster-imported
+    /// and other non-pairing rows never satisfy this lookup, and
+    /// there is no fallback to the legacy `gossip_peers.node_pubkey`
+    /// column. `Ok(None)` when this box holds no pairing-grade
+    /// trusted record for the hostname.
+    pub fn node_trust_for_hostname(
+        &self,
+        hostname: &str,
+    ) -> Result<Option<NodeTrustEntry>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT node_pubkey, COALESCE(hostname, ''), trusted_at, source FROM node_trust WHERE COALESCE(hostname, '') = ? AND source IN ('pairing', 'seed', 'migrated') ORDER BY trusted_at ASC LIMIT 1",
+        )?;
+        let mut rows = stmt.query(params![hostname])?;
+        match rows.next()? {
+            Some(row) => Ok(Some(trust_from_row(row)?)),
+            None => Ok(None),
+        }
+    }
+
     /// Revoke trust for `node_pubkey`; returns whether an entry
     /// was removed.
     pub fn node_trust_remove(&self, node_pubkey: &[u8; PUBKEY_SIZE]) -> Result<bool> {
