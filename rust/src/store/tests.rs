@@ -1723,6 +1723,71 @@ fn a_dropped_box_is_no_longer_trusted() {
     assert!(store.gossip_peers_fetch_all().unwrap().is_empty());
 }
 
+/// Lingering pairing trust for a box whose peer row is already
+/// gone is dropped on startup; every other trust row is kept.
+#[test]
+fn pairing_trust_without_a_peer_row_is_dropped_on_init() {
+    let store = test_store();
+    let orphan = [0x29u8; 32];
+    let matched = [0x2au8; 32];
+    let legacy_matched = [0x2bu8; 32];
+    store
+        .node_trust_add(&orphan, Some("gone-box"), "pairing")
+        .unwrap();
+    store
+        .node_trust_add(&matched, Some("live-box"), "pairing")
+        .unwrap();
+    store
+        .gossip_peers_add_or_update("live-box", 9000, 8000, None)
+        .unwrap();
+    // A peer row that still carries the key in its legacy
+    // `node_pubkey` column also matches, even when the trust
+    // row's hostname hint names another address.
+    store
+        .node_trust_add(&legacy_matched, Some("old-name"), "pairing")
+        .unwrap();
+    store
+        .connection()
+        .execute(
+            "INSERT INTO gossip_peers (hostname, gossip_port, api_port, node_pubkey, first_seen, last_seen, tags) VALUES ('renamed-box', 9000, 8000, ?1, 100, 100, NULL)",
+            params![&legacy_matched[..]],
+        )
+        .unwrap();
+    // Non-pairing rows are kept regardless of any peer row.
+    let kept_sources = ["seed", "migrated", "roster", "enrollment"];
+    let mut kept_keys = Vec::new();
+    for (i, source) in kept_sources.iter().enumerate() {
+        let key = [0x30u8 + i as u8; 32];
+        store.node_trust_add(&key, Some("gone-box"), source).unwrap();
+        kept_keys.push(key);
+    }
+
+    store.init_schema().unwrap();
+
+    assert!(
+        !store.node_trust_is_trusted(&orphan).unwrap(),
+        "pairing trust with no peer row must be dropped"
+    );
+    assert!(store.node_trust_is_trusted(&matched).unwrap());
+    assert!(store.node_trust_is_trusted(&legacy_matched).unwrap());
+    for key in &kept_keys {
+        assert!(store.node_trust_is_trusted(key).unwrap());
+    }
+
+    // The reconciliation itself reports its drop and, run
+    // again, drops nothing.
+    store
+        .node_trust_add(&orphan, Some("gone-box"), "pairing")
+        .unwrap();
+    assert_eq!(store.node_trust_drop_pairing_without_peer().unwrap(), 1);
+    assert_eq!(store.node_trust_drop_pairing_without_peer().unwrap(), 0);
+
+    // Idempotent: a second startup run drops nothing more.
+    let before = store.node_trust_list().unwrap();
+    store.init_schema().unwrap();
+    assert_eq!(store.node_trust_list().unwrap(), before);
+}
+
 /// Taking trust away lasts, even while the box is still listed as
 /// a peer.
 #[test]

@@ -309,6 +309,30 @@ impl Store {
         Ok(changed > 0)
     }
 
+    /// Drop pairing trust whose box has no peer row left.
+    ///
+    /// Pairing grants (`box_pair_approve`, the legacy pinned-peer
+    /// migration in `schema.rs`) write a `node_trust` row and a
+    /// `gossip_peers` row together, with `source = 'pairing'`
+    /// exactly. Databases written before the dropped-box fix can
+    /// hold the trust half after the peer half is gone, and that
+    /// lingering row still authorizes the dropped box. This
+    /// reconciliation removes only those rows: a trust row
+    /// matches a peer row when the peer row carries its key
+    /// under the same link [`Self::gossip_peers_fetch_all`]
+    /// resolves it by — the trust row's hostname, or the legacy
+    /// `gossip_peers.node_pubkey` column. Every other source
+    /// (`seed`, `migrated`, `roster`, `enrollment`, ...) is out
+    /// of scope and kept regardless. Returns rows dropped; a
+    /// second run drops nothing.
+    pub fn node_trust_drop_pairing_without_peer(&self) -> Result<usize> {
+        let changed = self.conn.execute(
+            "DELETE FROM node_trust WHERE source = 'pairing' AND NOT EXISTS (SELECT 1 FROM gossip_peers WHERE gossip_peers.hostname = node_trust.hostname OR gossip_peers.node_pubkey = node_trust.node_pubkey)",
+            [],
+        )?;
+        Ok(changed)
+    }
+
     /// All trust entries, oldest grant first.
     pub fn node_trust_list(&self) -> Result<Vec<NodeTrustEntry>> {
         let mut stmt = self.conn.prepare(
