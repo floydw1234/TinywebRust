@@ -1039,11 +1039,11 @@ fn handle_box_request(
             _ => Response::json_error(405, "Method Not Allowed"),
         },
         Route::FrontdoorDeliver => match request.method.as_str() {
-            "POST" => handle_frontdoor_deliver(state, request),
+            "POST" => handle_frontdoor_deliver(state, request, on_box),
             _ => Response::json_error(405, "Method Not Allowed"),
         },
         Route::FrontdoorRedeem => match request.method.as_str() {
-            "POST" => handle_frontdoor_redeem(state, request),
+            "POST" => handle_frontdoor_redeem(state, request, on_box),
             _ => Response::json_error(405, "Method Not Allowed"),
         },
         Route::FrontdoorInbox => match request.method.as_str() {
