@@ -541,11 +541,49 @@ pub(crate) fn handle_frontdoor_deliver(
             Response::json_error(409, "Invite already resolved")
         }
         Ok(None) => match store.founding_invite_create(&mut invite) {
-            Ok(()) => Response::json(200, founding_invite_json(&invite).to_string()),
+            Ok(()) => {
+                let body = founding_invite_json(&invite).to_string();
+                drop(store);
+                notify_frontdoor_arrival(&target, &invite.neighborhood_founder_pubkey);
+                Response::json(200, body)
+            }
             Err(_) => Response::json_error(500, "Store error"),
         },
         Err(_) => Response::json_error(500, "Store error"),
     }
+}
+
+/// A neighborhood invite just landed in this family's Front
+/// Door inbox: wake the family's founders/super users through
+/// the push decision point (a founder-aimed invite buzzes like
+/// a knock at the door, Dec 21 #2). Runs on the home dataset
+/// the invite was delivered into; never fails the delivery.
+fn notify_frontdoor_arrival(target: &ApiState, neighborhood_founder: &[u8; PUBKEY_SIZE]) {
+    let admins: Vec<[u8; PUBKEY_SIZE]> = {
+        let store = crate::store::lock_store(&target.store);
+        store
+            .active_users_list(true)
+            .unwrap_or_default()
+            .iter()
+            .filter(|user| {
+                store
+                    .member_role_get(&user.pubkey)
+                    .map(|role| role.is_admin())
+                    .unwrap_or(false)
+            })
+            .map(|user| user.pubkey)
+            .collect()
+    };
+    crate::push::notify_members(
+        target.wake_service.as_ref(),
+        &target.store,
+        false,
+        crate::push::Category::NeighborhoodInvite,
+        neighborhood_founder,
+        &admins,
+        true,
+        crate::push::local_minute_of_day(),
+    );
 }
 
 /// `POST /frontdoor/inbox/redeem` — the link + 3 words
@@ -645,6 +683,12 @@ pub(crate) fn handle_frontdoor_redeem(
         if store.founding_invite_create(&mut invite).is_err() {
             return Response::json_error(500, "Store error");
         }
+        let founder = invite.neighborhood_founder_pubkey;
+        drop(store);
+        notify_frontdoor_arrival(&target, &founder);
+        let mut out = founding_invite_json(&invite);
+        out["in_inbox"] = json!(true);
+        return Response::json(200, out.to_string());
     } else if let Some(row) = store.founding_invite_get(&invite.invite_id).ok().flatten() {
         invite = row;
     }

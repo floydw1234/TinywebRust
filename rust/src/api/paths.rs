@@ -167,6 +167,8 @@ pub enum Route {
     PushRegister,
     /// `POST /push/unregister` — delete the caller's push token.
     PushUnregister,
+    /// `GET|PUT /push/controls` — the caller's notification controls in this dataset.
+    PushControls,
     /// `GET /watch/tv` — current living-room TV state.
     WatchTv,
     /// `GET /watch/couch` — currently seated members for the TV session.
@@ -332,6 +334,7 @@ pub fn route(path: &str) -> Route {
         "/calls/stats" => Route::CallStats,
         "/push/register" => Route::PushRegister,
         "/push/unregister" => Route::PushUnregister,
+        "/push/controls" => Route::PushControls,
         "/watch/tv" => Route::WatchTv,
         "/watch/couch" => Route::WatchCouch,
         "/watch/chat" => Route::WatchChat,
@@ -458,6 +461,7 @@ pub(crate) fn allowed_methods_for(path: &str) -> &'static str {
         | "/content/submit" | "/push/register" | "/push/unregister" => {
             "POST, OPTIONS"
         }
+        "/push/controls" => "GET, PUT, OPTIONS",
         "/groups" => "GET, POST, OPTIONS",
         _ if path.starts_with("/groups/") => "GET, POST, DELETE, OPTIONS",
         "/events" => "GET, POST, OPTIONS",

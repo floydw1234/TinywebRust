@@ -12,7 +12,20 @@ use super::{Error, Result, PUBKEY_SIZE};
 type Step = fn(&Connection) -> Result<()>;
 
 /// Step `n` brings a database from version `n - 1` to version `n`.
-static STEPS: &[Step] = &[everything_before_versions];
+static STEPS: &[Step] = &[everything_before_versions, notification_tables];
+
+/// Step 2: the push module's notification tables (Wave 6):
+/// one control record per (member, dataset) — the dataset is
+/// the store itself, so the member key alone is the row key —
+/// and the digest queue holding events whose decision was
+/// Digest until a digest transport exists.
+fn notification_tables(conn: &Connection) -> Result<()> {
+    conn.execute_batch(
+        "CREATE TABLE IF NOT EXISTS notification_controls ( member_pubkey BLOB PRIMARY KEY, categories TEXT NOT NULL DEFAULT '{}', muted_senders TEXT NOT NULL DEFAULT '[]', quiet_start INTEGER, quiet_end INTEGER, content_preview INTEGER NOT NULL DEFAULT 0, updated_at INTEGER NOT NULL DEFAULT 0, updated_by BLOB);
+         CREATE TABLE IF NOT EXISTS notification_digest_queue ( id INTEGER PRIMARY KEY AUTOINCREMENT, member_pubkey BLOB NOT NULL, category TEXT NOT NULL, actor_pubkey BLOB, created_at INTEGER NOT NULL DEFAULT 0, delivered INTEGER NOT NULL DEFAULT 0);",
+    )?;
+    Ok(())
+}
 
 /// Take the steps this database has not taken. Each is all or nothing.
 pub(super) fn upgrade(conn: &Connection) -> Result<()> {

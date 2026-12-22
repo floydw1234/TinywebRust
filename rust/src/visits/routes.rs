@@ -261,7 +261,50 @@ pub(crate) fn handle_neighborhood_visit_knock(state: &ApiState, request: &Reques
         close_reason: None,
     };
     match store.neighborhood_guest_visit_knock(&visit) {
-        Ok(()) => visit_row_response(state, &store, &visit.visit_id, &signer),
+        Ok(()) => {
+            // A knock waits on a person: tell the host family's
+            // approvers (founder + super users) through the push
+            // decision point before answering.
+            let mut candidates = vec![host_founder];
+            if let Ok(Some(roster)) = store.neighborhood_family_roster_get(&host_founder) {
+                candidates.extend(roster.member_pubkeys.iter().copied());
+            }
+            if let Some((home_store, _)) = state.hood_homes.get(&host_founder) {
+                let home = crate::store::lock_store(&home_store);
+                if let Ok(users) = home.active_users_list(true) {
+                    candidates.extend(users.iter().map(|u| u.pubkey));
+                }
+            }
+            let mut unique: Vec<[u8; PUBKEY_SIZE]> = Vec::new();
+            for key in candidates {
+                if !unique.contains(&key) {
+                    unique.push(key);
+                }
+            }
+            let approvers: Vec<[u8; PUBKEY_SIZE]> = unique
+                .into_iter()
+                .filter(|key| {
+                    matches!(
+                        host_family_role(state, &store, &host_founder, key),
+                        Ok(Some(role)) if role.is_admin()
+                    )
+                })
+                .collect();
+            let visit_id = visit.visit_id.clone();
+            drop(store);
+            crate::push::notify_members(
+                state.wake_service.as_ref(),
+                &state.store,
+                true,
+                crate::push::Category::NeighborhoodKnock,
+                &visitor,
+                &approvers,
+                true,
+                crate::push::local_minute_of_day(),
+            );
+            let store = crate::store::lock_store(&state.store);
+            visit_row_response(state, &store, &visit_id, &signer)
+        }
         Err(e) => {
             neighborhood_reject(&format!("visit knock store error: {e}"));
             Response::json_error(500, "Internal error")

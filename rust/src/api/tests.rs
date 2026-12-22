@@ -13945,6 +13945,252 @@ fn push_wake_failure_never_breaks_signal_submit() {
     assert!(store.push_token_get(&b.device_pk, "fcm").unwrap().is_some());
 }
 
+// -- Notification controls + decision wiring (Wave 6) ------
+
+fn controls_get(state: &ApiState, member: &GroupTestMember, query: &str) -> Response {
+    handle_request(state, &signed_get(member, "/push/controls", query))
+}
+
+fn controls_put(state: &ApiState, member: &GroupTestMember, body: serde_json::Value) -> Response {
+    handle_request(state, &signed_json(member, "PUT", "/push/controls", body))
+}
+
+fn body_json(resp: &Response) -> serde_json::Value {
+    serde_json::from_slice(&resp.body).unwrap_or(serde_json::Value::Null)
+}
+
+#[test]
+fn push_controls_defaults_write_auth_and_kid_rules() {
+    assert_eq!(route("/push/controls"), Route::PushControls);
+    assert!(allowed_methods_for("/push/controls").contains("PUT"));
+    let state = empty_state();
+    let founder = group_test_member(&state, "Founder");
+    let kid = group_test_member(&state, "Kid");
+    let other = group_test_member(&state, "Other");
+    {
+        let store = state.store.lock().unwrap();
+        store
+            .member_role_set(
+                &other.member_pk,
+                crate::family::tables::HouseholdMemberRole::SuperUser,
+                None,
+                now_epoch(),
+            )
+            .unwrap();
+    }
+
+    // Unauthenticated refused.
+    assert_eq!(handle_request(&state, &bare_request("GET", "/push/controls")).status, 401);
+
+    // Missing record reads as defaults: founder instant tier,
+    // kid (user role) stricter bundle, photo wall off for both.
+    let founder_view = body_json(&controls_get(&state, &founder, ""));
+    assert_eq!(founder_view["categories"]["direct_message"], "instant");
+    assert_eq!(founder_view["categories"]["announcement"], "instant");
+    assert_eq!(founder_view["categories"]["group_message"], "digest");
+    assert_eq!(founder_view["categories"]["photo_wall"], "off");
+    assert_eq!(founder_view["content_preview"], false);
+    assert_eq!(founder_view["explicit"], json!([]));
+    let kid_view = body_json(&controls_get(&state, &kid, ""));
+    assert_eq!(kid_view["categories"]["direct_message"], "digest");
+    assert_eq!(kid_view["categories"]["call"], "instant");
+    assert_eq!(kid_view["role"], "user");
+
+    // Bad shapes are 400s.
+    assert_eq!(
+        controls_put(&state, &kid, json!({"categories": {"nonsense": "instant"}})).status,
+        400
+    );
+    assert_eq!(
+        controls_put(&state, &kid, json!({"categories": {"direct_message": "loud"}})).status,
+        400
+    );
+    assert_eq!(
+        controls_put(&state, &kid, json!({"quiet_hours": {"start": "25:00", "end": "07:00"}})).status,
+        400
+    );
+
+    // A kid may quiet their own record but never loosen it;
+    // loosening is a founder decision (403), as is flipping the
+    // founder-controlled content-preview opt-in.
+    assert_eq!(
+        controls_put(&state, &kid, json!({"categories": {"direct_message": "instant"}})).status,
+        403
+    );
+    assert_eq!(controls_put(&state, &kid, json!({"content_preview": true})).status, 403);
+    let quieted = controls_put(
+        &state,
+        &kid,
+        json!({"categories": {"direct_message": "off"}, "quiet_hours": {"start": "22:00", "end": "07:00"}}),
+    );
+    assert_eq!(quieted.status, 200, "{}", String::from_utf8_lossy(&quieted.body));
+    let kid_view = body_json(&controls_get(&state, &kid, ""));
+    assert_eq!(kid_view["categories"]["direct_message"], "off");
+    assert_eq!(kid_view["explicit"], json!(["direct_message"]));
+    assert_eq!(kid_view["quiet_hours"], json!({"start": "22:00", "end": "07:00"}));
+
+    // The founder may read and loosen the kid's record...
+    let query = format!("member={}", hex_encode(&kid.member_pk));
+    assert_eq!(controls_get(&state, &founder, &query).status, 200);
+    let loosened = controls_put(
+        &state,
+        &founder,
+        json!({"member_pubkey": hex_encode(&kid.member_pk), "categories": {"direct_message": "instant"}}),
+    );
+    assert_eq!(loosened.status, 200);
+    assert_eq!(body_json(&loosened)["categories"]["direct_message"], "instant");
+    // ...set the content-preview opt-in on their own record...
+    assert_eq!(
+        controls_put(&state, &founder, json!({"content_preview": true})).status,
+        200
+    );
+    // ...but may not write another adult's record, and the kid
+    // may not write anyone else's.
+    assert_eq!(
+        controls_put(
+            &state,
+            &founder,
+            json!({"member_pubkey": hex_encode(&other.member_pk), "categories": {"direct_message": "off"}}),
+        )
+        .status,
+        403
+    );
+    assert_eq!(
+        controls_put(
+            &state,
+            &kid,
+            json!({"member_pubkey": hex_encode(&founder.member_pk), "categories": {"direct_message": "off"}}),
+        )
+        .status,
+        403
+    );
+    assert_eq!(controls_get(&state, &kid, &format!("member={}", hex_encode(&founder.member_pk))).status, 403);
+}
+
+#[test]
+fn push_dm_end_to_end_wakes_recipient_only() {
+    let (url, rx) = wake_listener("{\"dead\":false}");
+    let state = wake_state(url);
+    let a = group_test_member(&state, "A");
+    let b = group_test_member(&state, "B");
+    let c = group_test_member(&state, "C");
+    for (member, token) in [(&b, "faketoken-b-dm"), (&c, "faketoken-c-dm")] {
+        let resp = push_call(
+            &state,
+            member,
+            "/push/register",
+            json!({"platform":"apns","token":token}),
+        );
+        assert_eq!(resp.status, 200);
+    }
+    // A direct message A -> B: B is a kid-role member, but a
+    // message aimed at them personally buzzes (Dec 21 #5).
+    let mut msg = Message {
+        header: Some(crate::proto::MessageHeader {
+            version: 1,
+            timestamp: now_epoch(),
+            sender_pubkey: a.member_pk.to_vec(),
+            recipients_pubkey: vec![b.member_pk.to_vec()],
+            group_id: Vec::new(),
+        }),
+        payload_nonce: vec![9u8; 24],
+        ephemeral_pubkey: vec![8u8; 32],
+        payload_ciphertext: b"hello b".to_vec(),
+        keywraps: Vec::new(),
+        signature: Vec::new(),
+        session_id: Vec::new(),
+        message_index: 0,
+    };
+    let digest = validation::compute_message_signing_digest(&msg).unwrap();
+    msg.signature = a.signing.sign(&digest).to_bytes().to_vec();
+    let req = signed_request_with_body(
+        &a.signing,
+        &a.member_pk,
+        "POST",
+        "/messages/submit",
+        "",
+        now_epoch(),
+        &msg.encode_to_vec(),
+    );
+    let resp = handle_request(&state, &req);
+    assert_eq!(resp.status, 202, "{}", String::from_utf8_lossy(&resp.body));
+    let wake = rx
+        .recv_timeout(std::time::Duration::from_secs(10))
+        .expect("direct message should wake the recipient");
+    assert_eq!(wake.body["token"], "faketoken-b-dm");
+    assert!(rx.recv_timeout(std::time::Duration::from_millis(500)).is_err());
+}
+
+#[test]
+fn push_announcement_end_to_end_digests_for_kid() {
+    let (url, rx) = wake_listener("{\"dead\":false}");
+    let state = wake_state(url);
+    let founder = group_test_member(&state, "Founder");
+    let kid = group_test_member(&state, "Kid");
+    let resp = push_call(
+        &state,
+        &kid,
+        "/push/register",
+        json!({"platform":"apns","token":"faketoken-kid-ann"}),
+    );
+    assert_eq!(resp.status, 200);
+    let ann = crate::intercom::build_house_announcement_envelope(
+        &founder.ks,
+        "phone",
+        "BBQ Sunday",
+        now_epoch(),
+    )
+    .unwrap();
+    let resp = submit_content(&state, &founder, &ann);
+    assert_eq!(resp.status, 202, "{}", String::from_utf8_lossy(&resp.body));
+    // Kid default for a family announcement is Digest: queued
+    // in the push tables, never sent, never faked as sent.
+    let store = state.store.lock().unwrap();
+    let pending = store.notification_digest_pending(&kid.member_pk).unwrap();
+    assert_eq!(pending.len(), 1);
+    assert_eq!(pending[0].category, "announcement");
+    assert!(store
+        .notification_digest_pending(&founder.member_pk)
+        .unwrap()
+        .is_empty());
+    drop(store);
+    assert!(rx.recv_timeout(std::time::Duration::from_millis(500)).is_err());
+}
+
+#[test]
+fn push_game_invite_end_to_end_wakes_invited_player() {
+    let (url, rx) = wake_listener("{\"dead\":false}");
+    let state = wake_state(url);
+    let a = group_test_member(&state, "A");
+    let b = group_test_member(&state, "B");
+    let resp = push_call(
+        &state,
+        &b,
+        "/push/register",
+        json!({"platform":"fcm","token":"faketoken-b-game"}),
+    );
+    assert_eq!(resp.status, 200);
+    let record = crate::proto::GameRecord {
+        game_id: vec![7u8; 16],
+        seq: 0,
+        kind: "setout".to_string(),
+        game_kind: "checkers".to_string(),
+        actor_member_pubkey: Vec::new(),
+        actor_device_pubkey: Vec::new(),
+        players: vec![a.member_pk.to_vec(), b.member_pk.to_vec()],
+        payload: Vec::new(),
+        created_at: now_epoch(),
+        signature: Vec::new(),
+    };
+    let envelope = crate::games::build_game_record_envelope(&a.ks, "phone", &record).unwrap();
+    let resp = submit_content(&state, &a, &envelope);
+    assert_eq!(resp.status, 202, "{}", String::from_utf8_lossy(&resp.body));
+    let wake = rx
+        .recv_timeout(std::time::Duration::from_secs(10))
+        .expect("game invite should wake the invited player");
+    assert_eq!(wake.body["token"], "faketoken-b-game");
+}
+
 // -- Stream tokens (playback) ---------------------------
 
 fn issue_stream_token(

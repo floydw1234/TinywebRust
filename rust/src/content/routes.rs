@@ -241,6 +241,7 @@ pub(crate) fn submit_envelope(
         // Logged above, with the envelope.
         Some(Then::LogShare(_)) | None => {}
     }
+    notify_content_event(state, envelope, &record.owner);
     // Rebroadcast to peer nodes, as the message path does; the
     // outcome is identical from the client's view.
     if let Some(gossip) = &state.gossip {
@@ -248,6 +249,110 @@ pub(crate) fn submit_envelope(
         let _ = service.broadcast_envelope(envelope);
     }
     Ok(Submitted::Accepted)
+}
+
+/// Notify one just-accepted content record through the push
+/// module's one decision point. Only member-visible happenings
+/// notify: an announcement reaches the dataset, a game setout
+/// invites its other players, a move tells the game's other
+/// players it may be their turn, resign/finish ends the game
+/// for them, and a TV starting to play invites the household
+/// to the couch. Every other type stays silent here, exactly
+/// as before. Best-effort: failures only log, never fail the
+/// submit that stored the record.
+fn notify_content_event(state: &ApiState, envelope: &Envelope, owner: &[u8]) {
+    let Some(header) = &envelope.header else { return };
+    let Ok(actor) = <[u8; PUBKEY_SIZE]>::try_from(owner) else {
+        return;
+    };
+    let minute = crate::push::local_minute_of_day();
+    let notify = |category: crate::push::Category,
+                  targets: Vec<[u8; PUBKEY_SIZE]>,
+                  personal: bool| {
+        if !targets.is_empty() {
+            crate::push::notify_members(
+                state.wake_service.as_ref(),
+                &state.store,
+                state.is_neighborhood,
+                category,
+                &actor,
+                &targets,
+                personal,
+                minute,
+            );
+        }
+    };
+    match header.content_type {
+        crate::intercom::CONTENT_HOUSE_ANNOUNCEMENT => {
+            let targets = {
+                let store = crate::store::lock_store(&state.store);
+                crate::push::dataset_member_pubkeys(&store, state.is_neighborhood)
+                    .unwrap_or_default()
+            };
+            notify(crate::push::Category::Announcement, targets, false);
+        }
+        crate::games::CONTENT_GAME_RECORD => {
+            let Ok(record) =
+                crate::proto::GameRecord::decode(envelope.payload_ciphertext.as_slice())
+            else {
+                return;
+            };
+            let player_keys = |players: &[Vec<u8>]| -> Vec<[u8; PUBKEY_SIZE]> {
+                players
+                    .iter()
+                    .filter_map(|p| <[u8; PUBKEY_SIZE]>::try_from(p.as_slice()).ok())
+                    .collect()
+            };
+            match record.kind.as_str() {
+                "setout" => notify(
+                    crate::push::Category::GameInvite,
+                    player_keys(&record.players),
+                    true,
+                ),
+                "move" => {
+                    let players = {
+                        let store = crate::store::lock_store(&state.store);
+                        store
+                            .game_setout(&record.game_id)
+                            .ok()
+                            .flatten()
+                            .map(|setout| player_keys(&setout.players))
+                            .unwrap_or_default()
+                    };
+                    notify(crate::push::Category::YourTurn, players, true);
+                }
+                "resign" | "finish" => {
+                    let players = {
+                        let store = crate::store::lock_store(&state.store);
+                        store
+                            .game_setout(&record.game_id)
+                            .ok()
+                            .flatten()
+                            .map(|setout| player_keys(&setout.players))
+                            .unwrap_or_default()
+                    };
+                    notify(crate::push::Category::GameEnded, players, false);
+                }
+                _ => {}
+            }
+        }
+        crate::tv::CONTENT_TV_STATE => {
+            let Ok(record) =
+                crate::proto::TvState::decode(envelope.payload_ciphertext.as_slice())
+            else {
+                return;
+            };
+            if record.status == "playing" {
+                let targets = {
+                    let store = crate::store::lock_store(&state.store);
+                    crate::push::dataset_member_pubkeys(&store, state.is_neighborhood)
+                        .unwrap_or_default()
+                };
+                notify(crate::push::Category::WatchInvite, targets, false);
+            }
+        }
+        _ => {}
+    }
 }
 
 /// `GET /content/recent?for=<pubkey>&content_type=<n>&limit=<n>`

@@ -23,8 +23,9 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use crate::api::hex_encode;
+use crate::family::tables::HouseholdMemberRole;
 use crate::store::{Store, PUBKEY_SIZE};
-use crate::push::tables::PushTokenRecord;
+use crate::push::tables::{NotificationControlRecord, PushTokenRecord};
 
 /// Default hosted control-plane wake endpoint.
 pub const DEFAULT_WAKE_URL: &str = "https://tinyweb.win/v1/wake";
@@ -49,6 +50,420 @@ pub fn is_valid_environment(environment: &str) -> bool {
 /// First 8 chars of a token, the only form ever logged.
 pub fn token_prefix(token: &str) -> String {
     token.chars().take(8).collect()
+}
+
+// ---------------------------------------------------------------------------
+// Notification decision point (Wave 6, notifications-design.md)
+//
+// This module is the single owner of "should this event notify
+// this user, and how". Every non-call event that should notify
+// goes through [`decide`] / [`notify_members`]; no feature code
+// sends a push on its own. Defaults live ONLY in
+// [`default_decision`]; a stored control record (one per (user,
+// dataset), in that dataset's own store) overrides them per
+// category. Location is never a category.
+// ---------------------------------------------------------------------------
+
+/// How an event should notify one user.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Decision {
+    Off,
+    Digest,
+    Instant,
+}
+
+impl Decision {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Decision::Off => "off",
+            Decision::Digest => "digest",
+            Decision::Instant => "instant",
+        }
+    }
+
+    pub fn from_str(text: &str) -> Option<Decision> {
+        match text {
+            "off" => Some(Decision::Off),
+            "digest" => Some(Decision::Digest),
+            "instant" => Some(Decision::Instant),
+            _ => None,
+        }
+    }
+}
+
+/// What happened. One variant per row of the design's control
+/// table; `category` wire names are the stored/JSON names.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Category {
+    Call,
+    DirectMessage,
+    GroupMessage,
+    GroupMention,
+    Announcement,
+    FrontdoorJoinRequest,
+    FrontdoorUpdate,
+    NeighborhoodInvite,
+    NeighborhoodKnock,
+    WatchInvite,
+    GameInvite,
+    YourTurn,
+    GameEnded,
+    CalendarReminder,
+    CalendarAdded,
+    PhotoWall,
+    Bulletin,
+    Membership,
+}
+
+/// Every category, in control-table order.
+pub const CATEGORIES: &[Category] = &[
+    Category::Call,
+    Category::DirectMessage,
+    Category::GroupMessage,
+    Category::GroupMention,
+    Category::Announcement,
+    Category::FrontdoorJoinRequest,
+    Category::FrontdoorUpdate,
+    Category::NeighborhoodInvite,
+    Category::NeighborhoodKnock,
+    Category::WatchInvite,
+    Category::GameInvite,
+    Category::YourTurn,
+    Category::GameEnded,
+    Category::CalendarReminder,
+    Category::CalendarAdded,
+    Category::PhotoWall,
+    Category::Bulletin,
+    Category::Membership,
+];
+
+impl Category {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Category::Call => "call",
+            Category::DirectMessage => "direct_message",
+            Category::GroupMessage => "group_message",
+            Category::GroupMention => "group_mention",
+            Category::Announcement => "announcement",
+            Category::FrontdoorJoinRequest => "frontdoor_join_request",
+            Category::FrontdoorUpdate => "frontdoor_update",
+            Category::NeighborhoodInvite => "neighborhood_invite",
+            Category::NeighborhoodKnock => "neighborhood_knock",
+            Category::WatchInvite => "watch_invite",
+            Category::GameInvite => "game_invite",
+            Category::YourTurn => "your_turn",
+            Category::GameEnded => "game_ended",
+            Category::CalendarReminder => "calendar_reminder",
+            Category::CalendarAdded => "calendar_added",
+            Category::PhotoWall => "photo_wall",
+            Category::Bulletin => "bulletin",
+            Category::Membership => "membership",
+        }
+    }
+
+    pub fn from_str(text: &str) -> Option<Category> {
+        CATEGORIES.iter().copied().find(|c| c.as_str() == text)
+    }
+
+    /// Message categories a per-person mute applies to.
+    fn is_message(self) -> bool {
+        matches!(
+            self,
+            Category::DirectMessage | Category::GroupMessage | Category::GroupMention
+        )
+    }
+
+    /// Categories aimed at one person by name: in the
+    /// neighborhood quiet tier these still buzz (Dec 21 #5).
+    fn is_personal(self) -> bool {
+        matches!(
+            self,
+            Category::DirectMessage
+                | Category::GroupMention
+                | Category::GameInvite
+                | Category::YourTurn
+                | Category::WatchInvite
+                | Category::NeighborhoodInvite
+        )
+    }
+
+    /// Waiting-person alerts that follow the founder/super
+    /// role, not a personal toggle (design: Controls).
+    fn is_role_scoped(self) -> bool {
+        matches!(
+            self,
+            Category::FrontdoorJoinRequest | Category::NeighborhoodKnock
+        )
+    }
+}
+
+/// Whether `role` counts as a kid for the stricter bundle:
+/// the `user` (kid) role, and fledglings stricter still.
+fn is_kid_role(role: HouseholdMemberRole) -> bool {
+    matches!(role, HouseholdMemberRole::User | HouseholdMemberRole::Fledgling)
+}
+
+/// THE defaults, the one place they live (notifications-design.md
+/// Dec 17 + Dec 21). Family scope is the left column of the
+/// design; a neighborhood dataset defaults to the quieter tier
+/// (badge/digest) except knocks, personally-aimed invites,
+/// messages to you, game invites to you, and your-turn, which
+/// buzz in any scope. Kids (`user`/`fledgling` roles) start from
+/// the adult table with every Instant quieted to Digest, calls
+/// excepted. There is no location row, by design.
+pub fn default_decision(
+    category: Category,
+    neighborhood: bool,
+    role: HouseholdMemberRole,
+) -> Decision {
+    use Decision::*;
+    let adult = match (category, neighborhood) {
+        (Category::Call, _) => Instant,
+        (Category::DirectMessage, _) => Instant,
+        (Category::GroupMessage, _) => Digest,
+        (Category::GroupMention, _) => Instant,
+        // Family announcement instant; neighborhood (street) Digest (Dec 21 #1).
+        (Category::Announcement, false) => Instant,
+        (Category::Announcement, true) => Digest,
+        (Category::FrontdoorJoinRequest, _) => Instant,
+        (Category::FrontdoorUpdate, _) => Digest,
+        // Founder-aimed neighborhood invites buzz like a knock (Dec 21 #2).
+        (Category::NeighborhoodInvite, _) => Instant,
+        (Category::NeighborhoodKnock, _) => Instant,
+        (Category::WatchInvite, _) => Instant,
+        (Category::GameInvite, _) => Instant,
+        (Category::YourTurn, _) => Instant,
+        (Category::GameEnded, _) => Digest,
+        // One reminder, none on add.
+        (Category::CalendarReminder, _) => Digest,
+        (Category::CalendarAdded, _) => Off,
+        (Category::PhotoWall, _) => Off,
+        (Category::Bulletin, _) => Digest,
+        (Category::Membership, _) => Digest,
+    };
+    if is_kid_role(role) && adult == Instant && category != Category::Call {
+        Digest
+    } else {
+        adult
+    }
+}
+
+/// Whether `minute_of_day` falls in quiet hours
+/// (`start`/`end` minutes of day; overnight ranges wrap).
+pub fn in_quiet_hours(start: u32, end: u32, minute_of_day: u32) -> bool {
+    if start == end {
+        return false;
+    }
+    if start < end {
+        minute_of_day >= start && minute_of_day < end
+    } else {
+        minute_of_day >= start || minute_of_day < end
+    }
+}
+
+/// Local minute of day for quiet-hours checks (box wall clock).
+pub fn local_minute_of_day() -> u32 {
+    use chrono::Timelike as _;
+    let now = chrono::Local::now();
+    now.hour() * 60 + now.minute()
+}
+
+/// One event judged for one user. `record` is that user's
+/// stored record in THIS dataset (`None` = never written).
+pub struct DecisionInput<'a> {
+    pub neighborhood: bool,
+    pub category: Category,
+    pub role: HouseholdMemberRole,
+    pub record: Option<&'a NotificationControlRecord>,
+    /// The event is aimed at this user personally (Dec 21 #5).
+    pub personal: bool,
+    /// The sender is in this user's per-person mute list.
+    pub sender_muted: bool,
+    pub minute_of_day: u32,
+}
+
+/// THE decision point: instant / digest / off for one
+/// (dataset scope, category, user) — applying, in order: the
+/// role gate for waiting-person alerts, the per-person mute,
+/// the stored record over [`default_decision`], the
+/// personal-involvement override over a defaulted quiet tier
+/// (an explicit user choice is never overridden), and quiet
+/// hours, which hold everything except calls (held = Digest,
+/// queued, never dropped).
+pub fn decide(input: &DecisionInput) -> Decision {
+    if input.category.is_role_scoped() && !input.role.is_admin() {
+        return Decision::Off;
+    }
+    if input.sender_muted && input.category.is_message() {
+        return Decision::Off;
+    }
+    let explicit = input
+        .record
+        .and_then(|r| r.categories.get(input.category.as_str()))
+        .and_then(|v| Decision::from_str(v));
+    let mut decision = explicit.unwrap_or_else(|| {
+        default_decision(input.category, input.neighborhood, input.role)
+    });
+    if input.personal
+        && explicit.is_none()
+        && input.category.is_personal()
+        && decision == Decision::Digest
+    {
+        decision = Decision::Instant;
+    }
+    if input.category != Category::Call {
+        if let Some(record) = input.record {
+            if let (Some(start), Some(end)) = (record.quiet_start, record.quiet_end) {
+                if in_quiet_hours(start, end, input.minute_of_day)
+                    && decision == Decision::Instant
+                {
+                    decision = Decision::Digest;
+                }
+            }
+        }
+    }
+    decision
+}
+
+/// `member`'s role in THIS dataset: home stores read the flat
+/// household role; hood stores read the roster role (no hood
+/// `users` rows exist by construction). Unknown reads as the
+/// kid (`user`) role, the stricter default.
+pub fn role_in_dataset(store: &Store, member: &[u8; PUBKEY_SIZE]) -> HouseholdMemberRole {
+    match store.dataset_kind() {
+        crate::store::DatasetKind::Home => {
+            store.member_role_get(member).unwrap_or(HouseholdMemberRole::User)
+        }
+        crate::store::DatasetKind::Neighborhood => store
+            .hood_member_role(member)
+            .ok()
+            .flatten()
+            .unwrap_or(HouseholdMemberRole::User),
+    }
+}
+
+/// [`decide`] with role and record loaded from this dataset's
+/// store for `member` — the form event paths call per target.
+pub fn decide_for_member(
+    store: &Store,
+    neighborhood: bool,
+    category: Category,
+    member: &[u8; PUBKEY_SIZE],
+    personal: bool,
+    sender: Option<&[u8; PUBKEY_SIZE]>,
+    minute_of_day: u32,
+) -> Decision {
+    let record = store.notification_control_get(member).ok().flatten();
+    let sender_muted = match (sender, &record) {
+        (Some(sender), Some(record)) => record.muted_senders.contains(sender),
+        _ => false,
+    };
+    decide(&DecisionInput {
+        neighborhood,
+        category,
+        role: role_in_dataset(store, member),
+        record: record.as_ref(),
+        personal,
+        sender_muted,
+        minute_of_day,
+    })
+}
+
+/// Every member key this dataset may notify (announcements,
+/// watch): home = active users incl. helpers; hood = active
+/// households' founders plus their roster keys and the
+/// neighborhood founder, deduplicated.
+pub fn dataset_member_pubkeys(
+    store: &Store,
+    neighborhood: bool,
+) -> crate::store::Result<Vec<[u8; PUBKEY_SIZE]>> {
+    let mut out: Vec<[u8; PUBKEY_SIZE]> = Vec::new();
+    let mut push = |key: [u8; PUBKEY_SIZE]| {
+        if !out.contains(&key) {
+            out.push(key);
+        }
+    };
+    if neighborhood {
+        for row in store.neighborhood_members_list()? {
+            if row.status == "active" {
+                push(row.household_founder_pubkey);
+            }
+        }
+        for roster in store.neighborhood_family_rosters_list()? {
+            for key in &roster.member_pubkeys {
+                push(*key);
+            }
+        }
+        if let Ok(Some(founder)) = store.hood_neighborhood_founder_pubkey_checked() {
+            push(founder);
+        }
+    } else {
+        for user in store.active_users_list(true)? {
+            push(user.pubkey);
+        }
+    }
+    Ok(out)
+}
+
+/// Act on one event for each target: Instant wakes the target's
+/// devices through the existing wake transport (spawned,
+/// fire-and-forget, exactly like call wakes); Digest is queued
+/// in this dataset's digest table (no digest transport exists
+/// yet — queued, never faked as sent); Off does nothing. The
+/// actor is never notified of their own event. Returns each
+/// target's decision, for tests and logs.
+pub fn notify_members(
+    wake_service: Option<&Arc<WakeService>>,
+    store: &Arc<Mutex<Store>>,
+    neighborhood: bool,
+    category: Category,
+    actor: &[u8; PUBKEY_SIZE],
+    targets: &[[u8; PUBKEY_SIZE]],
+    personal: bool,
+    minute_of_day: u32,
+) -> Vec<([u8; PUBKEY_SIZE], Decision)> {
+    let mut outcomes = Vec::new();
+    for target in targets {
+        if target == actor {
+            continue;
+        }
+        let decision = {
+            let store_guard = crate::store::lock_store(store);
+            let decision = decide_for_member(
+                &store_guard,
+                neighborhood,
+                category,
+                target,
+                personal,
+                Some(actor),
+                minute_of_day,
+            );
+            if decision == Decision::Digest {
+                if let Err(e) = store_guard.notification_digest_enqueue(
+                    target,
+                    category.as_str(),
+                    Some(actor),
+                    crate::store::now_epoch(),
+                ) {
+                    eprintln!("push: digest queue failed member={}: {e}", key_prefix(target));
+                }
+            }
+            decision
+        };
+        eprintln!(
+            "push: notify category={} member={} decision={}",
+            category.as_str(),
+            key_prefix(target),
+            decision.as_str()
+        );
+        if decision == Decision::Instant {
+            if let Some(service) = wake_service {
+                WakeService::spawn_wake_member(service.clone(), store.clone(), *target);
+            }
+        }
+        outcomes.push((*target, decision));
+    }
+    outcomes
 }
 
 /// First 8 hex chars of a pubkey, for logs.
@@ -246,6 +661,159 @@ impl WakeConfig {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn input(
+        neighborhood: bool,
+        category: Category,
+        role: HouseholdMemberRole,
+    ) -> DecisionInput<'static> {
+        DecisionInput {
+            neighborhood,
+            category,
+            role,
+            record: None,
+            personal: false,
+            sender_muted: false,
+            minute_of_day: 12 * 60,
+        }
+    }
+
+    fn record_with(
+        categories: &[(&str, &str)],
+        quiet: Option<(u32, u32)>,
+    ) -> NotificationControlRecord {
+        NotificationControlRecord {
+            member_pubkey: [7u8; PUBKEY_SIZE],
+            categories: categories
+                .iter()
+                .map(|(k, v)| (k.to_string(), v.to_string()))
+                .collect(),
+            muted_senders: Vec::new(),
+            quiet_start: quiet.map(|q| q.0),
+            quiet_end: quiet.map(|q| q.1),
+            content_preview: false,
+            updated_at: 0,
+            updated_by: None,
+        }
+    }
+
+    #[test]
+    fn decision_defaults_family_vs_neighborhood() {
+        use HouseholdMemberRole::*;
+        // Family instant tier (adult).
+        for cat in [
+            Category::Call,
+            Category::DirectMessage,
+            Category::GroupMention,
+            Category::Announcement,
+            Category::GameInvite,
+            Category::YourTurn,
+            Category::WatchInvite,
+            Category::NeighborhoodKnock,
+            Category::NeighborhoodInvite,
+        ] {
+            assert_eq!(decide(&input(false, cat, Founder)), Decision::Instant, "{cat:?}");
+        }
+        // Family digest/off tier.
+        assert_eq!(decide(&input(false, Category::GroupMessage, Founder)), Decision::Digest);
+        assert_eq!(decide(&input(false, Category::Bulletin, Founder)), Decision::Digest);
+        assert_eq!(decide(&input(false, Category::CalendarReminder, Founder)), Decision::Digest);
+        assert_eq!(decide(&input(false, Category::CalendarAdded, Founder)), Decision::Off);
+        assert_eq!(decide(&input(false, Category::PhotoWall, Founder)), Decision::Off);
+        // Neighborhood quiet tier: announcements/bulletin digest...
+        assert_eq!(decide(&input(true, Category::Announcement, Founder)), Decision::Digest);
+        assert_eq!(decide(&input(true, Category::Bulletin, Founder)), Decision::Digest);
+        assert_eq!(decide(&input(true, Category::GroupMessage, Founder)), Decision::Digest);
+        // ...but knocks and founder-aimed invites still buzz.
+        assert_eq!(decide(&input(true, Category::NeighborhoodKnock, Founder)), Decision::Instant);
+        assert_eq!(decide(&input(true, Category::NeighborhoodInvite, Founder)), Decision::Instant);
+    }
+
+    #[test]
+    fn decision_kid_bundle_is_stricter() {
+        use HouseholdMemberRole::*;
+        // Kid (user role): instant defaults quiet to digest, calls stay instant.
+        assert_eq!(decide(&input(false, Category::DirectMessage, User)), Decision::Digest);
+        assert_eq!(decide(&input(false, Category::Announcement, User)), Decision::Digest);
+        assert_eq!(decide(&input(false, Category::Call, User)), Decision::Instant);
+        assert_eq!(decide(&input(false, Category::PhotoWall, User)), Decision::Off);
+        assert_eq!(decide(&input(true, Category::GameInvite, Fledgling)), Decision::Digest);
+        // Adults keep the instant tier.
+        assert_eq!(decide(&input(false, Category::DirectMessage, SuperUser)), Decision::Instant);
+    }
+
+    #[test]
+    fn decision_personal_involvement_overrides_quiet_tier() {
+        use HouseholdMemberRole::*;
+        // A kid in a neighborhood would digest a game invite by
+        // default; aimed at them personally it buzzes (Dec 21 #5).
+        let mut i = input(true, Category::GameInvite, User);
+        i.personal = true;
+        assert_eq!(decide(&i), Decision::Instant);
+        let mut i = input(true, Category::YourTurn, User);
+        i.personal = true;
+        assert_eq!(decide(&i), Decision::Instant);
+        // Ambient street noise does not lift.
+        let mut i = input(true, Category::Announcement, User);
+        i.personal = true;
+        assert_eq!(decide(&i), Decision::Digest);
+        // An explicit user choice is never overridden.
+        let record = record_with(&[("game_invite", "off")], None);
+        let mut i = input(true, Category::GameInvite, User);
+        i.record = Some(&record);
+        i.personal = true;
+        assert_eq!(decide(&i), Decision::Off);
+    }
+
+    #[test]
+    fn decision_quiet_hours_hold_except_calls() {
+        use HouseholdMemberRole::*;
+        let record = record_with(&[], Some((22 * 60, 7 * 60)));
+        let mut i = input(false, Category::DirectMessage, Founder);
+        i.record = Some(&record);
+        i.minute_of_day = 23 * 60;
+        assert_eq!(decide(&i), Decision::Digest, "held, not dropped");
+        i.minute_of_day = 12 * 60;
+        assert_eq!(decide(&i), Decision::Instant);
+        // Calls ring through quiet hours.
+        let mut i = input(false, Category::Call, Founder);
+        i.record = Some(&record);
+        i.minute_of_day = 23 * 60;
+        assert_eq!(decide(&i), Decision::Instant);
+        // Overnight wrap.
+        assert!(in_quiet_hours(22 * 60, 7 * 60, 3 * 60));
+        assert!(!in_quiet_hours(22 * 60, 7 * 60, 12 * 60));
+        assert!(in_quiet_hours(9 * 60, 17 * 60, 12 * 60));
+    }
+
+    #[test]
+    fn decision_role_gate_mute_and_record_override() {
+        use HouseholdMemberRole::*;
+        // Waiting-person alerts follow the role: a kid never gets them.
+        assert_eq!(decide(&input(false, Category::FrontdoorJoinRequest, User)), Decision::Off);
+        assert_eq!(decide(&input(true, Category::NeighborhoodKnock, User)), Decision::Off);
+        assert_eq!(decide(&input(true, Category::NeighborhoodKnock, SuperUser)), Decision::Instant);
+        // A founder may silence their own knock alerts explicitly.
+        let record = record_with(&[("neighborhood_knock", "off")], None);
+        let mut i = input(true, Category::NeighborhoodKnock, Founder);
+        i.record = Some(&record);
+        assert_eq!(decide(&i), Decision::Off);
+        // Per-person mute silences message categories only.
+        let mut i = input(false, Category::DirectMessage, Founder);
+        i.sender_muted = true;
+        assert_eq!(decide(&i), Decision::Off);
+        let mut i = input(false, Category::Announcement, Founder);
+        i.sender_muted = true;
+        assert_eq!(decide(&i), Decision::Instant);
+        // Stored choice beats the default both ways.
+        let record = record_with(&[("photo_wall", "instant"), ("direct_message", "digest")], None);
+        let mut i = input(false, Category::PhotoWall, Founder);
+        i.record = Some(&record);
+        assert_eq!(decide(&i), Decision::Instant);
+        let mut i = input(false, Category::DirectMessage, Founder);
+        i.record = Some(&record);
+        assert_eq!(decide(&i), Decision::Digest);
+    }
 
     #[test]
     fn validation_and_prefixes() {
