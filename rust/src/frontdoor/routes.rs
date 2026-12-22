@@ -160,76 +160,15 @@ fn parse_founding_payload(
     })
 }
 
-/// Host of an `https://` (or `http://`) URL, without port or
-/// brackets; `None` when the URL carries no usable authority.
-fn url_host(url: &str) -> Option<String> {
-    let url = url.trim();
-    let rest = url
-        .strip_prefix("https://")
-        .or_else(|| url.strip_prefix("http://"))?;
-    let authority = rest.split(['/', '?', '#']).next()?;
-    let hostport = authority.rsplit('@').next()?;
-    if let Some(bracketed) = hostport.strip_prefix('[') {
-        return bracketed
-            .split(']')
-            .next()
-            .filter(|h| !h.is_empty())
-            .map(|h| h.to_string());
-    }
-    hostport
-        .split(':')
-        .next()
-        .filter(|h| !h.is_empty())
-        .map(|h| h.to_string())
-}
-
-/// The one address-kind test for the founding transport: `url`
-/// names a public hostname when its host is a DNS name a public
-/// CA can issue for — two or more labels, and not an IP literal,
-/// not single-label, and not under a special-use suffix
-/// (`localhost`, `.local`) no public CA issues for. Every other
-/// shape — IP literal, `host:port` pairing-style address, local
-/// name — is a direct route. An unparseable URL is never public
-/// (fail closed: callers then need a pin, and the dial fails).
-fn is_public_hostname_url(url: &str) -> bool {
-    let Some(host) = url_host(url) else {
-        return false;
-    };
-    if host.parse::<std::net::IpAddr>().is_ok() {
-        return false;
-    }
-    let host = host.trim_end_matches('.').to_ascii_lowercase();
-    if host == "localhost" || host.ends_with(".localhost") || host.ends_with(".local") {
-        return false;
-    }
-    let labels: Vec<&str> = host.split('.').collect();
-    labels.len() >= 2 && labels.iter().all(|label| !label.is_empty())
-}
-
-/// The founding transport's single verifier decision, shared by
-/// every founding post. A public hostname is trusted the normal
-/// web way (CA roots; a passed pin is not consulted — box identity
-/// there is proven by the box key in the setup code). A direct
-/// route verifies the caller's stored pin. A direct route with no
-/// valid pin fails plainly: never accept-any, never a discarded
-/// observed fingerprint.
+/// The founding transport's single verifier decision, shared
+/// by every founding post. It delegates to the ONE address-kind
+/// owner in `crate::tls_ureq`: a public hostname is trusted the
+/// normal web way (CA roots; a passed pin is not consulted —
+/// box identity there is proven by the box key in the setup
+/// code). A direct route verifies the caller's stored pin. A
+/// direct route with no valid pin fails plainly.
 fn founding_agent(url: &str, pin: Option<&str>) -> std::result::Result<ureq::Agent, String> {
-    let builder = ureq::AgentBuilder::new().timeout(std::time::Duration::from_secs(10));
-    if is_public_hostname_url(url) {
-        return Ok(builder
-            .tls_config(crate::tls_ureq::ca_client_config())
-            .build());
-    }
-    match pin.filter(|p| crate::tls::is_tls_pin_hex(p)) {
-        Some(p) => Ok(builder
-            .tls_config(crate::tls_ureq::pinned_client_config(&p.to_ascii_lowercase()))
-            .build()),
-        None => Err(
-            "no stored certificate pin for this direct founding address; \
-             refusing to send without verification"
-                .to_string(),
-        ),
-    }
+    crate::tls_ureq::agent_for_address(url, pin, std::time::Duration::from_secs(10))
 }
 
 pub(crate) fn founding_post_json(
@@ -310,7 +249,7 @@ fn founding_validate_box(
         .map_err(|e| format!("target /datasets: {e}"))?
         .into_json()
         .map_err(|e| format!("target /datasets bad JSON: {e}"))?;
-    let pin = if is_public_hostname_url(base) {
+    let pin = if crate::tls_ureq::is_public_hostname(base) {
         None
     } else {
         observed.lock().ok().and_then(|slot| slot.clone())
@@ -1285,7 +1224,8 @@ pub(crate) fn handle_frontdoor_declined(state: &ApiState, request: &Request) -> 
 
 #[cfg(test)]
 mod tests {
-    use super::{box_url_endpoint, founding_agent, founding_post_json, founding_validate_box, is_public_hostname_url};
+    use super::{box_url_endpoint, founding_agent, founding_post_json, founding_validate_box};
+    use crate::tls_ureq::is_public_hostname;
     use std::io::{Read, Write};
     use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
     use std::sync::Arc;
@@ -1382,7 +1322,7 @@ mod tests {
             "https://BOX.Example.COM:8443/frontdoor/inbox/declined",
             "https://tunnel.trycloudflare.com/",
         ] {
-            assert!(is_public_hostname_url(public), "{public}");
+            assert!(is_public_hostname(public), "{public}");
         }
         // Direct routes: IP literals and host:port pairing-style
         // addresses, local and single-label names, and anything
@@ -1397,7 +1337,7 @@ mod tests {
             "not a url",
             "",
         ] {
-            assert!(!is_public_hostname_url(direct), "{direct}");
+            assert!(!is_public_hostname(direct), "{direct}");
         }
     }
 
@@ -1466,7 +1406,7 @@ mod tests {
     /// for a direct-route target. It no longer sources the invited
     /// founder from the `/datasets` first row (the test box serves
     /// one) — that fact comes from the delivery response.
-    /// (The public half is the same `is_public_hostname_url` gate
+    /// (The public half is the same shared `is_public_hostname` gate
     /// returning no pin; it needs public DNS, so it is covered by
     /// `the_address_kind_test_separates_public_names_from_direct_routes`.)
     #[test]

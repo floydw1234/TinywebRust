@@ -234,23 +234,35 @@ fn run_sync_round(
     relay_api_port: u16,
     relay_cert: &str,
 ) {
-    let pin = {
+    let base_url = format!("https://{}:{}", box_config.address, box_config.api_port);
+    // Same shared address-kind gate as the box sync rounds: a
+    // pin is resolved only for a direct-route box; a public
+    // hostname is dialed under web trust and needs none.
+    let pin = if tinyweb::tls_ureq::is_public_hostname(&base_url) {
+        None
+    } else {
         let mut store = tinyweb::store::lock_store(&store);
         match tinyweb::sync::resolve_peer_tls_pin(&mut store, &box_config.address, box_config.api_port)
         {
-            Ok(pin) => pin,
+            Ok(pin) => Some(pin),
             Err(e) => {
                 eprintln!("relay: dataset {dataset_id} sync round failed: {e}");
                 return;
             }
         }
     };
-    let transport = HttpSyncTransport::new_https(
-        format!("https://{}:{}", box_config.address, box_config.api_port),
-        &pin,
+    let transport = match HttpSyncTransport::new_https(
+        base_url,
+        pin.as_deref(),
         *relay_pubkey,
         signing_key.clone(),
-    );
+    ) {
+        Ok(t) => t,
+        Err(e) => {
+            eprintln!("relay: dataset {dataset_id} sync round failed: {e}");
+            return;
+        }
+    };
     // Probe with /sync/pair/status — it authenticates the
     // requesting node by its TWNODE2 signature with no trust
     // required and reports this node's own pairing status
