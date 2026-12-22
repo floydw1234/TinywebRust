@@ -6,10 +6,13 @@ license = "MIT"
 description = "Rust port of TinyWeb (C edition) — skeleton"
 
 # `onnx` (default) builds the in-process ONNX box classifier.
-# Build with `--no-default-features` for platform classes whose
-# toolchain cannot link the prebuilt ONNX Runtime (Debian 12 /
-# bookworm, glibc 2.36 — see briefs/BRIEF-bookworm-artifact.md):
-# the scanner then ships its Rust-native wordlist classifier.
+# On Debian 12 / bookworm (glibc 2.36) the prebuilt ONNX Runtime
+# cannot link (GCC 13 / glibc 2.38), so the bookworm build scripts
+# build ONNX Runtime from source and point ort-sys at it via
+# ORT_LIB_LOCATION (see scripts/build-bookworm*.sh). Build with
+# `--no-default-features` only for platform classes where ONNX
+# genuinely cannot run: the scanner then ships its Rust-native
+# wordlist classifier.
 [features]
 default = ["onnx"]
 onnx = ["dep:ort", "dep:tokenizers"]
