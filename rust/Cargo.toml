@@ -38,6 +38,9 @@ rustls = { version = "0.23.46", features = ["ring"] }
 rustls21 = { package = "rustls", version = "0.21", default-features = false, features = ["tls12", "dangerous_configuration", "log"] }
 rcgen = "0.14.10"
 rustls-pemfile = "2.2.0"
+# Mozilla CA roots for the CA-trusting founding client (the same
+# roots `ureq` trusts by default for hosted control-plane calls).
+webpki-roots = "0.25"
 # Box auto-scan (Brief S3): in-process ONNX inference for the
 # embedded all-MiniLM-L6-v2 text classifier. `download-binaries`
 # fetches the prebuilt aarch64 ONNX Runtime at build time and
