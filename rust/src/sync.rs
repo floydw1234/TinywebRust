@@ -1969,11 +1969,30 @@ fn normalize_tls_pin(s: &str) -> String {
 
 /// `GET /node/info` over HTTPS for peers paired before pins were stored.
 ///
-/// SECURITY: This is unauthenticated TOFU — a MITM on the first fetch can
-/// pin the wrong certificate permanently (see review finding 11). Prefer pins
-/// from the pairing exchange; recovery requires manual DB edit.
-pub fn bootstrap_peer_tls_pin(hostname: &str, api_port: u16) -> std::result::Result<String, String> {
+/// The fetched `/node/info` is only a claim: the pin is returned (for
+/// the caller to persist) only when the node public key it claims
+/// matches `trusted_node_pubkey` — the peer's already-trusted record
+/// from `node_trust` — and the observed certificate fingerprint
+/// matches the `tls_cert_sha256` the same connection self-reports.
+/// Self-consistency alone never suffices, and with no trusted record
+/// to check against the bootstrap is refused outright (finding S9).
+/// Prefer pins from the pairing exchange; recovery requires manual
+/// DB edit.
+pub fn bootstrap_peer_tls_pin(
+    hostname: &str,
+    api_port: u16,
+    trusted_node_pubkey: Option<&[u8; 32]>,
+) -> std::result::Result<String, String> {
     use std::sync::{Arc, Mutex};
+    let Some(trusted_node_pubkey) = trusted_node_pubkey else {
+        eprintln!(
+            "sync: TLS BOOTSTRAP PIN refused for {hostname}: no trusted node record \
+             for this peer to cross-check against"
+        );
+        return Err(format!(
+            "bootstrap refused for {hostname}: no trusted node record for this peer"
+        ));
+    };
     let observed = Arc::new(Mutex::new(None));
     let agent = ureq::AgentBuilder::new()
         .timeout(std::time::Duration::from_secs(30))
@@ -2001,6 +2020,29 @@ pub fn bootstrap_peer_tls_pin(hostname: &str, api_port: u16) -> std::result::Res
         ));
     }
     let claimed = normalize_tls_pin(claimed);
+    let Some(claimed_node_pubkey) = json
+        .get("node_pubkey")
+        .and_then(|v| v.as_str())
+        .and_then(hex_decode_32)
+    else {
+        eprintln!(
+            "sync: TLS BOOTSTRAP PIN refused for {hostname}: /node/info claims no valid node_pubkey"
+        );
+        return Err(format!(
+            "bootstrap /node/info missing or invalid node_pubkey for {hostname}"
+        ));
+    };
+    if claimed_node_pubkey != *trusted_node_pubkey {
+        eprintln!(
+            "sync: TLS BOOTSTRAP PIN refused for {hostname}: /node/info node_pubkey {} \
+             does not match the trusted record {}",
+            hex_encode(&claimed_node_pubkey),
+            hex_encode(trusted_node_pubkey)
+        );
+        return Err(format!(
+            "bootstrap refused for {hostname}: /node/info node_pubkey does not match the trusted record"
+        ));
+    }
     let seen = observed
         .lock()
         .map_err(|_| "bootstrap: internal lock poisoned".to_string())?
@@ -2028,7 +2070,17 @@ pub fn resolve_peer_tls_pin(
     {
         Some(pin) => Ok(pin),
         None => {
-            let pin = bootstrap_peer_tls_pin(hostname, api_port)?;
+            // The trusted record is the authority for who this peer
+            // is; the bootstrap only cross-checks the fetched claim
+            // against it and refuses when there is none.
+            let trusted = store
+                .node_trust_for_hostname(hostname)
+                .map_err(|e| format!("read trusted node record for {hostname}: {e:?}"))?;
+            let pin = bootstrap_peer_tls_pin(
+                hostname,
+                api_port,
+                trusted.as_ref().map(|entry| &entry.node_pubkey),
+            )?;
             store
                 .gossip_peers_tls_pin_set(hostname, &pin)
                 .map_err(|e| format!("persist TLS pin for {hostname}: {e:?}"))?;
@@ -2403,7 +2455,14 @@ pub fn run_dataset_sync_rounds_with_home_validator(
         };
         let pin = match pin {
             Ok(p) => p,
-            Err(()) => match bootstrap_peer_tls_pin(&peer.hostname, peer.api_port) {
+            // `peer.node_pubkey` is this peer's trusted record: it is
+            // resolved from `node_trust` by `gossip_peers_fetch_all`
+            // and verified trusted (and non-zero) above.
+            Err(()) => match bootstrap_peer_tls_pin(
+                &peer.hostname,
+                peer.api_port,
+                Some(&peer.node_pubkey),
+            ) {
                 Ok(p) => {
                     if let Err(e) = lock_store(store).gossip_peers_tls_pin_set(&peer.hostname, &p) {
                         eprintln!("sync: {} — persist TLS pin: {e:?}", peer.hostname);
@@ -4772,5 +4831,85 @@ mod tests {
             .expect("sync after bootstrap");
         assert_eq!(report.pulled, 1);
         assert!(report.in_sync_after);
+    }
+
+    #[test]
+    fn https_sync_bootstrap_refuses_mismatched_node_pubkey() {
+        let node_b = SigningKey::from_bytes(&[0xB4; 32]);
+        let node_a = SigningKey::from_bytes(&[0xA4; 32]);
+        let node_a_pk = node_a.verifying_key().to_bytes();
+        let (_server, _peer_pin, port, peer_store, _) = https_peer_fixture(node_b, &[]);
+        peer_store
+            .lock()
+            .unwrap()
+            .node_trust_add(&node_a_pk, Some("client"), "seed")
+            .unwrap();
+
+        // The trusted record for this peer names a different node key
+        // than the box answering /node/info claims.
+        let other = SigningKey::from_bytes(&[0xC4; 32]);
+        let other_pk = other.verifying_key().to_bytes();
+        let local = test_store();
+        local
+            .gossip_peers_add_or_update("127.0.0.1", 9000, port, None)
+            .unwrap();
+        local
+            .node_trust_add(&other_pk, Some("127.0.0.1"), "seed")
+            .unwrap();
+        let mut local = local;
+        let err = resolve_peer_tls_pin(&mut local, "127.0.0.1", port).unwrap_err();
+        assert!(
+            err.contains("does not match the trusted record"),
+            "unexpected error: {err}"
+        );
+        assert!(local
+            .gossip_peers_tls_pin_get("127.0.0.1")
+            .unwrap()
+            .is_none());
+    }
+
+    #[test]
+    fn https_sync_bootstrap_refuses_without_trusted_record() {
+        let node_b = SigningKey::from_bytes(&[0xB5; 32]);
+        let node_a = SigningKey::from_bytes(&[0xA5; 32]);
+        let node_a_pk = node_a.verifying_key().to_bytes();
+        let (_server, _peer_pin, port, peer_store, _) = https_peer_fixture(node_b, &[]);
+        peer_store
+            .lock()
+            .unwrap()
+            .node_trust_add(&node_a_pk, Some("client"), "seed")
+            .unwrap();
+
+        // Peer address is known, but this box holds no trusted node
+        // record for it: bootstrap must refuse and persist nothing.
+        let mut local = test_store();
+        local
+            .gossip_peers_add_or_update("127.0.0.1", 9000, port, None)
+            .unwrap();
+        let err = resolve_peer_tls_pin(&mut local, "127.0.0.1", port).unwrap_err();
+        assert!(
+            err.contains("no trusted node record"),
+            "unexpected error: {err}"
+        );
+        assert!(local
+            .gossip_peers_tls_pin_get("127.0.0.1")
+            .unwrap()
+            .is_none());
+    }
+
+    #[test]
+    fn resolve_peer_tls_pin_returns_stored_pin_without_bootstrap() {
+        // A stored pin (pairing provenance) is returned as-is; no
+        // bootstrap fetch is needed even with no server listening.
+        let mut local = test_store();
+        local
+            .gossip_peers_add_or_update("127.0.0.1", 9000, 1, None)
+            .unwrap();
+        let stored = "1".repeat(64);
+        local
+            .gossip_peers_tls_pin_set("127.0.0.1", &stored)
+            .unwrap();
+        let pin = resolve_peer_tls_pin(&mut local, "127.0.0.1", 1).unwrap();
+        assert_eq!(pin, stored);
     }
 }
