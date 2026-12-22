@@ -97,6 +97,48 @@ pub(crate) fn carry_neighborhood_message_to_home(state: &ApiState, msg: &Message
     }
 }
 
+/// Notify a just-stored message's recipients through the push
+/// module's one decision point: a direct message is aimed at
+/// its recipient personally; a group message is ambient (the
+/// box holds only ciphertext, so a mention inside a group
+/// message cannot be told apart here — group mentions ride the
+/// group category). The sender is never a target.
+fn notify_message_recipients(state: &ApiState, msg: &Message) {
+    let Some(header) = &msg.header else { return };
+    let Ok(sender) =
+        <[u8; PUBKEY_SIZE]>::try_from(header.sender_pubkey.as_slice())
+    else {
+        return;
+    };
+    let mut targets: Vec<[u8; PUBKEY_SIZE]> = Vec::new();
+    for recipient in &header.recipients_pubkey {
+        if let Ok(key) = <[u8; PUBKEY_SIZE]>::try_from(recipient.as_slice()) {
+            if !targets.contains(&key) {
+                targets.push(key);
+            }
+        }
+    }
+    if targets.is_empty() {
+        return;
+    }
+    let (category, personal) = if header.group_id.is_empty() {
+        (crate::push::Category::DirectMessage, true)
+    } else {
+        (crate::push::Category::GroupMessage, false)
+    };
+    crate::push::notify_members(
+        state.wake_service.as_ref(),
+        &state.store,
+        Some(&state.hood_homes),
+        state.is_neighborhood,
+        category,
+        &sender,
+        &targets,
+        personal,
+        crate::push::local_minute_of_day(),
+    );
+}
+
 /// Box auto-scan (Brief S3) for one just-stored message: mint
 /// flags for monitored kids and gossip them. Best-effort — a
 /// scan failure is logged (ids only, never content) and never
@@ -157,6 +199,7 @@ pub(crate) fn handle_gossip_message(state: &ApiState, request: &Request) -> Resp
     }
     scan_stored_message(state, &msg);
     carry_neighborhood_message_to_home(state, &msg);
+    notify_message_recipients(state, &msg);
     if let Some(gossip) = &state.gossip {
         let service = gossip.lock().unwrap();
         let _ = service.rebroadcast_message(&msg, None);
@@ -341,6 +384,7 @@ pub(crate) fn handle_submit_message(state: &ApiState, request: &Request) -> Resp
     }
     scan_stored_message(state, &msg);
     carry_neighborhood_message_to_home(state, &msg);
+    notify_message_recipients(state, &msg);
     // Broadcast after the accept decision, as in C (which replies
     // first); the outcome is identical from the client's view.
     if let Some(gossip) = &state.gossip {
