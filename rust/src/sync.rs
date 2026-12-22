@@ -2089,8 +2089,9 @@ pub fn resolve_peer_tls_pin(
     }
 }
 
-/// Production transport: HTTPS to the peer box's API with a pinned
-/// peer certificate; every request signed with this box's node key.
+/// Production transport: HTTPS to the peer box's API under the
+/// shared address-kind verifier decision (`crate::tls_ureq`);
+/// every request signed with this box's node key.
 pub struct HttpSyncTransport {
     base_url: String,
     /// Dataset prefix (e.g. `/d/hood`) prepended to request URLs
@@ -2104,23 +2105,58 @@ pub struct HttpSyncTransport {
 }
 
 impl HttpSyncTransport {
+    /// Build through the ONE shared verifier decision in
+    /// `crate::tls_ureq`: a public hostname is dialed under web
+    /// trust (`tls_cert_sha256` not consulted); a direct route
+    /// verifies the stored pin, and a direct route with no valid
+    /// pin fails plainly.
     pub fn new_https(
         base_url: String,
-        tls_cert_sha256: &str,
+        tls_cert_sha256: Option<&str>,
         node_pubkey: [u8; 32],
         signing_key: SigningKey,
-    ) -> Self {
-        let agent = ureq::AgentBuilder::new()
-            .timeout(std::time::Duration::from_secs(30))
-            .tls_config(crate::tls_ureq::pinned_client_config(tls_cert_sha256))
-            .build();
-        Self {
+    ) -> std::result::Result<Self, String> {
+        let agent = crate::tls_ureq::agent_for_address(
+            &base_url,
+            tls_cert_sha256,
+            std::time::Duration::from_secs(30),
+        )?;
+        Ok(Self {
             base_url,
             path_prefix: String::new(),
             node_pubkey,
             signing_key,
             agent,
-        }
+        })
+    }
+
+    /// Test-only seam: the shared owner's test-trust agent
+    /// (test CA root + loopback resolver, `#[cfg(test)]` only in
+    /// `crate::tls_ureq`). Production constructors always get
+    /// webpki roots and system DNS.
+    #[cfg(test)]
+    pub(crate) fn new_https_with_test_trust(
+        base_url: String,
+        tls_cert_sha256: Option<&str>,
+        node_pubkey: [u8; 32],
+        signing_key: SigningKey,
+        test_ca_der: &[u8],
+        resolve_to: std::net::SocketAddr,
+    ) -> std::result::Result<Self, String> {
+        let agent = crate::tls_ureq::agent_for_address_with_test_trust(
+            &base_url,
+            tls_cert_sha256,
+            std::time::Duration::from_secs(30),
+            test_ca_der,
+            resolve_to,
+        )?;
+        Ok(Self {
+            base_url,
+            path_prefix: String::new(),
+            node_pubkey,
+            signing_key,
+            agent,
+        })
     }
 
     /// Serve a non-primary dataset: requests go to
@@ -2137,13 +2173,17 @@ impl HttpSyncTransport {
         node_pubkey: [u8; 32],
         signing_key: SigningKey,
     ) -> std::result::Result<Self, String> {
-        let pin = resolve_peer_tls_pin(store, &peer.hostname, peer.api_port)?;
-        Ok(Self::new_https(
-            format!("https://{}:{}", peer.hostname, peer.api_port),
-            &pin,
-            node_pubkey,
-            signing_key,
-        ))
+        let base_url = format!("https://{}:{}", peer.hostname, peer.api_port);
+        // A pin is resolved (stored, or the pairing-grade
+        // bootstrap) only for direct-route peers; a public
+        // hostname is dialed under web trust and needs none.
+        // Driven by the shared address-kind test, not a local one.
+        let pin = if crate::tls_ureq::is_public_hostname(&base_url) {
+            None
+        } else {
+            Some(resolve_peer_tls_pin(store, &peer.hostname, peer.api_port)?)
+        };
+        Self::new_https(base_url, pin.as_deref(), node_pubkey, signing_key)
     }
 
     fn auth_headers(&self, method: &str, path: &str, body: &[u8]) -> (String, String, String) {
@@ -2444,39 +2484,51 @@ pub fn run_dataset_sync_rounds_with_home_validator(
         if !trusted {
             continue;
         }
-        // Single pin gate for every path: stored pin, or the
-        // pairing-grade bootstrap in `resolve_peer_tls_pin`.
-        let pin = {
+        // One shared address-kind gate for every path: a pin is
+        // resolved (stored, or the pairing-grade bootstrap in
+        // `resolve_peer_tls_pin`) only for direct-route peers.
+        // For a public-hostname peer no pin is resolved,
+        // bootstrapped, or required — the dial goes under web
+        // trust via the shared decision in `crate::tls_ureq`.
+        let base_url = format!("https://{}:{}", peer.hostname, peer.api_port);
+        let transport = {
             let mut store_guard = lock_store(store);
-            match resolve_peer_tls_pin(&mut store_guard, &peer.hostname, peer.api_port) {
-                Ok(p) => p,
-                Err(e) => {
-                    record_peer_status(
-                        &peer.hostname,
-                        PeerSyncStatus {
-                            last_round_unix: now_unix(),
-                            pulled: 0,
-                            failed: 0,
-                            blobs_pulled: 0,
-                            blobs_failed: 0,
-                            messages_pulled: 0,
-                            messages_failed: 0,
-                            in_sync_after: false,
-                            error: Some(format!("{e}")),
-                        },
-                    );
-                    eprintln!("sync: {} — round failed: {e}", peer.hostname);
-                    continue;
-                }
+            let pin = if crate::tls_ureq::is_public_hostname(&base_url) {
+                Ok(None)
+            } else {
+                resolve_peer_tls_pin(&mut store_guard, &peer.hostname, peer.api_port)
+                    .map(Some)
+            };
+            pin.and_then(|pin| {
+                HttpSyncTransport::new_https(
+                    base_url,
+                    pin.as_deref(),
+                    node_pubkey,
+                    signing_key.clone(),
+                )
+            })
+        };
+        let transport = match transport {
+            Ok(t) => t.with_path_prefix(path_prefix),
+            Err(e) => {
+                record_peer_status(
+                    &peer.hostname,
+                    PeerSyncStatus {
+                        last_round_unix: now_unix(),
+                        pulled: 0,
+                        failed: 0,
+                        blobs_pulled: 0,
+                        blobs_failed: 0,
+                        messages_pulled: 0,
+                        messages_failed: 0,
+                        in_sync_after: false,
+                        error: Some(format!("{e}")),
+                    },
+                );
+                eprintln!("sync: {} — round failed: {e}", peer.hostname);
+                continue;
             }
         };
-        let transport = HttpSyncTransport::new_https(
-            format!("https://{}:{}", peer.hostname, peer.api_port),
-            &pin,
-            node_pubkey,
-            signing_key.clone(),
-        )
-        .with_path_prefix(path_prefix);
         let pipeline = pipeline.clone();
         let mut ingest = |env: &Envelope| {
             pipeline
@@ -4699,10 +4751,11 @@ mod tests {
         };
         let transport = HttpSyncTransport::new_https(
             format!("https://127.0.0.1:{port}"),
-            &peer_pin,
+            Some(&peer_pin),
             node_a_pk,
             node_a,
-        );
+        )
+        .expect("pinned transport");
         let report = sync_with_peer(&local, &transport, &mut ingest, &MemBlobStore::default())
             .expect("sync over https");
         assert_eq!(report.pulled, 1);
@@ -4745,10 +4798,11 @@ mod tests {
         let mut ingest = |_: &Envelope| Ok(());
         let transport = HttpSyncTransport::new_https(
             format!("https://127.0.0.1:{port}"),
-            &wrong_pin,
+            Some(&wrong_pin),
             node_a_pk,
             node_a,
-        );
+        )
+        .expect("pinned transport");
         let err =
             sync_with_peer(&local, &transport, &mut ingest, &MemBlobStore::default()).unwrap_err();
         assert!(
@@ -4811,6 +4865,178 @@ mod tests {
             .expect("sync after bootstrap");
         assert_eq!(report.pulled, 1);
         assert!(report.in_sync_after);
+    }
+
+    /// Public-hostname peer fixture: the box answers on loopback
+    /// but presents a CA-issued certificate for a public DNS name
+    /// (the tunnel-edge shape). Returns the server, the test CA
+    /// DER, the presented leaf's pin, and the port.
+    fn public_peer_fixture(
+        node_key: SigningKey,
+        records: &[Envelope],
+    ) -> (
+        crate::api::ApiServer,
+        Vec<u8>,
+        String,
+        u16,
+        std::sync::Arc<Mutex<Store>>,
+    ) {
+        use std::net::TcpListener;
+        const PUBLIC_HOST: &str = "sync-peer.example.org";
+        let ca_key = rcgen::KeyPair::generate().unwrap();
+        let mut ca_params = rcgen::CertificateParams::new(Vec::<String>::new()).unwrap();
+        ca_params.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
+        ca_params.key_usages = vec![
+            rcgen::KeyUsagePurpose::KeyCertSign,
+            rcgen::KeyUsagePurpose::CrlSign,
+        ];
+        ca_params
+            .distinguished_name
+            .push(rcgen::DnType::CommonName, "TinyWeb Test CA");
+        let ca_cert = ca_params.self_signed(&ca_key).unwrap();
+        let ca_issuer = rcgen::Issuer::from_params(&ca_params, &ca_key);
+        let leaf_key = rcgen::KeyPair::generate().unwrap();
+        let mut leaf_params =
+            rcgen::CertificateParams::new(vec![PUBLIC_HOST.to_string()]).unwrap();
+        leaf_params.key_usages = vec![rcgen::KeyUsagePurpose::DigitalSignature];
+        leaf_params.extended_key_usages =
+            vec![rcgen::ExtendedKeyUsagePurpose::ServerAuth];
+        let leaf = leaf_params.signed_by(&leaf_key, &ca_issuer).unwrap();
+        let leaf_pin = crate::tls::hex_lower(&Sha256::digest(leaf.der().as_ref()));
+        let chain_pem = format!("{}{}", leaf.pem(), ca_cert.pem());
+        let certs: Vec<rustls::pki_types::CertificateDer<'static>> =
+            rustls_pemfile::certs(&mut chain_pem.as_bytes())
+                .collect::<std::result::Result<_, _>>()
+                .unwrap();
+        let key = rustls_pemfile::private_key(&mut leaf_key.serialize_pem().as_bytes())
+            .unwrap()
+            .unwrap();
+        crate::tls::ensure_rustls_crypto_provider();
+        let server_config = std::sync::Arc::new(
+            rustls::ServerConfig::builder()
+                .with_no_client_auth()
+                .with_single_cert(certs, key)
+                .unwrap(),
+        );
+        let store = test_store();
+        for env in records {
+            save(&store, env);
+        }
+        let store = std::sync::Arc::new(Mutex::new(store));
+        let node_pk = node_key.verifying_key().to_bytes();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        drop(listener);
+        let state = crate::api::ApiState::new(
+            store.clone(),
+            None,
+            crate::validation::GossipValidationConfig {
+                max_clock_skew_seconds: 300,
+                message_ttl_seconds: 7 * 24 * 60 * 60,
+                max_payload_bytes: 1024 * 1024,
+            },
+        )
+        .with_tls_cert_sha256(Some(leaf_pin.clone()))
+        .with_node_identity(PUBLIC_HOST.to_string(), port, 9000, Some(node_pk));
+        let server =
+            crate::api::ApiServer::start(port, state, server_config).expect("https server");
+        (server, ca_cert.der().to_vec(), leaf_pin, port, store)
+    }
+
+    /// Live shape (hood-sync-roster-public-name-pin): the peer is
+    /// reached by its public hostname, which presents a CA-issued
+    /// edge certificate that can never match the stored pin (the
+    /// node's own cert fingerprint). Web trust must carry the
+    /// round; the stored pin is never consulted.
+    #[test]
+    fn https_sync_public_hostname_uses_web_trust_not_the_stored_pin() {
+        const PUBLIC_HOST: &str = "sync-peer.example.org";
+        let node_b = SigningKey::from_bytes(&[0xB7; 32]);
+        let node_b_pk = node_b.verifying_key().to_bytes();
+        let node_a = SigningKey::from_bytes(&[0xA7; 32]);
+        let node_a_pk = node_a.verifying_key().to_bytes();
+        let remote_only = envelope(TEST_NOTE, 1_700_000_333, b"public peer note");
+        let (_server, test_ca_der, leaf_pin, port, peer_store) =
+            public_peer_fixture(node_b, std::slice::from_ref(&remote_only));
+        peer_store
+            .lock()
+            .unwrap()
+            .node_trust_add(&node_a_pk, Some("client"), "seed")
+            .unwrap();
+
+        // The stored pin is the node's own fingerprint from the
+        // pairing exchange: it differs from the presented edge
+        // certificate, exactly as on the live tunnel route.
+        let mut stored_pin = leaf_pin.clone().into_bytes();
+        stored_pin[0] = if stored_pin[0] == b'0' { b'1' } else { b'0' };
+        let stored_pin = String::from_utf8(stored_pin).unwrap();
+        assert_ne!(stored_pin, leaf_pin);
+
+        let local = std::sync::Arc::new(Mutex::new(test_store()));
+        wire_paired_peer_with_pin(
+            &local.lock().unwrap(),
+            PUBLIC_HOST,
+            &node_b_pk,
+            port,
+            &stored_pin,
+        );
+        let local_ingest = local.clone();
+        let mut ingest = move |env: &Envelope| {
+            local_ingest
+                .lock()
+                .unwrap()
+                .gossip_store_save_envelope(env, u64::MAX / 2)
+                .map_err(|e| format!("{e:?}"))
+        };
+        let resolve_to = std::net::SocketAddr::from(([127, 0, 0, 1], port));
+        let transport = HttpSyncTransport::new_https_with_test_trust(
+            format!("https://{PUBLIC_HOST}:{port}"),
+            Some(&stored_pin),
+            node_a_pk,
+            node_a,
+            &test_ca_der,
+            resolve_to,
+        )
+        .expect("public transport");
+        let report = sync_with_peer(&local, &transport, &mut ingest, &MemBlobStore::default())
+            .expect("sync over web trust");
+        assert_eq!(report.pulled, 1);
+        assert!(report.in_sync_after);
+        // The stored pin was neither consulted nor overwritten.
+        assert_eq!(
+            local
+                .lock()
+                .unwrap()
+                .gossip_peers_tls_pin_get(PUBLIC_HOST)
+                .unwrap()
+                .as_deref(),
+            Some(stored_pin.as_str())
+        );
+    }
+
+    /// A public-hostname peer needs no pin at all: `for_peer`
+    /// must not resolve or bootstrap one for it.
+    #[test]
+    fn https_sync_public_hostname_needs_no_pin() {
+        const PUBLIC_HOST: &str = "sync-peer.example.org";
+        let node_b = SigningKey::from_bytes(&[0xB8; 32]);
+        let node_b_pk = node_b.verifying_key().to_bytes();
+        let node_a = SigningKey::from_bytes(&[0xA8; 32]);
+        let node_a_pk = node_a.verifying_key().to_bytes();
+        let mut local = test_store();
+        local
+            .gossip_peers_add_or_update(PUBLIC_HOST, 9000, 443, None)
+            .unwrap();
+        local
+            .node_trust_add(&node_b_pk, Some(PUBLIC_HOST), "seed")
+            .unwrap();
+        let peer = local.gossip_peers_fetch_all().unwrap().pop().unwrap();
+        let _transport = HttpSyncTransport::for_peer(&mut local, &peer, node_a_pk, node_a)
+            .expect("public peer needs no pin");
+        assert!(local
+            .gossip_peers_tls_pin_get(PUBLIC_HOST)
+            .unwrap()
+            .is_none());
     }
 
     #[test]
