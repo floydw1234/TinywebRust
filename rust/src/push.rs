@@ -438,8 +438,10 @@ pub fn dataset_member_pubkeys(
 /// Act on one event for each target: Instant wakes the target's
 /// devices through the existing wake transport (spawned,
 /// fire-and-forget, exactly like call wakes); Digest is queued
-/// in this dataset's digest table (no digest transport exists
-/// yet — queued, never faked as sent); Off does nothing. The
+/// in this dataset's digest table, held until the periodic
+/// digest flush ([`flush_digest_queue`]) wakes the member
+/// through that same transport and only then drains the row —
+/// queued, never faked as sent; Off does nothing. The
 /// actor is never notified of their own event. Returns each
 /// target's decision, for tests and logs.
 pub fn notify_members(
@@ -496,6 +498,82 @@ pub fn notify_members(
         outcomes.push((*target, decision));
     }
     outcomes
+}
+
+/// How often the digest flush drains each dataset's queue.
+/// The design doc specifies no numeric interval ("a few times
+/// a day at most, one combined notice"); this is the single
+/// named cadence at the owner (see briefs/BRIEF-notifdigest.md).
+pub const DIGEST_FLUSH_INTERVAL: Duration = Duration::from_secs(15 * 60);
+
+/// Drain one dataset's digest queue: group its queued rows
+/// per member, wake each member once through the existing
+/// wake transport (exactly like `Instant`), and mark delivered
+/// ONLY the rows that were included in a wake attempt that was
+/// actually handed to the transport. A failed or absent wake
+/// service leaves every row queued — never drain on failure,
+/// never fake a send. Rows queued after the snapshot are not
+/// in the snapshot's id list, so they survive to the next
+/// flush. Returns how many rows were drained.
+pub fn flush_digest_queue(
+    wake_service: Option<&Arc<WakeService>>,
+    store: &Arc<Mutex<Store>>,
+) -> usize {
+    let Some(service) = wake_service else {
+        return 0;
+    };
+    let pending = {
+        let store_guard = crate::store::lock_store(store);
+        match store_guard.notification_digest_pending_all() {
+            Ok(rows) => rows,
+            Err(e) => {
+                eprintln!("push: digest flush listing failed: {e}");
+                return 0;
+            }
+        }
+    };
+    if pending.is_empty() {
+        return 0;
+    }
+    // Group row ids per member, preserving first-seen order.
+    let mut groups: Vec<([u8; PUBKEY_SIZE], Vec<i64>)> = Vec::new();
+    for row in &pending {
+        match groups.iter_mut().find(|(m, _)| m == &row.member_pubkey) {
+            Some((_, ids)) => ids.push(row.id),
+            None => groups.push((row.member_pubkey, vec![row.id])),
+        }
+    }
+    let mut drained = 0usize;
+    for (member, ids) in &groups {
+        if !service.wake_member(store, member) {
+            eprintln!(
+                "push: digest flush wake not handed to transport member={} queued={} (rows kept)",
+                key_prefix(member),
+                ids.len()
+            );
+            continue;
+        }
+        let marked = {
+            let store_guard = crate::store::lock_store(store);
+            store_guard.notification_digest_mark_delivered(ids)
+        };
+        match marked {
+            Ok(n) => {
+                drained += n;
+                eprintln!(
+                    "push: digest flush woke member={} drained={n}",
+                    key_prefix(member)
+                );
+            }
+            Err(e) => {
+                eprintln!(
+                    "push: digest flush mark-delivered failed member={}: {e} (rows kept)",
+                    key_prefix(member)
+                );
+            }
+        }
+    }
+    drained
 }
 
 /// First 8 hex chars of a pubkey, for logs.
@@ -591,8 +669,11 @@ impl WakeService {
     /// per token, pruning tokens the control plane reports
     /// dead. Runs synchronously; the caller spawns it off the
     /// request path. Never fails outward: every outcome is only
-    /// logged (`push:` prefix, token prefixes only).
-    pub fn wake_member(&self, store: &Arc<Mutex<Store>>, member: &[u8; PUBKEY_SIZE]) {
+    /// logged (`push:` prefix, token prefixes only). Returns
+    /// whether at least one wake was actually handed to the
+    /// transport and accepted (the digest flush drains only on
+    /// `true`; the fire-and-forget caller ignores it).
+    pub fn wake_member(&self, store: &Arc<Mutex<Store>>, member: &[u8; PUBKEY_SIZE]) -> bool {
         let tokens: Vec<PushTokenRecord> = {
             let store = crate::store::lock_store(&store);
             match store.push_tokens_for_member(member) {
@@ -602,14 +683,15 @@ impl WakeService {
                         "push: wake lookup failed member={}: {e}",
                         key_prefix(member)
                     );
-                    return;
+                    return false;
                 }
             }
         };
         if tokens.is_empty() {
             eprintln!("push: no tokens for member={}", key_prefix(member));
-            return;
+            return false;
         }
+        let mut handed_to_transport = false;
         for row in &tokens {
             let prefix = token_prefix(&row.token);
             match self
@@ -617,6 +699,7 @@ impl WakeService {
                 .send_wake(&self.url, &self.secret, &row.platform, &row.token, &row.environment)
             {
                 Ok(true) => {
+                    handed_to_transport = true;
                     let pruned = {
                         let store = crate::store::lock_store(&store);
                         store.push_token_delete(&row.device_pubkey, &row.platform)
@@ -633,11 +716,14 @@ impl WakeService {
                         ),
                     }
                 }
-                Ok(false) => eprintln!(
-                    "push: wake sent platform={} token={prefix} member={}",
-                    row.platform,
-                    key_prefix(member)
-                ),
+                Ok(false) => {
+                    handed_to_transport = true;
+                    eprintln!(
+                        "push: wake sent platform={} token={prefix} member={}",
+                        row.platform,
+                        key_prefix(member)
+                    );
+                }
                 Err(e) => eprintln!(
                     "push: wake failed platform={} token={prefix} member={}: {e}",
                     row.platform,
@@ -645,6 +731,7 @@ impl WakeService {
                 ),
             }
         }
+        handed_to_transport
     }
 
     /// Fire-and-forget entry point for the call-signal submit
@@ -654,7 +741,9 @@ impl WakeService {
         store: Arc<Mutex<Store>>,
         member: [u8; PUBKEY_SIZE],
     ) {
-        std::thread::spawn(move || service.wake_member(&store, &member));
+        std::thread::spawn(move || {
+            service.wake_member(&store, &member);
+        });
     }
 }
 
@@ -845,6 +934,115 @@ mod tests {
         let mut i = input(false, Category::DirectMessage, Founder);
         i.record = Some(&record);
         assert_eq!(decide(&i), Decision::Digest);
+    }
+
+    struct RecordingWakeSender {
+        tokens: Mutex<Vec<String>>,
+        fail: bool,
+    }
+
+    impl WakeSender for RecordingWakeSender {
+        fn send_wake(
+            &self,
+            _url: &str,
+            _secret: &str,
+            _platform: &str,
+            token: &str,
+            _environment: &str,
+        ) -> Result<bool, String> {
+            self.tokens.lock().unwrap().push(token.to_string());
+            if self.fail {
+                Err("transport down".to_string())
+            } else {
+                Ok(false)
+            }
+        }
+    }
+
+    fn flush_store() -> Arc<Mutex<Store>> {
+        let store = Store::open_in_memory().unwrap();
+        store.init_schema().unwrap();
+        Arc::new(Mutex::new(store))
+    }
+
+    fn register_token(store: &Arc<Mutex<Store>>, member: &[u8; PUBKEY_SIZE], device: u8, token: &str) {
+        let store = crate::store::lock_store(store);
+        store
+            .push_token_upsert(member, &[device; PUBKEY_SIZE], "apns", token, "sandbox", 1)
+            .unwrap();
+    }
+
+    fn enqueue(store: &Arc<Mutex<Store>>, member: &[u8; PUBKEY_SIZE], category: &str) {
+        let store = crate::store::lock_store(store);
+        store.notification_digest_enqueue(member, category, None, 100).unwrap();
+    }
+
+    fn pending_count(store: &Arc<Mutex<Store>>, member: &[u8; PUBKEY_SIZE]) -> usize {
+        let store = crate::store::lock_store(store);
+        store.notification_digest_pending(member).unwrap().len()
+    }
+
+    fn wake_service(fail: bool) -> (Arc<WakeService>, Arc<RecordingWakeSender>) {
+        let sender = Arc::new(RecordingWakeSender { tokens: Mutex::new(Vec::new()), fail });
+        let service = Arc::new(WakeService::with_sender(
+            "http://127.0.0.1/v1/wake",
+            "test-secret",
+            sender.clone(),
+        ));
+        (service, sender)
+    }
+
+    #[test]
+    fn digest_flush_wakes_once_per_member_and_drains_only_woken() {
+        assert_eq!(DIGEST_FLUSH_INTERVAL, Duration::from_secs(15 * 60));
+        let store = flush_store();
+        let a = [9u8; PUBKEY_SIZE];
+        let b = [8u8; PUBKEY_SIZE];
+        register_token(&store, &a, 1, "token-a-12345678");
+        register_token(&store, &b, 2, "token-b-12345678");
+        enqueue(&store, &a, "announcement");
+        enqueue(&store, &a, "bulletin");
+        enqueue(&store, &b, "bulletin");
+        let (service, sender) = wake_service(false);
+        assert_eq!(flush_digest_queue(Some(&service), &store), 3);
+        // One wake per member (one token each), not one per row.
+        assert_eq!(sender.tokens.lock().unwrap().len(), 2);
+        assert_eq!(pending_count(&store, &a), 0);
+        assert_eq!(pending_count(&store, &b), 0);
+        // A second flush has nothing to do and wakes nobody.
+        assert_eq!(flush_digest_queue(Some(&service), &store), 0);
+        assert_eq!(sender.tokens.lock().unwrap().len(), 2);
+    }
+
+    #[test]
+    fn digest_flush_failed_or_absent_wake_leaves_rows_queued() {
+        let store = flush_store();
+        let a = [9u8; PUBKEY_SIZE];
+        register_token(&store, &a, 1, "token-a-12345678");
+        enqueue(&store, &a, "announcement");
+        // Absent wake service: no attempt, nothing drained.
+        assert_eq!(flush_digest_queue(None, &store), 0);
+        assert_eq!(pending_count(&store, &a), 1);
+        // Failing transport: attempt made, nothing drained.
+        let (service, sender) = wake_service(true);
+        assert_eq!(flush_digest_queue(Some(&service), &store), 0);
+        assert_eq!(sender.tokens.lock().unwrap().len(), 1);
+        assert_eq!(pending_count(&store, &a), 1);
+    }
+
+    #[test]
+    fn digest_flush_member_without_tokens_keeps_rows_other_member_drains() {
+        let store = flush_store();
+        let a = [9u8; PUBKEY_SIZE];
+        let b = [8u8; PUBKEY_SIZE];
+        register_token(&store, &a, 1, "token-a-12345678");
+        enqueue(&store, &a, "announcement");
+        enqueue(&store, &b, "bulletin");
+        let (service, sender) = wake_service(false);
+        assert_eq!(flush_digest_queue(Some(&service), &store), 1);
+        assert_eq!(sender.tokens.lock().unwrap().len(), 1);
+        assert_eq!(pending_count(&store, &a), 0);
+        assert_eq!(pending_count(&store, &b), 1, "no wake handed to transport, row kept");
     }
 
     #[test]

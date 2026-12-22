@@ -115,9 +115,9 @@ pub struct NotificationControlRecord {
 }
 
 /// One queued digest event (`notification_digest_queue`): an
-/// event whose decision was Digest, held until a digest
-/// transport delivers it. No digest transport exists yet, so
-/// these rows accumulate and are only counted/listed.
+/// event whose decision was Digest, held until the push
+/// module's periodic digest flush wakes the member through
+/// the existing wake transport and marks the row delivered.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DigestQueueEntry {
     pub id: i64,
@@ -198,23 +198,54 @@ impl Store {
         let mut stmt = self.conn.prepare(
             "SELECT id, member_pubkey, category, actor_pubkey, created_at FROM notification_digest_queue WHERE member_pubkey = ? AND delivered = 0 ORDER BY id ASC",
         )?;
-        let rows = stmt.query_map(params![&member[..]], |row| {
-            let member_blob: Vec<u8> = row.get(1)?;
-            let actor_blob: Option<Vec<u8>> = row.get(3)?;
-            Ok(DigestQueueEntry {
-                id: row.get(0)?,
-                member_pubkey: blob_to_array(&member_blob),
-                category: row.get(2)?,
-                actor_pubkey: actor_blob.as_deref().map(blob_to_array),
-                created_at: row.get::<_, i64>(4)? as u64,
-            })
-        })?;
+        let rows = stmt.query_map(params![&member[..]], digest_entry_from_row)?;
         let mut out = Vec::new();
         for r in rows {
             out.push(r?);
         }
         Ok(out)
     }
+
+    /// Every undelivered digest entry in this dataset, oldest
+    /// first: the digest flush's work list for one dataset.
+    pub fn notification_digest_pending_all(&self) -> Result<Vec<DigestQueueEntry>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT id, member_pubkey, category, actor_pubkey, created_at FROM notification_digest_queue WHERE delivered = 0 ORDER BY id ASC",
+        )?;
+        let rows = stmt.query_map([], digest_entry_from_row)?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r?);
+        }
+        Ok(out)
+    }
+
+    /// Mark the given digest rows delivered (the drain half of
+    /// the digest flush, called only after a wake for the row's
+    /// member was handed to the transport). Returns how many
+    /// rows changed.
+    pub fn notification_digest_mark_delivered(&self, ids: &[i64]) -> Result<usize> {
+        let mut changed = 0usize;
+        for id in ids {
+            changed += self.conn.execute(
+                "UPDATE notification_digest_queue SET delivered = 1 WHERE id = ? AND delivered = 0",
+                params![id],
+            )?;
+        }
+        Ok(changed)
+    }
+}
+
+fn digest_entry_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<DigestQueueEntry> {
+    let member_blob: Vec<u8> = row.get(1)?;
+    let actor_blob: Option<Vec<u8>> = row.get(3)?;
+    Ok(DigestQueueEntry {
+        id: row.get(0)?,
+        member_pubkey: blob_to_array(&member_blob),
+        category: row.get(2)?,
+        actor_pubkey: actor_blob.as_deref().map(blob_to_array),
+        created_at: row.get::<_, i64>(4)? as u64,
+    })
 }
 
 fn notification_control_from_row(
@@ -304,6 +335,33 @@ mod tests {
             .notification_digest_pending(&[8u8; PUBKEY_SIZE])
             .unwrap()
             .is_empty());
+    }
+
+    #[test]
+    fn digest_pending_all_and_mark_delivered_drains_only_marked() {
+        let store = test_store();
+        let other_store = test_store();
+        let a = [9u8; PUBKEY_SIZE];
+        let b = [8u8; PUBKEY_SIZE];
+        store.notification_digest_enqueue(&a, "announcement", None, 100).unwrap();
+        store.notification_digest_enqueue(&b, "bulletin", None, 101).unwrap();
+        store.notification_digest_enqueue(&a, "bulletin", None, 102).unwrap();
+        // Per-dataset isolation: the other store holds nothing.
+        assert!(other_store.notification_digest_pending_all().unwrap().is_empty());
+        let all = store.notification_digest_pending_all().unwrap();
+        assert_eq!(all.len(), 3);
+        assert_eq!(all[0].member_pubkey, a);
+        assert_eq!(all[1].member_pubkey, b);
+        // Drain only A's rows; B's stay queued.
+        let a_ids: Vec<i64> = all.iter().filter(|r| r.member_pubkey == a).map(|r| r.id).collect();
+        assert_eq!(store.notification_digest_mark_delivered(&a_ids).unwrap(), 2);
+        // Re-marking is a no-op (already delivered).
+        assert_eq!(store.notification_digest_mark_delivered(&a_ids).unwrap(), 0);
+        let left = store.notification_digest_pending_all().unwrap();
+        assert_eq!(left.len(), 1);
+        assert_eq!(left[0].member_pubkey, b);
+        assert!(store.notification_digest_pending(&a).unwrap().is_empty());
+        assert_eq!(store.notification_digest_pending(&b).unwrap().len(), 1);
     }
 }
 
