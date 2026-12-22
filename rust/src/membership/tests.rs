@@ -31,10 +31,7 @@ fn hood() -> Hood {
     let family_key = SigningKey::from_bytes(&[2; 32]);
     let family_founder = pk(&family_key);
     let roster_member = pk(&SigningKey::from_bytes(&[3; 32]));
-    store
-        .neighborhood_member_admit(&family_founder, "Family", &neighborhood_founder, 100, b"sig")
-        .unwrap();
-    assert!(store.neighborhood_member_accept(&family_founder, 101, b"sig").unwrap());
+    store.seed_active_member(&family_founder, "Family", &neighborhood_founder, 100);
     let members = vec![family_founder, roster_member];
     let signature = family_key
         .sign(&crate::identity::neighborhood_roster_digest(&family_founder, &members, 102))

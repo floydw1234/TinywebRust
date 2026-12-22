@@ -13,8 +13,9 @@ use crate::devices::tables::DeviceStatus;
 /// household founder's member pubkey, with the two signed
 /// approvals that admitted it — the neighborhood founder's
 /// admit signature and the household founder's accept
-/// signature. `status` is `pending` (admitted, not yet
-/// accepted) or `active` (both approvals recorded).
+/// signature. `status` is `pending` until both approvals are
+/// recorded and valid, then `active`; see
+/// [`Store::neighborhood_member_try_complete`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct NeighborhoodMember {
     pub household_founder_pubkey: [u8; PUBKEY_SIZE],
@@ -32,6 +33,27 @@ pub struct NeighborhoodMember {
     /// Neighborhood-founder (removed) or household-founder
     /// (withdrawn) signature over the matching digest.
     pub removed_signature: Vec<u8>,
+}
+
+/// Which signed approval a pending household still needs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MissingApproval {
+    /// The neighborhood founder's admission.
+    Admission,
+    /// The household founder's acceptance.
+    Acceptance,
+}
+
+/// Where a household's join stands after
+/// [`Store::neighborhood_member_try_complete`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum JoinProgress {
+    /// Both approvals are valid; this call made the row `active`.
+    Completed,
+    /// Still `pending`: this approval is absent or does not verify.
+    Waiting(MissingApproval),
+    /// No `pending` row: unknown, already active, or ended.
+    NotPending,
 }
 
 /// Store-side effects of safely ending one member household on
@@ -198,7 +220,10 @@ impl ClanConfig {
 
 impl Store {
     /// Record (or refresh a still-pending) admission. An already
-    /// `active` row is never downgraded.
+    /// `active` row is never changed. An acceptance waiting on the
+    /// pending row is kept; one from a membership that ended is not.
+    /// Records only: [`Self::neighborhood_member_try_complete`]
+    /// decides whether the household is now a member.
     pub fn neighborhood_member_admit(
         &self,
         household_founder: &[u8; PUBKEY_SIZE],
@@ -208,25 +233,90 @@ impl Store {
         admit_signature: &[u8],
     ) -> Result<()> {
         self.conn.execute(
-            "INSERT INTO neighborhood_members (household_founder_pubkey, household_name, neighborhood_founder_pubkey, status, admitted_at, admit_signature) VALUES (?, ?, ?, 'pending', ?, ?) ON CONFLICT(household_founder_pubkey) DO UPDATE SET household_name=excluded.household_name, neighborhood_founder_pubkey=excluded.neighborhood_founder_pubkey, status='pending', admitted_at=excluded.admitted_at, admit_signature=excluded.admit_signature, accepted_at=NULL, accept_signature=X'', removed_at=NULL, removed_signature=X'' WHERE neighborhood_members.status != 'active'",
+            "INSERT INTO neighborhood_members (household_founder_pubkey, household_name, neighborhood_founder_pubkey, status, admitted_at, admit_signature) VALUES (?, ?, ?, 'pending', ?, ?) ON CONFLICT(household_founder_pubkey) DO UPDATE SET household_name=excluded.household_name, neighborhood_founder_pubkey=excluded.neighborhood_founder_pubkey, status='pending', admitted_at=excluded.admitted_at, admit_signature=excluded.admit_signature, accepted_at=CASE WHEN neighborhood_members.status='pending' THEN neighborhood_members.accepted_at END, accept_signature=CASE WHEN neighborhood_members.status='pending' THEN neighborhood_members.accept_signature ELSE X'' END, removed_at=NULL, removed_signature=X'' WHERE neighborhood_members.status != 'active'",
             params![&household_founder[..], household_name, &neighborhood_founder[..], admitted_at as i64, admit_signature],
         )?;
         Ok(())
     }
 
-    /// Record the household founder's acceptance, activating a
-    /// pending admission. Returns `false` when no pending row exists.
+    /// Record the household founder's acceptance on a `pending` row,
+    /// or on a new one when the admission has not arrived. The name
+    /// and neighborhood founder of a recorded admission stand.
+    /// Returns `false`, changing nothing, when the household is
+    /// already active or its membership ended. Records only, as
+    /// [`Self::neighborhood_member_admit`] does.
     pub fn neighborhood_member_accept(
         &self,
         household_founder: &[u8; PUBKEY_SIZE],
+        household_name: &str,
+        neighborhood_founder: &[u8; PUBKEY_SIZE],
         accepted_at: u64,
         accept_signature: &[u8],
     ) -> Result<bool> {
         let changed = self.conn.execute(
-            "UPDATE neighborhood_members SET status='active', accepted_at=?, accept_signature=?, removed_at=NULL, removed_signature=X'' WHERE household_founder_pubkey=? AND status='pending'",
-            params![accepted_at as i64, accept_signature, &household_founder[..]],
+            "INSERT INTO neighborhood_members (household_founder_pubkey, household_name, neighborhood_founder_pubkey, status, accepted_at, accept_signature) VALUES (?, ?, ?, 'pending', ?, ?) ON CONFLICT(household_founder_pubkey) DO UPDATE SET household_name=CASE WHEN neighborhood_members.admit_signature=X'' THEN excluded.household_name ELSE neighborhood_members.household_name END, neighborhood_founder_pubkey=CASE WHEN neighborhood_members.admit_signature=X'' THEN excluded.neighborhood_founder_pubkey ELSE neighborhood_members.neighborhood_founder_pubkey END, accepted_at=excluded.accepted_at, accept_signature=excluded.accept_signature WHERE neighborhood_members.status='pending'",
+            params![&household_founder[..], household_name, &neighborhood_founder[..], accepted_at as i64, accept_signature],
         )?;
         Ok(changed > 0)
+    }
+
+    /// The one rule for when a join is complete, and the only place
+    /// this box makes a household `active` (roster sync merges rows
+    /// completed elsewhere). A `pending` row completes when it holds
+    /// a valid admission and a valid acceptance for the same
+    /// household, name and neighborhood, whichever came first. Safe
+    /// to call at any time.
+    pub fn neighborhood_member_try_complete(
+        &self,
+        household_founder: &[u8; PUBKEY_SIZE],
+    ) -> Result<JoinProgress> {
+        let row = match self.neighborhood_member_get(household_founder)? {
+            Some(row) if row.status == "pending" => row,
+            _ => return Ok(JoinProgress::NotPending),
+        };
+        let neighborhood = &row.neighborhood_founder_pubkey;
+        let name = &row.household_name;
+        let admitted = !row.admit_signature.is_empty()
+            && crate::identity::verify_neighborhood_admit(neighborhood, household_founder, name, row.admitted_at, &row.admit_signature).is_ok();
+        if !admitted {
+            return Ok(JoinProgress::Waiting(MissingApproval::Admission));
+        }
+        let accepted = row.accepted_at.is_some_and(|at| {
+            crate::identity::verify_neighborhood_accept(neighborhood, household_founder, name, at, &row.accept_signature).is_ok()
+        });
+        if !accepted {
+            return Ok(JoinProgress::Waiting(MissingApproval::Acceptance));
+        }
+        self.conn.execute(
+            "UPDATE neighborhood_members SET status='active', removed_at=NULL, removed_signature=X'' WHERE household_founder_pubkey=? AND status='pending'",
+            params![&household_founder[..]],
+        )?;
+        Ok(JoinProgress::Completed)
+    }
+
+    /// Test fixture: an active household, as roster sync would merge
+    /// it, for tests that are not about its approvals.
+    #[cfg(test)]
+    pub(crate) fn seed_active_member(
+        &self,
+        household_founder: &[u8; PUBKEY_SIZE],
+        household_name: &str,
+        neighborhood_founder: &[u8; PUBKEY_SIZE],
+        at: u64,
+    ) {
+        self.neighborhood_member_merge(&NeighborhoodMember {
+            household_founder_pubkey: *household_founder,
+            household_name: household_name.to_string(),
+            neighborhood_founder_pubkey: *neighborhood_founder,
+            status: "active".to_string(),
+            admitted_at: at,
+            admit_signature: Vec::new(),
+            accepted_at: Some(at),
+            accept_signature: Vec::new(),
+            removed_at: None,
+            removed_signature: Vec::new(),
+        })
+        .unwrap();
     }
 
     /// Merge one replicated member row. Live rows: active

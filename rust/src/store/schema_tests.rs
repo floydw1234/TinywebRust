@@ -218,3 +218,53 @@ fn copies_of_real_databases() {
         print!("{}", differences(&shape(&store), &shape(&fresh)));
     }
 }
+
+/// A join in flight across the upgrade: the previous build's admit
+/// statement wrote a `pending` row into a version 3 database. The new
+/// build must read it as waiting for the family, and finish it on the
+/// family's acceptance.
+#[test]
+fn pending_admission_written_by_the_previous_build_completes_after_reopen() {
+    use crate::neighborhood::tables::{JoinProgress, MissingApproval};
+    use ed25519_dalek::{Signer as _, SigningKey};
+
+    let path = std::env::temp_dir().join(format!(
+        "tinyweb_hood_join_v3_{}_{}.db",
+        std::process::id(),
+        now_epoch()
+    ));
+    let _ = std::fs::remove_file(&path);
+    let neighborhood = SigningKey::from_bytes(&[0x31; 32]);
+    let nf = neighborhood.verifying_key().to_bytes();
+    let household = SigningKey::from_bytes(&[0x32; 32]);
+    let hf = household.verifying_key().to_bytes();
+    let admit = neighborhood
+        .sign(&crate::identity::neighborhood_admit_digest(&nf, &hf, "Household", 100))
+        .to_bytes();
+    {
+        let store = Store::open(&path).unwrap();
+        store.init_schema().unwrap();
+        // Verbatim from cb13243, minus its conflict clause.
+        store
+            .conn
+            .execute(
+                "INSERT INTO neighborhood_members (household_founder_pubkey, household_name, neighborhood_founder_pubkey, status, admitted_at, admit_signature) VALUES (?, ?, ?, 'pending', ?, ?)",
+                rusqlite::params![&hf[..], "Household", &nf[..], 100i64, &admit[..]],
+            )
+            .unwrap();
+        store.conn.pragma_update(None, "user_version", 3).unwrap();
+    }
+    let store = Store::open(&path).unwrap();
+    store.init_schema().unwrap();
+    assert_eq!(
+        store.neighborhood_member_try_complete(&hf).unwrap(),
+        JoinProgress::Waiting(MissingApproval::Acceptance)
+    );
+    let accept = household
+        .sign(&crate::identity::neighborhood_accept_digest(&nf, &hf, "Household", 101))
+        .to_bytes();
+    assert!(store.neighborhood_member_accept(&hf, "Household", &nf, 101, &accept).unwrap());
+    assert_eq!(store.neighborhood_member_try_complete(&hf).unwrap(), JoinProgress::Completed);
+    drop(store);
+    let _ = std::fs::remove_file(&path);
+}

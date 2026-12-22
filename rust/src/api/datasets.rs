@@ -1565,10 +1565,17 @@ impl DatasetRouter {
                         &admit_signature,
                     )
                     .map_err(|_| Response::json_error(500, "Store error"))?;
-                let accepted = store
-                    .neighborhood_member_accept(requester, founded_at, &accept_signature)
+                let progress = store
+                    .neighborhood_member_accept(
+                        requester,
+                        &founding_household_name,
+                        requester,
+                        founded_at,
+                        &accept_signature,
+                    )
+                    .and_then(|_| store.neighborhood_member_try_complete(requester))
                     .map_err(|_| Response::json_error(500, "Store error"))?;
-                if !accepted {
+                if progress != crate::neighborhood::tables::JoinProgress::Completed {
                     return Err(Response::json_error(500, "Store error"));
                 }
                 record_family_home(&state, &store, requester, &founding_household_name, family_roster, founded_at);
