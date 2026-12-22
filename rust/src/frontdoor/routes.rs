@@ -1142,6 +1142,9 @@ pub(crate) fn handle_frontdoor_decline(
     // acceptance, and the founder's outgoing sent-state).
     let mut hood_cleaned: Option<bool> = None;
     let mut inbox_marked: Option<bool> = None;
+    // This box's own name for the neighborhood given up, so the app can
+    // take it off the phone.
+    let mut left: Option<String> = None;
     if !invite.founding_box_url.is_empty() {
         let hood_body = json!({
             "invite_id": invite_id,
@@ -1172,6 +1175,7 @@ pub(crate) fn handle_frontdoor_decline(
             if let Some(router) = on_box {
                 if let Some((name, _)) = router.held_neighborhood(&invited_to(&invite)) {
                     router.retire_neighborhood_dataset(&name, declined_at);
+                    left = Some(name);
                 }
             }
             mark_declined();
@@ -1194,6 +1198,7 @@ pub(crate) fn handle_frontdoor_decline(
         json!({
             "status": "declined",
             "invite_id": invite_id,
+            "neighborhood_dataset": left,
             "cleanup": { "hood_pending_deleted": hood_cleaned, "founder_inbox_marked": inbox_marked },
         })
         .to_string(),

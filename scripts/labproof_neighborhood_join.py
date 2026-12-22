@@ -111,6 +111,22 @@ def accept_first():
     mine = next(i["status"] for i in v["incoming"] if i["invite_id"] == invite)
     check("Oak: B's invite is accepted", mine == "accepted", mine)
 
+def take_back():
+    """B accepts, then changes its mind before A's founder approves it."""
+    dataset = found(A, FA, "Rowan")
+    invite = invite_b("Rowan", dataset, "join-rowan", admitted=False)
+    s, v = accept(invite)
+    local = v.get("neighborhood_dataset")
+    check("Rowan: accepting first waits for the founder", s == 200 and v.get("status") == "awaiting_founder", f"{s} {v}")
+    at = h.now()
+    digest = b"TWNBHDECLIN\0" + FA.member_pk + FB.member_pk + f.sha(invite.encode()) + f.le64(at)
+    s, v = h.req(FB, "POST", B, "/frontdoor/inbox/decline", {
+        "invite_id": invite, "declined_at": at, "signature": FB.member.sign(f.sha(digest)).signature.hex()})
+    check("Rowan: taking it back names the neighborhood B gave up", s == 200 and local and v.get("neighborhood_dataset") == local, f"{s} {v}")
+    check("Rowan: A's sent invite is declined", sent_status(invite) == "declined")
+    s, v = admit_b(dataset)
+    check("Rowan: approving B afterwards does not make it a member", s == 200 and v.get("status") == "pending", f"{s} {v}")
+
 def node_status(dataset):
     ask = lambda: h.node_req(f"{ROOT}/b/state/keys/node_private.key", "GET", A, f"{dataset}/sync/fingerprint")[0]
     status = ask()
@@ -143,6 +159,7 @@ def run():
     b_cedar = join("Cedar", cedar, "join-cedar")
 
     accept_first()
+    take_back()
 
     s, _ = h.create_event(A, f"/d/{maple}", FA, "from A", "join-a")
     s2, _ = h.create_event(B, f"/d/{b_maple}", FB, "from B", "join-b")

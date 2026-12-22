@@ -31,8 +31,9 @@ their admission got 404 "No pending admission", and nothing retried.
 - The invited box joins and pairs its side at once, and looks for the
   approval every 30 seconds instead of every 5 minutes until the
   neighborhood has arrived.
-- Declining while waiting takes the acceptance back, and only counts once the
-  founding box has confirmed.
+- Declining while waiting takes the acceptance back (the reply names the
+  neighborhood given up, `neighborhood_dataset`, so the app can drop it),
+  and only counts once the founding box has confirmed.
 
 ## Done when
 
