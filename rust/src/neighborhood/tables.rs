@@ -874,6 +874,29 @@ impl Store {
         Ok(())
     }
 
+    /// Resolve the member a device-signed record belongs to, for a
+    /// record that arrives with no caller to bind (one another box
+    /// passes on). `Ok(Some(member))` when a device binding this box
+    /// holds maps the device to a member and [`Self::check_actor`]
+    /// passes for that pair — on a neighborhood dataset that gate is
+    /// roster membership for the member, never a hood `users` row.
+    /// `Ok(None)` when this box holds no binding for the device at
+    /// all; the caller decides what that means for its dataset.
+    /// `Err` when a binding is held but the actor gate refuses it
+    /// (member not on this dataset, or device not trusted): a held
+    /// binding that fails the gate is a refusal, never a fallback.
+    pub fn actor_member_for_device(
+        &self,
+        device_pubkey: &[u8; PUBKEY_SIZE],
+        now: u64,
+    ) -> Result<Option<[u8; PUBKEY_SIZE]>> {
+        let Some(member) = self.member_for_device_pubkey(device_pubkey)? else {
+            return Ok(None);
+        };
+        self.check_actor(&member, device_pubkey, now)?;
+        Ok(Some(member))
+    }
+
     /// Member-only half of [`Self::check_actor`] (e.g. call peer
     /// that is named without a device on the record).
     pub fn check_actor_member(&self, member_pubkey: &[u8; PUBKEY_SIZE]) -> Result<()> {

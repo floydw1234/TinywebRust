@@ -231,39 +231,6 @@ fn verify_house_announcement_envelope_bound(
     }
 }
 
-/// Hood projection fallback: an announcement envelope that the
-/// API layer already accepted under a member-bound verification
-/// (see [`verify_house_announcement_envelope_for_member`]) must
-/// still project from the stored envelope alone, where no member
-/// binding survives. Returns the record with the signing device
-/// key as its actor when the envelope is well-formed and its
-/// signature verifies; the caller gates this on the store
-/// actually holding hood families.
-pub fn hood_house_announcement_record(envelope: &Envelope) -> Option<HouseAnnouncementRecord> {
-    let header = envelope.header.as_ref()?;
-    if header.content_type != CONTENT_HOUSE_ANNOUNCEMENT {
-        return None;
-    }
-    let text = parse_house_announcement_payload(&envelope.payload_ciphertext).ok()?;
-    let actor_device =
-        <[u8; PUBKEY_SIZE]>::try_from(header.sender_pubkey.as_slice()).ok()?;
-    if !header.recipients_pubkey.is_empty()
-        || !header.group_id.is_empty()
-        || !envelope.keywraps.is_empty()
-    {
-        return None;
-    }
-    if !validation::verify_envelope_signature(envelope) {
-        return None;
-    }
-    Some(HouseAnnouncementRecord {
-        text,
-        created_at: header.timestamp,
-        actor_member_pubkey: actor_device,
-        actor_device_pubkey: actor_device,
-    })
-}
-
 fn verify_house_announcement_envelope_inner(
     store: &Store,
     envelope: &Envelope,
@@ -291,18 +258,36 @@ fn verify_house_announcement_envelope_inner(
     if !validation::verify_envelope_signature(envelope) {
         return Err(Error::BadSignature);
     }
-    let Some(actor_member) = (match bound_member {
-        Some(member) => Some(member),
-        None => store.member_for_device_pubkey(&actor_device)?,
-    }) else {
-        return Err(Error::ActorNotEnrolled(format!(
-            "device={} is not enrolled",
-            hex(&actor_device)
-        )));
+    // Actor resolution, owned by the store: a caller-bound member
+    // (direct submit) and a held device binding (family dataset, or
+    // a binding the roster/paired-family data brought to this box —
+    // the evidence `roster_merge_device` writes) both go through
+    // the one actor gate, which checks roster membership on a
+    // neighborhood. When this box holds no such evidence for the
+    // signing device, the record is refused: the device is not
+    // enrolled here, and no actor is invented for it.
+    let actor_member = match bound_member {
+        Some(member) => {
+            store
+                .check_actor(&member, &actor_device, now)
+                .map_err(|e| Error::ActorNotEnrolled(crate::store::actor_gate_message(e)))?;
+            member
+        }
+        None => match store.actor_member_for_device(&actor_device, now) {
+            Ok(Some(member)) => member,
+            Ok(None) => {
+                return Err(Error::ActorNotEnrolled(format!(
+                    "device={} is not enrolled",
+                    hex(&actor_device)
+                )));
+            }
+            Err(e) => {
+                return Err(Error::ActorNotEnrolled(crate::store::actor_gate_message(e)));
+            }
+        },
     };
-    store
-        .check_actor(&actor_member, &actor_device, now)
-        .map_err(|e| Error::ActorNotEnrolled(crate::store::actor_gate_message(e)))?;
+    // The posting rule is asked on every arrival path, passed-on
+    // records included: there is no arrival that skips it.
     if let Err(refusal) = store.may_post_announcement(&actor_member)? {
         return Err(Error::NotAuthorized(format!(
             "member={}: {}",
@@ -407,6 +392,248 @@ mod tests {
         let store = Store::open_in_memory().unwrap();
         store.init_schema().unwrap();
         store
+    }
+
+    /// A hood store whose roster names `members` under one active
+    /// family. No users or devices rows are seeded here: a roster
+    /// member's device exists only in their home family.
+    fn hood_store(members: &[[u8; PUBKEY_SIZE]]) -> Store {
+        let mut hood = test_store();
+        hood.set_dataset_kind(DatasetKind::Neighborhood);
+        let founder = [0xF0u8; PUBKEY_SIZE];
+        let neighborhood_founder = [0x1Fu8; PUBKEY_SIZE];
+        hood.neighborhood_member_admit(&founder, "Fam", &neighborhood_founder, 100, b"sig")
+            .unwrap();
+        assert!(hood.neighborhood_member_accept(&founder, 100, b"sig").unwrap());
+        let mut roster = vec![founder];
+        roster.extend_from_slice(members);
+        hood.neighborhood_family_roster_set(
+            &crate::neighborhood::tables::NeighborhoodFamilyRoster {
+                household_founder_pubkey: founder,
+                member_pubkeys: roster,
+                updated_at: 100,
+                signature: Vec::new(),
+            },
+        )
+        .unwrap();
+        hood
+    }
+
+    #[test]
+    fn passed_on_announcement_for_roster_member_with_home_only_device_is_accepted_and_stored() {
+        // The member and her device exist only in her home family.
+        let home = test_store();
+        let alice = make_parent(&home, "Alice");
+        let alice_pk = alice.member_public_key().unwrap();
+        let device_pk = alice.device_public_key("phone").unwrap();
+        // The receiving box's hood dataset holds the roster — Alice
+        // founds its family, so she may post — plus the
+        // roster-replicated device binding for her (the evidence a
+        // roster leg brings to this box). Without that binding the
+        // same record is refused — see the unknown-device
+        // regression test below.
+        let hood = hood_store_for_family(&alice_pk, &[]);
+        merge_home_device(&hood, &home, &alice_pk);
+        let env = build_house_announcement_envelope(&alice, "phone", "BBQ Sunday", 1_700_000_100)
+            .unwrap();
+        // The shared pass-on gate accepts it, resolving the signing
+        // device to Alice's member key through the held binding.
+        AnnouncementKind
+            .check_record(&hood, &env, 1_700_000_200)
+            .unwrap();
+        let record = verify_house_announcement_envelope(&hood, &env, 1_700_000_200).unwrap();
+        assert_eq!(record.text, "BBQ Sunday");
+        assert_eq!(record.actor_member_pubkey, alice_pk);
+        assert_eq!(record.actor_device_pubkey, device_pk);
+        // And it is stored and projected for readers, under the
+        // member key (never the device key).
+        hood.gossip_store_save_envelope(&env, 1_700_000_300).unwrap();
+        let rows = hood
+            .house_announcements_list(ANNOUNCEMENTS_LIST_CAP)
+            .unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].text, "BBQ Sunday");
+        assert_eq!(rows[0].actor_member_pubkey, alice_pk.to_vec());
+        assert_eq!(rows[0].actor_device_pubkey, device_pk.to_vec());
+    }
+
+    #[test]
+    fn passed_on_announcement_from_member_not_in_neighborhood_is_refused() {
+        let home = test_store();
+        let alice = make_parent(&home, "Alice");
+        let alice_pk = alice.member_public_key().unwrap();
+        let stranger_home = test_store();
+        let mallory = make_parent(&stranger_home, "Mallory");
+        let mallory_pk = mallory.member_public_key().unwrap();
+        // The hood roster names Alice only. The box holds a device
+        // binding for Mallory (roster-merged paired-family data),
+        // so her member is resolvable — and she is not in the
+        // neighborhood, so the record is refused as not enrolled.
+        let hood = hood_store(&[alice_pk]);
+        let entry = stranger_home
+            .device_list(&mallory_pk)
+            .unwrap()
+            .into_iter()
+            .next()
+            .unwrap();
+        hood.roster_merge_device(&entry, 1_700_000_200).unwrap();
+        let env =
+            build_house_announcement_envelope(&mallory, "phone", "Stranger", 1_700_000_100)
+                .unwrap();
+        match AnnouncementKind.check_record(&hood, &env, 1_700_000_200) {
+            Err(Rejection::Record(reason)) => {
+                assert!(reason.contains("is not registered"), "{reason}");
+            }
+            other => panic!(
+                "passed-on announcement from a non-member must be refused, got {other:?}"
+            ),
+        }
+        assert!(matches!(
+            verify_house_announcement_envelope(&hood, &env, 1_700_000_200),
+            Err(Error::ActorNotEnrolled(_))
+        ));
+    }
+
+    /// Seed the roster-replicated device binding this hood box
+    /// holds for `member_pk` (the evidence `roster_merge_device`
+    /// writes when a roster leg has run) from their home store.
+    fn merge_home_device(hood: &Store, home: &Store, member_pk: &[u8; PUBKEY_SIZE]) {
+        let entry = home
+            .device_list(member_pk)
+            .unwrap()
+            .into_iter()
+            .next()
+            .unwrap();
+        hood.roster_merge_device(&entry, 1_700_000_200).unwrap();
+    }
+
+    /// A hood store whose active family is founded by
+    /// `household_founder` and whose roster names `members`.
+    fn hood_store_for_family(
+        household_founder: &[u8; PUBKEY_SIZE],
+        members: &[[u8; PUBKEY_SIZE]],
+    ) -> Store {
+        let mut hood = test_store();
+        hood.set_dataset_kind(DatasetKind::Neighborhood);
+        let neighborhood_founder = [0x1Fu8; PUBKEY_SIZE];
+        hood.neighborhood_member_admit(
+            household_founder,
+            "Fam",
+            &neighborhood_founder,
+            100,
+            b"sig",
+        )
+        .unwrap();
+        assert!(hood.neighborhood_member_accept(household_founder, 100, b"sig").unwrap());
+        let mut roster = vec![*household_founder];
+        roster.extend_from_slice(members);
+        hood.neighborhood_family_roster_set(
+            &crate::neighborhood::tables::NeighborhoodFamilyRoster {
+                household_founder_pubkey: *household_founder,
+                member_pubkeys: roster,
+                updated_at: 100,
+                signature: Vec::new(),
+            },
+        )
+        .unwrap();
+        hood
+    }
+
+    #[test]
+    fn passed_on_announcement_from_unknown_device_on_active_hood_is_refused() {
+        let home = test_store();
+        let alice = make_parent(&home, "Alice");
+        let alice_pk = alice.member_public_key().unwrap();
+        // A signer whose device and member are nowhere on this hood:
+        // no binding held, not on the roster.
+        let stranger_home = test_store();
+        let mallory = make_parent(&stranger_home, "Mallory");
+        let hood = hood_store(&[alice_pk]);
+        let env =
+            build_house_announcement_envelope(&mallory, "phone", "Stranger", 1_700_000_100)
+                .unwrap();
+        match AnnouncementKind.check_record(&hood, &env, 1_700_000_200) {
+            Err(Rejection::Record(reason)) => {
+                assert!(reason.contains("is not enrolled"), "{reason}");
+            }
+            other => panic!(
+                "unknown-device announcement on an active hood must be refused, got {other:?}"
+            ),
+        }
+        assert!(matches!(
+            verify_house_announcement_envelope(&hood, &env, 1_700_000_200),
+            Err(Error::ActorNotEnrolled(_))
+        ));
+    }
+
+    #[test]
+    fn passed_on_announcement_from_non_parent_is_refused() {
+        let home = test_store();
+        let alice = make_parent(&home, "Alice");
+        let alice_pk = alice.member_public_key().unwrap();
+        // Alice is on the roster as an ordinary member (the hood
+        // family founder is someone else) and her device binding is
+        // held, so the actor resolves to her member key — and the
+        // parent/founder posting rule must still refuse her.
+        let hood = hood_store(&[alice_pk]);
+        merge_home_device(&hood, &home, &alice_pk);
+        let env =
+            build_house_announcement_envelope(&alice, "phone", "Not a parent", 1_700_000_100)
+                .unwrap();
+        match AnnouncementKind.check_record(&hood, &env, 1_700_000_200) {
+            Err(Rejection::Record(reason)) => {
+                assert!(reason.contains("founder"), "{reason}");
+            }
+            other => panic!("non-parent passed-on announcement must be refused, got {other:?}"),
+        }
+        assert!(matches!(
+            verify_house_announcement_envelope(&hood, &env, 1_700_000_200),
+            Err(Error::NotAuthorized(_))
+        ));
+    }
+
+    #[test]
+    fn passed_on_announcement_after_roster_removal_is_refused() {
+        let home = test_store();
+        let alice = make_parent(&home, "Alice");
+        let alice_pk = alice.member_public_key().unwrap();
+        // Alice founds the hood family, so she may post while her
+        // household is on the roster with a held device binding.
+        let hood = hood_store_for_family(&alice_pk, &[]);
+        merge_home_device(&hood, &home, &alice_pk);
+        let env =
+            build_house_announcement_envelope(&alice, "phone", "BBQ Sunday", 1_700_000_100)
+                .unwrap();
+        let record = verify_house_announcement_envelope(&hood, &env, 1_700_000_200).unwrap();
+        assert_eq!(record.actor_member_pubkey, alice_pk);
+        AnnouncementKind.check_record(&hood, &env, 1_700_000_200).unwrap();
+        // Her household is removed from the neighborhood: the
+        // tombstone drops its roster, and the same record is refused.
+        let tomb = crate::neighborhood::tables::NeighborhoodMember {
+            household_founder_pubkey: alice_pk,
+            household_name: "Fam".to_string(),
+            neighborhood_founder_pubkey: [0x1Fu8; PUBKEY_SIZE],
+            status: "removed".to_string(),
+            admitted_at: 100,
+            admit_signature: b"sig".to_vec(),
+            accepted_at: Some(100),
+            accept_signature: b"sig".to_vec(),
+            removed_at: Some(200),
+            removed_signature: Vec::new(),
+        };
+        hood.neighborhood_household_remove_safe(&tomb).unwrap();
+        match AnnouncementKind.check_record(&hood, &env, 1_700_000_200) {
+            Err(Rejection::Record(reason)) => {
+                assert!(reason.contains("is not registered"), "{reason}");
+            }
+            other => panic!(
+                "announcement from a roster-removed author must be refused, got {other:?}"
+            ),
+        }
+        assert!(matches!(
+            verify_house_announcement_envelope(&hood, &env, 1_700_000_200),
+            Err(Error::ActorNotEnrolled(_))
+        ));
     }
 
     #[test]

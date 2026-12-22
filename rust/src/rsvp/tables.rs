@@ -91,9 +91,21 @@ impl Store {
                     continue;
                 }
             };
-            let Some(actor_member) = self.member_for_device_pubkey(&actor_device)? else {
-                eprintln!("rsvp: projection skipped envelope {id}: unknown device");
-                continue;
+            // Same actor resolution as the ingest gate (owned by
+            // the store): only a held device binding names the
+            // member. No binding held: the envelope is skipped, as
+            // before — no actor is invented for it.
+            let now = crate::store::now_epoch();
+            let actor_member = match self.actor_member_for_device(&actor_device, now) {
+                Ok(Some(member)) => member,
+                Ok(None) => {
+                    eprintln!("rsvp: projection skipped envelope {id}: unknown device");
+                    continue;
+                }
+                Err(e) => {
+                    eprintln!("rsvp: projection skipped envelope {id}: {e}");
+                    continue;
+                }
             };
             let record = crate::rsvp::EventRsvpRecord {
                 event_id,
