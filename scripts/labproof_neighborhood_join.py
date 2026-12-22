@@ -54,11 +54,15 @@ def found(base, who, name):
     check(f"{name} founded", s == 200, f"{s} {v}")
     return v.get("neighborhood_dataset")
 
-def invite_b(name, dataset, label):
+def admit_b(dataset):
     sig = h.neighborhood_sig(b"TWNBHADMIT\0", FA, FA.member_pk, FB.member_pk, "Household B", h.now())
     s, v = h.jhttp("POST", A, f"/d/{dataset}/neighborhood/admit", {
         "neighborhood_founder_pubkey": FA.member_pk.hex(), "household_founder_pubkey": FB.member_pk.hex(),
         "household_name": "Household B", "admitted_at": h.now(), "admit_signature": sig})
+    return s, v
+
+def invite_b(name, dataset, label, admitted=True):
+    s, v = admit_b(dataset) if admitted else (200, None)
     invite, _ = f.make_invite(label, h.now() + 3600)
     invite.update(neighborhood_name=name, neighborhood_dataset=dataset, founding_box_url=A, target_box_url=B)
     s2, v2 = h.req(FA, "POST", A, "/neighborhood/invite", invite)
@@ -84,6 +88,28 @@ def join(name, dataset, label):
     check(f"{name}: B's own box shows {name} with both families",
           s == 200 and (v.get("clan_config") or {}).get("neighborhood_name") == name and v.get("count") == 2, f"{s} {v}")
     return local
+
+def sent_status(invite_id):
+    _, v = h.req(FA, "GET", A, "/frontdoor/inbox")
+    return next(i["status"] for i in v["outgoing"] if i["invite_id"] == invite_id)
+
+def accept_first():
+    """B answers before A's founder has approved B; nobody asks B again."""
+    dataset = found(A, FA, "Oak")
+    invite = invite_b("Oak", dataset, "join-oak", admitted=False)
+    s, v = accept(invite)
+    check("Oak: accepting first waits for the founder", s == 200 and v.get("status") == "awaiting_founder", f"{s} {v}")
+    local = v.get("neighborhood_dataset")
+    check("Oak: A's sent invite says so", sent_status(invite) == "awaiting_founder")
+    check("Oak: B may not sync it yet", node_status(f"/d/{dataset}") == 401)
+    s, v = admit_b(dataset)
+    check("Oak: the founder's approval completes it", s == 200 and v.get("status") == "active", f"{s} {v}")
+    check("Oak: A's sent invite is accepted", sent_status(invite) == "accepted")
+    count = lambda: h.req(FB, "GET", B, f"/d/{local}/neighborhood/clan")[1].get("count")
+    check("Oak: it reaches B's box by itself, with both families", until(lambda: count() == 2, 60))
+    _, v = h.req(FB, "GET", B, "/frontdoor/inbox")
+    mine = next(i["status"] for i in v["incoming"] if i["invite_id"] == invite)
+    check("Oak: B's invite is accepted", mine == "accepted", mine)
 
 def node_status(dataset):
     ask = lambda: h.node_req(f"{ROOT}/b/state/keys/node_private.key", "GET", A, f"{dataset}/sync/fingerprint")[0]
@@ -115,6 +141,8 @@ def run():
     check("B may sync Maple", node_status(f"/d/{maple}") == 200)
     check("B may not sync Cedar or A's home", (node_status(f"/d/{cedar}"), node_status("")) == (401, 401))
     b_cedar = join("Cedar", cedar, "join-cedar")
+
+    accept_first()
 
     s, _ = h.create_event(A, f"/d/{maple}", FA, "from A", "join-a")
     s2, _ = h.create_event(B, f"/d/{b_maple}", FB, "from B", "join-b")
