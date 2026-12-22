@@ -261,15 +261,14 @@ def main():
            f"roles row={row}")
 
     # Neighborhood remote pairing: organizer must be an approver.
-    def hood_sig(domain, signer, name, ts):
-        digest = hashlib.sha256(domain + NF.member_pk + HF.member_pk + struct.pack("<Q", ts)
-                                + hashlib.sha256(name.encode()).digest()).digest()
+    def hood_sig(domain, signer, ts):
+        digest = hashlib.sha256(domain + NF.member_pk + HF.member_pk + struct.pack("<Q", ts)).digest()
         return signer.member.sign(digest).signature.hex()
     def admit(organizer, remote=True):
         ts = h.now()
         body = {"neighborhood_founder_pubkey": NF.member_pk.hex(), "household_founder_pubkey": HF.member_pk.hex(),
                 "household_name": "Remote House", "admitted_at": ts,
-                "admit_signature": hood_sig(b"TWNBHADMIT\0", NF, "Remote House", ts), "remote": remote}
+                "admit_signature": hood_sig(b"TWNBHADMIT\0", NF, ts), "remote": remote}
         if organizer:
             body["organizer_pubkey"] = organizer.member_pk.hex()
         return h.jhttp("POST", A, "/d/rem2hood/neighborhood/admit", body)
@@ -277,7 +276,7 @@ def main():
         ts = h.now()
         body = {"neighborhood_founder_pubkey": NF.member_pk.hex(), "household_founder_pubkey": HF.member_pk.hex(),
                 "household_name": "Remote House", "accepted_at": ts,
-                "accept_signature": hood_sig(b"TWNBHACCEPT\0", HF, "Remote House", ts), "remote": remote}
+                "accept_signature": hood_sig(b"TWNBHACCEPT\0", HF, ts), "remote": remote}
         return h.jhttp("POST", A, "/d/rem2hood/neighborhood/accept", body)
     s, v = admit(THIRD)
     report("remote neighborhood admit refused when organizer is not an approver", s == 403, f"admit -> {s} {v}")

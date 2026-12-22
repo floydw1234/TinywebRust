@@ -68,8 +68,8 @@ def sha(b): return hashlib.sha256(b).digest()
 
 def clan_sigs(name, household_name, at):
     found = FA.member.sign(sha(b"TWCLANFOUND\0" + FA.member_pk + sha(HOUSEHOLD_ID.encode()) + sha(name.encode()) + le64(at))).signature.hex()
-    admit = FA.member.sign(sha(b"TWNBHADMIT\0" + FA.member_pk + FA.member_pk + le64(at) + sha(household_name.encode()))).signature.hex()
-    accept = FA.member.sign(sha(b"TWNBHACCEPT\0" + FA.member_pk + FA.member_pk + le64(at) + sha(household_name.encode()))).signature.hex()
+    admit = FA.member.sign(sha(b"TWNBHADMIT\0" + FA.member_pk + FA.member_pk + le64(at))).signature.hex()
+    accept = FA.member.sign(sha(b"TWNBHACCEPT\0" + FA.member_pk + FA.member_pk + le64(at))).signature.hex()
     return found, admit, accept
 
 def roster_body(founder_ident, members, at):
@@ -107,7 +107,7 @@ def make_invite(label, expires):
     }, word_key
 
 def admit_b(at):
-    sig = h.neighborhood_sig(b"TWNBHADMIT\0", FA, FA.member_pk, FB.member_pk, "Household B", at)
+    sig = h.neighborhood_sig(b"TWNBHADMIT\0", FA, FA.member_pk, FB.member_pk, at)
     return h.jhttp("POST", A, "/d/hood/neighborhood/admit",
                    {"neighborhood_founder_pubkey": HOUSEHOLD_ID,
                     "household_founder_pubkey": FB.member_pk.hex(),
@@ -211,7 +211,7 @@ def main():
     s, v = h.req(FA, "POST", A, "/neighborhood/invite", inv2)
     report("re-invite: delivered box-to-box", s == 200 and v.get("delivered") is True, f"-> {s}")
     aat = h.now()
-    asig = FB.member.sign(sha(b"TWNBHACCEPT\0" + FA.member_pk + FB.member_pk + le64(aat) + sha(b"Household B"))).signature.hex()
+    asig = FB.member.sign(sha(b"TWNBHACCEPT\0" + FA.member_pk + FB.member_pk + le64(aat))).signature.hex()
     s, v = h.req(FB, "POST", B, "/frontdoor/inbox/accept",
                  {"invite_id": inv2["invite_id"], "accepted_at": aat, "accept_signature": asig,
                   "family_roster": roster_body(FB, [FB.member_pk], aat)})
@@ -276,7 +276,7 @@ def main():
     s, v = h.req(FA, "POST", A, "/neighborhood/invite", inv3)
     report("rejoin: third invite delivered", s == 200 and v.get("delivered") is True, f"-> {s}")
     aat = h.now()
-    asig = FB.member.sign(sha(b"TWNBHACCEPT\0" + FA.member_pk + FB.member_pk + le64(aat) + sha(b"Household B"))).signature.hex()
+    asig = FB.member.sign(sha(b"TWNBHACCEPT\0" + FA.member_pk + FB.member_pk + le64(aat))).signature.hex()
     s, v = h.req(FB, "POST", B, "/frontdoor/inbox/accept",
                  {"invite_id": inv3["invite_id"], "accepted_at": aat, "accept_signature": asig,
                   "family_roster": roster_body(FB, [FB.member_pk], aat)})

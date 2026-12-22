@@ -913,10 +913,8 @@ pub(crate) fn handle_frontdoor_accept(
     if crate::identity::verify_neighborhood_accept(
         &invite.neighborhood_founder_pubkey,
         &requester,
-        &invite.invited_household_name,
         accepted_at,
-        &accept_signature,
-    )
+        &accept_signature)
     .is_err()
     {
         founding_reject("accept signature rejected");

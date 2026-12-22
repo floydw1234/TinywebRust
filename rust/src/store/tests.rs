@@ -3658,13 +3658,13 @@ impl Join {
     }
     fn admit(&self, store: &Store, name: &str, at: u64) {
         use ed25519_dalek::Signer as _;
-        let digest = crate::identity::neighborhood_admit_digest(&self.nf(), &self.hf(), name, at);
+        let digest = crate::identity::neighborhood_admit_digest(&self.nf(), &self.hf(), at);
         let signature = self.neighborhood.sign(&digest).to_bytes();
         store.neighborhood_member_admit(&self.hf(), name, &self.nf(), at, &signature).unwrap();
     }
     fn accept(&self, store: &Store, name: &str, at: u64) {
         use ed25519_dalek::Signer as _;
-        let digest = crate::identity::neighborhood_accept_digest(&self.nf(), &self.hf(), name, at);
+        let digest = crate::identity::neighborhood_accept_digest(&self.nf(), &self.hf(), at);
         self.accept_signed(store, name, at, &self.household.sign(&digest).to_bytes());
     }
     fn accept_signed(&self, store: &Store, name: &str, at: u64, signature: &[u8]) {
@@ -3719,16 +3719,19 @@ fn a_join_waits_for_approvals_that_verify_and_agree() {
     join.accept_signed(&store, "Family", 103, &[7; 64]);
     assert_eq!(join.progress(&store), JoinProgress::Waiting(MissingApproval::Acceptance));
 
-    // The family goes by another name than the one admitted.
     join.accept(&store, "Renamed", 104);
-    assert_eq!(join.progress(&store), JoinProgress::Waiting(MissingApproval::Admission));
-    assert_eq!(store.neighborhood_member_get(&join.hf()).unwrap().unwrap().status, "pending");
     // An older acceptance does not replace a newer one.
     join.accept(&store, "Family", 101);
-    assert_eq!(join.progress(&store), JoinProgress::Waiting(MissingApproval::Admission));
-
-    join.admit(&store, "Renamed", 105);
+    // The family is called what it called itself, not what the founder did.
     assert_eq!(join.progress(&store), JoinProgress::Completed);
+    let row = store.neighborhood_member_get(&join.hf()).unwrap().unwrap();
+    assert_eq!((row.household_name.as_str(), row.accepted_at), ("Renamed", Some(104)));
+
+    // Another box may not rename them.
+    let mut renamed = row.clone();
+    renamed.household_name = "Something Rude".to_string();
+    store.neighborhood_member_merge(&renamed).unwrap();
+    assert_eq!(store.neighborhood_member_get(&join.hf()).unwrap(), Some(row));
 }
 
 #[test]

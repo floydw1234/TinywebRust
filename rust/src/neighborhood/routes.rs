@@ -184,7 +184,7 @@ pub(crate) fn handle_neighborhood_admit(state: &ApiState, request: &Request) -> 
     ) {
         return r;
     }
-    if let Err(e) = crate::identity::verify_neighborhood_admit(&neighborhood_founder, &household_founder, &household_name, admitted_at, &admit_signature) {
+    if let Err(e) = crate::identity::verify_neighborhood_admit(&neighborhood_founder, &household_founder, admitted_at, &admit_signature) {
         neighborhood_reject(&format!("admit signature rejected: {e}"));
         return Response::json_error(401, "Invalid admit signature");
     }
@@ -427,7 +427,7 @@ pub(crate) fn handle_neighborhood_accept(state: &ApiState, request: &Request) ->
             return r;
         }
     }
-    if let Err(e) = crate::identity::verify_neighborhood_accept(&neighborhood_founder, &household_founder, &household_name, accepted_at, &accept_signature) {
+    if let Err(e) = crate::identity::verify_neighborhood_accept(&neighborhood_founder, &household_founder, accepted_at, &accept_signature) {
         neighborhood_reject(&format!("accept signature rejected: {e}"));
         return Response::json_error(401, "Invalid accept signature");
     }
@@ -462,17 +462,11 @@ pub(crate) fn handle_neighborhood_accept(state: &ApiState, request: &Request) ->
         .zip(store.clan_config_get())
         .and_then(|(id, clan)| invite_for_acceptance(state, &clan, &household_founder, id));
     match &row {
-        Some(row) if row.status == "pending" => {
-            if row.household_name != household_name && invite.is_none() {
-                neighborhood_reject("accept does not match the pending admission");
-                return Response::json_error(400, "Accept does not match the pending admission");
-            }
-        }
+        Some(row) if row.status == "pending" => {}
         // Accepted already, but the family's box never heard back and
         // asks again with a newer signature: pair it all the same.
         Some(row) if row.status == "active" => {
             let again = joining_box.is_some()
-                && row.household_name == household_name
                 && row.accepted_at.is_some_and(|before| accepted_at > before);
             if !again {
                 neighborhood_reject("accept by a household that is already a member");
@@ -665,11 +659,11 @@ pub(crate) fn handle_neighborhood_found(state: &ApiState, request: &Request) -> 
         founding_reject("founding signature rejected");
         return Response::json_error(401, "Invalid founding signature");
     }
-    if crate::identity::verify_neighborhood_admit(&requester, &requester, &founding_household_name, founded_at, &admit_signature).is_err() {
+    if crate::identity::verify_neighborhood_admit(&requester, &requester, founded_at, &admit_signature).is_err() {
         founding_reject("found admit signature rejected");
         return Response::json_error(401, "Invalid admit signature");
     }
-    if crate::identity::verify_neighborhood_accept(&requester, &requester, &founding_household_name, founded_at, &accept_signature).is_err() {
+    if crate::identity::verify_neighborhood_accept(&requester, &requester, founded_at, &accept_signature).is_err() {
         founding_reject("found accept signature rejected");
         return Response::json_error(401, "Invalid accept signature");
     }

@@ -53,8 +53,8 @@ def sha(b): return hashlib.sha256(b).digest()
 
 def clan_sigs(name, household_name, at):
     found = FA.member.sign(sha(b"TWCLANFOUND\0" + FA.member_pk + sha(HOUSEHOLD_ID.encode()) + sha(name.encode()) + le64(at))).signature.hex()
-    admit = FA.member.sign(sha(b"TWNBHADMIT\0" + FA.member_pk + FA.member_pk + le64(at) + sha(household_name.encode()))).signature.hex()
-    accept = FA.member.sign(sha(b"TWNBHACCEPT\0" + FA.member_pk + FA.member_pk + le64(at) + sha(household_name.encode()))).signature.hex()
+    admit = FA.member.sign(sha(b"TWNBHADMIT\0" + FA.member_pk + FA.member_pk + le64(at))).signature.hex()
+    accept = FA.member.sign(sha(b"TWNBHACCEPT\0" + FA.member_pk + FA.member_pk + le64(at))).signature.hex()
     return found, admit, accept
 
 def roster_body(founder_ident, members, at):
@@ -140,7 +140,7 @@ def main_mode():
 
     # Admit + accept family B directly on A (signed, no TWREQUEST envelope).
     at = h.now()
-    sig = h.neighborhood_sig(b"TWNBHADMIT\0", FA, FA.member_pk, FB.member_pk, "Household B", at)
+    sig = h.neighborhood_sig(b"TWNBHADMIT\0", FA, FA.member_pk, FB.member_pk, at)
     s, v = h.jhttp("POST", A, "/d/hood/neighborhood/admit",
                    {"neighborhood_founder_pubkey": HOUSEHOLD_ID,
                     "household_founder_pubkey": FB.member_pk.hex(),
@@ -148,7 +148,7 @@ def main_mode():
     report("admit: family B admitted (pending) on A", s == 200 and v.get("status") == "pending", f"-> {s} {v}")
 
     at = h.now()
-    sig = h.neighborhood_sig(b"TWNBHACCEPT\0", FB, FA.member_pk, FB.member_pk, "Household B", at)
+    sig = h.neighborhood_sig(b"TWNBHACCEPT\0", FB, FA.member_pk, FB.member_pk, at)
     s, v = h.jhttp("POST", A, "/d/hood/neighborhood/accept",
                    {"neighborhood_founder_pubkey": HOUSEHOLD_ID,
                     "household_founder_pubkey": FB.member_pk.hex(),

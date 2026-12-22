@@ -143,9 +143,8 @@ def setup_founder(base, prefix, ident, name):
             "recovery_pubkey": bytes(RECOVERY.verify_key).hex()}
     return jhttp("POST", base, f"{prefix}/setup/founder", body)
 
-def neighborhood_sig(domain, signer, nf_pk, hf_pk, name, ts):
-    digest = hashlib.sha256(domain + nf_pk + hf_pk + struct.pack("<Q", ts)
-                            + hashlib.sha256(name.encode()).digest()).digest()
+def neighborhood_sig(domain, signer, nf_pk, hf_pk, ts):
+    digest = hashlib.sha256(domain + nf_pk + hf_pk + struct.pack("<Q", ts)).digest()
     return signer.member.sign(digest).signature.hex()
 
 def enroll(base, prefix, target, name, approver, role="user", kind="resident", version=3):
@@ -264,14 +263,14 @@ def phase_setup():
         report("P2 pair: A approves B", s2 == 200, f"approve->{s2} {v2}")
     # Join: admit + accept on B.
     name, ts = "Household A", now()
-    admit_sig = neighborhood_sig(b"TWNBHADMIT\0", NF, NF.member_pk, HF.member_pk, name, ts)
+    admit_sig = neighborhood_sig(b"TWNBHADMIT\0", NF, NF.member_pk, HF.member_pk, ts)
     s, admit = jhttp("POST", B_BASE, "/d/hood/neighborhood/admit",
                      {"neighborhood_founder_pubkey": NF.member_pk.hex(),
                       "household_founder_pubkey": HF.member_pk.hex(), "household_name": name,
                       "admitted_at": ts, "admit_signature": admit_sig})
     report("P2-1 admit on B", s == 200 and admit.get("status") == "pending", f"{s} {admit}")
     ts2 = now()
-    accept_sig = neighborhood_sig(b"TWNBHACCEPT\0", HF, NF.member_pk, HF.member_pk, name, ts2)
+    accept_sig = neighborhood_sig(b"TWNBHACCEPT\0", HF, NF.member_pk, HF.member_pk, ts2)
     s, accept = jhttp("POST", B_BASE, "/d/hood/neighborhood/accept",
                       {"neighborhood_founder_pubkey": NF.member_pk.hex(),
                        "household_founder_pubkey": HF.member_pk.hex(), "household_name": name,

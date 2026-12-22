@@ -45,7 +45,7 @@ def found(base, who, name):
     at = h.now()
     hid = who.member_pk.hex()
     sign = lambda d: who.member.sign(f.sha(d)).signature.hex()
-    pair = who.member_pk + who.member_pk + f.le64(at) + f.sha(b"Home")
+    pair = who.member_pk + who.member_pk + f.le64(at)
     s, v = h.req(who, "POST", base, "/neighborhoods/create", {
         "neighborhood_name": name, "household_id": hid, "founding_household_name": "Home", "founded_at": at,
         "signature": sign(b"TWCLANFOUND\0" + who.member_pk + f.sha(hid.encode()) + f.sha(name.encode()) + f.le64(at)),
@@ -55,7 +55,7 @@ def found(base, who, name):
     return v.get("neighborhood_dataset")
 
 def admit_b(dataset):
-    sig = h.neighborhood_sig(b"TWNBHADMIT\0", FA, FA.member_pk, FB.member_pk, "Household B", h.now())
+    sig = h.neighborhood_sig(b"TWNBHADMIT\0", FA, FA.member_pk, FB.member_pk, h.now())
     s, v = h.jhttp("POST", A, f"/d/{dataset}/neighborhood/admit", {
         "neighborhood_founder_pubkey": FA.member_pk.hex(), "household_founder_pubkey": FB.member_pk.hex(),
         "household_name": "Household B", "admitted_at": h.now(), "admit_signature": sig})
@@ -71,7 +71,7 @@ def invite_b(name, dataset, label, admitted=True):
 
 def accept(invite_id):
     at = h.now()
-    sig = h.neighborhood_sig(b"TWNBHACCEPT\0", FB, FA.member_pk, FB.member_pk, "Household B", at)
+    sig = h.neighborhood_sig(b"TWNBHACCEPT\0", FB, FA.member_pk, FB.member_pk, at)
     return h.req(FB, "POST", B, "/frontdoor/inbox/accept", {
         "invite_id": invite_id, "accepted_at": at, "accept_signature": sig,
         "family_roster": f.roster_body(FB, [FB.member_pk], at)})
