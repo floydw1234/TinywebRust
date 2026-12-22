@@ -1015,7 +1015,9 @@ pub(crate) fn handle_frontdoor_accept(
         json!({
             "status": status,
             "invite_id": invite_id,
-            "member": member,
+            // A family that waits has no member row yet, and apps read
+            // this as a whole one.
+            "member": if waiting { serde_json::Value::Null } else { member },
             "neighborhood_dataset": joined.name,
             "synced": !waiting && wait_for_neighborhood(router, &hood),
         })

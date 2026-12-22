@@ -99,6 +99,7 @@ def accept_first():
     invite = invite_b("Oak", dataset, "join-oak", admitted=False)
     s, v = accept(invite)
     check("Oak: accepting first waits for the founder", s == 200 and v.get("status") == "awaiting_founder", f"{s} {v}")
+    check("Oak: no half-filled member row, which the iPhone app cannot read", v.get("member") is None, f"{v}")
     local = v.get("neighborhood_dataset")
     check("Oak: A's sent invite says so", sent_status(invite) == "awaiting_founder")
     check("Oak: B may not sync it yet", node_status(f"/d/{dataset}") == 401)
