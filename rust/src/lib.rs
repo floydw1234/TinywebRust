@@ -1399,6 +1399,7 @@ fn start_dataset_sync_loop(
                 &prefix,
                 true,
             );
+            crate::neighborhood::routes::resume_joins(&state);
         }
     });
 }

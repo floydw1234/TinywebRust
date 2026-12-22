@@ -240,6 +240,36 @@ fn finish_join(
     Ok(progress)
 }
 
+/// Carry on with every join this box has something left to do for: an
+/// approval that arrived by sync, a completion cut short, or an invite an
+/// earlier build never settled. Run when a neighborhood starts being
+/// served and after each sync; does nothing when there is nothing to do.
+pub(crate) fn resume_joins(state: &ApiState) {
+    if !state.is_neighborhood {
+        return;
+    }
+    let store = crate::store::lock_store(&state.store);
+    let acceptances = store.neighborhood_acceptances_list().unwrap_or_else(|e| {
+        neighborhood_reject(&format!("resuming joins: {e}"));
+        Vec::new()
+    });
+    for acceptance in acceptances {
+        if let Err(e) = finish_join(state, &store, &acceptance.household_founder_pubkey) {
+            neighborhood_reject(&format!("resuming a join: {e}"));
+        }
+    }
+    let settled = store.neighborhood_members_list().and_then(|members| {
+        members
+            .iter()
+            .filter(|m| m.status == "active")
+            .filter_map(|m| Some((m.household_founder_pubkey, m.accepted_at?)))
+            .try_for_each(|(family, at)| mark_invites_joined(state, &store, &family, None, at))
+    });
+    if let Err(e) = settled {
+        neighborhood_reject(&format!("settling sent invites: {e}"));
+    }
+}
+
 /// Show the neighborhood's founder that the family they invited joined.
 /// The invites are in the founder's own dataset, when it is on this box.
 fn mark_invites_joined(

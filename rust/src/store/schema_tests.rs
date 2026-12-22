@@ -269,3 +269,43 @@ fn pending_admission_written_by_the_previous_build_completes_after_reopen() {
     drop(store);
     let _ = std::fs::remove_file(&path);
 }
+
+/// The invites that got stuck on December 22, 2026: the build of that day
+/// saved an incoming invite with no name, because the family had none, or
+/// with a name the family has since changed. Both read as this family's
+/// now, so both can be accepted.
+#[test]
+fn invites_stranded_by_the_previous_build_name_the_family_after_reopen() {
+    let path = std::env::temp_dir().join(format!(
+        "tinyweb_hood_invite_v3_{}_{}.db",
+        std::process::id(),
+        now_epoch()
+    ));
+    let _ = std::fs::remove_file(&path);
+    let founder = [0x32u8; PUBKEY_SIZE];
+    {
+        let store = Store::open(&path).unwrap();
+        store.init_schema().unwrap();
+        for (id, name) in [("a1", ""), ("a2", "The Old Name")] {
+            store
+                .conn
+                .execute(
+                    "INSERT INTO frontdoor_invites (invite_id, direction, neighborhood_name, neighborhood_dataset, neighborhood_founder_pubkey, neighborhood_household_id, founding_box_url, invited_household_founder_pubkey, invited_household_name, transport, status, verifier_hash, expires_at) VALUES (?, 'incoming', 'Maple', 'hood', ?, 'h', 'https://founding', ?, ?, 'direct', 'delivered', ?, 4000000000)",
+                    rusqlite::params![id, &[0x31u8; 32][..], &founder[..], name, &[0u8; 32][..]],
+                )
+                .unwrap();
+        }
+        store.conn.execute_batch("DROP TABLE neighborhood_acceptances;").unwrap();
+        store.conn.pragma_update(None, "user_version", 3).unwrap();
+    }
+    let store = Store::open(&path).unwrap();
+    store.init_schema().unwrap();
+    store.household_set_name("The New Name", &founder, 1).unwrap();
+    for id in ["a1", "a2"] {
+        let invite = store.founding_invite_get(id).unwrap().unwrap();
+        assert_eq!(invite.invited_household_name, "The New Name");
+        assert!(invite.is_unresolved() && !invite.is_expired(now_epoch()));
+    }
+    drop(store);
+    let _ = std::fs::remove_file(&path);
+}

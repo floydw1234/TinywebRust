@@ -6449,6 +6449,76 @@ fn joining_settles_only_the_invites_sent_to_that_family() {
     assert_eq!(status(&another), "delivered");
 }
 
+/// What boxes hold when this build first starts on them, or after being
+/// stopped halfway.
+#[test]
+fn unfinished_joins_are_carried_on_at_start() {
+    use ed25519_dalek::Signer as _;
+    let now = now_epoch();
+    let start = |router: &DatasetRouter| router.start_dataset_sync(Arc::new(|_, _| {}));
+    let member_status = |router: &DatasetRouter, hb: &TestIdentity| {
+        let hood = hood_store_of(router);
+        let row = hood.lock().unwrap().neighborhood_member_get(&hb.member_pk).unwrap();
+        row.map(|r| r.status)
+    };
+
+    // The build before this one completed the join and left the invite
+    // `delivered`. Its statement, verbatim.
+    let (router, fa, hb, _mb) = founded_router(now);
+    let invite = sent_invite(&router, &fa, 1, Some(&hb), now + 100);
+    admit_family_b(&router, &fa, &hb, now);
+    let sig = hb
+        .member
+        .sign(&crate::identity::neighborhood_accept_digest(&fa.member_pk, &hb.member_pk, "Household B", now))
+        .to_bytes();
+    hood_store_of(&router).lock().unwrap().conn.execute(
+        "UPDATE neighborhood_members SET status='active', accepted_at=?, accept_signature=?, removed_at=NULL, removed_signature=X'' WHERE household_founder_pubkey=? AND status='pending'",
+        rusqlite::params![now as i64, &sig[..], &hb.member_pk[..]],
+    ).unwrap();
+    start(&router);
+    let sent = router.primary().store.lock().unwrap().founding_invite_get(&invite).unwrap().unwrap();
+    assert_eq!((sent.status.as_str(), sent.resolved_at), ("accepted", Some(now)));
+
+    // The founder's admission arrived by sync, so no request completed it.
+    let (router, fa, hb, _mb) = founded_router(now);
+    let invite = sent_invite(&router, &fa, 1, Some(&hb), now + 100);
+    assert_eq!(accept_invite(&router, &fa, &hb, now, Some(&invite), None).0, 200);
+    let admit = fa
+        .member
+        .sign(&crate::identity::neighborhood_admit_digest(&fa.member_pk, &hb.member_pk, "Household B", now))
+        .to_bytes();
+    hood_store_of(&router).lock().unwrap()
+        .neighborhood_member_admit(&hb.member_pk, "Household B", &fa.member_pk, now, &admit).unwrap();
+    assert_eq!(member_status(&router, &hb).as_deref(), Some("pending"));
+    start(&router);
+    assert_eq!(member_status(&router, &hb).as_deref(), Some("active"));
+
+    // Stopped after the family became a member, before its box was paired.
+    let (router, fa, hb) = founding_box_with_b_admitted(now);
+    let node = SigningKey::from_bytes(&[51u8; 32]);
+    let sig = hb
+        .member
+        .sign(&crate::identity::neighborhood_accept_digest(&fa.member_pk, &hb.member_pk, "Household B", now))
+        .to_bytes();
+    {
+        let hood = hood_store_of(&router);
+        let store = hood.lock().unwrap();
+        let mut acceptance = crate::neighborhood::tables::NeighborhoodAcceptance::new(
+            &hb.member_pk, "Household B", &fa.member_pk, now, &sig,
+        );
+        acceptance.details = json!({ "box": {
+            "node_pubkey": hex_encode(&node.verifying_key().to_bytes()),
+            "address": "family-b-box", "api_port": 8000, "gossip_port": 9000,
+        }}).to_string();
+        store.neighborhood_member_accept(&acceptance).unwrap();
+        store.neighborhood_member_try_complete(&hb.member_pk).unwrap();
+    }
+    assert!(!may_sync(&router, "hood", &node));
+    start(&router);
+    assert!(may_sync(&router, "hood", &node));
+    assert!(hood_store_of(&router).lock().unwrap().neighborhood_acceptances_list().unwrap().is_empty());
+}
+
 #[test]
 fn an_acceptance_from_before_a_removal_brings_nobody_back() {
     use ed25519_dalek::Signer as _;

@@ -740,6 +740,7 @@ impl DatasetRouter {
         }
         let serving: Vec<(String, ApiState)> = self.extras.read().unwrap().clone();
         for (name, state) in serving {
+            crate::neighborhood::routes::resume_joins(&state);
             self.sync_dataset(name, state);
         }
     }
