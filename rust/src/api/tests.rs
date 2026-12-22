@@ -3710,6 +3710,236 @@ fn nameless_phone_invite_resolves_to_own_household_and_accepts() {
     assert!(String::from_utf8_lossy(&resp.body).contains("Invite does not name this household"));
 }
 
+/// Hood founder admission, phone-shaped end to end (brief
+/// hood-founder-admission): the founding box founds a hood; the
+/// founder creates an invite with only a target box URL against a
+/// real second box over localhost HTTPS; the invite response and
+/// the outgoing row name the invited household; the founder's
+/// app-shaped admission lands pending; the invited founder's
+/// inbox accept then succeeds (200, not 502), the founding hood's
+/// member row is active, and the boxes are paired for that hood.
+#[test]
+fn phone_invite_names_household_admits_and_accepts_end_to_end() {
+    use ed25519_dalek::Signer as _;
+    let now = now_epoch();
+    let fa = make_identity(31, 32, "phone", now);
+    let hb = make_identity(41, 42, "phone", now);
+    let recovery_pk = SigningKey::from_bytes(&[99u8; 32]).verifying_key().to_bytes();
+    let node_a = SigningKey::from_bytes(&[0xA1u8; 32]);
+    let node_a_pk = node_a.verifying_key().to_bytes();
+    let node_b = SigningKey::from_bytes(&[0xB1u8; 32]);
+    let node_b_pk = node_b.verifying_key().to_bytes();
+
+    // Two free localhost ports, one per box.
+    let free_port = || {
+        let probe = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = probe.local_addr().unwrap().port();
+        drop(probe);
+        port
+    };
+    let port_a = free_port();
+    let port_b = free_port();
+    let tls_dir = |tag: &str| {
+        let dir = std::env::temp_dir().join(format!(
+            "tinyweb-hoodadmission-{tag}-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        dir
+    };
+    let dir_a = tls_dir("founding");
+    let dir_b = tls_dir("invited");
+    let tls_a = crate::tls::ensure_node_tls_identity(&dir_a).unwrap();
+    let tls_b = crate::tls::ensure_node_tls_identity(&dir_b).unwrap();
+    let pin_a = tls_a.cert_sha256.clone();
+    let pin_b = tls_b.cert_sha256.clone();
+    let base_a = format!("https://127.0.0.1:{port_a}");
+    let base_b = format!("https://127.0.0.1:{port_b}");
+
+    // Founding box: primary + hood, both carrying this box's
+    // node identity and TLS pin.
+    let founding_primary = empty_state()
+        .with_tls_cert_sha256(Some(pin_a.clone()))
+        .with_node_identity("127.0.0.1".to_string(), port_a, 9001, Some(node_a_pk));
+    let founding_primary_store = founding_primary.store.clone();
+    let founding_hood = empty_state()
+        .with_neighborhood(true)
+        .with_home_carry(Some(founding_primary.store.clone()), None)
+        .with_tls_cert_sha256(Some(pin_a.clone()))
+        .with_node_identity("127.0.0.1".to_string(), port_a, 9001, Some(node_a_pk));
+    let founding_hood_store = founding_hood.store.clone();
+    let router_a = DatasetRouter::new(founding_primary)
+        .with_dataset("hood", founding_hood);
+    test_found_hood_via_primary(&router_a, &fa, &recovery_pk, now, "Maple Clan", "Founding Household");
+    let household_id = hex_encode(&fa.member_pk);
+
+    // Invited box: founder hb, own household record "Household B".
+    let invited_primary = empty_state()
+        .with_tls_cert_sha256(Some(pin_b.clone()))
+        .with_node_identity("127.0.0.1".to_string(), port_b, 9002, Some(node_b_pk));
+    seed_founder(&invited_primary, &hb, &recovery_pk, now);
+    {
+        let store = invited_primary.store.lock().unwrap();
+        store.household_set_name("Household B", &hb.member_pk, now).unwrap();
+    }
+    let router_b = DatasetRouter::new(invited_primary).with_box_identity(
+        crate::api::datasets::BoxIdentity {
+            tls_cert_sha256: Some(pin_b.clone()),
+            node_address: "127.0.0.1".to_string(),
+            node_api_port: port_b,
+            node_gossip_port: 9002,
+            node_pubkey: Some(node_b_pk),
+            wake_service: None,
+            turn_service: None,
+        },
+    );
+
+    // Both boxes really served over localhost HTTPS.
+    let mut server_a = ApiServer::start_with_router(port_a, router_a.clone(), tls_a.server_config())
+        .expect("founding https server");
+    let mut server_b = ApiServer::start_with_router(port_b, router_b.clone(), tls_b.server_config())
+        .expect("invited https server");
+
+    // App-shaped invite: box URL only — no invited founder pubkey,
+    // no household name (the settled Dec 15 phone flow).
+    let expires = now_epoch() + REMOTE_INVITE_TTL_SECONDS;
+    let id_bytes = [0xC1u8; 16];
+    let invite_id = hex_encode(&id_bytes);
+    let word_key = crate::identity::remote_invite_word_key(&id_bytes, "maple river stone");
+    let verifier = crate::identity::remote_invite_verifier_hash(&word_key);
+    let sig = fa.member.sign(&crate::identity::remote_invite_digest(
+        &id_bytes,
+        enroll_role_byte(crate::family::tables::HouseholdMemberRole::User),
+        &fa.member_pk,
+        enroll_kind_byte(crate::family::tables::MembershipKind::Resident),
+        &household_id,
+        expires,
+        &verifier,
+    )).to_bytes();
+    let invite_body = json!({
+        "invite_id": invite_id,
+        "neighborhood_name": "Maple Clan",
+        "neighborhood_dataset": "hood",
+        "neighborhood_founder_pubkey": household_id,
+        "neighborhood_household_id": household_id,
+        "founding_box_url": base_a,
+        "target_box_url": base_b,
+        "member_families": [{ "household_founder_pubkey": household_id, "household_name": "Founding Household" }],
+        "expires_at": expires,
+        "verifier_hash": hex_encode(&verifier),
+        "sealed_payload": "c2VhbGVkLWZvdW5kaW5nLWludml0ZQ",
+        "signature": hex_encode(&sig),
+    }).to_string().into_bytes();
+    let resp = router_a.handle(&signed_request_with_body(
+        &fa.member, &fa.member_pk, "POST", "/neighborhood/invite", "", now_epoch(), &invite_body,
+    ));
+    assert_eq!(resp.status, 200, "invite: {}", String::from_utf8_lossy(&resp.body));
+    let v: serde_json::Value = serde_json::from_slice(&resp.body).unwrap();
+    assert_eq!(v["delivered"], true, "invite reply: {v}");
+    assert_eq!(v["transport"], "direct");
+    // The reply now names the household the founding box learned
+    // from the delivery response.
+    assert_eq!(v["invited_household_founder_pubkey"], hex_encode(&hb.member_pk), "invite reply: {v}");
+    assert_eq!(v["invited_household_name"], "Household B", "invite reply: {v}");
+    {
+        let store = founding_primary_store.lock().unwrap();
+        let kept = store.founding_invite_get(&invite_id).unwrap().unwrap();
+        assert_eq!(kept.direction, "outgoing");
+        assert_eq!(kept.status, "delivered");
+        assert_eq!(kept.invited_household_founder_pubkey, Some(hb.member_pk));
+        assert_eq!(kept.invited_household_name, "Household B");
+    }
+
+    // No admission yet: the hood accept still refuses (404) —
+    // the admission check itself is untouched by this fix.
+    {
+        let probe_at = now_epoch();
+        let probe_sig = hb.member.sign(&crate::identity::neighborhood_accept_digest(
+            &fa.member_pk, &hb.member_pk, "Household B", probe_at,
+        )).to_bytes();
+        let mut req = bare_request("POST", "/neighborhood/accept");
+        req.body = json!({
+            "neighborhood_founder_pubkey": household_id,
+            "household_founder_pubkey": hex_encode(&hb.member_pk),
+            "household_name": "Household B", "accepted_at": probe_at,
+            "accept_signature": hex_encode(&probe_sig),
+        }).to_string().into_bytes();
+        let resp = router_a.handle(&prefixed(req, "/d/hood"));
+        assert_eq!(resp.status, 404, "accept without admission: {}", String::from_utf8_lossy(&resp.body));
+        assert!(String::from_utf8_lossy(&resp.body).contains("No pending admission"));
+    }
+
+    // The founder's app completes the approval in the same action:
+    // sign the admit digest, POST to the hood dataset's admit.
+    let admitted_at = now_epoch();
+    let admit_sig = fa.member.sign(&crate::identity::neighborhood_admit_digest(
+        &fa.member_pk, &hb.member_pk, "Household B", admitted_at,
+    )).to_bytes();
+    let mut req = bare_request("POST", "/neighborhood/admit");
+    req.body = json!({
+        "neighborhood_founder_pubkey": household_id,
+        "household_founder_pubkey": hex_encode(&hb.member_pk),
+        "household_name": "Household B", "admitted_at": admitted_at,
+        "admit_signature": hex_encode(&admit_sig),
+    }).to_string().into_bytes();
+    let resp = router_a.handle(&prefixed(req, "/d/hood"));
+    assert_eq!(resp.status, 200, "admit: {}", String::from_utf8_lossy(&resp.body));
+    {
+        let store = founding_hood_store.lock().unwrap();
+        let row = store.neighborhood_member_get(&hb.member_pk).unwrap().unwrap();
+        assert_eq!(row.status, "pending");
+        assert_eq!(row.household_name, "Household B");
+    }
+
+    // The invited founder buys in from their inbox. This box's
+    // node key is the process keystore key the accept path signs
+    // its forwarding with.
+    let mut node_b_secret = [0u8; 64];
+    node_b_secret[..32].copy_from_slice(&node_b.to_bytes());
+    node_b_secret[32..].copy_from_slice(&node_b_pk);
+    crate::keystore::keystore_load_raw_ed25519_keypair(&node_b_secret).unwrap();
+    let accepted_at = now_epoch();
+    let accept_sig = hb.member.sign(&crate::identity::neighborhood_accept_digest(
+        &fa.member_pk, &hb.member_pk, "Household B", accepted_at,
+    )).to_bytes();
+    let accept_body = json!({
+        "invite_id": invite_id, "accepted_at": accepted_at,
+        "accept_signature": hex_encode(&accept_sig),
+    }).to_string().into_bytes();
+    let resp = router_b.handle(&signed_request_with_body(
+        &hb.member, &hb.member_pk, "POST", "/frontdoor/inbox/accept", "", now_epoch(), &accept_body,
+    ));
+    crate::keystore::keystore_cleanup();
+    assert_eq!(resp.status, 200, "frontdoor accept: {}", String::from_utf8_lossy(&resp.body));
+    let v: serde_json::Value = serde_json::from_slice(&resp.body).unwrap();
+    assert_eq!(v["status"], "accepted");
+
+    // Founding hood: the member row is active, and the invited
+    // box is paired for this neighborhood.
+    {
+        let store = founding_hood_store.lock().unwrap();
+        let row = store.neighborhood_member_get(&hb.member_pk).unwrap().unwrap();
+        assert_eq!(row.status, "active");
+        let paired = store.box_pair_of_family(&hb.member_pk).unwrap().unwrap();
+        assert_eq!(paired.node_pubkey, node_b_pk);
+        assert_eq!(paired.status, "approved");
+    }
+    // Invited box: it now holds the hood, paired with the
+    // founding box.
+    let joined = router_b.dataset_state("hood").expect("joined hood dataset");
+    {
+        let store = joined.store.lock().unwrap();
+        let paired = store.box_pair_of_family(&fa.member_pk).unwrap().unwrap();
+        assert_eq!(paired.node_pubkey, node_a_pk);
+        assert_eq!(paired.status, "approved");
+    }
+
+    server_a.stop();
+    server_b.stop();
+    let _ = std::fs::remove_dir_all(&dir_a);
+    let _ = std::fs::remove_dir_all(&dir_b);
+}
+
 /// Multi-dataset delivery (hood-invite-delivery-primary-inbox-
 /// multidataset): a box whose invited family lives in a
 /// non-primary home dataset receives root box-to-box delivery

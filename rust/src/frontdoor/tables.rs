@@ -109,6 +109,24 @@ impl Store {
         Ok(changed > 0)
     }
 
+    /// Record the household name the invited box resolved for an
+    /// outgoing invite, as handed back in its delivery response:
+    /// the founding box keeps the name it is handed so the founder's
+    /// app can complete the admission. Sibling of
+    /// [`Self::founding_invite_mark_delivered`]; the invite record
+    /// keeps this one writer module.
+    pub fn founding_invite_record_household_name(
+        &self,
+        invite_id: &str,
+        household_name: &str,
+    ) -> Result<bool> {
+        let changed = self.conn.execute(
+            "UPDATE frontdoor_invites SET invited_household_name=? WHERE invite_id=?",
+            params![household_name, invite_id],
+        )?;
+        Ok(changed > 0)
+    }
+
     /// Record successful box-to-box delivery of an outgoing invite.
     pub fn founding_invite_mark_delivered(&self, invite_id: &str) -> Result<bool> {
         let changed = self.conn.execute(

@@ -475,8 +475,24 @@ pub(crate) fn handle_neighborhood_invite(
         payload["transport"] = json!("direct");
         let url = format!("{}/frontdoor/inbox/deliver", invite.target_box_url);
         match founding_post_json(&url, &payload, target_pin.as_deref()) {
-            Ok((200, _)) => {
+            Ok((200, resp)) => {
                 delivered = true;
+                // The invited box resolved the household name from
+                // its own record and hands it back in this response
+                // (the idempotent re-delivery body is the same 200
+                // JSON): keep it on the outgoing row so the invite
+                // response names the household the founder's app
+                // must admit.
+                if let Some(name) = resp
+                    .get("invited_household_name")
+                    .and_then(|v| v.as_str())
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty())
+                {
+                    let store = crate::store::lock_store(&state.store);
+                    let _ = store.founding_invite_record_household_name(&invite.invite_id, &name);
+                    invite.invited_household_name = name;
+                }
                 let store = crate::store::lock_store(&state.store);
                 let _ = store.founding_invite_mark_delivered(&invite.invite_id);
                 invite.transport = "direct".to_string();
