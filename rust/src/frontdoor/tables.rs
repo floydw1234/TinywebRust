@@ -33,8 +33,10 @@ pub struct FoundingInvite {
     pub target_box_url: String,
     /// `direct` (box-to-box delivered) or `words` (link + 3 words).
     pub transport: String,
-    /// `pending`, `delivered`, `accepted`, `declined`, `burned`,
-    /// `expired`, or `cancelled`.
+    /// `pending`, `delivered`, `awaiting_founder`, `accepted`,
+    /// `declined`, `burned`, `expired`, or `cancelled`.
+    /// `awaiting_founder`: the family accepted and the neighborhood's
+    /// founder has not approved them yet. It does not expire.
     pub status: String,
     pub verifier_hash: [u8; 32],
     pub sealed_payload: String,
@@ -44,6 +46,19 @@ pub struct FoundingInvite {
     pub created_at: u64,
     pub expires_at: u64,
     pub resolved_at: Option<u64>,
+}
+
+impl FoundingInvite {
+    /// Whether it can no longer be answered. An acceptance given in
+    /// time stands for as long as it waits.
+    pub fn is_expired(&self, now: u64) -> bool {
+        self.status != "awaiting_founder" && now >= self.expires_at
+    }
+
+    /// Sent, and neither side is done with it.
+    pub fn is_unresolved(&self) -> bool {
+        matches!(self.status.as_str(), "pending" | "delivered" | "awaiting_founder")
+    }
 }
 
 impl Store {
@@ -109,8 +124,8 @@ impl Store {
         Ok(out)
     }
 
-    /// Move an invite to a new status. Only `pending`/`delivered`
-    /// rows move, unless `force` (expiry sweep of delivered rows).
+    /// Move an invite to a new status. Only an unresolved one moves
+    /// ([`FoundingInvite::is_unresolved`]).
     pub fn founding_invite_set_status(
         &self,
         invite_id: &str,
@@ -118,7 +133,7 @@ impl Store {
         resolved_at: Option<u64>,
     ) -> Result<bool> {
         let changed = self.conn.execute(
-            "UPDATE frontdoor_invites SET status=?, resolved_at=? WHERE invite_id=? AND status IN ('pending','delivered')",
+            "UPDATE frontdoor_invites SET status=?, resolved_at=? WHERE invite_id=? AND status IN ('pending','delivered','awaiting_founder')",
             params![status, resolved_at.map(|v| v as i64), invite_id],
         )?;
         Ok(changed > 0)

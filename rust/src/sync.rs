@@ -3751,7 +3751,7 @@ mod tests {
         let admit_sig = nf.sign(&crate::identity::neighborhood_admit_digest(&nf_pk, &hf_pk, "Household A", now)).to_bytes().to_vec();
         let accept_sig = hf.sign(&crate::identity::neighborhood_accept_digest(&nf_pk, &hf_pk, "Household A", now + 1)).to_bytes().to_vec();
         source.neighborhood_member_admit(&hf_pk, "Household A", &nf_pk, now, &admit_sig).unwrap();
-        source.neighborhood_member_accept(&hf_pk, "Household A", &nf_pk, now + 1, &accept_sig).unwrap();
+        source.neighborhood_member_accept(&crate::neighborhood::tables::NeighborhoodAcceptance::new(&hf_pk, "Household A", &nf_pk, now + 1, &accept_sig)).unwrap();
         assert_eq!(source.neighborhood_member_try_complete(&hf_pk).unwrap(), crate::neighborhood::tables::JoinProgress::Completed);
         let snapshot = roster_snapshot_response_json(&source, &node_pk, &node, now).unwrap();
         let peer = test_store();
@@ -3797,7 +3797,7 @@ mod tests {
         let admit_sig = nf.sign(&crate::identity::neighborhood_admit_digest(&nf_pk, &hf_pk, "Household A", now)).to_bytes().to_vec();
         let accept_sig = hf.sign(&crate::identity::neighborhood_accept_digest(&nf_pk, &hf_pk, "Household A", now + 1)).to_bytes().to_vec();
         source.neighborhood_member_admit(&hf_pk, "Household A", &nf_pk, now, &admit_sig).unwrap();
-        source.neighborhood_member_accept(&hf_pk, "Household A", &nf_pk, now + 1, &accept_sig).unwrap();
+        source.neighborhood_member_accept(&crate::neighborhood::tables::NeighborhoodAcceptance::new(&hf_pk, "Household A", &nf_pk, now + 1, &accept_sig)).unwrap();
         assert_eq!(source.neighborhood_member_try_complete(&hf_pk).unwrap(), crate::neighborhood::tables::JoinProgress::Completed);
         let signed_roster = |members: &[[u8; 32]], updated_at: u64| {
             let sig = hf
@@ -3907,7 +3907,7 @@ mod tests {
         let admit_sig = nf.sign(&crate::identity::neighborhood_admit_digest(&nf_pk, &hf_pk, "Household B", now)).to_bytes().to_vec();
         let accept_sig = hf_signing.sign(&crate::identity::neighborhood_accept_digest(&nf_pk, &hf_pk, "Household B", now + 1)).to_bytes().to_vec();
         source.neighborhood_member_admit(&hf_pk, "Household B", &nf_pk, now, &admit_sig).unwrap();
-        source.neighborhood_member_accept(&hf_pk, "Household B", &nf_pk, now + 1, &accept_sig).unwrap();
+        source.neighborhood_member_accept(&crate::neighborhood::tables::NeighborhoodAcceptance::new(&hf_pk, "Household B", &nf_pk, now + 1, &accept_sig)).unwrap();
         assert_eq!(source.neighborhood_member_try_complete(&hf_pk).unwrap(), crate::neighborhood::tables::JoinProgress::Completed);
         let roster_sig = hf_signing.sign(&crate::identity::neighborhood_roster_digest(&hf_pk, &[hf_pk, m1_pk], now + 2)).to_bytes().to_vec();
         source
@@ -3987,7 +3987,7 @@ mod tests {
         let admit_sig = nf.sign(&crate::identity::neighborhood_admit_digest(&nf_pk, &hf_pk, "Household B", now)).to_bytes().to_vec();
         let accept_sig = hf_signing.sign(&crate::identity::neighborhood_accept_digest(&nf_pk, &hf_pk, "Household B", now + 1)).to_bytes().to_vec();
         source.neighborhood_member_admit(&hf_pk, "Household B", &nf_pk, now, &admit_sig).unwrap();
-        source.neighborhood_member_accept(&hf_pk, "Household B", &nf_pk, now + 1, &accept_sig).unwrap();
+        source.neighborhood_member_accept(&crate::neighborhood::tables::NeighborhoodAcceptance::new(&hf_pk, "Household B", &nf_pk, now + 1, &accept_sig)).unwrap();
         assert_eq!(source.neighborhood_member_try_complete(&hf_pk).unwrap(), crate::neighborhood::tables::JoinProgress::Completed);
         let roster_sig = hf_signing.sign(&crate::identity::neighborhood_roster_digest(&hf_pk, &[hf_pk, m1_pk], now + 2)).to_bytes().to_vec();
         let signed_roster = crate::neighborhood::tables::NeighborhoodFamilyRoster {
@@ -4063,7 +4063,7 @@ mod tests {
         source
             .neighborhood_member_admit(&hf_pk, "Household B", &nf_pk, now, &admit_sig)
             .unwrap();
-        source.neighborhood_member_accept(&hf_pk, "Household B", &nf_pk, now + 1, &accept_sig).unwrap();
+        source.neighborhood_member_accept(&crate::neighborhood::tables::NeighborhoodAcceptance::new(&hf_pk, "Household B", &nf_pk, now + 1, &accept_sig)).unwrap();
         assert_eq!(source.neighborhood_member_try_complete(&hf_pk).unwrap(), crate::neighborhood::tables::JoinProgress::Completed);
         let withdraw_sig = hf
             .sign(&crate::identity::neighborhood_withdraw_digest(&nf_pk, &hf_pk, now + 10))
@@ -4128,7 +4128,7 @@ mod tests {
             let admit_sig = nf.sign(&crate::identity::neighborhood_admit_digest(&nf_pk, &hf_pk, "Household A", now)).to_bytes().to_vec();
             let accept_sig = hf.sign(&crate::identity::neighborhood_accept_digest(&nf_pk, &hf_pk, "Household A", now + 1)).to_bytes().to_vec();
             source.neighborhood_member_admit(&hf_pk, "Household A", &nf_pk, now, &admit_sig).unwrap();
-            source.neighborhood_member_accept(&hf_pk, "Household A", &nf_pk, now + 1, &accept_sig).unwrap();
+            source.neighborhood_member_accept(&crate::neighborhood::tables::NeighborhoodAcceptance::new(&hf_pk, "Household A", &nf_pk, now + 1, &accept_sig)).unwrap();
             assert_eq!(source.neighborhood_member_try_complete(&hf_pk).unwrap(), crate::neighborhood::tables::JoinProgress::Completed);
             // Store-level set does not verify; the peer parser and
             // merge must refuse forged or unsigned rosters.
@@ -4185,7 +4185,7 @@ mod tests {
         let admit_sig = nf.sign(&crate::identity::neighborhood_admit_digest(&nf_pk, &hf_pk, "Household A", now)).to_bytes().to_vec();
         let accept_sig = hf.sign(&crate::identity::neighborhood_accept_digest(&nf_pk, &hf_pk, "Household A", now + 1)).to_bytes().to_vec();
         source.neighborhood_member_admit(&hf_pk, "Household A", &nf_pk, now, &admit_sig).unwrap();
-        source.neighborhood_member_accept(&hf_pk, "Household A", &nf_pk, now + 1, &accept_sig).unwrap();
+        source.neighborhood_member_accept(&crate::neighborhood::tables::NeighborhoodAcceptance::new(&hf_pk, "Household A", &nf_pk, now + 1, &accept_sig)).unwrap();
         assert_eq!(source.neighborhood_member_try_complete(&hf_pk).unwrap(), crate::neighborhood::tables::JoinProgress::Completed);
         let snapshot = roster_snapshot_response_json(&source, &node_pk, &node, now).unwrap();
         assert_eq!(snapshot["clan_config"]["neighborhood_name"], "Maple Clan");
@@ -4289,7 +4289,7 @@ mod tests {
         let admit_sig = nf.sign(&crate::identity::neighborhood_admit_digest(&nf_pk, &hf_pk, "Household A", base)).to_bytes().to_vec();
         let accept_sig = hf.sign(&crate::identity::neighborhood_accept_digest(&nf_pk, &hf_pk, "Household A", base + 1)).to_bytes().to_vec();
         source.neighborhood_member_admit(&hf_pk, "Household A", &nf_pk, base, &admit_sig).unwrap();
-        source.neighborhood_member_accept(&hf_pk, "Household A", &nf_pk, base + 1, &accept_sig).unwrap();
+        source.neighborhood_member_accept(&crate::neighborhood::tables::NeighborhoodAcceptance::new(&hf_pk, "Household A", &nf_pk, base + 1, &accept_sig)).unwrap();
         assert_eq!(source.neighborhood_member_try_complete(&hf_pk).unwrap(), crate::neighborhood::tables::JoinProgress::Completed);
         let remove_sig = nf
             .sign(&crate::identity::neighborhood_remove_digest(&nf_pk, &hf_pk, base + 10))

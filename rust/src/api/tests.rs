@@ -3719,6 +3719,14 @@ fn nameless_phone_invite_resolves_to_own_household_and_accepts() {
 /// the boxes are paired for that hood.
 #[test]
 fn phone_invite_names_household_admits_and_accepts_end_to_end() {
+    // One after the other: both use the process's node key.
+    phone_invite_end_to_end(false);
+    phone_invite_end_to_end(true);
+}
+
+/// `accept_first`: the invited founder answers before the neighborhood's
+/// founder has admitted them.
+fn phone_invite_end_to_end(accept_first: bool) {
     use ed25519_dalek::Signer as _;
     let now = now_epoch();
     let fa = make_identity(31, 32, "phone", now);
@@ -3904,27 +3912,32 @@ fn phone_invite_names_household_admits_and_accepts_end_to_end() {
         assert!(String::from_utf8_lossy(&resp.body).contains("No pending admission"));
     }
 
-    // The founder's app completes the approval in the same action:
-    // sign the admit digest over the pubkey learned from the
-    // outgoing row / invite reply, POST to the hood dataset's admit.
-    let admitted_at = now_epoch();
-    let admit_sig = fa.member.sign(&crate::identity::neighborhood_admit_digest(
-        &fa.member_pk, &learned_pubkey, &learned_name, admitted_at,
-    )).to_bytes();
-    let mut req = bare_request("POST", "/neighborhood/admit");
-    req.body = json!({
-        "neighborhood_founder_pubkey": household_id,
-        "household_founder_pubkey": learned_pubkey_hex,
-        "household_name": learned_name, "admitted_at": admitted_at,
-        "admit_signature": hex_encode(&admit_sig),
-    }).to_string().into_bytes();
-    let resp = router_a.handle(&prefixed(req, "/d/hood"));
-    assert_eq!(resp.status, 200, "admit: {}", String::from_utf8_lossy(&resp.body));
-    {
-        let store = founding_hood_store.lock().unwrap();
-        let row = store.neighborhood_member_get(&learned_pubkey).unwrap().unwrap();
-        assert_eq!(row.status, "pending");
-        assert_eq!(row.household_name, learned_name);
+    let admit = || {
+        // The founder's app completes the approval in the same action:
+        // sign the admit digest over the pubkey learned from the
+        // outgoing row / invite reply, POST to the hood dataset's admit.
+        let admitted_at = now_epoch();
+        let admit_sig = fa.member.sign(&crate::identity::neighborhood_admit_digest(
+            &fa.member_pk, &learned_pubkey, &learned_name, admitted_at,
+        )).to_bytes();
+        let mut req = bare_request("POST", "/neighborhood/admit");
+        req.body = json!({
+            "neighborhood_founder_pubkey": household_id,
+            "household_founder_pubkey": learned_pubkey_hex,
+            "household_name": learned_name, "admitted_at": admitted_at,
+            "admit_signature": hex_encode(&admit_sig),
+        }).to_string().into_bytes();
+        let resp = router_a.handle(&prefixed(req, "/d/hood"));
+        assert_eq!(resp.status, 200, "admit: {}", String::from_utf8_lossy(&resp.body));
+        {
+            let store = founding_hood_store.lock().unwrap();
+            let row = store.neighborhood_member_get(&learned_pubkey).unwrap().unwrap();
+            assert_eq!(row.status, if accept_first { "active" } else { "pending" });
+            assert_eq!(row.household_name, learned_name);
+        }
+    };
+    if !accept_first {
+        admit();
     }
 
     // The invited founder buys in from their inbox. This box's
@@ -3950,7 +3963,27 @@ fn phone_invite_names_household_admits_and_accepts_end_to_end() {
     crate::keystore::keystore_cleanup();
     assert_eq!(resp.status, 200, "frontdoor accept: {}", String::from_utf8_lossy(&resp.body));
     let v: serde_json::Value = serde_json::from_slice(&resp.body).unwrap();
-    assert_eq!(v["status"], "accepted");
+    assert_eq!(v["status"], if accept_first { "awaiting_founder" } else { "accepted" });
+    let invite_status = |router: &DatasetRouter, path: &str, who: &TestIdentity, side: &str| {
+        let resp = router.handle(&prefixed(
+            signed_request(&who.member, &who.member_pk, "GET", "/frontdoor/inbox", "", now_epoch()), path,
+        ));
+        let v: serde_json::Value = serde_json::from_slice(&resp.body).unwrap();
+        v[side][0]["status"].as_str().unwrap().to_string()
+    };
+    if accept_first {
+        // Both sides say what the join waits for, and the family is on
+        // no list and has no access.
+        assert_eq!(v["synced"], false);
+        assert_eq!(invite_status(&router_b, "/d/parents", &hb, "incoming"), "awaiting_founder");
+        assert_eq!(invite_status(&router_a, "", &fa, "outgoing"), "awaiting_founder");
+        {
+            let store = founding_hood_store.lock().unwrap();
+            assert!(store.neighborhood_member_get(&learned_pubkey).unwrap().is_none());
+            assert!(store.box_pair_of_family(&learned_pubkey).unwrap().is_none());
+        }
+        admit();
+    }
 
     // Founding hood: the member row is active, and the invited
     // box is paired for this neighborhood.
@@ -3970,6 +4003,13 @@ fn phone_invite_names_household_admits_and_accepts_end_to_end() {
         let paired = store.box_pair_of_family(&fa.member_pk).unwrap().unwrap();
         assert_eq!(paired.node_pubkey, node_a_pk);
         assert_eq!(paired.status, "approved");
+    }
+
+    if accept_first {
+        // The approval reaches the invited box with the roster.
+        let row = founding_hood_store.lock().unwrap().neighborhood_member_get(&learned_pubkey).unwrap().unwrap();
+        joined.store.lock().unwrap().neighborhood_member_merge(&row).unwrap();
+        assert_eq!(invite_status(&router_b, "/d/parents", &hb, "incoming"), "accepted");
     }
 
     server_a.stop();
@@ -6247,6 +6287,203 @@ fn removing_a_family_drops_its_box_without_being_told_which() {
     admit_family_b(&router, &fa, &hb, now + 2);
     assert_eq!(accept_through_box(&router, &fa, &hb, now + 3, &node, &node).status, 200);
     assert!(may_sync(&router, "hood", &node));
+}
+
+/// An invite the neighborhood's founder sent, as their box keeps it.
+fn sent_invite(router: &DatasetRouter, fa: &TestIdentity, seed: u8, invited: Option<&TestIdentity>, expires_at: u64) -> String {
+    let id = hex_encode(&[seed; 16]);
+    let mut invite = crate::frontdoor::tables::FoundingInvite {
+        invite_id: id.clone(),
+        direction: "outgoing".to_string(),
+        neighborhood_name: "Maple Clan".to_string(),
+        neighborhood_dataset: "hood".to_string(),
+        neighborhood_founder_pubkey: fa.member_pk,
+        neighborhood_household_id: hex_encode(&fa.member_pk),
+        founding_box_url: "https://founding-box".to_string(),
+        founding_tls_cert_sha256: None,
+        invited_household_founder_pubkey: invited.map(|i| i.member_pk),
+        invited_household_name: String::new(),
+        member_families_json: "[]".to_string(),
+        target_box_url: String::new(),
+        transport: if invited.is_some() { "direct" } else { "words" }.to_string(),
+        status: if invited.is_some() { "delivered" } else { "pending" }.to_string(),
+        verifier_hash: [0u8; 32],
+        sealed_payload: String::new(),
+        failed_attempts: 0,
+        signature: Vec::new(),
+        created_at: 1,
+        expires_at,
+        resolved_at: None,
+    };
+    let store = router.primary().store.lock().unwrap();
+    store.founding_invite_create(&mut invite).unwrap();
+    id
+}
+
+/// Family B's signed acceptance, answering `invite`, with whatever else
+/// comes along.
+fn accept_invite(
+    router: &DatasetRouter,
+    fa: &TestIdentity,
+    hb: &TestIdentity,
+    at: u64,
+    invite: Option<&str>,
+    roster: Option<&crate::neighborhood::tables::NeighborhoodFamilyRoster>,
+) -> (u16, serde_json::Value) {
+    use ed25519_dalek::Signer as _;
+    let sig = hb
+        .member
+        .sign(&crate::identity::neighborhood_accept_digest(&fa.member_pk, &hb.member_pk, "Household B", at))
+        .to_bytes();
+    let mut req = bare_request("POST", "/neighborhood/accept");
+    req.body = json!({
+        "neighborhood_founder_pubkey": hex_encode(&fa.member_pk),
+        "household_founder_pubkey": hex_encode(&hb.member_pk),
+        "household_name": "Household B", "accepted_at": at,
+        "accept_signature": hex_encode(&sig),
+        "invite_id": invite,
+        "family_roster": roster.map(crate::api::datasets::family_roster_json),
+    })
+    .to_string()
+    .into_bytes();
+    let resp = router.handle(&prefixed(req, "/d/hood"));
+    (resp.status, serde_json::from_slice(&resp.body).unwrap())
+}
+
+fn founded_router(now: u64) -> (DatasetRouter, TestIdentity, TestIdentity, TestIdentity) {
+    let (router, fa, _ma, hb, mb) = multi_hood_router();
+    assert_eq!(multi_hood_found_hood(&router, &fa, "Maple Clan", now).status, 200);
+    (router, fa, hb, mb)
+}
+
+fn hood_store_of(router: &DatasetRouter) -> Arc<Mutex<Store>> {
+    router.dataset_state("hood").unwrap().store.clone()
+}
+
+#[test]
+fn an_early_acceptance_waits_only_for_an_invite_that_stands() {
+    let now = now_epoch();
+    let (router, fa, hb, mb) = founded_router(now);
+    let held = || hood_store_of(&router).lock().unwrap().neighborhood_acceptances_list().unwrap().len();
+    let someone_elses = sent_invite(&router, &fa, 1, Some(&mb), now + 100);
+    let expired = sent_invite(&router, &fa, 2, Some(&hb), now - 1);
+    let cancelled = sent_invite(&router, &fa, 3, Some(&hb), now + 100);
+    router.primary().store.lock().unwrap().founding_invite_set_status(&cancelled, "cancelled", Some(now)).unwrap();
+    let unknown = "ab".repeat(16);
+    for invite in [None, Some(&unknown), Some(&someone_elses), Some(&expired), Some(&cancelled)] {
+        let (status, body) = accept_invite(&router, &fa, &hb, now, invite.map(|i| i.as_str()), None);
+        assert_eq!(status, 404, "{invite:?}: {body}");
+    }
+    assert_eq!(held(), 0, "a refusal keeps nothing");
+
+    let good = sent_invite(&router, &fa, 4, Some(&hb), now + 100);
+    let (status, body) = accept_invite(&router, &fa, &hb, now - 1_000, Some(&good), None);
+    assert_eq!(status, 400, "not current: {body}");
+    let (status, body) = accept_invite(&router, &fa, &hb, now, Some(&good), None);
+    assert_eq!((status, body["status"].as_str()), (200, Some("awaiting_founder")), "{body}");
+    assert_eq!(held(), 1);
+    // Not a member in any list or right until the founder says so.
+    let store = hood_store_of(&router);
+    assert!(store.lock().unwrap().neighborhood_member_get(&hb.member_pk).unwrap().is_none());
+    assert_eq!(multi_hood_clan(&router, "hood", &hb).status, 401);
+}
+
+#[test]
+fn what_came_with_an_early_acceptance_counts_once_the_founder_admits_them() {
+    use ed25519_dalek::Signer as _;
+    let now = now_epoch();
+    let (router, fa, hb, mb) = founded_router(now);
+    let invite = sent_invite(&router, &fa, 1, None, now + 100);
+    let mut members = vec![hb.member_pk, mb.member_pk];
+    members.sort();
+    let roster = crate::neighborhood::tables::NeighborhoodFamilyRoster {
+        household_founder_pubkey: hb.member_pk,
+        signature: hb.member.sign(&crate::identity::neighborhood_roster_digest(&hb.member_pk, &members, now)).to_bytes().to_vec(),
+        member_pubkeys: members,
+        updated_at: now,
+    };
+    assert_eq!(accept_invite(&router, &fa, &hb, now, Some(&invite), Some(&roster)).0, 200);
+    {
+        // A link names nobody; now the founder can see who answered.
+        let store = router.primary().store.lock().unwrap();
+        let sent = store.founding_invite_get(&invite).unwrap().unwrap();
+        assert_eq!(sent.status, "awaiting_founder");
+        assert_eq!(sent.invited_household_name, "Household B");
+        assert_eq!(sent.invited_household_founder_pubkey, Some(hb.member_pk));
+        assert_eq!(sent.transport, "words");
+        assert!(!sent.is_expired(now + 10_000), "it stands while it waits");
+    }
+    admit_family_b(&router, &fa, &hb, now);
+    let hood = hood_store_of(&router);
+    let store = hood.lock().unwrap();
+    assert_eq!(store.neighborhood_member_get(&hb.member_pk).unwrap().unwrap().status, "active");
+    assert_eq!(store.neighborhood_family_roster_get(&hb.member_pk).unwrap(), Some(roster));
+    assert!(store.neighborhood_acceptances_list().unwrap().is_empty());
+}
+
+#[test]
+fn an_acceptance_from_before_a_removal_brings_nobody_back() {
+    use ed25519_dalek::Signer as _;
+    let now = now_epoch();
+    let (router, fa, hb, _mb) = founded_router(now);
+    let invite = sent_invite(&router, &fa, 1, Some(&hb), now + 100);
+    admit_family_b(&router, &fa, &hb, now);
+    assert_eq!(accept_invite(&router, &fa, &hb, now, None, None).1["status"], "active");
+    let sig = fa
+        .member
+        .sign(&crate::identity::neighborhood_remove_digest(&fa.member_pk, &hb.member_pk, now + 1))
+        .to_bytes();
+    let mut req = bare_request("POST", "/neighborhood/remove");
+    req.body = json!({
+        "neighborhood_founder_pubkey": hex_encode(&fa.member_pk),
+        "household_founder_pubkey": hex_encode(&hb.member_pk),
+        "removed_at": now + 1, "signature": hex_encode(&sig),
+    })
+    .to_string()
+    .into_bytes();
+    assert_eq!(router.handle(&prefixed(req, "/d/hood")).status, 200);
+    let removed = || {
+        let hood = hood_store_of(&router);
+        let row = hood.lock().unwrap().neighborhood_member_get(&hb.member_pk).unwrap().unwrap();
+        row.status == "removed"
+    };
+    assert_eq!(accept_invite(&router, &fa, &hb, now, Some(&invite), None).0, 409);
+    assert!(removed());
+    // Theirs to give again, and the removal stands until they are admitted.
+    let (status, body) = accept_invite(&router, &fa, &hb, now + 2, Some(&invite), None);
+    assert_eq!((status, body["status"].as_str()), (200, Some("awaiting_founder")), "{body}");
+    assert!(removed());
+    admit_family_b(&router, &fa, &hb, now + 3);
+    assert!(!removed());
+}
+
+#[test]
+fn declining_takes_back_an_acceptance_that_waits() {
+    use ed25519_dalek::Signer as _;
+    let now = now_epoch();
+    let (router, fa, hb, _mb) = founded_router(now);
+    let invite = sent_invite(&router, &fa, 1, Some(&hb), now + 100);
+    assert_eq!(accept_invite(&router, &fa, &hb, now, Some(&invite), None).0, 200);
+    let sig = hb
+        .member
+        .sign(&crate::identity::neighborhood_decline_digest(&fa.member_pk, &hb.member_pk, &invite, now + 1))
+        .to_bytes();
+    let mut req = bare_request("POST", "/neighborhood/decline");
+    req.body = json!({
+        "invite_id": invite,
+        "neighborhood_founder_pubkey": hex_encode(&fa.member_pk),
+        "household_founder_pubkey": hex_encode(&hb.member_pk),
+        "declined_at": now + 1, "signature": hex_encode(&sig),
+    })
+    .to_string()
+    .into_bytes();
+    let resp = router.handle(&prefixed(req, "/d/hood"));
+    let v: serde_json::Value = serde_json::from_slice(&resp.body).unwrap();
+    assert_eq!(v["cleaned"], true, "{v}");
+    admit_family_b(&router, &fa, &hb, now + 2);
+    let hood = hood_store_of(&router);
+    let row = hood.lock().unwrap().neighborhood_member_get(&hb.member_pk).unwrap().unwrap();
+    assert_eq!(row.status, "pending", "admitting them now does not make them a member");
 }
 
 fn neighborhood_of(founder: u8, name: &str) -> crate::neighborhood::tables::NeighborhoodIdentity {

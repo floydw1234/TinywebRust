@@ -225,7 +225,7 @@ fn copies_of_real_databases() {
 /// family's acceptance.
 #[test]
 fn pending_admission_written_by_the_previous_build_completes_after_reopen() {
-    use crate::neighborhood::tables::{JoinProgress, MissingApproval};
+    use crate::neighborhood::tables::{JoinProgress, MissingApproval, NeighborhoodAcceptance};
     use ed25519_dalek::{Signer as _, SigningKey};
 
     let path = std::env::temp_dir().join(format!(
@@ -252,6 +252,7 @@ fn pending_admission_written_by_the_previous_build_completes_after_reopen() {
                 rusqlite::params![&hf[..], "Household", &nf[..], 100i64, &admit[..]],
             )
             .unwrap();
+        store.conn.execute_batch("DROP TABLE neighborhood_acceptances;").unwrap();
         store.conn.pragma_update(None, "user_version", 3).unwrap();
     }
     let store = Store::open(&path).unwrap();
@@ -263,7 +264,7 @@ fn pending_admission_written_by_the_previous_build_completes_after_reopen() {
     let accept = household
         .sign(&crate::identity::neighborhood_accept_digest(&nf, &hf, "Household", 101))
         .to_bytes();
-    assert!(store.neighborhood_member_accept(&hf, "Household", &nf, 101, &accept).unwrap());
+    store.neighborhood_member_accept(&NeighborhoodAcceptance::new(&hf, "Household", &nf, 101, &accept)).unwrap();
     assert_eq!(store.neighborhood_member_try_complete(&hf).unwrap(), JoinProgress::Completed);
     drop(store);
     let _ = std::fs::remove_file(&path);

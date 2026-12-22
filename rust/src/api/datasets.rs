@@ -1566,14 +1566,18 @@ impl DatasetRouter {
                     )
                     .map_err(|_| Response::json_error(500, "Store error"))?;
                 let progress = store
-                    .neighborhood_member_accept(
+                    .neighborhood_member_accept(&crate::neighborhood::tables::NeighborhoodAcceptance::new(
                         requester,
                         &founding_household_name,
                         requester,
                         founded_at,
                         &accept_signature,
-                    )
-                    .and_then(|_| store.neighborhood_member_try_complete(requester))
+                    ))
+                    .and_then(|()| store.neighborhood_member_try_complete(requester))
+                    .and_then(|progress| {
+                        store.neighborhood_acceptance_delete(requester, founded_at)?;
+                        Ok(progress)
+                    })
                     .map_err(|_| Response::json_error(500, "Store error"))?;
                 if progress != crate::neighborhood::tables::JoinProgress::Completed {
                     return Err(Response::json_error(500, "Store error"));

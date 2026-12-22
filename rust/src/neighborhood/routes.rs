@@ -11,9 +11,9 @@ use crate::api::datasets::{
     family_roster_json, may_found_neighborhood, parse_family_roster_body, record_family_home,
     replicate_hood_family_devices_from_home,
 };
-use crate::boxpairing::routes::{introduced_box, own_box_json};
-use crate::frontdoor::routes::founding_post_json;
-use crate::neighborhood::tables::JoinProgress;
+use crate::boxpairing::routes::{family_box_from_json, introduced_box, own_box_json};
+use crate::frontdoor::routes::{founding_post_json, notify_frontdoor_arrival};
+use crate::neighborhood::tables::{JoinProgress, NeighborhoodAcceptance};
 use crate::hex_encode;
 use crate::enroll::routes::is_valid_invite_id;
 
@@ -196,25 +196,114 @@ pub(crate) fn handle_neighborhood_admit(state: &ApiState, request: &Request) -> 
             return Response::json_error(500, "Internal error");
         }
     }
-    match store.neighborhood_member_try_complete(&household_founder) {
-        Ok(JoinProgress::Completed) => {
-            record_family_home(state, &store, &household_founder, &household_name, None, admitted_at)
-        }
-        Ok(_) => {}
-        Err(e) => {
-            neighborhood_reject(&format!("admit store error: {e}"));
-            return Response::json_error(500, "Internal error");
-        }
+    if let Err(e) = finish_join(state, &store, &household_founder) {
+        neighborhood_reject(&format!("admit store error: {e}"));
+        return Response::json_error(500, "Internal error");
     }
     member_row_response(&store, &household_founder, &neighborhood_founder)
 }
 
+/// Complete `household_founder`'s join if both approvals are here, and
+/// act on what came with the acceptance: the family's roster, and the
+/// box to pair for this neighborhood. Every path that adds an approval
+/// ends here, so the two may come in either order. The acceptance is
+/// let go last: a completion cut short is finished by the next call.
+fn finish_join(
+    state: &ApiState,
+    store: &Store,
+    household_founder: &[u8; PUBKEY_SIZE],
+) -> crate::store::Result<JoinProgress> {
+    let progress = store.neighborhood_member_try_complete(household_founder)?;
+    if !matches!(progress, JoinProgress::Completed | JoinProgress::Active) {
+        return Ok(progress);
+    }
+    let Some(acceptance) = store.neighborhood_acceptance_get(household_founder)? else {
+        return Ok(progress);
+    };
+    let details: serde_json::Value = serde_json::from_str(&acceptance.details).unwrap_or_default();
+    let roster = parse_family_roster_body(&details, household_founder).ok().flatten();
+    // An unsigned stand-in never replaces a roster already here.
+    if roster.is_some() || store.neighborhood_family_roster_get(household_founder)?.is_none() {
+        record_family_home(state, store, household_founder, &acceptance.household_name, roster, acceptance.accepted_at);
+    }
+    if let Some(joining) = details.get("box").and_then(family_box_from_json) {
+        // A family hosted on this very box has nothing to pair.
+        if state.node_pubkey != Some(joining.node_pubkey) {
+            store.box_pair_for_family(household_founder, &joining, now_epoch())?;
+            // Once the other box has recorded this one.
+            state.request_sync(5);
+        }
+    }
+    store.neighborhood_acceptance_delete(household_founder, acceptance.accepted_at)?;
+    Ok(progress)
+}
+
+/// The invite an acceptance answers, when this neighborhood's founder
+/// sent it to this household and it still stands. It lives in the
+/// founder's own dataset. An invite that does not say who was invited
+/// answers to whoever holds its id.
+fn invite_for_acceptance(
+    state: &ApiState,
+    neighborhood: &crate::neighborhood::tables::ClanConfig,
+    household_founder: &[u8; PUBKEY_SIZE],
+    invite_id: &str,
+) -> Option<crate::frontdoor::tables::FoundingInvite> {
+    let (home, _) = state.hood_homes.get(&neighborhood.neighborhood_founder_pubkey)?;
+    let invite = crate::store::lock_store(&home).founding_invite_get(invite_id).ok().flatten()?;
+    let stands = invite.direction == "outgoing"
+        && invite.is_unresolved()
+        && !invite.is_expired(now_epoch())
+        && invite.neighborhood_founder_pubkey == neighborhood.neighborhood_founder_pubkey
+        && invite.neighborhood_name == neighborhood.neighborhood_name
+        && invite.invited_household_founder_pubkey.is_none_or(|invited| invited == *household_founder);
+    stands.then_some(invite)
+}
+
+/// Tell the neighborhood's founder that a family accepted and waits for
+/// them, and put the family that answered on the invite. The founder's
+/// app admits a family whose own box took delivery (`direct`), as it does
+/// when the invite is sent. A link may have reached anyone, so there the
+/// founder is shown the name and decides.
+fn ask_founder_to_admit(
+    state: &ApiState,
+    invite: &crate::frontdoor::tables::FoundingInvite,
+    acceptance: &NeighborhoodAcceptance,
+) {
+    let founder = &invite.neighborhood_founder_pubkey;
+    let Some((home, _)) = state.hood_homes.get(founder) else {
+        return;
+    };
+    {
+        let store = crate::store::lock_store(&home);
+        let named = store.founding_invite_record_household_name(
+            &invite.invite_id,
+            Some(&acceptance.household_name),
+            Some(&acceptance.household_founder_pubkey),
+        );
+        let marked = store.founding_invite_set_status(&invite.invite_id, "awaiting_founder", None);
+        if let Err(e) = named.and(marked) {
+            neighborhood_reject(&format!("accept: marking the invite failed: {e}"));
+        }
+    }
+    notify_frontdoor_arrival(
+        &home,
+        state.wake_service.as_ref(),
+        &state.hood_homes,
+        &acceptance.household_founder_pubkey,
+    );
+}
+
 /// `POST /neighborhood/accept` — the household founder accepts
-/// a pending admission. Body: `neighborhood_founder_pubkey`,
+/// an admission, or an invite whose admission has not come yet.
+/// Body: `neighborhood_founder_pubkey`,
 /// `household_founder_pubkey`, `household_name`, `accepted_at`,
-/// `accept_signature` (hex). The signature is the household
-/// founder member key over `identity::neighborhood_accept_digest`
-/// and must match the pending admission's name and founder.
+/// `accept_signature` (hex), and optionally `invite_id`, `box`
+/// and `family_roster`. The signature is the household founder
+/// member key over `identity::neighborhood_accept_digest`.
+/// `accepted_at` must be current when it arrives; it is not
+/// checked again if it then waits (William, Dec 22, 2026).
+/// Answers the active member row, or status `awaiting_founder`
+/// when the join completes only once the founder admits the family.
 pub(crate) fn handle_neighborhood_accept(state: &ApiState, request: &Request) -> Response {
     let Some(body) = json_body(request) else {
         neighborhood_reject("accept body is not valid JSON");
@@ -241,28 +330,25 @@ pub(crate) fn handle_neighborhood_accept(state: &ApiState, request: &Request) ->
         return Response::json_error(400, "Missing or invalid accept_signature");
     };
     // Optional founder-signed family roster, recorded as the
-    // family's HOME in the hood store on acceptance.
-    let family_roster = match parse_family_roster_body(&body, &household_founder) {
-        Ok(roster) => roster,
-        Err(r) => return r,
-    };
+    // family's HOME in the hood store when the join completes.
+    if let Err(r) = parse_family_roster_body(&body, &household_founder) {
+        return r;
+    }
     // The family's own box, when it forwards this: accepting also pairs
     // the two boxes for this neighborhood (William, Dec 20, 2026).
     let joining_box = match introduced_box(request, &body) {
         Ok(joining) => joining,
         Err(r) => return r,
     };
-    if joining_box.is_some() {
-        if state.node_pubkey.is_none() {
-            neighborhood_reject("accept: this box has no node key to pair with");
-            return Response::json_error(500, "Node key unavailable");
-        }
-        // Every box in the neighborhood can read an old acceptance, so
-        // only a fresh one may bring a box in.
-        if now_epoch().abs_diff(accepted_at) > crate::sync::NODE_AUTH_WINDOW_SECONDS {
-            neighborhood_reject("accept: accepted_at is not current");
-            return Response::json_error(400, "accepted_at is not current; check the date and time on both boxes");
-        }
+    if joining_box.is_some() && state.node_pubkey.is_none() {
+        neighborhood_reject("accept: this box has no node key to pair with");
+        return Response::json_error(500, "Node key unavailable");
+    }
+    // Every box in the neighborhood can read an old acceptance, so only
+    // a fresh one may bring a family or its box in.
+    if now_epoch().abs_diff(accepted_at) > crate::sync::NODE_AUTH_WINDOW_SECONDS {
+        neighborhood_reject("accept: accepted_at is not current");
+        return Response::json_error(400, "accepted_at is not current; check the date and time on both boxes");
     }
     // Bootstrap TWREQUEST (optional): box-to-box forwarding sends
     // no TWREQUEST headers and is authorized by the body signatures
@@ -303,80 +389,105 @@ pub(crate) fn handle_neighborhood_accept(state: &ApiState, request: &Request) ->
     ) {
         return r;
     }
-    let pending = match store.neighborhood_member_get(&household_founder) {
-        Ok(Some(row)) if row.status == "pending" => row,
-        // Accepted already, but the family's box never heard back and
-        // asks again with a newer signature: pair it all the same.
-        Ok(Some(row))
-            if row.status == "active"
-                && joining_box.is_some()
-                && row.household_name == household_name
-                && row.accepted_at.is_some_and(|before| accepted_at > before) =>
-        {
-            return pair_and_answer(state, &store, &household_founder, joining_box.as_ref());
-        }
-        Ok(Some(_)) => {
-            neighborhood_reject("accept on non-pending admission");
-            return Response::json_error(409, "Household admission is not pending");
-        }
-        Ok(None) => {
-            neighborhood_reject("accept without prior admission");
-            return Response::json_error(404, "No pending admission for this household");
-        }
+    let row = match store.neighborhood_member_get(&household_founder) {
+        Ok(row) => row,
         Err(e) => {
             neighborhood_reject(&format!("accept store error: {e}"));
             return Response::json_error(500, "Internal error");
         }
     };
-    if pending.neighborhood_founder_pubkey != neighborhood_founder || pending.household_name != household_name {
-        neighborhood_reject("accept does not match the pending admission");
-        return Response::json_error(400, "Accept does not match the pending admission");
+    let invite = body
+        .get("invite_id")
+        .and_then(|v| v.as_str())
+        .filter(|id| is_valid_invite_id(id))
+        .zip(store.clan_config_get())
+        .and_then(|(id, clan)| invite_for_acceptance(state, &clan, &household_founder, id));
+    match &row {
+        Some(row) if row.status == "pending" => {
+            if row.household_name != household_name && invite.is_none() {
+                neighborhood_reject("accept does not match the pending admission");
+                return Response::json_error(400, "Accept does not match the pending admission");
+            }
+        }
+        // Accepted already, but the family's box never heard back and
+        // asks again with a newer signature: pair it all the same.
+        Some(row) if row.status == "active" => {
+            let again = joining_box.is_some()
+                && row.household_name == household_name
+                && row.accepted_at.is_some_and(|before| accepted_at > before);
+            if !again {
+                neighborhood_reject("accept by a household that is already a member");
+                return Response::json_error(409, "Household admission is not pending");
+            }
+        }
+        // Not admitted, or not since they left. Only an invite lets an
+        // acceptance wait here: without one anybody could ask to join.
+        ended => {
+            if ended.as_ref().and_then(|row| row.removed_at).is_some_and(|ended| accepted_at <= ended) {
+                neighborhood_reject("accept from before the household's membership ended");
+                return Response::json_error(409, "This acceptance is from before the household left");
+            }
+            if invite.is_none() {
+                neighborhood_reject("accept without an admission or an invite");
+                return Response::json_error(404, "No pending admission for this household");
+            }
+        }
     }
+    let acceptance = NeighborhoodAcceptance {
+        household_founder_pubkey: household_founder,
+        household_name,
+        neighborhood_founder_pubkey: neighborhood_founder,
+        accepted_at,
+        accept_signature,
+        // Checked above; read again by the same rules at completion.
+        details: json!({
+            "invite_id": body.get("invite_id"),
+            "box": body.get("box"),
+            "family_roster": body.get("family_roster"),
+        })
+        .to_string(),
+    };
+    let waiting_before = store.neighborhood_acceptance_get(&household_founder);
     let progress = store
-        .neighborhood_member_accept(&household_founder, &household_name, &neighborhood_founder, accepted_at, &accept_signature)
-        .and_then(|_| store.neighborhood_member_try_complete(&household_founder));
-    match progress {
-        Ok(JoinProgress::Completed) => {
-            record_family_home(state, &store, &household_founder, &household_name, family_roster, accepted_at);
-            pair_and_answer(state, &store, &household_founder, joining_box.as_ref())
+        .neighborhood_member_accept(&acceptance)
+        .and_then(|()| finish_join(state, &store, &household_founder));
+    let mut response = match (progress, invite) {
+        (Ok(JoinProgress::Completed | JoinProgress::Active), _) => {
+            member_row_response(&store, &household_founder, &household_founder)
         }
-        Ok(progress) => {
+        (Ok(JoinProgress::Waiting(_)), Some(invite)) => {
+            drop(store);
+            if matches!(waiting_before, Ok(None)) {
+                ask_founder_to_admit(state, &invite, &acceptance);
+            }
+            Response::json(
+                200,
+                json!({
+                    "status": "awaiting_founder",
+                    "household_founder_pubkey": hex_encode(&household_founder),
+                    "household_name": acceptance.household_name,
+                    "accepted_at": accepted_at,
+                })
+                .to_string(),
+            )
+        }
+        (Ok(progress), _) => {
             neighborhood_reject(&format!("accept did not complete the join: {progress:?}"));
-            Response::json_error(409, "Household admission is not pending")
+            return Response::json_error(409, "Household admission is not pending");
         }
-        Err(e) => {
+        (Err(e), _) => {
             neighborhood_reject(&format!("accept store error: {e}"));
-            Response::json_error(500, "Internal error")
+            return Response::json_error(500, "Internal error");
         }
-    }
-}
-
-/// Answer an acceptance with the member row and, for a family that came
-/// through its own box, pair that box and say how to reach this one.
-fn pair_and_answer(
-    state: &ApiState,
-    store: &crate::store::Store,
-    household_founder: &[u8; PUBKEY_SIZE],
-    joining_box: Option<&crate::boxpairing::tables::FamilyBox>,
-) -> Response {
-    let mut response = member_row_response(store, household_founder, household_founder);
-    let Some(joining) = joining_box.filter(|_| response.status == 200) else {
-        return response;
     };
-    // A family hosted on this very box has nothing to pair.
-    if state.node_pubkey != Some(joining.node_pubkey) {
-        if let Err(e) = store.box_pair_for_family(household_founder, joining, now_epoch()) {
-            neighborhood_reject(&format!("accept: pairing the family's box failed: {e}"));
-            return Response::json_error(500, "Store error");
-        }
-        // Once the other box has recorded this one.
-        state.request_sync(5);
+    // Say how to reach this box, to a family that came through its own.
+    if joining_box.is_some() && response.status == 200 {
+        let Ok(mut body) = serde_json::from_slice::<serde_json::Value>(&response.body) else {
+            return Response::json_error(500, "Internal error");
+        };
+        body["box"] = own_box_json(state, &state.node_address, state.node_api_port);
+        response.body = body.to_string().into_bytes();
     }
-    let Ok(mut body) = serde_json::from_slice::<serde_json::Value>(&response.body) else {
-        return Response::json_error(500, "Internal error");
-    };
-    body["box"] = own_box_json(state, &state.node_address, state.node_api_port);
-    response.body = body.to_string().into_bytes();
     response
 }
 
@@ -535,9 +646,10 @@ pub(crate) fn handle_neighborhood_found(state: &ApiState, request: &Request) -> 
         .neighborhood_member_admit(&requester, &founding_household_name, &requester, founded_at, &admit_signature)
         .is_err()
         || store
-            .neighborhood_member_accept(&requester, &founding_household_name, &requester, founded_at, &accept_signature)
+            .neighborhood_member_accept(&NeighborhoodAcceptance::new(&requester, &founding_household_name, &requester, founded_at, &accept_signature))
             .is_err()
         || !matches!(store.neighborhood_member_try_complete(&requester), Ok(JoinProgress::Completed))
+        || store.neighborhood_acceptance_delete(&requester, founded_at).is_err()
     {
         return Response::json_error(500, "Store error");
     }
@@ -866,8 +978,8 @@ pub(crate) fn handle_neighborhood_withdraw(state: &ApiState, request: &Request) 
 }
 
 /// `POST /neighborhood/decline` — decline cleanup on the
-/// founding hood: deletes the still-`pending` admission of a
-/// household whose founder declined, so nothing about that
+/// founding hood: deletes the still-`pending` admission, and any
+/// waiting acceptance, of a household whose founder declined, so nothing about that
 /// family persists in the clan. Body: `invite_id`,
 /// `neighborhood_founder_pubkey`, `household_founder_pubkey`,
 /// `declined_at`, `signature` (household founder over
@@ -916,11 +1028,14 @@ pub(crate) fn handle_neighborhood_decline(state: &ApiState, request: &Request) -
     }
     let store = crate::store::lock_store(&state.store);
     match store.neighborhood_member_get(&household_founder) {
-        Ok(Some(row)) if row.status != "pending" => {
-            founding_reject("decline cleanup on a non-pending admission");
+        Ok(Some(row)) if row.status == "active" => {
+            founding_reject("decline cleanup on a member");
             Response::json_error(409, "Household admission is not pending")
         }
-        Ok(_) => match store.neighborhood_member_delete_pending(&household_founder) {
+        Ok(_) => match store
+            .neighborhood_member_delete_pending(&household_founder)
+            .and_then(|row| Ok(store.neighborhood_acceptance_delete(&household_founder, u64::MAX)? || row))
+        {
             Ok(cleaned) => Response::json(
                 200,
                 json!({ "status": "declined", "cleaned": cleaned, "invite_id": invite_id }).to_string(),

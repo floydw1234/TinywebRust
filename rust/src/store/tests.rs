@@ -3662,11 +3662,16 @@ impl Join {
         let signature = self.neighborhood.sign(&digest).to_bytes();
         store.neighborhood_member_admit(&self.hf(), name, &self.nf(), at, &signature).unwrap();
     }
-    fn accept(&self, store: &Store, name: &str, at: u64) -> bool {
+    fn accept(&self, store: &Store, name: &str, at: u64) {
         use ed25519_dalek::Signer as _;
         let digest = crate::identity::neighborhood_accept_digest(&self.nf(), &self.hf(), name, at);
-        let signature = self.household.sign(&digest).to_bytes();
-        store.neighborhood_member_accept(&self.hf(), name, &self.nf(), at, &signature).unwrap()
+        self.accept_signed(store, name, at, &self.household.sign(&digest).to_bytes());
+    }
+    fn accept_signed(&self, store: &Store, name: &str, at: u64, signature: &[u8]) {
+        let acceptance = crate::neighborhood::tables::NeighborhoodAcceptance::new(
+            &self.hf(), name, &self.nf(), at, signature,
+        );
+        store.neighborhood_member_accept(&acceptance).unwrap();
     }
     fn progress(&self, store: &Store) -> crate::neighborhood::tables::JoinProgress {
         store.neighborhood_member_try_complete(&self.hf()).unwrap()
@@ -3679,27 +3684,25 @@ fn a_join_completes_the_same_in_either_order() {
     let join = Join::new();
 
     let admit_first = test_store();
-    assert_eq!(join.progress(&admit_first), JoinProgress::NotPending);
+    assert_eq!(join.progress(&admit_first), JoinProgress::NotJoining);
     join.admit(&admit_first, "Family", 100);
     assert_eq!(join.progress(&admit_first), JoinProgress::Waiting(MissingApproval::Acceptance));
-    assert!(join.accept(&admit_first, "Family", 101));
+    join.accept(&admit_first, "Family", 101);
     // Recording alone never makes a member.
     assert_eq!(admit_first.neighborhood_member_get(&join.hf()).unwrap().unwrap().status, "pending");
     assert_eq!(join.progress(&admit_first), JoinProgress::Completed);
 
     let accept_first = test_store();
-    assert!(join.accept(&accept_first, "Family", 101));
+    join.accept(&accept_first, "Family", 101);
     assert_eq!(join.progress(&accept_first), JoinProgress::Waiting(MissingApproval::Admission));
+    assert!(accept_first.neighborhood_members_list().unwrap().is_empty(), "on no list before the founder admits them");
     join.admit(&accept_first, "Family", 100);
-    assert_eq!(accept_first.neighborhood_member_get(&join.hf()).unwrap().unwrap().status, "pending");
     assert_eq!(join.progress(&accept_first), JoinProgress::Completed);
 
     let row = accept_first.neighborhood_member_get(&join.hf()).unwrap().unwrap();
     assert_eq!(row.status, "active");
     assert_eq!(Some(row), admit_first.neighborhood_member_get(&join.hf()).unwrap());
-    // Completing is idempotent, and an active row takes no acceptance.
-    assert_eq!(join.progress(&accept_first), JoinProgress::NotPending);
-    assert!(!join.accept(&accept_first, "Family", 102));
+    assert_eq!(join.progress(&accept_first), JoinProgress::Active);
 }
 
 #[test]
@@ -3707,20 +3710,24 @@ fn a_join_waits_for_approvals_that_verify_and_agree() {
     use crate::neighborhood::tables::{JoinProgress, MissingApproval};
     let join = Join::new();
     let store = test_store();
-    let (hf, nf) = (join.hf(), join.nf());
 
-    store.neighborhood_member_admit(&hf, "Family", &nf, 100, &[7; 64]).unwrap();
-    assert!(join.accept(&store, "Family", 101));
+    store.neighborhood_member_admit(&join.hf(), "Family", &join.nf(), 100, &[7; 64]).unwrap();
+    join.accept(&store, "Family", 101);
     assert_eq!(join.progress(&store), JoinProgress::Waiting(MissingApproval::Admission));
 
-    // Admitted under another name than the one accepted.
-    join.admit(&store, "Other", 102);
+    join.admit(&store, "Family", 102);
+    join.accept_signed(&store, "Family", 103, &[7; 64]);
     assert_eq!(join.progress(&store), JoinProgress::Waiting(MissingApproval::Acceptance));
-    store.neighborhood_member_accept(&hf, "Other", &nf, 103, &[7; 64]).unwrap();
-    assert_eq!(join.progress(&store), JoinProgress::Waiting(MissingApproval::Acceptance));
-    assert_eq!(store.neighborhood_member_get(&hf).unwrap().unwrap().status, "pending");
 
-    assert!(join.accept(&store, "Other", 104));
+    // The family goes by another name than the one admitted.
+    join.accept(&store, "Renamed", 104);
+    assert_eq!(join.progress(&store), JoinProgress::Waiting(MissingApproval::Admission));
+    assert_eq!(store.neighborhood_member_get(&join.hf()).unwrap().unwrap().status, "pending");
+    // An older acceptance does not replace a newer one.
+    join.accept(&store, "Family", 101);
+    assert_eq!(join.progress(&store), JoinProgress::Waiting(MissingApproval::Admission));
+
+    join.admit(&store, "Renamed", 105);
     assert_eq!(join.progress(&store), JoinProgress::Completed);
 }
 
@@ -3730,16 +3737,22 @@ fn an_ended_membership_needs_a_new_acceptance() {
     let join = Join::new();
     let store = test_store();
     join.admit(&store, "Family", 100);
-    assert!(join.accept(&store, "Family", 101));
+    join.accept(&store, "Family", 101);
     assert_eq!(join.progress(&store), JoinProgress::Completed);
     let mut ended = store.neighborhood_member_get(&join.hf()).unwrap().unwrap();
     ended.status = "removed".to_string();
     ended.removed_at = Some(200);
     store.neighborhood_household_remove_safe(&ended).unwrap();
-
-    assert!(!join.accept(&store, "Family", 101));
-    assert_eq!(join.progress(&store), JoinProgress::NotPending);
+    assert_eq!(join.progress(&store), JoinProgress::NotJoining);
     // Admitting again must not revive the acceptance they gave before.
     join.admit(&store, "Family", 300);
     assert_eq!(join.progress(&store), JoinProgress::Waiting(MissingApproval::Acceptance));
+
+    // Sync repeats a removal; an acceptance given since then outlives it.
+    store.neighborhood_member_delete_pending(&join.hf()).unwrap();
+    store.neighborhood_household_remove_safe(&ended).unwrap();
+    join.accept(&store, "Family", 301);
+    store.neighborhood_household_remove_safe(&ended).unwrap();
+    assert_eq!(join.progress(&store), JoinProgress::Waiting(MissingApproval::Admission));
+    assert_eq!(store.neighborhood_member_get(&join.hf()).unwrap().unwrap().status, "removed");
 }
