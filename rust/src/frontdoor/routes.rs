@@ -378,6 +378,17 @@ fn require_family_representative(
 /// one (or when delivery fails) the link + 3 words remain
 /// the transport (`transport: "words"`).
 ///
+/// The invite operation may also carry the founder's admission of
+/// the invited household — `admitted_at` and `admit_signature`
+/// (the neighborhood founder's member signature over
+/// `identity::neighborhood_admit_digest`, the same proof
+/// `POST /neighborhood/admit` takes). Creating the invite IS the
+/// founder's approval of that household, so the founding box
+/// records the pending admission in the neighborhood dataset as
+/// part of this one signed operation; there is no separate admit
+/// step for the founder to take. An invite that names no household
+/// (box-URL-only) carries no admission, exactly as before.
+///
 /// Only the founder of the neighborhood the invite names may send it,
 /// by that neighborhood's own record on this box.
 pub(crate) fn handle_neighborhood_invite(
@@ -452,6 +463,59 @@ pub(crate) fn handle_neighborhood_invite(
             }
         }
     }
+    // The founder's admission, when this operation carries one:
+    // both proof fields or neither, and the operation must name
+    // the household it admits (by body, or learned from the target
+    // box above). Verified here, before anything is stored, so a
+    // bad proof issues no invite.
+    let admission = match (body.get("admitted_at"), body.get("admit_signature")) {
+        (None, None) => None,
+        (Some(at), Some(sig)) => {
+            let (Some(admitted_at), Some(signature)) = (
+                at.as_u64(),
+                sig.as_str()
+                    .and_then(hex_decode)
+                    .filter(|b| b.len() == 64),
+            ) else {
+                founding_reject("invite admission proof malformed");
+                return Response::json_error(400, "Missing or invalid admitted_at/admit_signature");
+            };
+            let (Some(household), name) = (
+                invite.invited_household_founder_pubkey,
+                invite.invited_household_name.trim(),
+            ) else {
+                founding_reject("invite carries an admission for a household it does not name");
+                return Response::json_error(
+                    400,
+                    "Invite does not name the household it admits",
+                );
+            };
+            if name.is_empty() {
+                founding_reject("invite carries an admission for a household it does not name");
+                return Response::json_error(
+                    400,
+                    "Invite does not name the household it admits",
+                );
+            }
+            if crate::identity::verify_neighborhood_admit(
+                &requester,
+                &household,
+                name,
+                admitted_at,
+                &signature,
+            )
+            .is_err()
+            {
+                founding_reject("invite admit signature rejected");
+                return Response::json_error(401, "Invalid admit signature");
+            }
+            Some((household, name.to_string(), admitted_at, signature))
+        }
+        _ => {
+            founding_reject("invite admission proof is incomplete");
+            return Response::json_error(400, "Missing or invalid admitted_at/admit_signature");
+        }
+    };
     invite.direction = "outgoing".to_string();
     invite.status = "pending".to_string();
     invite.transport = "words".to_string();
@@ -464,6 +528,34 @@ pub(crate) fn handle_neighborhood_invite(
             return Response::json_error(409, "Invite already exists");
         }
         if store.founding_invite_create(&mut invite).is_err() {
+            return Response::json_error(500, "Store error");
+        }
+    }
+    // Record the admission in the neighborhood dataset that owns
+    // it (its one writer, `neighborhood_member_admit`), as part of
+    // this same operation and before delivery is attempted: a
+    // delivered invite then always has its pending admission on
+    // the founding box. A store failure cancels the just-created
+    // invite rather than leaving an invite whose acceptance the
+    // founding box would refuse.
+    if let Some((household, household_name, admitted_at, signature)) = &admission {
+        let hood = on_box.and_then(|router| router.dataset_state(&invite.neighborhood_dataset));
+        let recorded = match hood.filter(|s| s.is_neighborhood) {
+            Some(hood) => crate::store::lock_store(&hood.store).neighborhood_member_admit(
+                household,
+                household_name,
+                &requester,
+                *admitted_at,
+                signature,
+            ),
+            None => Err(crate::store::Error::InvalidArgument(
+                "neighborhood dataset is not served on this box".to_string(),
+            )),
+        };
+        if let Err(e) = recorded {
+            founding_reject(&format!("invite admission record failed: {e}"));
+            let store = crate::store::lock_store(&state.store);
+            let _ = store.founding_invite_set_status(&invite.invite_id, "cancelled", Some(now));
             return Response::json_error(500, "Store error");
         }
     }

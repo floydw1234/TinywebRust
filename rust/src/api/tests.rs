@@ -3180,6 +3180,160 @@ fn neighborhood_join_needs_both_signed_approvals() {
     assert_eq!(resp.status, 401);
 }
 
+/// Phone-flow shape (hood-founder-admission-missing-step): the
+/// founding box records the founder's admission inside the signed
+/// invite-create operation, so no separate `/neighborhood/admit`
+/// call exists anywhere in the flow; delivery, inbox accept, and
+/// the forwarded hood accept then succeed.
+#[test]
+fn invite_create_records_the_founders_admission() {
+    use ed25519_dalek::Signer as _;
+    let now = now_epoch();
+    let fa = make_identity(61, 62, "phone", now);
+    let hb = make_identity(71, 72, "phone", now);
+    let recovery_pk = SigningKey::from_bytes(&[99u8; 32]).verifying_key().to_bytes();
+    let router = test_router_with_hood_home_carry();
+    test_found_hood_via_primary(&router, &fa, &recovery_pk, now, "Maple Clan", "Founding Household");
+    let household_id = hex_encode(&fa.member_pk);
+    let state_b = empty_state();
+    seed_founder(&state_b, &hb, &recovery_pk, now);
+    {
+        let store = state_b.store.lock().unwrap();
+        store.household_set_name("Household B", &hb.member_pk, now).unwrap();
+    }
+    let expires = now + REMOTE_INVITE_TTL_SECONDS;
+    let make_invite = |seed: u8, admit_at: u64, admit_sig: &[u8]| {
+        let id_bytes = [seed; 16];
+        let word_key = crate::identity::remote_invite_word_key(&id_bytes, "maple river stone");
+        let verifier = crate::identity::remote_invite_verifier_hash(&word_key);
+        let sig = fa.member.sign(&crate::identity::remote_invite_digest(
+            &id_bytes,
+            enroll_role_byte(crate::family::tables::HouseholdMemberRole::User),
+            &fa.member_pk,
+            enroll_kind_byte(crate::family::tables::MembershipKind::Resident),
+            &household_id,
+            expires,
+            &verifier,
+        )).to_bytes();
+        json!({
+            "invite_id": hex_encode(&id_bytes),
+            "neighborhood_name": "Maple Clan",
+            "neighborhood_dataset": "hood",
+            "neighborhood_founder_pubkey": household_id,
+            "neighborhood_household_id": household_id,
+            "founding_box_url": "",
+            "invited_household_founder_pubkey": hex_encode(&hb.member_pk),
+            "invited_household_name": "Household B",
+            "member_families": [{ "household_founder_pubkey": household_id, "household_name": "Founding Household" }],
+            "expires_at": expires,
+            "verifier_hash": hex_encode(&verifier),
+            "sealed_payload": "c2VhbGVkLWZvdW5kaW5nLWludml0ZQ",
+            "signature": hex_encode(&sig),
+            "admitted_at": admit_at,
+            "admit_signature": hex_encode(&admit_sig),
+        })
+    };
+    let hood_members = |router: &DatasetRouter| -> serde_json::Value {
+        let resp = router.handle(&prefixed(
+            signed_request(&fa.member, &fa.member_pk, "GET", "/neighborhood/members", "", now_epoch()),
+            "/d/hood",
+        ));
+        assert_eq!(resp.status, 200, "members: {}", String::from_utf8_lossy(&resp.body));
+        serde_json::from_slice(&resp.body).unwrap()
+    };
+    // A forged admission proof issues no invite and records nothing.
+    let forged = make_invite(0xC1, now, &[0u8; 64]);
+    let resp = router.handle(&signed_request_with_body(
+        &fa.member, &fa.member_pk, "POST", "/neighborhood/invite", "", now_epoch(),
+        &forged.to_string().into_bytes(),
+    ));
+    assert_eq!(resp.status, 401, "forged admission: {}", String::from_utf8_lossy(&resp.body));
+    assert_eq!(hood_members(&router)["count"], 1);
+    // Founder-signed invite create, carrying the admission in the
+    // same operation: no `/neighborhood/admit` call is made.
+    let admit_at = now;
+    let admit_sig = fa.member.sign(&crate::identity::neighborhood_admit_digest(
+        &fa.member_pk, &hb.member_pk, "Household B", admit_at,
+    )).to_bytes();
+    let payload = make_invite(0xC2, admit_at, &admit_sig);
+    let invite_id = payload["invite_id"].as_str().unwrap().to_string();
+    let resp = router.handle(&signed_request_with_body(
+        &fa.member, &fa.member_pk, "POST", "/neighborhood/invite", "", now_epoch(),
+        &payload.to_string().into_bytes(),
+    ));
+    assert_eq!(resp.status, 200, "issue invite: {}", String::from_utf8_lossy(&resp.body));
+    // The founding hood already holds Household B as pending.
+    let members = hood_members(&router);
+    assert_eq!(members["count"], 2, "founding household + admitted household");
+    let admitted = members["members"].as_array().unwrap().iter()
+        .find(|m| m["household_founder_pubkey"] == hex_encode(&hb.member_pk))
+        .expect("admission recorded at invite create");
+    assert_eq!(admitted["status"], "pending");
+    assert_eq!(admitted["admit_signature"], hex_encode(&admit_sig));
+    // Delivery into B's Front Door inbox.
+    let mut deliver_req = bare_request("POST", "/frontdoor/inbox/deliver");
+    deliver_req.body = payload.to_string().into_bytes();
+    let resp = handle_request(&state_b, &deliver_req);
+    assert_eq!(resp.status, 200, "deliver: {}", String::from_utf8_lossy(&resp.body));
+    // Inbox accept passes every gate on B's box and reaches the
+    // founding-box step (502 only: the in-process invite names no
+    // founding box URL to forward to).
+    let accepted_at = now + 30;
+    let accept_sig = hb.member.sign(&crate::identity::neighborhood_accept_digest(
+        &fa.member_pk, &hb.member_pk, "Household B", accepted_at,
+    )).to_bytes();
+    let accept_body = json!({
+        "invite_id": invite_id, "accepted_at": accepted_at,
+        "accept_signature": hex_encode(&accept_sig),
+    }).to_string().into_bytes();
+    let resp = handle_request(&state_b, &signed_request_with_body(
+        &hb.member, &hb.member_pk, "POST", "/frontdoor/inbox/accept", "", now_epoch(), &accept_body,
+    ));
+    assert_eq!(resp.status, 502, "inbox accept: {}", String::from_utf8_lossy(&resp.body));
+    assert!(String::from_utf8_lossy(&resp.body).contains("Founding box unreachable"));
+    // The forwarded accept — the exact body the inbox accept sends
+    // to the founding hood — now succeeds instead of 404ing.
+    let mut req = bare_request("POST", "/neighborhood/accept");
+    req.body = json!({
+        "neighborhood_founder_pubkey": household_id,
+        "household_founder_pubkey": hex_encode(&hb.member_pk),
+        "household_name": "Household B", "accepted_at": accepted_at,
+        "accept_signature": hex_encode(&accept_sig),
+    }).to_string().into_bytes();
+    let resp = router.handle(&prefixed(req, "/d/hood"));
+    assert_eq!(resp.status, 200, "forwarded accept: {}", String::from_utf8_lossy(&resp.body));
+    let v: serde_json::Value = serde_json::from_slice(&resp.body).unwrap();
+    assert_eq!(v["status"], "active");
+    assert_eq!(v["accept_signature"], hex_encode(&accept_sig));
+}
+
+/// The gate itself is unchanged: an accept for a household that
+/// never went through an approved invite still 404s.
+#[test]
+fn accept_with_no_admission_still_404s() {
+    use ed25519_dalek::Signer as _;
+    let now = now_epoch();
+    let fa = make_identity(61, 62, "phone", now);
+    let hb = make_identity(71, 72, "phone", now);
+    let recovery_pk = SigningKey::from_bytes(&[99u8; 32]).verifying_key().to_bytes();
+    let router = test_router_with_hood_home_carry();
+    test_found_hood_via_primary(&router, &fa, &recovery_pk, now, "Maple Clan", "Founding Household");
+    let accepted_at = now + 30;
+    let accept_sig = hb.member.sign(&crate::identity::neighborhood_accept_digest(
+        &fa.member_pk, &hb.member_pk, "Household B", accepted_at,
+    )).to_bytes();
+    let mut req = bare_request("POST", "/neighborhood/accept");
+    req.body = json!({
+        "neighborhood_founder_pubkey": hex_encode(&fa.member_pk),
+        "household_founder_pubkey": hex_encode(&hb.member_pk),
+        "household_name": "Household B", "accepted_at": accepted_at,
+        "accept_signature": hex_encode(&accept_sig),
+    }).to_string().into_bytes();
+    let resp = router.handle(&prefixed(req, "/d/hood"));
+    assert_eq!(resp.status, 404, "accept without admission: {}", String::from_utf8_lossy(&resp.body));
+    assert!(String::from_utf8_lossy(&resp.body).contains("No pending admission for this household"));
+}
+
 #[test]
 fn founding_flow_found_invite_inbox_decline_burn_remove_withdraw() {
     use ed25519_dalek::Signer as _;
