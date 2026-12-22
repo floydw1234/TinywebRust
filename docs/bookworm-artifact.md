@@ -1,6 +1,21 @@
 # Bookworm-class tinyweb artifact (aarch64-debian-12)
 
-Verdict: **ACHIEVED** via the feature-flag route. Reproduce with:
+Update (Dec 22, 2026, briefs/BRIEF-onnxbookworm.md): bookworm now
+builds **with ONNX**. The scripts below no longer use
+`--no-default-features` on bookworm: they build ONNX Runtime
+1.20.1 from source with bookworm's GCC 12 (plus CMake 3.28 from
+PyPI inside the build container, the pinned Eigen archive, and a
+standalone RE2/Abseil build from ORT's fetched sources), merge
+its static archives into one `libonnxruntime.a`, and link tinyweb
+against it via `ORT_LIB_LOCATION`. The artifact is a single
+binary, requires at most GLIBC_2.34 / GLIBCXX_3.4.29, and its
+scanner reports `classifier=onnx-minilm` in a clean bookworm
+container. The wordlist classifier remains the fallback only
+where ONNX genuinely cannot run (`--no-default-features`, or
+ONNX initialisation failure at runtime). The Dec 15 feature-flag
+history below is kept as the record of how bookworm first shipped.
+
+Verdict: **ACHIEVED** via the feature-flag route (Dec 15, superseded above). Reproduce with:
 
 ```bash
 scripts/build-bookworm.sh            # build + smoke verify
