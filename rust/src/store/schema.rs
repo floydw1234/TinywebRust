@@ -12,7 +12,11 @@ use super::{Error, Result, PUBKEY_SIZE};
 type Step = fn(&Connection) -> Result<()>;
 
 /// Step `n` brings a database from version `n - 1` to version `n`.
-static STEPS: &[Step] = &[everything_before_versions, notification_tables];
+static STEPS: &[Step] = &[
+    everything_before_versions,
+    notification_tables,
+    box_pair_household_founder_column,
+];
 
 /// Step 2: the push module's notification tables (Wave 6):
 /// one control record per (member, dataset) — the dataset is
@@ -25,6 +29,14 @@ fn notification_tables(conn: &Connection) -> Result<()> {
          CREATE TABLE IF NOT EXISTS notification_digest_queue ( id INTEGER PRIMARY KEY AUTOINCREMENT, member_pubkey BLOB NOT NULL, category TEXT NOT NULL, actor_pubkey BLOB, created_at INTEGER NOT NULL DEFAULT 0, delivered INTEGER NOT NULL DEFAULT 0);",
     )?;
     Ok(())
+}
+
+/// Step 3: `household_founder_pubkey` on `box_pair_requests`. It was
+/// appended to `ADDED_COLUMNS` after step 1 had shipped, so databases
+/// that had already taken step 1 never received it. Fresh databases
+/// get it from step 1, so this no-ops for them.
+fn box_pair_household_founder_column(conn: &Connection) -> Result<()> {
+    add_column(conn, "box_pair_requests", "household_founder_pubkey", "BLOB")
 }
 
 /// Take the steps this database has not taken. Each is all or nothing.
