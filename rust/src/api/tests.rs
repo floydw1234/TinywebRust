@@ -3710,6 +3710,177 @@ fn nameless_phone_invite_resolves_to_own_household_and_accepts() {
     assert!(String::from_utf8_lossy(&resp.body).contains("Invite does not name this household"));
 }
 
+/// Multi-dataset delivery (hood-invite-delivery-primary-inbox-
+/// multidataset): a box whose invited family lives in a
+/// non-primary home dataset receives root box-to-box delivery
+/// into that family's inbox, not the primary's. The founder reads
+/// and answers it through their own dataset's Front Door; the
+/// primary founder's inbox is untouched. Primary-addressed
+/// delivery behaves exactly as before.
+#[test]
+fn frontdoor_delivery_routes_to_sub_dataset_family_inbox() {
+    use ed25519_dalek::Signer as _;
+    let now = now_epoch();
+    let recovery_pk = SigningKey::from_bytes(&[99u8; 32]).verifying_key().to_bytes();
+    let issuer = make_identity(61, 62, "phone", now);
+    let primary_founder = make_identity(31, 32, "phone", now);
+    let sub_founder = make_identity(41, 42, "phone", now);
+
+    let primary_state = empty_state();
+    seed_founder(&primary_state, &primary_founder, &recovery_pk, now);
+    {
+        let store = primary_state.store.lock().unwrap();
+        store.household_set_name("Primary Household", &primary_founder.member_pk, now).unwrap();
+    }
+    let sub_state = empty_state();
+    seed_founder(&sub_state, &sub_founder, &recovery_pk, now);
+    {
+        let store = sub_state.store.lock().unwrap();
+        store.household_set_name("Sub Household", &sub_founder.member_pk, now).unwrap();
+    }
+    let primary_store = primary_state.store.clone();
+    let sub_store = sub_state.store.clone();
+    let router = DatasetRouter::new(primary_state).with_dataset("parents", sub_state);
+
+    let household_id = hex_encode(&issuer.member_pk);
+    let expires = now + REMOTE_INVITE_TTL_SECONDS;
+    let make_invite = |seed: u8, invited: &TestIdentity, invited_name: &str| {
+        let id_bytes = [seed; 16];
+        let invite_id = hex_encode(&id_bytes);
+        let word_key = crate::identity::remote_invite_word_key(&id_bytes, "maple river stone");
+        let verifier = crate::identity::remote_invite_verifier_hash(&word_key);
+        let sig = issuer.member.sign(&crate::identity::remote_invite_digest(
+            &id_bytes,
+            enroll_role_byte(crate::family::tables::HouseholdMemberRole::User),
+            &issuer.member_pk,
+            enroll_kind_byte(crate::family::tables::MembershipKind::Resident),
+            &household_id,
+            expires,
+            &verifier,
+        )).to_bytes();
+        let payload = json!({
+            "invite_id": invite_id,
+            "neighborhood_name": "Maple Clan",
+            "neighborhood_dataset": "hood",
+            "neighborhood_founder_pubkey": household_id,
+            "neighborhood_household_id": household_id,
+            "founding_box_url": "",
+            "invited_household_founder_pubkey": hex_encode(&invited.member_pk),
+            "invited_household_name": invited_name,
+            "member_families": [{ "household_founder_pubkey": household_id, "household_name": "Founding Household" }],
+            "expires_at": expires,
+            "verifier_hash": hex_encode(&verifier),
+            "sealed_payload": "c2VhbGVkLWZvdW5kaW5nLWludml0ZQ",
+            "signature": hex_encode(&sig),
+        });
+        (invite_id, word_key, payload)
+    };
+    let deliver_root = |payload: &serde_json::Value| {
+        let mut req = bare_request("POST", "/frontdoor/inbox/deliver");
+        req.body = payload.to_string().into_bytes();
+        router.handle(&req)
+    };
+    let inbox_ids = |prefix: &str, who: &TestIdentity| -> (u16, Vec<String>) {
+        let resp = router.handle(&prefixed(
+            signed_request(&who.member, &who.member_pk, "GET", "/frontdoor/inbox", "", now_epoch()),
+            prefix,
+        ));
+        let ids = serde_json::from_slice::<serde_json::Value>(&resp.body)
+            .ok()
+            .and_then(|v| v["incoming"].as_array().map(|rows| {
+                rows.iter().filter_map(|r| r["invite_id"].as_str().map(|s| s.to_string())).collect()
+            }))
+            .unwrap_or_default();
+        (resp.status, ids)
+    };
+
+    // Delivery naming the sub-dataset founder lands in that
+    // family's store, not the primary's.
+    let (invite_sub, _wk, payload_sub) = make_invite(0xB1, &sub_founder, "Sub Household");
+    let resp = deliver_root(&payload_sub);
+    assert_eq!(resp.status, 200, "deliver sub: {}", String::from_utf8_lossy(&resp.body));
+    assert!(primary_store.lock().unwrap().founding_invite_get(&invite_sub).unwrap().is_none(),
+        "sub-dataset invite must not land in the primary store");
+    assert!(sub_store.lock().unwrap().founding_invite_get(&invite_sub).unwrap().is_some(),
+        "sub-dataset invite must land in its family's store");
+    // The sub founder cannot read the primary inbox (a different
+    // store) and can read their own dataset's inbox.
+    assert_eq!(inbox_ids("", &sub_founder).0, 401);
+    let (status, ids) = inbox_ids("/d/parents", &sub_founder);
+    assert_eq!(status, 200);
+    assert!(ids.contains(&invite_sub), "sub inbox: {ids:?}");
+    assert_eq!(inbox_ids("/d/parents", &primary_founder).0, 401);
+    assert!(!inbox_ids("", &primary_founder).1.contains(&invite_sub));
+
+    // Acceptable by that founder through their dataset: a valid
+    // accept signature passes every gate and reaches only the
+    // URL-less founding-box refusal (502), as on a primary box.
+    let accepted_at = now + 30;
+    let accept_sig = sub_founder.member.sign(&crate::identity::neighborhood_accept_digest(
+        &issuer.member_pk, &sub_founder.member_pk, "Sub Household", accepted_at,
+    )).to_bytes();
+    let accept_body = json!({
+        "invite_id": invite_sub, "accepted_at": accepted_at,
+        "accept_signature": hex_encode(&accept_sig),
+    }).to_string().into_bytes();
+    let resp = router.handle(&prefixed(
+        signed_request_with_body(&sub_founder.member, &sub_founder.member_pk, "POST", "/frontdoor/inbox/accept", "", now_epoch(), &accept_body),
+        "/d/parents",
+    ));
+    assert_eq!(resp.status, 502, "sub accept: {}", String::from_utf8_lossy(&resp.body));
+    assert!(String::from_utf8_lossy(&resp.body).contains("Founding box unreachable"));
+    // The same accept at root finds no invite in the primary.
+    let resp = router.handle(&signed_request_with_body(
+        &sub_founder.member, &sub_founder.member_pk, "POST", "/frontdoor/inbox/accept", "", now_epoch(), &accept_body,
+    ));
+    assert_eq!(resp.status, 401, "root accept by sub founder: {}", String::from_utf8_lossy(&resp.body));
+
+    // Decline completes locally through the sub dataset.
+    let declined_at = now + 40;
+    let decline_sig = sub_founder.member.sign(&crate::identity::neighborhood_decline_digest(
+        &issuer.member_pk, &sub_founder.member_pk, &invite_sub, declined_at,
+    )).to_bytes();
+    let decline_body = json!({
+        "invite_id": invite_sub, "declined_at": declined_at,
+        "signature": hex_encode(&decline_sig),
+    }).to_string().into_bytes();
+    let resp = router.handle(&prefixed(
+        signed_request_with_body(&sub_founder.member, &sub_founder.member_pk, "POST", "/frontdoor/inbox/decline", "", now_epoch(), &decline_body),
+        "/d/parents",
+    ));
+    assert_eq!(resp.status, 200, "sub decline: {}", String::from_utf8_lossy(&resp.body));
+    assert_eq!(
+        sub_store.lock().unwrap().founding_invite_get(&invite_sub).unwrap().unwrap().status,
+        "declined",
+    );
+
+    // Redeem (words) through the root lands in the same family's
+    // inbox through the same routing.
+    let (invite_words, word_key, payload_words) = make_invite(0xB2, &sub_founder, "Sub Household");
+    let mut redeem = payload_words.clone();
+    redeem["word_key"] = json!(hex_encode(&word_key));
+    let mut req = bare_request("POST", "/frontdoor/inbox/redeem");
+    req.body = redeem.to_string().into_bytes();
+    let resp = router.handle(&req);
+    assert_eq!(resp.status, 200, "redeem sub: {}", String::from_utf8_lossy(&resp.body));
+    assert!(primary_store.lock().unwrap().founding_invite_get(&invite_words).unwrap().is_none());
+    assert!(sub_store.lock().unwrap().founding_invite_get(&invite_words).unwrap().is_some());
+    assert!(inbox_ids("/d/parents", &sub_founder).1.contains(&invite_words));
+
+    // Primary-dataset delivery is unchanged: it lands in the
+    // primary store, is absent from the sub store, and reads at
+    // root exactly as today.
+    let (invite_primary, _wk2, payload_primary) = make_invite(0xB3, &primary_founder, "Primary Household");
+    let resp = deliver_root(&payload_primary);
+    assert_eq!(resp.status, 200, "deliver primary: {}", String::from_utf8_lossy(&resp.body));
+    assert!(primary_store.lock().unwrap().founding_invite_get(&invite_primary).unwrap().is_some());
+    assert!(sub_store.lock().unwrap().founding_invite_get(&invite_primary).unwrap().is_none());
+    let (status, ids) = inbox_ids("", &primary_founder);
+    assert_eq!(status, 200);
+    assert!(ids.contains(&invite_primary), "primary inbox: {ids:?}");
+    assert!(!inbox_ids("/d/parents", &sub_founder).1.contains(&invite_primary));
+}
+
 // -- hood-removal purge (server slice) ----------------------
 
 fn purge_two_boxes(

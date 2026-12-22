@@ -1016,6 +1016,30 @@ impl DatasetRouter {
         &self.primary
     }
 
+    /// Every home dataset this box serves (primary first, then
+    /// non-neighborhood extras): the datasets that can hold a
+    /// family's Front Door inbox. Neighborhood datasets serve no
+    /// Front Door and are never candidates.
+    pub(crate) fn home_dataset_states(&self) -> Vec<ApiState> {
+        let mut out = vec![self.primary.clone()];
+        out.extend(
+            self.extras
+                .read()
+                .unwrap()
+                .iter()
+                .filter(|(_, state)| !state.is_neighborhood)
+                .map(|(_, state)| state.clone()),
+        );
+        out
+    }
+
+    /// Whether `state` is this router's primary dataset (root
+    /// addressing), as opposed to a dataset a request addressed
+    /// explicitly under `/d/<name>/`.
+    pub(crate) fn is_primary_state(&self, state: &ApiState) -> bool {
+        Arc::ptr_eq(&state.store, &self.primary.store)
+    }
+
     /// Dispatch with the dev bench layer (when enabled) in front
     /// of [`Self::handle_dispatch`]: `/api` strip, dev gate, then
     /// existing dispatch, then bench static / SPA fallback.

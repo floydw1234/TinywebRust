@@ -8,7 +8,7 @@ use crate::api::{ApiState, json_body, json_hex_32};
 use crate::api::http::{Request, Response};
 use crate::store::{now_epoch, PUBKEY_SIZE};
 use crate::api::auth::{authenticate_enrolled, enforce, load_person};
-use crate::api::datasets::DatasetRouter;
+use crate::api::datasets::{dataset_founder_pubkey, DatasetRouter};
 use crate::neighborhood::routes::founding_reject;
 use crate::boxpairing::routes::{family_box_from_json, own_box_json};
 use crate::boxpairing::tables::FamilyBox;
@@ -430,12 +430,78 @@ pub(crate) fn handle_neighborhood_invite(
     Response::json(200, out.to_string())
 }
 
+/// The home dataset an incoming invite belongs to on this box.
+/// Root delivery/redeem is addressed to the box, not to a dataset
+/// (dataset names are box-local, so a sending box cannot name
+/// one), so the invite itself names its home: the invited
+/// household founder's dataset when that family lives here, else
+/// the one home whose household name the invite carries, else
+/// this box's sole founded home. No positive identification keeps
+/// the addressed dataset, exactly as a single-dataset box behaves;
+/// a request already addressed to a dataset under `/d/<name>/`
+/// is never rerouted.
+fn frontdoor_home_state(
+    state: &ApiState,
+    on_box: Option<&DatasetRouter>,
+    invite: &crate::frontdoor::tables::FoundingInvite,
+) -> ApiState {
+    let Some(router) = on_box else {
+        return state.clone();
+    };
+    if !router.is_primary_state(state) {
+        return state.clone();
+    }
+    let homes = router.home_dataset_states();
+    if homes.len() <= 1 {
+        return state.clone();
+    }
+    if let Some(invited) = invite.invited_household_founder_pubkey {
+        let invited_hex = hex_encode(&invited);
+        if let Some(home) = homes
+            .iter()
+            .find(|home| dataset_founder_pubkey(home).as_deref() == Some(invited_hex.as_str()))
+        {
+            return home.clone();
+        }
+    }
+    let invited_name = invite.invited_household_name.trim();
+    if !invited_name.is_empty() {
+        let named: Vec<&ApiState> = homes
+            .iter()
+            .filter(|home| {
+                crate::store::lock_store(&home.store)
+                    .household_name()
+                    .map(|name| name.trim() == invited_name)
+                    .unwrap_or(false)
+            })
+            .collect();
+        if named.len() == 1 {
+            return named[0].clone();
+        }
+    }
+    let founded: Vec<&ApiState> = homes
+        .iter()
+        .filter(|home| dataset_founder_pubkey(home).is_some())
+        .collect();
+    if founded.len() == 1 {
+        return founded[0].clone();
+    }
+    state.clone()
+}
+
 /// `POST /frontdoor/inbox/deliver` — box-to-box delivery of a
 /// founding invitation into this box's founder inbox.
 /// Unauthenticated: the payload is self-verifying (issuer
 /// signature over the remote-intro digest). Body is the full
-/// invitation payload (see `parse_founding_payload`).
-pub(crate) fn handle_frontdoor_deliver(state: &ApiState, request: &Request) -> Response {
+/// invitation payload (see `parse_founding_payload`). The
+/// invitation lands in the inbox of the family it names on this
+/// box (see [`frontdoor_home_state`]), which may live in a
+/// non-primary dataset.
+pub(crate) fn handle_frontdoor_deliver(
+    state: &ApiState,
+    request: &Request,
+    on_box: Option<&DatasetRouter>,
+) -> Response {
     if let Some(r) = frontdoor_refuse_neighborhood(state) {
         return r;
     }
@@ -462,7 +528,8 @@ pub(crate) fn handle_frontdoor_deliver(state: &ApiState, request: &Request) -> R
         invite.transport = "direct".to_string();
     }
     invite.created_at = now;
-    let store = crate::store::lock_store(&state.store);
+    let target = frontdoor_home_state(state, on_box, &invite);
+    let store = crate::store::lock_store(&target.store);
     match store.founding_invite_get(&invite.invite_id) {
         Ok(Some(existing)) => {
             if existing.direction == "incoming"
@@ -487,7 +554,11 @@ pub(crate) fn handle_frontdoor_deliver(state: &ApiState, request: &Request) -> R
 /// `word_key` (64 hex, from `identity::remote_invite_word_key`).
 /// Wrong words count toward burning after
 /// `REMOTE_INVITE_MAX_FAILED_ATTEMPTS`, as in remote-intro.
-pub(crate) fn handle_frontdoor_redeem(state: &ApiState, request: &Request) -> Response {
+pub(crate) fn handle_frontdoor_redeem(
+    state: &ApiState,
+    request: &Request,
+    on_box: Option<&DatasetRouter>,
+) -> Response {
     if let Some(r) = frontdoor_refuse_neighborhood(state) {
         return r;
     }
@@ -517,7 +588,8 @@ pub(crate) fn handle_frontdoor_redeem(state: &ApiState, request: &Request) -> Re
         founding_reject("redeem of an expired invite");
         return Response::json_error(400, "Invite expired");
     }
-    let store = crate::store::lock_store(&state.store);
+    let target = frontdoor_home_state(state, on_box, &invite);
+    let store = crate::store::lock_store(&target.store);
     let existing = store.founding_invite_get(&invite.invite_id).ok().flatten();
     if let Some(row) = &existing {
         if row.direction != "incoming" {
