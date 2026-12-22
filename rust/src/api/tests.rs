@@ -3991,6 +3991,9 @@ fn phone_invite_end_to_end(accept_first: bool) {
         admit();
     }
 
+    // The founder's sent invite says how it ended.
+    assert_eq!(invite_status(&router_a, "", &fa, "outgoing"), "accepted");
+
     // Founding hood: the member row is active, and the invited
     // box is paired for this neighborhood.
     {
@@ -6424,7 +6427,26 @@ fn what_came_with_an_early_acceptance_counts_once_the_founder_admits_them() {
     let store = hood.lock().unwrap();
     assert_eq!(store.neighborhood_member_get(&hb.member_pk).unwrap().unwrap().status, "active");
     assert_eq!(store.neighborhood_family_roster_get(&hb.member_pk).unwrap(), Some(roster));
+    let sent = router.primary().store.lock().unwrap().founding_invite_get(&invite).unwrap().unwrap();
+    assert_eq!((sent.status.as_str(), sent.resolved_at), ("accepted", Some(now)));
     assert!(store.neighborhood_acceptances_list().unwrap().is_empty());
+}
+
+#[test]
+fn joining_settles_only_the_invites_sent_to_that_family() {
+    let now = now_epoch();
+    let (router, fa, hb, mb) = founded_router(now);
+    let theirs = sent_invite(&router, &fa, 1, Some(&hb), now + 100);
+    let link = sent_invite(&router, &fa, 2, None, now + 100);
+    let another = sent_invite(&router, &fa, 3, Some(&mb), now + 100);
+    admit_family_b(&router, &fa, &hb, now);
+    // An older box forwards no invite id; the family is enough.
+    assert_eq!(accept_invite(&router, &fa, &hb, now, None, None).1["status"], "active");
+    let store = router.primary().store.lock().unwrap();
+    let status = |id: &str| store.founding_invite_get(id).unwrap().unwrap().status;
+    assert_eq!(status(&theirs), "accepted");
+    assert_eq!(status(&link), "pending");
+    assert_eq!(status(&another), "delivered");
 }
 
 #[test]
@@ -6455,7 +6477,11 @@ fn an_acceptance_from_before_a_removal_brings_nobody_back() {
     };
     assert_eq!(accept_invite(&router, &fa, &hb, now, Some(&invite), None).0, 409);
     assert!(removed());
-    // Theirs to give again, and the removal stands until they are admitted.
+    // The invite they joined with is used up.
+    assert_eq!(accept_invite(&router, &fa, &hb, now + 2, Some(&invite), None).0, 404);
+    // Invited again, it is theirs to give again, and the removal stands
+    // until they are admitted.
+    let invite = sent_invite(&router, &fa, 2, Some(&hb), now + 100);
     let (status, body) = accept_invite(&router, &fa, &hb, now + 2, Some(&invite), None);
     assert_eq!((status, body["status"].as_str()), (200, Some("awaiting_founder")), "{body}");
     assert!(removed());

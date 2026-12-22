@@ -234,8 +234,35 @@ fn finish_join(
             state.request_sync(5);
         }
     }
+    let answered = details.get("invite_id").and_then(|v| v.as_str());
+    mark_invites_joined(state, store, household_founder, answered, acceptance.accepted_at)?;
     store.neighborhood_acceptance_delete(household_founder, acceptance.accepted_at)?;
     Ok(progress)
+}
+
+/// Show the neighborhood's founder that the family they invited joined.
+/// The invites are in the founder's own dataset, when it is on this box.
+fn mark_invites_joined(
+    state: &ApiState,
+    store: &Store,
+    household_founder: &[u8; PUBKEY_SIZE],
+    answered: Option<&str>,
+    joined_at: u64,
+) -> crate::store::Result<()> {
+    let Some(clan) = store.clan_config_get() else {
+        return Ok(());
+    };
+    let founder = &clan.neighborhood_founder_pubkey;
+    if let Some((home, _)) = state.hood_homes.get(founder) {
+        crate::store::lock_store(&home).founding_invites_mark_joined(
+            founder,
+            &clan.neighborhood_name,
+            household_founder,
+            answered,
+            joined_at,
+        )?;
+    }
+    Ok(())
 }
 
 /// The invite an acceptance answers, when this neighborhood's founder

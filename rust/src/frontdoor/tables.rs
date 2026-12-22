@@ -157,6 +157,23 @@ impl Store {
         Ok(changed > 0)
     }
 
+    /// The household joined: every unresolved invite sent to it for this
+    /// neighborhood is accepted, and so is the one it answered, if that
+    /// one did not say who was invited.
+    pub fn founding_invites_mark_joined(
+        &self,
+        neighborhood_founder: &[u8; PUBKEY_SIZE],
+        neighborhood_name: &str,
+        household_founder: &[u8; PUBKEY_SIZE],
+        answered: Option<&str>,
+        joined_at: u64,
+    ) -> Result<usize> {
+        Ok(self.conn.execute(
+            "UPDATE frontdoor_invites SET status='accepted', resolved_at=?, invited_household_founder_pubkey=? WHERE direction='outgoing' AND neighborhood_founder_pubkey=? AND neighborhood_name=? AND status IN ('pending','delivered','awaiting_founder') AND (invited_household_founder_pubkey=? OR (invited_household_founder_pubkey IS NULL AND invite_id=?))",
+            params![joined_at as i64, &household_founder[..], &neighborhood_founder[..], neighborhood_name, &household_founder[..], answered],
+        )?)
+    }
+
     /// Record successful box-to-box delivery of an outgoing invite.
     pub fn founding_invite_mark_delivered(&self, invite_id: &str) -> Result<bool> {
         let changed = self.conn.execute(
