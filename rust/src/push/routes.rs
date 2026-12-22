@@ -182,13 +182,14 @@ fn format_hhmm(minutes: u32) -> String {
 /// and the content-preview opt-in.
 fn controls_json(
     store: &crate::store::Store,
+    homes: Option<&crate::hood_homes::HoodHomeStores>,
     neighborhood: bool,
     member: &[u8; PUBKEY_SIZE],
 ) -> Result<serde_json::Value, Response> {
     let record = store
         .notification_control_get(member)
         .map_err(|_| Response::json_error(500, "Store error"))?;
-    let role = crate::push::role_in_dataset(store, member);
+    let role = crate::push::role_in_scope(store, homes, member);
     let mut categories = serde_json::Map::new();
     let mut explicit = Vec::new();
     for category in crate::push::CATEGORIES {
@@ -266,13 +267,13 @@ pub(crate) fn handle_push_controls_get(state: &ApiState, request: &Request) -> R
         None => requester,
     };
     let store = crate::store::lock_store(&state.store);
-    let writer_admin = crate::push::role_in_dataset(&store, &requester).is_admin();
-    let target_role = crate::push::role_in_dataset(&store, &target);
+    let writer_admin = crate::push::role_in_scope(&store, Some(&state.hood_homes), &requester).is_admin();
+    let target_role = crate::push::role_in_scope(&store, Some(&state.hood_homes), &target);
     if !controls_write_allowed(&requester, writer_admin, &target, target_role) {
         push_reject("controls get", "caller may not read this record");
         return Response::json_error(403, "Not your notification controls");
     }
-    match controls_json(&store, state.is_neighborhood, &target) {
+    match controls_json(&store, Some(&state.hood_homes), state.is_neighborhood, &target) {
         Ok(body) => Response::json(200, body.to_string()),
         Err(r) => r,
     }
@@ -307,8 +308,8 @@ pub(crate) fn handle_push_controls_put(state: &ApiState, request: &Request) -> R
         },
     };
     let store = crate::store::lock_store(&state.store);
-    let writer_role = crate::push::role_in_dataset(&store, &requester);
-    let target_role = crate::push::role_in_dataset(&store, &target);
+    let writer_role = crate::push::role_in_scope(&store, Some(&state.hood_homes), &requester);
+    let target_role = crate::push::role_in_scope(&store, Some(&state.hood_homes), &target);
     if !controls_write_allowed(&requester, writer_role.is_admin(), &target, target_role) {
         push_reject("controls put", "caller may not write this record");
         return Response::json_error(403, "Not your notification controls");
@@ -439,7 +440,7 @@ pub(crate) fn handle_push_controls_put(state: &ApiState, request: &Request) -> R
         enroll_key_prefix(&target),
         enroll_key_prefix(&requester)
     );
-    match controls_json(&store, state.is_neighborhood, &target) {
+    match controls_json(&store, Some(&state.hood_homes), state.is_neighborhood, &target) {
         Ok(body) => Response::json(200, body.to_string()),
         Err(r) => r,
     }

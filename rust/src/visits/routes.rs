@@ -295,6 +295,7 @@ pub(crate) fn handle_neighborhood_visit_knock(state: &ApiState, request: &Reques
             crate::push::notify_members(
                 state.wake_service.as_ref(),
                 &state.store,
+                Some(&state.hood_homes),
                 true,
                 crate::push::Category::NeighborhoodKnock,
                 &visitor,

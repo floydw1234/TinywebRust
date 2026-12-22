@@ -129,6 +129,7 @@ fn notify_message_recipients(state: &ApiState, msg: &Message) {
     crate::push::notify_members(
         state.wake_service.as_ref(),
         &state.store,
+        Some(&state.hood_homes),
         state.is_neighborhood,
         category,
         &sender,

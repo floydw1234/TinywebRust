@@ -273,6 +273,7 @@ fn notify_content_event(state: &ApiState, envelope: &Envelope, owner: &[u8]) {
             crate::push::notify_members(
                 state.wake_service.as_ref(),
                 &state.store,
+                Some(&state.hood_homes),
                 state.is_neighborhood,
                 category,
                 &actor,

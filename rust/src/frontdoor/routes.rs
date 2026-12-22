@@ -577,6 +577,7 @@ fn notify_frontdoor_arrival(target: &ApiState, neighborhood_founder: &[u8; PUBKE
     crate::push::notify_members(
         target.wake_service.as_ref(),
         &target.store,
+        Some(&target.hood_homes),
         false,
         crate::push::Category::NeighborhoodInvite,
         neighborhood_founder,

@@ -328,7 +328,12 @@ pub fn decide(input: &DecisionInput) -> Decision {
 /// `member`'s role in THIS dataset: home stores read the flat
 /// household role; hood stores read the roster role (no hood
 /// `users` rows exist by construction). Unknown reads as the
-/// kid (`user`) role, the stricter default.
+/// kid (`user`) role, the stricter default. On a hood dataset
+/// this alone can only ever say Founder or kid `User`: the
+/// roster carries pubkeys, not roles, so it cannot tell a
+/// family's super users (adults) from its kids. Callers judging
+/// a person — as opposed to their hood standing — use
+/// [`role_in_scope`], which reads the role from its owner.
 pub fn role_in_dataset(store: &Store, member: &[u8; PUBKEY_SIZE]) -> HouseholdMemberRole {
     match store.dataset_kind() {
         crate::store::DatasetKind::Home => {
@@ -342,10 +347,35 @@ pub fn role_in_dataset(store: &Store, member: &[u8; PUBKEY_SIZE]) -> HouseholdMe
     }
 }
 
+/// The role that judges `member` for a notification in this
+/// dataset's scope. Household roles are owned by the family's
+/// home store, so on a neighborhood dataset the member's own
+/// family role is read through `homes` (the box-local index of
+/// home stores) whenever this box hosts that family's home:
+/// a host family's super user is then judged a super user, not
+/// reclassified as a kid by the pubkey-only hood roster, for
+/// every category alike. When no home for the member's family
+/// lives on this box the dataset's own reading stands — Founder
+/// for a household or neighborhood founder, kid `User` for
+/// anyone else — the stricter, quieter default, never louder.
+pub fn role_in_scope(
+    store: &Store,
+    homes: Option<&crate::hood_homes::HoodHomeStores>,
+    member: &[u8; PUBKEY_SIZE],
+) -> HouseholdMemberRole {
+    if store.dataset_kind() == crate::store::DatasetKind::Neighborhood {
+        if let Some(role) = homes.and_then(|h| h.family_role_for_member(store, member)) {
+            return role;
+        }
+    }
+    role_in_dataset(store, member)
+}
+
 /// [`decide`] with role and record loaded from this dataset's
 /// store for `member` — the form event paths call per target.
 pub fn decide_for_member(
     store: &Store,
+    homes: Option<&crate::hood_homes::HoodHomeStores>,
     neighborhood: bool,
     category: Category,
     member: &[u8; PUBKEY_SIZE],
@@ -361,7 +391,7 @@ pub fn decide_for_member(
     decide(&DecisionInput {
         neighborhood,
         category,
-        role: role_in_dataset(store, member),
+        role: role_in_scope(store, homes, member),
         record: record.as_ref(),
         personal,
         sender_muted,
@@ -415,6 +445,7 @@ pub fn dataset_member_pubkeys(
 pub fn notify_members(
     wake_service: Option<&Arc<WakeService>>,
     store: &Arc<Mutex<Store>>,
+    homes: Option<&crate::hood_homes::HoodHomeStores>,
     neighborhood: bool,
     category: Category,
     actor: &[u8; PUBKEY_SIZE],
@@ -431,6 +462,7 @@ pub fn notify_members(
             let store_guard = crate::store::lock_store(store);
             let decision = decide_for_member(
                 &store_guard,
+                homes,
                 neighborhood,
                 category,
                 target,

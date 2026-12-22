@@ -14191,6 +14191,288 @@ fn push_game_invite_end_to_end_wakes_invited_player() {
     assert_eq!(wake.body["token"], "faketoken-b-game");
 }
 
+#[test]
+fn push_neighborhood_knock_end_to_end_wakes_founder_and_super_approvers() {
+    use crate::family::tables::HouseholdMemberRole;
+    let (url, rx) = wake_listener("{\"dead\":false}");
+    // The host family's home store is the authoritative owner of
+    // its members' roles: the founder is Founder there and the
+    // other approver is SuperUser there. Their hood-store users
+    // rows (test scaffolding only) say no such thing, and the
+    // hood roster carries pubkeys only, so a decision that
+    // re-derives roles from the hood store alone can only ever
+    // call the super user a kid.
+    let home = empty_state();
+    let hood = wake_state(url)
+        .with_neighborhood(true);
+    let host_founder = group_test_member(&hood, "KnockHostFounder");
+    let host_super = group_test_member(&hood, "KnockHostSuper");
+    let host_member = group_test_member(&hood, "KnockHostMember");
+    let visitor_founder = group_test_member(&hood, "KnockVisitorFounder");
+    let guest = group_test_member(&hood, "KnockGuest");
+    {
+        let store = home.store.lock().unwrap();
+        store
+            .user_register_with_role(&host_founder.member_pk, "KnockHostFounder", HouseholdMemberRole::Founder)
+            .unwrap();
+        store
+            .user_register_with_role(&host_super.member_pk, "KnockHostSuper", HouseholdMemberRole::SuperUser)
+            .unwrap();
+        store
+            .user_register_with_role(&host_member.member_pk, "KnockHostMember", HouseholdMemberRole::User)
+            .unwrap();
+    }
+    let hood = hood.with_hood_homes(crate::hood_homes::HoodHomeStores::with_entry(
+        host_founder.member_pk,
+        home.store.clone(),
+        None,
+    ));
+    seed_hood_family(
+        &hood,
+        &host_founder.member_pk,
+        &host_founder.member_pk,
+        &[host_founder.member_pk, host_super.member_pk, host_member.member_pk],
+    );
+    seed_hood_family(
+        &hood,
+        &host_founder.member_pk,
+        &visitor_founder.member_pk,
+        &[visitor_founder.member_pk],
+    );
+    // The model fix in one line: judged through the home-store
+    // owner, the non-founder super user is an adult super user
+    // (not the kid `User` the pubkey-only hood roster reads),
+    // while the plain host member stays the kid role.
+    {
+        let store = hood.store.lock().unwrap();
+        assert_eq!(
+            crate::push::role_in_scope(&store, Some(&hood.hood_homes), &host_super.member_pk),
+            HouseholdMemberRole::SuperUser
+        );
+        assert_eq!(
+            crate::push::role_in_scope(&store, Some(&hood.hood_homes), &host_member.member_pk),
+            HouseholdMemberRole::User
+        );
+        assert_eq!(
+            crate::push::role_in_scope(&store, Some(&hood.hood_homes), &host_founder.member_pk),
+            HouseholdMemberRole::Founder
+        );
+    }
+    for (member, token) in [
+        (&host_founder, "faketoken-host-founder-knock"),
+        (&host_super, "faketoken-host-super-knock"),
+        (&host_member, "faketoken-host-member-knock"),
+    ] {
+        let resp = push_call(
+            &hood,
+            member,
+            "/push/register",
+            json!({"platform":"apns","token":token}),
+        );
+        assert_eq!(resp.status, 200, "register {token}: {}", String::from_utf8_lossy(&resp.body));
+    }
+    let (status, knock) = guest_knock(
+        &hood,
+        &guest,
+        &visitor_founder,
+        &visitor_founder.member_pk,
+        &host_founder.member_pk,
+    );
+    assert_eq!(status, 200, "knock: {knock}");
+    assert_eq!(knock["status"], "pending");
+    // BOTH approvers are woken instantly: the founder and the
+    // host family's super user. The plain host member is not an
+    // approver and is never woken.
+    let mut tokens = Vec::new();
+    for _ in 0..2 {
+        let wake = rx
+            .recv_timeout(std::time::Duration::from_secs(10))
+            .expect("knock should wake both host approvers");
+        tokens.push(wake.body["token"].as_str().unwrap().to_string());
+    }
+    tokens.sort();
+    assert_eq!(
+        tokens,
+        vec![
+            "faketoken-host-founder-knock".to_string(),
+            "faketoken-host-super-knock".to_string()
+        ]
+    );
+    assert!(rx.recv_timeout(std::time::Duration::from_millis(500)).is_err());
+}
+
+#[test]
+fn push_frontdoor_end_to_end_wakes_founder_and_super() {
+    use crate::family::tables::HouseholdMemberRole;
+    let (url, rx) = wake_listener("{\"dead\":false}");
+    let state = wake_state(url);
+    let founder = group_test_member(&state, "DoorFounder");
+    let super_user = group_test_member(&state, "DoorSuper");
+    let plain = group_test_member(&state, "DoorPlain");
+    {
+        let store = state.store.lock().unwrap();
+        store
+            .member_role_set(&super_user.member_pk, HouseholdMemberRole::SuperUser, None, now_epoch())
+            .unwrap();
+    }
+    for (member, token) in [
+        (&founder, "faketoken-door-founder"),
+        (&super_user, "faketoken-door-super"),
+        (&plain, "faketoken-door-plain"),
+    ] {
+        let resp = push_call(
+            &state,
+            member,
+            "/push/register",
+            json!({"platform":"apns","token":token}),
+        );
+        assert_eq!(resp.status, 200, "register {token}: {}", String::from_utf8_lossy(&resp.body));
+    }
+    let now = now_epoch();
+    let fa = make_identity(0xD1, 0xD2, "phone", now);
+    let household_id = hex_encode(&fa.member_pk);
+    let invite_id = [0xF9u8; 16];
+    let word_key = crate::identity::remote_invite_word_key(&invite_id, "maple river stone");
+    let verifier = crate::identity::remote_invite_verifier_hash(&word_key);
+    let expires = now + crate::remoteinvites::routes::REMOTE_INVITE_TTL_SECONDS;
+    let sig = fa.member.sign(&crate::identity::remote_invite_digest(
+        &invite_id,
+        enroll_role_byte(HouseholdMemberRole::User),
+        &fa.member_pk,
+        enroll_kind_byte(crate::family::tables::MembershipKind::Resident),
+        &household_id,
+        expires,
+        &verifier,
+    )).to_bytes();
+    let payload = json!({
+        "invite_id": hex_encode(&invite_id),
+        "neighborhood_name": "Maple Clan",
+        "neighborhood_dataset": "hood",
+        "neighborhood_founder_pubkey": household_id,
+        "neighborhood_household_id": household_id,
+        "founding_box_url": "",
+        "invited_household_founder_pubkey": hex_encode(&founder.member_pk),
+        "invited_household_name": "Door Household",
+        "member_families": [{ "household_founder_pubkey": household_id, "household_name": "Founding Household" }],
+        "expires_at": expires,
+        "verifier_hash": hex_encode(&verifier),
+        "sealed_payload": "c2VhbGVkLWZvdW5kaW5nLWludml0ZQ",
+        "signature": hex_encode(&sig),
+    });
+    let mut req = bare_request("POST", "/frontdoor/inbox/deliver");
+    req.body = payload.to_string().into_bytes();
+    let resp = handle_request(&state, &req);
+    assert_eq!(resp.status, 200, "deliver: {}", String::from_utf8_lossy(&resp.body));
+    let mut tokens = Vec::new();
+    for _ in 0..2 {
+        let wake = rx
+            .recv_timeout(std::time::Duration::from_secs(10))
+            .expect("frontdoor arrival should wake founder and super user");
+        tokens.push(wake.body["token"].as_str().unwrap().to_string());
+    }
+    tokens.sort();
+    assert_eq!(
+        tokens,
+        vec![
+            "faketoken-door-founder".to_string(),
+            "faketoken-door-super".to_string()
+        ]
+    );
+    assert!(rx.recv_timeout(std::time::Duration::from_millis(500)).is_err());
+}
+
+#[test]
+fn push_watch_end_to_end_wakes_other_household_member() {
+    use crate::family::tables::HouseholdMemberRole;
+    let (url, rx) = wake_listener("{\"dead\":false}");
+    let state = wake_state(url);
+    let a = group_test_member(&state, "WatchA");
+    let b = group_test_member(&state, "WatchB");
+    {
+        let store = state.store.lock().unwrap();
+        store
+            .member_role_set(&b.member_pk, HouseholdMemberRole::SuperUser, None, now_epoch())
+            .unwrap();
+    }
+    let resp = push_call(
+        &state,
+        &b,
+        "/push/register",
+        json!({"platform":"apns","token":"faketoken-b-watch"}),
+    );
+    assert_eq!(resp.status, 200);
+    let now = now_epoch();
+    let tv = crate::proto::TvState {
+        item_id: vec![7u8; 16],
+        status: "playing".into(),
+        position_seconds: 0,
+        stamped_at: now,
+        remote_member_pubkey: a.member_pk.to_vec(),
+        remote_device_pubkey: a.device_pk.to_vec(),
+        session_id: vec![1u8; 16],
+        updated_at: now,
+        actor_member_pubkey: Vec::new(),
+        actor_device_pubkey: Vec::new(),
+        signature: Vec::new(),
+        playback_rate: 0.0,
+    };
+    let env = crate::tv::build_tv_state_envelope(&a.ks, "phone", &tv).unwrap();
+    let resp = submit_content(&state, &a, &env);
+    assert_eq!(resp.status, 202, "tv playing: {}", String::from_utf8_lossy(&resp.body));
+    let wake = rx
+        .recv_timeout(std::time::Duration::from_secs(10))
+        .expect("watch playing should wake the other household member");
+    assert_eq!(wake.body["token"], "faketoken-b-watch");
+}
+
+#[test]
+fn push_your_turn_end_to_end_wakes_other_player() {
+    let (url, rx) = wake_listener("{\"dead\":false}");
+    let state = wake_state(url);
+    let a = group_test_member(&state, "TurnA");
+    let b = group_test_member(&state, "TurnB");
+    let resp = push_call(
+        &state,
+        &b,
+        "/push/register",
+        json!({"platform":"fcm","token":"faketoken-b-turn"}),
+    );
+    assert_eq!(resp.status, 200);
+    let mk = |actor: &GroupTestMember, seq: u64, kind: &str, payload: Vec<u8>| {
+        let record = crate::proto::GameRecord {
+            game_id: vec![9u8; 16],
+            seq,
+            kind: kind.to_string(),
+            game_kind: if seq == 0 { "checkers".to_string() } else { String::new() },
+            actor_member_pubkey: Vec::new(),
+            actor_device_pubkey: Vec::new(),
+            players: if seq == 0 {
+                vec![a.member_pk.to_vec(), b.member_pk.to_vec()]
+            } else {
+                Vec::new()
+            },
+            payload,
+            created_at: now_epoch(),
+            signature: Vec::new(),
+        };
+        crate::games::build_game_record_envelope(&actor.ks, "phone", &record).unwrap()
+    };
+    // The setout wakes B with the game invite; drain it so the
+    // next wake can only be the your-turn decision on the move.
+    let resp = submit_content(&state, &a, &mk(&a, 0, "setout", Vec::new()));
+    assert_eq!(resp.status, 202, "setout: {}", String::from_utf8_lossy(&resp.body));
+    let wake = rx
+        .recv_timeout(std::time::Duration::from_secs(10))
+        .expect("game invite should wake the invited player");
+    assert_eq!(wake.body["token"], "faketoken-b-turn");
+    let resp = submit_content(&state, &a, &mk(&a, 1, "move", b"e2e4".to_vec()));
+    assert_eq!(resp.status, 202, "move: {}", String::from_utf8_lossy(&resp.body));
+    let wake = rx
+        .recv_timeout(std::time::Duration::from_secs(10))
+        .expect("a move should wake the other player (your turn)");
+    assert_eq!(wake.body["token"], "faketoken-b-turn");
+}
+
 // -- Stream tokens (playback) ---------------------------
 
 fn issue_stream_token(
