@@ -1016,6 +1016,23 @@ impl DatasetRouter {
         &self.primary
     }
 
+    /// Every dataset this box serves (primary first, named
+    /// `"primary"`, then each extra under its name): the work
+    /// list for box-wide per-dataset background passes such as
+    /// the digest flush, snapshot fresh on each call so
+    /// runtime-created datasets are included.
+    pub fn all_dataset_states(&self) -> Vec<(String, ApiState)> {
+        let mut out = vec![("primary".to_string(), self.primary.clone())];
+        out.extend(
+            self.extras
+                .read()
+                .unwrap()
+                .iter()
+                .map(|(n, s)| (n.clone(), s.clone())),
+        );
+        out
+    }
+
     /// Every home dataset this box serves (primary first, then
     /// non-neighborhood extras): the datasets that can hold a
     /// family's Front Door inbox. Neighborhood datasets serve no

@@ -18,7 +18,7 @@ static STEPS: &[Step] = &[everything_before_versions, notification_tables];
 /// one control record per (member, dataset) — the dataset is
 /// the store itself, so the member key alone is the row key —
 /// and the digest queue holding events whose decision was
-/// Digest until a digest transport exists.
+/// Digest until the push module's digest flush drains them.
 fn notification_tables(conn: &Connection) -> Result<()> {
     conn.execute_batch(
         "CREATE TABLE IF NOT EXISTS notification_controls ( member_pubkey BLOB PRIMARY KEY, categories TEXT NOT NULL DEFAULT '{}', muted_senders TEXT NOT NULL DEFAULT '[]', quiet_start INTEGER, quiet_end INTEGER, content_preview INTEGER NOT NULL DEFAULT 0, updated_at INTEGER NOT NULL DEFAULT 0, updated_by BLOB);

@@ -1966,6 +1966,45 @@ pub fn run() -> i32 {
         })
     };
 
+    // Digest flush loop (push, BRIEF-notifdigest): every
+    // DIGEST_FLUSH_INTERVAL, drain each served dataset's digest
+    // queue through the existing wake service — one wake per
+    // member with queued rows, rows drained only on a wake
+    // actually handed to the transport. On the same shutdown
+    // flag and beside the other background loops; the router is
+    // re-snapshotted each tick so runtime-created datasets are
+    // flushed too. A dataset with no wake service stays queued.
+    {
+        let digest_running = cleanup_running.clone();
+        let digest_router = router.clone();
+        std::thread::spawn(move || {
+            let interval = push::DIGEST_FLUSH_INTERVAL.as_secs();
+            let mut waited = 0u64;
+            while digest_running.load(Ordering::SeqCst) {
+                std::thread::sleep(std::time::Duration::from_secs(1));
+                waited += 1;
+                if waited < interval {
+                    continue;
+                }
+                waited = 0;
+                for (name, state) in digest_router.all_dataset_states() {
+                    if state.is_retired() {
+                        continue;
+                    }
+                    let drained =
+                        push::flush_digest_queue(state.wake_service.as_ref(), &state.store);
+                    if drained > 0 {
+                        println!("push: digest flush dataset \"{name}\" drained {drained} row(s)");
+                    }
+                }
+            }
+        });
+        println!(
+            "push: digest flush loop started (every {}s)",
+            push::DIGEST_FLUSH_INTERVAL.as_secs()
+        );
+    }
+
     // Box-to-box sync loop: when this box has a node key, it
     // checks in with the peer boxes it trusts on an interval
     // and pulls what it lacks through the verified ingest
