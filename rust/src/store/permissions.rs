@@ -8,65 +8,13 @@ pub const PERMISSION_SEND_MESSAGE: u64 = 1 << 0;
 
 pub const PERMISSION_READ_MESSAGE: u64 = 1 << 1;
 
-pub const PERMISSION_DELETE_MESSAGE: u64 = 1 << 2;
-
-pub const PERMISSION_EDIT_MESSAGE: u64 = 1 << 3;
-
 pub const PERMISSION_FORWARD_MESSAGE: u64 = 1 << 4;
 
-pub const PERMISSION_SEND_EMERGENCY: u64 = 1 << 5;
-
-pub const PERMISSION_CREATE_GROUP: u64 = 1 << 16;
-
-pub const PERMISSION_DELETE_GROUP: u64 = 1 << 17;
-
-pub const PERMISSION_EDIT_GROUP: u64 = 1 << 18;
-
-pub const PERMISSION_INVITE_USERS: u64 = 1 << 19;
-
-pub const PERMISSION_REMOVE_USERS: u64 = 1 << 20;
-
-pub const PERMISSION_APPROVE_MEMBERS: u64 = 1 << 21;
-
-pub const PERMISSION_MODERATE_GROUP: u64 = 1 << 22;
-
-pub const PERMISSION_VIEW_STATUS: u64 = 1 << 32;
-
 pub const PERMISSION_VIEW_LOCATION: u64 = 1 << 33;
-
-pub const PERMISSION_TRACK_LOCATION: u64 = 1 << 34;
-
-pub const PERMISSION_MANAGE_CONTACTS: u64 = 1 << 35;
-
-pub const PERMISSION_APPROVE_CONTACTS: u64 = 1 << 36;
-
-pub const PERMISSION_MONITOR_ACTIVITY: u64 = 1 << 37;
-
-pub const PERMISSION_SET_BOUNDARIES: u64 = 1 << 38;
-
-pub const PERMISSION_SET_CONTROLS: u64 = 1 << 48;
-
-pub const PERMISSION_VIEW_CONTROLS: u64 = 1 << 49;
-
-pub const PERMISSION_SET_CONTENT_FILTERS: u64 = 1 << 50;
-
-pub const PERMISSION_VIEW_CONTENT_FILTERS: u64 = 1 << 51;
-
-pub const PERMISSION_MANAGE_ROLES: u64 = 1 << 52;
-
-pub const PERMISSION_VIEW_LOGS: u64 = 1 << 53;
-
-pub const PERMISSION_MANAGE_SETTINGS: u64 = 1 << 54;
-
-pub const PERMISSION_VIEW_SETTINGS: u64 = 1 << 55;
 
 pub const CONDITION_ALWAYS: u64 = 1 << 0;
 
 pub const CONDITION_TIME_RESTRICTED: u64 = 1 << 1;
-
-pub const CONDITION_APPROVAL_REQUIRED: u64 = 1 << 2;
-
-pub const CONDITION_EMERGENCY_ONLY: u64 = 1 << 3;
 
 /// `permission_scope_t` from `permission.h`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -148,9 +96,6 @@ pub const SQL_SELECT_USER_ROLES: &str = "SELECT ur.id, ur.user_id, ur.role_id, u
 
 /// `SQL_SELECT_ROLE_PERMISSIONS` (`schema.c`).
 pub const SQL_SELECT_ROLE_PERMISSIONS: &str = "SELECT rp.id, rp.role_id, rp.permission_id, rp.granted_at, rp.granted_by_user_id, rp.scope_flags, rp.condition_flags, rp.time_start, rp.time_end, p.name as permission_name, p.permission_flags, p.category FROM role_permissions rp JOIN permissions p ON rp.permission_id = p.id WHERE rp.role_id = ? AND rp.is_active = 1;";
-
-/// `SQL_INSERT_ROLE_PERMISSION` (`schema.c`).
-pub const SQL_INSERT_ROLE_PERMISSION: &str = "INSERT OR REPLACE INTO role_permissions (role_id, permission_id, granted_by_user_id, scope_flags, condition_flags, time_start, time_end) VALUES (?, ?, ?, ?, ?, ?, ?);";
 
 impl Store {
     /// `load_role_permission_sets`: permission rows of a role,

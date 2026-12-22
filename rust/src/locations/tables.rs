@@ -11,8 +11,6 @@ use crate::proto::{
     ClientRequest, ClientRequestHeader, ClientRequestKeyWrap, Envelope, EnvelopeHeader,
     MemberLocation, RecipientKeyWrap,
 };
-use crate::validation::sha256;
-
 /// One row of the `member_locations` projection: the newest
 /// held version of one member's location. Derived from
 /// `CONTENT_MEMBER_LOCATION` envelopes in `gossip_envelopes`
@@ -252,13 +250,6 @@ fn location_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<LocationRecord
         envelope_digest,
         payload: row.get(7)?,
     })
-}
-
-/// `location_store_compute_digest_client_request`.
-pub fn location_store_compute_digest_client_request(
-    request: &ClientRequest,
-) -> [u8; GOSSIP_SEEN_DIGEST_SIZE] {
-    sha256(&request.encode_to_vec())
 }
 
 /// Serialized location payload (`location_store_get_latest` outputs).
