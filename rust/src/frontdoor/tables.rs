@@ -46,7 +46,24 @@ pub struct FoundingInvite {
 }
 
 impl Store {
-    pub fn founding_invite_create(&self, invite: &FoundingInvite) -> Result<()> {
+    /// The sole writer of a new `frontdoor_invites` row. An
+    /// incoming invite that names no household (phone invites are
+    /// box-URL only, so the sender never types a name) is resolved
+    /// here, at this one owner, from this box's own household
+    /// record (`household_name`): the box holding the invite knows
+    /// its own household, and no sender-supplied substitute is
+    /// trusted. A non-empty name is never overwritten, outgoing
+    /// invites are never resolved this way, and when this box has
+    /// no household name the row keeps its empty name so the
+    /// accept path refuses it honestly.
+    pub fn founding_invite_create(&self, invite: &mut FoundingInvite) -> Result<()> {
+        if invite.direction == "incoming" && invite.invited_household_name.trim().is_empty() {
+            let own = self.household_name()?;
+            let own = own.trim();
+            if !own.is_empty() {
+                invite.invited_household_name = own.to_string();
+            }
+        }
         self.conn.execute(
             "INSERT INTO frontdoor_invites (invite_id, direction, neighborhood_name, neighborhood_dataset, neighborhood_founder_pubkey, neighborhood_household_id, founding_box_url, founding_tls_cert_sha256, invited_household_founder_pubkey, invited_household_name, member_families_json, target_box_url, transport, status, verifier_hash, sealed_payload, failed_attempts, signature, created_at, expires_at, resolved_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
             params![invite.invite_id, invite.direction, invite.neighborhood_name, invite.neighborhood_dataset, &invite.neighborhood_founder_pubkey[..], invite.neighborhood_household_id, invite.founding_box_url, invite.founding_tls_cert_sha256, invite.invited_household_founder_pubkey.map(|k| k.to_vec()), invite.invited_household_name, invite.member_families_json, invite.target_box_url, invite.transport, invite.status, &invite.verifier_hash[..], invite.sealed_payload, invite.failed_attempts as i64, &invite.signature[..], invite.created_at as i64, invite.expires_at as i64, invite.resolved_at.map(|v| v as i64)],
