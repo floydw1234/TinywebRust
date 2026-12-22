@@ -118,6 +118,81 @@ fn a_new_database_has_the_written_schema() {
     assert_eq!(now, std::fs::read_to_string(WRITTEN).unwrap());
 }
 
+#[test]
+fn shipped_version_2_database_without_household_founder_pubkey_pairs_after_reopen() {
+    use crate::boxpairing::tables::FamilyBox;
+
+    let path = std::env::temp_dir().join(format!(
+        "tinyweb_hood_pairing_v2_{}_{}.db",
+        std::process::id(),
+        now_epoch()
+    ));
+    let _ = std::fs::remove_file(&path);
+
+    // Production shape by hand: a file-backed store whose
+    // box_pair_requests has tls_cert_sha256 but no
+    // household_founder_pubkey, at the shipped user_version 2.
+    {
+        let store = Store::open(&path).unwrap();
+        store.init_schema().unwrap();
+        store
+            .conn
+            .execute_batch(
+                "ALTER TABLE box_pair_requests DROP COLUMN household_founder_pubkey;",
+            )
+            .unwrap();
+        store.conn.pragma_update(None, "user_version", 2).unwrap();
+        let columns = texts(
+            &store,
+            "SELECT name FROM pragma_table_info('box_pair_requests') ORDER BY cid",
+        );
+        assert!(columns.iter().any(|c| c == "tls_cert_sha256"));
+        assert!(!columns.iter().any(|c| c == "household_founder_pubkey"));
+        let version: i64 = store
+            .conn
+            .query_row("PRAGMA user_version", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(version, 2);
+    }
+
+    // Reopen through the normal path, then exercise the pairing
+    // owner end to end.
+    let store = Store::open(&path).unwrap();
+    store.init_schema().unwrap();
+
+    let household_founder = [0xA1u8; PUBKEY_SIZE];
+    let joining = FamilyBox {
+        node_pubkey: [0xB2u8; PUBKEY_SIZE],
+        address: "lab-box.local".to_string(),
+        gossip_port: 9001,
+        api_port: 9002,
+        tls_cert_sha256: Some("ab".repeat(32)),
+    };
+    store
+        .box_pair_for_family(&household_founder, &joining, 1_700_000_000)
+        .unwrap();
+
+    let paired = store
+        .box_pair_of_family(&household_founder)
+        .unwrap()
+        .expect("the family's box is paired");
+    assert_eq!(paired.node_pubkey, joining.node_pubkey);
+    assert_eq!(paired.address, joining.address);
+    assert_eq!(paired.status, "approved");
+
+    let dropped = store
+        .box_pair_drop_family(&household_founder, 1_700_000_001)
+        .unwrap()
+        .expect("the family's box is dropped");
+    assert_eq!(dropped.id, paired.id);
+    assert!(store.box_pair_of_family(&household_founder).unwrap().is_none());
+
+    drop(store);
+    let _ = std::fs::remove_file(&path);
+    let _ = std::fs::remove_file(format!("{}-wal", path.display()));
+    let _ = std::fs::remove_file(format!("{}-shm", path.display()));
+}
+
 /// Bring copies of real databases up to date and print what they hold:
 /// `TINYWEB_DB_COPIES=<folder of .db files> cargo test -- --ignored
 /// --nocapture copies_of_real_databases`. It changes the files.
