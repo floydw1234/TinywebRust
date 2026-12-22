@@ -66,7 +66,10 @@ use crate::watch::routes::{
     handle_watch_item_delete, handle_watch_items, handle_watch_progress, handle_watch_stream_token,
 };
 use crate::calls::routes::{handle_call_signals, handle_call_stats, handle_turn_credentials};
-use crate::push::routes::{handle_push_register, handle_push_unregister};
+use crate::push::routes::{
+    handle_push_controls_get, handle_push_controls_put, handle_push_register,
+    handle_push_unregister,
+};
 use crate::tv::routes::{handle_watch_chat, handle_watch_couch, handle_watch_tv};
 use crate::missed::routes::handle_missed_notes;
 use crate::photocomments::routes::handle_photo_comments;
@@ -852,6 +855,11 @@ fn handle_box_request(
         },
         Route::PushUnregister => match request.method.as_str() {
             "POST" => handle_push_unregister(state, request),
+            _ => Response::json_error(405, "Method Not Allowed"),
+        },
+        Route::PushControls => match request.method.as_str() {
+            "GET" => handle_push_controls_get(state, request),
+            "PUT" => handle_push_controls_put(state, request),
             _ => Response::json_error(405, "Method Not Allowed"),
         },
         Route::WatchTv => match request.method.as_str() {

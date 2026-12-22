@@ -94,6 +94,33 @@ impl HoodHomeStores {
             .map(|e| (e.store.clone(), e.scanner.clone()))
     }
 
+    /// `member`'s role in their own family, read from that
+    /// family's home store — the authoritative owner of household
+    /// roles — when this box hosts that home. The family is found
+    /// through the hood membership graph (`hood_store` names each
+    /// roster member's household founder); the role itself is
+    /// read only from the home store's own `users` row, never
+    /// re-derived from the hood roster, which carries pubkeys
+    /// only and cannot tell a super user from a kid. `None` when
+    /// the member belongs to no active household here or this
+    /// box hosts no home for their family: the caller falls back
+    /// to the dataset's own, stricter reading.
+    pub fn family_role_for_member(
+        &self,
+        hood_store: &Store,
+        member: &[u8; PUBKEY_SIZE],
+    ) -> Option<crate::family::tables::HouseholdMemberRole> {
+        let founder = hood_store
+            .hood_household_founder_for_member(member)
+            .ok()
+            .flatten()?;
+        let (home_store, _) = self.get(&founder)?;
+        let role = crate::store::lock_store(&home_store)
+            .member_role_get(member)
+            .ok();
+        role
+    }
+
     pub fn local_household_founders(&self) -> Vec<[u8; PUBKEY_SIZE]> {
         let mut keys: Vec<_> = self.entries.iter().filter_map(|e| e.founder()).collect();
         keys.sort();
