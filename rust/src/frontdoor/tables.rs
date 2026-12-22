@@ -21,9 +21,9 @@ pub struct FoundingInvite {
     pub neighborhood_household_id: String,
     pub founding_box_url: String,
     pub founding_tls_cert_sha256: Option<String>,
-    /// Invited household founder, when known (the invited box
-    /// resolves it from its own home record at delivery insert;
-    /// the founding box learns it from the delivery response).
+    /// Invited household founder, when known (the invited box reads
+    /// it from its own records; the founding box learns it from the
+    /// delivery response, or from the acceptance).
     pub invited_household_founder_pubkey: Option<[u8; PUBKEY_SIZE]>,
     pub invited_household_name: String,
     /// JSON array snapshot of member families shown in the
@@ -62,42 +62,33 @@ impl FoundingInvite {
 }
 
 impl Store {
-    /// The sole writer of a new `frontdoor_invites` row. An
-    /// incoming invite that names no household (phone invites are
-    /// box-URL only, so the sender never types a name) is resolved
-    /// here, at this one owner, from this box's own household
-    /// record (`household_name`): the box holding the invite knows
-    /// its own household, and no sender-supplied substitute is
-    /// trusted. A non-empty name is never overwritten, outgoing
-    /// invites are never resolved this way, and when this box has
-    /// no household name the row keeps its empty name so the
-    /// accept path refuses it honestly. In the same incoming
-    /// branch, an invite that carries no invited founder pubkey
-    /// is filled from this store's own founder record
-    /// (`member_role_founders_pubkey`) — the invited household's
-    /// name and founder are facts of that household, resolved
-    /// once here by their owner. A supplied pubkey is never
-    /// overwritten, and when this box has no founder the row
-    /// keeps its absent pubkey.
+    /// The sole writer of a new `frontdoor_invites` row. The row
+    /// keeps what the sender said; `invite` comes back as every
+    /// reader sees it ([`Self::founding_invite_to_us`]).
     pub fn founding_invite_create(&self, invite: &mut FoundingInvite) -> Result<()> {
-        if invite.direction == "incoming" {
-            if invite.invited_household_name.trim().is_empty() {
-                let own = self.household_name()?;
-                let own = own.trim();
-                if !own.is_empty() {
-                    invite.invited_household_name = own.to_string();
-                }
-            }
-            if invite.invited_household_founder_pubkey.is_none() {
-                if let Some(founder) = self.member_role_founders_pubkey()? {
-                    invite.invited_household_founder_pubkey = Some(founder);
-                }
-            }
-        }
         self.conn.execute(
             "INSERT INTO frontdoor_invites (invite_id, direction, neighborhood_name, neighborhood_dataset, neighborhood_founder_pubkey, neighborhood_household_id, founding_box_url, founding_tls_cert_sha256, invited_household_founder_pubkey, invited_household_name, member_families_json, target_box_url, transport, status, verifier_hash, sealed_payload, failed_attempts, signature, created_at, expires_at, resolved_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
             params![invite.invite_id, invite.direction, invite.neighborhood_name, invite.neighborhood_dataset, &invite.neighborhood_founder_pubkey[..], invite.neighborhood_household_id, invite.founding_box_url, invite.founding_tls_cert_sha256, invite.invited_household_founder_pubkey.map(|k| k.to_vec()), invite.invited_household_name, invite.member_families_json, invite.target_box_url, invite.transport, invite.status, &invite.verifier_hash[..], invite.sealed_payload, invite.failed_attempts as i64, &invite.signature[..], invite.created_at as i64, invite.expires_at as i64, invite.resolved_at.map(|v| v as i64)],
         )?;
+        self.founding_invite_to_us(invite)
+    }
+
+    /// An incoming invite is to the family living here, so what the
+    /// family is called and who founded it are read from its own
+    /// records, now, whatever the sender wrote or an earlier build
+    /// saved. The sender's name for a family that has none stands, and
+    /// so does a founder key the sender named: it says which family the
+    /// invite is for, and accepting checks it.
+    fn founding_invite_to_us(&self, invite: &mut FoundingInvite) -> Result<()> {
+        if invite.direction == "incoming" {
+            let own = self.household_name()?;
+            if !own.trim().is_empty() {
+                invite.invited_household_name = own.trim().to_string();
+            }
+            if invite.invited_household_founder_pubkey.is_none() {
+                invite.invited_household_founder_pubkey = self.member_role_founders_pubkey()?;
+            }
+        }
         Ok(())
     }
 
@@ -107,7 +98,11 @@ impl Store {
         )?;
         let mut rows = stmt.query(params![invite_id])?;
         match rows.next()? {
-            Some(row) => Ok(Some(founding_invite_from_row(row)?)),
+            Some(row) => {
+                let mut invite = founding_invite_from_row(row)?;
+                self.founding_invite_to_us(&mut invite)?;
+                Ok(Some(invite))
+            }
             None => Ok(None),
         }
     }
@@ -119,7 +114,9 @@ impl Store {
         let rows = stmt.query_map([], founding_invite_from_row)?;
         let mut out = Vec::new();
         for row in rows {
-            out.push(row?);
+            let mut invite = row?;
+            self.founding_invite_to_us(&mut invite)?;
+            out.push(invite);
         }
         Ok(out)
     }

@@ -907,24 +907,8 @@ pub(crate) fn handle_frontdoor_accept(
         }
     }
     if invite.invited_household_name.is_empty() {
-        founding_reject("accept of an invite that names no household");
-        return Response::json_error(400, "Invite does not name this household");
-    }
-    // A name that is not this box's own household names a
-    // different household: refused here, like a founder-key
-    // mismatch, rather than forwarded under a foreign name. When
-    // this box has no household name on record there is nothing
-    // to compare against, and the checks below decide as before.
-    {
-        let store = crate::store::lock_store(&state.store);
-        match store.household_name() {
-            Ok(own) if !own.trim().is_empty() && invite.invited_household_name.trim() != own.trim() => {
-                founding_reject("accept of an invite naming a different household");
-                return Response::json_error(403, "This invitation names a different household");
-            }
-            Ok(_) => {}
-            Err(_) => return Response::json_error(500, "Store error"),
-        }
+        founding_reject("accept by a household with no name");
+        return Response::json_error(400, "Give your family a name first, then accept");
     }
     if crate::identity::verify_neighborhood_accept(
         &invite.neighborhood_founder_pubkey,

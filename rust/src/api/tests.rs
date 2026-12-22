@@ -3507,13 +3507,10 @@ fn founding_flow_found_invite_inbox_decline_burn_remove_withdraw() {
     assert_eq!(v["removed_signature"], hex_encode(&remove_sig));
 }
 
-/// Phone invites name no household (box-URL only): an incoming
-/// invite with an empty `invited_household_name` is resolved at
-/// the invite store from this box's own household record, served
-/// with that name, and accepted with a signature over it. An
-/// explicit name is untouched, a different household is refused,
-/// a founder-key mismatch is refused, and a box with no household
-/// name on record still refuses honestly.
+/// An incoming invite carries this family's own name, read from its own
+/// records whenever the invite is: whatever the sender wrote, and through
+/// a rename or a first name given after delivery. A founder key that is
+/// not this family's is refused, and so is a family with no name at all.
 #[test]
 fn nameless_phone_invite_resolves_to_own_household_and_accepts() {
     use ed25519_dalek::Signer as _;
@@ -3671,16 +3668,20 @@ fn nameless_phone_invite_resolves_to_own_household_and_accepts() {
     let resp = accept(&state_b, &hb, &invite_b, "Household B", now + 31);
     assert_eq!(resp.status, 502, "explicit-name accept: {}", String::from_utf8_lossy(&resp.body));
 
-    // (c) A different household's name is never overwritten and
-    // its accept is refused.
+    // (c) What the sender calls this family does not matter: the
+    // family says its own name, and its founder key says who it is.
     let (invite_c, _wk_c, payload_c) = make_invite(0xA3, Some("Household C"), &hb.member_pk);
     let resp = deliver(&state_b, &payload_c);
     assert_eq!(resp.status, 200, "deliver different: {}", String::from_utf8_lossy(&resp.body));
     let v: serde_json::Value = serde_json::from_slice(&resp.body).unwrap();
-    assert_eq!(v["invited_household_name"], "Household C");
-    let resp = accept(&state_b, &hb, &invite_c, "Household C", now + 32);
-    assert_eq!(resp.status, 403, "different-household accept: {}", String::from_utf8_lossy(&resp.body));
-    assert!(String::from_utf8_lossy(&resp.body).contains("names a different household"));
+    assert_eq!(v["invited_household_name"], "Household B");
+    assert_eq!(accept(&state_b, &hb, &invite_c, "Household C", now + 32).status, 401);
+    // Renamed since: accepted under the name it has now.
+    state_b.store.lock().unwrap().household_set_name("Household Bee", &hb.member_pk, now + 1).unwrap();
+    assert!(inbox_names(&state_b, &hb).contains(&(invite_c.clone(), "Household Bee".to_string())));
+    let resp = accept(&state_b, &hb, &invite_c, "Household Bee", now + 32);
+    assert_eq!(resp.status, 502, "renamed accept: {}", String::from_utf8_lossy(&resp.body));
+    state_b.store.lock().unwrap().household_set_name("Household B", &hb.member_pk, now + 2).unwrap();
 
     // (d) Founder-key mismatch is still refused, even though the
     // nameless invite resolved to this box's household name.
@@ -3702,7 +3703,12 @@ fn nameless_phone_invite_resolves_to_own_household_and_accepts() {
     assert_eq!(v["invited_household_name"], "");
     let resp = accept(&state_u, &unnamed, &invite_u, "", now + 34);
     assert_eq!(resp.status, 400, "unresolvable accept: {}", String::from_utf8_lossy(&resp.body));
-    assert!(String::from_utf8_lossy(&resp.body).contains("Invite does not name this household"));
+    assert!(String::from_utf8_lossy(&resp.body).contains("Give your family a name first"));
+    // Naming the family afterwards is enough; the invite is not stuck.
+    state_u.store.lock().unwrap().household_set_name("Household U", &unnamed.member_pk, now).unwrap();
+    assert!(inbox_names(&state_u, &unnamed).contains(&(invite_u.clone(), "Household U".to_string())));
+    let resp = accept(&state_u, &unnamed, &invite_u, "Household U", now + 34);
+    assert_eq!(resp.status, 502, "named accept: {}", String::from_utf8_lossy(&resp.body));
 }
 
 /// Hood founder admission, phone-shaped end to end (briefs
