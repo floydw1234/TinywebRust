@@ -2148,6 +2148,7 @@ dependencies = [
  "sha2",
  "tokenizers",
  "ureq 2.8.0",
+ "webpki-roots",
  "zeroize",
 ]
 
