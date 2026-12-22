@@ -3512,6 +3512,204 @@ fn founding_flow_found_invite_inbox_decline_burn_remove_withdraw() {
     assert_eq!(v["removed_signature"], hex_encode(&remove_sig));
 }
 
+/// Phone invites name no household (box-URL only): an incoming
+/// invite with an empty `invited_household_name` is resolved at
+/// the invite store from this box's own household record, served
+/// with that name, and accepted with a signature over it. An
+/// explicit name is untouched, a different household is refused,
+/// a founder-key mismatch is refused, and a box with no household
+/// name on record still refuses honestly.
+#[test]
+fn nameless_phone_invite_resolves_to_own_household_and_accepts() {
+    use ed25519_dalek::Signer as _;
+    let now = now_epoch();
+    let fa = make_identity(31, 32, "phone", now);
+    let hb = make_identity(41, 42, "phone", now);
+    let other = make_identity(81, 82, "phone", now);
+    let unnamed = make_identity(91, 92, "phone", now);
+    let recovery_pk = SigningKey::from_bytes(&[99u8; 32]).verifying_key().to_bytes();
+    let router = test_router_with_hood_home_carry();
+    test_found_hood_via_primary(&router, &fa, &recovery_pk, now, "Maple Clan", "Founding Household");
+    let household_id = hex_encode(&fa.member_pk);
+
+    // Box B: founder hb, own household record named "Household B".
+    let state_b = empty_state();
+    seed_founder(&state_b, &hb, &recovery_pk, now);
+    {
+        let store = state_b.store.lock().unwrap();
+        store.household_set_name("Household B", &hb.member_pk, now).unwrap();
+    }
+    // Box U: a founder with no household name on record.
+    let state_u = empty_state();
+    seed_founder(&state_u, &unnamed, &recovery_pk, now);
+
+    let expires = now + REMOTE_INVITE_TTL_SECONDS;
+    let make_invite = |seed: u8, invited_name: Option<&str>, invited_pk: &[u8; 32]| {
+        let id_bytes = [seed; 16];
+        let invite_id = hex_encode(&id_bytes);
+        let word_key = crate::identity::remote_invite_word_key(&id_bytes, "maple river stone");
+        let verifier = crate::identity::remote_invite_verifier_hash(&word_key);
+        let sig = fa.member.sign(&crate::identity::remote_invite_digest(
+            &id_bytes,
+            enroll_role_byte(crate::family::tables::HouseholdMemberRole::User),
+            &fa.member_pk,
+            enroll_kind_byte(crate::family::tables::MembershipKind::Resident),
+            &household_id,
+            expires,
+            &verifier,
+        )).to_bytes();
+        let mut payload = json!({
+            "invite_id": invite_id,
+            "neighborhood_name": "Maple Clan",
+            "neighborhood_dataset": "hood",
+            "neighborhood_founder_pubkey": household_id,
+            "neighborhood_household_id": household_id,
+            "founding_box_url": "",
+            "member_families": [{ "household_founder_pubkey": household_id, "household_name": "Founding Household" }],
+            "expires_at": expires,
+            "verifier_hash": hex_encode(&verifier),
+            "sealed_payload": "c2VhbGVkLWZvdW5kaW5nLWludml0ZQ",
+            "signature": hex_encode(&sig),
+        });
+        // A phone invite omits the name entirely; `None` keeps it absent.
+        if let Some(name) = invited_name {
+            payload["invited_household_name"] = json!(name);
+        }
+        payload["invited_household_founder_pubkey"] = json!(hex_encode(invited_pk));
+        (invite_id, word_key, payload)
+    };
+    let deliver = |state: &ApiState, payload: &serde_json::Value| {
+        let mut req = bare_request("POST", "/frontdoor/inbox/deliver");
+        req.body = payload.to_string().into_bytes();
+        handle_request(state, &req)
+    };
+    let accept = |state: &ApiState, who: &TestIdentity, invite_id: &str, name: &str, at: u64| {
+        let sig = who.member.sign(&crate::identity::neighborhood_accept_digest(
+            &fa.member_pk, &who.member_pk, name, at,
+        )).to_bytes();
+        let body = json!({
+            "invite_id": invite_id, "accepted_at": at,
+            "accept_signature": hex_encode(&sig),
+        }).to_string().into_bytes();
+        handle_request(state, &signed_request_with_body(
+            &who.member, &who.member_pk, "POST", "/frontdoor/inbox/accept", "", now_epoch(), &body,
+        ))
+    };
+    let inbox_names = |state: &ApiState, who: &TestIdentity| -> Vec<(String, String)> {
+        let resp = handle_request(state, &signed_request(
+            &who.member, &who.member_pk, "GET", "/frontdoor/inbox", "", now_epoch(),
+        ));
+        assert_eq!(resp.status, 200, "inbox: {}", String::from_utf8_lossy(&resp.body));
+        let v: serde_json::Value = serde_json::from_slice(&resp.body).unwrap();
+        v["incoming"].as_array().unwrap().iter().map(|row| (
+            row["invite_id"].as_str().unwrap().to_string(),
+            row["invited_household_name"].as_str().unwrap().to_string(),
+        )).collect()
+    };
+
+    // (a) Nameless invite: stored and served with this box's name.
+    let (invite_a, _wk_a, payload_a) = make_invite(0xA1, None, &hb.member_pk);
+    let resp = deliver(&state_b, &payload_a);
+    assert_eq!(resp.status, 200, "deliver nameless: {}", String::from_utf8_lossy(&resp.body));
+    let v: serde_json::Value = serde_json::from_slice(&resp.body).unwrap();
+    assert_eq!(v["invited_household_name"], "Household B");
+    {
+        let store = state_b.store.lock().unwrap();
+        let kept = store.founding_invite_get(&invite_a).unwrap().unwrap();
+        assert_eq!(kept.invited_household_name, "Household B");
+    }
+    assert!(inbox_names(&state_b, &hb).contains(&(invite_a.clone(), "Household B".to_string())));
+    // A signature over the empty name does not verify; over the
+    // resolved name it does (the 502 is the URL-less founding box,
+    // reached only past the signature gate).
+    let resp = accept(&state_b, &hb, &invite_a, "", now + 30);
+    assert_eq!(resp.status, 401, "empty-name sig: {}", String::from_utf8_lossy(&resp.body));
+    let resp = accept(&state_b, &hb, &invite_a, "Household B", now + 30);
+    assert_eq!(resp.status, 502, "resolved-name sig: {}", String::from_utf8_lossy(&resp.body));
+    assert!(String::from_utf8_lossy(&resp.body).contains("Founding box unreachable"));
+    // The join then proceeds on the founding hood with that same
+    // signature and resolved name.
+    let admit_sig = fa.member.sign(&crate::identity::neighborhood_admit_digest(
+        &fa.member_pk, &hb.member_pk, "Household B", now,
+    )).to_bytes();
+    let mut req = bare_request("POST", "/neighborhood/admit");
+    req.body = json!({
+        "neighborhood_founder_pubkey": household_id,
+        "household_founder_pubkey": hex_encode(&hb.member_pk),
+        "household_name": "Household B", "admitted_at": now,
+        "admit_signature": hex_encode(&admit_sig),
+    }).to_string().into_bytes();
+    assert_eq!(router.handle(&prefixed(req, "/d/hood")).status, 200);
+    let accept_sig = hb.member.sign(&crate::identity::neighborhood_accept_digest(
+        &fa.member_pk, &hb.member_pk, "Household B", now + 30,
+    )).to_bytes();
+    let mut req = bare_request("POST", "/neighborhood/accept");
+    req.body = json!({
+        "neighborhood_founder_pubkey": household_id,
+        "household_founder_pubkey": hex_encode(&hb.member_pk),
+        "household_name": "Household B", "accepted_at": now + 30,
+        "accept_signature": hex_encode(&accept_sig),
+    }).to_string().into_bytes();
+    let resp = router.handle(&prefixed(req, "/d/hood"));
+    assert_eq!(resp.status, 200, "hood accept: {}", String::from_utf8_lossy(&resp.body));
+    let v: serde_json::Value = serde_json::from_slice(&resp.body).unwrap();
+    assert_eq!(v["status"], "active");
+
+    // (a, words transport) Redeem resolves through the same owner.
+    let (invite_w, word_key_w, payload_w) = make_invite(0xA6, None, &hb.member_pk);
+    let mut redeem = payload_w.clone();
+    redeem["word_key"] = json!(hex_encode(&word_key_w));
+    let mut req = bare_request("POST", "/frontdoor/inbox/redeem");
+    req.body = redeem.to_string().into_bytes();
+    let resp = handle_request(&state_b, &req);
+    assert_eq!(resp.status, 200, "redeem nameless: {}", String::from_utf8_lossy(&resp.body));
+    let v: serde_json::Value = serde_json::from_slice(&resp.body).unwrap();
+    assert_eq!(v["invited_household_name"], "Household B");
+    assert!(inbox_names(&state_b, &hb).contains(&(invite_w, "Household B".to_string())));
+
+    // (b) An explicit name behaves exactly as before: kept as-is.
+    let (invite_b, _wk_b, payload_b) = make_invite(0xA2, Some("Household B"), &hb.member_pk);
+    let resp = deliver(&state_b, &payload_b);
+    assert_eq!(resp.status, 200, "deliver explicit: {}", String::from_utf8_lossy(&resp.body));
+    let v: serde_json::Value = serde_json::from_slice(&resp.body).unwrap();
+    assert_eq!(v["invited_household_name"], "Household B");
+    let resp = accept(&state_b, &hb, &invite_b, "Household B", now + 31);
+    assert_eq!(resp.status, 502, "explicit-name accept: {}", String::from_utf8_lossy(&resp.body));
+
+    // (c) A different household's name is never overwritten and
+    // its accept is refused.
+    let (invite_c, _wk_c, payload_c) = make_invite(0xA3, Some("Household C"), &hb.member_pk);
+    let resp = deliver(&state_b, &payload_c);
+    assert_eq!(resp.status, 200, "deliver different: {}", String::from_utf8_lossy(&resp.body));
+    let v: serde_json::Value = serde_json::from_slice(&resp.body).unwrap();
+    assert_eq!(v["invited_household_name"], "Household C");
+    let resp = accept(&state_b, &hb, &invite_c, "Household C", now + 32);
+    assert_eq!(resp.status, 403, "different-household accept: {}", String::from_utf8_lossy(&resp.body));
+    assert!(String::from_utf8_lossy(&resp.body).contains("names a different household"));
+
+    // (d) Founder-key mismatch is still refused, even though the
+    // nameless invite resolved to this box's household name.
+    let (invite_d, _wk_d, payload_d) = make_invite(0xA4, None, &other.member_pk);
+    let resp = deliver(&state_b, &payload_d);
+    assert_eq!(resp.status, 200, "deliver mismatched: {}", String::from_utf8_lossy(&resp.body));
+    let v: serde_json::Value = serde_json::from_slice(&resp.body).unwrap();
+    assert_eq!(v["invited_household_name"], "Household B");
+    let resp = accept(&state_b, &hb, &invite_d, "Household B", now + 33);
+    assert_eq!(resp.status, 403, "founder-mismatch accept: {}", String::from_utf8_lossy(&resp.body));
+    assert!(String::from_utf8_lossy(&resp.body).contains("names a different household"));
+
+    // Unresolvable: no household name on this box's record, so the
+    // invite stays nameless and accept refuses it honestly.
+    let (invite_u, _wk_u, payload_u) = make_invite(0xA5, None, &unnamed.member_pk);
+    let resp = deliver(&state_u, &payload_u);
+    assert_eq!(resp.status, 200, "deliver unresolvable: {}", String::from_utf8_lossy(&resp.body));
+    let v: serde_json::Value = serde_json::from_slice(&resp.body).unwrap();
+    assert_eq!(v["invited_household_name"], "");
+    let resp = accept(&state_u, &unnamed, &invite_u, "", now + 34);
+    assert_eq!(resp.status, 400, "unresolvable accept: {}", String::from_utf8_lossy(&resp.body));
+    assert!(String::from_utf8_lossy(&resp.body).contains("Invite does not name this household"));
+}
+
 // -- hood-removal purge (server slice) ----------------------
 
 fn purge_two_boxes(
