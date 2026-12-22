@@ -493,11 +493,7 @@ fn genuine_not_a_member_stays_not_a_member() {
     hood.set_dataset_kind(DatasetKind::Neighborhood);
     let founder = [0xF0u8; PUBKEY_SIZE];
     let nfounder = [0x1Fu8; PUBKEY_SIZE];
-    hood.neighborhood_member_admit(&founder, "Household", &nfounder, 100, b"sig")
-        .unwrap();
-    assert!(hood
-        .neighborhood_member_accept(&founder, 100, b"sig")
-        .unwrap());
+    hood.seed_active_member(&founder, "Household", &nfounder, 100);
     assert_eq!(
         hood.hood_member_role(&founder).unwrap(),
         Some(HouseholdMemberRole::Founder)
@@ -547,9 +543,7 @@ fn is_parent_class_member_dataset_aware_founder_only_on_hood() {
     let mut hood = Store::open_in_memory().unwrap();
     hood.init_schema().unwrap();
     hood.set_dataset_kind(DatasetKind::Neighborhood);
-    hood.neighborhood_member_admit(&hf_pk, "Household B", &nf_pk, 100, b"sig")
-        .unwrap();
-    assert!(hood.neighborhood_member_accept(&hf_pk, 101, b"sig").unwrap());
+    hood.seed_active_member(&hf_pk, "Household B", &nf_pk, 100);
     let roster_sig = hf
         .sign(&crate::identity::neighborhood_roster_digest(
             &hf_pk,
@@ -598,9 +592,7 @@ fn hood_withdrawn_flag_gates_and_purge_predicate() {
         signature: vec![1u8; 64],
     })
     .unwrap();
-    hood.neighborhood_member_admit(&hf_pk, "Household B", &nf_pk, 100, b"sig")
-        .unwrap();
-    assert!(hood.neighborhood_member_accept(&hf_pk, 101, b"sig").unwrap());
+    hood.seed_active_member(&hf_pk, "Household B", &nf_pk, 100);
     let roster_sig = hf
         .sign(&crate::identity::neighborhood_roster_digest(
             &hf_pk,
@@ -640,9 +632,7 @@ fn hood_withdrawn_flag_gates_and_purge_predicate() {
     assert_eq!(hood.hood_purge_due(&[hf_pk]).unwrap(), None);
     // Clan-founder path: nf's own household row withdrawn
     // refuses nf too, despite the clan config naming it.
-    hood.neighborhood_member_admit(&nf_pk, "Founding Household", &nf_pk, 100, b"sig")
-        .unwrap();
-    assert!(hood.neighborhood_member_accept(&nf_pk, 100, b"sig").unwrap());
+    hood.seed_active_member(&nf_pk, "Founding Household", &nf_pk, 100);
     assert_eq!(hood.hood_member_role(&nf_pk).unwrap(), Some(HouseholdMemberRole::Founder));
     let mut ftomb = hood.neighborhood_member_get(&nf_pk).unwrap().unwrap();
     ftomb.status = "withdrawn".to_string();
@@ -3394,10 +3384,7 @@ fn neighborhood_household_remove_safe_drops_roster_and_hood_users() {
         .user_register_with_role(&member, "Kid", HouseholdMemberRole::User)
         .unwrap();
     assert!(store.user_exists(&member).unwrap());
-    store
-        .neighborhood_member_admit(&founder, "Family B", &founder, 100, &[])
-        .unwrap();
-    store.neighborhood_member_accept(&founder, 101, &[]).unwrap();
+    store.seed_active_member(&founder, "Family B", &founder, 100);
     store
         .neighborhood_family_roster_set(&NeighborhoodFamilyRoster {
             household_founder_pubkey: founder,
@@ -3430,10 +3417,7 @@ fn neighborhood_household_remove_safe_refuses_stale_tombstone_after_readmission(
     store
         .user_register_with_role(&member, "Kid", HouseholdMemberRole::User)
         .unwrap();
-    store
-        .neighborhood_member_admit(&founder, "Family C", &founder, 100, &[])
-        .unwrap();
-    store.neighborhood_member_accept(&founder, 101, &[]).unwrap();
+    store.seed_active_member(&founder, "Family C", &founder, 100);
     store
         .neighborhood_family_roster_set(&NeighborhoodFamilyRoster {
             household_founder_pubkey: founder,
@@ -3651,4 +3635,111 @@ fn member_role_founder_derivation_uses_derived_role() {
     assert!(store.member_role_is_founder(&founder).unwrap());
     assert!(!store.member_role_is_founder(&fledgling_founder).unwrap());
     assert!(!store.member_role_is_founder(&[0xD9; 32]).unwrap());
+}
+
+/// The two founders of a join and their signed approvals.
+struct Join {
+    neighborhood: ed25519_dalek::SigningKey,
+    household: ed25519_dalek::SigningKey,
+}
+
+impl Join {
+    fn new() -> Self {
+        Join {
+            neighborhood: ed25519_dalek::SigningKey::from_bytes(&[0x41; 32]),
+            household: ed25519_dalek::SigningKey::from_bytes(&[0x42; 32]),
+        }
+    }
+    fn nf(&self) -> [u8; 32] {
+        self.neighborhood.verifying_key().to_bytes()
+    }
+    fn hf(&self) -> [u8; 32] {
+        self.household.verifying_key().to_bytes()
+    }
+    fn admit(&self, store: &Store, name: &str, at: u64) {
+        use ed25519_dalek::Signer as _;
+        let digest = crate::identity::neighborhood_admit_digest(&self.nf(), &self.hf(), name, at);
+        let signature = self.neighborhood.sign(&digest).to_bytes();
+        store.neighborhood_member_admit(&self.hf(), name, &self.nf(), at, &signature).unwrap();
+    }
+    fn accept(&self, store: &Store, name: &str, at: u64) -> bool {
+        use ed25519_dalek::Signer as _;
+        let digest = crate::identity::neighborhood_accept_digest(&self.nf(), &self.hf(), name, at);
+        let signature = self.household.sign(&digest).to_bytes();
+        store.neighborhood_member_accept(&self.hf(), name, &self.nf(), at, &signature).unwrap()
+    }
+    fn progress(&self, store: &Store) -> crate::neighborhood::tables::JoinProgress {
+        store.neighborhood_member_try_complete(&self.hf()).unwrap()
+    }
+}
+
+#[test]
+fn a_join_completes_the_same_in_either_order() {
+    use crate::neighborhood::tables::{JoinProgress, MissingApproval};
+    let join = Join::new();
+
+    let admit_first = test_store();
+    assert_eq!(join.progress(&admit_first), JoinProgress::NotPending);
+    join.admit(&admit_first, "Family", 100);
+    assert_eq!(join.progress(&admit_first), JoinProgress::Waiting(MissingApproval::Acceptance));
+    assert!(join.accept(&admit_first, "Family", 101));
+    // Recording alone never makes a member.
+    assert_eq!(admit_first.neighborhood_member_get(&join.hf()).unwrap().unwrap().status, "pending");
+    assert_eq!(join.progress(&admit_first), JoinProgress::Completed);
+
+    let accept_first = test_store();
+    assert!(join.accept(&accept_first, "Family", 101));
+    assert_eq!(join.progress(&accept_first), JoinProgress::Waiting(MissingApproval::Admission));
+    join.admit(&accept_first, "Family", 100);
+    assert_eq!(accept_first.neighborhood_member_get(&join.hf()).unwrap().unwrap().status, "pending");
+    assert_eq!(join.progress(&accept_first), JoinProgress::Completed);
+
+    let row = accept_first.neighborhood_member_get(&join.hf()).unwrap().unwrap();
+    assert_eq!(row.status, "active");
+    assert_eq!(Some(row), admit_first.neighborhood_member_get(&join.hf()).unwrap());
+    // Completing is idempotent, and an active row takes no acceptance.
+    assert_eq!(join.progress(&accept_first), JoinProgress::NotPending);
+    assert!(!join.accept(&accept_first, "Family", 102));
+}
+
+#[test]
+fn a_join_waits_for_approvals_that_verify_and_agree() {
+    use crate::neighborhood::tables::{JoinProgress, MissingApproval};
+    let join = Join::new();
+    let store = test_store();
+    let (hf, nf) = (join.hf(), join.nf());
+
+    store.neighborhood_member_admit(&hf, "Family", &nf, 100, &[7; 64]).unwrap();
+    assert!(join.accept(&store, "Family", 101));
+    assert_eq!(join.progress(&store), JoinProgress::Waiting(MissingApproval::Admission));
+
+    // Admitted under another name than the one accepted.
+    join.admit(&store, "Other", 102);
+    assert_eq!(join.progress(&store), JoinProgress::Waiting(MissingApproval::Acceptance));
+    store.neighborhood_member_accept(&hf, "Other", &nf, 103, &[7; 64]).unwrap();
+    assert_eq!(join.progress(&store), JoinProgress::Waiting(MissingApproval::Acceptance));
+    assert_eq!(store.neighborhood_member_get(&hf).unwrap().unwrap().status, "pending");
+
+    assert!(join.accept(&store, "Other", 104));
+    assert_eq!(join.progress(&store), JoinProgress::Completed);
+}
+
+#[test]
+fn an_ended_membership_needs_a_new_acceptance() {
+    use crate::neighborhood::tables::{JoinProgress, MissingApproval};
+    let join = Join::new();
+    let store = test_store();
+    join.admit(&store, "Family", 100);
+    assert!(join.accept(&store, "Family", 101));
+    assert_eq!(join.progress(&store), JoinProgress::Completed);
+    let mut ended = store.neighborhood_member_get(&join.hf()).unwrap().unwrap();
+    ended.status = "removed".to_string();
+    ended.removed_at = Some(200);
+    store.neighborhood_household_remove_safe(&ended).unwrap();
+
+    assert!(!join.accept(&store, "Family", 101));
+    assert_eq!(join.progress(&store), JoinProgress::NotPending);
+    // Admitting again must not revive the acceptance they gave before.
+    join.admit(&store, "Family", 300);
+    assert_eq!(join.progress(&store), JoinProgress::Waiting(MissingApproval::Acceptance));
 }

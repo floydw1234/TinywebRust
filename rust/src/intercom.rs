@@ -402,9 +402,7 @@ mod tests {
         hood.set_dataset_kind(DatasetKind::Neighborhood);
         let founder = [0xF0u8; PUBKEY_SIZE];
         let neighborhood_founder = [0x1Fu8; PUBKEY_SIZE];
-        hood.neighborhood_member_admit(&founder, "Fam", &neighborhood_founder, 100, b"sig")
-            .unwrap();
-        assert!(hood.neighborhood_member_accept(&founder, 100, b"sig").unwrap());
+        hood.seed_active_member(&founder, "Fam", &neighborhood_founder, 100);
         let mut roster = vec![founder];
         roster.extend_from_slice(members);
         hood.neighborhood_family_roster_set(
@@ -516,15 +514,7 @@ mod tests {
         let mut hood = test_store();
         hood.set_dataset_kind(DatasetKind::Neighborhood);
         let neighborhood_founder = [0x1Fu8; PUBKEY_SIZE];
-        hood.neighborhood_member_admit(
-            household_founder,
-            "Fam",
-            &neighborhood_founder,
-            100,
-            b"sig",
-        )
-        .unwrap();
-        assert!(hood.neighborhood_member_accept(household_founder, 100, b"sig").unwrap());
+        hood.seed_active_member(household_founder, "Fam", &neighborhood_founder, 100);
         let mut roster = vec![*household_founder];
         roster.extend_from_slice(members);
         hood.neighborhood_family_roster_set(

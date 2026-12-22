@@ -1886,12 +1886,7 @@ fn seed_hood_family(
 ) {
     let now = now_epoch();
     let store = state.store.lock().unwrap();
-    store
-        .neighborhood_member_admit(household_founder, "Family", neighborhood_founder, now, &[])
-        .unwrap();
-    store
-        .neighborhood_member_accept(household_founder, now, &[])
-        .unwrap();
+    store.seed_active_member(household_founder, "Family", neighborhood_founder, now);
     store
         .neighborhood_family_roster_set(&crate::neighborhood::tables::NeighborhoodFamilyRoster {
             household_founder_pubkey: *household_founder,
@@ -5074,11 +5069,9 @@ fn hood_roster_only_member_surfaces() {
             signature: vec![7u8; 64],
         };
         store.clan_config_set(&cfg).unwrap();
-        store.neighborhood_member_admit(&fa.member_pk, "Founding", &fa.member_pk, now, &[]).unwrap();
-        store.neighborhood_member_accept(&fa.member_pk, now, &[]).unwrap();
+        store.seed_active_member(&fa.member_pk, "Founding", &fa.member_pk, now);
         store.neighborhood_family_roster_set(&signed_roster(&fa, &[fa.member_pk, ma.member_pk])).unwrap();
-        store.neighborhood_member_admit(&hb.member_pk, "Household B", &fa.member_pk, now, &[]).unwrap();
-        store.neighborhood_member_accept(&hb.member_pk, now, &[]).unwrap();
+        store.seed_active_member(&hb.member_pk, "Household B", &fa.member_pk, now);
         store.neighborhood_family_roster_set(&signed_roster(&hb, &[hb.member_pk, mb.member_pk])).unwrap();
         assert_eq!(store.user_count().unwrap(), 0);
         assert!(!store.user_exists(&mb.member_pk).unwrap());
@@ -5693,8 +5686,7 @@ fn hood_lobby_signals_delivered_to_roster_member() {
             signature: vec![7u8; 64],
         };
         store.clan_config_set(&cfg).unwrap();
-        store.neighborhood_member_admit(&fa.member_pk, "Founding", &fa.member_pk, now, &[]).unwrap();
-        store.neighborhood_member_accept(&fa.member_pk, now, &[]).unwrap();
+        store.seed_active_member(&fa.member_pk, "Founding", &fa.member_pk, now);
         let sig = fa.signing.sign(&crate::identity::neighborhood_roster_digest(
             &fa.member_pk, &[fa.member_pk, ma.member_pk], now,
         )).to_bytes();
@@ -6797,9 +6789,7 @@ fn build_dataset_state_derives_hood_founder_through_store_resolver() {
     let seed_active_member =
         |store: &Arc<Mutex<Store>>, household: &[u8; 32], founder: &[u8; 32]| {
             let s = store.lock().unwrap();
-            s.neighborhood_member_admit(household, "Household", founder, now, &[])
-                .unwrap();
-            assert!(s.neighborhood_member_accept(household, now, &[]).unwrap());
+            s.seed_active_member(household, "Household", founder, now);
         };
     // Pre-clan stage: active member rows name the foreign
     // founder; no clan_config has landed. Resolver -> hb, so

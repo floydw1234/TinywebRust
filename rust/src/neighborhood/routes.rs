@@ -13,6 +13,7 @@ use crate::api::datasets::{
 };
 use crate::boxpairing::routes::{introduced_box, own_box_json};
 use crate::frontdoor::routes::founding_post_json;
+use crate::neighborhood::tables::JoinProgress;
 use crate::hex_encode;
 use crate::enroll::routes::is_valid_invite_id;
 
@@ -189,12 +190,23 @@ pub(crate) fn handle_neighborhood_admit(state: &ApiState, request: &Request) -> 
     }
     let store = crate::store::lock_store(&state.store);
     match store.neighborhood_member_admit(&household_founder, &household_name, &neighborhood_founder, admitted_at, &admit_signature) {
-        Ok(()) => member_row_response(&store, &household_founder, &neighborhood_founder),
+        Ok(()) => {}
         Err(e) => {
             neighborhood_reject(&format!("admit store error: {e}"));
-            Response::json_error(500, "Internal error")
+            return Response::json_error(500, "Internal error");
         }
     }
+    match store.neighborhood_member_try_complete(&household_founder) {
+        Ok(JoinProgress::Completed) => {
+            record_family_home(state, &store, &household_founder, &household_name, None, admitted_at)
+        }
+        Ok(_) => {}
+        Err(e) => {
+            neighborhood_reject(&format!("admit store error: {e}"));
+            return Response::json_error(500, "Internal error");
+        }
+    }
+    member_row_response(&store, &household_founder, &neighborhood_founder)
 }
 
 /// `POST /neighborhood/accept` — the household founder accepts
@@ -320,12 +332,18 @@ pub(crate) fn handle_neighborhood_accept(state: &ApiState, request: &Request) ->
         neighborhood_reject("accept does not match the pending admission");
         return Response::json_error(400, "Accept does not match the pending admission");
     }
-    match store.neighborhood_member_accept(&household_founder, accepted_at, &accept_signature) {
-        Ok(true) => {
+    let progress = store
+        .neighborhood_member_accept(&household_founder, &household_name, &neighborhood_founder, accepted_at, &accept_signature)
+        .and_then(|_| store.neighborhood_member_try_complete(&household_founder));
+    match progress {
+        Ok(JoinProgress::Completed) => {
             record_family_home(state, &store, &household_founder, &household_name, family_roster, accepted_at);
             pair_and_answer(state, &store, &household_founder, joining_box.as_ref())
         }
-        Ok(false) => Response::json_error(409, "Household admission is not pending"),
+        Ok(progress) => {
+            neighborhood_reject(&format!("accept did not complete the join: {progress:?}"));
+            Response::json_error(409, "Household admission is not pending")
+        }
         Err(e) => {
             neighborhood_reject(&format!("accept store error: {e}"));
             Response::json_error(500, "Internal error")
@@ -517,8 +535,9 @@ pub(crate) fn handle_neighborhood_found(state: &ApiState, request: &Request) -> 
         .neighborhood_member_admit(&requester, &founding_household_name, &requester, founded_at, &admit_signature)
         .is_err()
         || store
-            .neighborhood_member_accept(&requester, founded_at, &accept_signature)
+            .neighborhood_member_accept(&requester, &founding_household_name, &requester, founded_at, &accept_signature)
             .is_err()
+        || !matches!(store.neighborhood_member_try_complete(&requester), Ok(JoinProgress::Completed))
     {
         return Response::json_error(500, "Store error");
     }
