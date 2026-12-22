@@ -1367,7 +1367,16 @@ fn start_dataset_sync_loop(
             }
             waited += 1;
             if waited < interval && !state.take_due_sync() {
-                continue;
+                // A neighborhood just joined comes with the founder's
+                // approval, which the other box cannot announce.
+                let expecting = waited % 30 == 0 && {
+                    let store = crate::store::lock_store(&state.store);
+                    store.clan_config_get().is_none()
+                        && store.neighborhood_join_get().is_ok_and(|joined| joined.is_some())
+                };
+                if !expecting {
+                    continue;
+                }
             }
             waited = 0;
             let prefix = {
@@ -1390,6 +1399,7 @@ fn start_dataset_sync_loop(
                 &prefix,
                 true,
             );
+            crate::neighborhood::routes::resume_joins(&state);
         }
     });
 }

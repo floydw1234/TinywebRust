@@ -1055,7 +1055,7 @@ fn handle_box_request(
             _ => Response::json_error(405, "Method Not Allowed"),
         },
         Route::FrontdoorInbox => match request.method.as_str() {
-            "GET" => handle_frontdoor_inbox(state, request),
+            "GET" => handle_frontdoor_inbox(state, request, on_box),
             _ => Response::json_error(405, "Method Not Allowed"),
         },
         Route::FrontdoorAccept => match request.method.as_str() {
@@ -1063,7 +1063,7 @@ fn handle_box_request(
             _ => Response::json_error(405, "Method Not Allowed"),
         },
         Route::FrontdoorDecline => match request.method.as_str() {
-            "POST" => handle_frontdoor_decline(state, request),
+            "POST" => handle_frontdoor_decline(state, request, on_box),
             _ => Response::json_error(405, "Method Not Allowed"),
         },
         Route::FrontdoorDeclined => match request.method.as_str() {

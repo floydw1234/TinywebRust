@@ -16,6 +16,7 @@ static STEPS: &[Step] = &[
     everything_before_versions,
     notification_tables,
     box_pair_household_founder_column,
+    neighborhood_acceptances,
 ];
 
 /// Step 2: the push module's notification tables (Wave 6):
@@ -37,6 +38,14 @@ fn notification_tables(conn: &Connection) -> Result<()> {
 /// get it from step 1, so this no-ops for them.
 fn box_pair_household_founder_column(conn: &Connection) -> Result<()> {
     add_column(conn, "box_pair_requests", "household_founder_pubkey", "BLOB")
+}
+
+/// Step 4: acceptances waiting for the neighborhood founder's admission.
+fn neighborhood_acceptances(conn: &Connection) -> Result<()> {
+    conn.execute_batch(
+        "CREATE TABLE IF NOT EXISTS neighborhood_acceptances ( household_founder_pubkey BLOB PRIMARY KEY, household_name TEXT NOT NULL, neighborhood_founder_pubkey BLOB NOT NULL, accepted_at INTEGER NOT NULL, accept_signature BLOB NOT NULL, details TEXT NOT NULL DEFAULT '{}');",
+    )?;
+    Ok(())
 }
 
 /// Take the steps this database has not taken. Each is all or nothing.

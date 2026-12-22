@@ -574,7 +574,7 @@ pub(crate) fn handle_frontdoor_deliver(
             Ok(()) => {
                 let body = founding_invite_json(&invite).to_string();
                 drop(store);
-                notify_frontdoor_arrival(&target, &invite.neighborhood_founder_pubkey);
+                notify_frontdoor_arrival(&target.store, target.wake_service.as_ref(), &target.hood_homes, &invite.neighborhood_founder_pubkey);
                 Response::json(200, body)
             }
             Err(_) => Response::json_error(500, "Store error"),
@@ -588,9 +588,15 @@ pub(crate) fn handle_frontdoor_deliver(
 /// the push decision point (a founder-aimed invite buzzes like
 /// a knock at the door, Dec 21 #2). Runs on the home dataset
 /// the invite was delivered into; never fails the delivery.
-fn notify_frontdoor_arrival(target: &ApiState, neighborhood_founder: &[u8; PUBKEY_SIZE]) {
+/// `home` is the family's own dataset; `from` never hears of it.
+pub(crate) fn notify_frontdoor_arrival(
+    home: &std::sync::Arc<std::sync::Mutex<crate::store::Store>>,
+    wake_service: Option<&std::sync::Arc<crate::push::WakeService>>,
+    hood_homes: &crate::hood_homes::HoodHomeStores,
+    from: &[u8; PUBKEY_SIZE],
+) {
     let admins: Vec<[u8; PUBKEY_SIZE]> = {
-        let store = crate::store::lock_store(&target.store);
+        let store = crate::store::lock_store(home);
         store
             .active_users_list(true)
             .unwrap_or_default()
@@ -605,12 +611,12 @@ fn notify_frontdoor_arrival(target: &ApiState, neighborhood_founder: &[u8; PUBKE
             .collect()
     };
     crate::push::notify_members(
-        target.wake_service.as_ref(),
-        &target.store,
-        Some(&target.hood_homes),
+        wake_service,
+        home,
+        Some(hood_homes),
         false,
         crate::push::Category::NeighborhoodInvite,
-        neighborhood_founder,
+        from,
         &admins,
         true,
         crate::push::local_minute_of_day(),
@@ -716,7 +722,7 @@ pub(crate) fn handle_frontdoor_redeem(
         }
         let founder = invite.neighborhood_founder_pubkey;
         drop(store);
-        notify_frontdoor_arrival(&target, &founder);
+        notify_frontdoor_arrival(&target.store, target.wake_service.as_ref(), &target.hood_homes, &founder);
         let mut out = founding_invite_json(&invite);
         out["in_inbox"] = json!(true);
         return Response::json(200, out.to_string());
@@ -728,10 +734,47 @@ pub(crate) fn handle_frontdoor_redeem(
     Response::json(200, out.to_string())
 }
 
+fn invited_to(invite: &crate::frontdoor::tables::FoundingInvite) -> NeighborhoodIdentity {
+    NeighborhoodIdentity {
+        founder_pubkey: invite.neighborhood_founder_pubkey,
+        name: invite.neighborhood_name.clone(),
+        household_id: invite.neighborhood_household_id.clone(),
+    }
+}
+
+/// Mark waiting invites accepted once the neighborhood's own records,
+/// arriving by sync, show this family as a member.
+fn note_admitted(state: &ApiState, router: &DatasetRouter, now: u64) {
+    let (founder, waiting) = {
+        let store = crate::store::lock_store(&state.store);
+        let founder = store.member_role_founders_pubkey().ok().flatten();
+        let mut rows = store.founding_invites_list().unwrap_or_default();
+        rows.retain(|row| row.direction == "incoming" && row.status == "awaiting_founder");
+        (founder, rows)
+    };
+    let Some(founder) = founder else {
+        return;
+    };
+    for invite in waiting {
+        let admitted = router.held_neighborhood(&invited_to(&invite)).is_some_and(|(_, hood)| {
+            let row = crate::store::lock_store(&hood.store).neighborhood_member_get(&founder);
+            matches!(row, Ok(Some(row)) if row.status == "active")
+        });
+        if admitted {
+            let _ = crate::store::lock_store(&state.store)
+                .founding_invite_set_status(&invite.invite_id, "accepted", Some(now));
+        }
+    }
+}
+
 /// `GET /frontdoor/inbox` — the Front Door requests inbox:
 /// incoming invitations and the state of invitations this
 /// founder has sent. Founders only.
-pub(crate) fn handle_frontdoor_inbox(state: &ApiState, request: &Request) -> Response {
+pub(crate) fn handle_frontdoor_inbox(
+    state: &ApiState,
+    request: &Request,
+    on_box: Option<&DatasetRouter>,
+) -> Response {
     if let Some(r) = frontdoor_refuse_neighborhood(state) {
         return r;
     }
@@ -739,6 +782,9 @@ pub(crate) fn handle_frontdoor_inbox(state: &ApiState, request: &Request) -> Res
         return r;
     }
     let now = now_epoch();
+    if let Some(router) = on_box {
+        note_admitted(state, router, now);
+    }
     let store = crate::store::lock_store(&state.store);
     let rows = match store.founding_invites_list() {
         Ok(rows) => rows,
@@ -748,7 +794,7 @@ pub(crate) fn handle_frontdoor_inbox(state: &ApiState, request: &Request) -> Res
     let mut outgoing = Vec::new();
     for row in &rows {
         let mut row = row.clone();
-        if (row.status == "pending" || row.status == "delivered") && now >= row.expires_at {
+        if row.is_unresolved() && row.is_expired(now) {
             let _ = store.founding_invite_set_status(&row.invite_id, "expired", Some(now));
             row.status = "expired".to_string();
             row.resolved_at = Some(now);
@@ -827,11 +873,7 @@ pub(crate) fn handle_frontdoor_accept(
             Err(_) => return Response::json_error(500, "Store error"),
         }
     };
-    let joining = NeighborhoodIdentity {
-        founder_pubkey: invite.neighborhood_founder_pubkey,
-        name: invite.neighborhood_name.clone(),
-        household_id: invite.neighborhood_household_id.clone(),
-    };
+    let joining = invited_to(&invite);
     // Accepted already, but the app never heard where it is.
     if invite.status == "accepted"
         && invite.invited_household_founder_pubkey.is_none_or(|invited| invited == requester)
@@ -850,11 +892,11 @@ pub(crate) fn handle_frontdoor_accept(
             );
         }
     }
-    if invite.status != "pending" && invite.status != "delivered" {
+    if !invite.is_unresolved() {
         founding_reject("accept of a resolved invite");
         return Response::json_error(409, "Invite is not pending");
     }
-    if now_epoch() >= invite.expires_at {
+    if invite.is_expired(now_epoch()) {
         founding_reject("accept of an expired invite");
         return Response::json_error(400, "Invite expired");
     }
@@ -865,24 +907,8 @@ pub(crate) fn handle_frontdoor_accept(
         }
     }
     if invite.invited_household_name.is_empty() {
-        founding_reject("accept of an invite that names no household");
-        return Response::json_error(400, "Invite does not name this household");
-    }
-    // A name that is not this box's own household names a
-    // different household: refused here, like a founder-key
-    // mismatch, rather than forwarded under a foreign name. When
-    // this box has no household name on record there is nothing
-    // to compare against, and the checks below decide as before.
-    {
-        let store = crate::store::lock_store(&state.store);
-        match store.household_name() {
-            Ok(own) if !own.trim().is_empty() && invite.invited_household_name.trim() != own.trim() => {
-                founding_reject("accept of an invite naming a different household");
-                return Response::json_error(403, "This invitation names a different household");
-            }
-            Ok(_) => {}
-            Err(_) => return Response::json_error(500, "Store error"),
-        }
+        founding_reject("accept by a household with no name");
+        return Response::json_error(400, "Give your family a name first, then accept");
     }
     if crate::identity::verify_neighborhood_accept(
         &invite.neighborhood_founder_pubkey,
@@ -913,6 +939,7 @@ pub(crate) fn handle_frontdoor_accept(
         Err(r) => return r,
     };
     let mut accept_body = json!({
+        "invite_id": invite_id,
         "neighborhood_founder_pubkey": hex_encode(&invite.neighborhood_founder_pubkey),
         "household_founder_pubkey": hex_encode(&requester),
         "household_name": invite.invited_household_name,
@@ -950,6 +977,11 @@ pub(crate) fn handle_frontdoor_accept(
             return Response::json_error(502, "Founding box unreachable; try again when it is reachable");
         }
     };
+    // The founder has not admitted the family yet. The founding box
+    // keeps the acceptance and pairs this box when they do; this one is
+    // ready for it from now.
+    let waiting = member.get("status").and_then(|v| v.as_str()) == Some("awaiting_founder");
+    let status = if waiting { "awaiting_founder" } else { "accepted" };
     // The founding box has the family now, so nothing below undoes the
     // join; a retry of the acceptance finishes what failed.
     let Some(hood) = router.dataset_state(&joined.name) else {
@@ -976,16 +1008,18 @@ pub(crate) fn handle_frontdoor_accept(
     }
     {
         let store = crate::store::lock_store(&state.store);
-        let _ = store.founding_invite_set_status(&invite_id, "accepted", Some(accepted_at));
+        let _ = store.founding_invite_set_status(&invite_id, status, (!waiting).then_some(accepted_at));
     }
     Response::json(
         200,
         json!({
-            "status": "accepted",
+            "status": status,
             "invite_id": invite_id,
-            "member": member,
+            // A family that waits has no member row yet, and apps read
+            // this as a whole one.
+            "member": if waiting { serde_json::Value::Null } else { member },
             "neighborhood_dataset": joined.name,
-            "synced": wait_for_neighborhood(router, &hood),
+            "synced": !waiting && wait_for_neighborhood(router, &hood),
         })
         .to_string(),
     )
@@ -1031,7 +1065,11 @@ fn wait_for_neighborhood(router: &DatasetRouter, hood: &ApiState) -> bool {
 /// best-effort and logged; the local decline always stands).
 /// Body: `invite_id`, `declined_at`, `signature` (household
 /// founder over `identity::neighborhood_decline_digest`).
-pub(crate) fn handle_frontdoor_decline(state: &ApiState, request: &Request) -> Response {
+pub(crate) fn handle_frontdoor_decline(
+    state: &ApiState,
+    request: &Request,
+    on_box: Option<&DatasetRouter>,
+) -> Response {
     if let Some(r) = frontdoor_refuse_neighborhood(state) {
         return r;
     }
@@ -1076,7 +1114,7 @@ pub(crate) fn handle_frontdoor_decline(state: &ApiState, request: &Request) -> R
             Err(_) => return Response::json_error(500, "Store error"),
         }
     };
-    if invite.status != "pending" && invite.status != "delivered" {
+    if !invite.is_unresolved() {
         founding_reject("decline of a resolved invite");
         return Response::json_error(409, "Invite is not pending");
     }
@@ -1092,14 +1130,23 @@ pub(crate) fn handle_frontdoor_decline(state: &ApiState, request: &Request) -> R
         founding_reject("decline signature rejected");
         return Response::json_error(401, "Invalid decline signature");
     }
-    {
+    // Taking back an acceptance only counts once the founding box has let
+    // go of it: it could still make this family a member.
+    let taking_back = invite.status == "awaiting_founder";
+    let mark_declined = || {
         let store = crate::store::lock_store(&state.store);
         let _ = store.founding_invite_set_status(&invite_id, "declined", Some(declined_at));
+    };
+    if !taking_back {
+        mark_declined();
     }
-    // Best-effort founding-box cleanup (hood pending admission
-    // + the founder's outgoing sent-state).
+    // Founding-box cleanup (hood pending admission, waiting
+    // acceptance, and the founder's outgoing sent-state).
     let mut hood_cleaned: Option<bool> = None;
     let mut inbox_marked: Option<bool> = None;
+    // This box's own name for the neighborhood given up, so the app can
+    // take it off the phone.
+    let mut left: Option<String> = None;
     if !invite.founding_box_url.is_empty() {
         let hood_body = json!({
             "invite_id": invite_id,
@@ -1123,6 +1170,18 @@ pub(crate) fn handle_frontdoor_decline(state: &ApiState, request: &Request) -> R
                 founding_reject(&format!("decline hood cleanup failed: {e}"));
             }
         }
+        if taking_back {
+            if hood_cleaned.is_none() {
+                return Response::json_error(502, "The other family's box could not take back your acceptance; try again, or leave the neighborhood if you are already in it");
+            }
+            if let Some(router) = on_box {
+                if let Some((name, _)) = router.held_neighborhood(&invited_to(&invite)) {
+                    router.retire_neighborhood_dataset(&name, declined_at);
+                    left = Some(name);
+                }
+            }
+            mark_declined();
+        }
         let inbox_url = format!("{}/frontdoor/inbox/declined", invite.founding_box_url);
         match founding_post_json(&inbox_url, &hood_body, invite.founding_tls_cert_sha256.as_deref()) {
             Ok((200, _)) => inbox_marked = Some(true),
@@ -1141,6 +1200,7 @@ pub(crate) fn handle_frontdoor_decline(state: &ApiState, request: &Request) -> R
         json!({
             "status": "declined",
             "invite_id": invite_id,
+            "neighborhood_dataset": left,
             "cleanup": { "hood_pending_deleted": hood_cleaned, "founder_inbox_marked": inbox_marked },
         })
         .to_string(),
