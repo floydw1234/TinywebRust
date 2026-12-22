@@ -271,6 +271,7 @@ pub(crate) fn resume_joins(state: &ApiState) {
 }
 
 /// Show the neighborhood's founder that the family they invited joined.
+/// Only the invites the family answered are settled.
 /// The invites are in the founder's own dataset, when it is on this box.
 fn mark_invites_joined(
     state: &ApiState,
@@ -284,13 +285,14 @@ fn mark_invites_joined(
     };
     let founder = &clan.neighborhood_founder_pubkey;
     if let Some((home, _)) = state.hood_homes.get(founder) {
-        crate::store::lock_store(&home).founding_invites_mark_joined(
-            founder,
-            &clan.neighborhood_name,
-            household_founder,
-            answered,
-            joined_at,
-        )?;
+        let home = crate::store::lock_store(&home);
+        let name = &clan.neighborhood_name;
+        for invite in home.founding_invites_answered(founder, name, household_founder, answered, joined_at)? {
+            if home.founding_invite_set_status(&invite, "accepted", Some(joined_at))? {
+                // A link did not say who was invited.
+                home.founding_invite_record_household_name(&invite, None, Some(household_founder))?;
+            }
+        }
     }
     Ok(())
 }

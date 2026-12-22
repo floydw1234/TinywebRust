@@ -22,6 +22,11 @@ or with an old one, reads with the current name (step 3); a sent invite left
 `delivered` after a join is settled here. A family whose accept failed taps
 Accept once more: the failed attempt left no signature to act on.
 
+Not looked for: a member row with both signatures that is still `pending`.
+The plan gave it as an example, but no build could write one. The previous
+build stored the acceptance and `active` in one statement, and an admission
+clears any acceptance signature.
+
 ## Done when
 
 Each of those, starting from rows as the previous build wrote them, ends

@@ -157,21 +157,47 @@ impl Store {
         Ok(changed > 0)
     }
 
-    /// The household joined: every unresolved invite sent to it for this
-    /// neighborhood is accepted, and so is the one it answered, if that
-    /// one did not say who was invited.
-    pub fn founding_invites_mark_joined(
+    /// The invites the household answered by joining at `joined_at`: the
+    /// one its acceptance names, and any it accepted while it waited for
+    /// the founder. When nothing says which (an older box names none), the
+    /// only one it can have been. An invite it never answered is not among
+    /// them, and stands until it expires.
+    pub fn founding_invites_answered(
         &self,
         neighborhood_founder: &[u8; PUBKEY_SIZE],
         neighborhood_name: &str,
         household_founder: &[u8; PUBKEY_SIZE],
-        answered: Option<&str>,
+        named: Option<&str>,
         joined_at: u64,
-    ) -> Result<usize> {
-        Ok(self.conn.execute(
-            "UPDATE frontdoor_invites SET status='accepted', resolved_at=?, invited_household_founder_pubkey=? WHERE direction='outgoing' AND neighborhood_founder_pubkey=? AND neighborhood_name=? AND status IN ('pending','delivered','awaiting_founder') AND (invited_household_founder_pubkey=? OR (invited_household_founder_pubkey IS NULL AND invite_id=?))",
-            params![joined_at as i64, &household_founder[..], &neighborhood_founder[..], neighborhood_name, &household_founder[..], answered],
-        )?)
+    ) -> Result<Vec<String>> {
+        let mut sent = self.founding_invites_list()?;
+        sent.retain(|i| {
+            i.direction == "outgoing"
+                && i.neighborhood_founder_pubkey == *neighborhood_founder
+                && i.neighborhood_name == neighborhood_name
+                && match &i.invited_household_founder_pubkey {
+                    Some(invited) => invited == household_founder,
+                    None => named == Some(i.invite_id.as_str()),
+                }
+        });
+        // Settled ones count too: with one of two already accepted, the
+        // other is not "the only one".
+        let mut candidates = sent.iter().filter(|i| {
+            i.created_at <= joined_at.saturating_add(crate::sync::NODE_AUTH_WINDOW_SECONDS)
+                && i.resolved_at.is_none_or(|at| at >= joined_at)
+        });
+        let only = match (named, candidates.next(), candidates.next()) {
+            (None, Some(only), None) => Some(only.invite_id.as_str()),
+            _ => None,
+        };
+        Ok(sent
+            .iter()
+            .filter(|i| {
+                let id = Some(i.invite_id.as_str());
+                i.status == "awaiting_founder" || id == named || id == only
+            })
+            .map(|i| i.invite_id.clone())
+            .collect())
     }
 
     /// Record successful box-to-box delivery of an outgoing invite.

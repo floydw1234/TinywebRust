@@ -6440,13 +6440,61 @@ fn joining_settles_only_the_invites_sent_to_that_family() {
     let link = sent_invite(&router, &fa, 2, None, now + 100);
     let another = sent_invite(&router, &fa, 3, Some(&mb), now + 100);
     admit_family_b(&router, &fa, &hb, now);
-    // An older box forwards no invite id; the family is enough.
+    // An older box forwards no invite id; only one was sent to the family.
     assert_eq!(accept_invite(&router, &fa, &hb, now, None, None).1["status"], "active");
     let store = router.primary().store.lock().unwrap();
     let status = |id: &str| store.founding_invite_get(id).unwrap().unwrap().status;
     assert_eq!(status(&theirs), "accepted");
     assert_eq!(status(&link), "pending");
     assert_eq!(status(&another), "delivered");
+}
+
+/// Two invites to the same family: only what it answered is settled, in
+/// either order, and it stays so when joins are looked over again.
+#[test]
+fn joining_leaves_an_invite_the_family_never_answered() {
+    let now = now_epoch();
+    let start = |router: &DatasetRouter| router.start_dataset_sync(Arc::new(|_, _| {}));
+    let status = |router: &DatasetRouter, id: &str| {
+        router.primary().store.lock().unwrap().founding_invite_get(id).unwrap().unwrap().status
+    };
+    for accept_first in [false, true] {
+        let (router, fa, hb, _mb) = founded_router(now);
+        let unanswered = sent_invite(&router, &fa, 1, Some(&hb), now + 100);
+        let answered = sent_invite(&router, &fa, 2, Some(&hb), now + 100);
+        if !accept_first {
+            admit_family_b(&router, &fa, &hb, now);
+        }
+        assert_eq!(accept_invite(&router, &fa, &hb, now, Some(&answered), None).0, 200);
+        if accept_first {
+            admit_family_b(&router, &fa, &hb, now);
+        }
+        for _ in 0..2 {
+            assert_eq!(status(&router, &answered), "accepted", "accept first: {accept_first}");
+            assert_eq!(status(&router, &unanswered), "delivered", "accept first: {accept_first}");
+            start(&router);
+        }
+    }
+
+    // Both accepted while the founder had yet to approve: both answered.
+    let (router, fa, hb, _mb) = founded_router(now);
+    let one = sent_invite(&router, &fa, 1, Some(&hb), now + 100);
+    let two = sent_invite(&router, &fa, 2, Some(&hb), now + 100);
+    assert_eq!(accept_invite(&router, &fa, &hb, now, Some(&one), None).0, 200);
+    assert_eq!(accept_invite(&router, &fa, &hb, now + 1, Some(&two), None).0, 200);
+    admit_family_b(&router, &fa, &hb, now + 2);
+    assert_eq!([status(&router, &one), status(&router, &two)], ["accepted", "accepted"]);
+
+    // An older box does not say which of two it answered, so neither is
+    // claimed, not even once one of them is over.
+    let (router, fa, hb, _mb) = founded_router(now);
+    let one = sent_invite(&router, &fa, 1, Some(&hb), now + 100);
+    let two = sent_invite(&router, &fa, 2, Some(&hb), now + 100);
+    admit_family_b(&router, &fa, &hb, now);
+    assert_eq!(accept_invite(&router, &fa, &hb, now, None, None).1["status"], "active");
+    router.primary().store.lock().unwrap().founding_invite_set_status(&one, "expired", Some(now + 100)).unwrap();
+    start(&router);
+    assert_eq!([status(&router, &one), status(&router, &two)], ["expired", "delivered"]);
 }
 
 /// What boxes hold when this build first starts on them, or after being
