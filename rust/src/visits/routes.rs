@@ -12,14 +12,13 @@ use crate::hex_encode;
 
 /// One visit as `viewer` sees it, with what they may do about it.
 fn neighborhood_guest_visit_json(
-    state: &ApiState,
     store: &Store,
     v: &crate::visits::tables::NeighborhoodGuestVisit,
     viewer: &[u8; PUBKEY_SIZE],
     now: u64,
 ) -> crate::store::Result<serde_json::Value> {
     use crate::policy::{allowed, neighborhood};
-    let host_role = host_family_role(state, store, &v.host_household_founder_pubkey, viewer)?;
+    let host_role = store.role_in_family(&v.host_household_founder_pubkey, viewer);
     Ok(json!({
         "capabilities": {
             "can_decide": allowed(neighborhood::decide_visit(host_role)),
@@ -50,37 +49,13 @@ fn hood_active_family(
 }
 
 /// Whether `key` belongs to `founder`'s family on the hood:
-/// the founder key itself or a key in its stored roster.
+/// the founder key itself or someone that family names.
 fn hood_family_key(
     store: &Store,
     founder: &[u8; PUBKEY_SIZE],
     key: &[u8; PUBKEY_SIZE],
 ) -> crate::store::Result<bool> {
-    if *founder == *key {
-        return Ok(true);
-    }
-    Ok(matches!(store.neighborhood_family_roster_get(founder)?, Some(r) if r.member_pubkeys.contains(key)))
-}
-
-/// `key`'s role in the host family, for deciding a guest visit. Read
-/// from the neighborhood's roster, or, on the host family's own box,
-/// from that family's home store, where home roles live.
-fn host_family_role(
-    state: &ApiState,
-    store: &Store,
-    host_founder: &[u8; PUBKEY_SIZE],
-    key: &[u8; PUBKEY_SIZE],
-) -> crate::store::Result<Option<crate::family::tables::HouseholdMemberRole>> {
-    let here = store.hood_family_role(host_founder, key)?;
-    if matches!(here, Some(role) if role.is_admin()) {
-        return Ok(here);
-    }
-    match state.hood_homes.get(host_founder) {
-        Some((home_store, _)) => {
-            Ok(Some(crate::store::lock_store(&home_store).member_role_get(key)?))
-        }
-        None => Ok(here),
-    }
+    Ok(store.role_in_family(founder, key).is_some())
 }
 
 fn may_end_visit(
@@ -94,27 +69,21 @@ fn may_end_visit(
 }
 
 fn require_host_approver(
-    state: &ApiState,
     store: &Store,
     visit: &crate::visits::tables::NeighborhoodGuestVisit,
     requester: &[u8; PUBKEY_SIZE],
 ) -> Result<(), Response> {
-    let role = host_family_role(state, store, &visit.host_household_founder_pubkey, requester)
-        .map_err(|e| {
-            neighborhood_reject(&format!("visit: store error reading host standing: {e}"));
-            Response::json_error(500, "Store error")
-        })?;
+    let role = store.role_in_family(&visit.host_household_founder_pubkey, requester);
     enforce("guest visit", requester, crate::policy::neighborhood::decide_visit(role))
 }
 
 fn visit_row_response(
-    state: &ApiState,
     store: &Store,
     visit_id: &str,
     viewer: &[u8; PUBKEY_SIZE],
 ) -> Response {
     let row = store.neighborhood_guest_visit_get(visit_id).and_then(|v| {
-        v.map(|v| neighborhood_guest_visit_json(state, store, &v, viewer, now_epoch())).transpose()
+        v.map(|v| neighborhood_guest_visit_json(store, &v, viewer, now_epoch())).transpose()
     });
     match row {
         Ok(Some(v)) => Response::json(200, v.to_string()),
@@ -202,7 +171,7 @@ pub(crate) fn handle_neighborhood_visit_knock(state: &ApiState, request: &Reques
         );
     }
     // The signer is the visitor, or a sponsoring parent in the
-    // visitor family's stored hood roster (kid/fledgling knock).
+    // visitor's own family (kid/fledgling knock).
     let signer_key = if signer == visitor { &visitor } else { &signer };
     let signer_ok = match hood_family_key(&store, &visitor_founder, signer_key) {
         Ok(v) => v,
@@ -237,7 +206,7 @@ pub(crate) fn handle_neighborhood_visit_knock(state: &ApiState, request: &Reques
     {
         // One live visit per visitor per host: a second knock
         // returns the live (pending or active) visit.
-        return visit_row_response(state, &store, &live.visit_id, &signer);
+        return visit_row_response(&store, &live.visit_id, &signer);
     }
     let mut id_bytes = [0u8; 16];
     if getrandom::getrandom(&mut id_bytes).is_err() {
@@ -265,46 +234,18 @@ pub(crate) fn handle_neighborhood_visit_knock(state: &ApiState, request: &Reques
             // A knock waits on a person: tell the host family's
             // approvers (founder + super users) through the push
             // decision point before answering.
-            let mut candidates = vec![host_founder];
-            if let Ok(Some(roster)) = store.neighborhood_family_roster_get(&host_founder) {
-                candidates.extend(roster.member_pubkeys.iter().copied());
-            }
-            if let Some((home_store, _)) = state.hood_homes.get(&host_founder) {
-                let home = crate::store::lock_store(&home_store);
-                if let Ok(users) = home.active_users_list(true) {
-                    candidates.extend(users.iter().map(|u| u.pubkey));
+            let mut approvers = vec![host_founder];
+            for person in store.people_in_family(&host_founder).unwrap_or_default() {
+                let role = store.role_in_family(&host_founder, &person.member_pubkey);
+                if person.member_pubkey != host_founder && role.is_some_and(|role| role.is_admin()) {
+                    approvers.push(person.member_pubkey);
                 }
             }
-            let mut unique: Vec<[u8; PUBKEY_SIZE]> = Vec::new();
-            for key in candidates {
-                if !unique.contains(&key) {
-                    unique.push(key);
-                }
-            }
-            let approvers: Vec<[u8; PUBKEY_SIZE]> = unique
-                .into_iter()
-                .filter(|key| {
-                    matches!(
-                        host_family_role(state, &store, &host_founder, key),
-                        Ok(Some(role)) if role.is_admin()
-                    )
-                })
-                .collect();
             let visit_id = visit.visit_id.clone();
             drop(store);
-            crate::push::notify_members(
-                state.wake_service.as_ref(),
-                &state.store,
-                Some(&state.hood_homes),
-                true,
-                crate::push::Category::NeighborhoodKnock,
-                &visitor,
-                &approvers,
-                true,
-                crate::push::local_minute_of_day(),
-            );
+            crate::push::notify(state, crate::push::Category::NeighborhoodKnock, &visitor, &approvers, true);
             let store = crate::store::lock_store(&state.store);
-            visit_row_response(state, &store, &visit_id, &signer)
+            visit_row_response(&store, &visit_id, &signer)
         }
         Err(e) => {
             neighborhood_reject(&format!("visit knock store error: {e}"));
@@ -359,7 +300,7 @@ pub(crate) fn handle_neighborhood_visit_admit(state: &ApiState, request: &Reques
     };
     {
         let store = crate::store::lock_store(&state.store);
-        if let Err(r) = require_host_approver(state, &store, &visit, &requester) {
+        if let Err(r) = require_host_approver(&store, &visit, &requester) {
             return r;
         }
     }
@@ -404,7 +345,7 @@ pub(crate) fn handle_neighborhood_visit_admit(state: &ApiState, request: &Reques
         effective_expires_at,
         &admit_signature,
     ) {
-        Ok(true) => visit_row_response(state, &store, &visit.visit_id, &requester),
+        Ok(true) => visit_row_response(&store, &visit.visit_id, &requester),
         Ok(false) => Response::json_error(409, "Guest visit is not pending"),
         Err(_) => Response::json_error(500, "Internal error"),
     }
@@ -424,7 +365,7 @@ fn handle_neighborhood_visit_close_as(
     };
     {
         let store = crate::store::lock_store(&state.store);
-        if let Err(r) = require_host_approver(state, &store, &visit, &requester) {
+        if let Err(r) = require_host_approver(&store, &visit, &requester) {
             return r;
         }
     }
@@ -440,7 +381,7 @@ fn handle_neighborhood_visit_close_as(
         Some(&requester),
         Some(status),
     ) {
-        Ok(true) => visit_row_response(state, &store, &visit.visit_id, &requester),
+        Ok(true) => visit_row_response(&store, &visit.visit_id, &requester),
         Ok(false) => Response::json_error(409, "Guest visit is not live"),
         Err(_) => Response::json_error(500, "Internal error"),
     }
@@ -459,7 +400,7 @@ pub(crate) fn handle_neighborhood_visit_revoke(state: &ApiState, request: &Reque
 }
 
 /// `POST /neighborhood/visit/leave` — the guest (or their
-/// sponsoring parent in the visitor family's roster) leaves.
+/// sponsoring parent in the visitor's family) leaves.
 pub(crate) fn handle_neighborhood_visit_leave(state: &ApiState, request: &Request) -> Response {
     if !state.is_neighborhood {
         return Response::json_error(404, "Not Found in the neighborhood");
@@ -501,7 +442,7 @@ pub(crate) fn handle_neighborhood_visit_leave(state: &ApiState, request: &Reques
         Some(&requester),
         Some("guest_left"),
     ) {
-        Ok(true) => visit_row_response(state, &store, &visit.visit_id, &requester),
+        Ok(true) => visit_row_response(&store, &visit.visit_id, &requester),
         Ok(false) => Response::json_error(409, "Guest visit is not live"),
         Err(_) => Response::json_error(500, "Internal error"),
     }
@@ -550,7 +491,7 @@ pub(crate) fn handle_neighborhood_visits(state: &ApiState, request: &Request) ->
     };
     let visits: crate::store::Result<Vec<serde_json::Value>> = rows.and_then(|rows| {
         rows.iter()
-            .map(|v| neighborhood_guest_visit_json(state, &store, v, &requester, now))
+            .map(|v| neighborhood_guest_visit_json(&store, v, &requester, now))
             .collect()
     });
     match visits {

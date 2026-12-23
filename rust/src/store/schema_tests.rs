@@ -244,12 +244,18 @@ fn pending_admission_written_by_the_previous_build_completes_after_reopen() {
     {
         let store = Store::open(&path).unwrap();
         store.init_schema().unwrap();
-        // Verbatim from cb13243, minus its conflict clause.
+        // From cb13243, minus its conflict clause.
+        store
+            .conn
+            .execute_batch(
+                "ALTER TABLE neighborhood_members ADD COLUMN household_name TEXT NOT NULL DEFAULT '';",
+            )
+            .unwrap();
         store
             .conn
             .execute(
-                "INSERT INTO neighborhood_members (household_founder_pubkey, household_name, neighborhood_founder_pubkey, status, admitted_at, admit_signature) VALUES (?, ?, ?, 'pending', ?, ?)",
-                rusqlite::params![&hf[..], "Household", &nf[..], 100i64, &admit[..]],
+                "INSERT INTO neighborhood_members (household_founder_pubkey, household_name, neighborhood_founder_pubkey, status, admitted_at, admit_signature) VALUES (?, 'Household', ?, 'pending', ?, ?)",
+                rusqlite::params![&hf[..], &nf[..], 100i64, &admit[..]],
             )
             .unwrap();
         store.conn.execute_batch("DROP TABLE neighborhood_acceptances;").unwrap();
@@ -262,9 +268,9 @@ fn pending_admission_written_by_the_previous_build_completes_after_reopen() {
         JoinProgress::Waiting(MissingApproval::Acceptance)
     );
     let accept = household
-        .sign(&crate::identity::neighborhood_accept_digest(&nf, &hf, 101))
+        .sign(&crate::identity::neighborhood_accept_digest(&nf, "", &hf, &[0xB0; 32], 101))
         .to_bytes();
-    store.neighborhood_member_accept(&NeighborhoodAcceptance::new(&hf, "Household", &nf, 101, &accept)).unwrap();
+    store.neighborhood_member_accept(&NeighborhoodAcceptance::new(&hf, &nf, &[0xB0; 32], 101, &accept)).unwrap();
     assert_eq!(store.neighborhood_member_try_complete(&hf).unwrap(), JoinProgress::Completed);
     drop(store);
     let _ = std::fs::remove_file(&path);

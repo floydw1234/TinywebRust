@@ -212,6 +212,45 @@ impl Store {
         Ok(())
     }
 
+    /// Keep the pairing with a family's box when it moved. Returns whether
+    /// it changed. Peers are kept by hostname, so an address another box
+    /// already answers at is left alone: moving there would push it out.
+    pub fn box_pair_follow(&self, moved: &FamilyBox, now: u64) -> Result<bool> {
+        let household: Option<Vec<u8>> = match self.conn.query_row(
+            "SELECT household_founder_pubkey FROM box_pair_requests WHERE node_pubkey = ? AND status = 'approved'",
+            params![&moved.node_pubkey[..]],
+            |row| row.get(0),
+        ) {
+            Ok(household) => household,
+            Err(rusqlite::Error::QueryReturnedNoRows) => None,
+            Err(e) => return Err(e.into()),
+        };
+        let (Some(household), Some(paired)) = (household, self.box_pair_get_by_pubkey(&moved.node_pubkey)?) else {
+            return Ok(false);
+        };
+        let same_place = paired.address == moved.address && paired.api_port == moved.api_port;
+        // A box that gives no certificate for the place it is paired at is
+        // behind a proxy there; the one it was paired with still holds.
+        let same_pin = moved.tls_cert_sha256.is_none() || moved.tls_cert_sha256 == paired.tls_cert_sha256;
+        if same_place && same_pin && paired.gossip_port == moved.gossip_port {
+            return Ok(false);
+        }
+        let taken = self
+            .gossip_peers_fetch_all()?
+            .iter()
+            .any(|p| p.hostname == moved.address && p.node_pubkey != moved.node_pubkey);
+        if taken {
+            eprintln!("box pair: {} is another box's address here; not following", moved.address);
+            return Ok(false);
+        }
+        let mut moved = moved.clone();
+        if same_place && moved.tls_cert_sha256.is_none() {
+            moved.tls_cert_sha256 = paired.tls_cert_sha256;
+        }
+        self.box_pair_for_family(&blob_to_array(&household), &moved, now)?;
+        Ok(true)
+    }
+
     /// The box `household_founder`'s family joined with, while paired.
     pub fn box_pair_of_family(
         &self,

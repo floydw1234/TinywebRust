@@ -148,6 +148,8 @@ pub enum Route {
     FamilyBoxCapabilities,
     /// `POST /family/remove` — remove a household member.
     FamilyRemove,
+    /// `GET /family/neighborhoods` — the neighborhoods this family is in.
+    FamilyNeighborhoods,
     /// `GET /watch/items` — Watch library listing.
     WatchItems,
     /// `DELETE /watch/items/:id` — remove one library item.
@@ -167,6 +169,8 @@ pub enum Route {
     PushRegister,
     /// `POST /push/unregister` — delete the caller's push token.
     PushUnregister,
+    /// `POST /push/notices` — what happened for the caller, for their phone to show.
+    PushNotices,
     /// `GET|PUT /push/controls` — the caller's notification controls in this dataset.
     PushControls,
     /// `GET /watch/tv` — current living-room TV state.
@@ -247,8 +251,12 @@ pub enum Route {
     NeighborhoodDecline,
     /// `POST /neighborhood/invite` — neighborhood founder issues a founding invite (Front Door, primary).
     NeighborhoodInvite,
-    /// `POST /neighborhood/roster` — household founder pushes a refreshed signed family roster.
-    NeighborhoodRoster,
+    /// `GET /neighborhood/family` — a member family's box says who lives there now (box-to-box).
+    NeighborhoodFamily,
+    /// `POST /neighborhood/box` — a member family's box says where it is now.
+    NeighborhoodBox,
+    /// `POST /neighborhood/notice` — another box says something happened for people of a family here (box-to-box).
+    NeighborhoodNotice,
     /// `POST /neighborhood/visit/knock` — visitor knocks on a host family's home.
     NeighborhoodVisitKnock,
     /// `POST /neighborhood/visit/admit` — host founder admits a knocked guest.
@@ -326,6 +334,7 @@ pub fn route(path: &str) -> Route {
         "/family/monitoring" => Route::FamilyMonitoring,
         "/family/box-capabilities" => Route::FamilyBoxCapabilities,
         "/family/remove" => Route::FamilyRemove,
+        "/family/neighborhoods" => Route::FamilyNeighborhoods,
         "/watch/items" => Route::WatchItems,
         "/watch/progress" => Route::WatchProgress,
         "/watch/stream-token" => Route::WatchStreamToken,
@@ -335,6 +344,7 @@ pub fn route(path: &str) -> Route {
         "/push/register" => Route::PushRegister,
         "/push/unregister" => Route::PushUnregister,
         "/push/controls" => Route::PushControls,
+        "/push/notices" => Route::PushNotices,
         "/watch/tv" => Route::WatchTv,
         "/watch/couch" => Route::WatchCouch,
         "/watch/chat" => Route::WatchChat,
@@ -374,7 +384,9 @@ pub fn route(path: &str) -> Route {
         "/neighborhood/withdraw" => Route::NeighborhoodWithdraw,
         "/neighborhood/decline" => Route::NeighborhoodDecline,
         "/neighborhood/invite" => Route::NeighborhoodInvite,
-        "/neighborhood/roster" => Route::NeighborhoodRoster,
+        "/neighborhood/family" => Route::NeighborhoodFamily,
+        "/neighborhood/box" => Route::NeighborhoodBox,
+        "/neighborhood/notice" => Route::NeighborhoodNotice,
         "/neighborhood/visit/knock" => Route::NeighborhoodVisitKnock,
         "/neighborhood/visit/admit" => Route::NeighborhoodVisitAdmit,
         "/neighborhood/visit/deny" => Route::NeighborhoodVisitDeny,
@@ -458,7 +470,7 @@ pub(crate) fn allowed_methods_for(path: &str) -> &'static str {
         "/messages/submit" | "/gossip/message" | "/location/update" | "/enroll/begin"
         | "/enroll/approve" | "/enroll/presence-challenge" | "/enroll/backup-approve"
         | "/setup/founder" | "/devices/revoke"
-        | "/content/submit" | "/push/register" | "/push/unregister" => {
+        | "/content/submit" | "/push/register" | "/push/unregister" | "/push/notices" => {
             "POST, OPTIONS"
         }
         "/push/controls" => "GET, PUT, OPTIONS",
@@ -479,6 +491,7 @@ pub(crate) fn allowed_methods_for(path: &str) -> &'static str {
         "/enroll/remote-invite/cancel" => "POST, OPTIONS",
         "/enroll/remote-redeem" => "POST, OPTIONS",
         "/family/box-capabilities" => "GET, PUT, OPTIONS",
+        "/family/neighborhoods" => "GET, OPTIONS",
         "/family/remove" => "POST, OPTIONS",
         "/watch/items" | "/watch/progress" => "GET, OPTIONS",
         _ if path.starts_with("/watch/items/") => "DELETE, OPTIONS",
@@ -503,10 +516,11 @@ pub(crate) fn allowed_methods_for(path: &str) -> &'static str {
         "/sync/pair/pending" | "/sync/pair/status" => "GET, OPTIONS",
         "/sync/message-digests" => "GET, OPTIONS",
         "/sync/message-pull" => "POST, OPTIONS",
-        "/neighborhood/members" => "GET, OPTIONS",
+        "/neighborhood/members" | "/neighborhood/family" => "GET, OPTIONS",
         "/neighborhood/admit" | "/neighborhood/accept" => "POST, OPTIONS",
         "/neighborhood/found" | "/neighborhood/remove" | "/neighborhood/withdraw"
-        | "/neighborhood/decline" | "/neighborhood/invite" | "/neighborhood/roster" => "POST, OPTIONS",
+        | "/neighborhood/decline" | "/neighborhood/invite"
+        | "/neighborhood/box" | "/neighborhood/notice" => "POST, OPTIONS",
         "/neighborhood/clan" => "GET, OPTIONS",
         "/neighborhood/visit/knock" | "/neighborhood/visit/admit" | "/neighborhood/visit/deny"
         | "/neighborhood/visit/leave" | "/neighborhood/visit/revoke" => "POST, OPTIONS",
@@ -572,11 +586,41 @@ pub(crate) fn relay_allows_route(route: &Route, method: &str) -> bool {
     }
 }
 
+/// Whether a neighborhood needs to know who lives in its families to
+/// answer this route. Boxes prove themselves by their own keys, and a
+/// family's box must be able to answer without asking anyone.
+pub(crate) fn asks_who_lives_here(r: &Route) -> bool {
+    !matches!(
+        r,
+        Route::Health
+            | Route::NodeInfo
+            | Route::NeighborhoodFamily
+            | Route::NeighborhoodBox
+            | Route::NeighborhoodNotice
+            | Route::NeighborhoodAccept
+            | Route::SyncFingerprint
+            | Route::SyncCheckin
+            | Route::SyncDigests
+            | Route::SyncPull
+            | Route::SyncBlobFingerprint
+            | Route::SyncBlobIds
+            | Route::SyncBlob
+            | Route::SyncRoster
+            | Route::SyncPairRequest
+            | Route::SyncPairStatus
+            | Route::SyncMessageDigests
+            | Route::SyncMessagePull
+    )
+}
+
 /// P5: house-only routes absent from a neighborhood dataset by
 /// construction. Lists have no route in this codebase at all, so
 /// they are absent everywhere; the routes below are the concrete
 /// house-only surfaces (chores, bedrooms/utility via household
-/// devices, monitoring UI, location).
+/// devices, monitoring UI, location). Phones and notification settings
+/// are kept by the family alone. Letting a person or a phone in,
+/// or taking one off, is their family's business too: a neighborhood
+/// holds families, not people.
 pub(crate) fn neighborhood_refuses_route(r: &Route) -> bool {
     matches!(
         r,
@@ -592,5 +636,23 @@ pub(crate) fn neighborhood_refuses_route(r: &Route) -> bool {
             | Route::MonitoringFlags
             | Route::FamilyMonitoring
             | Route::FamilyVisibility
+            | Route::FamilyNeighborhoods
+            | Route::PushRegister
+            | Route::PushUnregister
+            | Route::PushControls
+            | Route::PushNotices
+            | Route::EnrollBegin
+            | Route::EnrollApprove
+            | Route::EnrollStatus
+            | Route::EnrollPending
+            | Route::EnrollPresenceChallenge
+            | Route::EnrollBackupApprove
+            | Route::EnrollRemoteInvite
+            | Route::EnrollRemoteInviteCancel
+            | Route::EnrollRemoteRedeem
+            | Route::FamilyRemoteAdd
+            | Route::MembersBackupKey
+            | Route::RevokeDevice
+            | Route::FamilyRemove
     )
 }

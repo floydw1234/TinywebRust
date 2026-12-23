@@ -1479,17 +1479,21 @@ A store failure returns HTTP 500 `{"error": "Store
 error"}`. Wrong-method requests return HTTP 405
 `{"error": "Method Not Allowed"}`.
 
-## Push wake-ups (call ringing while the app is closed)
+## Push wake-ups (while the app is closed)
 
 A closed phone app can only be woken by Apple/Google push.
 The hosted control plane (`POST /v1/wake` on
-`https://tinyweb.win`) holds the APNs/FCM sender credentials
-and sends a content-free wake (`{"kind":"call-wake"}`). The
-family box holds each enrolled device's push token and, when
-a call INVITE arrives for a member, asks the control plane to
-wake that member's devices. A box can only wake its own
-family's tokens, because only enrolled devices can register
-tokens here.
+`https://tinyweb.win`) holds the APNs/FCM sender credentials.
+The family box holds each enrolled device's push token and
+asks the control plane to wake a member's devices: with a
+`call` when someone rings them, and with a `notice` for
+anything else they want to hear of. A push says only which of
+the two it is. What happened stays on the box, and the phone
+asks for it (`POST /push/notices`). A box can only wake its
+own family's tokens, because only enrolled devices can
+register tokens here. A neighborhood holds no tokens: it asks
+its families' boxes to notify their own people, and every
+`/push/` endpoint answers 404 there.
 
 Tokens are stored in the `push_tokens` table
 (`member_pubkey`, `device_pubkey`, `platform`, `token`,
@@ -1511,7 +1515,12 @@ Request body (JSON):
 {"platform": "apns", "token": "<device push token>", "environment": "sandbox"}
 ```
 
-- `platform` (required): `apns` or `fcm`.
+- `platform` (required): `apns`, `apns-alert` or `fcm`. An
+  iPhone has two tokens and registers both: `apns` is its
+  PushKit (VoIP) token, which iOS makes ring as a call every
+  time, so only calls are sent to it; `apns-alert` is its
+  ordinary notification token, which only notices are sent to.
+  An Android phone has one, `fcm`, for both.
 - `token` (required): the device push token; must be
   non-empty.
 - `environment` (optional): `sandbox` or `production`;
@@ -1549,17 +1558,50 @@ is still a success):
 {"status": "unregistered", "platform": "apns", "deleted": true}
 ```
 
-### Wake behaviour on a call INVITE
+### POST /push/notices
 
-When `POST /content/submit` accepts a call signal (content
-type 168) whose kind is `invite`, after the signal is
-stored the node wakes every `push_tokens` row belonging to
-the addressed member: one POST per token to the wake URL
-with header `X-Tinyweb-Wake-Secret: <secret>` and JSON body
-`{"platform": ..., "token": ..., "environment": ...}`.
+What happened for the caller, in the words their phone shows.
+Same authentication and enrollment gate as register. Request
+body (JSON): `{"after": 41}`, the `latest` of the phone's
+previous answer, or `{}` the first time. Success, HTTP 200:
+
+```json
+{"latest": 43, "notices": [{"id": 43, "title": "Maple Street", "text": "New message from a neighbor", "created_at": 1766500000}]}
+```
+
+- `notices`: oldest first, at most the newest fifty. `title`
+  is the family's name, or the neighborhood's when it happened
+  there.
+- `latest`: what to send as `after` next time.
+- Without `after`, or with a number this box never gave out
+  (the box was reset), the answer covers the last hour.
+- What is returned here is not pushed again. The box forgets
+  a notice after 24 hours.
+
+A malformed body returns HTTP 400.
+
+### When a phone is woken
+
+Notices: what a person hears of, and whether at once, is
+decided by their `/push/controls`. `instant` wakes their
+phones right away. `digest`, and an `instant` whose wake did
+not get out, waits for the next 15-minute round, which sends
+one wake for everything waiting. Nobody is woken for a notice
+in their quiet hours.
+
+Calls: when `POST /content/submit` accepts a call signal
+(content type 168) whose kind is `invite`, after the signal
+is stored the node rings the addressed member's phones.
+
+Either way it is one POST per token to the wake URL, with
+header `X-Tinyweb-Wake-Secret: <secret>` and JSON body
+`{"kind": "call"|"notice", "platform": ..., "token": ...,
+"environment": ...}`. A call goes to `apns` and `fcm` tokens,
+a notice to `apns-alert` and `fcm` tokens.
 Non-invite signals (`accept`, `decline`, `end`,
 `candidate`) never wake. If the wake response says
-`{"dead": true}`, that token row is deleted. Wake-ups are
+`{"dead": true}`, that token row is deleted. Any other
+refusal (a non-2xx answer) counts as not sent. Wake-ups are
 fire-and-forget: the HTTP call runs off the request path on
 a spawned thread, outcomes are logged with a `push:`
 prefix (token prefixes only), and a wake failure never

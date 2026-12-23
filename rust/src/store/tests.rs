@@ -12,7 +12,7 @@ use crate::messages::tables::message_store_compute_digest;
 use crate::devices::tables::DeviceStatus;
 use crate::enroll::tables::{EnrollMemberRole, PairingApproval, PairingCompleteOutcome};
 use crate::monitoring::tables::MonitoringSetting;
-use crate::neighborhood::tables::{ClanConfig, NeighborhoodFamilyRoster};
+use crate::neighborhood::tables::ClanConfig;
 use crate::store::peers::{NodeRecord, NodeTrustEntry};
 use crate::store::permissions::{
     CONDITION_ALWAYS, CONDITION_TIME_RESTRICTED, PERMISSION_FORWARD_MESSAGE,
@@ -146,7 +146,6 @@ fn clan_config_parse_rejects_malformed_founder_hex_without_panicking() {
             "neighborhood_name": "Maple Clan",
             "neighborhood_founder_pubkey": founder,
             "household_id": "household-1",
-            "founding_household_name": "Founding Household",
             "founded_at": 1_700_000_000u64,
             "signature": ""
         })
@@ -158,7 +157,6 @@ fn clan_config_parse_rejects_malformed_founder_hex_without_panicking() {
             neighborhood_name: "Maple Clan".to_string(),
             neighborhood_founder_pubkey: [0xab; PUBKEY_SIZE],
             household_id: "household-1".to_string(),
-            founding_household_name: "Founding Household".to_string(),
             founded_at: 1_700_000_000,
             signature: Vec::new(),
         })
@@ -219,7 +217,6 @@ fn clan_config_json_round_trips_through_the_one_serializer_and_parser() {
         neighborhood_name: "Maple Clan".to_string(),
         neighborhood_founder_pubkey: [0xab; PUBKEY_SIZE],
         household_id: "household-1".to_string(),
-        founding_household_name: "Founding Household".to_string(),
         founded_at: 1_700_000_000,
         signature: vec![7u8; 64],
     };
@@ -493,7 +490,7 @@ fn genuine_not_a_member_stays_not_a_member() {
     hood.set_dataset_kind(DatasetKind::Neighborhood);
     let founder = [0xF0u8; PUBKEY_SIZE];
     let nfounder = [0x1Fu8; PUBKEY_SIZE];
-    hood.seed_active_member(&founder, "Household", &nfounder, 100);
+    hood.seed_active_member(&founder, &nfounder, 100);
     assert_eq!(
         hood.hood_member_role(&founder).unwrap(),
         Some(HouseholdMemberRole::Founder)
@@ -509,8 +506,7 @@ fn genuine_not_a_member_stays_not_a_member() {
 }
 
 #[test]
-fn is_parent_class_member_dataset_aware_founder_only_on_hood() {
-    use ed25519_dalek::Signer as _;
+fn is_parent_class_member_dataset_aware() {
     // Home dataset: household admins (founder/super_user) pass,
     // plain users and strangers do not.
     let home = Store::open_in_memory().unwrap();
@@ -529,10 +525,8 @@ fn is_parent_class_member_dataset_aware_founder_only_on_hood() {
     assert!(!home.membership().is_parent_class(&user).unwrap());
     assert!(!home.membership().is_parent_class(&stranger).unwrap());
 
-    // Hood dataset: only founders hold parent-class standing —
-    // an ordinary roster member (hood role User) and a stranger
-    // are refused. This is the intersection the converged
-    // presence-challenge mint handler now relies on.
+    // A neighborhood asks the family: its founder and its parents are
+    // parents here too, its other members and strangers are not.
     let nf = ed25519_dalek::SigningKey::from_bytes(&[0x1F; 32]);
     let nf_pk = nf.verifying_key().to_bytes();
     let hf = ed25519_dalek::SigningKey::from_bytes(&[0xF0; 32]);
@@ -543,22 +537,8 @@ fn is_parent_class_member_dataset_aware_founder_only_on_hood() {
     let mut hood = Store::open_in_memory().unwrap();
     hood.init_schema().unwrap();
     hood.set_dataset_kind(DatasetKind::Neighborhood);
-    hood.seed_active_member(&hf_pk, "Household B", &nf_pk, 100);
-    let roster_sig = hf
-        .sign(&crate::identity::neighborhood_roster_digest(
-            &hf_pk,
-            &[hf_pk, member_pk],
-            102,
-        ))
-        .to_bytes()
-        .to_vec();
-    hood.neighborhood_family_roster_set(&NeighborhoodFamilyRoster {
-        household_founder_pubkey: hf_pk,
-        member_pubkeys: vec![hf_pk, member_pk],
-        updated_at: 102,
-        signature: roster_sig,
-    })
-    .unwrap();
+    hood.seed_active_member(&hf_pk, &nf_pk, 100);
+    hood.family_says(&hf_pk, &[member_pk], &[]);
     assert_eq!(
         hood.hood_member_role(&member_pk).unwrap(),
         Some(HouseholdMemberRole::User)
@@ -566,12 +546,21 @@ fn is_parent_class_member_dataset_aware_founder_only_on_hood() {
     assert!(hood.membership().is_parent_class(&hf_pk).unwrap());
     assert!(!hood.membership().is_parent_class(&member_pk).unwrap());
     assert!(!hood.membership().is_parent_class(&stranger).unwrap());
+    let mut people = hood.people_in_family(&hf_pk).unwrap();
+    for person in &mut people {
+        person.role = HouseholdMemberRole::Founder;
+    }
+    hood.family_answered(&hf_pk, crate::family::tables::FamilyAnswer { name: String::new(), people });
+    assert!(hood.membership().is_parent_class(&member_pk).unwrap());
+    assert_eq!(
+        hood.hood_member_role(&member_pk).unwrap(),
+        Some(HouseholdMemberRole::SuperUser),
+        "a family has the one founder its reference names"
+    );
 }
 
 #[test]
 fn hood_withdrawn_flag_gates_and_purge_predicate() {
-    use ed25519_dalek::Signer as _;
-    // Real keys: the signed-roster gate verifies under them.
     let nf = ed25519_dalek::SigningKey::from_bytes(&[0x1F; 32]);
     let nf_pk = nf.verifying_key().to_bytes();
     let hf = ed25519_dalek::SigningKey::from_bytes(&[0xF0; 32]);
@@ -587,32 +576,16 @@ fn hood_withdrawn_flag_gates_and_purge_predicate() {
         neighborhood_name: "Maple Clan".to_string(),
         neighborhood_founder_pubkey: nf_pk,
         household_id: hex_encode_pubkey(&nf_pk),
-        founding_household_name: "Founding Household".to_string(),
         founded_at: 90,
         signature: vec![1u8; 64],
     })
     .unwrap();
-    hood.seed_active_member(&hf_pk, "Household B", &nf_pk, 100);
-    let roster_sig = hf
-        .sign(&crate::identity::neighborhood_roster_digest(
-            &hf_pk,
-            &[hf_pk, member_pk],
-            102,
-        ))
-        .to_bytes()
-        .to_vec();
-    let signed_roster = NeighborhoodFamilyRoster {
-        household_founder_pubkey: hf_pk,
-        member_pubkeys: vec![hf_pk, member_pk],
-        updated_at: 102,
-        signature: roster_sig,
-    };
-    hood.neighborhood_family_roster_set(&signed_roster).unwrap();
+    hood.seed_active_member(&hf_pk, &nf_pk, 100);
+    hood.family_says(&hf_pk, &[member_pk], &[]);
     assert_eq!(hood.hood_member_role(&hf_pk).unwrap(), Some(HouseholdMemberRole::Founder));
     assert_eq!(hood.hood_member_role(&member_pk).unwrap(), Some(HouseholdMemberRole::User));
     // Self-withdrawal lands through the single tombstone
-    // writer: member row flagged withdrawn, roster copy
-    // deleted by the same gate.
+    // writer.
     let mut tomb = hood.neighborhood_member_get(&hf_pk).unwrap().unwrap();
     tomb.status = "withdrawn".to_string();
     tomb.removed_at = Some(110);
@@ -620,11 +593,8 @@ fn hood_withdrawn_flag_gates_and_purge_predicate() {
     assert!(hood.neighborhood_household_remove_safe(&tomb).unwrap().member_tombstoned);
     assert!(hood.hood_withdrawn_household_founder(&hf_pk).unwrap());
     assert!(!hood.hood_withdrawn_household_founder(&nf_pk).unwrap());
-    // Withdrawn grants no access — even if a stale signed
-    // roster copy re-lands after the tombstone, both roster
-    // gates refuse the founder and its roster member.
-    hood.neighborhood_family_roster_set(&signed_roster).unwrap();
-    assert!(!hood.hood_replicated_household_founder_authorized(&hf_pk).unwrap());
+    // Withdrawn grants no access, whatever the family still says.
+    hood.family_says(&hf_pk, &[member_pk], &[]);
     assert_eq!(hood.hood_member_role(&hf_pk).unwrap(), None);
     assert_eq!(hood.hood_member_role(&member_pk).unwrap(), None);
     assert!(!hood.hood_family_member_authorized(&hf_pk).unwrap());
@@ -632,7 +602,7 @@ fn hood_withdrawn_flag_gates_and_purge_predicate() {
     assert_eq!(hood.hood_purge_due(&[hf_pk]).unwrap(), None);
     // Clan-founder path: nf's own household row withdrawn
     // refuses nf too, despite the clan config naming it.
-    hood.seed_active_member(&nf_pk, "Founding Household", &nf_pk, 100);
+    hood.seed_active_member(&nf_pk, &nf_pk, 100);
     assert_eq!(hood.hood_member_role(&nf_pk).unwrap(), Some(HouseholdMemberRole::Founder));
     let mut ftomb = hood.neighborhood_member_get(&nf_pk).unwrap().unwrap();
     ftomb.status = "withdrawn".to_string();
@@ -657,6 +627,27 @@ fn hood_withdrawn_flag_gates_and_purge_predicate() {
     );
     assert_eq!(hood.hood_purge_due(&[hf_pk]).unwrap(), Some(120));
     assert!(!hood.hood_withdrawn_household_founder(&hf_pk).unwrap());
+}
+
+/// Two families live on one box, and one is removed: the neighborhood
+/// stays for the other.
+#[test]
+fn a_neighborhood_is_purged_only_when_no_family_on_the_box_is_in_it() {
+    let store = test_store();
+    let (elsewhere, ours, hosted) = ([0xE5u8; PUBKEY_SIZE], [0xE6u8; PUBKEY_SIZE], [0xE7u8; PUBKEY_SIZE]);
+    for family in [&elsewhere, &ours, &hosted] {
+        store.seed_active_member(family, &elsewhere, 100);
+    }
+    let remove = |family: &[u8; PUBKEY_SIZE], at: u64| {
+        let mut row = store.neighborhood_member_get(family).unwrap().unwrap();
+        row.status = "removed".to_string();
+        row.removed_at = Some(at);
+        store.neighborhood_household_remove_safe(&row).unwrap();
+    };
+    remove(&ours, 200);
+    assert_eq!(store.hood_purge_due(&[ours, hosted]).unwrap(), None);
+    remove(&hosted, 300);
+    assert_eq!(store.hood_purge_due(&[ours, hosted]).unwrap(), Some(300));
 }
 
 #[test]
@@ -3376,56 +3367,28 @@ fn events_projection_latest_wins_tombstone_and_rebuild() {
 }
 
 #[test]
-fn neighborhood_household_remove_safe_drops_roster_and_hood_users() {
+fn neighborhood_household_remove_safe_forgets_what_the_family_said() {
     let store = test_store();
     let founder: [u8; 32] = [0xF1; 32];
     let member: [u8; 32] = [0xF2; 32];
-    store
-        .user_register_with_role(&member, "Kid", HouseholdMemberRole::User)
-        .unwrap();
-    assert!(store.user_exists(&member).unwrap());
-    store.seed_active_member(&founder, "Family B", &founder, 100);
-    store
-        .neighborhood_family_roster_set(&NeighborhoodFamilyRoster {
-            household_founder_pubkey: founder,
-            member_pubkeys: vec![founder, member],
-            updated_at: 102,
-            signature: Vec::new(),
-        })
-        .unwrap();
+    store.seed_active_member(&founder, &founder, 100);
+    store.family_says(&founder, &[member], &[]);
+    assert!(store.hood_family_member_authorized(&member).unwrap());
     let mut tomb = store.neighborhood_member_get(&founder).unwrap().unwrap();
     tomb.status = "removed".to_string();
     tomb.removed_at = Some(200);
-    let report = store.neighborhood_household_remove_safe(&tomb).unwrap();
-    assert!(report.member_tombstoned);
-    assert!(report.roster_deleted);
-    assert_eq!(report.hood_users_deleted, 1);
-    assert!(!store.user_exists(&member).unwrap());
-    let row = store.neighborhood_member_get(&founder).unwrap().unwrap();
-    assert_eq!(row.status, "removed");
-    assert!(store.neighborhood_family_roster_get(&founder).unwrap().is_none());
-    let again = store.neighborhood_household_remove_safe(&tomb).unwrap();
-    assert!(!again.member_tombstoned);
-    assert!(!again.roster_deleted);
+    assert!(store.neighborhood_household_remove_safe(&tomb).unwrap().member_tombstoned);
+    assert_eq!(store.neighborhood_member_get(&founder).unwrap().unwrap().status, "removed");
+    assert!(store.people_in_family(&founder).is_none());
+    assert!(!store.hood_family_member_authorized(&member).unwrap());
+    assert!(!store.neighborhood_household_remove_safe(&tomb).unwrap().member_tombstoned);
 }
 
 #[test]
 fn neighborhood_household_remove_safe_refuses_stale_tombstone_after_readmission() {
     let store = test_store();
     let founder: [u8; 32] = [0xF3; 32];
-    let member: [u8; 32] = [0xF4; 32];
-    store
-        .user_register_with_role(&member, "Kid", HouseholdMemberRole::User)
-        .unwrap();
-    store.seed_active_member(&founder, "Family C", &founder, 100);
-    store
-        .neighborhood_family_roster_set(&NeighborhoodFamilyRoster {
-            household_founder_pubkey: founder,
-            member_pubkeys: vec![founder, member],
-            updated_at: 102,
-            signature: Vec::new(),
-        })
-        .unwrap();
+    store.seed_active_member(&founder, &founder, 100);
     let mut tomb = store.neighborhood_member_get(&founder).unwrap().unwrap();
     tomb.status = "removed".to_string();
     tomb.removed_at = Some(200);
@@ -3433,22 +3396,9 @@ fn neighborhood_household_remove_safe_refuses_stale_tombstone_after_readmission(
         .neighborhood_household_remove_safe(&tomb)
         .unwrap()
         .member_tombstoned);
-    assert!(!store.user_exists(&member).unwrap());
-    // Re-admission: a fresh pending row (admitted_at reset),
-    // roster and hood user re-established.
+    // Re-admission: a fresh pending row (admitted_at reset).
     store
-        .neighborhood_member_admit(&founder, "Family C", &founder, 300, &[])
-        .unwrap();
-    store
-        .user_register_with_role(&member, "Kid", HouseholdMemberRole::User)
-        .unwrap();
-    store
-        .neighborhood_family_roster_set(&NeighborhoodFamilyRoster {
-            household_founder_pubkey: founder,
-            member_pubkeys: vec![founder, member],
-            updated_at: 301,
-            signature: Vec::new(),
-        })
+        .neighborhood_member_admit(&founder, &founder, 300, &[])
         .unwrap();
     // The pre-readmission tombstone (removed_at 200 < 300) is
     // stale: typed refusal, and nothing written or cleaned.
@@ -3460,8 +3410,6 @@ fn neighborhood_household_remove_safe_refuses_stale_tombstone_after_readmission(
     let row = store.neighborhood_member_get(&founder).unwrap().unwrap();
     assert_eq!(row.status, "pending");
     assert_eq!(row.admitted_at, 300);
-    assert!(store.neighborhood_family_roster_get(&founder).unwrap().is_some());
-    assert!(store.user_exists(&member).unwrap());
     // A fresh tombstone at/after the new admission lands and
     // cleans up, and a non-tombstone status is the typed
     // invalid-end-status error (no message-text contract).
@@ -3470,8 +3418,6 @@ fn neighborhood_household_remove_safe_refuses_stale_tombstone_after_readmission(
     fresh.removed_at = Some(400);
     let report = store.neighborhood_household_remove_safe(&fresh).unwrap();
     assert!(report.member_tombstoned);
-    assert!(report.roster_deleted);
-    assert!(!store.user_exists(&member).unwrap());
     let mut bad = fresh.clone();
     bad.status = "active".to_string();
     let err = store.neighborhood_household_remove_safe(&bad).unwrap_err();
@@ -3538,7 +3484,7 @@ fn active_users_list_filters_helpers_and_inactive() {
 }
 
 #[test]
-fn neighborhood_rollback_unfounded_clears_clan_member_and_roster() {
+fn neighborhood_rollback_unfounded_clears_clan_and_member() {
     let store = test_store();
     let founder: [u8; 32] = [0xB1; 32];
     let other: [u8; 32] = [0xB2; 32];
@@ -3547,24 +3493,15 @@ fn neighborhood_rollback_unfounded_clears_clan_member_and_roster() {
             neighborhood_name: "Maple".to_string(),
             neighborhood_founder_pubkey: founder,
             household_id: hex_encode_pubkey(&founder),
-            founding_household_name: "Family A".to_string(),
             founded_at: 100,
             signature: vec![0u8; 64],
         })
         .unwrap();
     store
-        .neighborhood_member_admit(&founder, "Family A", &founder, 100, &[])
+        .neighborhood_member_admit(&founder, &founder, 100, &[])
         .unwrap();
     store
-        .neighborhood_family_roster_set(&NeighborhoodFamilyRoster {
-            household_founder_pubkey: founder,
-            member_pubkeys: vec![founder],
-            updated_at: 101,
-            signature: Vec::new(),
-        })
-        .unwrap();
-    store
-        .neighborhood_member_admit(&other, "Family B", &founder, 100, &[])
+        .neighborhood_member_admit(&other, &founder, 100, &[])
         .unwrap();
     assert!(store.clan_config_get().is_some());
 
@@ -3572,10 +3509,6 @@ fn neighborhood_rollback_unfounded_clears_clan_member_and_roster() {
 
     assert!(store.clan_config_get().is_none());
     assert!(store.neighborhood_member_get(&founder).unwrap().is_none());
-    assert!(store
-        .neighborhood_family_roster_get(&founder)
-        .unwrap()
-        .is_none());
     assert!(
         store.neighborhood_member_get(&other).unwrap().is_some(),
         "another household's member row is untouched"
@@ -3656,20 +3589,20 @@ impl Join {
     fn hf(&self) -> [u8; 32] {
         self.household.verifying_key().to_bytes()
     }
-    fn admit(&self, store: &Store, name: &str, at: u64) {
+    fn admit(&self, store: &Store, at: u64) {
         use ed25519_dalek::Signer as _;
         let digest = crate::identity::neighborhood_admit_digest(&self.nf(), &self.hf(), at);
         let signature = self.neighborhood.sign(&digest).to_bytes();
-        store.neighborhood_member_admit(&self.hf(), name, &self.nf(), at, &signature).unwrap();
+        store.neighborhood_member_admit(&self.hf(), &self.nf(), at, &signature).unwrap();
     }
-    fn accept(&self, store: &Store, name: &str, at: u64) {
+    fn accept(&self, store: &Store, at: u64) {
         use ed25519_dalek::Signer as _;
-        let digest = crate::identity::neighborhood_accept_digest(&self.nf(), &self.hf(), at);
-        self.accept_signed(store, name, at, &self.household.sign(&digest).to_bytes());
+        let digest = crate::identity::neighborhood_accept_digest(&self.nf(), "", &self.hf(), &[0xB0; 32], at);
+        self.accept_signed(store, at, &self.household.sign(&digest).to_bytes());
     }
-    fn accept_signed(&self, store: &Store, name: &str, at: u64, signature: &[u8]) {
+    fn accept_signed(&self, store: &Store, at: u64, signature: &[u8]) {
         let acceptance = crate::neighborhood::tables::NeighborhoodAcceptance::new(
-            &self.hf(), name, &self.nf(), at, signature,
+            &self.hf(), &self.nf(), &[0xB0; 32], at, signature,
         );
         store.neighborhood_member_accept(&acceptance).unwrap();
     }
@@ -3685,18 +3618,18 @@ fn a_join_completes_the_same_in_either_order() {
 
     let admit_first = test_store();
     assert_eq!(join.progress(&admit_first), JoinProgress::NotJoining);
-    join.admit(&admit_first, "Family", 100);
+    join.admit(&admit_first, 100);
     assert_eq!(join.progress(&admit_first), JoinProgress::Waiting(MissingApproval::Acceptance));
-    join.accept(&admit_first, "Family", 101);
+    join.accept(&admit_first, 101);
     // Recording alone never makes a member.
     assert_eq!(admit_first.neighborhood_member_get(&join.hf()).unwrap().unwrap().status, "pending");
     assert_eq!(join.progress(&admit_first), JoinProgress::Completed);
 
     let accept_first = test_store();
-    join.accept(&accept_first, "Family", 101);
+    join.accept(&accept_first, 101);
     assert_eq!(join.progress(&accept_first), JoinProgress::Waiting(MissingApproval::Admission));
     assert!(accept_first.neighborhood_members_list().unwrap().is_empty(), "on no list before the founder admits them");
-    join.admit(&accept_first, "Family", 100);
+    join.admit(&accept_first, 100);
     assert_eq!(join.progress(&accept_first), JoinProgress::Completed);
 
     let row = accept_first.neighborhood_member_get(&join.hf()).unwrap().unwrap();
@@ -3711,27 +3644,20 @@ fn a_join_waits_for_approvals_that_verify_and_agree() {
     let join = Join::new();
     let store = test_store();
 
-    store.neighborhood_member_admit(&join.hf(), "Family", &join.nf(), 100, &[7; 64]).unwrap();
-    join.accept(&store, "Family", 101);
+    store.neighborhood_member_admit(&join.hf(), &join.nf(), 100, &[7; 64]).unwrap();
+    join.accept(&store, 101);
     assert_eq!(join.progress(&store), JoinProgress::Waiting(MissingApproval::Admission));
 
-    join.admit(&store, "Family", 102);
-    join.accept_signed(&store, "Family", 103, &[7; 64]);
+    join.admit(&store, 102);
+    join.accept_signed(&store, 103, &[7; 64]);
     assert_eq!(join.progress(&store), JoinProgress::Waiting(MissingApproval::Acceptance));
 
-    join.accept(&store, "Renamed", 104);
+    join.accept(&store, 104);
     // An older acceptance does not replace a newer one.
-    join.accept(&store, "Family", 101);
-    // The family is called what it called itself, not what the founder did.
+    join.accept(&store, 101);
     assert_eq!(join.progress(&store), JoinProgress::Completed);
     let row = store.neighborhood_member_get(&join.hf()).unwrap().unwrap();
-    assert_eq!((row.household_name.as_str(), row.accepted_at), ("Renamed", Some(104)));
-
-    // Another box may not rename them.
-    let mut renamed = row.clone();
-    renamed.household_name = "Something Rude".to_string();
-    store.neighborhood_member_merge(&renamed).unwrap();
-    assert_eq!(store.neighborhood_member_get(&join.hf()).unwrap(), Some(row));
+    assert_eq!(row.accepted_at, Some(104));
 }
 
 #[test]
@@ -3739,8 +3665,8 @@ fn an_ended_membership_needs_a_new_acceptance() {
     use crate::neighborhood::tables::{JoinProgress, MissingApproval};
     let join = Join::new();
     let store = test_store();
-    join.admit(&store, "Family", 100);
-    join.accept(&store, "Family", 101);
+    join.admit(&store, 100);
+    join.accept(&store, 101);
     assert_eq!(join.progress(&store), JoinProgress::Completed);
     let mut ended = store.neighborhood_member_get(&join.hf()).unwrap().unwrap();
     ended.status = "removed".to_string();
@@ -3748,13 +3674,13 @@ fn an_ended_membership_needs_a_new_acceptance() {
     store.neighborhood_household_remove_safe(&ended).unwrap();
     assert_eq!(join.progress(&store), JoinProgress::NotJoining);
     // Admitting again must not revive the acceptance they gave before.
-    join.admit(&store, "Family", 300);
+    join.admit(&store, 300);
     assert_eq!(join.progress(&store), JoinProgress::Waiting(MissingApproval::Acceptance));
 
     // Sync repeats a removal; an acceptance given since then outlives it.
     store.neighborhood_member_delete_pending(&join.hf()).unwrap();
     store.neighborhood_household_remove_safe(&ended).unwrap();
-    join.accept(&store, "Family", 301);
+    join.accept(&store, 301);
     store.neighborhood_household_remove_safe(&ended).unwrap();
     assert_eq!(join.progress(&store), JoinProgress::Waiting(MissingApproval::Admission));
     assert_eq!(store.neighborhood_member_get(&join.hf()).unwrap().unwrap().status, "removed");

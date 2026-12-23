@@ -1,14 +1,15 @@
-//! Push wake-ups for incoming calls.
+//! Push wake-ups for incoming calls, and notices of everything else.
 //!
 //! A closed phone app can only be woken by Apple/Google push.
 //! The hosted control plane (`POST /v1/wake`) holds the APNs/FCM
-//! sender credentials and sends a content-free wake
-//! (`{"kind":"call-wake"}`); this box's job is to hold each
-//! enrolled device's push token (`push_tokens` in the store,
-//! registered via `POST /push/register`) and, when a call INVITE
-//! arrives for a member, ask the control plane to wake that
-//! member's devices. A box can only wake its own family's
-//! tokens because only enrolled devices can register here.
+//! sender credentials and sends a push that says only whether it
+//! is a call or a notice ([`WakeKind`]); this box's job is to hold
+//! each enrolled device's push token (`push_tokens` in the store,
+//! registered via `POST /push/register`) and ask the control plane
+//! to wake a member's devices. A box can only wake its own family's
+//! tokens because only enrolled devices can register here. What
+//! happened stays on the box: a phone that is woken asks for it
+//! (`POST /push/notices`), so Apple and Google never see it.
 //!
 //! Wake-ups are fire-and-forget: the HTTP call runs on a spawned
 //! thread off the signal-submit request path, outcomes are
@@ -30,8 +31,10 @@ use crate::push::tables::{NotificationControlRecord, PushTokenRecord};
 /// Default hosted control-plane wake endpoint.
 pub const DEFAULT_WAKE_URL: &str = "https://tinyweb.win/v1/wake";
 
-/// Platforms a push token may belong to.
-pub const PUSH_PLATFORMS: [&str; 2] = ["apns", "fcm"];
+/// Platforms a push token may belong to. An iPhone has two tokens:
+/// `apns` rings it (Apple requires a call for every such push) and
+/// `apns-alert` shows a notification.
+pub const PUSH_PLATFORMS: [&str; 3] = ["apns", "apns-alert", "fcm"];
 /// APNs/FCM environment values a push token may carry.
 pub const PUSH_ENVIRONMENTS: [&str; 2] = ["sandbox", "production"];
 /// Environment used when registration omits one.
@@ -60,8 +63,10 @@ pub fn token_prefix(token: &str) -> String {
 // goes through [`decide`] / [`notify_members`]; no feature code
 // sends a push on its own. Defaults live ONLY in
 // [`default_decision`]; a stored control record (one per (user,
-// dataset), in that dataset's own store) overrides them per
-// category. Location is never a category.
+// family), in that family's own store) overrides them per
+// category. Location is never a category. A neighborhood asks
+// its families to notify their own people
+// (`crate::neighborhood::notices`).
 // ---------------------------------------------------------------------------
 
 /// How an event should notify one user.
@@ -165,6 +170,32 @@ impl Category {
         CATEGORIES.iter().copied().find(|c| c.as_str() == text)
     }
 
+    /// What a phone shows for it. `who` did it, as this family calls them.
+    fn says(self, who: &str) -> String {
+        let text = match self {
+            Category::Call => format!("{who} called"),
+            Category::DirectMessage => format!("New message from {who}"),
+            Category::GroupMessage => format!("New group message from {who}"),
+            Category::GroupMention => format!("{who} mentioned you"),
+            Category::Announcement => format!("New announcement from {who}"),
+            Category::FrontdoorJoinRequest => "Someone wants to join the family".to_string(),
+            Category::FrontdoorUpdate => "There is news at the front door".to_string(),
+            Category::NeighborhoodInvite => "Your family is invited to a neighborhood".to_string(),
+            Category::NeighborhoodKnock => "Someone is at your door".to_string(),
+            Category::WatchInvite => format!("{who} is starting something to watch together"),
+            Category::GameInvite => format!("{who} invited you to a game"),
+            Category::YourTurn => "It's your turn".to_string(),
+            Category::GameEnded => "Your game has ended".to_string(),
+            Category::CalendarReminder => "Something on the calendar is coming up".to_string(),
+            Category::CalendarAdded => format!("{who} added something to the calendar"),
+            Category::PhotoWall => format!("{who} added a photo to the wall"),
+            Category::Bulletin => format!("{who} posted on the bulletin board"),
+            Category::Membership => "Someone joined or left".to_string(),
+        };
+        let mut letters = text.chars();
+        letters.next().map(|first| first.to_uppercase().chain(letters).collect()).unwrap_or_default()
+    }
+
     /// Message categories a per-person mute applies to.
     fn is_message(self) -> bool {
         matches!(
@@ -184,6 +215,27 @@ impl Category {
                 | Category::YourTurn
                 | Category::WatchInvite
                 | Category::NeighborhoodInvite
+        )
+    }
+
+    /// What another box of a neighborhood may ask this one to notify its
+    /// people of. Calls, and who joins the family, are the family's own.
+    pub(crate) fn happens_in_a_neighborhood(self) -> bool {
+        matches!(
+            self,
+            Category::DirectMessage
+                | Category::GroupMessage
+                | Category::GroupMention
+                | Category::Announcement
+                | Category::NeighborhoodKnock
+                | Category::WatchInvite
+                | Category::GameInvite
+                | Category::YourTurn
+                | Category::GameEnded
+                | Category::CalendarReminder
+                | Category::CalendarAdded
+                | Category::PhotoWall
+                | Category::Bulletin
         )
     }
 
@@ -325,57 +377,11 @@ pub fn decide(input: &DecisionInput) -> Decision {
     decision
 }
 
-/// `member`'s role in THIS dataset: home stores read the flat
-/// household role; hood stores read the roster role (no hood
-/// `users` rows exist by construction). Unknown reads as the
-/// kid (`user`) role, the stricter default. On a hood dataset
-/// this alone can only ever say Founder or kid `User`: the
-/// roster carries pubkeys, not roles, so it cannot tell a
-/// family's super users (adults) from its kids. Callers judging
-/// a person — as opposed to their hood standing — use
-/// [`role_in_scope`], which reads the role from its owner.
-pub fn role_in_dataset(store: &Store, member: &[u8; PUBKEY_SIZE]) -> HouseholdMemberRole {
-    match store.dataset_kind() {
-        crate::store::DatasetKind::Home => {
-            store.member_role_get(member).unwrap_or(HouseholdMemberRole::User)
-        }
-        crate::store::DatasetKind::Neighborhood => store
-            .hood_member_role(member)
-            .ok()
-            .flatten()
-            .unwrap_or(HouseholdMemberRole::User),
-    }
-}
-
-/// The role that judges `member` for a notification in this
-/// dataset's scope. Household roles are owned by the family's
-/// home store, so on a neighborhood dataset the member's own
-/// family role is read through `homes` (the box-local index of
-/// home stores) whenever this box hosts that family's home:
-/// a host family's super user is then judged a super user, not
-/// reclassified as a kid by the pubkey-only hood roster, for
-/// every category alike. When no home for the member's family
-/// lives on this box the dataset's own reading stands — Founder
-/// for a household or neighborhood founder, kid `User` for
-/// anyone else — the stricter, quieter default, never louder.
-pub fn role_in_scope(
-    store: &Store,
-    homes: Option<&crate::hood_homes::HoodHomeStores>,
-    member: &[u8; PUBKEY_SIZE],
-) -> HouseholdMemberRole {
-    if store.dataset_kind() == crate::store::DatasetKind::Neighborhood {
-        if let Some(role) = homes.and_then(|h| h.family_role_for_member(store, member)) {
-            return role;
-        }
-    }
-    role_in_dataset(store, member)
-}
-
-/// [`decide`] with role and record loaded from this dataset's
-/// store for `member` — the form event paths call per target.
+/// [`decide`] with role and record loaded from `member`'s family
+/// (`store`) — the form event paths call per target. `neighborhood`:
+/// it happened in one of the family's neighborhoods.
 pub fn decide_for_member(
     store: &Store,
-    homes: Option<&crate::hood_homes::HoodHomeStores>,
     neighborhood: bool,
     category: Category,
     member: &[u8; PUBKEY_SIZE],
@@ -391,7 +397,8 @@ pub fn decide_for_member(
     decide(&DecisionInput {
         neighborhood,
         category,
-        role: role_in_scope(store, homes, member),
+        // Unknown reads as the kid role, the stricter default.
+        role: store.member_role_get(member).unwrap_or(HouseholdMemberRole::User),
         record: record.as_ref(),
         personal,
         sender_muted,
@@ -400,9 +407,8 @@ pub fn decide_for_member(
 }
 
 /// Every member key this dataset may notify (announcements,
-/// watch): home = active users incl. helpers; hood = active
-/// households' founders plus their roster keys and the
-/// neighborhood founder, deduplicated.
+/// watch): home = active users incl. helpers; hood = everyone in
+/// its member families.
 pub fn dataset_member_pubkeys(
     store: &Store,
     neighborhood: bool,
@@ -414,18 +420,8 @@ pub fn dataset_member_pubkeys(
         }
     };
     if neighborhood {
-        for row in store.neighborhood_members_list()? {
-            if row.status == "active" {
-                push(row.household_founder_pubkey);
-            }
-        }
-        for roster in store.neighborhood_family_rosters_list()? {
-            for key in &roster.member_pubkeys {
-                push(*key);
-            }
-        }
-        if let Ok(Some(founder)) = store.hood_neighborhood_founder_pubkey_checked() {
-            push(founder);
+        for key in store.membership().enrolled_members(crate::store::now_epoch())? {
+            push(key);
         }
     } else {
         for user in store.active_users_list(true)? {
@@ -435,20 +431,46 @@ pub fn dataset_member_pubkeys(
     Ok(out)
 }
 
-/// Act on one event for each target: Instant wakes the target's
-/// devices through the existing wake transport (spawned,
-/// fire-and-forget, exactly like call wakes); Digest is queued
-/// in this dataset's digest table, held until the periodic
-/// digest flush ([`flush_digest_queue`]) wakes the member
-/// through that same transport and only then drains the row —
-/// queued, never faked as sent; Off does nothing. The
-/// actor is never notified of their own event. Returns each
+/// Notify `targets` of something that happened in the dataset of
+/// `state`: a family notifies its own people, a neighborhood has their
+/// families do it.
+pub(crate) fn notify(
+    state: &crate::api::ApiState,
+    category: Category,
+    actor: &[u8; PUBKEY_SIZE],
+    targets: &[[u8; PUBKEY_SIZE]],
+    personal: bool,
+) {
+    if state.is_neighborhood {
+        crate::neighborhood::notices::tell_families(state, category, actor, targets, personal);
+        return;
+    }
+    notify_members(
+        state.wake_service.as_ref(),
+        &state.store,
+        None,
+        category,
+        actor,
+        targets,
+        personal,
+        local_minute_of_day(),
+    );
+}
+
+/// Act on one event for each target. `store` is the family they live in,
+/// and `neighborhood` names the one of its neighborhoods it happened in.
+/// Anything but Off is written down in the family's queue, where the
+/// target's phones read what happened ([`notices_for`]). Instant also
+/// wakes those phones now (spawned, fire-and-forget, like call wakes);
+/// Digest, and an Instant whose wake did not get out, waits for the
+/// periodic digest flush ([`flush_digest_queue`]). A row is marked
+/// delivered only once a wake was handed over — never faked as sent.
+/// The actor is never notified of their own event. Returns each
 /// target's decision, for tests and logs.
 pub fn notify_members(
     wake_service: Option<&Arc<WakeService>>,
     store: &Arc<Mutex<Store>>,
-    homes: Option<&crate::hood_homes::HoodHomeStores>,
-    neighborhood: bool,
+    neighborhood: Option<&str>,
     category: Category,
     actor: &[u8; PUBKEY_SIZE],
     targets: &[[u8; PUBKEY_SIZE]],
@@ -460,29 +482,32 @@ pub fn notify_members(
         if target == actor {
             continue;
         }
-        let decision = {
+        let (decision, queued) = {
             let store_guard = crate::store::lock_store(store);
             let decision = decide_for_member(
                 &store_guard,
-                homes,
-                neighborhood,
+                neighborhood.is_some(),
                 category,
                 target,
                 personal,
                 Some(actor),
                 minute_of_day,
             );
-            if decision == Decision::Digest {
-                if let Err(e) = store_guard.notification_digest_enqueue(
-                    target,
-                    category.as_str(),
-                    Some(actor),
-                    crate::store::now_epoch(),
-                ) {
-                    eprintln!("push: digest queue failed member={}: {e}", key_prefix(target));
-                }
-            }
-            decision
+            let queued = if decision == Decision::Off {
+                None
+            } else {
+                store_guard
+                    .notification_digest_enqueue(
+                        target,
+                        category.as_str(),
+                        Some(actor),
+                        neighborhood.unwrap_or(""),
+                        crate::store::now_epoch(),
+                    )
+                    .map_err(|e| eprintln!("push: digest queue failed member={}: {e}", key_prefix(target)))
+                    .ok()
+            };
+            (decision, queued)
         };
         eprintln!(
             "push: notify category={} member={} decision={}",
@@ -491,13 +516,101 @@ pub fn notify_members(
             decision.as_str()
         );
         if decision == Decision::Instant {
-            if let Some(service) = wake_service {
-                WakeService::spawn_wake_member(service.clone(), store.clone(), *target);
+            if let (Some(service), Some(id)) = (wake_service, queued) {
+                let (service, store, target) = (service.clone(), store.clone(), *target);
+                std::thread::spawn(move || {
+                    notice_member(&service, &store, &target, &[id]);
+                });
             }
         }
         outcomes.push((*target, decision));
     }
     outcomes
+}
+
+/// Wake `member`'s phones for the queued rows `ids`, and mark those
+/// delivered if a wake was handed over. Returns how many were.
+fn notice_member(
+    service: &WakeService,
+    store: &Arc<Mutex<Store>>,
+    member: &[u8; PUBKEY_SIZE],
+    ids: &[i64],
+) -> usize {
+    if !service.wake_member(store, member, WakeKind::Notice) {
+        eprintln!(
+            "push: notice wake not handed to transport member={} queued={} (rows kept)",
+            key_prefix(member),
+            ids.len()
+        );
+        return 0;
+    }
+    let marked = crate::store::lock_store(store).notification_digest_mark_delivered(ids);
+    marked.unwrap_or_else(|e| {
+        eprintln!("push: mark-delivered failed member={}: {e} (rows kept)", key_prefix(member));
+        0
+    })
+}
+
+/// How long the box remembers a notice.
+pub const NOTICE_KEPT_SECONDS: u64 = 24 * 60 * 60;
+/// How far back a phone that has never asked is told.
+pub const FIRST_NOTICES_SECONDS: u64 = 60 * 60;
+
+/// One thing a phone may show.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Notice {
+    pub id: i64,
+    /// The family or the neighborhood it happened in.
+    pub title: String,
+    pub text: String,
+    pub created_at: u64,
+}
+
+/// What happened for `member` since the notice numbered `after`, oldest
+/// first, and the number to ask after next time. A phone that has not
+/// asked before, or whose number this box never gave out, hears of the
+/// last hour. What is returned needs no further wake, so it is marked
+/// delivered.
+pub fn notices_for(
+    store: &Store,
+    member: &[u8; PUBKEY_SIZE],
+    after: Option<i64>,
+    now: u64,
+) -> crate::store::Result<(Vec<Notice>, i64)> {
+    let latest = store.notification_digest_latest_id()?;
+    let after = after.filter(|id| (0..=latest).contains(id));
+    let since = match after {
+        Some(_) => 0,
+        None => now.saturating_sub(FIRST_NOTICES_SECONDS),
+    };
+    let rows = store.notification_digest_after(member, after.unwrap_or(0), since)?;
+    let people = store.active_users_list(true)?;
+    let family = store.household_name()?;
+    let notices = rows
+        .iter()
+        .filter_map(|row| {
+            let at_home = row.neighborhood.is_empty();
+            let who = people
+                .iter()
+                .find(|p| Some(p.pubkey) == row.actor_pubkey)
+                .map(|p| p.username.as_str())
+                .filter(|name| !name.is_empty())
+                .unwrap_or(if at_home { "someone" } else { "a neighbor" });
+            let title = match (at_home, family.as_str()) {
+                (false, _) => row.neighborhood.as_str(),
+                (true, "") => "TinyWeb",
+                (true, name) => name,
+            };
+            Some(Notice {
+                id: row.id,
+                title: title.to_string(),
+                text: Category::from_str(&row.category)?.says(who),
+                created_at: row.created_at,
+            })
+        })
+        .collect();
+    store.notification_digest_mark_delivered(&rows.iter().map(|r| r.id).collect::<Vec<_>>())?;
+    Ok((notices, latest))
 }
 
 /// How often the digest flush drains each dataset's queue.
@@ -514,11 +627,20 @@ pub const DIGEST_FLUSH_INTERVAL: Duration = Duration::from_secs(15 * 60);
 /// service leaves every row queued — never drain on failure,
 /// never fake a send. Rows queued after the snapshot are not
 /// in the snapshot's id list, so they survive to the next
-/// flush. Returns how many rows were drained.
+/// flush. Someone in their quiet hours is left alone until those
+/// end, and what is older than [`NOTICE_KEPT_SECONDS`] is
+/// forgotten. Returns how many rows were drained.
 pub fn flush_digest_queue(
     wake_service: Option<&Arc<WakeService>>,
     store: &Arc<Mutex<Store>>,
+    now: u64,
+    minute_of_day: u32,
 ) -> usize {
+    if let Err(e) = crate::store::lock_store(store)
+        .notification_digest_forget_before(now.saturating_sub(NOTICE_KEPT_SECONDS))
+    {
+        eprintln!("push: forgetting old notices failed: {e}");
+    }
     let Some(service) = wake_service else {
         return 0;
     };
@@ -545,33 +667,16 @@ pub fn flush_digest_queue(
     }
     let mut drained = 0usize;
     for (member, ids) in &groups {
-        if !service.wake_member(store, member) {
-            eprintln!(
-                "push: digest flush wake not handed to transport member={} queued={} (rows kept)",
-                key_prefix(member),
-                ids.len()
-            );
+        let quiet = crate::store::lock_store(store)
+            .notification_control_get(member)
+            .ok()
+            .flatten()
+            .and_then(|record| Some((record.quiet_start?, record.quiet_end?)))
+            .is_some_and(|(start, end)| in_quiet_hours(start, end, minute_of_day));
+        if quiet {
             continue;
         }
-        let marked = {
-            let store_guard = crate::store::lock_store(store);
-            store_guard.notification_digest_mark_delivered(ids)
-        };
-        match marked {
-            Ok(n) => {
-                drained += n;
-                eprintln!(
-                    "push: digest flush woke member={} drained={n}",
-                    key_prefix(member)
-                );
-            }
-            Err(e) => {
-                eprintln!(
-                    "push: digest flush mark-delivered failed member={}: {e} (rows kept)",
-                    key_prefix(member)
-                );
-            }
-        }
+        drained += notice_member(service, store, member, ids);
     }
     drained
 }
@@ -579,6 +684,33 @@ pub fn flush_digest_queue(
 /// First 8 hex chars of a pubkey, for logs.
 fn key_prefix(key: &[u8; PUBKEY_SIZE]) -> String {
     hex_encode(&key[..4])
+}
+
+/// Why a phone is woken. It is all the push says.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WakeKind {
+    /// Someone is calling: ring.
+    Call,
+    /// Something else happened: show a notification.
+    Notice,
+}
+
+impl WakeKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            WakeKind::Call => "call",
+            WakeKind::Notice => "notice",
+        }
+    }
+
+    /// Whether a token of `platform` can take this. Every push to an
+    /// iPhone's `apns` token rings as a call, so only calls go there.
+    fn goes_to(self, platform: &str) -> bool {
+        match self {
+            WakeKind::Call => platform != "apns-alert",
+            WakeKind::Notice => platform != "apns",
+        }
+    }
 }
 
 /// One wake attempt: ask the control plane to wake one token.
@@ -589,9 +721,8 @@ pub trait WakeSender: Send + Sync {
         &self,
         url: &str,
         secret: &str,
-        platform: &str,
-        token: &str,
-        environment: &str,
+        kind: WakeKind,
+        to: &PushTokenRecord,
     ) -> Result<bool, String>;
 }
 
@@ -605,32 +736,37 @@ impl WakeSender for UreqWakeSender {
         &self,
         url: &str,
         secret: &str,
-        platform: &str,
-        token: &str,
-        environment: &str,
+        kind: WakeKind,
+        to: &PushTokenRecord,
     ) -> Result<bool, String> {
         let agent = ureq::AgentBuilder::new()
             .timeout(Duration::from_secs(10))
             .build();
         let body = serde_json::json!({
-            "platform": platform,
-            "token": token,
-            "environment": environment,
+            "kind": kind.as_str(),
+            "platform": to.platform,
+            "token": to.token,
+            "environment": to.environment,
         });
         let response = agent
             .post(url)
             .set("X-Tinyweb-Wake-Secret", secret)
             .send_json(body);
-        let response = match response {
-            Ok(r) => r,
+        let (refused, response) = match response {
+            Ok(r) => (None, r),
             // A non-2xx reply can still carry {"dead": true}.
-            Err(ureq::Error::Status(_, r)) => r,
+            Err(ureq::Error::Status(code, r)) => (Some(code), r),
             Err(e) => return Err(e.to_string()),
         };
         let value: serde_json::Value = response
             .into_json()
             .map_err(|e| format!("wake response is not JSON: {e}"))?;
-        Ok(value.get("dead").and_then(|v| v.as_bool()).unwrap_or(false))
+        let dead = value.get("dead").and_then(|v| v.as_bool()).unwrap_or(false);
+        match refused {
+            // Not sent, and the token may be fine: it is tried again.
+            Some(code) if !dead => Err(format!("the wake service answered {code}")),
+            _ => Ok(dead),
+        }
     }
 }
 
@@ -665,16 +801,21 @@ impl WakeService {
         }
     }
 
-    /// Wake every push token belonging to `member`: one POST
-    /// per token, pruning tokens the control plane reports
+    /// Wake every phone of `member` that can take a wake of this
+    /// `kind`: one POST per token, pruning tokens the control plane reports
     /// dead. Runs synchronously; the caller spawns it off the
     /// request path. Never fails outward: every outcome is only
     /// logged (`push:` prefix, token prefixes only). Returns
     /// whether at least one wake was actually handed to the
     /// transport and accepted (the digest flush drains only on
     /// `true`; the fire-and-forget caller ignores it).
-    pub fn wake_member(&self, store: &Arc<Mutex<Store>>, member: &[u8; PUBKEY_SIZE]) -> bool {
-        let tokens: Vec<PushTokenRecord> = {
+    pub fn wake_member(
+        &self,
+        store: &Arc<Mutex<Store>>,
+        member: &[u8; PUBKEY_SIZE],
+        kind: WakeKind,
+    ) -> bool {
+        let mut tokens: Vec<PushTokenRecord> = {
             let store = crate::store::lock_store(&store);
             match store.push_tokens_for_member(member) {
                 Ok(rows) => rows,
@@ -687,17 +828,15 @@ impl WakeService {
                 }
             }
         };
+        tokens.retain(|row| kind.goes_to(&row.platform));
         if tokens.is_empty() {
-            eprintln!("push: no tokens for member={}", key_prefix(member));
+            eprintln!("push: no tokens for a {} member={}", kind.as_str(), key_prefix(member));
             return false;
         }
         let mut handed_to_transport = false;
         for row in &tokens {
             let prefix = token_prefix(&row.token);
-            match self
-                .sender
-                .send_wake(&self.url, &self.secret, &row.platform, &row.token, &row.environment)
-            {
+            match self.sender.send_wake(&self.url, &self.secret, kind, row) {
                 Ok(true) => {
                     handed_to_transport = true;
                     let pruned = {
@@ -719,7 +858,8 @@ impl WakeService {
                 Ok(false) => {
                     handed_to_transport = true;
                     eprintln!(
-                        "push: wake sent platform={} token={prefix} member={}",
+                        "push: {} wake sent platform={} token={prefix} member={}",
+                        kind.as_str(),
                         row.platform,
                         key_prefix(member)
                     );
@@ -735,14 +875,14 @@ impl WakeService {
     }
 
     /// Fire-and-forget entry point for the call-signal submit
-    /// path: spawn the wake attempts off the request path.
-    pub fn spawn_wake_member(
+    /// path: ring `member`'s phones off the request path.
+    pub fn spawn_ring_member(
         service: Arc<WakeService>,
         store: Arc<Mutex<Store>>,
         member: [u8; PUBKEY_SIZE],
     ) {
         std::thread::spawn(move || {
-            service.wake_member(&store, &member);
+            service.wake_member(&store, &member, WakeKind::Call);
         });
     }
 }
@@ -941,16 +1081,17 @@ mod tests {
         fail: bool,
     }
 
+    const NOON: u32 = 12 * 60;
+
     impl WakeSender for RecordingWakeSender {
         fn send_wake(
             &self,
             _url: &str,
             _secret: &str,
-            _platform: &str,
-            token: &str,
-            _environment: &str,
+            _kind: WakeKind,
+            to: &PushTokenRecord,
         ) -> Result<bool, String> {
-            self.tokens.lock().unwrap().push(token.to_string());
+            self.tokens.lock().unwrap().push(to.token.clone());
             if self.fail {
                 Err("transport down".to_string())
             } else {
@@ -968,13 +1109,13 @@ mod tests {
     fn register_token(store: &Arc<Mutex<Store>>, member: &[u8; PUBKEY_SIZE], device: u8, token: &str) {
         let store = crate::store::lock_store(store);
         store
-            .push_token_upsert(member, &[device; PUBKEY_SIZE], "apns", token, "sandbox", 1)
+            .push_token_upsert(member, &[device; PUBKEY_SIZE], "fcm", token, "sandbox", 1)
             .unwrap();
     }
 
     fn enqueue(store: &Arc<Mutex<Store>>, member: &[u8; PUBKEY_SIZE], category: &str) {
         let store = crate::store::lock_store(store);
-        store.notification_digest_enqueue(member, category, None, 100).unwrap();
+        store.notification_digest_enqueue(member, category, None, "", 100).unwrap();
     }
 
     fn pending_count(store: &Arc<Mutex<Store>>, member: &[u8; PUBKEY_SIZE]) -> usize {
@@ -1004,13 +1145,13 @@ mod tests {
         enqueue(&store, &a, "bulletin");
         enqueue(&store, &b, "bulletin");
         let (service, sender) = wake_service(false);
-        assert_eq!(flush_digest_queue(Some(&service), &store), 3);
+        assert_eq!(flush_digest_queue(Some(&service), &store, 200, NOON), 3);
         // One wake per member (one token each), not one per row.
         assert_eq!(sender.tokens.lock().unwrap().len(), 2);
         assert_eq!(pending_count(&store, &a), 0);
         assert_eq!(pending_count(&store, &b), 0);
         // A second flush has nothing to do and wakes nobody.
-        assert_eq!(flush_digest_queue(Some(&service), &store), 0);
+        assert_eq!(flush_digest_queue(Some(&service), &store, 200, NOON), 0);
         assert_eq!(sender.tokens.lock().unwrap().len(), 2);
     }
 
@@ -1021,11 +1162,11 @@ mod tests {
         register_token(&store, &a, 1, "token-a-12345678");
         enqueue(&store, &a, "announcement");
         // Absent wake service: no attempt, nothing drained.
-        assert_eq!(flush_digest_queue(None, &store), 0);
+        assert_eq!(flush_digest_queue(None, &store, 200, NOON), 0);
         assert_eq!(pending_count(&store, &a), 1);
         // Failing transport: attempt made, nothing drained.
         let (service, sender) = wake_service(true);
-        assert_eq!(flush_digest_queue(Some(&service), &store), 0);
+        assert_eq!(flush_digest_queue(Some(&service), &store, 200, NOON), 0);
         assert_eq!(sender.tokens.lock().unwrap().len(), 1);
         assert_eq!(pending_count(&store, &a), 1);
     }
@@ -1039,15 +1180,101 @@ mod tests {
         enqueue(&store, &a, "announcement");
         enqueue(&store, &b, "bulletin");
         let (service, sender) = wake_service(false);
-        assert_eq!(flush_digest_queue(Some(&service), &store), 1);
+        assert_eq!(flush_digest_queue(Some(&service), &store, 200, NOON), 1);
         assert_eq!(sender.tokens.lock().unwrap().len(), 1);
         assert_eq!(pending_count(&store, &a), 0);
         assert_eq!(pending_count(&store, &b), 1, "no wake handed to transport, row kept");
     }
 
     #[test]
+    fn digest_flush_leaves_quiet_hours_alone_and_forgets_after_a_day() {
+        let store = flush_store();
+        let a = [9u8; PUBKEY_SIZE];
+        register_token(&store, &a, 1, "token-a-12345678");
+        enqueue(&store, &a, "announcement");
+        let mut record = record_with(&[], Some((22 * 60, 7 * 60)));
+        record.member_pubkey = a;
+        crate::store::lock_store(&store).notification_control_put(&record).unwrap();
+        let (service, sender) = wake_service(false);
+        assert_eq!(flush_digest_queue(Some(&service), &store, 200, 23 * 60), 0);
+        assert!(sender.tokens.lock().unwrap().is_empty());
+        assert_eq!(pending_count(&store, &a), 1, "held, not dropped");
+        assert_eq!(flush_digest_queue(Some(&service), &store, 200, NOON), 1);
+        // Wake service or not, a day later it is gone.
+        enqueue(&store, &a, "announcement");
+        assert_eq!(flush_digest_queue(None, &store, 100 + NOTICE_KEPT_SECONDS, NOON), 0);
+        assert_eq!(pending_count(&store, &a), 1);
+        assert_eq!(flush_digest_queue(None, &store, 101 + NOTICE_KEPT_SECONDS, NOON), 0);
+        assert_eq!(pending_count(&store, &a), 0);
+    }
+
+    /// Apple makes every push to an iPhone's `apns` token ring as a call.
+    #[test]
+    fn a_notice_never_goes_where_it_would_ring() {
+        let store = flush_store();
+        let a = [9u8; PUBKEY_SIZE];
+        for (platform, device) in [("apns", 1), ("apns-alert", 1), ("fcm", 2)] {
+            crate::store::lock_store(&store)
+                .push_token_upsert(&a, &[device; PUBKEY_SIZE], platform, platform, "sandbox", 1)
+                .unwrap();
+        }
+        let (service, sender) = wake_service(false);
+        assert!(service.wake_member(&store, &a, WakeKind::Notice));
+        assert_eq!(*sender.tokens.lock().unwrap(), ["apns-alert", "fcm"]);
+        sender.tokens.lock().unwrap().clear();
+        assert!(service.wake_member(&store, &a, WakeKind::Call));
+        assert_eq!(*sender.tokens.lock().unwrap(), ["apns", "fcm"]);
+        // An iPhone that only takes calls is not woken, so the notice waits.
+        for (platform, device) in [("apns-alert", 1), ("fcm", 2)] {
+            crate::store::lock_store(&store).push_token_delete(&[device; PUBKEY_SIZE], platform).unwrap();
+        }
+        assert!(!service.wake_member(&store, &a, WakeKind::Notice));
+    }
+
+    #[test]
+    fn a_phone_is_told_what_it_has_not_seen() {
+        let store = flush_store();
+        let store = store.lock().unwrap();
+        let (me, kim, stranger) = ([9u8; PUBKEY_SIZE], [8u8; PUBKEY_SIZE], [7u8; PUBKEY_SIZE]);
+        store.user_register_with_role(&kim, "Kim", HouseholdMemberRole::SuperUser).unwrap();
+        let now = 100_000;
+        let add = |category: Category, actor: &[u8; PUBKEY_SIZE], hood: &str, at: u64| {
+            store.notification_digest_enqueue(&me, category.as_str(), Some(actor), hood, at).unwrap()
+        };
+        add(Category::DirectMessage, &kim, "", now - FIRST_NOTICES_SECONDS - 1);
+        let first = add(Category::DirectMessage, &kim, "", now - 10);
+        let second = add(Category::DirectMessage, &stranger, "Maple Street", now - 5);
+        store.notification_digest_enqueue(&kim, "bulletin", Some(&me), "", now).unwrap();
+        let shown = |after: Option<i64>| {
+            let (notices, latest) = notices_for(&store, &me, after, now).unwrap();
+            (notices.into_iter().map(|n| (n.id, n.title, n.text)).collect::<Vec<_>>(), latest)
+        };
+        let say = |id: i64, title: &str, text: &str| (id, title.to_string(), text.to_string());
+        // The first time: the last hour, and nobody else's.
+        let all = vec![
+            say(first, "TinyWeb", "New message from Kim"),
+            say(second, "Maple Street", "New message from a neighbor"),
+        ];
+        let (got, latest) = shown(None);
+        assert_eq!(got, all);
+        assert_eq!(shown(Some(first)).0, all[1..]);
+        assert_eq!(shown(Some(latest)), (vec![], latest));
+        // Told is told: only the one it never heard of still waits.
+        assert_eq!(store.notification_digest_pending(&me).unwrap().len(), 1);
+        // A number from before the box was reset does not silence the phone.
+        assert_eq!(shown(Some(latest + 500)).0, all);
+        // Numbers are not used twice, even after the old ones are forgotten.
+        store.notification_digest_forget_before(now + 1).unwrap();
+        assert_eq!(shown(Some(latest)), (vec![], latest));
+        assert!(add(Category::YourTurn, &kim, "", now) > latest);
+        store.household_set_name("The Finches", &me, 1).unwrap();
+        assert_eq!(shown(Some(latest)).0[0].1, "The Finches");
+    }
+
+    #[test]
     fn validation_and_prefixes() {
         assert!(is_valid_platform("apns"));
+        assert!(is_valid_platform("apns-alert"));
         assert!(is_valid_platform("fcm"));
         assert!(!is_valid_platform("webpush"));
         assert!(is_valid_environment("sandbox"));

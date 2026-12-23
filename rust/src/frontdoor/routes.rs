@@ -10,7 +10,8 @@ use crate::store::{now_epoch, PUBKEY_SIZE};
 use crate::api::auth::{authenticate_enrolled, enforce, load_person};
 use crate::api::datasets::{dataset_founder_pubkey, DatasetRouter};
 use crate::neighborhood::routes::founding_reject;
-use crate::boxpairing::routes::{family_box_from_json, own_box_json};
+use crate::boxpairing::routes::family_box_from_json;
+use crate::neighborhood::boxes::keep_own_box;
 use crate::boxpairing::tables::FamilyBox;
 use crate::neighborhood::tables::NeighborhoodIdentity;
 use crate::hex_encode;
@@ -181,7 +182,7 @@ pub(crate) fn founding_post_json(
 
 /// [`founding_post_json`], signed with this box's node key over `path`:
 /// the part of `url` the other box's handler sees.
-fn founding_post_signed(
+pub(crate) fn founding_post_signed(
     url: &str,
     path: &str,
     body: &serde_json::Value,
@@ -574,7 +575,7 @@ pub(crate) fn handle_frontdoor_deliver(
             Ok(()) => {
                 let body = founding_invite_json(&invite).to_string();
                 drop(store);
-                notify_frontdoor_arrival(&target.store, target.wake_service.as_ref(), &target.hood_homes, &invite.neighborhood_founder_pubkey);
+                notify_frontdoor_arrival(&target.store, target.wake_service.as_ref(), &invite.neighborhood_founder_pubkey);
                 Response::json(200, body)
             }
             Err(_) => Response::json_error(500, "Store error"),
@@ -592,7 +593,6 @@ pub(crate) fn handle_frontdoor_deliver(
 pub(crate) fn notify_frontdoor_arrival(
     home: &std::sync::Arc<std::sync::Mutex<crate::store::Store>>,
     wake_service: Option<&std::sync::Arc<crate::push::WakeService>>,
-    hood_homes: &crate::hood_homes::HoodHomeStores,
     from: &[u8; PUBKEY_SIZE],
 ) {
     let admins: Vec<[u8; PUBKEY_SIZE]> = {
@@ -613,8 +613,7 @@ pub(crate) fn notify_frontdoor_arrival(
     crate::push::notify_members(
         wake_service,
         home,
-        Some(hood_homes),
-        false,
+        None,
         crate::push::Category::NeighborhoodInvite,
         from,
         &admins,
@@ -722,7 +721,7 @@ pub(crate) fn handle_frontdoor_redeem(
         }
         let founder = invite.neighborhood_founder_pubkey;
         drop(store);
-        notify_frontdoor_arrival(&target.store, target.wake_service.as_ref(), &target.hood_homes, &founder);
+        notify_frontdoor_arrival(&target.store, target.wake_service.as_ref(), &founder);
         let mut out = founding_invite_json(&invite);
         out["in_inbox"] = json!(true);
         return Response::json(200, out.to_string());
@@ -910,9 +909,15 @@ pub(crate) fn handle_frontdoor_accept(
         founding_reject("accept by a household with no name");
         return Response::json_error(400, "Give your family a name first, then accept");
     }
+    let Some(node) = state.node_key() else {
+        founding_reject("accept: this box has no node key to pair with");
+        return Response::json_error(500, "Node key unavailable");
+    };
     if crate::identity::verify_neighborhood_accept(
         &invite.neighborhood_founder_pubkey,
+        &invite.neighborhood_name,
         &requester,
+        &node.0,
         accepted_at,
         &accept_signature)
     .is_err()
@@ -928,10 +933,6 @@ pub(crate) fn handle_frontdoor_accept(
         founding_reject("accept on a box that serves no neighborhoods");
         return Response::json_error(500, "Neighborhoods are unavailable on this box");
     };
-    let Some(node) = crate::sync::own_node_key() else {
-        founding_reject("accept: this box has no node key to pair with");
-        return Response::json_error(500, "Node key unavailable");
-    };
     let joined = match router.join_neighborhood(&joining, &invite.neighborhood_dataset) {
         Ok(joined) => joined,
         Err(r) => return r,
@@ -946,16 +947,16 @@ pub(crate) fn handle_frontdoor_accept(
     });
     // How the founding box reaches this one: the address it was invited
     // at, else this box's own.
-    let (address, port) = box_url_endpoint(&invite.target_box_url)
-        .unwrap_or_else(|| (state.node_address.clone(), state.node_api_port));
-    accept_body["box"] = own_box_json(state, &address, port);
-    accept_body["box"]["node_pubkey"] = json!(hex_encode(&node.0));
-    // Forward a founder-signed family roster when the client
-    // supplied one, so the founding hood records the family's
-    // HOME (its member roster), not a hood user.
-    if let Some(roster) = body.get("family_roster") {
-        accept_body["family_roster"] = roster.clone();
-    }
+    let introduced = router.dataset_state(&joined.name).map(|hood| {
+        let store = crate::store::lock_store(&hood.store);
+        keep_own_box(&hood, &store, box_url_endpoint(&invite.target_box_url))
+    });
+    let Some(Ok(Some(own))) = introduced else {
+        founding_reject(&format!("accept: this box has no address to give: {introduced:?}"));
+        router.undo_join(&joined);
+        return Response::json_error(500, "This box does not know its own address");
+    };
+    accept_body["box"] = own.to_json();
     let url = format!(
         "{}/d/{}/neighborhood/accept",
         invite.founding_box_url, invite.neighborhood_dataset
@@ -1006,6 +1007,10 @@ pub(crate) fn handle_frontdoor_accept(
     }
     {
         let store = crate::store::lock_store(&state.store);
+        if let Err(e) = store.family_neighborhood_add(&joining, now_epoch()) {
+            founding_reject(&format!("accept: recording the family's neighborhood failed: {e}"));
+            return Response::json_error(500, "Store error");
+        }
         let _ = store.founding_invite_set_status(&invite_id, status, (!waiting).then_some(accepted_at));
     }
     Response::json(

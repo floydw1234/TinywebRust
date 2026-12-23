@@ -71,6 +71,49 @@ enum RosterUserMerge {
     Unchanged,
 }
 
+/// Whether a device another box tells of was let in by the member it is
+/// for: by their own signature, or by the backup key that blessed it.
+pub(crate) fn device_vouched(entry: &DeviceEntry, now: u64) -> Result<()> {
+    let cert = crate::proto::DeviceCertificate::decode(entry.cert.as_slice())
+        .map_err(|e| invalid(&format!("roster device cert decode: {e}")))?;
+    if cert.member_pubkey != entry.member_pubkey[..]
+        || cert.device_pubkey != entry.device_pubkey[..]
+    {
+        return Err(invalid("roster device cert names different keys than the row"));
+    }
+    // A backup-blessed device's stored certificate carries
+    // the backup key's blessing signature, not a member-key
+    // certificate signature, so it is verified as a blessing
+    // (against the backup key recorded at enrollment, as in
+    // `device_is_trusted`) rather than as a member certificate.
+    // The recorded key is the one that actually blessed the
+    // device: demanding it still be the member's currently
+    // registered backup key would refuse the device on every
+    // roster round after any backup rotation or clearing,
+    // even though the blessing itself still verifies. The
+    // blessing signature remains fully checked (member,
+    // device, label and issued_at are all digest-bound), so a
+    // tampered or forged certificate still fails here.
+    if let Some(backup_pubkey) = entry.backup_pubkey {
+        if cert.expires_at != 0 && now >= cert.expires_at {
+            return Err(invalid("roster backup-blessed device certificate expired"));
+        }
+        crate::identity::verify_backup_blessing(
+            &backup_pubkey,
+            &entry.member_pubkey,
+            &entry.device_pubkey,
+            &cert.label,
+            cert.issued_at,
+            &cert.signature,
+        )
+        .map_err(|e| invalid(&format!("roster backup blessing rejected: {e}")))?;
+    } else {
+        crate::identity::verify_device_certificate(&cert, now)
+            .map_err(|_| invalid("roster device cert rejected"))?;
+    }
+    Ok(())
+}
+
 impl Store {
     /// Every user row for a roster snapshot export.
     pub fn roster_users_list(&self) -> Result<Vec<RosterUserRow>> {
@@ -116,8 +159,12 @@ impl Store {
         Ok(out)
     }
 
-    /// Every device row for a roster snapshot export.
+    /// Every device row for a roster snapshot export. A neighborhood has
+    /// none of its own to pass on.
     pub fn roster_devices_list(&self) -> Result<Vec<DeviceEntry>> {
+        if self.dataset_kind() == crate::store::DatasetKind::Neighborhood {
+            return Ok(Vec::new());
+        }
         let mut stmt = self.conn.prepare(
             "SELECT member_pubkey, device_pubkey, label, cert, cert_hash, status, issued_at, expires_at, revoked_at, created_at, updated_at, backup_pubkey FROM devices ORDER BY member_pubkey ASC, device_pubkey ASC",
         )?;
@@ -337,43 +384,7 @@ impl Store {
 
     /// Merge one device row from a peer roster snapshot.
     pub fn roster_merge_device(&self, entry: &DeviceEntry, now: u64) -> Result<bool> {
-        let cert = crate::proto::DeviceCertificate::decode(entry.cert.as_slice())
-            .map_err(|e| invalid(&format!("roster device cert decode: {e}")))?;
-        if cert.member_pubkey != entry.member_pubkey[..]
-            || cert.device_pubkey != entry.device_pubkey[..]
-        {
-            return Err(invalid("roster device cert names different keys than the row"));
-        }
-        // A backup-blessed device's stored certificate carries
-        // the backup key's blessing signature, not a member-key
-        // certificate signature, so it is verified as a blessing
-        // (against the backup key recorded at enrollment, as in
-        // `device_is_trusted`) rather than as a member certificate.
-        // The recorded key is the one that actually blessed the
-        // device: demanding it still be the member's currently
-        // registered backup key would refuse the device on every
-        // roster round after any backup rotation or clearing,
-        // even though the blessing itself still verifies. The
-        // blessing signature remains fully checked (member,
-        // device, label and issued_at are all digest-bound), so a
-        // tampered or forged certificate still fails here.
-        if let Some(backup_pubkey) = entry.backup_pubkey {
-            if cert.expires_at != 0 && now >= cert.expires_at {
-                return Err(invalid("roster backup-blessed device certificate expired"));
-            }
-            crate::identity::verify_backup_blessing(
-                &backup_pubkey,
-                &entry.member_pubkey,
-                &entry.device_pubkey,
-                &cert.label,
-                cert.issued_at,
-                &cert.signature,
-            )
-            .map_err(|e| invalid(&format!("roster backup blessing rejected: {e}")))?;
-        } else {
-            crate::identity::verify_device_certificate(&cert, now)
-                .map_err(|_| invalid("roster device cert rejected"))?;
-        }
+        device_vouched(entry, now)?;
         // A removed member's devices stay dropped: a stale
         // active device row never re-trusts them.
         let member_removed = self.member_is_removed(&entry.member_pubkey)?;

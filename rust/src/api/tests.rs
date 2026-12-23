@@ -1076,6 +1076,16 @@ fn empty_state() -> ApiState {
             max_payload_bytes: 1024 * 1024,
         },
     )
+    .with_node_signing_key(Some(test_box_key()))
+}
+
+/// The node key of a test box that was given no other.
+fn test_box_key() -> SigningKey {
+    SigningKey::from_bytes(&[0x5Bu8; 32])
+}
+
+fn test_box() -> [u8; 32] {
+    test_box_key().verifying_key().to_bytes()
 }
 
 // -- dev bench layer (dev-vite-bypass) -----------------------
@@ -1497,7 +1507,6 @@ fn test_found_hood_via_primary(
     recovery_pk: &[u8; 32],
     founded_at: u64,
     clan_name: &str,
-    founding_household_name: &str,
 ) {
     use ed25519_dalek::Signer as _;
     let mut req = bare_request("POST", "/setup/founder");
@@ -1532,14 +1541,11 @@ fn test_found_hood_via_primary(
     let accept = founder
         .member
         .sign(&crate::identity::neighborhood_accept_digest(
-            &founder.member_pk,
-            &founder.member_pk,
-            founded_at))
+            &founder.member_pk, clan_name, &founder.member_pk, &router.primary().node_key().unwrap().0, founded_at))
         .to_bytes();
     let body = json!({
         "neighborhood_name": clan_name,
         "household_id": household_id,
-        "founding_household_name": founding_household_name,
         "founded_at": founded_at,
         "signature": hex_encode(&sig),
         "admit_signature": hex_encode(&admit),
@@ -1871,30 +1877,35 @@ fn p5_member(state: &ApiState, name: &str, role: crate::family::tables::Househol
     m
 }
 
-/// Seed one active member family in a hood store (test
-/// scaffolding for the family-membership gate): household
-/// row plus its stored roster.
+/// Seed one active member family of a neighborhood, which has just said
+/// that `members` live there: with the role and devices `group_test_member`
+/// gave them.
 fn seed_hood_family(
     state: &ApiState,
     neighborhood_founder: &[u8; 32],
     household_founder: &[u8; 32],
     members: &[[u8; 32]],
 ) {
-    let now = now_epoch();
-    let store = state.store.lock().unwrap();
-    store.seed_active_member(household_founder, "Family", neighborhood_founder, now);
-    store
-        .neighborhood_family_roster_set(&crate::neighborhood::tables::NeighborhoodFamilyRoster {
-            household_founder_pubkey: *household_founder,
-            member_pubkeys: members.to_vec(),
-            updated_at: now,
-            signature: Vec::new(),
+    let mut store = state.store.lock().unwrap();
+    store.seed_active_member(household_founder, neighborhood_founder, now_epoch());
+    let kind = store.dataset_kind();
+    store.set_dataset_kind(crate::store::DatasetKind::Home);
+    let people = members
+        .iter()
+        .map(|key| crate::family::tables::FamilyPerson {
+            member_pubkey: *key,
+            name: "Member".to_string(),
+            role: store.member_role_get(key).unwrap(),
+            devices: store.device_list(key).unwrap(),
         })
-        .unwrap();
+        .collect();
+    store.set_dataset_kind(kind);
+    let name = "Family".to_string();
+    store.family_answered(household_founder, crate::family::tables::FamilyAnswer { name, people });
 }
 
 #[test]
-fn neighborhood_login_goes_by_the_roster_not_users() {
+fn neighborhood_login_goes_by_the_families_not_users() {
     let hood = empty_state().with_neighborhood(true);
     let neighbor = group_test_member(&hood, "Neighbor");
     let stranger = group_test_member(&hood, "Stranger");
@@ -2288,7 +2299,8 @@ fn guest_visit_lifecycle_shared_only_and_revoke() {
     let guest_ann = crate::intercom::build_house_announcement_envelope(&sc.guest.ks, "phone", "Guest announcement", now_epoch()).unwrap();
     assert_eq!(submit_content(hood, &sc.guest, &guest_ann).status, 403, "guests never post announcements");
 
-    // Guest creates an event and posts a photo; the host reads both.
+    // What a phone signs counts when a member family names the phone, and
+    // no family names this guest's.
     let event = crate::proto::CalendarEvent {
         event_id: vec![0xB7; 16],
         title: "Guest Block Party".to_string(), notes: String::new(), location: String::new(),
@@ -2297,32 +2309,9 @@ fn guest_visit_lifecycle_shared_only_and_revoke() {
         created_at: now_epoch(), updated_at: now_epoch(), deleted: false, signature: Vec::new(),
     };
     let ev_env = crate::events::build_event_envelope(&sc.guest.ks, "phone", &event).unwrap();
-    assert_eq!(submit_content(hood, &sc.guest, &ev_env).status, 202, "guest creates an event");
+    assert_ne!(submit_content(hood, &sc.guest, &ev_env).status, 202, "guest event");
     let resp = handle_request(hood, &signed_get(&sc.host_founder, "/events", ""));
-    assert!(String::from_utf8_lossy(&resp.body).contains("Guest Block Party"));
-    let rsvp_env = crate::rsvp::build_event_rsvp_envelope(&sc.host_parent.ks, "phone", [0xB7; 16], "yes", now_epoch()).unwrap();
-    assert_eq!(submit_content(hood, &sc.host_parent, &rsvp_env).status, 202);
-    let ciphertext = b"guest-photo-bytes";
-    let blob_id: [u8; 32] = {
-        use sha2::Digest as _;
-        sha2::Sha256::digest(ciphertext).into()
-    };
-    let blob_env = {
-        let rec = crate::proto::BlobAnnouncement {
-            blob_id: blob_id.to_vec(), size: ciphertext.len() as u64, kind: "photo".to_string(),
-            filename: "guest.jpg".to_string(), sender_member_pubkey: sc.guest.member_pk.to_vec(),
-            sender_device_pubkey: sc.guest.device_pk.to_vec(), created_at: now_epoch(), updated_at: now_epoch(),
-            deleted: false, group_id: Vec::new(), session_id: Vec::new(),
-            key_wraps: vec![crate::proto::BlobKeyWrap { recipient_member_pubkey: sc.guest.member_pk.to_vec(), recipient_device_pubkey: sc.guest.device_pk.to_vec(), ephemeral_pubkey: sc.guest.device_pk.to_vec(), key_nonce: vec![7u8; 24], wrapped_key: vec![6u8; 48] }],
-            signature: Vec::new(), actor_member_pubkey: Vec::new(), actor_device_pubkey: Vec::new(), library: false,
-        };
-        crate::blobs::build_blob_envelope(&sc.guest.ks, "phone", &rec).unwrap()
-    };
-    assert_eq!(submit_content(hood, &sc.guest, &blob_env).status, 202, "guest announces a photo blob");
-    let post = crate::photoposts::build_photo_post_envelope(&sc.guest.ks, "phone", blob_id, "guest photo", now_epoch()).unwrap();
-    assert_eq!(submit_content(hood, &sc.guest, &post).status, 202, "guest posts a photo");
-    let resp = handle_request(hood, &signed_get(&sc.host_founder, "/photo-posts", ""));
-    assert!(String::from_utf8_lossy(&resp.body).contains("guest photo"));
+    assert!(!String::from_utf8_lossy(&resp.body).contains("Guest Block Party"));
 
     // Member-only and house-only surfaces refuse the guest.
     for path in ["/chores", "/locations", "/household/devices", "/monitoring/conversations?member=00", "/family/monitoring", "/family/visibility"] {
@@ -2517,7 +2506,7 @@ fn neighborhood_family_flags_match_what_the_box_allows() {
                         let sig = signing.sign(&neighborhood_admit_digest(&key, &newcomer, at)).to_bytes();
                         (&listed["capabilities"]["can_approve_families"], json!({
                             "neighborhood_founder_pubkey": hex_encode(&key), "household_founder_pubkey": hex_encode(&newcomer),
-                            "household_name": "New", "admitted_at": at, "admit_signature": hex_encode(&sig),
+                            "admitted_at": at, "admit_signature": hex_encode(&sig),
                         }))
                     }
                     "remove" => {
@@ -2559,28 +2548,12 @@ fn neighborhood_family_flags_match_what_the_box_allows() {
 }
 
 /// The same for visits: each person, each thing that can be done.
-/// `home_parent` is a super user only on the host family's own home
-/// store, which is where home roles really live.
 #[test]
 fn visit_flags_match_what_the_box_allows() {
     let mut granted = Vec::new();
-    for who in ["host_founder", "host_parent", "host_member", "home_parent", "visitor_founder", "guest"] {
+    for who in ["host_founder", "host_parent", "host_member", "visitor_founder", "guest"] {
         for action in ["admit", "deny", "revoke", "leave"] {
-            let mut sc = guest_scenario();
-            let home_parent = group_test_member(&sc.hood, "HomeParent");
-            let home = empty_state();
-            {
-                let store = home.store.lock().unwrap();
-                store.user_register_with_role(&sc.host_founder.member_pk, "HostFounder", crate::family::tables::HouseholdMemberRole::Founder).unwrap();
-                store.user_register_with_role(&home_parent.member_pk, "HomeParent", crate::family::tables::HouseholdMemberRole::SuperUser).unwrap();
-            }
-            sc.hood = sc.hood.with_home_carry(Some(home.store.clone()), None);
-            sc.hood.store.lock().unwrap().neighborhood_family_roster_set(&crate::neighborhood::tables::NeighborhoodFamilyRoster {
-                household_founder_pubkey: sc.host_founder.member_pk,
-                member_pubkeys: vec![sc.host_founder.member_pk, sc.host_parent.member_pk, sc.host_member.member_pk, home_parent.member_pk],
-                updated_at: now_epoch() + 1,
-                signature: Vec::new(),
-            }).unwrap();
+            let sc = guest_scenario();
             let hood = &sc.hood;
             let (s, knock) = guest_knock(hood, &sc.guest, &sc.visitor_founder, &sc.visitor_founder.member_pk, &sc.host_founder.member_pk);
             assert_eq!(s, 200, "{knock}");
@@ -2597,7 +2570,6 @@ fn visit_flags_match_what_the_box_allows() {
                 "host_founder" => &sc.host_founder,
                 "host_parent" => &sc.host_parent,
                 "host_member" => &sc.host_member,
-                "home_parent" => &home_parent,
                 "visitor_founder" => &sc.visitor_founder,
                 _ => &sc.guest,
             };
@@ -2627,7 +2599,6 @@ fn visit_flags_match_what_the_box_allows() {
     assert_eq!(granted, [
         "host_founder admit", "host_founder deny", "host_founder revoke",
         "host_parent admit", "host_parent deny", "host_parent revoke",
-        "home_parent admit", "home_parent deny", "home_parent revoke",
         "visitor_founder leave", "guest leave",
     ]);
 }
@@ -2980,7 +2951,7 @@ fn only_the_neighborhood_founder_approves_a_new_family() {
     let hf = make_identity(71, 72, "phone", now);
     let third = make_identity(81, 82, "phone", now);
     let recovery_pk = SigningKey::from_bytes(&[99u8; 32]).verifying_key().to_bytes();
-    test_found_hood_via_primary(&router, &nf, &recovery_pk, now, "Pair Clan", "Founding Household");
+    test_found_hood_via_primary(&router, &nf, &recovery_pk, now, "Pair Clan");
     let admit = |approver: &TestIdentity| {
         let at = now_epoch();
         let sig = approver.member.sign(&crate::identity::neighborhood_admit_digest(&approver.member_pk, &hf.member_pk, at)).to_bytes();
@@ -2988,14 +2959,15 @@ fn only_the_neighborhood_founder_approves_a_new_family() {
         r.body = json!({
             "neighborhood_founder_pubkey": hex_encode(&approver.member_pk),
             "household_founder_pubkey": hex_encode(&hf.member_pk),
-            "household_name": "Household A", "admitted_at": at,
+            "admitted_at": at,
             "admit_signature": hex_encode(&sig), "remote": true,
         }).to_string().into_bytes();
         router.handle(&prefixed(r, "/d/hood")).status
     };
     let accept = |approver: &TestIdentity| {
         let at = now_epoch();
-        let sig = hf.member.sign(&crate::identity::neighborhood_accept_digest(&approver.member_pk, &hf.member_pk, at)).to_bytes();
+        let sig = hf.member.sign(&crate::identity::neighborhood_accept_digest(
+            &approver.member_pk, "Pair Clan", &hf.member_pk, &test_box(), at)).to_bytes();
         let mut r = bare_request("POST", "/neighborhood/accept");
         r.body = json!({
             "neighborhood_founder_pubkey": hex_encode(&approver.member_pk),
@@ -3107,7 +3079,7 @@ fn neighborhood_join_needs_both_signed_approvals() {
     let nf = make_identity(61, 62, "phone", now);
     let hf = make_identity(71, 72, "phone", now);
     let recovery_pk = SigningKey::from_bytes(&[99u8; 32]).verifying_key().to_bytes();
-    test_found_hood_via_primary(&router, &nf, &recovery_pk, now, "Join Clan", "Founding Household");
+    test_found_hood_via_primary(&router, &nf, &recovery_pk, now, "Join Clan");
 
     let admit_at = now;
     let admit_sig = nf.member.sign(&crate::identity::neighborhood_admit_digest(&nf.member_pk, &hf.member_pk, admit_at)).to_bytes();
@@ -3115,12 +3087,13 @@ fn neighborhood_join_needs_both_signed_approvals() {
     req.body = json!({
         "neighborhood_founder_pubkey": hex_encode(&nf.member_pk),
         "household_founder_pubkey": hex_encode(&hf.member_pk),
-        "household_name": "Household A", "admitted_at": admit_at,
+        "admitted_at": admit_at,
         "admit_signature": hex_encode(&admit_sig),
     }).to_string().into_bytes();
     // Accept before admit is refused.
     let accept_at = now + 1;
-    let accept_sig = hf.member.sign(&crate::identity::neighborhood_accept_digest(&nf.member_pk, &hf.member_pk, accept_at)).to_bytes();
+    let accept_sig = hf.member.sign(&crate::identity::neighborhood_accept_digest(
+            &nf.member_pk, "Join Clan", &hf.member_pk, &test_box(), accept_at)).to_bytes();
     let mut areq = bare_request("POST", "/neighborhood/accept");
     areq.body = json!({
         "neighborhood_founder_pubkey": hex_encode(&nf.member_pk),
@@ -3135,7 +3108,7 @@ fn neighborhood_join_needs_both_signed_approvals() {
     bad.body = json!({
         "neighborhood_founder_pubkey": hex_encode(&nf.member_pk),
         "household_founder_pubkey": hex_encode(&hf.member_pk),
-        "household_name": "Household A", "admitted_at": admit_at,
+        "admitted_at": admit_at,
         "admit_signature": hex_encode(&[0u8; 64]),
     }).to_string().into_bytes();
     let resp = router.handle(&prefixed(bad, "/d/hood"));
@@ -3208,10 +3181,11 @@ fn founding_flow_found_invite_inbox_decline_burn_remove_withdraw() {
     let found_body = |name: &str| {
         let sig = fa.member.sign(&crate::identity::clan_founding_digest(&fa.member_pk, &household_id, name, found_at)).to_bytes();
         let admit = fa.member.sign(&crate::identity::neighborhood_admit_digest(&fa.member_pk, &fa.member_pk, found_at)).to_bytes();
-        let accept = fa.member.sign(&crate::identity::neighborhood_accept_digest(&fa.member_pk, &fa.member_pk, found_at)).to_bytes();
+        let accept = fa.member.sign(&crate::identity::neighborhood_accept_digest(
+            &fa.member_pk, name, &fa.member_pk, &test_box(), found_at)).to_bytes();
         json!({
             "neighborhood_name": name, "household_id": household_id,
-            "founding_household_name": "Founding Household", "founded_at": found_at,
+            "founded_at": found_at,
             "signature": hex_encode(&sig), "admit_signature": hex_encode(&admit),
             "accept_signature": hex_encode(&accept),
         }).to_string().into_bytes()
@@ -3287,7 +3261,7 @@ fn founding_flow_found_invite_inbox_decline_burn_remove_withdraw() {
         req.body = json!({
             "neighborhood_founder_pubkey": household_id,
             "household_founder_pubkey": hex_encode(&hb.member_pk),
-            "household_name": "Household B", "admitted_at": at,
+            "admitted_at": at,
             "admit_signature": hex_encode(&sig),
         }).to_string().into_bytes();
         router.handle(&prefixed(req, "/d/hood"))
@@ -3431,7 +3405,8 @@ fn founding_flow_found_invite_inbox_decline_burn_remove_withdraw() {
     assert_eq!(v["in_inbox"], true);
     assert_eq!(v["transport"], "words");
     let accepted_at = now + 30;
-    let accept_sig = hb.member.sign(&crate::identity::neighborhood_accept_digest(&fa.member_pk, &hb.member_pk, accepted_at)).to_bytes();
+    let accept_sig = hb.member.sign(&crate::identity::neighborhood_accept_digest(
+            &fa.member_pk, "Maple Clan", &hb.member_pk, &test_box(), accepted_at)).to_bytes();
     let accept_body = json!({
         "invite_id": invite3, "accepted_at": accepted_at,
         "accept_signature": hex_encode(&accept_sig),
@@ -3471,7 +3446,8 @@ fn founding_flow_found_invite_inbox_decline_burn_remove_withdraw() {
     let resp = admit_hb(&router, now + 50);
     assert_eq!(resp.status, 200);
     let accept2_at = now + 51;
-    let accept2_sig = hb.member.sign(&crate::identity::neighborhood_accept_digest(&fa.member_pk, &hb.member_pk, accept2_at)).to_bytes();
+    let accept2_sig = hb.member.sign(&crate::identity::neighborhood_accept_digest(
+            &fa.member_pk, "Maple Clan", &hb.member_pk, &test_box(), accept2_at)).to_bytes();
     let mut req = bare_request("POST", "/neighborhood/accept");
     req.body = json!({
         "neighborhood_founder_pubkey": household_id,
@@ -3517,7 +3493,7 @@ fn nameless_phone_invite_resolves_to_own_household_and_accepts() {
     let unnamed = make_identity(91, 92, "phone", now);
     let recovery_pk = SigningKey::from_bytes(&[99u8; 32]).verifying_key().to_bytes();
     let router = test_router_with_hood_home_carry();
-    test_found_hood_via_primary(&router, &fa, &recovery_pk, now, "Maple Clan", "Founding Household");
+    test_found_hood_via_primary(&router, &fa, &recovery_pk, now, "Maple Clan");
     let household_id = hex_encode(&fa.member_pk);
 
     // Box B: founder hb, own household record named "Household B".
@@ -3573,7 +3549,7 @@ fn nameless_phone_invite_resolves_to_own_household_and_accepts() {
     };
     let accept = |state: &ApiState, who: &TestIdentity, invite_id: &str, at: u64| {
         let sig = who.member.sign(&crate::identity::neighborhood_accept_digest(
-            &fa.member_pk, &who.member_pk, at)).to_bytes();
+            &fa.member_pk, "Maple Clan", &who.member_pk, &test_box(), at)).to_bytes();
         let body = json!({
             "invite_id": invite_id, "accepted_at": at,
             "accept_signature": hex_encode(&sig),
@@ -3619,12 +3595,12 @@ fn nameless_phone_invite_resolves_to_own_household_and_accepts() {
     req.body = json!({
         "neighborhood_founder_pubkey": household_id,
         "household_founder_pubkey": hex_encode(&hb.member_pk),
-        "household_name": "Household B", "admitted_at": now,
+        "admitted_at": now,
         "admit_signature": hex_encode(&admit_sig),
     }).to_string().into_bytes();
     assert_eq!(router.handle(&prefixed(req, "/d/hood")).status, 200);
     let accept_sig = hb.member.sign(&crate::identity::neighborhood_accept_digest(
-        &fa.member_pk, &hb.member_pk, now + 30)).to_bytes();
+            &fa.member_pk, "Maple Clan", &hb.member_pk, &test_box(), now + 30)).to_bytes();
     let mut req = bare_request("POST", "/neighborhood/accept");
     req.body = json!({
         "neighborhood_founder_pubkey": household_id,
@@ -3762,17 +3738,19 @@ fn phone_invite_end_to_end(accept_first: bool) {
     // node identity and TLS pin.
     let founding_primary = empty_state()
         .with_tls_cert_sha256(Some(pin_a.clone()))
-        .with_node_identity("127.0.0.1".to_string(), port_a, 9001, Some(node_a_pk));
+        .with_node_identity("127.0.0.1".to_string(), port_a, 9001, Some(node_a_pk))
+        .with_node_signing_key(Some(node_a.clone()));
     let founding_primary_store = founding_primary.store.clone();
     let founding_hood = empty_state()
         .with_neighborhood(true)
         .with_home_carry(Some(founding_primary.store.clone()), None)
         .with_tls_cert_sha256(Some(pin_a.clone()))
-        .with_node_identity("127.0.0.1".to_string(), port_a, 9001, Some(node_a_pk));
+        .with_node_identity("127.0.0.1".to_string(), port_a, 9001, Some(node_a_pk))
+        .with_node_signing_key(Some(node_a.clone()));
     let founding_hood_store = founding_hood.store.clone();
     let router_a = DatasetRouter::new(founding_primary)
         .with_dataset("hood", founding_hood);
-    test_found_hood_via_primary(&router_a, &fa, &recovery_pk, now, "Maple Clan", "Founding Household");
+    test_found_hood_via_primary(&router_a, &fa, &recovery_pk, now, "Maple Clan");
     let household_id = hex_encode(&fa.member_pk);
 
     // Invited box: the PRIMARY dataset is not the invited home
@@ -3783,11 +3761,13 @@ fn phone_invite_end_to_end(accept_first: bool) {
     // `frontdoor_home_state` delivery resolution.
     let invited_primary = empty_state()
         .with_tls_cert_sha256(Some(pin_b.clone()))
-        .with_node_identity("127.0.0.1".to_string(), port_b, 9002, Some(node_b_pk));
+        .with_node_identity("127.0.0.1".to_string(), port_b, 9002, Some(node_b_pk))
+        .with_node_signing_key(Some(node_b.clone()));
     let invited_primary_store = invited_primary.store.clone();
     let invited_home = empty_state()
         .with_tls_cert_sha256(Some(pin_b.clone()))
-        .with_node_identity("127.0.0.1".to_string(), port_b, 9002, Some(node_b_pk));
+        .with_node_identity("127.0.0.1".to_string(), port_b, 9002, Some(node_b_pk))
+        .with_node_signing_key(Some(node_b.clone()));
     seed_founder(&invited_home, &hb, &recovery_pk, now);
     {
         let store = invited_home.store.lock().unwrap();
@@ -3893,7 +3873,7 @@ fn phone_invite_end_to_end(accept_first: bool) {
     {
         let probe_at = now_epoch();
         let probe_sig = hb.member.sign(&crate::identity::neighborhood_accept_digest(
-            &fa.member_pk, &learned_pubkey, probe_at)).to_bytes();
+            &fa.member_pk, "Maple Clan", &learned_pubkey, &node_a_pk, probe_at)).to_bytes();
         let mut req = bare_request("POST", "/neighborhood/accept");
         req.body = json!({
             "neighborhood_founder_pubkey": household_id,
@@ -3917,7 +3897,7 @@ fn phone_invite_end_to_end(accept_first: bool) {
         req.body = json!({
             "neighborhood_founder_pubkey": household_id,
             "household_founder_pubkey": learned_pubkey_hex,
-            "household_name": learned_name, "admitted_at": admitted_at,
+            "admitted_at": admitted_at,
             "admit_signature": hex_encode(&admit_sig),
         }).to_string().into_bytes();
         let resp = router_a.handle(&prefixed(req, "/d/hood"));
@@ -3926,7 +3906,14 @@ fn phone_invite_end_to_end(accept_first: bool) {
             let store = founding_hood_store.lock().unwrap();
             let row = store.neighborhood_member_get(&learned_pubkey).unwrap().unwrap();
             assert_eq!(row.status, if accept_first { "active" } else { "pending" });
-            assert_eq!(row.household_name, learned_name);
+        }
+        if !accept_first {
+            let list = router_a.handle(&prefixed(
+                signed_request(&fa.member, &fa.member_pk, "GET", "/neighborhood/members", "", now_epoch()), "/d/hood"));
+            let list: serde_json::Value = serde_json::from_slice(&list.body).unwrap();
+            let row = list["members"].as_array().unwrap().iter()
+                .find(|m| m["household_founder_pubkey"] == json!(learned_pubkey_hex)).unwrap();
+            assert_eq!(row["household_name"], json!(learned_name), "until they join, the invite says who they are");
         }
     };
     if !accept_first {
@@ -3942,7 +3929,7 @@ fn phone_invite_end_to_end(accept_first: bool) {
     crate::keystore::keystore_load_raw_ed25519_keypair(&node_b_secret).unwrap();
     let accepted_at = now_epoch();
     let accept_sig = hb.member.sign(&crate::identity::neighborhood_accept_digest(
-        &fa.member_pk, &learned_pubkey, accepted_at)).to_bytes();
+            &fa.member_pk, "Maple Clan", &learned_pubkey, &node_b_pk, accepted_at)).to_bytes();
     let accept_body = json!({
         "invite_id": invite_id, "accepted_at": accepted_at,
         "accept_signature": hex_encode(&accept_sig),
@@ -3968,6 +3955,8 @@ fn phone_invite_end_to_end(accept_first: bool) {
         // no list and has no access.
         assert_eq!(v["synced"], false);
         assert_eq!(invite_status(&router_b, "/d/parents", &hb, "incoming"), "awaiting_founder");
+        assert_eq!(family_neighborhoods(&router_b, "/d/parents", &hb), [("Maple Clan".to_string(), "waiting".to_string())]);
+        assert!(invited_primary_store.lock().unwrap().family_neighborhoods_list().unwrap().is_empty());
         assert_eq!(invite_status(&router_a, "", &fa, "outgoing"), "awaiting_founder");
         {
             let store = founding_hood_store.lock().unwrap();
@@ -4120,7 +4109,7 @@ fn frontdoor_delivery_routes_to_sub_dataset_family_inbox() {
     // URL-less founding-box refusal (502), as on a primary box.
     let accepted_at = now + 30;
     let accept_sig = sub_founder.member.sign(&crate::identity::neighborhood_accept_digest(
-        &issuer.member_pk, &sub_founder.member_pk, accepted_at)).to_bytes();
+            &issuer.member_pk, "Maple Clan", &sub_founder.member_pk, &test_box(), accepted_at)).to_bytes();
     let accept_body = json!({
         "invite_id": invite_sub, "accepted_at": accepted_at,
         "accept_signature": hex_encode(&accept_sig),
@@ -4232,9 +4221,6 @@ fn purge_replicate(src: &Arc<Mutex<Store>>, dst: &Arc<Mutex<Store>>, _fa: &TestI
     for m in src.neighborhood_members_list().unwrap() {
         dst.neighborhood_member_merge(&m).unwrap();
     }
-    for r in src.neighborhood_family_rosters_list().unwrap() {
-        let _ = dst.neighborhood_family_roster_set(&r);
-    }
 }
 
 fn purge_found_and_join(now: u64) -> (DatasetRouter, DatasetRouter, TestIdentity, TestIdentity, TestIdentity, TestIdentity, Arc<Mutex<Store>>, Arc<Mutex<Store>>) {
@@ -4245,15 +4231,18 @@ fn purge_found_and_join(now: u64) -> (DatasetRouter, DatasetRouter, TestIdentity
     let admit_at = now + 10;
     let admit_sig = fa.member.sign(&crate::identity::neighborhood_admit_digest(&fa.member_pk, &hb.member_pk, admit_at)).to_bytes();
     let mut req = bare_request("POST", "/neighborhood/admit");
-    req.body = json!({"neighborhood_founder_pubkey": hex_encode(&fa.member_pk), "household_founder_pubkey": hex_encode(&hb.member_pk), "household_name": "Household B", "admitted_at": admit_at, "admit_signature": hex_encode(&admit_sig)}).to_string().into_bytes();
+    req.body = json!({"neighborhood_founder_pubkey": hex_encode(&fa.member_pk), "household_founder_pubkey": hex_encode(&hb.member_pk), "admitted_at": admit_at, "admit_signature": hex_encode(&admit_sig)}).to_string().into_bytes();
     assert_eq!(router_a.handle(&prefixed(req, "/d/hood")).status, 200);
     let accept_at = now + 11;
-    let accept_sig = hb.member.sign(&crate::identity::neighborhood_accept_digest(&fa.member_pk, &hb.member_pk, accept_at)).to_bytes();
+    let accept_sig = hb.member.sign(&crate::identity::neighborhood_accept_digest(
+            &fa.member_pk, "Maple Clan", &hb.member_pk, &test_box(), accept_at)).to_bytes();
     let mut req = bare_request("POST", "/neighborhood/accept");
-    req.body = json!({"neighborhood_founder_pubkey": hex_encode(&fa.member_pk), "household_founder_pubkey": hex_encode(&hb.member_pk), "household_name": "Household B", "accepted_at": accept_at, "accept_signature": hex_encode(&accept_sig), "family_roster": multi_hood_signed_roster(&hb, &[hb.member_pk, mb.member_pk], accept_at)}).to_string().into_bytes();
+    req.body = json!({"neighborhood_founder_pubkey": hex_encode(&fa.member_pk), "household_founder_pubkey": hex_encode(&hb.member_pk), "household_name": "Household B", "accepted_at": accept_at, "accept_signature": hex_encode(&accept_sig)}).to_string().into_bytes();
     let resp = router_a.handle(&prefixed(req, "/d/hood"));
     assert_eq!(resp.status, 200, "accept: {}", String::from_utf8_lossy(&resp.body));
     purge_replicate(&hood_a, &hood_b, &fa, now);
+    hood_a.lock().unwrap().family_says(&hb.member_pk, &[mb.member_pk], &[]);
+    hood_b.lock().unwrap().family_says(&fa.member_pk, &[ma.member_pk], &[]);
     (router_a, router_b, fa, ma, hb, mb, hood_a, hood_b)
 }
 
@@ -4298,7 +4287,7 @@ fn hood_purge_removed_family_box_stops_serving_other_unaffected() {
 fn hood_remove_duplicate_is_verified_and_gated() {
     use ed25519_dalek::Signer as _;
     let now = now_epoch();
-    let (router_a, _router_b, fa, _ma, hb, mb, hood_a, _hood_b) = purge_found_and_join(now);
+    let (router_a, _router_b, fa, _ma, hb, _mb, _hood_a, _hood_b) = purge_found_and_join(now);
     let remove_at = now + 60;
     let sig = fa.member.sign(&crate::identity::neighborhood_remove_digest(&fa.member_pk, &hb.member_pk, remove_at)).to_bytes();
     let remove_body = |signature: &[u8]| {
@@ -4308,40 +4297,17 @@ fn hood_remove_duplicate_is_verified_and_gated() {
     req.body = remove_body(&sig).into_bytes();
     let resp = router_a.handle(&prefixed(req, "/d/hood"));
     assert_eq!(resp.status, 200, "remove: {}", String::from_utf8_lossy(&resp.body));
-    // Leftover roster copy (e.g. from a partial/pre-upgrade
-    // tombstone) that the first removal did not clean.
-    {
-        let store = hood_a.lock().unwrap();
-        store
-            .neighborhood_family_roster_set(&crate::neighborhood::tables::NeighborhoodFamilyRoster {
-                household_founder_pubkey: hb.member_pk,
-                member_pubkeys: vec![hb.member_pk, mb.member_pk],
-                updated_at: now + 61,
-                signature: Vec::new(),
-            })
-            .unwrap();
-    }
-    // A forged duplicate is refused at signature verification
-    // (401), before the gate: no cleanup on unverified calls.
+    // A forged duplicate is refused at signature verification.
     let mut req = bare_request("POST", "/neighborhood/remove");
     req.body = remove_body(&[0u8; 64]).into_bytes();
     let resp = router_a.handle(&prefixed(req, "/d/hood"));
     assert_eq!(resp.status, 401, "forged duplicate remove: {}", String::from_utf8_lossy(&resp.body));
-    {
-        let store = hood_a.lock().unwrap();
-        assert!(store.neighborhood_family_roster_get(&hb.member_pk).unwrap().is_some());
-    }
-    // A verified duplicate routes through the gate and
-    // completes the leftover cleanup, returning 200.
+    // A verified duplicate is answered as the first was.
     let mut req = bare_request("POST", "/neighborhood/remove");
     req.body = remove_body(&sig).into_bytes();
     let resp = router_a.handle(&prefixed(req, "/d/hood"));
     assert_eq!(resp.status, 200, "duplicate remove: {}", String::from_utf8_lossy(&resp.body));
     assert_eq!(serde_json::from_slice::<serde_json::Value>(&resp.body).unwrap()["status"], "removed");
-    {
-        let store = hood_a.lock().unwrap();
-        assert!(store.neighborhood_family_roster_get(&hb.member_pk).unwrap().is_none());
-    }
 }
 
 #[test]
@@ -4409,14 +4375,15 @@ fn hood_withdraw_on_own_box_keeps_flagged_copy_then_rejoin_clears_it() {
     let admit_at = now + 70;
     let admit_sig = fa.member.sign(&crate::identity::neighborhood_admit_digest(&fa.member_pk, &hb.member_pk, admit_at)).to_bytes();
     let mut req = bare_request("POST", "/neighborhood/admit");
-    req.body = json!({"neighborhood_founder_pubkey": hex_encode(&fa.member_pk), "household_founder_pubkey": hex_encode(&hb.member_pk), "household_name": "Household B", "admitted_at": admit_at, "admit_signature": hex_encode(&admit_sig)}).to_string().into_bytes();
+    req.body = json!({"neighborhood_founder_pubkey": hex_encode(&fa.member_pk), "household_founder_pubkey": hex_encode(&hb.member_pk), "admitted_at": admit_at, "admit_signature": hex_encode(&admit_sig)}).to_string().into_bytes();
     let resp = router_b.handle(&prefixed(req, "/d/hood"));
     assert_eq!(resp.status, 200, "rejoin admit: {}", String::from_utf8_lossy(&resp.body));
     assert_eq!(serde_json::from_slice::<serde_json::Value>(&resp.body).unwrap()["status"], "pending");
     let accept_at = now + 71;
-    let accept_sig = hb.member.sign(&crate::identity::neighborhood_accept_digest(&fa.member_pk, &hb.member_pk, accept_at)).to_bytes();
+    let accept_sig = hb.member.sign(&crate::identity::neighborhood_accept_digest(
+            &fa.member_pk, "Maple Clan", &hb.member_pk, &test_box(), accept_at)).to_bytes();
     let mut req = bare_request("POST", "/neighborhood/accept");
-    req.body = json!({"neighborhood_founder_pubkey": hex_encode(&fa.member_pk), "household_founder_pubkey": hex_encode(&hb.member_pk), "household_name": "Household B", "accepted_at": accept_at, "accept_signature": hex_encode(&accept_sig), "family_roster": multi_hood_signed_roster(&hb, &[hb.member_pk, mb.member_pk], accept_at)}).to_string().into_bytes();
+    req.body = json!({"neighborhood_founder_pubkey": hex_encode(&fa.member_pk), "household_founder_pubkey": hex_encode(&hb.member_pk), "household_name": "Household B", "accepted_at": accept_at, "accept_signature": hex_encode(&accept_sig)}).to_string().into_bytes();
     let resp = router_b.handle(&prefixed(req, "/d/hood"));
     assert_eq!(resp.status, 200, "rejoin accept: {}", String::from_utf8_lossy(&resp.body));
     assert_eq!(serde_json::from_slice::<serde_json::Value>(&resp.body).unwrap()["status"], "active");
@@ -4593,7 +4560,7 @@ fn hood_purge_retire_moves_files_aside_recoverably() {
 }
 
 #[test]
-fn founding_records_roster_and_devices_without_hood_users() {
+fn the_founding_family_is_known_with_its_devices_and_no_hood_users() {
     use ed25519_dalek::Signer as _;
     let now = now_epoch();
     let fa = make_identity(31, 32, "phone", now);
@@ -4634,13 +4601,11 @@ fn founding_records_roster_and_devices_without_hood_users() {
     let accept = fa
         .member
         .sign(&crate::identity::neighborhood_accept_digest(
-            &fa.member_pk,
-            &fa.member_pk,
-            now))
+            &fa.member_pk, "Maple Clan", &fa.member_pk, &test_box(), now))
         .to_bytes();
     let body = json!({
         "neighborhood_name": "Maple Clan", "household_id": hid,
-        "founding_household_name": "Founding Household", "founded_at": now,
+        "founded_at": now,
         "signature": hex_encode(&sig), "admit_signature": hex_encode(&admit),
         "accept_signature": hex_encode(&accept),
     })
@@ -4652,6 +4617,7 @@ fn founding_records_roster_and_devices_without_hood_users() {
     ));
     assert_eq!(resp.status, 200, "found: {}", String::from_utf8_lossy(&resp.body));
 
+    router.dataset_state("hood").unwrap().ask_families();
     let hood_store = hood_store_handle.lock().unwrap();
     assert_eq!(hood_store.user_count().unwrap(), 0, "hood store has no users table enrollment");
     assert!(!hood_store.user_exists(&fa.member_pk).unwrap());
@@ -4669,7 +4635,7 @@ fn founding_records_roster_and_devices_without_hood_users() {
             .unwrap()
     );
 
-    // Roster membership plus replicated devices satisfy check_actor.
+    // What the family says satisfies check_actor.
     let event = crate::proto::CalendarEvent {
         event_id: vec![0xE1; 16],
         title: "Founding BBQ".to_string(), notes: String::new(), location: String::new(),
@@ -4710,25 +4676,9 @@ fn founding_bootstrap_family_membership_on_empty_hood() {
             )
             .unwrap();
     };
-    let signed_roster = |founder: &TestIdentity, members: &[[u8; 32]], at: u64| {
-        let sig = founder
-            .member
-            .sign(&crate::identity::neighborhood_roster_digest(
-                &founder.member_pk,
-                members,
-                at,
-            ))
-            .to_bytes();
-        json!({
-            "member_pubkeys": members.iter().map(|k| hex_encode(k)).collect::<Vec<_>>(),
-            "updated_at": at,
-            "signature": hex_encode(&sig),
-        })
-    };
     // Fresh stores the way run() builds the router: family A
     // lives in the primary dataset, B and C in their own home
-    // datasets; the hood store starts empty, home-carry wired
-    // like main's extras. Nobody is registered in the hood.
+    // datasets; the hood store starts empty. Nobody is registered in the hood.
     let primary = empty_state();
     seed_founder(&primary, &fa, &recovery_pk, now);
     register_member(&primary, &ma);
@@ -4739,9 +4689,7 @@ fn founding_bootstrap_family_membership_on_empty_hood() {
     seed_founder(&homec, &fc, &recovery_pk, now);
     register_member(&homec, &mc);
     let homeb_store_handle = homeb.store.clone();
-    let hood = empty_state()
-        .with_neighborhood(true)
-        .with_home_carry(Some(primary.store.clone()), None);
+    let hood = empty_state().with_neighborhood(true);
     let hood_store_handle = hood.store.clone();
     {
         let hood_store = hood.store.lock().unwrap();
@@ -4758,7 +4706,7 @@ fn founding_bootstrap_family_membership_on_empty_hood() {
             "/d/hood",
         ))
     };
-    let found_body = |signer: &TestIdentity, name: &str, household_name: &str, at: u64| {
+    let found_body = |signer: &TestIdentity, name: &str, at: u64| {
         let hid = hex_encode(&signer.member_pk);
         let sig = signer
             .member
@@ -4779,13 +4727,11 @@ fn founding_bootstrap_family_membership_on_empty_hood() {
         let accept = signer
             .member
             .sign(&crate::identity::neighborhood_accept_digest(
-                &signer.member_pk,
-                &signer.member_pk,
-                at))
+            &signer.member_pk, name, &signer.member_pk, &test_box(), at))
             .to_bytes();
         json!({
             "neighborhood_name": name, "household_id": hid,
-            "founding_household_name": household_name, "founded_at": at,
+            "founded_at": at,
             "signature": hex_encode(&sig), "admit_signature": hex_encode(&admit),
             "accept_signature": hex_encode(&accept),
         })
@@ -4795,7 +4741,7 @@ fn founding_bootstrap_family_membership_on_empty_hood() {
     // Bad founder proof: valid TWREQUEST, garbage founding
     // signature -> 401 (bootstrap keeps handler proofs).
     let mut bad: serde_json::Value =
-        serde_json::from_slice(&found_body(&fa, "Maple Clan", "Founding Household", now))
+        serde_json::from_slice(&found_body(&fa, "Maple Clan", now))
             .unwrap();
     bad["signature"] = json!(hex_encode(&[0u8; 64]));
     let resp = router.handle(&prefixed(
@@ -4821,7 +4767,7 @@ fn founding_bootstrap_family_membership_on_empty_hood() {
             "/neighborhood/found",
             "",
             now_epoch(),
-            &found_body(&stranger, "Maple Clan", "Stranger Household", now),
+            &found_body(&stranger, "Maple Clan", now),
         ),
         "/d/hood",
     ));
@@ -4835,7 +4781,7 @@ fn founding_bootstrap_family_membership_on_empty_hood() {
             "/neighborhood/found",
             "",
             now_epoch(),
-            &found_body(&fa, "Maple Clan", "Founding Household", now),
+            &found_body(&fa, "Maple Clan", now),
         ),
         "/d/hood",
     );
@@ -4853,12 +4799,6 @@ fn founding_bootstrap_family_membership_on_empty_hood() {
         assert_eq!(hood_store.user_count().unwrap(), 0);
         assert!(hood_store.hood_family_member_authorized(&fa.member_pk).unwrap());
         assert!(hood_store.hood_family_member_authorized(&ma.member_pk).unwrap());
-        let roster = hood_store
-            .neighborhood_family_roster_get(&fa.member_pk)
-            .unwrap()
-            .expect("founding family roster recorded");
-        assert!(roster.member_pubkeys.contains(&fa.member_pk));
-        assert!(roster.member_pubkeys.contains(&ma.member_pk));
     }
     // The founding founder AND an ordinary member of the
     // founding family can call hood routes after founding.
@@ -4901,7 +4841,7 @@ fn founding_bootstrap_family_membership_on_empty_hood() {
     req.body = json!({
         "neighborhood_founder_pubkey": hex_encode(&fa.member_pk),
         "household_founder_pubkey": hex_encode(&hb.member_pk),
-        "household_name": "Household B", "admitted_at": admit_at,
+        "admitted_at": admit_at,
         "admit_signature": hex_encode(&admit_sig),
     })
     .to_string()
@@ -4913,24 +4853,13 @@ fn founding_bootstrap_family_membership_on_empty_hood() {
     let accept_sig = hb
         .member
         .sign(&crate::identity::neighborhood_accept_digest(
-            &fa.member_pk,
-            &hb.member_pk,
-            accept_at))
+            &fa.member_pk, "Maple Clan", &hb.member_pk, &test_box(), accept_at))
         .to_bytes();
-    // Family B's roster, read from its own primary dataset
-    // and signed by its founder, travels with the accept.
-    let members_b = {
-        let store = homeb_store_handle.lock().unwrap();
-        primary_family_member_pubkeys(&store)
-    };
-    assert!(members_b.contains(&hb.member_pk));
-    assert!(members_b.contains(&mb.member_pk));
     let accept_body = json!({
         "neighborhood_founder_pubkey": hex_encode(&fa.member_pk),
         "household_founder_pubkey": hex_encode(&hb.member_pk),
         "household_name": "Household B", "accepted_at": accept_at,
         "accept_signature": hex_encode(&accept_sig),
-        "family_roster": signed_roster(&hb, &members_b, accept_at),
     })
     .to_string()
     .into_bytes();
@@ -4993,61 +4922,49 @@ fn founding_bootstrap_family_membership_on_empty_hood() {
         assert_eq!(hood_store.user_count().unwrap(), 0);
         assert!(hood_store.hood_family_member_authorized(&hb.member_pk).unwrap());
         assert!(hood_store.hood_family_member_authorized(&mb.member_pk).unwrap());
-        let roster = hood_store
-            .neighborhood_family_roster_get(&hb.member_pk)
-            .unwrap()
-            .expect("family B roster recorded");
-        assert!(roster.member_pubkeys.contains(&mb.member_pk));
-        assert_eq!(roster.signature.len(), 64);
-        assert!(crate::identity::verify_neighborhood_roster(
-            &hb.member_pk,
-            &roster.member_pubkeys,
-            roster.updated_at,
-            &roster.signature,
-        )
-        .is_ok());
+        assert!(!hood_store.device_is_trusted(&mb.member_pk, &mb.device_pk, now).unwrap());
     }
 
-    // Roster updates: family B's founder pushes a refreshed
-    // signed roster. A stale push is refused; a non-member
-    // family's founder is refused.
-    let push_roster = |founder: &TestIdentity, members: &[[u8; 32]], at: u64| {
-        let mut req = bare_request("POST", "/neighborhood/roster");
-        req.body = json!({
-            "household_founder_pubkey": hex_encode(&founder.member_pk),
-            "family_roster": signed_roster(founder, members, at),
-        })
-        .to_string()
-        .into_bytes();
-        router.handle(&prefixed(req, "/d/hood"))
-    };
-    let resp = push_roster(&fc, &[fc.member_pk, mc.member_pk], accept_at + 10);
-    assert_eq!(resp.status, 403, "non-member roster push: {}", String::from_utf8_lossy(&resp.body));
-    // mb2 joins family B: after the push, mb2 can call hood
-    // routes, and a stale re-push cannot roll the roster back.
-    let resp = push_roster(&hb, &[hb.member_pk, mb.member_pk, mb2.member_pk], accept_at + 10);
-    assert_eq!(resp.status, 200, "roster push: {}", String::from_utf8_lossy(&resp.body));
-    let resp = hood_clan(&router, &mb2);
-    assert_eq!(resp.status, 200, "new roster member clan: {}", String::from_utf8_lossy(&resp.body));
-    let resp = push_roster(&hb, &[hb.member_pk, mb.member_pk], accept_at + 5);
-    assert_eq!(resp.status, 409, "stale roster push: {}", String::from_utf8_lossy(&resp.body));
-    let resp = hood_clan(&router, &mb2);
-    assert_eq!(resp.status, 200, "stale push kept roster: {}", String::from_utf8_lossy(&resp.body));
-    // mb leaves family B: a newer roster without mb revokes
-    // mb's hood access while mb2 keeps it.
-    let resp = push_roster(&hb, &[hb.member_pk, mb2.member_pk], accept_at + 20);
-    assert_eq!(resp.status, 200, "roster shrink push: {}", String::from_utf8_lossy(&resp.body));
-    let resp = hood_clan(&router, &mb);
-    assert_eq!(resp.status, 401, "removed roster member: {}", String::from_utf8_lossy(&resp.body));
-    let resp = hood_clan(&router, &mb2);
-    assert_eq!(resp.status, 200, "remaining roster member: {}", String::from_utf8_lossy(&resp.body));
+    // Family B changes at home. Nobody tells the neighborhood, and it
+    // is right the next time it is asked.
+    let home = |f: &dyn Fn(&Store)| f(&homeb_store_handle.lock().unwrap());
+    let status = |id: &TestIdentity| hood_clan(&router, id).status;
+    assert_eq!(status(&mb2), 401);
+    home(&|store| {
+        store.user_register_with_role(&mb2.member_pk, "New", crate::family::tables::HouseholdMemberRole::User).unwrap();
+        store.device_add(&mb2.cert, now).unwrap();
+    });
+    assert_eq!(status(&mb2), 200, "moved in");
+    let hood = hood_store_handle.lock().unwrap();
+    assert!(hood.device_is_trusted(&mb2.member_pk, &mb2.device_pk, now).unwrap());
+    assert!(!hood.membership().is_parent_class(&mb2.member_pk).unwrap());
+    drop(hood);
+    home(&|store| {
+        store.member_role_set(&mb2.member_pk, crate::family::tables::HouseholdMemberRole::SuperUser, None, now).unwrap();
+        store.device_revoke(&mb2.member_pk, &mb2.device_pk, now).unwrap();
+    });
+    assert_eq!(status(&mb2), 200);
+    let hood = hood_store_handle.lock().unwrap();
+    assert!(!hood.device_is_trusted(&mb2.member_pk, &mb2.device_pk, now).unwrap(), "a lost phone");
+    assert!(hood.membership().is_parent_class(&mb2.member_pk).unwrap(), "made a parent");
+    drop(hood);
+    home(&|store| {
+        store.member_remove(&mb.member_pk, &hb.member_pk, now).unwrap();
+    });
+    assert_eq!(status(&mb), 401, "moved out");
+    assert_eq!(status(&mb2), 200);
+    // The neighborhood wrote none of it down.
+    let hood = hood_store_handle.lock().unwrap();
+    for table in ["users", "devices"] {
+        let kept: i64 = hood.connection().query_row(&format!("SELECT count(*) FROM {table}"), [], |r| r.get(0)).unwrap();
+        assert_eq!(kept, 0, "{table}");
+    }
 }
 
 #[test]
-fn hood_roster_only_member_surfaces() {
-    use ed25519_dalek::Signer as _;
+fn neighbors_known_only_to_their_families_use_every_surface() {
     // Identities that are never registered in the hood store:
-    // no hood users, no hood devices, only roster entries.
+    // no hood users, no hood devices, only their families.
     let roster_only = || {
         let mut ks = MemberKeystore::new();
         ks.generate_member_key().unwrap();
@@ -5064,47 +4981,23 @@ fn hood_roster_only_member_surfaces() {
     let stranger = roster_only();
     let hood = empty_state().with_neighborhood(true);
     let now = now_epoch();
-    let signed_roster = |founder: &GroupTestMember, members: &[[u8; 32]]| {
-        let sig = founder
-            .signing
-            .sign(&crate::identity::neighborhood_roster_digest(
-                &founder.member_pk,
-                members,
-                now,
-            ))
-            .to_bytes();
-        crate::neighborhood::tables::NeighborhoodFamilyRoster {
-            household_founder_pubkey: founder.member_pk,
-            member_pubkeys: members.to_vec(),
-            updated_at: now,
-            signature: sig.to_vec(),
-        }
-    };
+    let cert = |m: &GroupTestMember| crate::identity::issue_device_certificate(&m.ks, "phone", now, 0).unwrap();
     {
         let store = hood.store.lock().unwrap();
         let cfg = crate::neighborhood::tables::ClanConfig {
             neighborhood_name: "Maple".to_string(),
             neighborhood_founder_pubkey: fa.member_pk,
             household_id: hex_encode(&fa.member_pk),
-            founding_household_name: "Founding".to_string(),
             founded_at: now,
             signature: vec![7u8; 64],
         };
         store.clan_config_set(&cfg).unwrap();
-        store.seed_active_member(&fa.member_pk, "Founding", &fa.member_pk, now);
-        store.neighborhood_family_roster_set(&signed_roster(&fa, &[fa.member_pk, ma.member_pk])).unwrap();
-        store.seed_active_member(&hb.member_pk, "Household B", &fa.member_pk, now);
-        store.neighborhood_family_roster_set(&signed_roster(&hb, &[hb.member_pk, mb.member_pk])).unwrap();
+        store.seed_active_member(&fa.member_pk, &fa.member_pk, now);
+        store.family_says(&fa.member_pk, &[ma.member_pk], &[&cert(&fa), &cert(&ma)]);
+        store.seed_active_member(&hb.member_pk, &fa.member_pk, now);
+        store.family_says(&hb.member_pk, &[mb.member_pk], &[&cert(&hb), &cert(&mb)]);
         assert_eq!(store.user_count().unwrap(), 0);
         assert!(!store.user_exists(&mb.member_pk).unwrap());
-        let install_roster_device = |m: &GroupTestMember| {
-            let cert =
-                crate::identity::issue_device_certificate(&m.ks, "phone", now, 0).unwrap();
-            store.device_add(&cert, now).unwrap();
-        };
-        for m in [&fa, &ma, &hb, &mb] {
-            install_roster_device(m);
-        }
     }
 
     // Members list: roster member reads it, non-member refused.
@@ -5209,7 +5102,7 @@ fn hood_roster_only_member_surfaces() {
 
     // The neighborhood's own Bulletin Board: made by the box,
     // named after the neighborhood founder, its members read
-    // straight from the roster gate (both families), the
+    // straight from both families, the
     // stranger nowhere in it.
     let board = bulletin_of(&hood, &mb).expect("neighborhood bulletin exists");
     assert_eq!(board["name"], NEIGHBORHOOD_BULLETIN_NAME);
@@ -5223,20 +5116,18 @@ fn hood_roster_only_member_surfaces() {
     let msg = relay_plain_message(&hb, &mb.member_pk, &board_id, &[], "board hello");
     let resp = submit(&hood, &hb, &msg);
     assert_eq!(resp.status, 202, "board post: {}", String::from_utf8_lossy(&resp.body));
-    // Hand edits are refused: the roster is the only writer.
+    // Hand edits are refused: the families are the only writers.
     let path = format!("/groups/{}/members", board["group_id"].as_str().unwrap());
     let resp = handle_request(
         &hood,
         &signed_json(&hb, "POST", &path, json!({ "member_pubkey": hex_encode(&stranger.member_pk) })),
     );
     assert_eq!(resp.status, 403);
-    // A family drops someone from its roster: they leave the
-    // board at the next reconcile.
+    // Someone moves out of a family: they leave the board at the
+    // next reconcile.
     {
         let store = hood.store.lock().unwrap();
-        store
-            .neighborhood_family_roster_set(&signed_roster(&hb, &[hb.member_pk]))
-            .unwrap();
+        store.family_says(&hb.member_pk, &[], &[&cert(&hb)]);
     }
     let board = bulletin_of(&hood, &hb).unwrap();
     assert!(!member_set(&board).contains(&hex_encode(&mb.member_pk)));
@@ -5254,8 +5145,7 @@ fn hood_replicated_founder_lobby_presence() {
     use prost::Message as _;
     let now = now_epoch();
     // Founder device 1 on box A; a second founder device (same
-    // member key, new device key) acts on box B, where the
-    // founder's membership arrives only by roster replication.
+    // member key, new device key) acts on box B.
     let fa = make_identity(31, 32, "phone", now);
     let fa2 = make_identity(31, 99, "tablet", now);
     let ma = make_identity(33, 34, "phone", now);
@@ -5263,154 +5153,84 @@ fn hood_replicated_founder_lobby_presence() {
     assert_eq!(fa.member_pk, fa2.member_pk);
     assert_ne!(fa.device_pk, fa2.device_pk);
     let hood_a = empty_state().with_neighborhood(true);
-    let mut found_body: serde_json::Value =
-        serde_json::from_slice(&multi_hood_found_body(&fa, "Maple Clan", "Founding Household", now)).unwrap();
-    found_body["family_roster"] = multi_hood_signed_roster(&fa, &[fa.member_pk, ma.member_pk], now);
+    let found_body = multi_hood_found_body(&fa, "Maple Clan", now);
     let resp = handle_request(
         &hood_a,
-        &signed_request_with_body(&fa.member, &fa.member_pk, "POST", "/neighborhood/found", "", now, found_body.to_string().as_bytes()),
+        &signed_request_with_body(&fa.member, &fa.member_pk, "POST", "/neighborhood/found", "", now, &found_body),
     );
     assert_eq!(resp.status, 200, "found A: {}", String::from_utf8_lossy(&resp.body));
-    {
-        let store = hood_a.store.lock().unwrap();
-        store.device_add(&fa.cert, now).unwrap();
-        store.device_add(&fa2.cert, now).unwrap();
-        store.device_add(&ma.cert, now).unwrap();
-    }
+    let certs = [&fa.cert, &fa2.cert, &ma.cert];
+    hood_a.store.lock().unwrap().family_says(&fa.member_pk, &[ma.member_pk], &certs);
     let poll_a = handle_request(&hood_a, &signed_request(&fa.member, &fa.member_pk, "GET", "/lobby/presence", "room=game-room", now));
     assert_eq!(poll_a.status, 200, "A poll: {}", String::from_utf8_lossy(&poll_a.body));
 
-    for variant in ["full", "roster-only"] {
-        let hood_b = empty_state().with_neighborhood(true);
-        {
-            let src = hood_a.store.lock().unwrap();
-            let dst = hood_b.store.lock().unwrap();
-            if variant == "full" {
-                let config = src.clan_config_get().expect("clan config");
-                dst.clan_config_set(&config).unwrap();
-                for m in src.neighborhood_members_list().unwrap() {
-                    dst.neighborhood_member_merge(&m).unwrap();
-                }
-            } else {
-                // Roster replication only: no clan config, no
-                // member rows, no hood users on B.
-                assert!(dst.clan_config_get().is_none());
-                assert_eq!(dst.neighborhood_members_list().unwrap().len(), 0);
-                assert_eq!(dst.roster_users_list().unwrap().len(), 0);
-            }
-            for roster in src.neighborhood_family_rosters_list().unwrap() {
-                assert!(dst.neighborhood_family_roster_merge_replicated(&roster).unwrap());
-                for member in &roster.member_pubkeys {
-                    dst.replicate_member_devices_from(&src, member, now).unwrap();
-                }
-            }
-            if variant == "roster-only" {
-                assert_eq!(dst.neighborhood_members_list().unwrap().len(), 0);
-                assert_eq!(dst.roster_users_list().unwrap().len(), 0);
-                assert!(dst.hood_replicated_household_founder_authorized(&fa.member_pk).unwrap());
-                assert!(!dst.hood_replicated_household_founder_authorized(&ma.member_pk).unwrap());
-                assert!(!dst.hood_replicated_household_founder_authorized(&stranger.member_pk).unwrap());
-            }
-        }
-        // Second founder device polls presence on B.
-        let poll = handle_request(&hood_b, &signed_request(&fa2.member, &fa2.member_pk, "GET", "/lobby/presence", "room=game-room", now));
-        assert_eq!(poll.status, 200, "{variant} B poll: {}", String::from_utf8_lossy(&poll.body));
-        // Lobby presence (177) and signal (178) from device 2.
-        let env177 = crate::lobby::build_lobby_presence_envelope_with_keys(&fa.member_pk, &fa2.device, "game-room", "join", now).unwrap();
-        let submit177 = handle_request(&hood_b, &signed_request_with_body(&fa2.member, &fa2.member_pk, "POST", "/content/submit", "", now, &env177.encode_to_vec()));
-        assert_eq!(submit177.status, 202, "{variant} B 177: {}", String::from_utf8_lossy(&submit177.body));
-        let env178 = crate::lobby::build_lobby_signal_envelope_with_keys(&fa.member_pk, &fa2.device, "game-room", fa2.device_pk, fa.member_pk, "offer", "sdp", now).unwrap();
-        let submit178 = handle_request(&hood_b, &signed_request_with_body(&fa2.member, &fa2.member_pk, "POST", "/content/submit", "", now, &env178.encode_to_vec()));
-        assert_eq!(submit178.status, 202, "{variant} B 178: {}", String::from_utf8_lossy(&submit178.body));
-        let poll2 = handle_request(&hood_b, &signed_request(&fa2.member, &fa2.member_pk, "GET", "/lobby/presence", "room=game-room", now));
-        assert_eq!(poll2.status, 200, "{variant} B poll-after: {}", String::from_utf8_lossy(&poll2.body));
-        let v: serde_json::Value = serde_json::from_slice(&poll2.body).unwrap();
-        assert_eq!(v["count"], 1, "{variant} presence visible: {v}");
-        assert_eq!(v["members"][0]["member_pubkey"], hex_encode(&fa.member_pk));
-        assert_eq!(v["members"][0]["device_pubkey"], hex_encode(&fa2.device_pk));
-        // Non-founders gain nothing from the roster copy alone.
-        let poll_stranger = handle_request(&hood_b, &signed_request(&stranger.member, &stranger.member_pk, "GET", "/lobby/presence", "room=game-room", now));
-        assert_eq!(poll_stranger.status, 401, "{variant} stranger poll");
-        if variant == "roster-only" {
-            // Ordinary roster members still need an active
-            // member row; only the founder is self-attesting.
-            let poll_ma = handle_request(&hood_b, &signed_request(&ma.member, &ma.member_pk, "GET", "/lobby/presence", "room=game-room", now));
-            assert_eq!(poll_ma.status, 401, "roster-only ordinary member poll");
-        }
-    }
+    // Box B has the neighborhood's records and the family's word.
+    let hood_b = empty_state().with_neighborhood(true);
+    purge_replicate(&hood_a.store, &hood_b.store, &fa, now);
+    hood_b.store.lock().unwrap().family_says(&fa.member_pk, &[ma.member_pk], &certs);
+    // Second founder device polls presence on B.
+    let poll = handle_request(&hood_b, &signed_request(&fa2.member, &fa2.member_pk, "GET", "/lobby/presence", "room=game-room", now));
+    assert_eq!(poll.status, 200, "B poll: {}", String::from_utf8_lossy(&poll.body));
+    // Lobby presence (177) and signal (178) from device 2.
+    let env177 = crate::lobby::build_lobby_presence_envelope_with_keys(&fa.member_pk, &fa2.device, "game-room", "join", now).unwrap();
+    let submit177 = handle_request(&hood_b, &signed_request_with_body(&fa2.member, &fa2.member_pk, "POST", "/content/submit", "", now, &env177.encode_to_vec()));
+    assert_eq!(submit177.status, 202, "B 177: {}", String::from_utf8_lossy(&submit177.body));
+    let env178 = crate::lobby::build_lobby_signal_envelope_with_keys(&fa.member_pk, &fa2.device, "game-room", fa2.device_pk, fa.member_pk, "offer", "sdp", now).unwrap();
+    let submit178 = handle_request(&hood_b, &signed_request_with_body(&fa2.member, &fa2.member_pk, "POST", "/content/submit", "", now, &env178.encode_to_vec()));
+    assert_eq!(submit178.status, 202, "B 178: {}", String::from_utf8_lossy(&submit178.body));
+    let poll2 = handle_request(&hood_b, &signed_request(&fa2.member, &fa2.member_pk, "GET", "/lobby/presence", "room=game-room", now));
+    assert_eq!(poll2.status, 200, "B poll-after: {}", String::from_utf8_lossy(&poll2.body));
+    let v: serde_json::Value = serde_json::from_slice(&poll2.body).unwrap();
+    assert_eq!(v["count"], 1, "presence visible: {v}");
+    assert_eq!(v["members"][0]["member_pubkey"], hex_encode(&fa.member_pk));
+    assert_eq!(v["members"][0]["device_pubkey"], hex_encode(&fa2.device_pk));
+    let poll_stranger = handle_request(&hood_b, &signed_request(&stranger.member, &stranger.member_pk, "GET", "/lobby/presence", "room=game-room", now));
+    assert_eq!(poll_stranger.status, 401, "stranger poll");
 
-    // A forged or unsigned roster copy attests nothing, even
-    // when written directly to the store (merge would refuse).
-    for (sig, label) in [(vec![0u8; 64], "forged"), (Vec::new(), "unsigned")] {
-        let hood_c = empty_state().with_neighborhood(true);
-        {
-            let dst = hood_c.store.lock().unwrap();
-            dst.neighborhood_family_roster_set(&crate::neighborhood::tables::NeighborhoodFamilyRoster {
-                household_founder_pubkey: fa.member_pk,
-                member_pubkeys: vec![fa.member_pk],
-                updated_at: now,
-                signature: sig,
-            }).unwrap();
-            assert!(!dst.hood_replicated_household_founder_authorized(&fa.member_pk).unwrap(), "{label}");
-            assert_eq!(dst.hood_member_role(&fa.member_pk).unwrap(), None, "{label}");
-        }
-        let poll = handle_request(&hood_c, &signed_request(&fa2.member, &fa2.member_pk, "GET", "/lobby/presence", "room=game-room", now));
-        assert_eq!(poll.status, 401, "{label} roster poll");
+    // Without the family's reference in the neighborhood, its word is nothing.
+    let hood_c = empty_state().with_neighborhood(true);
+    hood_c.store.lock().unwrap().family_says(&fa.member_pk, &[ma.member_pk], &certs);
+    for person in [&fa2, &ma] {
+        let poll = handle_request(&hood_c, &signed_request(&person.member, &person.member_pk, "GET", "/lobby/presence", "room=game-room", now));
+        assert_eq!(poll.status, 401);
     }
 }
 
 #[test]
-fn hood_replicated_founder_refused_after_tombstone_roster_delete() {
+fn hood_founder_refused_once_the_removal_arrives() {
     let now = now_epoch();
     let fa = make_identity(31, 32, "phone", now);
     let fa2 = make_identity(31, 99, "tablet", now);
     let hood_a = empty_state().with_neighborhood(true);
-    let mut found_body: serde_json::Value =
-        serde_json::from_slice(&multi_hood_found_body(&fa, "Maple Clan", "Founding Household", now)).unwrap();
-    found_body["family_roster"] = multi_hood_signed_roster(&fa, &[fa.member_pk], now);
+    let found_body = multi_hood_found_body(&fa, "Maple Clan", now);
     let resp = handle_request(
         &hood_a,
-        &signed_request_with_body(&fa.member, &fa.member_pk, "POST", "/neighborhood/found", "", now, found_body.to_string().as_bytes()),
+        &signed_request_with_body(&fa.member, &fa.member_pk, "POST", "/neighborhood/found", "", now, &found_body),
     );
     assert_eq!(resp.status, 200, "found A: {}", String::from_utf8_lossy(&resp.body));
-    // Box B: membership arrives only by roster replication.
     let hood_b = empty_state().with_neighborhood(true);
-    {
-        let src = hood_a.store.lock().unwrap();
-        let dst = hood_b.store.lock().unwrap();
-        for roster in src.neighborhood_family_rosters_list().unwrap() {
-            assert!(dst.neighborhood_family_roster_merge_replicated(&roster).unwrap());
-        }
-        assert!(dst.hood_replicated_household_founder_authorized(&fa.member_pk).unwrap());
-    }
+    purge_replicate(&hood_a.store, &hood_b.store, &fa, now);
+    hood_b.store.lock().unwrap().family_says(&fa.member_pk, &[], &[&fa.cert, &fa2.cert]);
     let poll = handle_request(&hood_b, &signed_request(&fa2.member, &fa2.member_pk, "GET", "/lobby/presence", "room=game-room", now));
     assert_eq!(poll.status, 200, "B poll before tombstone: {}", String::from_utf8_lossy(&poll.body));
-    // Tombstone replication effect, mirroring
-    // `apply_peer_roster_snapshot_verified` in sync.rs: sync
-    // routes tombstone rows through the single removal gate
-    // (merge delegates to it), which lands the tombstone and
-    // deletes the roster copy, so the founder stops passing
-    // hood auth.
+    // The removal arrives by sync, through the one removal gate.
     {
         let dst = hood_b.store.lock().unwrap();
         dst.neighborhood_member_merge(&crate::neighborhood::tables::NeighborhoodMember {
             household_founder_pubkey: fa.member_pk,
-            household_name: "Founding Household".to_string(),
             neighborhood_founder_pubkey: fa.member_pk,
             status: "removed".to_string(),
             admitted_at: now,
             admit_signature: Vec::new(),
             accepted_at: Some(now),
             accept_signature: Vec::new(),
+            box_node_pubkey: None,
             removed_at: Some(now + 10),
             removed_signature: Vec::new(),
         }).unwrap();
         let tombstoned = dst.neighborhood_member_get(&fa.member_pk).unwrap()
             .map(|row| row.status == "removed" || row.status == "withdrawn").unwrap_or(false);
         assert!(tombstoned);
-        // The gate's cleanup already deleted the roster copy.
-        assert_eq!(dst.neighborhood_family_rosters_list().unwrap().len(), 0);
-        assert!(!dst.hood_replicated_household_founder_authorized(&fa.member_pk).unwrap());
         assert_eq!(dst.hood_member_role(&fa.member_pk).unwrap(), None);
     }
     let poll_after = handle_request(&hood_b, &signed_request(&fa2.member, &fa2.member_pk, "GET", "/lobby/presence", "room=game-room", now));
@@ -5421,7 +5241,7 @@ fn hood_replicated_founder_refused_after_tombstone_roster_delete() {
 fn hood_pair_bootstrap_replicated_founder_sequence_proceeds() {
     // (c) Dec 15 two-box sequence past the Dec 16 stop: A founds and
     // admits family B; B's empty hood store accepts A's pairing via
-    // B's local primary founder (bootstrap); clan/member/roster
+    // B's local primary founder (bootstrap); clan/member
     // replication A->B then lands and the replicated founder acts
     // on B (clan, lobby presence/signals) with no seeded hood row.
     use ed25519_dalek::Signer as _;
@@ -5433,36 +5253,28 @@ fn hood_pair_bootstrap_replicated_founder_sequence_proceeds() {
     let mb = make_identity(43, 44, "phone", now);
 
     // Box A: primary founder seeded; hood founds, admits B, B accepts
-    // with a founder-signed roster (proof run 2 order).
+    // (proof run 2 order).
     let primary_a = empty_state();
     seed_founder(&primary_a, &fa, &recovery_pk, now);
     let hood_a = empty_state().with_neighborhood(true);
-    let mut found_body: serde_json::Value =
-        serde_json::from_slice(&multi_hood_found_body(&fa, "Hood Presence Clan", "Founding Household", now)).unwrap();
-    found_body["family_roster"] = multi_hood_signed_roster(&fa, &[fa.member_pk, ma.member_pk], now);
+    let found_body = multi_hood_found_body(&fa, "Hood Presence Clan", now);
     let resp = handle_request(
         &hood_a,
-        &signed_request_with_body(&fa.member, &fa.member_pk, "POST", "/neighborhood/found", "", now, found_body.to_string().as_bytes()),
+        &signed_request_with_body(&fa.member, &fa.member_pk, "POST", "/neighborhood/found", "", now, &found_body),
     );
     assert_eq!(resp.status, 200, "found A: {}", String::from_utf8_lossy(&resp.body));
     let admit_at = now + 10;
     let admit_sig = fa.member.sign(&crate::identity::neighborhood_admit_digest(&fa.member_pk, &fb.member_pk, admit_at)).to_bytes();
     let mut req = bare_request("POST", "/neighborhood/admit");
-    req.body = json!({"neighborhood_founder_pubkey": hex_encode(&fa.member_pk), "household_founder_pubkey": hex_encode(&fb.member_pk), "household_name": "Household B", "admitted_at": admit_at, "admit_signature": hex_encode(&admit_sig)}).to_string().into_bytes();
+    req.body = json!({"neighborhood_founder_pubkey": hex_encode(&fa.member_pk), "household_founder_pubkey": hex_encode(&fb.member_pk), "admitted_at": admit_at, "admit_signature": hex_encode(&admit_sig)}).to_string().into_bytes();
     assert_eq!(handle_request(&hood_a, &req).status, 200);
     let accept_at = now + 11;
-    let accept_sig = fb.member.sign(&crate::identity::neighborhood_accept_digest(&fa.member_pk, &fb.member_pk, accept_at)).to_bytes();
+    let accept_sig = fb.member.sign(&crate::identity::neighborhood_accept_digest(
+            &fa.member_pk, "Hood Presence Clan", &fb.member_pk, &test_box(), accept_at)).to_bytes();
     let mut req = bare_request("POST", "/neighborhood/accept");
-    req.body = json!({"neighborhood_founder_pubkey": hex_encode(&fa.member_pk), "household_founder_pubkey": hex_encode(&fb.member_pk), "household_name": "Household B", "accepted_at": accept_at, "accept_signature": hex_encode(&accept_sig), "family_roster": multi_hood_signed_roster(&fb, &[fb.member_pk, mb.member_pk], accept_at)}).to_string().into_bytes();
+    req.body = json!({"neighborhood_founder_pubkey": hex_encode(&fa.member_pk), "household_founder_pubkey": hex_encode(&fb.member_pk), "household_name": "Household B", "accepted_at": accept_at, "accept_signature": hex_encode(&accept_sig)}).to_string().into_bytes();
     let resp = handle_request(&hood_a, &req);
     assert_eq!(resp.status, 200, "accept B on A: {}", String::from_utf8_lossy(&resp.body));
-    {
-        let store = hood_a.store.lock().unwrap();
-        store.device_add(&fa.cert, now).unwrap();
-        store.device_add(&ma.cert, now).unwrap();
-        store.device_add(&fb.cert, now).unwrap();
-    }
-
     // Box B: home carry registered before B's primary founder is
     // seeded (fresh-boot order); hood store empty.
     let primary_b = empty_state();
@@ -5496,24 +5308,10 @@ fn hood_pair_bootstrap_replicated_founder_sequence_proceeds() {
         assert!(store.node_trust_is_pairing_trusted(&a_pk).unwrap(), "B must now trust A node for hood sync");
     }
 
-    // Replication A->B lands (clan config, member rows, verified
-    // family rosters, member devices) — the records sync node-auth
-    // admits once pairing trust exists on B.
-    {
-        let src = hood_a.store.lock().unwrap();
-        let dst = hood_b.store.lock().unwrap();
-        let config = src.clan_config_get().expect("clan config on A");
-        dst.clan_config_set(&config).unwrap();
-        for m in src.neighborhood_members_list().unwrap() {
-            dst.neighborhood_member_merge(&m).unwrap();
-        }
-        for roster in src.neighborhood_family_rosters_list().unwrap() {
-            assert!(dst.neighborhood_family_roster_merge_replicated(&roster).unwrap());
-            for member in &roster.member_pubkeys {
-                dst.replicate_member_devices_from(&src, member, now).unwrap();
-            }
-        }
-    }
+    // Replication A->B lands: the neighborhood and its families. Family B
+    // is on this box, and family A's box answers.
+    purge_replicate(&hood_a.store, &hood_b.store, &fa, now);
+    hood_b.store.lock().unwrap().family_says(&fa.member_pk, &[ma.member_pk], &[&fa.cert, &ma.cert]);
 
     // Replicated (non-seeded) founder FB now acts on B.
     let clan = handle_request(&hood_b, &signed_request(&fb.member, &fb.member_pk, "GET", "/neighborhood/clan", "", now));
@@ -5536,152 +5334,9 @@ fn hood_pair_bootstrap_replicated_founder_sequence_proceeds() {
 }
 
 #[test]
-fn hood_replicated_founder_presence_challenge_mint() {
-    // N1 regression (hood-presence-replicated-founder): a founder
-    // whose hood membership and device arrive ONLY through
-    // roster-snapshot replication (real node-signed snapshot
-    // apply — no manual merges, no home-adoption leg) can mint a
-    // hood presence challenge on the receiving box. Live proof:
-    // two-box scratch run 2, 30/30 (FA-on-B and FB-on-A both 200
-    // after their snapshot device rows landed).
-    use ed25519_dalek::SigningKey;
-    let now = now_epoch();
-    let fa = make_identity(31, 32, "phone", now);
-    let ma = make_identity(33, 34, "phone", now);
-    let stranger = make_identity(71, 72, "phone", now);
-    let node = SigningKey::from_bytes(&[0xA6; 32]);
-    let node_pk = node.verifying_key().to_bytes();
-
-    // Origin hood A: FA founds with FA+MA family roster; the origin
-    // hood store holds both devices (the found home-carry result).
-    let hood_a = empty_state().with_neighborhood(true);
-    let mut found_body: serde_json::Value =
-        serde_json::from_slice(&multi_hood_found_body(&fa, "Maple Clan", "Founding Household", now)).unwrap();
-    found_body["family_roster"] = multi_hood_signed_roster(&fa, &[fa.member_pk, ma.member_pk], now);
-    let resp = handle_request(
-        &hood_a,
-        &signed_request_with_body(&fa.member, &fa.member_pk, "POST", "/neighborhood/found", "", now, found_body.to_string().as_bytes()),
-    );
-    assert_eq!(resp.status, 200, "found A: {}", String::from_utf8_lossy(&resp.body));
-    {
-        let store = hood_a.store.lock().unwrap();
-        store.device_add(&fa.cert, now).unwrap();
-        store.device_add(&ma.cert, now).unwrap();
-    }
-    let snapshot = {
-        let src = hood_a.store.lock().unwrap();
-        crate::sync::roster_snapshot_response_json(&src, &node_pk, &node, now).unwrap()
-    };
-
-    // Receiving hood B: pair-trust wiring only (no membership or
-    // device seeding); the snapshot apply is the sole replication
-    // writer, with default (empty) home carry so only the snapshot
-    // device leg can supply FA's device — the remote-home case.
-    let hood_b = empty_state().with_neighborhood(true);
-    {
-        let dst = hood_b.store.lock().unwrap();
-        dst.gossip_peers_add_or_update("box-a", 9000, 8003, None).unwrap();
-        dst.node_trust_add(&node_pk, Some("box-a"), "seed").unwrap();
-        assert!(dst.clan_config_get().is_none(), "B hood starts empty");
-        crate::sync::apply_peer_roster_snapshot_with_home(
-            &dst,
-            &snapshot,
-            &crate::hood_homes::HoodHomeStores::default(),
-        )
-        .unwrap();
-        assert_eq!(
-            dst.hood_member_role(&fa.member_pk).unwrap(),
-            Some(crate::family::tables::HouseholdMemberRole::Founder)
-        );
-        assert_eq!(
-            dst.hood_member_role(&ma.member_pk).unwrap(),
-            Some(crate::family::tables::HouseholdMemberRole::User)
-        );
-        assert!(dst.device_is_trusted(&fa.member_pk, &fa.device_pk, now).unwrap());
-        assert!(dst.device_is_trusted(&ma.member_pk, &ma.device_pk, now).unwrap());
-        assert!(!dst.user_exists(&fa.member_pk).unwrap(), "no hood users seeded");
-        assert_eq!(dst.user_count().unwrap(), 0);
-    }
-
-    // Decisive: replicated founder mints on the receiving hood.
-    let newcomer = make_identity(81, 82, "phone", now);
-    let (s, begin) = enroll_begin(&hood_b, &newcomer, "Joiner");
-    assert_eq!(s, 200, "begin on B hood: {begin}");
-    let code = begin["code"].as_str().unwrap();
-    let (s, mint) = mint_presence_challenge(&hood_b, &fa, code);
-    assert_eq!(s, 200, "replicated-founder mint on B: {mint}");
-    assert_eq!(mint["nonce"].as_str().unwrap().len(), 64);
-    assert!(mint["expires_at"].as_u64().unwrap() > now);
-    {
-        let store = hood_b.store.lock().unwrap();
-        assert!(store
-            .presence_challenge_get(&pairing_code_hash(code))
-            .unwrap()
-            .is_some());
-    }
-
-    // Ordinary roster member (device replicated, role User):
-    // refused at the admin step, no nonce.
-    let newcomer2 = make_identity(83, 84, "phone", now);
-    let (s, begin2) = enroll_begin(&hood_b, &newcomer2, "Joiner2");
-    assert_eq!(s, 200, "begin2 on B hood: {begin2}");
-    let (s, v) = mint_presence_challenge(&hood_b, &ma, begin2["code"].as_str().unwrap());
-    assert_eq!(s, 403, "ordinary-member mint: {v}");
-    assert!(v["error"].as_str().unwrap().contains("household admins"), "{v}");
-
-    // Stranger: refused at request-auth step 6.
-    let newcomer3 = make_identity(85, 86, "phone", now);
-    let (s, begin3) = enroll_begin(&hood_b, &newcomer3, "Joiner3");
-    assert_eq!(s, 200, "begin3 on B hood: {begin3}");
-    let (s, v) = mint_presence_challenge(&hood_b, &stranger, begin3["code"].as_str().unwrap());
-    assert_eq!(s, 401, "stranger mint: {v}");
-
-    // Fail-closed device half: founder whose device row did NOT
-    // replicate (origin hood holds none) keeps membership but
-    // cannot mint — no waiver for replicated founders.
-    let hood_a2 = empty_state().with_neighborhood(true);
-    let resp = handle_request(
-        &hood_a2,
-        &signed_request_with_body(&fa.member, &fa.member_pk, "POST", "/neighborhood/found", "", now, found_body.to_string().as_bytes()),
-    );
-    assert_eq!(resp.status, 200, "found A2: {}", String::from_utf8_lossy(&resp.body));
-    let snapshot2 = {
-        let src = hood_a2.store.lock().unwrap();
-        crate::sync::roster_snapshot_response_json(&src, &node_pk, &node, now).unwrap()
-    };
-    let hood_c = empty_state().with_neighborhood(true);
-    {
-        let dst = hood_c.store.lock().unwrap();
-        dst.gossip_peers_add_or_update("box-a", 9000, 8003, None).unwrap();
-        dst.node_trust_add(&node_pk, Some("box-a"), "seed").unwrap();
-        crate::sync::apply_peer_roster_snapshot_with_home(
-            &dst,
-            &snapshot2,
-            &crate::hood_homes::HoodHomeStores::default(),
-        )
-        .unwrap();
-        assert_eq!(
-            dst.hood_member_role(&fa.member_pk).unwrap(),
-            Some(crate::family::tables::HouseholdMemberRole::Founder)
-        );
-        assert!(!dst.device_is_trusted(&fa.member_pk, &fa.device_pk, now).unwrap());
-    }
-    let newcomer4 = make_identity(87, 88, "phone", now);
-    let (s, begin4) = enroll_begin(&hood_c, &newcomer4, "Joiner4");
-    assert_eq!(s, 200, "begin4 on C hood: {begin4}");
-    let (s, v) = mint_presence_challenge(&hood_c, &fa, begin4["code"].as_str().unwrap());
-    assert_eq!(s, 403, "device-less replicated-founder mint: {v}");
-    assert!(
-        v["error"].as_str().unwrap().contains("Only enrolled parent members"),
-        "{v}"
-    );
-}
-
-#[test]
-fn hood_lobby_signals_delivered_to_roster_member() {
+fn hood_lobby_signals_delivered_to_a_neighbor() {
     use prost::Message as _;
-    // Roster-only members: no hood users, no hood devices,
-    // only founder-signed rosters of active families.
+    // No hood users, no hood devices, only an active family.
     let roster_only = || {
         let mut ks = MemberKeystore::new();
         ks.generate_member_key().unwrap();
@@ -5697,36 +5352,18 @@ fn hood_lobby_signals_delivered_to_roster_member() {
     let hood = empty_state().with_neighborhood(true);
     let now = now_epoch();
     {
-        use ed25519_dalek::Signer as _;
         let store = hood.store.lock().unwrap();
         let cfg = crate::neighborhood::tables::ClanConfig {
             neighborhood_name: "Maple".to_string(),
             neighborhood_founder_pubkey: fa.member_pk,
             household_id: hex_encode(&fa.member_pk),
-            founding_household_name: "Founding".to_string(),
             founded_at: now,
             signature: vec![7u8; 64],
         };
         store.clan_config_set(&cfg).unwrap();
-        store.seed_active_member(&fa.member_pk, "Founding", &fa.member_pk, now);
-        let sig = fa.signing.sign(&crate::identity::neighborhood_roster_digest(
-            &fa.member_pk, &[fa.member_pk, ma.member_pk], now,
-        )).to_bytes();
-        store.neighborhood_family_roster_set(&crate::neighborhood::tables::NeighborhoodFamilyRoster {
-            household_founder_pubkey: fa.member_pk,
-            member_pubkeys: vec![fa.member_pk, ma.member_pk],
-            updated_at: now,
-            signature: sig.to_vec(),
-        }).unwrap();
-        assert_eq!(store.user_count().unwrap(), 0);
-        let install_roster_device = |m: &GroupTestMember| {
-            let cert =
-                crate::identity::issue_device_certificate(&m.ks, "phone", now, 0).unwrap();
-            store.device_add(&cert, now).unwrap();
-        };
-        for m in [&fa, &ma] {
-            install_roster_device(m);
-        }
+        store.seed_active_member(&fa.member_pk, &fa.member_pk, now);
+        let cert = |m: &GroupTestMember| crate::identity::issue_device_certificate(&m.ks, "phone", now, 0).unwrap();
+        store.family_says(&fa.member_pk, &[ma.member_pk], &[&cert(&fa), &cert(&ma)]);
     }
     // Founder submits a 178 addressed to the roster member.
     let env = crate::lobby::build_lobby_signal_envelope(
@@ -5782,7 +5419,6 @@ fn hood_lobby_signals_delivered_to_roster_member() {
 fn multi_hood_found_body(
     signer: &TestIdentity,
     name: &str,
-    household_name: &str,
     at: u64,
 ) -> Vec<u8> {
     use ed25519_dalek::Signer as _;
@@ -5801,35 +5437,16 @@ fn multi_hood_found_body(
     let accept = signer
         .member
         .sign(&crate::identity::neighborhood_accept_digest(
-            &signer.member_pk, &signer.member_pk, at))
+            &signer.member_pk, name, &signer.member_pk, &test_box(), at))
         .to_bytes();
     json!({
         "neighborhood_name": name, "household_id": hid,
-        "founding_household_name": household_name, "founded_at": at,
+        "founded_at": at,
         "signature": hex_encode(&sig), "admit_signature": hex_encode(&admit),
         "accept_signature": hex_encode(&accept),
     })
     .to_string()
     .into_bytes()
-}
-
-fn multi_hood_signed_roster(
-    founder: &TestIdentity,
-    members: &[[u8; 32]],
-    at: u64,
-) -> serde_json::Value {
-    use ed25519_dalek::Signer as _;
-    let sig = founder
-        .member
-        .sign(&crate::identity::neighborhood_roster_digest(
-            &founder.member_pk, members, at,
-        ))
-        .to_bytes();
-    json!({
-        "member_pubkeys": members.iter().map(|k| hex_encode(k)).collect::<Vec<_>>(),
-        "updated_at": at,
-        "signature": hex_encode(&sig),
-    })
 }
 
 /// One primary (family A) plus the structural hood, the way
@@ -5870,7 +5487,7 @@ fn multi_hood_found_hood(router: &DatasetRouter, fa: &TestIdentity, name: &str, 
     router.handle(&prefixed(
         signed_request_with_body(
             &fa.member, &fa.member_pk, "POST", "/neighborhood/found", "", now_epoch(),
-            &multi_hood_found_body(fa, name, "Founding Household", at),
+            &multi_hood_found_body(fa, name, at),
         ),
         "/d/hood",
     ))
@@ -5879,7 +5496,7 @@ fn multi_hood_found_hood(router: &DatasetRouter, fa: &TestIdentity, name: &str, 
 fn multi_hood_create(router: &DatasetRouter, fa: &TestIdentity, name: &str, at: u64) -> Response {
     router.handle(&signed_request_with_body(
         &fa.member, &fa.member_pk, "POST", "/neighborhoods/create", "", now_epoch(),
-        &multi_hood_found_body(fa, name, "Founding Household", at),
+        &multi_hood_found_body(fa, name, at),
     ))
 }
 
@@ -5903,7 +5520,7 @@ fn multiple_neighborhoods_two_founded_side_by_side_independent_rosters() {
     // Bad founder proof creates nothing.
     let names_before = router.dataset_names();
     let mut bad: serde_json::Value =
-        serde_json::from_slice(&multi_hood_found_body(&fa, "Bad Clan", "Founding Household", now + 200)).unwrap();
+        serde_json::from_slice(&multi_hood_found_body(&fa, "Bad Clan", now + 200)).unwrap();
     bad["signature"] = json!(hex_encode(&[0u8; 64]));
     let resp = router.handle(&signed_request_with_body(
         &fa.member, &fa.member_pk, "POST", "/neighborhoods/create", "", now_epoch(),
@@ -5939,7 +5556,7 @@ fn multiple_neighborhoods_two_founded_side_by_side_independent_rosters() {
     req.body = json!({
         "neighborhood_founder_pubkey": hex_encode(&fa.member_pk),
         "household_founder_pubkey": hex_encode(&hb.member_pk),
-        "household_name": "Household B", "admitted_at": admit_at,
+        "admitted_at": admit_at,
         "admit_signature": hex_encode(&admit_sig),
     })
     .to_string()
@@ -5949,14 +5566,14 @@ fn multiple_neighborhoods_two_founded_side_by_side_independent_rosters() {
     let accept_at = now + 301;
     let accept_sig = hb
         .member
-        .sign(&crate::identity::neighborhood_accept_digest(&fa.member_pk, &hb.member_pk, accept_at))
+        .sign(&crate::identity::neighborhood_accept_digest(
+            &fa.member_pk, "Birch Clan", &hb.member_pk, &test_box(), accept_at))
         .to_bytes();
     let accept_body = json!({
         "neighborhood_founder_pubkey": hex_encode(&fa.member_pk),
         "household_founder_pubkey": hex_encode(&hb.member_pk),
         "household_name": "Household B", "accepted_at": accept_at,
         "accept_signature": hex_encode(&accept_sig),
-        "family_roster": multi_hood_signed_roster(&hb, &[hb.member_pk, mb.member_pk], accept_at),
     })
     .to_string()
     .into_bytes();
@@ -5965,6 +5582,7 @@ fn multiple_neighborhoods_two_founded_side_by_side_independent_rosters() {
         &format!("/d/{second}"),
     ));
     assert_eq!(resp.status, 200, "accept B second: {}", String::from_utf8_lossy(&resp.body));
+    router.dataset_state(&second).unwrap().store.lock().unwrap().family_says(&hb.member_pk, &[mb.member_pk], &[]);
     // Independence: B passes in the second, fails in the first;
     // member counts differ.
     let resp = multi_hood_clan(&router, &second, &mb);
@@ -6013,7 +5631,7 @@ fn multiple_neighborhoods_second_family_joins_and_gets_local_dataset() {
     req.body = json!({
         "neighborhood_founder_pubkey": hex_encode(&fa.member_pk),
         "household_founder_pubkey": hex_encode(&hb.member_pk),
-        "household_name": "Household B", "admitted_at": admit_at,
+        "admitted_at": admit_at,
         "admit_signature": hex_encode(&admit_sig),
     })
     .to_string()
@@ -6023,14 +5641,14 @@ fn multiple_neighborhoods_second_family_joins_and_gets_local_dataset() {
     let accept_at = now + 301;
     let accept_sig = hb
         .member
-        .sign(&crate::identity::neighborhood_accept_digest(&fa.member_pk, &hb.member_pk, accept_at))
+        .sign(&crate::identity::neighborhood_accept_digest(
+            &fa.member_pk, "Birch Clan", &hb.member_pk, &test_box(), accept_at))
         .to_bytes();
     let accept_body = json!({
         "neighborhood_founder_pubkey": hex_encode(&fa.member_pk),
         "household_founder_pubkey": hex_encode(&hb.member_pk),
         "household_name": "Household B", "accepted_at": accept_at,
         "accept_signature": hex_encode(&accept_sig),
-        "family_roster": multi_hood_signed_roster(&hb, &[hb.member_pk, mb.member_pk], accept_at),
     })
     .to_string()
     .into_bytes();
@@ -6072,7 +5690,7 @@ fn multiple_neighborhoods_second_family_joins_and_gets_local_dataset() {
     assert_eq!(local, second, "free remote name is kept locally");
     assert!(router_b.has_dataset(&local));
     // Simulate replication of the founding box's dataset into
-    // the local copy (clan + members + signed rosters).
+    // the local copy (clan + member families).
     {
         let source = router_a.dataset_state(&second).unwrap();
         let target = router_b.dataset_state(&local).unwrap();
@@ -6083,12 +5701,10 @@ fn multiple_neighborhoods_second_family_joins_and_gets_local_dataset() {
         for member in src.neighborhood_members_list().unwrap() {
             dst.neighborhood_member_merge(&member).unwrap();
         }
-        for roster in src.neighborhood_family_rosters_list().unwrap() {
-            let _ = dst.neighborhood_family_roster_set(&roster);
-        }
+        dst.family_says(&fa.member_pk, &[], &[]);
     }
     // The local dataset answers after replication: the joined
-    // family (founder + ordinary member via its signed roster)
+    // family (founder + ordinary member)
     // and the founding family pass there, and the dataset is
     // listed as a neighborhood. Family B is in no other local
     // neighborhood: its structural hood stays unfounded, so a
@@ -6111,7 +5727,7 @@ fn multiple_neighborhoods_second_family_joins_and_gets_local_dataset() {
 fn founding_box_with_b_admitted(now: u64) -> (DatasetRouter, TestIdentity, TestIdentity) {
     let (router, fa, _ma, hb, _mb) = multi_hood_router();
     let hood = router.dataset_state("hood").unwrap().with_node_identity(
-        "founding-box".to_string(), 8000, 9000, Some([7u8; 32]),
+        "founding-box".to_string(), 8000, 9000, Some(test_box()),
     );
     router.unregister_dataset("hood");
     assert!(router.register_dataset("hood", hood));
@@ -6130,13 +5746,27 @@ fn admit_family_b(router: &DatasetRouter, fa: &TestIdentity, hb: &TestIdentity, 
     req.body = json!({
         "neighborhood_founder_pubkey": hex_encode(&fa.member_pk),
         "household_founder_pubkey": hex_encode(&hb.member_pk),
-        "household_name": "Household B", "admitted_at": at,
+        "admitted_at": at,
         "admit_signature": hex_encode(&sig),
     })
     .to_string()
     .into_bytes();
     let resp = router.handle(&prefixed(req, "/d/hood"));
     assert_eq!(resp.status, 200, "admit B: {}", String::from_utf8_lossy(&resp.body));
+}
+
+fn box_record(node: &SigningKey, address: &str, at: u64) -> crate::neighborhood::boxes::BoxRecord {
+    crate::neighborhood::boxes::BoxRecord::sign(
+        crate::boxpairing::tables::FamilyBox {
+            node_pubkey: node.verifying_key().to_bytes(),
+            address: address.to_string(),
+            api_port: 8000,
+            gossip_port: 9000,
+            tls_cert_sha256: Some("ab".repeat(32)),
+        },
+        at,
+        node,
+    )
 }
 
 /// Family B's acceptance as `signer`'s box forwards it, saying it is
@@ -6152,7 +5782,8 @@ fn accept_through_box(
     use ed25519_dalek::Signer as _;
     let sig = hb
         .member
-        .sign(&crate::identity::neighborhood_accept_digest(&fa.member_pk, &hb.member_pk, accepted_at))
+        .sign(&crate::identity::neighborhood_accept_digest(
+            &fa.member_pk, "Maple Clan", &hb.member_pk, &claimed.verifying_key().to_bytes(), accepted_at))
         .to_bytes();
     let mut req = bare_request("POST", "/neighborhood/accept");
     req.body = json!({
@@ -6160,11 +5791,7 @@ fn accept_through_box(
         "household_founder_pubkey": hex_encode(&hb.member_pk),
         "household_name": "Household B", "accepted_at": accepted_at,
         "accept_signature": hex_encode(&sig),
-        "box": {
-            "node_pubkey": hex_encode(&claimed.verifying_key().to_bytes()),
-            "address": "family-b-box", "api_port": 8000, "gossip_port": 9000,
-            "tls_cert_sha256": "ab".repeat(32),
-        },
+        "box": box_record(claimed, "family-b-box", accepted_at).to_json(),
     })
     .to_string()
     .into_bytes();
@@ -6202,7 +5829,7 @@ fn accepting_pairs_the_familys_box_for_that_neighborhood_only() {
     assert_eq!(resp.status, 200, "{}", String::from_utf8_lossy(&resp.body));
     let v: serde_json::Value = serde_json::from_slice(&resp.body).unwrap();
     assert_eq!(v["status"], "active");
-    assert_eq!(v["box"]["node_pubkey"], hex_encode(&[7u8; 32]));
+    assert_eq!(v["box"]["node_pubkey"], hex_encode(&test_box()));
     assert_eq!(v["box"]["address"], "founding-box");
 
     assert!(may_sync(&router, "hood", &node));
@@ -6308,12 +5935,12 @@ fn accept_invite(
     hb: &TestIdentity,
     at: u64,
     invite: Option<&str>,
-    roster: Option<&crate::neighborhood::tables::NeighborhoodFamilyRoster>,
 ) -> (u16, serde_json::Value) {
     use ed25519_dalek::Signer as _;
     let sig = hb
         .member
-        .sign(&crate::identity::neighborhood_accept_digest(&fa.member_pk, &hb.member_pk, at))
+        .sign(&crate::identity::neighborhood_accept_digest(
+            &fa.member_pk, "Maple Clan", &hb.member_pk, &test_box(), at))
         .to_bytes();
     let mut req = bare_request("POST", "/neighborhood/accept");
     req.body = json!({
@@ -6322,7 +5949,6 @@ fn accept_invite(
         "household_name": "Household B", "accepted_at": at,
         "accept_signature": hex_encode(&sig),
         "invite_id": invite,
-        "family_roster": roster.map(crate::api::datasets::family_roster_json),
     })
     .to_string()
     .into_bytes();
@@ -6351,15 +5977,15 @@ fn an_early_acceptance_waits_only_for_an_invite_that_stands() {
     router.primary().store.lock().unwrap().founding_invite_set_status(&cancelled, "cancelled", Some(now)).unwrap();
     let unknown = "ab".repeat(16);
     for invite in [None, Some(&unknown), Some(&someone_elses), Some(&expired), Some(&cancelled)] {
-        let (status, body) = accept_invite(&router, &fa, &hb, now, invite.map(|i| i.as_str()), None);
+        let (status, body) = accept_invite(&router, &fa, &hb, now, invite.map(|i| i.as_str()));
         assert_eq!(status, 404, "{invite:?}: {body}");
     }
     assert_eq!(held(), 0, "a refusal keeps nothing");
 
     let good = sent_invite(&router, &fa, 4, Some(&hb), now + 100);
-    let (status, body) = accept_invite(&router, &fa, &hb, now - 1_000, Some(&good), None);
+    let (status, body) = accept_invite(&router, &fa, &hb, now - 1_000, Some(&good));
     assert_eq!(status, 400, "not current: {body}");
-    let (status, body) = accept_invite(&router, &fa, &hb, now, Some(&good), None);
+    let (status, body) = accept_invite(&router, &fa, &hb, now, Some(&good));
     assert_eq!((status, body["status"].as_str()), (200, Some("awaiting_founder")), "{body}");
     assert_eq!(held(), 1);
     // Not a member in any list or right until the founder says so.
@@ -6370,19 +5996,10 @@ fn an_early_acceptance_waits_only_for_an_invite_that_stands() {
 
 #[test]
 fn what_came_with_an_early_acceptance_counts_once_the_founder_admits_them() {
-    use ed25519_dalek::Signer as _;
     let now = now_epoch();
-    let (router, fa, hb, mb) = founded_router(now);
+    let (router, fa, hb, _mb) = founded_router(now);
     let invite = sent_invite(&router, &fa, 1, None, now + 100);
-    let mut members = vec![hb.member_pk, mb.member_pk];
-    members.sort();
-    let roster = crate::neighborhood::tables::NeighborhoodFamilyRoster {
-        household_founder_pubkey: hb.member_pk,
-        signature: hb.member.sign(&crate::identity::neighborhood_roster_digest(&hb.member_pk, &members, now)).to_bytes().to_vec(),
-        member_pubkeys: members,
-        updated_at: now,
-    };
-    assert_eq!(accept_invite(&router, &fa, &hb, now, Some(&invite), Some(&roster)).0, 200);
+    assert_eq!(accept_invite(&router, &fa, &hb, now, Some(&invite)).0, 200);
     {
         // A link names nobody; now the founder can see who answered.
         let store = router.primary().store.lock().unwrap();
@@ -6397,7 +6014,6 @@ fn what_came_with_an_early_acceptance_counts_once_the_founder_admits_them() {
     let hood = hood_store_of(&router);
     let store = hood.lock().unwrap();
     assert_eq!(store.neighborhood_member_get(&hb.member_pk).unwrap().unwrap().status, "active");
-    assert_eq!(store.neighborhood_family_roster_get(&hb.member_pk).unwrap(), Some(roster));
     let sent = router.primary().store.lock().unwrap().founding_invite_get(&invite).unwrap().unwrap();
     assert_eq!((sent.status.as_str(), sent.resolved_at), ("accepted", Some(now)));
     assert!(store.neighborhood_acceptances_list().unwrap().is_empty());
@@ -6412,7 +6028,7 @@ fn joining_settles_only_the_invites_sent_to_that_family() {
     let another = sent_invite(&router, &fa, 3, Some(&mb), now + 100);
     admit_family_b(&router, &fa, &hb, now);
     // An older box forwards no invite id; only one was sent to the family.
-    assert_eq!(accept_invite(&router, &fa, &hb, now, None, None).1["status"], "active");
+    assert_eq!(accept_invite(&router, &fa, &hb, now, None).1["status"], "active");
     let store = router.primary().store.lock().unwrap();
     let status = |id: &str| store.founding_invite_get(id).unwrap().unwrap().status;
     assert_eq!(status(&theirs), "accepted");
@@ -6436,7 +6052,7 @@ fn joining_leaves_an_invite_the_family_never_answered() {
         if !accept_first {
             admit_family_b(&router, &fa, &hb, now);
         }
-        assert_eq!(accept_invite(&router, &fa, &hb, now, Some(&answered), None).0, 200);
+        assert_eq!(accept_invite(&router, &fa, &hb, now, Some(&answered)).0, 200);
         if accept_first {
             admit_family_b(&router, &fa, &hb, now);
         }
@@ -6451,8 +6067,8 @@ fn joining_leaves_an_invite_the_family_never_answered() {
     let (router, fa, hb, _mb) = founded_router(now);
     let one = sent_invite(&router, &fa, 1, Some(&hb), now + 100);
     let two = sent_invite(&router, &fa, 2, Some(&hb), now + 100);
-    assert_eq!(accept_invite(&router, &fa, &hb, now, Some(&one), None).0, 200);
-    assert_eq!(accept_invite(&router, &fa, &hb, now + 1, Some(&two), None).0, 200);
+    assert_eq!(accept_invite(&router, &fa, &hb, now, Some(&one)).0, 200);
+    assert_eq!(accept_invite(&router, &fa, &hb, now + 1, Some(&two)).0, 200);
     admit_family_b(&router, &fa, &hb, now + 2);
     assert_eq!([status(&router, &one), status(&router, &two)], ["accepted", "accepted"]);
 
@@ -6462,7 +6078,7 @@ fn joining_leaves_an_invite_the_family_never_answered() {
     let one = sent_invite(&router, &fa, 1, Some(&hb), now + 100);
     let two = sent_invite(&router, &fa, 2, Some(&hb), now + 100);
     admit_family_b(&router, &fa, &hb, now);
-    assert_eq!(accept_invite(&router, &fa, &hb, now, None, None).1["status"], "active");
+    assert_eq!(accept_invite(&router, &fa, &hb, now, None).1["status"], "active");
     router.primary().store.lock().unwrap().founding_invite_set_status(&one, "expired", Some(now + 100)).unwrap();
     start(&router);
     assert_eq!([status(&router, &one), status(&router, &two)], ["expired", "delivered"]);
@@ -6488,7 +6104,8 @@ fn unfinished_joins_are_carried_on_at_start() {
     admit_family_b(&router, &fa, &hb, now);
     let sig = hb
         .member
-        .sign(&crate::identity::neighborhood_accept_digest(&fa.member_pk, &hb.member_pk, now))
+        .sign(&crate::identity::neighborhood_accept_digest(
+            &fa.member_pk, "Maple Clan", &hb.member_pk, &test_box(), now))
         .to_bytes();
     hood_store_of(&router).lock().unwrap().conn.execute(
         "UPDATE neighborhood_members SET status='active', accepted_at=?, accept_signature=?, removed_at=NULL, removed_signature=X'' WHERE household_founder_pubkey=? AND status='pending'",
@@ -6501,13 +6118,13 @@ fn unfinished_joins_are_carried_on_at_start() {
     // The founder's admission arrived by sync, so no request completed it.
     let (router, fa, hb, _mb) = founded_router(now);
     let invite = sent_invite(&router, &fa, 1, Some(&hb), now + 100);
-    assert_eq!(accept_invite(&router, &fa, &hb, now, Some(&invite), None).0, 200);
+    assert_eq!(accept_invite(&router, &fa, &hb, now, Some(&invite)).0, 200);
     let admit = fa
         .member
         .sign(&crate::identity::neighborhood_admit_digest(&fa.member_pk, &hb.member_pk, now))
         .to_bytes();
     hood_store_of(&router).lock().unwrap()
-        .neighborhood_member_admit(&hb.member_pk, "Household B", &fa.member_pk, now, &admit).unwrap();
+        .neighborhood_member_admit(&hb.member_pk, &fa.member_pk, now, &admit).unwrap();
     assert_eq!(member_status(&router, &hb).as_deref(), Some("pending"));
     start(&router);
     assert_eq!(member_status(&router, &hb).as_deref(), Some("active"));
@@ -6517,18 +6134,16 @@ fn unfinished_joins_are_carried_on_at_start() {
     let node = SigningKey::from_bytes(&[51u8; 32]);
     let sig = hb
         .member
-        .sign(&crate::identity::neighborhood_accept_digest(&fa.member_pk, &hb.member_pk, now))
+        .sign(&crate::identity::neighborhood_accept_digest(
+            &fa.member_pk, "Maple Clan", &hb.member_pk, &node.verifying_key().to_bytes(), now))
         .to_bytes();
     {
         let hood = hood_store_of(&router);
         let store = hood.lock().unwrap();
         let mut acceptance = crate::neighborhood::tables::NeighborhoodAcceptance::new(
-            &hb.member_pk, "Household B", &fa.member_pk, now, &sig,
+            &hb.member_pk, &fa.member_pk, &node.verifying_key().to_bytes(), now, &sig,
         );
-        acceptance.details = json!({ "box": {
-            "node_pubkey": hex_encode(&node.verifying_key().to_bytes()),
-            "address": "family-b-box", "api_port": 8000, "gossip_port": 9000,
-        }}).to_string();
+        acceptance.details = json!({ "box": box_record(&node, "family-b-box", now).to_json() }).to_string();
         store.neighborhood_member_accept(&acceptance).unwrap();
         store.neighborhood_member_try_complete(&hb.member_pk).unwrap();
     }
@@ -6545,7 +6160,7 @@ fn an_acceptance_from_before_a_removal_brings_nobody_back() {
     let (router, fa, hb, _mb) = founded_router(now);
     let invite = sent_invite(&router, &fa, 1, Some(&hb), now + 100);
     admit_family_b(&router, &fa, &hb, now);
-    assert_eq!(accept_invite(&router, &fa, &hb, now, None, None).1["status"], "active");
+    assert_eq!(accept_invite(&router, &fa, &hb, now, None).1["status"], "active");
     let sig = fa
         .member
         .sign(&crate::identity::neighborhood_remove_digest(&fa.member_pk, &hb.member_pk, now + 1))
@@ -6564,14 +6179,14 @@ fn an_acceptance_from_before_a_removal_brings_nobody_back() {
         let row = hood.lock().unwrap().neighborhood_member_get(&hb.member_pk).unwrap().unwrap();
         row.status == "removed"
     };
-    assert_eq!(accept_invite(&router, &fa, &hb, now, Some(&invite), None).0, 409);
+    assert_eq!(accept_invite(&router, &fa, &hb, now, Some(&invite)).0, 409);
     assert!(removed());
     // The invite they joined with is used up.
-    assert_eq!(accept_invite(&router, &fa, &hb, now + 2, Some(&invite), None).0, 404);
+    assert_eq!(accept_invite(&router, &fa, &hb, now + 2, Some(&invite)).0, 404);
     // Invited again, it is theirs to give again, and the removal stands
     // until they are admitted.
     let invite = sent_invite(&router, &fa, 2, Some(&hb), now + 100);
-    let (status, body) = accept_invite(&router, &fa, &hb, now + 2, Some(&invite), None);
+    let (status, body) = accept_invite(&router, &fa, &hb, now + 2, Some(&invite));
     assert_eq!((status, body["status"].as_str()), (200, Some("awaiting_founder")), "{body}");
     assert!(removed());
     admit_family_b(&router, &fa, &hb, now + 3);
@@ -6584,7 +6199,7 @@ fn declining_takes_back_an_acceptance_that_waits() {
     let now = now_epoch();
     let (router, fa, hb, _mb) = founded_router(now);
     let invite = sent_invite(&router, &fa, 1, Some(&hb), now + 100);
-    assert_eq!(accept_invite(&router, &fa, &hb, now, Some(&invite), None).0, 200);
+    assert_eq!(accept_invite(&router, &fa, &hb, now, Some(&invite)).0, 200);
     let sig = hb
         .member
         .sign(&crate::identity::neighborhood_decline_digest(&fa.member_pk, &hb.member_pk, &invite, now + 1))
@@ -6746,6 +6361,7 @@ fn multiple_neighborhoods_file_backed_restart_restores_both() {
             max_payload_bytes: 1024 * 1024,
         })
         .with_neighborhood(true)
+        .with_node_signing_key(Some(test_box_key()))
         .with_home_carry(Some(primary_store.clone()), None);
         let mut router = DatasetRouter::new(primary)
             .with_dataset("hood", hood)
@@ -6767,6 +6383,7 @@ fn multiple_neighborhoods_file_backed_restart_restores_both() {
                 max_payload_bytes: 1024 * 1024,
             })
             .with_neighborhood(true)
+        .with_node_signing_key(Some(test_box_key()))
             .with_home_carry(Some(primary_store.clone()), None);
             router = router.with_dataset(name.clone(), state);
         }
@@ -6792,6 +6409,844 @@ fn multiple_neighborhoods_file_backed_restart_restores_both() {
         assert_eq!(v["clan_config"]["neighborhood_name"], name);
     }
     let _ = std::fs::remove_dir_all(&base);
+}
+
+/// What `/family/neighborhoods` answers `who`: name and status of each.
+fn family_neighborhoods(router: &DatasetRouter, family: &str, who: &TestIdentity) -> Vec<(String, String)> {
+    let request = signed_request(&who.member, &who.member_pk, "GET", "/family/neighborhoods", "", now_epoch());
+    let resp = router.handle(&prefixed(request, family));
+    assert_eq!(resp.status, 200, "family neighborhoods: {}", String::from_utf8_lossy(&resp.body));
+    let v: serde_json::Value = serde_json::from_slice(&resp.body).unwrap();
+    let text = |row: &serde_json::Value, key: &str| row[key].as_str().unwrap().to_string();
+    v["neighborhoods"].as_array().unwrap().iter().map(|n| {
+        assert!(router.has_dataset(&text(n, "dataset")), "a phone opens it by this name: {n}");
+        (text(n, "name"), text(n, "status"))
+    }).collect()
+}
+
+/// William, Dec 22, 2026: the founder made a neighborhood and the other
+/// person in the family could not see it.
+#[test]
+fn everyone_in_the_family_sees_the_neighborhoods_its_founder_joins_and_leaves() {
+    use ed25519_dalek::Signer as _;
+    let now = now_epoch();
+    let (router, founder, member, stranger, helper) = multi_hood_router();
+    {
+        let store = router.primary().store.lock().unwrap();
+        store.device_add(&member.cert, now).unwrap();
+        store.user_register_with_role(&helper.member_pk, "Helper", crate::family::tables::HouseholdMemberRole::User).unwrap();
+        store.member_membership_kind_set(&helper.member_pk, crate::family::tables::MembershipKind::Helper, now).unwrap();
+        store.device_add(&helper.cert, now).unwrap();
+    }
+    assert!(family_neighborhoods(&router, "", &member).is_empty(), "the empty built-in one is nobody's");
+
+    for (at, name) in [(now, "Maple Clan"), (now + 1, "Birch Clan")] {
+        let resp = multi_hood_create(&router, &founder, name, at);
+        assert_eq!(resp.status, 200, "create: {}", String::from_utf8_lossy(&resp.body));
+    }
+    let both: Vec<_> = ["Maple Clan", "Birch Clan"].map(|n| (n.to_string(), "active".to_string())).into();
+    assert_eq!(family_neighborhoods(&router, "", &founder), both);
+    assert_eq!(family_neighborhoods(&router, "", &member), both);
+    // Listed is the same as let in.
+    assert_eq!(multi_hood_clan(&router, "hood", &member).status, 200);
+    assert!(family_neighborhoods(&router, "", &helper).is_empty(), "helpers do not live here");
+    let ask = signed_request(&stranger.member, &stranger.member_pk, "GET", "/family/neighborhoods", "", now_epoch());
+    assert_eq!(router.handle(&ask).status, 401);
+    let ask = signed_request(&member.member, &member.member_pk, "GET", "/family/neighborhoods", "", now_epoch());
+    assert_eq!(router.handle(&prefixed(ask, "/d/hood")).status, 404, "a family's question, not a neighborhood's");
+
+    let left_at = now_epoch();
+    let sig = founder.member.sign(&crate::identity::neighborhood_withdraw_digest(
+        &founder.member_pk, &founder.member_pk, left_at)).to_bytes();
+    let mut req = bare_request("POST", "/neighborhood/withdraw");
+    req.body = json!({
+        "neighborhood_founder_pubkey": hex_encode(&founder.member_pk),
+        "household_founder_pubkey": hex_encode(&founder.member_pk),
+        "removed_at": left_at, "signature": hex_encode(&sig),
+    }).to_string().into_bytes();
+    let resp = router.handle(&prefixed(req, "/d/hood"));
+    assert_eq!(resp.status, 200, "withdraw: {}", String::from_utf8_lossy(&resp.body));
+    for who in [&founder, &member] {
+        assert_eq!(family_neighborhoods(&router, "", who), both[1..]);
+    }
+    let kept = router.primary().store.lock().unwrap().family_neighborhoods_list().unwrap();
+    assert_eq!(kept.iter().map(|n| n.name.as_str()).collect::<Vec<_>>(), ["Birch Clan"]);
+}
+
+/// William, Dec 22, 2026: a neighborhood keeps a reference to each family
+/// and asks the family's box about its people; it is never told of changes.
+#[test]
+fn a_familys_box_says_who_lives_there_now_to_its_neighborhoods_boxes_only() {
+    use crate::family::tables::{HouseholdMemberRole, MembershipKind};
+    let now = now_epoch();
+    let (router, founder, member, hosted_founder, helper) = multi_hood_router();
+    let neighbor = make_identity(71, 72, "phone", now);
+    let hosted = empty_state();
+    seed_founder(&hosted, &hosted_founder, &[99u8; 32], now);
+    let router = router.with_dataset("parents", hosted.clone());
+    let home = router.primary().store.clone();
+    {
+        let store = home.lock().unwrap();
+        store.device_add(&member.cert, now).unwrap();
+        store.user_register_with_role(&helper.member_pk, "Helper", HouseholdMemberRole::User).unwrap();
+        store.member_membership_kind_set(&helper.member_pk, MembershipKind::Helper, now).unwrap();
+        store.device_add(&helper.cert, now).unwrap();
+    }
+    assert_eq!(multi_hood_create(&router, &founder, "Maple Clan", now).status, 200);
+    let hood = router.dataset_state("hood").unwrap();
+    let asker = SigningKey::from_bytes(&[0xA7; 32]);
+    let asked = std::cell::Cell::new(0);
+    let ask = |node: &SigningKey, prefix: &str, family: &TestIdentity| {
+        asked.set(asked.get() + 1);
+        let path = format!("/neighborhood/family?household_founder_pubkey={}&nonce={}", hex_encode(&family.member_pk), asked.get());
+        router.handle(&prefixed(signed_node_request(node, "GET", &path, Vec::new()), prefix))
+    };
+    let people = |family: &TestIdentity| -> Vec<(String, String, usize)> {
+        let resp = ask(&asker, "/d/hood", family);
+        assert_eq!(resp.status, 200, "{}", String::from_utf8_lossy(&resp.body));
+        let body: serde_json::Value = serde_json::from_slice(&resp.body).unwrap();
+        let mut rows: Vec<_> = body["people"].as_array().unwrap().iter().map(|p| (
+            p["member_pubkey"].as_str().unwrap().to_string(),
+            p["role"].as_str().unwrap().to_string(),
+            p["devices"].as_array().unwrap().len(),
+        )).collect();
+        rows.sort_by(|a, b| a.1.cmp(&b.1));
+        rows
+    };
+    let who = |id: &TestIdentity, role: &str, devices: usize| (hex_encode(&id.member_pk), role.to_string(), devices);
+
+    assert_eq!(ask(&asker, "/d/hood", &founder).status, 401, "a box nobody knows");
+    hood.store.lock().unwrap().node_trust_add(&asker.verifying_key().to_bytes(), Some("asker"), "pairing").unwrap();
+    assert_eq!(ask(&asker, "/d/hood", &founder).status, 401, "paired, but no family of the neighborhood lives on it");
+    admit_family_b(&router, &founder, &neighbor, now);
+    assert_eq!(ask(&asker, "/d/hood", &founder).status, 401, "admitted, but not joined");
+    assert_eq!(accept_through_box(&router, &founder, &neighbor, now, &asker, &asker).status, 200);
+
+    assert_eq!(people(&founder), [who(&founder, "founder", 1), who(&member, "user", 1)], "no helper");
+    // A change at home needs no telling.
+    home.lock().unwrap().member_role_set(&member.member_pk, HouseholdMemberRole::SuperUser, None, now + 1).unwrap();
+    assert_eq!(people(&founder), [who(&founder, "founder", 1), who(&member, "super_user", 1)]);
+    home.lock().unwrap().device_revoke(&member.member_pk, &member.device_pk, now + 2).unwrap();
+    assert_eq!(people(&founder), [who(&founder, "founder", 1), who(&member, "super_user", 0)]);
+    home.lock().unwrap().member_remove(&member.member_pk, &founder.member_pk, now + 3).unwrap();
+    assert_eq!(people(&founder), [who(&founder, "founder", 1)]);
+
+    // A family beside the box's main one is asked the same way, once it is in.
+    assert_eq!(ask(&asker, "/d/hood", &hosted_founder).status, 404);
+    let maple = hood.store.lock().unwrap().neighborhood_identity().unwrap().unwrap();
+    hosted.store.lock().unwrap().family_neighborhood_add(&maple, now).unwrap();
+    assert_eq!(people(&hosted_founder), [who(&hosted_founder, "founder", 1)]);
+    // Another neighborhood of the same name is another neighborhood.
+    let other = crate::neighborhood::tables::NeighborhoodIdentity { household_id: "other".to_string(), ..maple.clone() };
+    hosted.store.lock().unwrap().family_neighborhood_add(&other, now).unwrap();
+    hosted.store.lock().unwrap().family_neighborhood_remove(&maple).unwrap();
+    assert_eq!(ask(&asker, "/d/hood", &hosted_founder).status, 404, "it left");
+
+    // Not a person's question, not a family's route, and never empty by mistake.
+    let person = signed_request(&founder.member, &founder.member_pk, "GET", "/neighborhood/family",
+        &format!("household_founder_pubkey={}", hex_encode(&founder.member_pk)), now_epoch());
+    assert_eq!(router.handle(&prefixed(person, "/d/hood")).status, 401);
+    assert_eq!(ask(&asker, "", &founder).status, 404);
+    home.lock().unwrap().connection().execute_batch("ALTER TABLE devices RENAME TO devices_gone;").unwrap();
+    assert_eq!(ask(&asker, "/d/hood", &founder).status, 500);
+}
+
+/// One family's box, served over HTTPS at an address of its own.
+struct StreetBox {
+    address: String,
+    port: u16,
+    key: SigningKey,
+    founder: TestIdentity,
+    router: DatasetRouter,
+    pin: String,
+    dir: std::path::PathBuf,
+    _server: ApiServer,
+}
+
+impl StreetBox {
+    /// `n` tells the boxes of one test apart. Not yet in a neighborhood.
+    fn open(tag: &str, n: u8, now: u64, wake_url: Option<&str>) -> Self {
+        let port = {
+            let probe = TcpListener::bind("127.0.0.1:0").unwrap();
+            probe.local_addr().unwrap().port()
+        };
+        let dir = std::env::temp_dir().join(format!("tinyweb-street-{tag}-{n}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let tls = crate::tls::ensure_node_tls_identity(&dir).unwrap();
+        let key = SigningKey::from_bytes(&[0xC0 + n; 32]);
+        let founder = make_identity(100 + n, 150 + n, "phone", now);
+        let address = format!("127.0.0.{}", 10 + n);
+        let state = || {
+            empty_state()
+                .with_tls_cert_sha256(Some(tls.cert_sha256.clone()))
+                .with_node_identity(address.clone(), port, 9000, Some(key.verifying_key().to_bytes()))
+                .with_node_signing_key(Some(key.clone()))
+                .with_wake_service(wake_url.map(|url| Arc::new(crate::push::WakeService::new(url, "test-wake-secret"))))
+        };
+        let home = state();
+        seed_founder(&home, &founder, &[99u8; 32], now);
+        let hood = state().with_neighborhood(true).with_home_carry(Some(home.store.clone()), None);
+        let router = DatasetRouter::new(home).with_dataset("hood", hood);
+        let server = ApiServer::start_with_router(port, router.clone(), tls.server_config()).unwrap();
+        StreetBox { address, port, key, founder, router, pin: tls.cert_sha256.clone(), dir, _server: server }
+    }
+
+    fn node(&self) -> [u8; 32] {
+        self.key.verifying_key().to_bytes()
+    }
+
+    fn hood(&self) -> ApiState {
+        self.router.dataset_state("hood").unwrap()
+    }
+
+    fn at(&self) -> crate::boxpairing::tables::FamilyBox {
+        crate::boxpairing::tables::FamilyBox {
+            node_pubkey: self.node(),
+            address: self.address.clone(),
+            api_port: self.port,
+            gossip_port: 9000,
+            tls_cert_sha256: Some(self.pin.clone()),
+        }
+    }
+
+    /// Join `founding`'s neighborhood, "Maple Clan", as accepting does.
+    fn join(&self, founding: &StreetBox, now: u64) {
+        use ed25519_dalek::Signer as _;
+        let maple = founding.hood().store.lock().unwrap().neighborhood_identity().unwrap().unwrap();
+        admit_family_b(&founding.router, &founding.founder, &self.founder, now);
+        let signature = self.founder.member.sign(&crate::identity::neighborhood_accept_digest(
+            &founding.founder.member_pk, "Maple Clan", &self.founder.member_pk, &self.node(), now)).to_bytes();
+        let hood = self.hood();
+        let record = {
+            let store = hood.store.lock().unwrap();
+            store.neighborhood_join_set(&maple, now).unwrap();
+            store.box_pair_for_family(&founding.founder.member_pk, &founding.at(), now).unwrap();
+            crate::neighborhood::boxes::keep_own_box(&hood, &store, None).unwrap().unwrap()
+        };
+        let body = json!({
+            "neighborhood_founder_pubkey": hex_encode(&founding.founder.member_pk),
+            "household_founder_pubkey": hex_encode(&self.founder.member_pk),
+            "household_name": "Joined", "accepted_at": now,
+            "accept_signature": hex_encode(&signature),
+            "box": record.to_json(),
+        }).to_string().into_bytes();
+        let resp = founding.router.handle(&prefixed(signed_node_request(&self.key, "POST", "/neighborhood/accept", body), "/d/hood"));
+        assert_eq!(resp.status, 200, "{}", String::from_utf8_lossy(&resp.body));
+        self.router.primary().store.lock().unwrap().family_neighborhood_add(&maple, now).unwrap();
+        self.sync_from(founding);
+    }
+
+    /// The part of a sync round that carries the neighborhood's records.
+    fn sync_from(&self, other: &StreetBox) {
+        let snapshot = {
+            let hood = other.hood();
+            let store = hood.store.lock().unwrap();
+            crate::sync::roster_snapshot_response_json(&store, &other.node(), &other.key, now_epoch()).unwrap()
+        };
+        let hood = self.hood();
+        let store = hood.store.lock().unwrap();
+        crate::sync::apply_peer_roster_snapshot(&store, &snapshot).unwrap();
+    }
+
+    fn knows(&self, other: &StreetBox) -> Option<String> {
+        let record = self.hood().store.lock().unwrap().neighborhood_box_get(&other.node()).unwrap();
+        record.map(|r| r.at.address)
+    }
+
+    fn ask(&self, other: &StreetBox) -> Result<Vec<([u8; 32], &'static str)>, String> {
+        let hood = self.hood();
+        let said = crate::neighborhood::boxes::ask_family(&hood.store, &(self.node(), self.key.clone()), &other.founder.member_pk)?;
+        Ok(said.people.iter().map(|p| (p.member_pubkey, p.role.as_str())).collect())
+    }
+
+    /// This box now answers at another address, as after a new setting
+    /// and a restart.
+    fn moved_to(&mut self, address: &str) {
+        let hood = self.hood();
+        let hood = hood.clone().with_node_identity(address.to_string(), self.port, 9000, hood.node_pubkey);
+        self.router.unregister_dataset("hood");
+        assert!(self.router.register_dataset("hood", hood));
+        self.address = address.to_string();
+    }
+}
+
+impl Drop for StreetBox {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.dir);
+    }
+}
+
+/// `a` founded "Maple Clan"; `b` and `c` joined it and have heard of each
+/// other only through `a`.
+fn street(tag: &str, now: u64) -> (StreetBox, StreetBox, StreetBox) {
+    street_waking(tag, now, None)
+}
+
+fn street_waking(tag: &str, now: u64, wake_url: Option<&str>) -> (StreetBox, StreetBox, StreetBox) {
+    let open = |n| StreetBox::open(tag, n, now, wake_url);
+    let (a, b, c) = (open(1), open(2), open(3));
+    let found = signed_request_with_body(
+        &a.founder.member, &a.founder.member_pk, "POST", "/neighborhood/found", "", now_epoch(),
+        &street_found_body(&a, now),
+    );
+    let resp = a.router.handle(&prefixed(found, "/d/hood"));
+    assert_eq!(resp.status, 200, "{}", String::from_utf8_lossy(&resp.body));
+    b.join(&a, now);
+    c.join(&a, now);
+    b.sync_from(&a);
+    (a, b, c)
+}
+
+fn street_found_body(a: &StreetBox, now: u64) -> Vec<u8> {
+    use ed25519_dalek::Signer as _;
+    let mut body: serde_json::Value =
+        serde_json::from_slice(&multi_hood_found_body(&a.founder, "Maple Clan", now)).unwrap();
+    let accept = a.founder.member.sign(&crate::identity::neighborhood_accept_digest(
+        &a.founder.member_pk, "Maple Clan", &a.founder.member_pk, &a.node(), now)).to_bytes();
+    body["accept_signature"] = json!(hex_encode(&accept));
+    body.to_string().into_bytes()
+}
+
+fn remove_family(a: &StreetBox, gone: &StreetBox, at: u64) {
+    use ed25519_dalek::Signer as _;
+    let sig = a.founder.member.sign(&crate::identity::neighborhood_remove_digest(
+        &a.founder.member_pk, &gone.founder.member_pk, at)).to_bytes();
+    let mut req = bare_request("POST", "/neighborhood/remove");
+    req.body = json!({
+        "neighborhood_founder_pubkey": hex_encode(&a.founder.member_pk),
+        "household_founder_pubkey": hex_encode(&gone.founder.member_pk),
+        "removed_at": at, "signature": hex_encode(&sig),
+    }).to_string().into_bytes();
+    let resp = a.router.handle(&prefixed(req, "/d/hood"));
+    assert_eq!(resp.status, 200, "{}", String::from_utf8_lossy(&resp.body));
+}
+
+/// William, Dec 22, 2026: the neighborhood knows each family's box, and
+/// the boxes ask each other directly, once each has proven it is in the
+/// same neighborhood.
+#[test]
+fn boxes_of_a_neighborhood_ask_each_other_directly_until_a_family_is_removed() {
+    let now = now_epoch();
+    let (a, b, c) = street("ask", now);
+    // Neither was ever paired with the other.
+    assert!(!b.hood().store.lock().unwrap().node_trust_is_pairing_trusted(&c.node()).unwrap());
+    let founder_of = |x: &StreetBox| vec![(x.founder.member_pk, "founder")];
+    for (asker, asked) in [(&b, &c), (&c, &b), (&b, &a), (&a, &c)] {
+        assert_eq!(asker.ask(asked).unwrap(), founder_of(asked));
+    }
+    // Someone moves in at C; nobody is told, and B's next question knows.
+    let child = make_identity(201, 202, "phone", now);
+    c.router.primary().store.lock().unwrap()
+        .user_register_with_role(&child.member_pk, "Child", crate::family::tables::HouseholdMemberRole::User).unwrap();
+    assert_eq!(b.ask(&c).unwrap().len(), 2);
+    let snapshot = {
+        let hood = b.hood();
+        let store = hood.store.lock().unwrap();
+        crate::sync::roster_body_json(&store, &b.node(), now).unwrap().to_string()
+    };
+    assert!(!snapshot.contains(&hex_encode(&child.member_pk)), "the answer is not kept");
+
+    // C's box is told and lets go of the neighborhood; one that did not
+    // would still hold this.
+    let kept = c.hood();
+    remove_family(&a, &c, now + 1);
+    b.sync_from(&a);
+    assert_eq!(b.knows(&c), None);
+    assert!(b.ask(&c).is_err());
+    let refused = crate::neighborhood::boxes::ask_family(&kept.store, &(c.node(), c.key.clone()), &b.founder.member_pk).unwrap_err();
+    assert!(refused.contains("401"), "{refused}");
+    assert_eq!(b.ask(&a).unwrap(), founder_of(&a), "the others go on");
+}
+
+/// William, Dec 22, 2026: the neighborhood holds a reference to the family
+/// and looks its people up there. A family changes at home, on its own
+/// box, and is never asked to tell anyone.
+#[test]
+fn a_family_changes_at_home_and_every_box_of_the_neighborhood_knows() {
+    use crate::family::tables::HouseholdMemberRole::{SuperUser, User};
+    let now = now_epoch();
+    let (a, b, c) = street("people", now);
+    let get = |at: &StreetBox, who: &TestIdentity, path: &str| {
+        at.router.handle(&prefixed(signed_request(&who.member, &who.member_pk, "GET", path, "", now_epoch()), "/d/hood"))
+    };
+    let status = |at: &StreetBox, who: &TestIdentity| get(at, who, "/neighborhood/clan").status;
+    // Answers count for a few seconds; this is after that.
+    let later = |seconds: u64| {
+        for at in [&a, &b] {
+            at.hood().store.lock().unwrap().answers_age(std::time::Duration::from_secs(seconds));
+        }
+    };
+    let on_the_board = |who: &TestIdentity| {
+        let resp = get(&a, &a.founder, "/groups");
+        assert_eq!(resp.status, 200, "{}", String::from_utf8_lossy(&resp.body));
+        let groups: serde_json::Value = serde_json::from_slice(&resp.body).unwrap();
+        let board = groups["groups"].as_array().unwrap().iter().find(|g| g["bulletin"] == json!(true)).unwrap().clone();
+        member_set(&board).contains(&hex_encode(&who.member_pk))
+    };
+    let home = c.router.primary().store.clone();
+    let child = make_identity(201, 202, "phone", now);
+    assert_eq!([status(&a, &child), status(&b, &child)], [401, 401]);
+    assert!(!on_the_board(&child));
+
+    {
+        let home = home.lock().unwrap();
+        home.user_register_with_role(&child.member_pk, "Child", User).unwrap();
+        home.device_add(&child.cert, now).unwrap();
+    }
+    later(11);
+    assert_eq!([status(&a, &child), status(&b, &child)], [200, 200], "moved in");
+    assert!(on_the_board(&child));
+    let role = |at: &StreetBox| at.hood().store.lock().unwrap().membership().role(&child.member_pk).unwrap();
+    assert_eq!(role(&b), Some(User));
+    assert!(b.hood().store.lock().unwrap().device_is_trusted(&child.member_pk, &child.device_pk, now).unwrap());
+
+    {
+        let home = home.lock().unwrap();
+        home.member_role_set(&child.member_pk, SuperUser, None, now).unwrap();
+        home.device_revoke(&child.member_pk, &child.device_pk, now).unwrap();
+    }
+    later(11);
+    assert_eq!(status(&b, &child), 200);
+    assert_eq!(role(&b), Some(SuperUser), "made a parent");
+    assert!(!b.hood().store.lock().unwrap().device_is_trusted(&child.member_pk, &child.device_pk, now).unwrap(), "a lost phone");
+
+    // The family's box is off. For a minute its last word stands; after
+    // that nobody can say, which is not the same as no.
+    let (gone_home, stranger) = (make_identity(203, 204, "phone", now), make_identity(205, 206, "phone", now));
+    home.lock().unwrap().user_register_with_role(&gone_home.member_pk, "Later", User).unwrap();
+    let c_founder = make_identity(103, 153, "phone", now);
+    drop(c);
+    later(11);
+    assert_eq!([status(&a, &child), status(&b, &child)], [200, 200]);
+    later(61);
+    for at in [&a, &b] {
+        assert_eq!([status(at, &child), status(at, &gone_home), status(at, &stranger)], [503; 3]);
+        assert_eq!([status(at, &a.founder), status(at, &b.founder)], [200, 200], "the others go on");
+        assert_eq!(status(at, &c_founder), 200, "the reference names them");
+    }
+    assert!(on_the_board(&child), "their box is off; they have not left");
+
+    // Nothing about anyone was written down.
+    for at in [&a, &b] {
+        let hood = at.hood();
+        let store = hood.store.lock().unwrap();
+        for table in ["users", "devices"] {
+            let kept: i64 = store.connection().query_row(&format!("SELECT count(*) FROM {table}"), [], |r| r.get(0)).unwrap();
+            assert_eq!(kept, 0, "{table}");
+        }
+    }
+}
+
+/// What a family and its people are called is the family's to say, and
+/// written down nowhere else.
+#[test]
+fn a_new_name_at_home_is_the_name_in_the_neighborhood() {
+    use crate::family::tables::HouseholdMemberRole::User;
+    let now = now_epoch();
+    let (a, b, c) = street("names", now);
+    let get = |at: &StreetBox, who: &TestIdentity, path: &str| -> serde_json::Value {
+        let request = signed_request(&who.member, &who.member_pk, "GET", path, "", now_epoch());
+        let resp = at.router.handle(&prefixed(request, "/d/hood"));
+        assert_eq!(resp.status, 200, "{}", String::from_utf8_lossy(&resp.body));
+        serde_json::from_slice(&resp.body).unwrap()
+    };
+    let c_founder = make_identity(103, 153, "phone", now);
+    let family = |at: &StreetBox| -> String {
+        let clan = get(at, &at.founder, "/neighborhood/clan");
+        let row = clan["members"].as_array().unwrap().iter()
+            .find(|m| m["household_founder_pubkey"] == json!(hex_encode(&c_founder.member_pk))).unwrap().clone();
+        row["household_name"].as_str().unwrap().to_string()
+    };
+    let child = make_identity(201, 202, "phone", now);
+    let person = |at: &StreetBox| -> Option<String> {
+        let users = get(at, &at.founder, "/users");
+        users["users"].as_array().unwrap().iter()
+            .find(|u| u["pubkey"] == json!(hex_encode(&child.member_pk)))
+            .map(|u| u["username"].as_str().unwrap().to_string())
+    };
+    let later = |seconds: u64| {
+        for at in [&a, &b] {
+            at.hood().store.lock().unwrap().answers_age(std::time::Duration::from_secs(seconds));
+        }
+    };
+    let home = c.router.primary().store.clone();
+    {
+        let home = home.lock().unwrap();
+        home.household_set_name("The Quillfeathers", &c_founder.member_pk, now).unwrap();
+        home.user_register_with_role(&child.member_pk, "Zebedee", User).unwrap();
+    }
+    later(11);
+    for at in [&a, &b, &c] {
+        assert_eq!((family(at).as_str(), person(at).as_deref()), ("The Quillfeathers", Some("Zebedee")));
+    }
+    {
+        let home = home.lock().unwrap();
+        home.household_set_name("The Ottermoles", &c_founder.member_pk, now + 1).unwrap();
+        home.connection().execute("UPDATE users SET username = 'Zeb' WHERE username = 'Zebedee'", []).unwrap();
+    }
+    later(11);
+    for at in [&a, &b, &c] {
+        assert_eq!((family(at).as_str(), person(at).as_deref()), ("The Ottermoles", Some("Zeb")));
+    }
+
+    drop(c);
+    later(100);
+    for at in [&a, &b] {
+        assert_eq!((family(at).as_str(), person(at).as_deref()), ("The Ottermoles", Some("Zeb")), "their box is off");
+        let hood = at.hood();
+        let store = hood.store.lock().unwrap();
+        let db = store.connection();
+        let tables: Vec<String> = db
+            .prepare("SELECT name FROM sqlite_master WHERE type = 'table'").unwrap()
+            .query_map([], |r| r.get(0)).unwrap()
+            .map(|t| t.unwrap()).collect();
+        for table in tables {
+            let mut rows = db.prepare(&format!("SELECT * FROM {table}")).unwrap();
+            let columns = rows.column_count();
+            let mut rows = rows.query([]).unwrap();
+            while let Some(row) = rows.next().unwrap() {
+                for i in 0..columns {
+                    let value = format!("{:?}", row.get_ref(i).unwrap().as_str().unwrap_or_default());
+                    for name in ["Quillfeathers", "Ottermoles", "Zeb"] {
+                        assert!(!value.contains(name), "{table} keeps {value}");
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// A neighborhood has no phones and no settings. It tells each family's box,
+/// which notifies its own people the way they chose at home.
+#[test]
+fn each_family_notifies_its_own_people_of_what_happens_in_the_neighborhood() {
+    use crate::family::tables::HouseholdMemberRole::SuperUser;
+    let now = now_epoch();
+    let (url, woken) = wake_listener("{\"dead\":false}");
+    let boxes = street_waking("notices", now, Some(&url));
+    let (a, b, c) = (&boxes.0, &boxes.1, &boxes.2);
+    for at in [a, b, c] {
+        at.hood().ask_families();
+    }
+    let member = |id: &TestIdentity| (id.member.clone(), id.member_pk);
+    let register = |at: &StreetBox, who: &TestIdentity, token: &str| {
+        let (key, pk) = member(who);
+        let body = json!({"platform": "fcm", "token": token, "device_pubkey": hex_encode(&who.device_pk)});
+        let request = signed_request_with_body(&key, &pk, "POST", "/push/register", "", now_epoch(), body.to_string().as_bytes());
+        let resp = at.router.handle(&request);
+        assert_eq!(resp.status, 200, "{}", String::from_utf8_lossy(&resp.body));
+        let resp = at.router.handle(&prefixed(request, "/d/hood"));
+        assert_eq!(resp.status, 404, "a neighborhood takes no phones");
+    };
+    register(b, &b.founder, "phone-of-b");
+    register(c, &c.founder, "phone-of-c");
+    // Someone else at C's, and a helper there, who has no part in the neighborhood.
+    let (partner, helper) = (make_identity(211, 212, "phone", now), make_identity(213, 214, "phone", now));
+    {
+        let home = c.router.primary().store.clone();
+        let home = home.lock().unwrap();
+        for (who, name) in [(&partner, "Partner"), (&helper, "Helper")] {
+            home.user_register_with_role(&who.member_pk, name, SuperUser).unwrap();
+            home.push_token_upsert(&who.member_pk, &who.device_pk, "fcm", name, "sandbox", now).unwrap();
+        }
+        home.member_membership_kind_set(&helper.member_pk, crate::family::tables::MembershipKind::Helper, now).unwrap();
+    }
+    let next = || -> Option<String> {
+        let wake = woken.recv_timeout(std::time::Duration::from_secs(3)).ok()?;
+        Some(wake.body["token"].as_str().unwrap().to_string())
+    };
+    let quiet = || assert!(woken.recv_timeout(std::time::Duration::from_millis(400)).is_err());
+
+    // A writes to C and to C's partner, on A's box. Only C's box knows their phones.
+    use crate::push::Category;
+    for at in [a, b, c] {
+        at.hood().store.lock().unwrap().answers_age(std::time::Duration::from_secs(11));
+        at.hood().ask_families();
+    }
+    let everyone = [a.founder.member_pk, b.founder.member_pk, c.founder.member_pk, partner.member_pk, helper.member_pk];
+    // Two in the same moment are two.
+    for _ in 0..2 {
+        crate::push::notify(&a.hood(), Category::DirectMessage, &a.founder.member_pk, &[c.founder.member_pk], true);
+    }
+    assert_eq!([next(), next()].map(|t| t.unwrap()), ["phone-of-c", "phone-of-c"]);
+    quiet();
+    crate::push::notify(&a.hood(), Category::DirectMessage, &a.founder.member_pk, &everyone, true);
+    let mut heard = [next().unwrap(), next().unwrap(), next().unwrap()];
+    heard.sort();
+    assert_eq!(heard, ["Partner", "phone-of-b", "phone-of-c"], "each once, never a helper or the writer");
+    quiet();
+    // The neighborhood's own box tells the family that lives on it too.
+    crate::push::notify(&c.hood(), Category::DirectMessage, &b.founder.member_pk, &[c.founder.member_pk], true);
+    assert_eq!(next().as_deref(), Some("phone-of-c"));
+
+    // What they chose at home counts: C turned these off, the partner muted A.
+    {
+        let home = c.router.primary().store.clone();
+        let home = home.lock().unwrap();
+        let mut record = crate::push::tables::NotificationControlRecord {
+            member_pubkey: c.founder.member_pk,
+            categories: [("direct_message".to_string(), "off".to_string())].into(),
+            muted_senders: Vec::new(),
+            quiet_start: None,
+            quiet_end: None,
+            content_preview: false,
+            updated_at: now,
+            updated_by: None,
+        };
+        home.notification_control_put(&record).unwrap();
+        record.member_pubkey = partner.member_pk;
+        record.categories.clear();
+        record.muted_senders = vec![a.founder.member_pk];
+        home.notification_control_put(&record).unwrap();
+    }
+    crate::push::notify(&a.hood(), Category::DirectMessage, &a.founder.member_pk, &everyone, true);
+    assert_eq!(next().as_deref(), Some("phone-of-b"));
+    quiet();
+
+    // An announcement is not urgent in a neighborhood: it waits at home, with the family.
+    crate::push::notify(&a.hood(), Category::Announcement, &a.founder.member_pk, &everyone, false);
+    let waiting = |at: &StreetBox, who: &TestIdentity| {
+        at.router.primary().store.lock().unwrap().notification_digest_pending(&who.member_pk).unwrap().len()
+    };
+    for _ in 0..60 {
+        if waiting(b, &b.founder) == 1 && waiting(c, &partner) == 1 {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    assert_eq!((waiting(b, &b.founder), waiting(c, &partner), waiting(c, &helper)), (1, 1, 0));
+    quiet();
+    // B's phone asks B's own box what happened, and where.
+    let (notices, _) = {
+        let home = b.router.primary().store.clone();
+        let home = home.lock().unwrap();
+        crate::push::notices_for(&home, &b.founder.member_pk, None, now_epoch()).unwrap()
+    };
+    let street = b.hood().store.lock().unwrap().neighborhood_identity().unwrap().unwrap().name;
+    assert!(!street.is_empty() && notices.iter().all(|n| n.title == street), "{notices:?}");
+    let said: Vec<&str> = notices.iter().map(|n| n.text.as_str()).collect();
+    assert_eq!(said.last(), Some(&"New announcement from a neighbor"));
+    assert!(said[..said.len() - 1].iter().all(|t| *t == "New message from a neighbor"), "{said:?}");
+
+    // Only a box of the neighborhood is listened to, only about a family that
+    // lives there, and never about calls.
+    let notice = |family: &TestIdentity, category: &str| json!({
+        "nonce": crate::neighborhood::boxes::fresh_nonce().unwrap(),
+        "household_founder_pubkey": hex_encode(&family.member_pk), "category": category,
+        "actor_pubkey": hex_encode(&a.founder.member_pk), "personal": true,
+        "people": [hex_encode(&b.founder.member_pk)],
+    }).to_string().into_bytes();
+    let send = |key: &SigningKey, body: Vec<u8>| {
+        b.router.handle(&prefixed(signed_node_request(key, "POST", "/neighborhood/notice", body), "/d/hood")).status
+    };
+    assert_eq!(send(&SigningKey::from_bytes(&[77; 32]), notice(&b.founder, "direct_message")), 401);
+    assert_eq!(send(&a.key, notice(&c.founder, "direct_message")), 404);
+    assert_eq!(send(&a.key, notice(&b.founder, "call")), 400);
+    assert_eq!(send(&a.key, notice(&b.founder, "frontdoor_join_request")), 400);
+    quiet();
+    assert_eq!(send(&a.key, notice(&b.founder, "direct_message")), 200);
+    assert_eq!(next().as_deref(), Some("phone-of-b"));
+    remove_family(a, b, now + 1);
+    b.sync_from(a);
+    assert_ne!(send(&a.key, notice(&b.founder, "direct_message")), 200, "B left");
+    quiet();
+
+    // And no neighborhood holds a phone, a setting or a waiting notice.
+    for at in [a, c] {
+        let hood = at.hood();
+        let store = hood.store.lock().unwrap();
+        let kept: i64 = store.connection().query_row(
+            "SELECT count(*) FROM sqlite_master WHERE name IN ('push_tokens','notification_controls','notification_digest_queue')",
+            [], |r| r.get(0)).unwrap();
+        assert_eq!(kept, 0);
+    }
+}
+
+/// A neighborhood holds families. People and phones are let in, and taken
+/// off, by their family.
+#[test]
+fn a_neighborhood_signs_nobody_up() {
+    let hood = empty_state().with_neighborhood(true);
+    let founder = group_test_member(&hood, "Founder");
+    seed_hood_family(&hood, &founder.member_pk, &founder.member_pk, &[founder.member_pk]);
+    for (method, path) in [
+        ("POST", "/enroll/begin"),
+        ("POST", "/enroll/approve"),
+        ("GET", "/enroll/status"),
+        ("GET", "/enroll/pending"),
+        ("POST", "/enroll/presence-challenge"),
+        ("POST", "/family/remove"),
+        ("POST", "/devices/revoke"),
+    ] {
+        assert_ne!(route(path), Route::NotFound, "{path}");
+        let request = signed_request_with_body(&founder.signing, &founder.member_pk, method, path, "", now_epoch(), b"{}");
+        assert_eq!(handle_request(&hood, &request).status, 404, "{path}");
+    }
+}
+
+#[test]
+fn a_box_that_moves_tells_every_box_of_its_neighborhood() {
+    let now = now_epoch();
+    let (a, b, mut c) = street("move", now);
+    assert_eq!(b.knows(&c).as_deref(), Some("127.0.0.13"));
+    c.moved_to("127.0.0.23");
+    crate::neighborhood::boxes::tell_neighbors(&c.hood());
+    for other in [&a, &b] {
+        assert_eq!(other.knows(&c).as_deref(), Some("127.0.0.23"));
+        assert_eq!(other.ask(&c).unwrap().len(), 1, "and it is reached there");
+    }
+    // The founding box syncs with it, so that follows too.
+    let peers = a.hood().store.lock().unwrap().gossip_peers_fetch_all().unwrap();
+    let mut hosts: Vec<_> = peers.iter().map(|p| p.hostname.as_str()).collect();
+    hosts.sort_unstable();
+    assert_eq!(hosts, ["127.0.0.12", "127.0.0.23"]);
+
+    // A box that was off when it happened learns it from the founder's.
+    let late = StreetBox::open("move", 4, now, None);
+    late.join(&a, now + 1);
+    assert_eq!(late.knows(&c).as_deref(), Some("127.0.0.23"));
+}
+
+/// The ways a box could claim what it was not given.
+#[test]
+fn a_box_is_believed_only_about_itself_and_only_while_proven() {
+    use ed25519_dalek::Signer as _;
+    let now = now_epoch();
+    let (a, b, c) = street("proof", now);
+    let post = |to: &StreetBox, signer: &SigningKey, record: serde_json::Value| {
+        let body = json!({ "box": record }).to_string().into_bytes();
+        to.router.handle(&prefixed(signed_node_request(signer, "POST", "/neighborhood/box", body), "/d/hood")).status
+    };
+    let stranger = SigningKey::from_bytes(&[0x99; 32]);
+    let move_record = |key: &SigningKey, address: &str, at: u64| box_record(key, address, at).to_json();
+
+    // A stranger; a stranger someone paired; a member speaking for another.
+    assert_eq!(post(&b, &stranger, move_record(&stranger, "elsewhere", now + 5)), 401);
+    b.hood().store.lock().unwrap().node_trust_add(&stranger.verifying_key().to_bytes(), Some("x"), "pairing").unwrap();
+    assert_eq!(post(&b, &stranger, move_record(&stranger, "elsewhere", now + 5)), 401);
+    assert_eq!(post(&b, &c.key, move_record(&a.key, "elsewhere", now + 5)), 400);
+    let mut altered = move_record(&c.key, "elsewhere", now + 5);
+    altered["address"] = json!("somewhere-worse");
+    assert_eq!(post(&b, &c.key, altered), 400);
+    // An old address does not come back.
+    assert_eq!(post(&b, &c.key, move_record(&c.key, "older", now - 50)), 200);
+    assert_eq!(b.knows(&c).as_deref(), Some("127.0.0.13"));
+    // C cannot take B's place in the founding box's peers.
+    assert_eq!(post(&a, &c.key, move_record(&c.key, "127.0.0.12", now + 6)), 200);
+    let peers = a.hood().store.lock().unwrap().gossip_peers_fetch_all().unwrap();
+    assert!(peers.iter().any(|p| p.hostname == "127.0.0.12" && p.node_pubkey == b.node()));
+
+    // What a member's box could slip into the records it passes on. Each
+    // changes C's snapshot, which C signs, on its way to B.
+    b.hood().store.lock().unwrap().box_pair_for_family(&c.founder.member_pk, &c.at(), now).unwrap();
+    let pass_on = |row: serde_json::Value| {
+        let hood = c.hood();
+        let mut body = crate::sync::roster_body_json(&hood.store.lock().unwrap(), &c.node(), now).unwrap();
+        body["neighborhood_members"] = json!([row]);
+        let bytes = serde_json::to_vec(&body).unwrap();
+        body["signature"] = json!(hex_encode(&crate::sync::roster_sign(&c.key, &c.node(), now, &bytes)));
+        crate::sync::apply_peer_roster_snapshot(&b.hood().store.lock().unwrap(), &body).unwrap();
+    };
+    let intruder = make_identity(211, 212, "phone", now);
+    let node = stranger.verifying_key().to_bytes();
+    let row = |approver: &TestIdentity, name: &str, family: &TestIdentity, node: &[u8; 32], admitted: u64, accepted: u64| json!({
+        "household_founder_pubkey": hex_encode(&family.member_pk),
+        "household_name": "Intruder",
+        "neighborhood_founder_pubkey": hex_encode(&approver.member_pk),
+        "status": "active",
+        "admitted_at": admitted,
+        "admit_signature": hex_encode(&approver.member.sign(&crate::identity::neighborhood_admit_digest(
+            &approver.member_pk, &family.member_pk, admitted)).to_bytes()),
+        "accepted_at": accepted,
+        "accept_signature": hex_encode(&family.member.sign(&crate::identity::neighborhood_accept_digest(
+            &approver.member_pk, name, &family.member_pk, node, accepted)).to_bytes()),
+        "box_node_pubkey": hex_encode(node),
+    });
+    let is_member = |node: &[u8; 32]| b.hood().store.lock().unwrap().neighborhood_box_is_member(node).unwrap();
+    pass_on(row(&intruder, "Maple Clan", &intruder, &node, now, now));
+    assert!(!is_member(&node), "admitted by itself");
+    pass_on(row(&a.founder, "Birch Clan", &intruder, &node, now, now));
+    assert!(!is_member(&node), "in the same founder's other neighborhood");
+    let mut swapped = row(&a.founder, "Maple Clan", &intruder, &c.node(), now, now);
+    swapped["box_node_pubkey"] = json!(hex_encode(&node));
+    pass_on(swapped);
+    assert!(!is_member(&node), "a box its family never named");
+    pass_on(row(&a.founder, "Maple Clan", &intruder, &node, now, now));
+    assert!(is_member(&node), "the same row with nothing wrong is taken");
+
+    // The family names a new box: the old one is out, and an older copy of
+    // the row does not bring it back.
+    let new_box = SigningKey::from_bytes(&[0x9A; 32]).verifying_key().to_bytes();
+    pass_on(row(&a.founder, "Maple Clan", &intruder, &new_box, now, now + 1));
+    pass_on(row(&a.founder, "Maple Clan", &intruder, &node, now, now));
+    assert!(is_member(&new_box) && !is_member(&node));
+
+    // Removed, it cannot sign its own way back in.
+    let hood = b.hood();
+    {
+        let store = hood.store.lock().unwrap();
+        let mut gone = store.neighborhood_member_get(&intruder.member_pk).unwrap().unwrap();
+        gone.status = "removed".to_string();
+        gone.removed_at = Some(now + 2);
+        store.neighborhood_household_remove_safe(&gone).unwrap();
+    }
+    pass_on(row(&a.founder, "Maple Clan", &intruder, &new_box, now, now + 3));
+    assert!(!is_member(&new_box));
+    pass_on(row(&a.founder, "Maple Clan", &intruder, &new_box, now + 4, now + 5));
+    assert!(is_member(&new_box), "the founder admitted it again");
+}
+
+/// The address another box reached this one at stands until this box is
+/// configured with a different one.
+#[test]
+fn a_box_keeps_the_address_it_was_reached_at_until_it_is_set_differently() {
+    use crate::neighborhood::boxes::keep_own_box;
+    let at = |state: &ApiState, reached: Option<(&str, u16)>| {
+        let store = state.store.lock().unwrap();
+        let record = keep_own_box(state, &store, reached.map(|(h, p)| (h.to_string(), p))).unwrap();
+        record.map(|r| {
+            assert!(r.signature_valid());
+            (r.at.address, r.at.api_port, r.at.tls_cert_sha256.is_some(), r.updated_at)
+        })
+    };
+    let pinned = |state: ApiState, address: &str| {
+        state.with_node_identity(address.to_string(), 8000, 9000, None).with_tls_cert_sha256(Some("cd".repeat(32)))
+    };
+    let state = empty_state().with_neighborhood(true);
+    assert_eq!(at(&state, None), None, "nothing to say yet");
+    let state = pinned(state, "home-box");
+    let first = at(&state, None).unwrap();
+    assert_eq!((first.0.as_str(), first.1, first.2), ("home-box", 8000, true));
+    let public = at(&state, Some(("box.example.com", 443))).unwrap();
+    assert_eq!((public.0.as_str(), public.1, public.2), ("box.example.com", 443, false), "a proxy has its own certificate");
+    assert!(public.3 > first.3, "newer than the last, even in the same second");
+    assert_eq!(at(&state, None).unwrap(), public);
+    let state = pinned(state, "new-home");
+    assert_eq!(at(&state, None).unwrap().0, "new-home");
+
+    // A box nobody named calls itself node_01. No box can dial that.
+    let on_port = |state: ApiState, port| state.with_node_identity("node_01".to_string(), port, 9000, None);
+    let unnamed = on_port(empty_state().with_neighborhood(true), 8000);
+    assert_eq!(at(&unnamed, None), None);
+    assert_eq!(at(&unnamed, Some(("192.0.2.7", 8000))).unwrap().0, "192.0.2.7");
+    let unnamed = on_port(unnamed, 8001);
+    let moved = at(&unnamed, None).unwrap();
+    assert_eq!((moved.0.as_str(), moved.1), ("192.0.2.7", 8001), "its own port moves with it");
+    at(&unnamed, Some(("box.example.com", 443)));
+    let proxied = at(&on_port(unnamed, 8002), None).unwrap();
+    assert_eq!((proxied.0.as_str(), proxied.1), ("box.example.com", 443), "a proxy's port does not");
+}
+
+/// A phone replaces its list with this answer, so not knowing must never
+/// look like none.
+#[test]
+fn family_neighborhoods_refuses_when_a_neighborhood_cannot_be_read() {
+    let (router, founder, ..) = multi_hood_router();
+    assert_eq!(multi_hood_create(&router, &founder, "Maple Clan", now_epoch()).status, 200);
+    router.dataset_state("hood").unwrap().store.lock().unwrap()
+        .connection().execute_batch("DROP TABLE neighborhood_members;").unwrap();
+    let ask = signed_request(&founder.member, &founder.member_pk, "GET", "/family/neighborhoods", "", now_epoch());
+    assert_eq!(router.handle(&ask).status, 500);
 }
 
 fn multi_hood_join_body(
@@ -6822,7 +7277,6 @@ fn multi_hood_seed_clan(state: &ApiState, founder: &[u8; 32], name: &str, at: u6
         neighborhood_name: name.to_string(),
         neighborhood_founder_pubkey: *founder,
         household_id: hex_encode(founder),
-        founding_household_name: "Seed Household".to_string(),
         founded_at: at,
         signature: vec![0u8; 64],
     };
@@ -7147,7 +7601,7 @@ fn build_dataset_state_derives_hood_founder_through_store_resolver() {
     let seed_active_member =
         |store: &Arc<Mutex<Store>>, household: &[u8; 32], founder: &[u8; 32]| {
             let s = store.lock().unwrap();
-            s.seed_active_member(household, "Household", founder, now);
+            s.seed_active_member(household, founder, now);
         };
     // Pre-clan stage: active member rows name the foreign
     // founder; no clan_config has landed. Resolver -> hb, so
@@ -9734,7 +10188,6 @@ use crate::api::bench::{
     bench_cache_control, bench_content_type, constant_time_eq, strip_api_prefix,
 };
 use crate::api::paths::allowed_methods_for;
-use crate::api::datasets::primary_family_member_pubkeys;
 use crate::api::http::{find_subslice, read_request, ReadRequestResult, write_response};
 use crate::locations::routes::{client_request_to_envelope, envelope_recipients_have_keywraps};
 use crate::remoteinvites::routes::{REMOTE_INVITE_MAX_FAILED_ATTEMPTS, REMOTE_INVITE_TTL_SECONDS};
@@ -13574,9 +14027,10 @@ fn hood_pair_approve_bootstrap_empty_store_local_founder_only() {
     let hood_c = empty_state().with_neighborhood(true);
     let found = handle_request(
         &hood_c,
-        &signed_request_with_body(&fa.member, &fa.member_pk, "POST", "/neighborhood/found", "", now, &multi_hood_found_body(&fa, "Maple Clan", "Founding Household", now)),
+        &signed_request_with_body(&fa.member, &fa.member_pk, "POST", "/neighborhood/found", "", now, &multi_hood_found_body(&fa, "Maple Clan", now)),
     );
     assert_eq!(found.status, 200, "found hood_c: {}", String::from_utf8_lossy(&found.body));
+    hood_c.store.lock().unwrap().family_says(&fa.member_pk, &[], &[]);
     let hood_c = hood_c.with_home_carry(Some(primary_b.store.clone()), None);
     let peer2_node = SigningKey::from_bytes(&[0xA7; 32]);
     let peer2_pk = peer2_node.verifying_key().to_bytes();
@@ -14249,6 +14703,37 @@ fn wake_listener(
     (format!("http://{addr}/v1/wake"), rx)
 }
 
+/// What the wake service turns down was not sent, unless it says the token
+/// is dead.
+#[test]
+fn a_refused_wake_was_not_sent() {
+    use crate::push::{UreqWakeSender, WakeKind, WakeSender};
+    let to = crate::push::tables::PushTokenRecord {
+        member_pubkey: [1; 32],
+        device_pubkey: [2; 32],
+        platform: "apns-alert".to_string(),
+        token: "faketoken".to_string(),
+        environment: "sandbox".to_string(),
+        updated_at: 0,
+    };
+    for (status, reply, sent) in [
+        ("200 OK", "{\"dead\":false}", Ok(false)),
+        ("400 Bad Request", "{\"detail\":\"no such platform\"}", Err(())),
+        ("410 Gone", "{\"dead\":true}", Ok(true)),
+    ] {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/v1/wake", listener.local_addr().unwrap());
+        let answering = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            assert!(matches!(read_request(&mut stream), ReadRequestResult::Ok(_)));
+            let head = format!("HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n", reply.len());
+            stream.write_all(format!("{head}Connection: close\r\n\r\n{reply}").as_bytes()).unwrap();
+        });
+        assert_eq!(UreqWakeSender.send_wake(&url, "secret", WakeKind::Notice, &to).map_err(|_| ()), sent, "{status}");
+        answering.join().unwrap();
+    }
+}
+
 fn wake_state(url: String) -> ApiState {
     empty_state().with_wake_service(Some(Arc::new(crate::push::WakeService::new(
         url,
@@ -14452,6 +14937,7 @@ fn push_invite_wakes_recipient_tokens_only() {
     assert_eq!(wakes[1].body["token"], "faketoken-b-fcm-1");
     for wake in &wakes {
         assert_eq!(wake.secret, "test-wake-secret");
+        assert_eq!(wake.body["kind"], "call");
     }
     // Nobody else is woken (not C, not the sender).
     assert!(rx
@@ -14700,7 +15186,7 @@ fn push_dm_end_to_end_wakes_recipient_only() {
             &state,
             member,
             "/push/register",
-            json!({"platform":"apns","token":token}),
+            json!({"platform":"apns-alert","token":token}),
         );
         assert_eq!(resp.status, 200);
     }
@@ -14739,6 +15225,26 @@ fn push_dm_end_to_end_wakes_recipient_only() {
         .recv_timeout(std::time::Duration::from_secs(10))
         .expect("direct message should wake the recipient");
     assert_eq!(wake.body["token"], "faketoken-b-dm");
+    // The push says that there is something, and nothing about it.
+    assert_eq!(
+        wake.body,
+        json!({"kind":"notice","platform":"apns-alert","token":"faketoken-b-dm","environment":"sandbox"})
+    );
+    // The phone asks its own box what it was, and is told once.
+    assert_eq!(route("/push/notices"), Route::PushNotices);
+    assert_eq!(handle_request(&state, &bare_request("POST", "/push/notices")).status, 401);
+    let told = |who: &GroupTestMember, body: serde_json::Value| {
+        let resp = push_call(&state, who, "/push/notices", body);
+        assert_eq!(resp.status, 200, "{}", String::from_utf8_lossy(&resp.body));
+        body_json(&resp)
+    };
+    let first = told(&b, json!({}));
+    assert_eq!(first["notices"].as_array().unwrap().len(), 1);
+    assert_eq!(first["notices"][0]["text"], "New message from A");
+    assert_eq!(first["notices"][0]["id"], first["latest"]);
+    assert_eq!(told(&b, json!({"after": first["latest"]}))["notices"], json!([]));
+    assert_eq!(told(&c, json!({}))["notices"], json!([]));
+    assert_eq!(push_call(&state, &b, "/push/notices", json!({"after": "x"})).status, 400);
     assert!(rx.recv_timeout(std::time::Duration::from_millis(500)).is_err());
 }
 
@@ -14752,7 +15258,7 @@ fn push_announcement_end_to_end_digests_for_kid() {
         &state,
         &kid,
         "/push/register",
-        json!({"platform":"apns","token":"faketoken-kid-ann"}),
+        json!({"platform":"apns-alert","token":"faketoken-kid-ann"}),
     );
     assert_eq!(resp.status, 200);
     let ann = crate::intercom::build_house_announcement_envelope(
@@ -14816,13 +15322,7 @@ fn push_game_invite_end_to_end_wakes_invited_player() {
 fn push_neighborhood_knock_end_to_end_wakes_founder_and_super_approvers() {
     use crate::family::tables::HouseholdMemberRole;
     let (url, rx) = wake_listener("{\"dead\":false}");
-    // The host family's home store is the authoritative owner of
-    // its members' roles: the founder is Founder there and the
-    // other approver is SuperUser there. Their hood-store users
-    // rows (test scaffolding only) say no such thing, and the
-    // hood roster carries pubkeys only, so a decision that
-    // re-derives roles from the hood store alone can only ever
-    // call the super user a kid.
+    // The host family's home store owns its members' roles.
     let home = empty_state();
     let hood = wake_state(url)
         .with_neighborhood(true);
@@ -14842,6 +15342,10 @@ fn push_neighborhood_knock_end_to_end_wakes_founder_and_super_approvers() {
         store
             .user_register_with_role(&host_member.member_pk, "KnockHostMember", HouseholdMemberRole::User)
             .unwrap();
+        for person in [&host_founder, &host_super, &host_member] {
+            let cert = crate::identity::issue_device_certificate(&person.ks, "phone", now_epoch(), 0).unwrap();
+            store.device_add(&cert, now_epoch()).unwrap();
+        }
     }
     let hood = hood.with_hood_homes(crate::hood_homes::HoodHomeStores::with_entry(
         host_founder.member_pk,
@@ -14860,36 +15364,15 @@ fn push_neighborhood_knock_end_to_end_wakes_founder_and_super_approvers() {
         &visitor_founder.member_pk,
         &[visitor_founder.member_pk],
     );
-    // The model fix in one line: judged through the home-store
-    // owner, the non-founder super user is an adult super user
-    // (not the kid `User` the pubkey-only hood roster reads),
-    // while the plain host member stays the kid role.
-    {
-        let store = hood.store.lock().unwrap();
-        assert_eq!(
-            crate::push::role_in_scope(&store, Some(&hood.hood_homes), &host_super.member_pk),
-            HouseholdMemberRole::SuperUser
-        );
-        assert_eq!(
-            crate::push::role_in_scope(&store, Some(&hood.hood_homes), &host_member.member_pk),
-            HouseholdMemberRole::User
-        );
-        assert_eq!(
-            crate::push::role_in_scope(&store, Some(&hood.hood_homes), &host_founder.member_pk),
-            HouseholdMemberRole::Founder
-        );
-    }
     for (member, token) in [
         (&host_founder, "faketoken-host-founder-knock"),
         (&host_super, "faketoken-host-super-knock"),
         (&host_member, "faketoken-host-member-knock"),
     ] {
-        let resp = push_call(
-            &hood,
-            member,
-            "/push/register",
-            json!({"platform":"apns","token":token}),
-        );
+        let body = json!({"platform":"apns-alert","token":token});
+        // A family holds its phones; a neighborhood takes none.
+        assert_eq!(push_call(&hood, member, "/push/register", body.clone()).status, 404);
+        let resp = push_call(&home, member, "/push/register", body);
         assert_eq!(resp.status, 200, "register {token}: {}", String::from_utf8_lossy(&resp.body));
     }
     let (status, knock) = guest_knock(
@@ -14945,7 +15428,7 @@ fn push_frontdoor_end_to_end_wakes_founder_and_super() {
             &state,
             member,
             "/push/register",
-            json!({"platform":"apns","token":token}),
+            json!({"platform":"apns-alert","token":token}),
         );
         assert_eq!(resp.status, 200, "register {token}: {}", String::from_utf8_lossy(&resp.body));
     }
@@ -15019,7 +15502,7 @@ fn push_watch_end_to_end_wakes_other_household_member() {
         &state,
         &b,
         "/push/register",
-        json!({"platform":"apns","token":"faketoken-b-watch"}),
+        json!({"platform":"apns-alert","token":"faketoken-b-watch"}),
     );
     assert_eq!(resp.status, 200);
     let now = now_epoch();
@@ -16646,10 +17129,11 @@ fn hood_pair_deny_follows_the_approve_rule() {
         &founded_hood,
         &signed_request_with_body(
             &hood_founder.member, &hood_founder.member_pk, "POST", "/neighborhood/found", "", now,
-            &multi_hood_found_body(&hood_founder, "Maple Clan", "Founding Household", now),
+            &multi_hood_found_body(&hood_founder, "Maple Clan", now),
         ),
     );
     assert_eq!(found.status, 200);
+    founded_hood.store.lock().unwrap().family_says(&hood_founder.member_pk, &[], &[]);
     for (hood, denier, refused) in [
         (&empty_hood, &home_founder, &stranger),
         (&founded_hood, &hood_founder, &home_founder),

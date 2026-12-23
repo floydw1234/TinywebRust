@@ -67,7 +67,7 @@ use crate::watch::routes::{
 };
 use crate::calls::routes::{handle_call_signals, handle_call_stats, handle_turn_credentials};
 use crate::push::routes::{
-    handle_push_controls_get, handle_push_controls_put, handle_push_register,
+    handle_push_controls_get, handle_push_controls_put, handle_push_notices, handle_push_register,
     handle_push_unregister,
 };
 use crate::tv::routes::{handle_watch_chat, handle_watch_couch, handle_watch_tv};
@@ -78,7 +78,7 @@ use crate::rsvp::routes::handle_event_rsvps;
 use crate::lobby::routes::{handle_lobby_presence, handle_lobby_signals};
 use crate::intercom::routes::handle_announcements;
 use crate::chores::routes::handle_chores;
-use crate::api::paths::{allowed_methods_for, neighborhood_refuses_route, relay_allows_route};
+use crate::api::paths::{allowed_methods_for, asks_who_lives_here, neighborhood_refuses_route, relay_allows_route};
 use crate::api::auth::handle_login;
 use crate::enroll::routes::{
     EnrollBeginThrottle, handle_enroll_approve, handle_enroll_begin, handle_enroll_pending,
@@ -109,7 +109,7 @@ use crate::household::routes::{
 };
 use crate::family::routes::{
     handle_family_parent_links_add, handle_family_parent_links_get,
-    handle_family_parent_links_remove, handle_family_remove, handle_family_roles_get,
+    handle_family_neighborhoods, handle_family_parent_links_remove, handle_family_remove, handle_family_roles_get,
     handle_family_roles_set,
 };
 use crate::visibility::routes::{handle_family_visibility_get, handle_family_visibility_put};
@@ -130,7 +130,7 @@ use crate::boxpairing::routes::{
 use crate::neighborhood::routes::{
     handle_neighborhood_accept, handle_neighborhood_admit, handle_neighborhood_clan,
     handle_neighborhood_decline, handle_neighborhood_found, handle_neighborhood_members,
-    handle_neighborhood_remove, handle_neighborhood_roster, handle_neighborhood_withdraw,
+    handle_neighborhood_remove, handle_neighborhood_family, handle_neighborhood_withdraw,
 };
 use crate::frontdoor::routes::{
     handle_frontdoor_accept, handle_frontdoor_decline, handle_frontdoor_declined,
@@ -218,6 +218,9 @@ pub struct ApiState {
     pub node_gossip_port: u16,
     /// This box's node Ed25519 public key (pair-status peer info).
     pub node_pubkey: Option<[u8; PUBKEY_SIZE]>,
+    /// The key this box signs with, when it is not the one loaded for
+    /// the whole process ([`Self::node_key`]).
+    pub node_signing_key: Option<ed25519_dalek::SigningKey>,
     /// This dataset's own reader (encryption) Ed25519 public key, a
     /// SEPARATE keypair from the node signing key (Brief S1) and
     /// from every sibling dataset's reader key (shim-pin-lifecycle);
@@ -290,6 +293,7 @@ impl ApiState {
             node_api_port: 0,
             node_gossip_port: 0,
             node_pubkey: None,
+            node_signing_key: None,
             reader_pubkey: None,
             scanner: None,
             dataset_light: false,
@@ -325,6 +329,7 @@ impl ApiState {
             node_api_port: 0,
             node_gossip_port: 0,
             node_pubkey: None,
+            node_signing_key: None,
             reader_pubkey: None,
             scanner: None,
             dataset_light: false,
@@ -379,11 +384,15 @@ impl ApiState {
     /// P5: mark this dataset as a neighborhood space.
     pub fn with_neighborhood(mut self, neighborhood: bool) -> Self {
         self.is_neighborhood = neighborhood;
-        crate::store::lock_store(&self.store).set_dataset_kind(if neighborhood {
-            DatasetKind::Neighborhood
-        } else {
-            DatasetKind::Home
-        });
+        {
+            let mut store = crate::store::lock_store(&self.store);
+            store.set_dataset_kind(if neighborhood { DatasetKind::Neighborhood } else { DatasetKind::Home });
+            if neighborhood {
+                if let Err(e) = store.drop_phone_tables() {
+                    eprintln!("push: a neighborhood keeps its phone list: {e}");
+                }
+            }
+        }
         self
     }
 
@@ -433,6 +442,27 @@ impl ApiState {
         self.node_gossip_port = gossip_port;
         self.node_pubkey = node_pubkey;
         self
+    }
+
+    /// Sign with this key instead of the one loaded for the process.
+    pub fn with_node_signing_key(mut self, key: Option<ed25519_dalek::SigningKey>) -> Self {
+        self.node_signing_key = key;
+        self
+    }
+
+    /// This box's node key, public and signing, when it has one.
+    pub(crate) fn node_key(&self) -> Option<([u8; PUBKEY_SIZE], ed25519_dalek::SigningKey)> {
+        match &self.node_signing_key {
+            Some(key) => Some((key.verifying_key().to_bytes(), key.clone())),
+            None => crate::sync::own_node_key(),
+        }
+    }
+
+    /// Have the member families say who lives in them, if they have not
+    /// just done so (`crate::neighborhood::people`).
+    pub(crate) fn ask_families(&self) {
+        let node = self.node_key();
+        crate::neighborhood::people::ask_families(&self.store, &self.hood_homes, node.as_ref());
     }
 
     /// TLS certificate SHA-256 fingerprint (hex) for API discovery
@@ -566,6 +596,10 @@ fn handle_box_request(
             request.method, request.path
         );
         return Response::json_error(403, "relay serves encrypted traffic only");
+    }
+
+    if state.is_neighborhood && asks_who_lives_here(&route(&request.path)) {
+        state.ask_families();
     }
 
     match route(&request.path) {
@@ -821,6 +855,10 @@ fn handle_box_request(
             "POST" => handle_family_remove(state, request),
             _ => Response::json_error(405, "Method Not Allowed"),
         },
+        Route::FamilyNeighborhoods => match request.method.as_str() {
+            "GET" => handle_family_neighborhoods(state, request, on_box),
+            _ => Response::json_error(405, "Method Not Allowed"),
+        },
         Route::WatchItems => match request.method.as_str() {
             "GET" => handle_watch_items(state, request),
             _ => Response::json_error(405, "Method Not Allowed"),
@@ -855,6 +893,10 @@ fn handle_box_request(
         },
         Route::PushUnregister => match request.method.as_str() {
             "POST" => handle_push_unregister(state, request),
+            _ => Response::json_error(405, "Method Not Allowed"),
+        },
+        Route::PushNotices => match request.method.as_str() {
+            "POST" => handle_push_notices(state, request),
             _ => Response::json_error(405, "Method Not Allowed"),
         },
         Route::PushControls => match request.method.as_str() {
@@ -1018,8 +1060,16 @@ fn handle_box_request(
             "POST" => handle_neighborhood_invite(state, request, on_box),
             _ => Response::json_error(405, "Method Not Allowed"),
         },
-        Route::NeighborhoodRoster => match request.method.as_str() {
-            "POST" => handle_neighborhood_roster(state, request),
+        Route::NeighborhoodFamily => match request.method.as_str() {
+            "GET" => handle_neighborhood_family(state, request, on_box),
+            _ => Response::json_error(405, "Method Not Allowed"),
+        },
+        Route::NeighborhoodBox => match request.method.as_str() {
+            "POST" => crate::neighborhood::boxes::handle_neighborhood_box(state, request),
+            _ => Response::json_error(405, "Method Not Allowed"),
+        },
+        Route::NeighborhoodNotice => match request.method.as_str() {
+            "POST" => crate::neighborhood::notices::handle_neighborhood_notice(state, request, on_box),
             _ => Response::json_error(405, "Method Not Allowed"),
         },
         Route::NeighborhoodVisitKnock => match request.method.as_str() {

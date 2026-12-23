@@ -2,8 +2,8 @@
 //!
 //! One owner per dataset kind. [`FamilyMembership`] answers from the
 //! family's own users, roles and devices. [`NeighborhoodMembership`]
-//! answers from the neighborhood's member rows and family rosters,
-//! never from a `users` table: a neighborhood has no users. The two
+//! answers from the neighborhood's member families and what each says
+//! about who lives there: a neighborhood has no users. The two
 //! share this interface and no code.
 //!
 //! Callers ask [`Store::membership`] and never branch on the dataset

@@ -564,19 +564,27 @@ pub fn neighborhood_admit_digest(
 
 /// Signing digest for a household's neighborhood acceptance:
 /// `SHA256("TWNBHACCEPT\0" || neighborhood_founder (32) ||
-/// household_founder (32) || accepted_at (u64 LE))`.
+/// SHA256(neighborhood_name) || household_founder (32) ||
+/// box_node_pubkey (32) || accepted_at (u64 LE))`.
+/// It names the box the family lives on, so every box of the
+/// neighborhood can check for itself which box speaks for the family,
+/// and the neighborhood, so it is good for no other one.
 /// What the household is called is not signed: a family is its
 /// founder's key, and its name may change. Signed by the household founder's
 /// member key.
 pub fn neighborhood_accept_digest(
     neighborhood_founder: &[u8; SIGN_PUBKEY_SIZE],
+    neighborhood_name: &str,
     household_founder: &[u8; SIGN_PUBKEY_SIZE],
+    box_node_pubkey: &[u8; SIGN_PUBKEY_SIZE],
     accepted_at: u64,
 ) -> [u8; 32] {
     let mut hasher = Sha256::new();
     hasher.update(NEIGHBORHOOD_ACCEPT_DOMAIN);
     hasher.update(neighborhood_founder);
+    hasher.update(sha256(neighborhood_name.as_bytes()));
     hasher.update(household_founder);
+    hasher.update(box_node_pubkey);
     hasher.update(accepted_at.to_le_bytes());
     hasher.finalize().into()
 }
@@ -601,11 +609,19 @@ pub fn verify_neighborhood_admit(
 /// Verify a neighborhood acceptance signature (household founder).
 pub fn verify_neighborhood_accept(
     neighborhood_founder: &[u8; SIGN_PUBKEY_SIZE],
+    neighborhood_name: &str,
     household_founder: &[u8; SIGN_PUBKEY_SIZE],
+    box_node_pubkey: &[u8; SIGN_PUBKEY_SIZE],
     accepted_at: u64,
     signature: &[u8],
 ) -> Result<()> {
-    let digest = neighborhood_accept_digest(neighborhood_founder, household_founder, accepted_at);
+    let digest = neighborhood_accept_digest(
+        neighborhood_founder,
+        neighborhood_name,
+        household_founder,
+        box_node_pubkey,
+        accepted_at,
+    );
     match verify_signature(household_founder, &digest, signature) {
         Ok(()) => Ok(()),
         Err(e) => {
@@ -778,7 +794,7 @@ pub const NEIGHBORHOOD_VISIT_ADMIT_DOMAIN: &[u8] = b"TWVISITADMIT\0";
 /// knocked_at (u64 LE))`. Signed by the
 /// visitor's member key, or by the sponsoring parent's member key
 /// for a kid visitor (the API checks that signer against the
-/// visitor family's stored hood roster). The server generates
+/// visitor's own family). The server generates
 /// the `visit_id` at knock time, so it is not in this digest.
 pub fn neighborhood_visit_knock_digest(
     visitor: &[u8; SIGN_PUBKEY_SIZE],
@@ -871,51 +887,6 @@ pub fn verify_neighborhood_visit_admit(
             eprintln!(
                 "identity: rejected guest visit admit visit={visit_id}: {e}"
             );
-            Err(e)
-        }
-    }
-}
-
-/// Domain separator for the founder-signed family roster digest.
-pub const NEIGHBORHOOD_ROSTER_DOMAIN: &[u8] = b"TWNBHROSTER\0";
-
-/// Signing digest for a family's neighborhood roster record:
-/// `SHA256("TWNBHROSTER\0" || household_founder (32) ||
-/// member_count (u64 LE) || member pubkeys (32 each, sorted
-/// ascending) || updated_at (u64 LE))`. Signed by the household
-/// founder's member key; the roster attests which member keys
-/// belong to that family in the neighborhood.
-pub fn neighborhood_roster_digest(
-    household_founder: &[u8; SIGN_PUBKEY_SIZE],
-    member_pubkeys: &[[u8; SIGN_PUBKEY_SIZE]],
-    updated_at: u64,
-) -> [u8; 32] {
-    let mut sorted: Vec<[u8; SIGN_PUBKEY_SIZE]> = member_pubkeys.to_vec();
-    sorted.sort();
-    sorted.dedup();
-    let mut hasher = Sha256::new();
-    hasher.update(NEIGHBORHOOD_ROSTER_DOMAIN);
-    hasher.update(household_founder);
-    hasher.update((sorted.len() as u64).to_le_bytes());
-    for member in &sorted {
-        hasher.update(member);
-    }
-    hasher.update(updated_at.to_le_bytes());
-    hasher.finalize().into()
-}
-
-/// Verify a family roster signature (household founder).
-pub fn verify_neighborhood_roster(
-    household_founder: &[u8; SIGN_PUBKEY_SIZE],
-    member_pubkeys: &[[u8; SIGN_PUBKEY_SIZE]],
-    updated_at: u64,
-    signature: &[u8],
-) -> Result<()> {
-    let digest = neighborhood_roster_digest(household_founder, member_pubkeys, updated_at);
-    match verify_signature(household_founder, &digest, signature) {
-        Ok(()) => Ok(()),
-        Err(e) => {
-            eprintln!("identity: rejected neighborhood roster household={}: {e}", hex(household_founder));
             Err(e)
         }
     }
@@ -1603,6 +1574,6 @@ mod tests {
     fn neighborhood_approval_digests_known_answers() {
         let (neighborhood, household) = ([0x11u8; 32], [0x22u8; 32]);
         assert_eq!(hex(&neighborhood_admit_digest(&neighborhood, &household, 1_800_000_000)), "29a8f3673a564b080a27f84052fdec73d22a7119bffd4312a08553db003d2f4a");
-        assert_eq!(hex(&neighborhood_accept_digest(&neighborhood, &household, 1_800_000_000)), "dfea226adc626f80370741a1b9ced31e081da310f1758d098d23989ae3d79a9b");
+        assert_eq!(hex(&neighborhood_accept_digest(&neighborhood, "Maple Clan", &household, &[0x33; 32], 1_800_000_000)), "47b33ad1935653df9782e61a47269f8fbd85bf03f302c3f8b10c407556649604");
     }
 }

@@ -5,10 +5,9 @@ use serde_json::json;
 use std::sync::{Arc, Mutex, OnceLock, RwLock};
 
 use crate::api::{
-    ApiState, handle_box_request, hex_decode, hex_decode_32, hex_encode, json_body, json_hex_32,
+    ApiState, handle_box_request, hex_decode, hex_encode, json_body, json_hex_32,
     now_epoch,
 };
-use crate::neighborhood::routes::neighborhood_reject;
 use crate::neighborhood::routes::neighborhood_member_json;
 use crate::neighborhood::routes::hood_retirement_due;
 use crate::neighborhood::tables::NeighborhoodIdentity;
@@ -67,176 +66,6 @@ pub(crate) fn hood_home_founder_authorized(
         }
     }
     Ok(false)
-}
-
-pub(crate) fn family_roster_json(roster: &crate::neighborhood::tables::NeighborhoodFamilyRoster) -> serde_json::Value {
-    json!({
-        "household_founder_pubkey": hex_encode(&roster.household_founder_pubkey),
-        "member_pubkeys": roster.member_pubkeys.iter().map(|k| hex_encode(k)).collect::<Vec<_>>(),
-        "updated_at": roster.updated_at,
-        "signature": hex_encode(&roster.signature),
-    })
-}
-
-/// Parse the optional founder-signed `family_roster` object of a
-/// found/accept/roster body: `{member_pubkeys: [hex],
-/// updated_at, signature}` with the signature by the household
-/// founder over `identity::neighborhood_roster_digest`.
-/// `Ok(None)` when the field is absent.
-pub(crate) fn parse_family_roster_body(
-    body: &serde_json::Value,
-    household_founder: &[u8; PUBKEY_SIZE],
-) -> std::result::Result<Option<crate::neighborhood::tables::NeighborhoodFamilyRoster>, Response> {
-    let Some(raw) = body.get("family_roster") else {
-        return Ok(None);
-    };
-    if raw.is_null() {
-        return Ok(None);
-    }
-    let bad = |msg: &str| Response::json_error(400, msg);
-    let Some(list) = raw.get("member_pubkeys").and_then(|v| v.as_array()) else {
-        return Err(bad("Missing or invalid family_roster.member_pubkeys"));
-    };
-    if list.is_empty() || list.len() > 256 {
-        return Err(bad("Missing or invalid family_roster.member_pubkeys"));
-    }
-    let mut member_pubkeys = Vec::new();
-    for entry in list {
-        let Some(member) = entry.as_str().and_then(hex_decode_32) else {
-            return Err(bad("Missing or invalid family_roster.member_pubkeys"));
-        };
-        member_pubkeys.push(member);
-    }
-    let Some(updated_at) = raw.get("updated_at").and_then(|v| v.as_u64()) else {
-        return Err(bad("Missing or invalid family_roster.updated_at"));
-    };
-    let Some(signature) = raw
-        .get("signature")
-        .and_then(|v| v.as_str())
-        .and_then(hex_decode)
-        .filter(|b| b.len() == 64)
-    else {
-        return Err(bad("Missing or invalid family_roster.signature"));
-    };
-    if crate::identity::verify_neighborhood_roster(
-        household_founder,
-        &member_pubkeys,
-        updated_at,
-        &signature,
-    )
-    .is_err()
-    {
-        neighborhood_reject("family roster signature rejected");
-        return Err(Response::json_error(401, "Invalid family roster signature"));
-    }
-    Ok(Some(crate::neighborhood::tables::NeighborhoodFamilyRoster {
-        household_founder_pubkey: *household_founder,
-        member_pubkeys,
-        updated_at,
-        signature,
-    }))
-}
-
-/// The resident member pubkeys of a family's primary dataset:
-/// active, non-removed resident rows (helpers never propagate
-/// to a neighborhood).
-pub(crate) fn primary_family_member_pubkeys(store: &Store) -> Vec<[u8; PUBKEY_SIZE]> {
-    match store.roster_users_list() {
-        Ok(rows) => rows
-            .iter()
-            .filter(|r| {
-                r.is_active
-                    && r.removed_at.is_none()
-                    && r.membership_kind == crate::family::tables::MembershipKind::Resident
-            })
-            .map(|r| r.pubkey)
-            .collect(),
-        Err(_) => Vec::new(),
-    }
-}
-
-/// Record a family's HOME roster in the hood store after a
-/// successful found/accept. A founder-signed roster supplied in
-/// the request wins; otherwise, when this box's primary dataset
-/// is that family's own (its founder matches), the roster is
-/// read from the primary dataset; otherwise only the founder —
-/// attested by the found/accept proof itself — is recorded
-/// until the founder pushes a signed roster. A newer stored
-/// roster is never replaced by an older one. Non-fatal: the
-/// founding/acceptance writes have already committed.
-///
-/// Hood membership is roster plus `neighborhood_members` only;
-/// devices for roster members are replicated into the hood store
-/// when this box holds the family's home dataset (otherwise
-/// roster sync supplies device rows). No hood `users` rows.
-pub(crate) fn record_family_home(
-    state: &ApiState,
-    store: &Store,
-    household_founder: &[u8; PUBKEY_SIZE],
-    household_name: &str,
-    supplied: Option<crate::neighborhood::tables::NeighborhoodFamilyRoster>,
-    at: u64,
-) {
-    let roster = match supplied {
-        Some(roster) => roster,
-        None => {
-            let mut members = vec![*household_founder];
-            if let Some((home_store, _)) = state.hood_homes.get(household_founder) {
-                let home = crate::store::lock_store(&home_store);
-                if home
-                    .member_role_founders_pubkey()
-                    .ok()
-                    .flatten()
-                    == Some(*household_founder)
-                {
-                    members = primary_family_member_pubkeys(&home);
-                }
-            }
-            crate::neighborhood::tables::NeighborhoodFamilyRoster {
-                household_founder_pubkey: *household_founder,
-                member_pubkeys: members,
-                updated_at: at,
-                signature: Vec::new(),
-            }
-        }
-    };
-    let mut members = roster.member_pubkeys.clone();
-    if !members.contains(household_founder) {
-        members.push(*household_founder);
-    }
-    if let Ok(Some(existing)) = store.neighborhood_family_roster_get(household_founder) {
-        if existing.updated_at > roster.updated_at {
-            return;
-        }
-    }
-    if let Err(e) = store.neighborhood_family_roster_set(&roster) {
-        neighborhood_reject(&format!("hood family roster record failed: {e}"));
-    }
-    replicate_hood_family_devices_from_home(state, store, household_founder, &members, at);
-}
-
-/// Copy active home-device rows onto the hood store for one
-/// family's roster members when this box holds that family's
-/// home dataset (`hood_homes` carry). Roster ingest paths call
-/// this after the family roster lands; peers without the home
-/// dataset rely on roster snapshot device merge instead. The
-/// adoption rule itself lives on `HoodHomeStores` (shared with
-/// sync roster apply); this wrapper only adds api-layer logging.
-pub(crate) fn replicate_hood_family_devices_from_home(
-    state: &ApiState,
-    hood_store: &Store,
-    household_founder: &[u8; PUBKEY_SIZE],
-    members: &[[u8; PUBKEY_SIZE]],
-    at: u64,
-) {
-    if let Err(e) = state.hood_homes.adopt_family_devices_from_home(
-        hood_store,
-        household_founder,
-        members,
-        at,
-    ) {
-        neighborhood_reject(&format!("hood device replication failed: {e}"));
-    }
 }
 
 /// Routes requests across every dataset this box serves: the
@@ -472,7 +301,10 @@ enum JoinChange {
 impl DatasetRouter {
     pub fn new(primary: ApiState) -> Self {
         DatasetRouter {
-            hood_homes: crate::hood_homes::HoodHomeStores::default(),
+            hood_homes: crate::hood_homes::HoodHomeStores::register(
+                primary.store.clone(),
+                primary.scanner.clone(),
+            ),
             primary,
             extras: Arc::new(RwLock::new(Vec::new())),
             neighborhood_storage: NeighborhoodStorage::default(),
@@ -633,13 +465,14 @@ impl DatasetRouter {
             self.box_identity.node_gossip_port,
             self.box_identity.node_pubkey,
         )
+        .with_node_signing_key(self.primary.node_signing_key.clone())
         .with_tls_cert_sha256(self.box_identity.tls_cert_sha256.clone())
         .with_scanner(scanner)
         .with_dataset_light(posture == DatasetPosture::Light)
         .with_neighborhood(is_neighborhood)
         .with_validator_off(validator_off);
         if is_neighborhood {
-            state = state.with_hood_homes(self.effective_hood_homes());
+            state = state.with_hood_homes(self.hood_homes.clone());
         }
         Ok(state)
     }
@@ -670,23 +503,12 @@ impl DatasetRouter {
         self.bench.is_some()
     }
 
-    /// Home stores every neighborhood dataset on this router uses:
-    /// explicit `with_hood_homes`, else register the primary household.
-    fn effective_hood_homes(&self) -> crate::hood_homes::HoodHomeStores {
-        if !self.hood_homes.local_household_founders().is_empty() {
-            return self.hood_homes.clone();
-        }
-        crate::hood_homes::HoodHomeStores::register(
-            self.primary.store.clone(),
-            self.primary.scanner.clone(),
-        )
-    }
-
     /// Add one additional dataset served under `/d/<name>/`.
     pub fn with_dataset(self, name: impl Into<String>, mut state: ApiState) -> Self {
         if state.is_neighborhood && state.hood_homes.local_household_founders().is_empty() {
-            state.hood_homes = self.effective_hood_homes();
+            state.hood_homes = self.hood_homes.clone();
         }
+        self.keep_home(&state);
         self.extras.write().unwrap().push((name.into(), state));
         self
     }
@@ -706,6 +528,14 @@ impl DatasetRouter {
         self
     }
 
+    /// Every neighborhood on this box reads a family that lives here
+    /// directly.
+    fn keep_home(&self, state: &ApiState) {
+        if !state.is_neighborhood {
+            self.hood_homes.add(state.store.clone(), state.scanner.clone());
+        }
+    }
+
     /// Register a dataset at runtime; `false` when the name is taken.
     pub fn register_dataset(&self, name: impl Into<String>, state: ApiState) -> bool {
         let name = name.into();
@@ -715,6 +545,7 @@ impl DatasetRouter {
         }
         extras.push((name.clone(), state.clone()));
         drop(extras);
+        self.keep_home(&state);
         self.sync_dataset(name, state);
         true
     }
@@ -741,6 +572,8 @@ impl DatasetRouter {
         let serving: Vec<(String, ApiState)> = self.extras.read().unwrap().clone();
         for (name, state) in serving {
             crate::neighborhood::routes::resume_joins(&state);
+            // This box may have moved while it was off.
+            state.request_sync(5);
             self.sync_dataset(name, state);
         }
     }
@@ -791,6 +624,15 @@ impl DatasetRouter {
             .collect()
     }
 
+    /// Every neighborhood served here, once copies due for retirement
+    /// are gone.
+    pub(crate) fn current_neighborhoods(&self) -> Vec<(String, ApiState)> {
+        self.neighborhoods()
+            .into_iter()
+            .filter(|(name, state)| !self.maybe_retire_neighborhood(name, state))
+            .collect()
+    }
+
     pub fn has_dataset(&self, name: &str) -> bool {
         self.extras.read().unwrap().iter().any(|(n, _)| n == name)
     }
@@ -812,6 +654,7 @@ impl DatasetRouter {
             // Already unregistered: still flag a held state if any.
             return false;
         };
+        self.drop_family_references(&state, |_| true);
         state.mark_retired();
         {
             let store = crate::store::lock_store(&state.store);
@@ -833,6 +676,33 @@ impl DatasetRouter {
             }
         }
         true
+    }
+
+    /// Take `hood` off the families here that have `left` it, given how
+    /// it records each one's standing.
+    fn drop_family_references(&self, hood: &ApiState, left: impl Fn(Option<&str>) -> bool) {
+        let Some(neighborhood) = dataset_identity(hood) else {
+            return;
+        };
+        let homes = self.extras.read().unwrap().iter()
+            .filter(|(_, state)| !state.is_neighborhood)
+            .map(|(_, state)| state.store.clone())
+            .chain([self.primary.store.clone()])
+            .collect::<Vec<_>>();
+        for home in homes {
+            let founder = crate::store::lock_store(&home).member_role_founders_pubkey();
+            let dropped = founder.and_then(|founder| {
+                let Some(founder) = founder else { return Ok(()) };
+                let row = crate::store::lock_store(&hood.store).neighborhood_member_get(&founder)?;
+                if !left(row.as_ref().map(|row| row.status.as_str())) {
+                    return Ok(());
+                }
+                crate::store::lock_store(&home).family_neighborhood_remove(&neighborhood)
+            });
+            if let Err(e) = dropped {
+                eprintln!("api neighborhoods: dropping a family's reference failed: {e}");
+            }
+        }
     }
 
     /// Retire `name` when its hood copy is due (see
@@ -1199,6 +1069,9 @@ impl DatasetRouter {
                         && response.status == 200
                         && is_remove_withdraw
                     {
+                        self.drop_family_references(&state, |standing| {
+                            matches!(standing, Some("removed" | "withdrawn"))
+                        });
                         let _ = self.maybe_retire_neighborhood(name, &state);
                     }
                     response
@@ -1374,12 +1247,6 @@ impl DatasetRouter {
         if household_id != hex_encode(requester) {
             return Response::json_error(400, "household_id must be the founding household id");
         }
-        let founding_household_name = body
-            .get("founding_household_name")
-            .and_then(|v| v.as_str())
-            .map(|s| s.trim().to_string())
-            .filter(|s| !s.is_empty())
-            .unwrap_or_else(|| neighborhood_name.clone());
         let founded_at = body
             .get("founded_at")
             .and_then(|v| v.as_u64())
@@ -1408,10 +1275,6 @@ impl DatasetRouter {
         else {
             return Response::json_error(400, "Missing or invalid accept_signature");
         };
-        let family_roster = match parse_family_roster_body(body, requester) {
-            Ok(roster) => roster,
-            Err(r) => return r,
-        };
         // The typed founding record this request founds; its
         // signature is verified through the one Store-owned
         // mapping BEFORE any dataset is created: a bad proof
@@ -1420,7 +1283,6 @@ impl DatasetRouter {
             neighborhood_name: neighborhood_name.clone(),
             neighborhood_founder_pubkey: *requester,
             household_id: household_id.clone(),
-            founding_household_name: founding_household_name.clone(),
             founded_at,
             signature,
         };
@@ -1436,9 +1298,14 @@ impl DatasetRouter {
         {
             return Response::json_error(401, "Invalid admit signature");
         }
+        let Some((own, _)) = self.primary.node_key() else {
+            return Response::json_error(500, "Node key unavailable");
+        };
         if crate::identity::verify_neighborhood_accept(
             requester,
+            &neighborhood_name,
             requester,
+            &own,
             founded_at,
             &accept_signature)
         .is_err()
@@ -1453,6 +1320,7 @@ impl DatasetRouter {
             household_id: household_id.clone(),
         };
         if let Some((name, state)) = self.held_neighborhood(&founding) {
+            state.ask_families();
             let store = crate::store::lock_store(&state.store);
             let config = store.clan_config_get();
             return match store.neighborhood_member_get(requester) {
@@ -1462,7 +1330,7 @@ impl DatasetRouter {
                         "neighborhood_dataset": name,
                         "dataset": name,
                         "clan_config": config.as_ref().map(|c| c.to_json_value()),
-                        "member": neighborhood_member_json(&row, requester, Some(requester)),
+                        "member": neighborhood_member_json(&store, &row, requester, Some(requester)),
                     })
                     .to_string(),
                 ),
@@ -1556,7 +1424,6 @@ impl DatasetRouter {
                 store
                     .neighborhood_member_admit(
                         requester,
-                        &founding_household_name,
                         requester,
                         founded_at,
                         &admit_signature,
@@ -1565,21 +1432,25 @@ impl DatasetRouter {
                 let progress = store
                     .neighborhood_member_accept(&crate::neighborhood::tables::NeighborhoodAcceptance::new(
                         requester,
-                        &founding_household_name,
                         requester,
+                        &own,
                         founded_at,
                         &accept_signature,
                     ))
                     .and_then(|()| store.neighborhood_member_try_complete(requester))
                     .and_then(|progress| {
                         store.neighborhood_acceptance_delete(requester, founded_at)?;
+                        crate::neighborhood::boxes::keep_own_box(&state, &store, None)?;
                         Ok(progress)
                     })
                     .map_err(|_| Response::json_error(500, "Store error"))?;
                 if progress != crate::neighborhood::tables::JoinProgress::Completed {
                     return Err(Response::json_error(500, "Store error"));
                 }
-                record_family_home(&state, &store, requester, &founding_household_name, family_roster, founded_at);
+                state
+                    .hood_homes
+                    .record_founded(requester, &store)
+                    .map_err(|_| Response::json_error(500, "Store error"))?;
                 store
                     .neighborhood_member_get(requester)
                     .map_err(|_| Response::json_error(500, "Store error"))?
@@ -1606,13 +1477,15 @@ impl DatasetRouter {
         if is_new {
             self.persist_created(&dataset_name);
         }
+        state.ask_families();
+        let store = crate::store::lock_store(&state.store);
         Response::json(
             200,
             json!({
                 "neighborhood_dataset": dataset_name,
                 "dataset": dataset_name,
                 "clan_config": config.to_json_value(),
-                "member": neighborhood_member_json(&founded_member, requester, Some(requester)),
+                "member": neighborhood_member_json(&store, &founded_member, requester, Some(requester)),
             })
             .to_string(),
         )

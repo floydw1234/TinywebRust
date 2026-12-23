@@ -35,6 +35,9 @@ pub enum RequestAuthResult {
     InvalidSignature,
     /// C `REQUEST_AUTH_USER_NOT_REGISTERED`.
     UserNotRegistered,
+    /// Not known in this neighborhood while a member family's box cannot
+    /// be asked. They may well live there.
+    FamilyUnreachable,
     /// C `REQUEST_AUTH_EXPIRED_TIMESTAMP`.
     ExpiredTimestamp,
     /// C `REQUEST_AUTH_FUTURE_TIMESTAMP`.
@@ -60,6 +63,9 @@ impl RequestAuthResult {
             RequestAuthResult::InvalidPubkey => "Invalid public key format",
             RequestAuthResult::InvalidSignature => "Invalid signature",
             RequestAuthResult::UserNotRegistered => "User not registered",
+            RequestAuthResult::FamilyUnreachable => {
+                "A family's box in this neighborhood cannot be reached. Try again soon."
+            }
             RequestAuthResult::ExpiredTimestamp => "Request timestamp expired",
             RequestAuthResult::FutureTimestamp => "Request timestamp too far in future",
             RequestAuthResult::Error => "Authentication error",
@@ -256,16 +262,13 @@ pub fn validate_request_auth(
 }
 
 /// Whether a hood store is still empty for the pair-decision bootstrap:
-/// no clan config, no member rows (any status), and no family rosters.
+/// no clan config and no member rows (any status).
 /// While this holds, no principal can be a hood member yet, so pairing
 /// approval resolves its approver through the box-local home carry
 /// instead (see `authorize_pair_decision`). Reads stay on the
 /// membership owners above; a storage failure propagates as `Err`.
 pub(crate) fn hood_pair_bootstrap_open(store: &Store) -> crate::store::Result<bool> {
     if !store.neighborhood_members_list()?.is_empty() {
-        return Ok(false);
-    }
-    if !store.neighborhood_family_rosters_list()?.is_empty() {
         return Ok(false);
     }
     Ok(store.clan_config_get().is_none())
@@ -359,7 +362,7 @@ pub fn validate_request_auth_at(
     // handler then carries its own authorization (the box-local home
     // founder through the hood-homes carry); signature/digest/replay
     // checks above stay intact, and the exemption closes as soon as
-    // the hood store holds a clan, member row, or roster. A
+    // the hood store holds a clan or member row. A
     // withdrawn household founder keeps step 6 for the two
     // neighborhood-record reads only (`withdrawn_readable_route`:
     // clan/members GET, via `hood_withdrawn_household_founder`),
@@ -406,7 +409,13 @@ pub fn validate_request_auth_at(
             RequestAuthResult::Error
         })?;
     if !member_ok {
-        return Err(RequestAuthResult::UserNotRegistered);
+        let unsure = store.dataset_kind() == DatasetKind::Neighborhood
+            && store.has_unreachable_family().map_err(|_| RequestAuthResult::Error)?;
+        return Err(if unsure {
+            RequestAuthResult::FamilyUnreachable
+        } else {
+            RequestAuthResult::UserNotRegistered
+        });
     }
 
     if replay.note_success_with_nonce(&pubkey, timestamp, &signature, nonce.as_ref(), now) {
@@ -433,12 +442,10 @@ pub(crate) fn authenticate(
         &state.request_replay_cache,
         now_epoch(),
     )
-    .map_err(|e| {
-        if matches!(e, RequestAuthResult::Error) {
-            Response::json_error(500, "Store error")
-        } else {
-            Response::json_error(401, e.error_string())
-        }
+    .map_err(|e| match e {
+        RequestAuthResult::Error => Response::json_error(500, "Store error"),
+        RequestAuthResult::FamilyUnreachable => Response::json_error(503, e.error_string()),
+        _ => Response::json_error(401, e.error_string()),
     })
 }
 

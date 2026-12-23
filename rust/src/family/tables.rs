@@ -2,8 +2,9 @@
 
 use rusqlite::{OptionalExtension, params};
 
+use crate::neighborhood::tables::NeighborhoodIdentity;
 use crate::store::{
-    hex_encode_pubkey, hex_text_to_pubkey, invalid, now_epoch, PUBKEY_SIZE, Result, Store,
+    blob_to_array, hex_encode_pubkey, hex_text_to_pubkey, invalid, now_epoch, PUBKEY_SIZE, Result, Store,
 };
 use crate::store::permissions::SQL_SELECT_USER_BY_PUBKEY;
 
@@ -99,7 +100,81 @@ impl MembershipKind {
     }
 }
 
+/// The family's references to its neighborhoods. Each names one; the
+/// neighborhood's own record says how the family stands in it.
 impl Store {
+    pub fn family_neighborhood_add(&self, joined: &NeighborhoodIdentity, now: u64) -> Result<()> {
+        self.conn.execute(
+            "INSERT OR IGNORE INTO family_neighborhoods (neighborhood_founder_pubkey, neighborhood_name, household_id, joined_at) VALUES (?, ?, ?, ?)",
+            params![&joined.founder_pubkey[..], joined.name, joined.household_id, now as i64],
+        )?;
+        Ok(())
+    }
+
+    pub fn family_neighborhood_remove(&self, left: &NeighborhoodIdentity) -> Result<()> {
+        self.conn.execute(
+            "DELETE FROM family_neighborhoods WHERE neighborhood_founder_pubkey = ? AND neighborhood_name = ? AND household_id = ?",
+            params![&left.founder_pubkey[..], left.name, left.household_id],
+        )?;
+        Ok(())
+    }
+
+    pub fn family_neighborhoods_list(&self) -> Result<Vec<NeighborhoodIdentity>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT neighborhood_founder_pubkey, neighborhood_name, household_id FROM family_neighborhoods ORDER BY joined_at, neighborhood_name",
+        )?;
+        let rows = stmt.query_map([], |row| {
+            Ok(NeighborhoodIdentity {
+                founder_pubkey: blob_to_array(&row.get::<_, Vec<u8>>(0)?),
+                name: row.get(1)?,
+                household_id: row.get(2)?,
+            })
+        })?;
+        Ok(rows.collect::<std::result::Result<_, _>>()?)
+    }
+}
+
+/// Someone who lives in a family, as its box tells its neighborhoods.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FamilyPerson {
+    pub member_pubkey: [u8; PUBKEY_SIZE],
+    /// What the family calls them.
+    pub name: String,
+    pub role: HouseholdMemberRole,
+    /// The devices that act for them now.
+    pub devices: Vec<crate::devices::tables::DeviceEntry>,
+}
+
+/// What a family tells its neighborhoods about itself when they ask.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct FamilyAnswer {
+    /// What the family calls itself; empty while it has no name.
+    pub name: String,
+    pub people: Vec<FamilyPerson>,
+}
+
+impl Store {
+    /// This family as it is now, for a neighborhood that asks.
+    pub fn family_answer(&self) -> Result<FamilyAnswer> {
+        Ok(FamilyAnswer { name: self.household_name()?, people: self.family_people()? })
+    }
+
+    /// Everyone who lives in this family now. Helpers do not live here.
+    pub fn family_people(&self) -> Result<Vec<FamilyPerson>> {
+        let mut people = Vec::new();
+        for resident in self.active_users_list(false)? {
+            let mut devices = self.device_list(&resident.pubkey)?;
+            devices.retain(|d| d.status == crate::devices::tables::DeviceStatus::Active);
+            people.push(FamilyPerson {
+                member_pubkey: resident.pubkey,
+                role: self.member_role_get(&resident.pubkey)?,
+                name: resident.username,
+                devices,
+            });
+        }
+        Ok(people)
+    }
+
     /// Active users ordered by username, for directory
     /// listings. `include_helpers=false` gives the resident
     /// list (`GET /users`: helpers excluded);

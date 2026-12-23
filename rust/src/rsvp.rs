@@ -270,13 +270,10 @@ fn verify_event_rsvp_envelope_inner(
         return Err(Error::BadSignature);
     }
     // Actor resolution, owned by the store: a caller-bound member
-    // (direct submit) and a held device binding (family dataset, or
-    // a binding the roster/paired-family data brought to this box —
-    // the evidence `roster_merge_device` writes) both go through
-    // the one actor gate, which checks roster membership on a
-    // neighborhood. When this box holds no such evidence for the
-    // signing device, the record is refused: the device is not
-    // enrolled here, and no actor is invented for it.
+    // (direct submit) and the member the signing device belongs to
+    // (in a neighborhood, as that member's family says) both go
+    // through the one actor gate. A device nobody names is refused:
+    // no actor is invented for it.
     let actor_member = match bound_member {
         Some(member) => {
             store
@@ -462,44 +459,25 @@ mod tests {
         assert_eq!(rows[0].status, "yes");
     }
 
-    /// A hood store whose roster names `members` under one active
-    /// family. No users or devices rows are seeded here: a roster
-    /// member's device exists only in their home family.
-    fn hood_store(members: &[[u8; PUBKEY_SIZE]]) -> Store {
+    /// A neighborhood of one family, founded by `founder`, which says
+    /// `people` live there.
+    fn hood_store(founder: &[u8; PUBKEY_SIZE], said: crate::family::tables::FamilyAnswer) -> Store {
         let mut hood = test_store();
         hood.set_dataset_kind(DatasetKind::Neighborhood);
-        let founder = [0xF0u8; PUBKEY_SIZE];
-        let neighborhood_founder = [0x1Fu8; PUBKEY_SIZE];
-        hood.seed_active_member(&founder, "Fam", &neighborhood_founder, 100);
-        let mut roster = vec![founder];
-        roster.extend_from_slice(members);
-        hood.neighborhood_family_roster_set(
-            &crate::neighborhood::tables::NeighborhoodFamilyRoster {
-                household_founder_pubkey: founder,
-                member_pubkeys: roster,
-                updated_at: 100,
-                signature: Vec::new(),
-            },
-        )
-        .unwrap();
+        hood.seed_active_member(founder, &[0x1Fu8; PUBKEY_SIZE], 100);
+        hood.family_answered(founder, said);
         hood
     }
 
     #[test]
-    fn passed_on_rsvp_for_roster_member_with_home_only_device_is_accepted_and_stored() {
+    fn passed_on_rsvp_from_a_neighbor_known_only_at_home_is_accepted_and_stored() {
         use crate::content::ContentKind as _;
         // The member and her device exist only in her home family.
         let home = test_store();
         let alice = make_member(&home, "Alice");
         let alice_pk = alice.member_public_key().unwrap();
         let device_pk = alice.device_public_key("phone").unwrap();
-        // The receiving box's hood dataset holds the roster, plus
-        // the roster-replicated device binding for Alice (the
-        // evidence a roster leg brings to this box). Without that
-        // binding the same record is refused — see the
-        // unknown-device regression test below.
-        let hood = hood_store(&[alice_pk]);
-        merge_home_device(&hood, &home, &alice_pk);
+        let hood = hood_store(&[0xF0; PUBKEY_SIZE], home.family_answer().unwrap());
         let event = sample_event_id(0xE9);
         let env =
             build_event_rsvp_envelope(&alice, "phone", event, "yes", 1_700_000_100).unwrap();
@@ -522,70 +500,14 @@ mod tests {
     }
 
     #[test]
-    fn passed_on_rsvp_from_member_not_in_neighborhood_is_refused() {
-        use crate::content::ContentKind as _;
-        let home = test_store();
-        let alice = make_member(&home, "Alice");
-        let alice_pk = alice.member_public_key().unwrap();
-        let stranger_home = test_store();
-        let mallory = make_member(&stranger_home, "Mallory");
-        let mallory_pk = mallory.member_public_key().unwrap();
-        // The hood roster names Alice only. The box holds a device
-        // binding for Mallory (roster-merged paired-family data),
-        // so her member is resolvable — and she is not in the
-        // neighborhood, so the record is refused as not enrolled.
-        let hood = hood_store(&[alice_pk]);
-        let entry = stranger_home
-            .device_list(&mallory_pk)
-            .unwrap()
-            .into_iter()
-            .next()
-            .unwrap();
-        hood.roster_merge_device(&entry, 1_700_000_200).unwrap();
-        let env = build_event_rsvp_envelope(
-            &mallory,
-            "phone",
-            sample_event_id(0xEA),
-            "yes",
-            1_700_000_100,
-        )
-        .unwrap();
-        match RsvpKind.check_record(&hood, &env, 1_700_000_200) {
-            Err(crate::content::Rejection::Record(reason)) => {
-                assert!(reason.contains("is not registered"), "{reason}");
-            }
-            other => panic!("passed-on rsvp from a non-member must be refused, got {other:?}"),
-        }
-        assert!(matches!(
-            verify_event_rsvp_envelope(&hood, &env, 1_700_000_200),
-            Err(Error::ActorNotEnrolled(_))
-        ));
-    }
-
-    /// Seed the roster-replicated device binding this hood box
-    /// holds for `member_pk` (the evidence `roster_merge_device`
-    /// writes when a roster leg has run) from their home store.
-    fn merge_home_device(hood: &Store, home: &Store, member_pk: &[u8; PUBKEY_SIZE]) {
-        let entry = home
-            .device_list(member_pk)
-            .unwrap()
-            .into_iter()
-            .next()
-            .unwrap();
-        hood.roster_merge_device(&entry, 1_700_000_200).unwrap();
-    }
-
-    #[test]
     fn passed_on_rsvp_from_unknown_device_on_active_hood_is_refused() {
         use crate::content::ContentKind as _;
         let home = test_store();
-        let alice = make_member(&home, "Alice");
-        let alice_pk = alice.member_public_key().unwrap();
-        // A signer whose device and member are nowhere on this hood:
-        // no binding held, not on the roster.
+        make_member(&home, "Alice");
+        // A signer no member family knows.
         let stranger_home = test_store();
         let mallory = make_member(&stranger_home, "Mallory");
-        let hood = hood_store(&[alice_pk]);
+        let hood = hood_store(&[0xF0; PUBKEY_SIZE], home.family_answer().unwrap());
         let env = build_event_rsvp_envelope(
             &mallory,
             "phone",
@@ -607,36 +529,27 @@ mod tests {
     }
 
     #[test]
-    fn passed_on_rsvp_after_roster_removal_is_refused() {
+    fn passed_on_rsvp_after_removal_at_home_is_refused() {
         use crate::content::ContentKind as _;
         let home = test_store();
         let alice = make_member(&home, "Alice");
         let alice_pk = alice.member_public_key().unwrap();
-        let hood = hood_store(&[alice_pk]);
-        merge_home_device(&hood, &home, &alice_pk);
+        let founder = [0xF0u8; PUBKEY_SIZE];
+        let hood = hood_store(&founder, home.family_answer().unwrap());
         let env =
             build_event_rsvp_envelope(&alice, "phone", sample_event_id(0xEC), "yes", 1_700_000_100)
                 .unwrap();
-        // Accepted while Alice is on the roster with a held binding.
+        // Accepted while Alice lives there.
         let record = verify_event_rsvp_envelope(&hood, &env, 1_700_000_200).unwrap();
         assert_eq!(record.actor_member_pubkey, alice_pk);
         RsvpKind.check_record(&hood, &env, 1_700_000_200).unwrap();
-        // Alice is removed from the family roster this hood holds.
-        let founder = [0xF0u8; PUBKEY_SIZE];
-        hood.neighborhood_family_roster_set(
-            &crate::neighborhood::tables::NeighborhoodFamilyRoster {
-                household_founder_pubkey: founder,
-                member_pubkeys: vec![founder],
-                updated_at: 200,
-                signature: Vec::new(),
-            },
-        )
-        .unwrap();
+        // Her family says she no longer lives there.
+        hood.family_answered(&founder, Default::default());
         match RsvpKind.check_record(&hood, &env, 1_700_000_200) {
             Err(crate::content::Rejection::Record(reason)) => {
-                assert!(reason.contains("is not registered"), "{reason}");
+                assert!(reason.contains("is not enrolled"), "{reason}");
             }
-            other => panic!("rsvp from a roster-removed author must be refused, got {other:?}"),
+            other => panic!("rsvp from someone removed at home must be refused, got {other:?}"),
         }
         assert!(matches!(
             verify_event_rsvp_envelope(&hood, &env, 1_700_000_200),

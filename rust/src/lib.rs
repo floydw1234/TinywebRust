@@ -1336,7 +1336,6 @@ fn start_dataset_sync_loop(
     state: api::ApiState,
     validation_config: GossipValidationConfig,
     decryptor: gossip::EnvelopeDecryptor,
-    hood_homes: hood_homes::HoodHomeStores,
     hostname: String,
     running: Arc<AtomicBool>,
 ) {
@@ -1392,7 +1391,7 @@ fn start_dataset_sync_loop(
             };
             crate::sync::run_dataset_sync_rounds_with_home_validator(
                 &state.store,
-                hood_homes.clone(),
+                state.hood_homes.clone(),
                 &pipeline,
                 &hostname,
                 state.blob_dir.clone(),
@@ -1400,6 +1399,7 @@ fn start_dataset_sync_loop(
                 true,
             );
             crate::neighborhood::routes::resume_joins(&state);
+            crate::neighborhood::boxes::tell_neighbors(&state);
         }
     });
 }
@@ -1998,11 +1998,16 @@ pub fn run() -> i32 {
                 }
                 waited = 0;
                 for (name, state) in digest_router.all_dataset_states() {
-                    if state.is_retired() {
+                    // A neighborhood's notifications wait with the families.
+                    if state.is_retired() || state.is_neighborhood {
                         continue;
                     }
-                    let drained =
-                        push::flush_digest_queue(state.wake_service.as_ref(), &state.store);
+                    let drained = push::flush_digest_queue(
+                        state.wake_service.as_ref(),
+                        &state.store,
+                        store::now_epoch(),
+                        push::local_minute_of_day(),
+                    );
                     if drained > 0 {
                         println!("push: digest flush dataset \"{name}\" drained {drained} row(s)");
                     }
@@ -2051,8 +2056,6 @@ pub fn run() -> i32 {
         // gets its own ingest pipeline (no UDP gossip) and sync
         // loop over its own store/blob dir under its `/d/<name>`
         // prefix. LIGHT datasets sync without a scanner.
-        let box_hood_homes =
-            hood_homes::HoodHomeStores::register(store.clone(), box_scanner.clone());
         let ds_running = cleanup_running.clone();
         let ds_hostname = config.hostname.clone();
         router.start_dataset_sync(Arc::new(move |name, state| {
@@ -2061,7 +2064,6 @@ pub fn run() -> i32 {
                 state,
                 validation_config,
                 decryptor.clone(),
-                box_hood_homes.clone(),
                 ds_hostname.clone(),
                 ds_running.clone(),
             );

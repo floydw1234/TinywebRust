@@ -17,6 +17,9 @@ static STEPS: &[Step] = &[
     notification_tables,
     box_pair_household_founder_column,
     neighborhood_acceptances,
+    family_neighborhoods,
+    neighborhood_boxes,
+    notice_neighborhood_column,
 ];
 
 /// Step 2: the push module's notification tables (Wave 6):
@@ -46,6 +49,33 @@ fn neighborhood_acceptances(conn: &Connection) -> Result<()> {
         "CREATE TABLE IF NOT EXISTS neighborhood_acceptances ( household_founder_pubkey BLOB PRIMARY KEY, household_name TEXT NOT NULL, neighborhood_founder_pubkey BLOB NOT NULL, accepted_at INTEGER NOT NULL, accept_signature BLOB NOT NULL, details TEXT NOT NULL DEFAULT '{}');",
     )?;
     Ok(())
+}
+
+/// Step 5: a family's references to the neighborhoods it is in.
+fn family_neighborhoods(conn: &Connection) -> Result<()> {
+    conn.execute_batch(
+        "CREATE TABLE IF NOT EXISTS family_neighborhoods ( neighborhood_founder_pubkey BLOB NOT NULL, neighborhood_name TEXT NOT NULL, household_id TEXT NOT NULL, joined_at INTEGER NOT NULL, PRIMARY KEY (neighborhood_founder_pubkey, neighborhood_name, household_id));",
+    )?;
+    Ok(())
+}
+
+/// Step 6: which box each family lives on, and where each box is. The
+/// families are asked what they are called and who lives in them, so
+/// neither is kept.
+fn neighborhood_boxes(conn: &Connection) -> Result<()> {
+    add_column(conn, "neighborhood_members", "box_node_pubkey", "BLOB")?;
+    add_column(conn, "neighborhood_acceptances", "box_node_pubkey", "BLOB")?;
+    conn.execute_batch(
+        "CREATE TABLE IF NOT EXISTS neighborhood_boxes ( node_pubkey BLOB PRIMARY KEY, address TEXT NOT NULL, api_port INTEGER NOT NULL, gossip_port INTEGER NOT NULL, tls_cert_sha256 TEXT, updated_at INTEGER NOT NULL, signature BLOB NOT NULL);
+         DROP TABLE IF EXISTS neighborhood_family_rosters;",
+    )?;
+    drop_column(conn, "neighborhood_members", "household_name")?;
+    drop_column(conn, "neighborhood_acceptances", "household_name")
+}
+
+/// Step 7: which neighborhood a notice came from, by name. Empty for home.
+fn notice_neighborhood_column(conn: &Connection) -> Result<()> {
+    add_column(conn, "notification_digest_queue", "neighborhood", "TEXT NOT NULL DEFAULT ''")
 }
 
 /// Take the steps this database has not taken. Each is all or nothing.
@@ -91,15 +121,25 @@ fn everything_before_versions(conn: &Connection) -> Result<()> {
 }
 
 fn add_column(conn: &Connection, table: &str, column: &str, declaration: &str) -> Result<()> {
-    let there: bool = conn.query_row(
-        "SELECT EXISTS (SELECT 1 FROM pragma_table_info(?) WHERE name = ?)",
-        params![table, column],
-        |row| row.get(0),
-    )?;
-    if !there {
+    if !has_column(conn, table, column)? {
         conn.execute_batch(&format!("ALTER TABLE {table} ADD COLUMN {column} {declaration};"))?;
     }
     Ok(())
+}
+
+fn drop_column(conn: &Connection, table: &str, column: &str) -> Result<()> {
+    if has_column(conn, table, column)? {
+        conn.execute_batch(&format!("ALTER TABLE {table} DROP COLUMN {column};"))?;
+    }
+    Ok(())
+}
+
+fn has_column(conn: &Connection, table: &str, column: &str) -> Result<bool> {
+    Ok(conn.query_row(
+        "SELECT EXISTS (SELECT 1 FROM pragma_table_info(?) WHERE name = ?)",
+        params![table, column],
+        |row| row.get(0),
+    )?)
 }
 
 /// Box keys used to be kept in `gossip_peers.node_pubkey`; trust now

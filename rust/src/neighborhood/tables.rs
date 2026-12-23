@@ -1,4 +1,4 @@
-//! The families on a street, each one's roster, and the clan they founded.
+//! The families on a street, and the clan they founded.
 
 use rusqlite::params;
 
@@ -7,10 +7,11 @@ use crate::store::{
     hex_text_to_pubkey, invalid, now_epoch, PUBKEY_SIZE, Result, Store,
 };
 use crate::family::tables::HouseholdMemberRole;
-use crate::devices::tables::DeviceStatus;
 
-/// One member household of a neighborhood dataset (P2): the
-/// household founder's member pubkey, with the two signed
+/// One member household of a neighborhood dataset (P2): a
+/// reference to the family by its founder's member pubkey (what it is
+/// called and who is in it is the family's to say, [`super::people`]),
+/// with the two signed
 /// approvals that admitted it — the neighborhood founder's
 /// admit signature and the household founder's accept
 /// signature. `status` is `pending` until both approvals are
@@ -19,7 +20,6 @@ use crate::devices::tables::DeviceStatus;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct NeighborhoodMember {
     pub household_founder_pubkey: [u8; PUBKEY_SIZE],
-    pub household_name: String,
     pub neighborhood_founder_pubkey: [u8; PUBKEY_SIZE],
     /// `pending`, `active`, `removed` (by the neighborhood
     /// founder), or `withdrawn` (by the household founder).
@@ -28,6 +28,9 @@ pub struct NeighborhoodMember {
     pub admit_signature: Vec<u8>,
     pub accepted_at: Option<u64>,
     pub accept_signature: Vec<u8>,
+    /// The box the family lives on, as its founder signed it. `None`
+    /// until they accept.
+    pub box_node_pubkey: Option<[u8; PUBKEY_SIZE]>,
     /// Tombstone time for `removed`/`withdrawn` rows.
     pub removed_at: Option<u64>,
     /// Neighborhood-founder (removed) or household-founder
@@ -37,16 +40,17 @@ pub struct NeighborhoodMember {
 
 /// A household founder's signed acceptance, held apart from the member
 /// rows until the join completes: until the neighborhood's founder has
-/// admitted them, a family is not on the roster in any form.
+/// admitted them, a family is not in it in any form.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct NeighborhoodAcceptance {
     pub household_founder_pubkey: [u8; PUBKEY_SIZE],
-    pub household_name: String,
     pub neighborhood_founder_pubkey: [u8; PUBKEY_SIZE],
     pub accepted_at: u64,
     pub accept_signature: Vec<u8>,
+    /// The box the family lives on; the signature covers it.
+    pub box_node_pubkey: [u8; PUBKEY_SIZE],
     /// What came with it and is acted on at completion: a JSON object
-    /// with `invite_id`, `box` and `family_roster`, each optional.
+    /// with `invite_id` and `box`, each optional.
     pub details: String,
 }
 
@@ -54,17 +58,17 @@ impl NeighborhoodAcceptance {
     /// An acceptance that brings nothing else with it.
     pub fn new(
         household_founder: &[u8; PUBKEY_SIZE],
-        household_name: &str,
         neighborhood_founder: &[u8; PUBKEY_SIZE],
+        box_node_pubkey: &[u8; PUBKEY_SIZE],
         accepted_at: u64,
         accept_signature: &[u8],
     ) -> Self {
         NeighborhoodAcceptance {
             household_founder_pubkey: *household_founder,
-            household_name: household_name.to_string(),
             neighborhood_founder_pubkey: *neighborhood_founder,
             accepted_at,
             accept_signature: accept_signature.to_vec(),
+            box_node_pubkey: *box_node_pubkey,
             details: "{}".to_string(),
         }
     }
@@ -101,29 +105,7 @@ pub struct NeighborhoodHouseholdRemovalReport {
     /// This call landed the tombstone: the row was live
     /// (`pending`/`active`) or absent before the call.
     pub member_tombstoned: bool,
-    pub roster_deleted: bool,
     pub visits_closed: usize,
-    /// Legacy hood `users` rows deleted (never role/kind UPDATE).
-    pub hood_users_deleted: usize,
-}
-
-/// One family's member roster as recorded in a neighborhood
-/// (hood) dataset (William, Dec 14, 2026): a neighborhood holds
-/// families, not individual users, so the hood store keeps, per
-/// member household, the founder-signed roster of that family's
-/// member pubkeys. `signature` is the household founder's member
-/// signature over `identity::neighborhood_roster_digest`; it is
-/// empty only for a roster the box itself derived from that
-/// family's primary dataset at founding time (attested by the
-/// founding proof and the primary roster it was read from).
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct NeighborhoodFamilyRoster {
-    pub household_founder_pubkey: [u8; PUBKEY_SIZE],
-    /// Member pubkeys, sorted ascending, deduplicated; always
-    /// includes the household founder when stored via the API.
-    pub member_pubkeys: Vec<[u8; PUBKEY_SIZE]>,
-    pub updated_at: u64,
-    pub signature: Vec<u8>,
 }
 
 /// Signed clan-config of a founded neighborhood (founding flow):
@@ -136,7 +118,6 @@ pub struct ClanConfig {
     pub neighborhood_founder_pubkey: [u8; PUBKEY_SIZE],
     /// Founding household id (founding founder member pubkey hex).
     pub household_id: String,
-    pub founding_household_name: String,
     pub founded_at: u64,
     /// Neighborhood founder member signature over
     /// `identity::clan_founding_digest` (hex at the JSON layer).
@@ -193,7 +174,7 @@ impl ClanConfig {
     /// from the handlers' read. Required fields:
     /// `neighborhood_name`, `neighborhood_founder_pubkey`
     /// (32-byte hex), `household_id`, `founded_at`, and `signature`
-    /// (hex); `founding_household_name` defaults to empty.
+    /// (hex).
     pub fn from_json_value(v: &serde_json::Value) -> Option<ClanConfig> {
         Some(ClanConfig {
             neighborhood_name: v.get("neighborhood_name")?.as_str()?.to_string(),
@@ -202,11 +183,6 @@ impl ClanConfig {
                 .and_then(|x| x.as_str())
                 .and_then(hex_text_to_pubkey)?,
             household_id: v.get("household_id")?.as_str()?.to_string(),
-            founding_household_name: v
-                .get("founding_household_name")
-                .and_then(|x| x.as_str())
-                .unwrap_or("")
-                .to_string(),
             founded_at: v.get("founded_at")?.as_u64()?,
             signature: v
                 .get("signature")
@@ -231,7 +207,6 @@ impl ClanConfig {
             "neighborhood_name": self.neighborhood_name,
             "neighborhood_founder_pubkey": hex_encode_pubkey(&self.neighborhood_founder_pubkey),
             "household_id": self.household_id,
-            "founding_household_name": self.founding_household_name,
             "founded_at": self.founded_at,
             "signature": hex_encode_bytes(&self.signature),
         })
@@ -264,14 +239,13 @@ impl Store {
     pub fn neighborhood_member_admit(
         &self,
         household_founder: &[u8; PUBKEY_SIZE],
-        household_name: &str,
         neighborhood_founder: &[u8; PUBKEY_SIZE],
         admitted_at: u64,
         admit_signature: &[u8],
     ) -> Result<()> {
         self.conn.execute(
-            "INSERT INTO neighborhood_members (household_founder_pubkey, household_name, neighborhood_founder_pubkey, status, admitted_at, admit_signature) VALUES (?, ?, ?, 'pending', ?, ?) ON CONFLICT(household_founder_pubkey) DO UPDATE SET household_name=excluded.household_name, neighborhood_founder_pubkey=excluded.neighborhood_founder_pubkey, status='pending', admitted_at=excluded.admitted_at, admit_signature=excluded.admit_signature, accepted_at=NULL, accept_signature=X'', removed_at=NULL, removed_signature=X'' WHERE neighborhood_members.status != 'active'",
-            params![&household_founder[..], household_name, &neighborhood_founder[..], admitted_at as i64, admit_signature],
+            "INSERT INTO neighborhood_members (household_founder_pubkey, neighborhood_founder_pubkey, status, admitted_at, admit_signature) VALUES (?, ?, 'pending', ?, ?) ON CONFLICT(household_founder_pubkey) DO UPDATE SET neighborhood_founder_pubkey=excluded.neighborhood_founder_pubkey, status='pending', admitted_at=excluded.admitted_at, admit_signature=excluded.admit_signature, accepted_at=NULL, accept_signature=X'', box_node_pubkey=NULL, removed_at=NULL, removed_signature=X'' WHERE neighborhood_members.status != 'active'",
+            params![&household_founder[..], &neighborhood_founder[..], admitted_at as i64, admit_signature],
         )?;
         Ok(())
     }
@@ -282,8 +256,8 @@ impl Store {
     pub fn neighborhood_member_accept(&self, acceptance: &NeighborhoodAcceptance) -> Result<()> {
         let a = acceptance;
         self.conn.execute(
-            "INSERT INTO neighborhood_acceptances (household_founder_pubkey, household_name, neighborhood_founder_pubkey, accepted_at, accept_signature, details) VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT(household_founder_pubkey) DO UPDATE SET household_name=excluded.household_name, neighborhood_founder_pubkey=excluded.neighborhood_founder_pubkey, accepted_at=excluded.accepted_at, accept_signature=excluded.accept_signature, details=excluded.details WHERE excluded.accepted_at >= neighborhood_acceptances.accepted_at",
-            params![&a.household_founder_pubkey[..], a.household_name, &a.neighborhood_founder_pubkey[..], a.accepted_at as i64, &a.accept_signature[..], a.details],
+            "INSERT INTO neighborhood_acceptances (household_founder_pubkey, neighborhood_founder_pubkey, accepted_at, accept_signature, details, box_node_pubkey) VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT(household_founder_pubkey) DO UPDATE SET neighborhood_founder_pubkey=excluded.neighborhood_founder_pubkey, accepted_at=excluded.accepted_at, accept_signature=excluded.accept_signature, details=excluded.details, box_node_pubkey=excluded.box_node_pubkey WHERE excluded.accepted_at >= neighborhood_acceptances.accepted_at",
+            params![&a.household_founder_pubkey[..], &a.neighborhood_founder_pubkey[..], a.accepted_at as i64, &a.accept_signature[..], a.details, &a.box_node_pubkey[..]],
         )?;
         Ok(())
     }
@@ -303,18 +277,19 @@ impl Store {
     /// was cut short.
     pub fn neighborhood_acceptances_list(&self) -> Result<Vec<NeighborhoodAcceptance>> {
         let mut stmt = self.conn.prepare(
-            "SELECT household_founder_pubkey, household_name, neighborhood_founder_pubkey, accepted_at, accept_signature, details FROM neighborhood_acceptances ORDER BY accepted_at",
+            "SELECT household_founder_pubkey, neighborhood_founder_pubkey, accepted_at, accept_signature, details, box_node_pubkey FROM neighborhood_acceptances ORDER BY accepted_at",
         )?;
         let rows = stmt.query_map([], |row| {
             let household: Vec<u8> = row.get(0)?;
-            let neighborhood: Vec<u8> = row.get(2)?;
+            let neighborhood: Vec<u8> = row.get(1)?;
+            let node: Option<Vec<u8>> = row.get(5)?;
             Ok(NeighborhoodAcceptance {
                 household_founder_pubkey: blob_to_array(&household),
-                household_name: row.get(1)?,
                 neighborhood_founder_pubkey: blob_to_array(&neighborhood),
-                accepted_at: row.get::<_, i64>(3)? as u64,
-                accept_signature: row.get(4)?,
-                details: row.get(5)?,
+                accepted_at: row.get::<_, i64>(2)? as u64,
+                accept_signature: row.get(3)?,
+                box_node_pubkey: blob_to_array(&node.unwrap_or_default()),
+                details: row.get(4)?,
             })
         })?;
         Ok(rows.collect::<rusqlite::Result<_>>()?)
@@ -339,19 +314,33 @@ impl Store {
     /// this box makes a household `active` (roster sync merges rows
     /// completed elsewhere). A household joins when this box holds a
     /// valid admission and a valid acceptance for the same household and
-    /// neighborhood, whichever came first. The household is called what it
-    /// called itself when it accepted. Safe to call at any time. The acceptance is kept: what came with it is still to be
-    /// acted on.
+    /// neighborhood, whichever came first. Safe to call at any time. The
+    /// acceptance is kept: what came with it is still to be acted on.
     pub fn neighborhood_member_try_complete(
         &self,
         household_founder: &[u8; PUBKEY_SIZE],
     ) -> Result<JoinProgress> {
         let row = self.neighborhood_member_get(household_founder)?;
-        if row.as_ref().is_some_and(|row| row.status == "active") {
+        let acceptance = self.neighborhood_acceptance_get(household_founder)?;
+        let accepted = match &acceptance {
+            Some(a) => self.neighborhood_accept_valid(a)?,
+            None => false,
+        };
+        if let Some(row) = row.as_ref().filter(|row| row.status == "active") {
+            // A member signing again says which box they live on now.
+            if let Some(a) = acceptance.filter(|a| {
+                accepted
+                    && a.neighborhood_founder_pubkey == row.neighborhood_founder_pubkey
+                    && row.accepted_at.is_none_or(|before| a.accepted_at > before)
+            }) {
+                self.conn.execute(
+                    "UPDATE neighborhood_members SET accepted_at=?, accept_signature=?, box_node_pubkey=? WHERE household_founder_pubkey=? AND status='active'",
+                    params![a.accepted_at as i64, &a.accept_signature[..], &a.box_node_pubkey[..], &household_founder[..]],
+                )?;
+            }
             return Ok(JoinProgress::Active);
         }
         let row = row.filter(|row| row.status == "pending");
-        let acceptance = self.neighborhood_acceptance_get(household_founder)?;
         let (row, acceptance) = match (row, acceptance) {
             (Some(row), Some(acceptance)) => (row, acceptance),
             (Some(_), None) => return Ok(JoinProgress::Waiting(MissingApproval::Acceptance)),
@@ -359,7 +348,7 @@ impl Store {
             (None, None) => return Ok(JoinProgress::NotJoining),
         };
         let neighborhood = &acceptance.neighborhood_founder_pubkey;
-        if crate::identity::verify_neighborhood_accept(neighborhood, household_founder, acceptance.accepted_at, &acceptance.accept_signature).is_err() {
+        if !accepted {
             return Ok(JoinProgress::Waiting(MissingApproval::Acceptance));
         }
         if row.neighborhood_founder_pubkey != *neighborhood
@@ -368,8 +357,8 @@ impl Store {
             return Ok(JoinProgress::Waiting(MissingApproval::Admission));
         }
         self.conn.execute(
-            "UPDATE neighborhood_members SET status='active', household_name=?, accepted_at=?, accept_signature=?, removed_at=NULL, removed_signature=X'' WHERE household_founder_pubkey=? AND status='pending'",
-            params![acceptance.household_name, acceptance.accepted_at as i64, &acceptance.accept_signature[..], &household_founder[..]],
+            "UPDATE neighborhood_members SET status='active', accepted_at=?, accept_signature=?, box_node_pubkey=?, removed_at=NULL, removed_signature=X'' WHERE household_founder_pubkey=? AND status='pending'",
+            params![acceptance.accepted_at as i64, &acceptance.accept_signature[..], &acceptance.box_node_pubkey[..], &household_founder[..]],
         )?;
         Ok(JoinProgress::Completed)
     }
@@ -380,19 +369,18 @@ impl Store {
     pub(crate) fn seed_active_member(
         &self,
         household_founder: &[u8; PUBKEY_SIZE],
-        household_name: &str,
         neighborhood_founder: &[u8; PUBKEY_SIZE],
         at: u64,
     ) {
         self.neighborhood_member_merge(&NeighborhoodMember {
             household_founder_pubkey: *household_founder,
-            household_name: household_name.to_string(),
             neighborhood_founder_pubkey: *neighborhood_founder,
             status: "active".to_string(),
             admitted_at: at,
             admit_signature: Vec::new(),
             accepted_at: Some(at),
             accept_signature: Vec::new(),
+            box_node_pubkey: None,
             removed_at: None,
             removed_signature: Vec::new(),
         })
@@ -408,11 +396,7 @@ impl Store {
     /// precedence, and the cleanup around it. Used by roster
     /// sync. A precedence refusal is a normal merge outcome
     /// (`Ok`), matching this function's historical contract.
-    ///
-    /// Names are not signed, so a member's name already here stands: a
-    /// neighbor's box must not be able to rename another family.
     pub fn neighborhood_member_merge(&self, m: &NeighborhoodMember) -> Result<()> {
-        let mut name = m.household_name.clone();
         if m.status == "removed" || m.status == "withdrawn" {
             return match self.neighborhood_household_remove_safe(m) {
                 Ok(_) => Ok(()),
@@ -423,11 +407,10 @@ impl Store {
         if let Some(local) = self.neighborhood_member_get(&m.household_founder_pubkey)? {
             let local_tombstone = local.status == "removed" || local.status == "withdrawn";
             if local_tombstone {
-                // A stale non-tombstone never resurrects a removed
-                // household; compare against the incoming row's
-                // buy-in time (accept when present, else admit).
-                let incoming_ts = m.accepted_at.unwrap_or(m.admitted_at);
-                if incoming_ts <= local.removed_at.unwrap_or(0) {
+                // Only a newer admission brings a household back. Its
+                // own acceptance does not: a removed family can sign
+                // a new one at any time.
+                if m.admitted_at <= local.removed_at.unwrap_or(0) {
                     return Ok(());
                 }
             } else {
@@ -437,14 +420,18 @@ impl Store {
                 if m.status != "active" && m.admitted_at <= local.admitted_at {
                     return Ok(());
                 }
-                if local.status == "active" && !local.household_name.is_empty() {
-                    name = local.household_name;
+                if local.status == "active" {
+                    // Which box a family lives on is in its newest
+                    // acceptance; an older copy must not undo it.
+                    if m.accepted_at < local.accepted_at {
+                        return Ok(());
+                    }
                 }
             }
         }
         self.conn.execute(
-            "INSERT OR REPLACE INTO neighborhood_members (household_founder_pubkey, household_name, neighborhood_founder_pubkey, status, admitted_at, admit_signature, accepted_at, accept_signature, removed_at, removed_signature) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-            params![&m.household_founder_pubkey[..], name, &m.neighborhood_founder_pubkey[..], m.status, m.admitted_at as i64, &m.admit_signature[..], m.accepted_at.map(|v| v as i64), &m.accept_signature[..], m.removed_at.map(|v| v as i64), &m.removed_signature[..]],
+            "INSERT OR REPLACE INTO neighborhood_members (household_founder_pubkey, neighborhood_founder_pubkey, status, admitted_at, admit_signature, accepted_at, accept_signature, removed_at, removed_signature, box_node_pubkey) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            params![&m.household_founder_pubkey[..], &m.neighborhood_founder_pubkey[..], m.status, m.admitted_at as i64, &m.admit_signature[..], m.accepted_at.map(|v| v as i64), &m.accept_signature[..], m.removed_at.map(|v| v as i64), &m.removed_signature[..], m.box_node_pubkey.map(|k| k.to_vec())],
         )?;
         Ok(())
     }
@@ -472,10 +459,8 @@ impl Store {
     /// local row the tombstone row is inserted as-is.
     ///
     /// On the success paths: lands the winning tombstone, then
-    /// drops the family roster, closes guest visits, and
-    /// deletes legacy hood `users` rows for that household
-    /// (DELETE only — never in-place role/`membership_kind`
-    /// mutation). Idempotent when the row is already
+    /// forgets the family's box and closes guest visits.
+    /// Idempotent when the row is already
     /// tombstoned. Surfaces store errors; callers match the
     /// typed [`Error`] variants, never message text.
     pub fn neighborhood_household_remove_safe(
@@ -492,8 +477,8 @@ impl Store {
         let mut report = NeighborhoodHouseholdRemovalReport::default();
         let write_tombstone = |store: &Self| -> Result<()> {
             store.conn.execute(
-                "INSERT OR REPLACE INTO neighborhood_members (household_founder_pubkey, household_name, neighborhood_founder_pubkey, status, admitted_at, admit_signature, accepted_at, accept_signature, removed_at, removed_signature) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-                params![&member.household_founder_pubkey[..], member.household_name, &member.neighborhood_founder_pubkey[..], member.status, member.admitted_at as i64, &member.admit_signature[..], member.accepted_at.map(|v| v as i64), &member.accept_signature[..], member.removed_at.map(|v| v as i64), &member.removed_signature[..]],
+                "INSERT OR REPLACE INTO neighborhood_members (household_founder_pubkey, neighborhood_founder_pubkey, status, admitted_at, admit_signature, accepted_at, accept_signature, removed_at, removed_signature, box_node_pubkey) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                params![&member.household_founder_pubkey[..], &member.neighborhood_founder_pubkey[..], member.status, member.admitted_at as i64, &member.admit_signature[..], member.accepted_at.map(|v| v as i64), &member.accept_signature[..], member.removed_at.map(|v| v as i64), &member.removed_signature[..], member.box_node_pubkey.map(|k| k.to_vec())],
             )?;
             Ok(())
         };
@@ -519,25 +504,11 @@ impl Store {
             }
             Some(_) => return Err(Error::NeighborhoodHouseholdNotLive),
         }
-        let mut user_pubkeys = vec![*household_id];
-        if let Some(roster) = self.neighborhood_family_roster_get(household_id)? {
-            for pk in roster.member_pubkeys {
-                if !user_pubkeys.contains(&pk) {
-                    user_pubkeys.push(pk);
-                }
-            }
-        }
         self.neighborhood_acceptance_delete(household_id, removed_at)?;
-        report.roster_deleted = self.neighborhood_family_roster_delete(household_id)?;
+        self.neighborhood_boxes_prune()?;
+        self.family_forget(household_id);
         report.visits_closed =
             self.neighborhood_guest_visits_close_for_household(household_id, removed_at, None)?;
-        for pk in user_pubkeys {
-            let hex = hex_encode_pubkey(&pk);
-            report.hood_users_deleted += self.conn.execute(
-                "DELETE FROM users WHERE pubkey = ?",
-                params![hex],
-            )?;
-        }
         Ok(report)
     }
 
@@ -619,7 +590,7 @@ impl Store {
         household_founder: &[u8; PUBKEY_SIZE],
     ) -> Result<Option<NeighborhoodMember>> {
         let mut stmt = self.conn.prepare(
-            "SELECT household_founder_pubkey, household_name, neighborhood_founder_pubkey, status, admitted_at, admit_signature, accepted_at, accept_signature, removed_at, removed_signature FROM neighborhood_members WHERE household_founder_pubkey = ?",
+            "SELECT household_founder_pubkey, neighborhood_founder_pubkey, status, admitted_at, admit_signature, accepted_at, accept_signature, removed_at, removed_signature, box_node_pubkey FROM neighborhood_members WHERE household_founder_pubkey = ?",
         )?;
         let mut rows = stmt.query(params![&household_founder[..]])?;
         match rows.next()? {
@@ -630,107 +601,9 @@ impl Store {
 
     pub fn neighborhood_members_list(&self) -> Result<Vec<NeighborhoodMember>> {
         let mut stmt = self.conn.prepare(
-            "SELECT household_founder_pubkey, household_name, neighborhood_founder_pubkey, status, admitted_at, admit_signature, accepted_at, accept_signature, removed_at, removed_signature FROM neighborhood_members ORDER BY household_founder_pubkey ASC",
+            "SELECT household_founder_pubkey, neighborhood_founder_pubkey, status, admitted_at, admit_signature, accepted_at, accept_signature, removed_at, removed_signature, box_node_pubkey FROM neighborhood_members ORDER BY household_founder_pubkey ASC",
         )?;
         let rows = stmt.query_map([], neighborhood_member_from_row)?;
-        let mut out = Vec::new();
-        for row in rows {
-            out.push(row?);
-        }
-        Ok(out)
-    }
-
-    /// Store (replace) one family's roster record in this hood
-    /// store. Member keys are sorted and deduplicated, and the
-    /// household founder is always included.
-    pub fn neighborhood_family_roster_set(
-        &self,
-        roster: &NeighborhoodFamilyRoster,
-    ) -> Result<()> {
-        let mut members = roster.member_pubkeys.clone();
-        if !members.contains(&roster.household_founder_pubkey) {
-            members.push(roster.household_founder_pubkey);
-        }
-        members.sort();
-        members.dedup();
-        let mut blob = Vec::with_capacity(members.len() * PUBKEY_SIZE);
-        for member in &members {
-            blob.extend_from_slice(member);
-        }
-        self.conn.execute(
-            "INSERT INTO neighborhood_family_rosters (household_founder_pubkey, member_pubkeys, updated_at, signature) VALUES (?, ?, ?, ?) ON CONFLICT(household_founder_pubkey) DO UPDATE SET member_pubkeys=excluded.member_pubkeys, updated_at=excluded.updated_at, signature=excluded.signature",
-            params![&roster.household_founder_pubkey[..], blob, roster.updated_at as i64, &roster.signature[..]],
-        )?;
-        Ok(())
-    }
-
-    pub fn neighborhood_family_roster_get(
-        &self,
-        household_founder: &[u8; PUBKEY_SIZE],
-    ) -> Result<Option<NeighborhoodFamilyRoster>> {
-        let mut stmt = self.conn.prepare(
-            "SELECT household_founder_pubkey, member_pubkeys, updated_at, signature FROM neighborhood_family_rosters WHERE household_founder_pubkey = ?",
-        )?;
-        let mut rows = stmt.query(params![&household_founder[..]])?;
-        match rows.next()? {
-            Some(row) => Ok(Some(neighborhood_family_roster_from_row(row)?)),
-            None => Ok(None),
-        }
-    }
-
-    /// Delete one family's roster copy. Used when the household
-    /// is removed or withdrawn: the copy must stop authorizing
-    /// its keys and stop being advertised to peers.
-    pub fn neighborhood_family_roster_delete(
-        &self,
-        household_founder: &[u8; PUBKEY_SIZE],
-    ) -> Result<bool> {
-        let changed = self.conn.execute(
-            "DELETE FROM neighborhood_family_rosters WHERE household_founder_pubkey = ?",
-            params![&household_founder[..]],
-        )?;
-        Ok(changed > 0)
-    }
-
-    /// Accept a replicated roster copy from a peer box. Copies
-    /// only: the home box stays the authority, so the household
-    /// founder signature over
-    /// `identity::neighborhood_roster_digest` must verify, and
-    /// the copy is stored only when strictly newer (by its signed
-    /// `updated_at`) than the copy already held. Returns whether
-    /// the copy was stored. An unsigned or forged roster, and a
-    /// stale or equal one, are refused.
-    pub fn neighborhood_family_roster_merge_replicated(
-        &self,
-        roster: &NeighborhoodFamilyRoster,
-    ) -> Result<bool> {
-        if roster.signature.len() != 64 {
-            return Ok(false);
-        }
-        if crate::identity::verify_neighborhood_roster(
-            &roster.household_founder_pubkey,
-            &roster.member_pubkeys,
-            roster.updated_at,
-            &roster.signature,
-        )
-        .is_err()
-        {
-            return Ok(false);
-        }
-        if let Some(existing) = self.neighborhood_family_roster_get(&roster.household_founder_pubkey)? {
-            if roster.updated_at <= existing.updated_at {
-                return Ok(false);
-            }
-        }
-        self.neighborhood_family_roster_set(roster)?;
-        Ok(true)
-    }
-
-    pub fn neighborhood_family_rosters_list(&self) -> Result<Vec<NeighborhoodFamilyRoster>> {
-        let mut stmt = self.conn.prepare(
-            "SELECT household_founder_pubkey, member_pubkeys, updated_at, signature FROM neighborhood_family_rosters ORDER BY household_founder_pubkey ASC",
-        )?;
-        let rows = stmt.query_map([], neighborhood_family_roster_from_row)?;
         let mut out = Vec::new();
         for row in rows {
             out.push(row?);
@@ -742,8 +615,8 @@ impl Store {
     /// the one store-owned predicate every retirement caller
     /// reads (router dispatch, remove/withdraw handler tail,
     /// sync replication stop). Purge is due, at the tombstone
-    /// time, when a household this box hosts was `removed` by
-    /// the neighborhood, or when the founding household is
+    /// time, when every household this box hosts here was `removed`
+    /// by the neighborhood, or when the founding household is
     /// tombstoned (`removed`/`withdrawn` — the founder-side
     /// dissolve) and the founder household is not local here.
     /// A household this box hosts that withdrew ITSELF
@@ -758,12 +631,13 @@ impl Store {
         local_household_founders: &[[u8; PUBKEY_SIZE]],
     ) -> Result<Option<u64>> {
         let members = self.neighborhood_members_list()?;
-        for local in local_household_founders {
-            if let Some(row) = members.iter().find(|m| m.household_founder_pubkey == *local) {
-                if row.status == "removed" {
-                    return Ok(Some(row.removed_at.unwrap_or(0)));
-                }
-            }
+        // Another family on this box may still be in it.
+        let local: Vec<_> = members
+            .iter()
+            .filter(|m| local_household_founders.contains(&m.household_founder_pubkey))
+            .collect();
+        if !local.is_empty() && local.iter().all(|row| row.status == "removed") {
+            return Ok(local.iter().map(|row| row.removed_at.unwrap_or(0)).max());
         }
         if let Some(founder) = self.hood_neighborhood_founder_pubkey_checked()? {
             if !local_household_founders.contains(&founder) {
@@ -794,39 +668,6 @@ impl Store {
         ))
     }
 
-    /// Verified replicated household founder: `pubkey` heads a
-    /// family whose only hood evidence on this box is a signed
-    /// `neighborhood_family_rosters` row naming `pubkey` as its
-    /// household founder and as a member, with a signature that
-    /// verifies under that founder key. A tombstoned
-    /// (`removed`/`withdrawn`) member row for `pubkey` refuses
-    /// regardless of any roster copy still held (e.g. a stale
-    /// copy re-landed after the tombstone): withdrawn and
-    /// removed households grant no access.
-    pub fn hood_replicated_household_founder_authorized(
-        &self,
-        pubkey: &[u8; PUBKEY_SIZE],
-    ) -> Result<bool> {
-        if let Some(row) = self.neighborhood_member_get(pubkey)? {
-            if row.status == "removed" || row.status == "withdrawn" {
-                return Ok(false);
-            }
-        }
-        let rosters = self.neighborhood_family_rosters_list()?;
-        Ok(rosters.iter().any(|roster| {
-            roster.household_founder_pubkey == *pubkey
-                && roster.member_pubkeys.contains(pubkey)
-                && !roster.signature.is_empty()
-                && crate::identity::verify_neighborhood_roster(
-                    &roster.household_founder_pubkey,
-                    &roster.member_pubkeys,
-                    roster.updated_at,
-                    &roster.signature,
-                )
-                .is_ok()
-        }))
-    }
-
     /// The neighborhood (clan) founder member key for this hood
     /// dataset: the founder of [`Self::clan_config_get`] when the
     /// stored blob parses as a full `ClanConfig` (the single
@@ -835,7 +676,7 @@ impl Store {
     /// `neighborhood_founder_pubkey` on `active` member rows
     /// (replication stage before clan lands). Hood authority
     /// never comes from a hood `users` row: hood datasets hold
-    /// no home-style users (CB-1 / roster-only actor gate), so
+    /// no home-style users (CB-1), so
     /// this resolver reads only the clan config and member rows.
     pub fn hood_neighborhood_founder_pubkey(&self) -> Option<[u8; PUBKEY_SIZE]> {
         self.hood_neighborhood_founder_pubkey_checked().ok().flatten()
@@ -870,13 +711,8 @@ impl Store {
         Ok(neighborhood_founder)
     }
 
-    /// Hood family-membership check (William, Dec 14, 2026):
-    /// `pubkey` may use this neighborhood when it founds an
-    /// `active` member household, appears in the stored roster
-    /// of an `active` member family, or is the neighborhood
-    /// founder named by the clan config (or by an active member
-    /// row's neighborhood founder). There are no hood users:
-    /// the `users` table of a hood store is never consulted.
+    /// Whether `pubkey` may use this neighborhood: see
+    /// [`Self::hood_member_role`].
     pub fn hood_family_member_authorized(
         &self,
         pubkey: &[u8; PUBKEY_SIZE],
@@ -884,125 +720,40 @@ impl Store {
         Ok(self.hood_member_role(pubkey)?.is_some())
     }
 
-    /// The role `pubkey` holds by family membership on this
-    /// (hood) dataset, or `None` when it has no home here. The
-    /// household founder of an `active` member family and the
-    /// neighborhood founder hold `Founder`; any other key in an
-    /// active family's registered roster holds `User`. A roster
-    /// carrying a non-empty signature must verify under its
-    /// household founder or it attests nothing (an empty signature
-    /// is the founding-derived roster, attested by the founding
-    /// proof itself). There are no hood users: this reads only
-    /// `neighborhood_members`, `neighborhood_family_rosters`, and
-    /// the clan config, never the `users` table.
+    /// The role `pubkey` holds here through their family, or `None` when
+    /// they live in no member family. A member family's founder and the
+    /// neighborhood's founder are known by the reference itself; anyone
+    /// else has the role their own family gives them, as it said when last
+    /// asked (`crate::neighborhood::people`). There are no hood users: the
+    /// `users` table is never read.
     pub fn hood_member_role(
         &self,
         pubkey: &[u8; PUBKEY_SIZE],
     ) -> Result<Option<HouseholdMemberRole>> {
-        let run = (|| -> Result<Option<HouseholdMemberRole>> {
-            let members = self.neighborhood_members_list()?;
-            // A tombstoned household (`removed`/`withdrawn`)
-            // grants no access here — including the clan-founder
-            // and replicated-founder paths below, which would
-            // otherwise authorize a withdrawn founder (its own
-            // household row is the flag; roster gates read it
-            // through this owner, never a reconstruction).
-            for row in &members {
-                if row.household_founder_pubkey == *pubkey
-                    && (row.status == "removed" || row.status == "withdrawn")
-                {
-                    return Ok(None);
-                }
-            }
-            for row in &members {
-                if row.status != "active" {
-                    continue;
-                }
-                if row.household_founder_pubkey == *pubkey {
-                    return Ok(Some(HouseholdMemberRole::Founder));
-                }
-            }
-            if self.hood_neighborhood_founder_pubkey_checked()? == Some(*pubkey) {
-                return Ok(Some(HouseholdMemberRole::Founder));
-            }
-            for roster in self.neighborhood_family_rosters_list()? {
-                if !roster.member_pubkeys.contains(pubkey) {
-                    continue;
-                }
-                let verified = !roster.signature.is_empty()
-                    && crate::identity::verify_neighborhood_roster(
-                        &roster.household_founder_pubkey,
-                        &roster.member_pubkeys,
-                        roster.updated_at,
-                        &roster.signature,
-                    )
-                    .is_ok();
-                // Replicated founder: a founder-signed roster copy
-                // is self-attesting for its own household founder,
-                // even when no `active` member row has landed on
-                // this box (membership by roster replication, not
-                // local seeding). Without this, lobby presence
-                // verification (`hood_family_member_authorized`) and
-                // every hood auth gate refused that founder.
-                // Ordinary members still require an active row.
-                // The rule itself is owned by
-                // `hood_replicated_household_founder_authorized`.
-                if roster.household_founder_pubkey == *pubkey
-                    && self.hood_replicated_household_founder_authorized(pubkey)?
-                {
-                    return Ok(Some(HouseholdMemberRole::Founder));
-                }
-                let active = members.iter().any(|row| {
-                    row.status == "active"
-                        && row.household_founder_pubkey == roster.household_founder_pubkey
-                });
-                if !active {
-                    continue;
-                }
-                if !roster.signature.is_empty() && !verified {
-                    continue;
-                }
-                return Ok(Some(if roster.household_founder_pubkey == *pubkey {
-                    HouseholdMemberRole::Founder
-                } else {
-                    HouseholdMemberRole::User
-                }));
-            }
-            Ok(None)
-        })();
-        run
+        match self.neighborhood_member_get(pubkey)?.map(|row| row.status).as_deref() {
+            Some("active") => return Ok(Some(HouseholdMemberRole::Founder)),
+            // Ended for the whole family, the neighborhood's founder too.
+            Some("removed" | "withdrawn") => return Ok(None),
+            _ => {}
+        }
+        if self.hood_neighborhood_founder_pubkey_checked()? == Some(*pubkey) {
+            return Ok(Some(HouseholdMemberRole::Founder));
+        }
+        let roles: Vec<_> = self
+            .families_of(pubkey)?
+            .iter()
+            .filter_map(|family| self.role_in_family(family, pubkey))
+            .collect();
+        Ok(roles.iter().find(|role| role.is_admin()).or(roles.first()).copied())
     }
 
-    /// Household founder for `member` on this hood dataset, from
-    /// the membership graph (`neighborhood_members` and verified
-    /// family rosters). Returns `None` when the member belongs to
-    /// no `active` household here.
+    /// Household founder for `member` on this hood dataset. Returns `None`
+    /// when they live in no `active` household here.
     pub fn hood_household_founder_for_member(
         &self,
         member: &[u8; PUBKEY_SIZE],
     ) -> Result<Option<[u8; PUBKEY_SIZE]>> {
-        let members = self.neighborhood_members_list()?;
-        for row in &members {
-            if row.status != "active" {
-                continue;
-            }
-            if row.household_founder_pubkey == *member {
-                return Ok(Some(*member));
-            }
-        }
-        for roster in self.neighborhood_family_rosters_list()? {
-            if !roster.member_pubkeys.contains(member) {
-                continue;
-            }
-            let active = members.iter().any(|row| {
-                row.status == "active"
-                    && row.household_founder_pubkey == roster.household_founder_pubkey
-            });
-            if active {
-                return Ok(Some(roster.household_founder_pubkey));
-            }
-        }
-        Ok(None)
+        Ok(self.families_of(member)?.first().copied())
     }
 
     /// Whether this dataset holds at least one `active` hood
@@ -1014,10 +765,8 @@ impl Store {
             .any(|r| r.status == "active"))
     }
 
-    /// Certificate-based device trust for `member` on this dataset.
-    /// Hood datasets hold replicated `devices` rows (roster sync or
-    /// family-home replication); there is no roster membership
-    /// fallback that ignores `device_pubkey`.
+    /// Certificate-based device trust for `member` on this dataset. In a
+    /// neighborhood the devices are the ones their family names.
     pub fn device_trusted_for_member(
         &self,
         member_pubkey: &[u8; PUBKEY_SIZE],
@@ -1055,9 +804,8 @@ impl Store {
     /// Resolve the member a device-signed record belongs to, for a
     /// record that arrives with no caller to bind (one another box
     /// passes on). `Ok(Some(member))` when a device binding this box
-    /// holds maps the device to a member and [`Self::check_actor`]
-    /// passes for that pair — on a neighborhood dataset that gate is
-    /// roster membership for the member, never a hood `users` row.
+    /// knows of maps the device to a member and [`Self::check_actor`]
+    /// passes for that pair.
     /// `Ok(None)` when this box holds no binding for the device at
     /// all; the caller decides what that means for its dataset.
     /// `Err` when a binding is held but the actor gate refuses it
@@ -1086,43 +834,6 @@ impl Store {
             )));
         }
         Ok(())
-    }
-
-    /// Copy active device rows for one member from `source` onto
-    /// this dataset (hood replication from the family's home
-    /// store or roster sync).
-    pub fn replicate_member_devices_from(
-        &self,
-        source: &Store,
-        member_pubkey: &[u8; PUBKEY_SIZE],
-        now: u64,
-    ) -> Result<usize> {
-        let mut applied = 0usize;
-        for entry in source.device_list(member_pubkey)? {
-            if entry.status != DeviceStatus::Active {
-                continue;
-            }
-            if self.roster_merge_device(&entry, now)? {
-                applied += 1;
-            }
-        }
-        Ok(applied)
-    }
-
-    /// `key`'s role in `founder`'s family, for a key in that family's
-    /// stored roster here; `None` for anyone else.
-    pub fn hood_family_role(
-        &self,
-        founder: &[u8; PUBKEY_SIZE],
-        key: &[u8; PUBKEY_SIZE],
-    ) -> Result<Option<HouseholdMemberRole>> {
-        if key == founder {
-            return Ok(Some(HouseholdMemberRole::Founder));
-        }
-        match self.neighborhood_family_roster_get(founder)? {
-            Some(r) if r.member_pubkeys.contains(key) => Ok(Some(self.member_role_get(key)?)),
-            _ => Ok(None),
-        }
     }
 
     /// Raw stored clan-config blob (`household_config` key
@@ -1226,8 +937,8 @@ impl Store {
     }
 
     /// Undo a partial founding in this neighborhood dataset:
-    /// delete the clan config and `founder`'s member and
-    /// family-roster rows, leaving the dataset unfounded
+    /// delete the clan config and `founder`'s member row,
+    /// leaving the dataset unfounded
     /// again. The single writer for unfound rollback — a
     /// failed founding must not leave a half-founded dataset
     /// behind. Each delete is an independent compensation:
@@ -1256,10 +967,8 @@ impl Store {
             "DELETE FROM neighborhood_members WHERE household_founder_pubkey = ?1",
             params![&founder[..]],
         ));
-        attempt!(self.conn.execute(
-            "DELETE FROM neighborhood_family_rosters WHERE household_founder_pubkey = ?1",
-            params![&founder[..]],
-        ));
+        self.family_forget(founder);
+        attempt!(self.conn.execute("DELETE FROM neighborhood_boxes", []));
         match failure {
             None => Ok(()),
             Some(e) => Err(e),
@@ -1269,36 +978,20 @@ impl Store {
 
 fn neighborhood_member_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<NeighborhoodMember> {
     let household_blob: Vec<u8> = row.get(0)?;
-    let neighborhood_blob: Vec<u8> = row.get(2)?;
-    let accepted: Option<i64> = row.get(6)?;
-    let removed: Option<i64> = row.get(8)?;
+    let neighborhood_blob: Vec<u8> = row.get(1)?;
+    let accepted: Option<i64> = row.get(5)?;
+    let removed: Option<i64> = row.get(7)?;
+    let node: Option<Vec<u8>> = row.get(9)?;
     Ok(NeighborhoodMember {
         household_founder_pubkey: blob_to_array(&household_blob),
-        household_name: row.get(1)?,
         neighborhood_founder_pubkey: blob_to_array(&neighborhood_blob),
-        status: row.get(3)?,
-        admitted_at: row.get::<_, i64>(4)? as u64,
-        admit_signature: row.get(5)?,
+        status: row.get(2)?,
+        admitted_at: row.get::<_, i64>(3)? as u64,
+        admit_signature: row.get(4)?,
         accepted_at: accepted.map(|v| v as u64),
-        accept_signature: row.get(7)?,
+        accept_signature: row.get(6)?,
         removed_at: removed.map(|v| v as u64),
-        removed_signature: row.get(9)?,
-    })
-}
-
-fn neighborhood_family_roster_from_row(
-    row: &rusqlite::Row<'_>,
-) -> rusqlite::Result<NeighborhoodFamilyRoster> {
-    let founder_blob: Vec<u8> = row.get(0)?;
-    let members_blob: Vec<u8> = row.get(1)?;
-    let mut member_pubkeys = Vec::new();
-    for chunk in members_blob.chunks_exact(PUBKEY_SIZE) {
-        member_pubkeys.push(blob_to_array(chunk));
-    }
-    Ok(NeighborhoodFamilyRoster {
-        household_founder_pubkey: blob_to_array(&founder_blob),
-        member_pubkeys,
-        updated_at: row.get::<_, i64>(2)? as u64,
-        signature: row.get(3)?,
+        removed_signature: row.get(8)?,
+        box_node_pubkey: node.map(|k| blob_to_array(&k)),
     })
 }

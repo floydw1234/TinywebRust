@@ -126,17 +126,7 @@ fn notify_message_recipients(state: &ApiState, msg: &Message) {
     } else {
         (crate::push::Category::GroupMessage, false)
     };
-    crate::push::notify_members(
-        state.wake_service.as_ref(),
-        &state.store,
-        Some(&state.hood_homes),
-        state.is_neighborhood,
-        category,
-        &sender,
-        &targets,
-        personal,
-        crate::push::local_minute_of_day(),
-    );
+    crate::push::notify(state, category, &sender, &targets, personal);
 }
 
 /// Box auto-scan (Brief S3) for one just-stored message: mint
@@ -508,6 +498,17 @@ pub(crate) fn handle_get_users(state: &ApiState, request: &Request) -> Response 
         return r;
     }
     let store = crate::store::lock_store(&state.store);
+    if state.is_neighborhood {
+        // The families say who lives in them and what they are called.
+        let Ok(neighbors) = store.neighbors() else {
+            return Response::json_error(500, "Store error");
+        };
+        let users: Vec<serde_json::Value> = neighbors
+            .iter()
+            .map(|(pubkey, name)| json!({ "pubkey": hex_encode(pubkey), "username": name }))
+            .collect();
+        return Response::json(200, json!({ "users": users }).to_string());
+    }
     // Resident list: helpers administer the house but do not live
     // there, so they are excluded from `/users`.
     let rows = match store.active_users_list(false) {

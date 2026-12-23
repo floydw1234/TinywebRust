@@ -1,4 +1,5 @@
-//! Which phones can be woken for a call.
+//! Which phones can be woken, what each person wants to hear of, and
+//! what they have not heard yet.
 
 use rusqlite::params;
 
@@ -12,7 +13,7 @@ use crate::store::{blob_to_array, PUBKEY_SIZE, Result, Store};
 pub struct PushTokenRecord {
     pub member_pubkey: [u8; PUBKEY_SIZE],
     pub device_pubkey: [u8; PUBKEY_SIZE],
-    /// `apns` or `fcm`.
+    /// One of [`crate::push::PUSH_PLATFORMS`].
     pub platform: String,
     pub token: String,
     /// `sandbox` or `production`.
@@ -92,10 +93,8 @@ impl Store {
 }
 
 /// One row of `notification_controls`: the stored half of a
-/// member's notification controls in THIS dataset's store (one
-/// record per (user, dataset); the dataset is the store, so the
-/// member key is the whole key and no dataset column exists to
-/// borrow across scopes). Only explicitly set categories are
+/// member's notification controls, kept by their family. They also
+/// decide what the family's neighborhoods may notify them of. Only explicitly set categories are
 /// stored; everything else reads as the push module's defaults.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct NotificationControlRecord {
@@ -114,20 +113,33 @@ pub struct NotificationControlRecord {
     pub updated_by: Option<[u8; PUBKEY_SIZE]>,
 }
 
-/// One queued digest event (`notification_digest_queue`): an
-/// event whose decision was Digest, held until the push
-/// module's periodic digest flush wakes the member through
-/// the existing wake transport and marks the row delivered.
+/// One thing a member is notified of (`notification_digest_queue`),
+/// kept for a day so their phones can ask what happened. It is
+/// undelivered until a wake for it was handed over, or a phone
+/// was told.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DigestQueueEntry {
     pub id: i64,
     pub member_pubkey: [u8; PUBKEY_SIZE],
     pub category: String,
     pub actor_pubkey: Option<[u8; PUBKEY_SIZE]>,
+    /// The neighborhood it happened in, by name; empty for home.
+    pub neighborhood: String,
     pub created_at: u64,
 }
 
 impl Store {
+    /// A neighborhood holds no phones and nobody's notification settings:
+    /// each family's box notifies its own people
+    /// (`crate::neighborhood::notices`).
+    pub(crate) fn drop_phone_tables(&self) -> Result<()> {
+        Ok(self.conn.execute_batch(
+            "DROP TABLE IF EXISTS push_tokens;
+             DROP TABLE IF EXISTS notification_controls;
+             DROP TABLE IF EXISTS notification_digest_queue;",
+        )?)
+    }
+
     /// The stored control record for `member` in this dataset,
     /// `Ok(None)` when never written (defaults then apply).
     pub fn notification_control_get(
@@ -175,19 +187,54 @@ impl Store {
         Ok(())
     }
 
-    /// Queue one digest-decided event for `member`.
+    /// Write down one event for `member`. Returns its id.
     pub fn notification_digest_enqueue(
         &self,
         member: &[u8; PUBKEY_SIZE],
         category: &str,
         actor: Option<&[u8; PUBKEY_SIZE]>,
+        neighborhood: &str,
         now: u64,
-    ) -> Result<()> {
+    ) -> Result<i64> {
         self.conn.execute(
-            "INSERT INTO notification_digest_queue (member_pubkey, category, actor_pubkey, created_at, delivered) VALUES (?, ?, ?, ?, 0)",
-            params![&member[..], category, actor.map(|k| &k[..]), now as i64],
+            "INSERT INTO notification_digest_queue (member_pubkey, category, actor_pubkey, neighborhood, created_at, delivered) VALUES (?, ?, ?, ?, ?, 0)",
+            params![&member[..], category, actor.map(|k| &k[..]), neighborhood, now as i64],
         )?;
-        Ok(())
+        Ok(self.conn.last_insert_rowid())
+    }
+
+    /// The highest id ever given to an entry, 0 before the first.
+    pub fn notification_digest_latest_id(&self) -> Result<i64> {
+        Ok(self.conn.query_row(
+            "SELECT COALESCE((SELECT seq FROM sqlite_sequence WHERE name = 'notification_digest_queue'), 0)",
+            [],
+            |row| row.get(0),
+        )?)
+    }
+
+    /// Entries for `member` numbered after `after` and not older than
+    /// `since`, delivered or not: the newest fifty, oldest first.
+    pub fn notification_digest_after(
+        &self,
+        member: &[u8; PUBKEY_SIZE],
+        after: i64,
+        since: u64,
+    ) -> Result<Vec<DigestQueueEntry>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT id, member_pubkey, category, actor_pubkey, created_at, neighborhood FROM notification_digest_queue WHERE member_pubkey = ? AND id > ? AND created_at >= ? ORDER BY id DESC LIMIT 50",
+        )?;
+        let rows = stmt.query_map(params![&member[..], after, since as i64], digest_entry_from_row)?;
+        let mut out = rows.collect::<rusqlite::Result<Vec<_>>>()?;
+        out.reverse();
+        Ok(out)
+    }
+
+    /// Forget the entries written before `before`.
+    pub fn notification_digest_forget_before(&self, before: u64) -> Result<usize> {
+        Ok(self.conn.execute(
+            "DELETE FROM notification_digest_queue WHERE created_at < ?",
+            params![before as i64],
+        )?)
     }
 
     /// Undelivered digest entries for `member`, oldest first.
@@ -196,7 +243,7 @@ impl Store {
         member: &[u8; PUBKEY_SIZE],
     ) -> Result<Vec<DigestQueueEntry>> {
         let mut stmt = self.conn.prepare(
-            "SELECT id, member_pubkey, category, actor_pubkey, created_at FROM notification_digest_queue WHERE member_pubkey = ? AND delivered = 0 ORDER BY id ASC",
+            "SELECT id, member_pubkey, category, actor_pubkey, created_at, neighborhood FROM notification_digest_queue WHERE member_pubkey = ? AND delivered = 0 ORDER BY id ASC",
         )?;
         let rows = stmt.query_map(params![&member[..]], digest_entry_from_row)?;
         let mut out = Vec::new();
@@ -210,7 +257,7 @@ impl Store {
     /// first: the digest flush's work list for one dataset.
     pub fn notification_digest_pending_all(&self) -> Result<Vec<DigestQueueEntry>> {
         let mut stmt = self.conn.prepare(
-            "SELECT id, member_pubkey, category, actor_pubkey, created_at FROM notification_digest_queue WHERE delivered = 0 ORDER BY id ASC",
+            "SELECT id, member_pubkey, category, actor_pubkey, created_at, neighborhood FROM notification_digest_queue WHERE delivered = 0 ORDER BY id ASC",
         )?;
         let rows = stmt.query_map([], digest_entry_from_row)?;
         let mut out = Vec::new();
@@ -245,6 +292,7 @@ fn digest_entry_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<DigestQueu
         category: row.get(2)?,
         actor_pubkey: actor_blob.as_deref().map(blob_to_array),
         created_at: row.get::<_, i64>(4)? as u64,
+        neighborhood: row.get(5)?,
     })
 }
 
@@ -321,10 +369,10 @@ mod tests {
         let member = [9u8; PUBKEY_SIZE];
         let actor = [4u8; PUBKEY_SIZE];
         store
-            .notification_digest_enqueue(&member, "announcement", Some(&actor), 100)
+            .notification_digest_enqueue(&member, "announcement", Some(&actor), "", 100)
             .unwrap();
         store
-            .notification_digest_enqueue(&member, "bulletin", None, 101)
+            .notification_digest_enqueue(&member, "bulletin", None, "", 101)
             .unwrap();
         let pending = store.notification_digest_pending(&member).unwrap();
         assert_eq!(pending.len(), 2);
@@ -343,9 +391,9 @@ mod tests {
         let other_store = test_store();
         let a = [9u8; PUBKEY_SIZE];
         let b = [8u8; PUBKEY_SIZE];
-        store.notification_digest_enqueue(&a, "announcement", None, 100).unwrap();
-        store.notification_digest_enqueue(&b, "bulletin", None, 101).unwrap();
-        store.notification_digest_enqueue(&a, "bulletin", None, 102).unwrap();
+        store.notification_digest_enqueue(&a, "announcement", None, "", 100).unwrap();
+        store.notification_digest_enqueue(&b, "bulletin", None, "", 101).unwrap();
+        store.notification_digest_enqueue(&a, "bulletin", None, "", 102).unwrap();
         // Per-dataset isolation: the other store holds nothing.
         assert!(other_store.notification_digest_pending_all().unwrap().is_empty());
         let all = store.notification_digest_pending_all().unwrap();

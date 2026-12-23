@@ -62,7 +62,27 @@ fn sync_reject(context: &str, reason: &str) {
 /// carry a fresh signature from it (crate::sync node auth).
 /// Member/enrolled-device auth does not suffice for these
 /// endpoints, which expose the whole household store.
-fn authenticate_sync(state: &ApiState, request: &Request) -> Result<(), Response> {
+pub(crate) fn authenticate_sync(state: &ApiState, request: &Request) -> Result<(), Response> {
+    // Pairing-grade only: roster-imported trust must not satisfy node
+    // auth (roster merge is a pairing bypass otherwise).
+    authenticate_node(state, request, |store, node| store.node_trust_is_pairing_trusted(node)).map(|_| ())
+}
+
+/// A request from the box of a family that is in this neighborhood now:
+/// signed with that box's key, which both founders' signatures lead to.
+/// Being paired is not enough, and not needed. Returns the box's key.
+pub(crate) fn authenticate_member_box(
+    state: &ApiState,
+    request: &Request,
+) -> Result<[u8; crate::store::PUBKEY_SIZE], Response> {
+    authenticate_node(state, request, |store, node| store.neighborhood_box_is_member(node))
+}
+
+fn authenticate_node(
+    state: &ApiState,
+    request: &Request,
+    may_ask: impl Fn(&crate::store::Store, &[u8; crate::store::PUBKEY_SIZE]) -> crate::store::Result<bool>,
+) -> Result<[u8; crate::store::PUBKEY_SIZE], Response> {
     if let Some(pubkey_hex) = request.header("X-Node-Pubkey") {
         let reject = |reason: &str| {
             sync_reject("node auth", reason);
@@ -86,12 +106,7 @@ fn authenticate_sync(state: &ApiState, request: &Request) -> Result<(), Response
         };
         let trusted = {
             let store = crate::store::lock_store(&state.store);
-            // Pairing-grade only: roster-imported trust must not
-            // satisfy node auth (roster merge is a pairing bypass
-            // otherwise).
-            store
-                .node_trust_is_pairing_trusted(&node_pubkey)
-                .unwrap_or(false)
+            may_ask(&store, &node_pubkey).unwrap_or(false)
         };
         if !trusted {
             return Err(reject("node key is not trusted"));
@@ -116,7 +131,7 @@ fn authenticate_sync(state: &ApiState, request: &Request) -> Result<(), Response
             sync_reject("node auth", "replayed node-authenticated request");
             return Err(Response::json_error(401, "Invalid node signature"));
         }
-        return Ok(());
+        return Ok(node_pubkey);
     }
     sync_reject("node auth", "missing node pubkey header");
     Err(Response::json_error(401, "Invalid node signature"))

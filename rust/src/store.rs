@@ -139,8 +139,8 @@ pub fn actor_gate_message(err: Error) -> String {
 pub type Result<T> = std::result::Result<T, Error>;
 
 /// Which membership table [`Store::check_actor`] consults on this
-/// dataset: home stores use `users`; neighborhood stores use hood
-/// roster tables only (no hood `users` rows).
+/// dataset: home stores use `users`; neighborhood stores hold no people
+/// and ask the member families (`crate::neighborhood::people`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
 pub enum DatasetKind {
     #[default]
@@ -342,6 +342,9 @@ pub struct Store {
     /// nothing else.
     pub(crate) conn: Connection,
     dataset_kind: DatasetKind,
+    /// What a neighborhood's member families last said about who lives in
+    /// them. In memory only.
+    pub(crate) answers: crate::neighborhood::people::Answers,
 }
 
 impl Store {
@@ -367,6 +370,7 @@ impl Store {
         Ok(Store {
             conn,
             dataset_kind: DatasetKind::Home,
+            answers: Default::default(),
         })
     }
 
@@ -378,6 +382,7 @@ impl Store {
         Ok(Store {
             conn,
             dataset_kind: DatasetKind::Home,
+            answers: Default::default(),
         })
     }
 
@@ -437,10 +442,8 @@ impl Store {
     /// The other founding-written pubkey columns were audited and
     /// already match their tables' conventions, so they need no
     /// heal: `devices.member_pubkey`/`device_pubkey`,
-    /// `neighborhood_members.household_founder_pubkey`/
-    /// `neighborhood_founder_pubkey`, and
-    /// `neighborhood_family_rosters.household_founder_pubkey`/
-    /// `member_pubkeys` are BLOB columns written with raw bytes,
+    /// and `neighborhood_members.household_founder_pubkey`/
+    /// `neighborhood_founder_pubkey` are BLOB columns written with raw bytes,
     /// exactly as the primary dataset writes them.
     ///
     /// Returns how many values were rewritten (duplicates dropped

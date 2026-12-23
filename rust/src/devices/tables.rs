@@ -4,7 +4,7 @@ use rusqlite::{Connection, params};
 use sha2::{Digest, Sha256};
 use prost::Message as _;
 
-use crate::store::{blob_to_opt_pubkey, hex_encode_pubkey, invalid, PUBKEY_SIZE, Result, Store};
+use crate::store::{blob_to_opt_pubkey, hex_encode_pubkey, invalid, DatasetKind, PUBKEY_SIZE, Result, Store};
 use crate::proto::{DeviceCertificate, DeviceRevocation};
 
 /// Lifecycle status of a row in the `devices` table
@@ -173,6 +173,12 @@ impl Store {
         member_pubkey: &[u8; PUBKEY_SIZE],
         device_pubkey: &[u8; PUBKEY_SIZE],
     ) -> Result<Option<DeviceEntry>> {
+        if self.dataset_kind() == DatasetKind::Neighborhood {
+            return Ok(self
+                .neighbor_devices(member_pubkey)?
+                .into_iter()
+                .find(|d| d.device_pubkey == *device_pubkey));
+        }
         let mut stmt = self.conn.prepare(
             "SELECT member_pubkey, device_pubkey, label, cert, cert_hash, status, issued_at, expires_at, revoked_at, created_at, updated_at, backup_pubkey FROM devices WHERE member_pubkey = ? AND device_pubkey = ?",
         )?;
@@ -189,6 +195,9 @@ impl Store {
         &self,
         device_pubkey: &[u8; PUBKEY_SIZE],
     ) -> Result<Option<[u8; PUBKEY_SIZE]>> {
+        if self.dataset_kind() == DatasetKind::Neighborhood {
+            return self.neighbor_with_device(device_pubkey);
+        }
         let mut stmt = self.conn.prepare(
             "SELECT member_pubkey FROM devices WHERE device_pubkey = ? AND status = 'active' LIMIT 1",
         )?;
@@ -205,6 +214,9 @@ impl Store {
     /// All devices recorded for a member, oldest certificate
     /// first, including revoked ones (the audit trail).
     pub fn device_list(&self, member_pubkey: &[u8; PUBKEY_SIZE]) -> Result<Vec<DeviceEntry>> {
+        if self.dataset_kind() == DatasetKind::Neighborhood {
+            return self.neighbor_devices(member_pubkey);
+        }
         let mut stmt = self.conn.prepare(
             "SELECT member_pubkey, device_pubkey, label, cert, cert_hash, status, issued_at, expires_at, revoked_at, created_at, updated_at, backup_pubkey FROM devices WHERE member_pubkey = ? ORDER BY issued_at ASC, device_pubkey ASC",
         )?;

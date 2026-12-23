@@ -220,10 +220,11 @@ pub(crate) fn submit_envelope(
     };
     match record.then {
         // Fire-and-forget on a spawned thread, never on this request
-        // path: a wake failure never changes this response.
+        // path: a wake failure never changes this response. Phones ring
+        // for their family only; a neighborhood holds none.
         Some(Then::Wake(member)) => {
-            if let Some(service) = &state.wake_service {
-                crate::push::WakeService::spawn_wake_member(
+            if let Some(service) = state.wake_service.as_ref().filter(|_| !state.is_neighborhood) {
+                crate::push::WakeService::spawn_ring_member(
                     service.clone(),
                     state.store.clone(),
                     member,
@@ -265,22 +266,11 @@ fn notify_content_event(state: &ApiState, envelope: &Envelope, owner: &[u8]) {
     let Ok(actor) = <[u8; PUBKEY_SIZE]>::try_from(owner) else {
         return;
     };
-    let minute = crate::push::local_minute_of_day();
     let notify = |category: crate::push::Category,
                   targets: Vec<[u8; PUBKEY_SIZE]>,
                   personal: bool| {
         if !targets.is_empty() {
-            crate::push::notify_members(
-                state.wake_service.as_ref(),
-                &state.store,
-                Some(&state.hood_homes),
-                state.is_neighborhood,
-                category,
-                &actor,
-                &targets,
-                personal,
-                minute,
-            );
+            crate::push::notify(state, category, &actor, &targets, personal);
         }
     };
     match header.content_type {

@@ -150,7 +150,8 @@ pub(crate) fn reconcile_dataset_bulletin(
         }
     }
     for pk in &have {
-        if !want.contains(pk) {
+        // Someone whose family cannot be reached has not left.
+        if !want.contains(pk) && !store.may_be_out_of_reach(pk)? {
             store.conversation_member_remove(&record.group_id, pk)?;
             changed = true;
         }

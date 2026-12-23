@@ -1,10 +1,12 @@
-//! `/push/register` and `/push/unregister`.
+//! `/push/register`, `/push/unregister`, `/push/controls` and
+//! `/push/notices`.
 
 use serde_json::json;
 
 use crate::api::{ApiState, json_body, Request, Response};
 use crate::enroll::routes::enroll_key_prefix;
 use crate::api::auth::authenticate_enrolled;
+use crate::family::tables::HouseholdMemberRole;
 use crate::store::{now_epoch, PUBKEY_SIZE};
 use crate::sync::hex_decode_32;
 use crate::hex_encode;
@@ -78,8 +80,8 @@ fn resolve_push_device(
     }
 }
 
-/// The validated platform from a push body (`apns` | `fcm`),
-/// a 400 otherwise.
+/// The validated platform from a push body
+/// ([`crate::push::PUSH_PLATFORMS`]), a 400 otherwise.
 fn push_platform(body: &serde_json::Value, context: &str) -> Result<String, Response> {
     match body.get("platform").and_then(|v| v.as_str()) {
         Some(p) if crate::push::is_valid_platform(p) => Ok(p.to_string()),
@@ -91,10 +93,10 @@ fn push_platform(body: &serde_json::Value, context: &str) -> Result<String, Resp
 }
 
 /// `POST /push/register` — an enrolled device registers its
-/// own push token for call wake-ups. Authenticated like the
+/// own push token. Authenticated like the
 /// other member endpoints (TWREQUEST, member key) and gated on
 /// enrollment: unenrolled callers are refused. Body (JSON):
-/// `{"platform": "apns"|"fcm", "token": "<string>",
+/// `{"platform": "apns"|"apns-alert"|"fcm", "token": "<string>",
 /// "environment": "sandbox"|"production"}` (environment
 /// optional, default `sandbox`; `device_pubkey` optional hex,
 /// see [`resolve_push_device`]). Upserts on (device, platform).
@@ -175,21 +177,19 @@ fn format_hhmm(minutes: u32) -> String {
     format!("{:02}:{:02}", minutes / 60, minutes % 60)
 }
 
-/// The effective control record for `member` in this dataset,
+/// The effective control record for `member` of this family,
 /// as the Settings client reads it: every category with its
 /// effective level (stored choice, else the module default),
 /// which categories were set explicitly, mutes, quiet hours,
 /// and the content-preview opt-in.
 fn controls_json(
     store: &crate::store::Store,
-    homes: Option<&crate::hood_homes::HoodHomeStores>,
-    neighborhood: bool,
     member: &[u8; PUBKEY_SIZE],
 ) -> Result<serde_json::Value, Response> {
     let record = store
         .notification_control_get(member)
         .map_err(|_| Response::json_error(500, "Store error"))?;
-    let role = crate::push::role_in_scope(store, homes, member);
+    let role = store.member_role_get(member).unwrap_or(HouseholdMemberRole::User);
     let mut categories = serde_json::Map::new();
     let mut explicit = Vec::new();
     for category in crate::push::CATEGORIES {
@@ -198,7 +198,7 @@ fn controls_json(
             .and_then(|r| r.categories.get(category.as_str()))
             .and_then(|v| crate::push::Decision::from_str(v));
         let effective = stored.unwrap_or_else(|| {
-            crate::push::default_decision(*category, neighborhood, role)
+            crate::push::default_decision(*category, false, role)
         });
         if stored.is_some() {
             explicit.push(json!(category.as_str()));
@@ -214,7 +214,6 @@ fn controls_json(
     };
     Ok(json!({
         "member_pubkey": hex_encode(member),
-        "neighborhood": neighborhood,
         "role": role.as_str(),
         "categories": categories,
         "explicit": explicit,
@@ -239,19 +238,19 @@ fn controls_write_allowed(
     writer: &[u8; PUBKEY_SIZE],
     writer_admin: bool,
     target: &[u8; PUBKEY_SIZE],
-    target_role: crate::family::tables::HouseholdMemberRole,
+    target_role: HouseholdMemberRole,
 ) -> bool {
     writer == target
         || (writer_admin
             && matches!(
                 target_role,
-                crate::family::tables::HouseholdMemberRole::User
-                    | crate::family::tables::HouseholdMemberRole::Fledgling
+                HouseholdMemberRole::User
+                    | HouseholdMemberRole::Fledgling
             ))
 }
 
 /// `GET /push/controls?member=<hex>` — the caller's effective
-/// notification controls in THIS dataset (own record, or a
+/// notification controls in this family (own record, or a
 /// kid's record for a founder/super user). A missing `member`
 /// means the caller. Missing record = defaults, still a 200.
 pub(crate) fn handle_push_controls_get(state: &ApiState, request: &Request) -> Response {
@@ -267,20 +266,20 @@ pub(crate) fn handle_push_controls_get(state: &ApiState, request: &Request) -> R
         None => requester,
     };
     let store = crate::store::lock_store(&state.store);
-    let writer_admin = crate::push::role_in_scope(&store, Some(&state.hood_homes), &requester).is_admin();
-    let target_role = crate::push::role_in_scope(&store, Some(&state.hood_homes), &target);
+    let writer_admin = store.member_role_get(&requester).unwrap_or(HouseholdMemberRole::User).is_admin();
+    let target_role = store.member_role_get(&target).unwrap_or(HouseholdMemberRole::User);
     if !controls_write_allowed(&requester, writer_admin, &target, target_role) {
         push_reject("controls get", "caller may not read this record");
         return Response::json_error(403, "Not your notification controls");
     }
-    match controls_json(&store, Some(&state.hood_homes), state.is_neighborhood, &target) {
+    match controls_json(&store, &target) {
         Ok(body) => Response::json(200, body.to_string()),
         Err(r) => r,
     }
 }
 
 /// `PUT /push/controls` — write (merge) one control record in
-/// THIS dataset. Body (JSON, all fields optional):
+/// this family. Body (JSON, all fields optional):
 /// `{"member_pubkey": "<hex, default caller>",
 ///   "categories": {"direct_message": "instant"|"digest"|"off", ...},
 ///   "muted_senders": ["<hex>", ...],
@@ -308,8 +307,8 @@ pub(crate) fn handle_push_controls_put(state: &ApiState, request: &Request) -> R
         },
     };
     let store = crate::store::lock_store(&state.store);
-    let writer_role = crate::push::role_in_scope(&store, Some(&state.hood_homes), &requester);
-    let target_role = crate::push::role_in_scope(&store, Some(&state.hood_homes), &target);
+    let writer_role = store.member_role_get(&requester).unwrap_or(HouseholdMemberRole::User);
+    let target_role = store.member_role_get(&target).unwrap_or(HouseholdMemberRole::User);
     if !controls_write_allowed(&requester, writer_role.is_admin(), &target, target_role) {
         push_reject("controls put", "caller may not write this record");
         return Response::json_error(403, "Not your notification controls");
@@ -399,8 +398,8 @@ pub(crate) fn handle_push_controls_put(state: &ApiState, request: &Request) -> R
     if !writer_role.is_admin()
         && matches!(
             target_role,
-            crate::family::tables::HouseholdMemberRole::User
-                | crate::family::tables::HouseholdMemberRole::Fledgling
+            HouseholdMemberRole::User
+                | HouseholdMemberRole::Fledgling
         )
     {
         let effective = |record: &Option<crate::push::tables::NotificationControlRecord>,
@@ -410,7 +409,7 @@ pub(crate) fn handle_push_controls_put(state: &ApiState, request: &Request) -> R
                 .and_then(|r| r.categories.get(category.as_str()))
                 .and_then(|v| crate::push::Decision::from_str(v))
                 .unwrap_or_else(|| {
-                    crate::push::default_decision(category, state.is_neighborhood, target_role)
+                    crate::push::default_decision(category, false, target_role)
                 })
         };
         for category in crate::push::CATEGORIES {
@@ -440,9 +439,43 @@ pub(crate) fn handle_push_controls_put(state: &ApiState, request: &Request) -> R
         enroll_key_prefix(&target),
         enroll_key_prefix(&requester)
     );
-    match controls_json(&store, Some(&state.hood_homes), state.is_neighborhood, &target) {
+    match controls_json(&store, &target) {
         Ok(body) => Response::json(200, body.to_string()),
         Err(r) => r,
+    }
+}
+
+/// `POST /push/notices` — what happened for the caller, in the
+/// words their phone shows. Body (JSON): `{"after": <id>}`, the
+/// `latest` of the phone's previous answer, or `{}` the first time
+/// ([`crate::push::notices_for`]). A POST, because what is told
+/// here is not pushed again.
+pub(crate) fn handle_push_notices(state: &ApiState, request: &Request) -> Response {
+    let requester = match authenticate_enrolled(state, request, "push notices") {
+        Ok(k) => k,
+        Err(r) => return r,
+    };
+    let after = match json_body(request).as_ref().map(|body| body.get("after")) {
+        Some(None | Some(serde_json::Value::Null)) => None,
+        Some(Some(id)) if id.is_i64() => id.as_i64(),
+        _ => {
+            push_reject("notices", "invalid body");
+            return Response::json_error(400, "Invalid after");
+        }
+    };
+    let store = crate::store::lock_store(&state.store);
+    match crate::push::notices_for(&store, &requester, after, now_epoch()) {
+        Ok((notices, latest)) => {
+            let notices: Vec<_> = notices
+                .iter()
+                .map(|n| json!({ "id": n.id, "title": n.title, "text": n.text, "created_at": n.created_at }))
+                .collect();
+            Response::json(200, json!({ "notices": notices, "latest": latest }).to_string())
+        }
+        Err(e) => {
+            eprintln!("push: reading notices failed: {e}");
+            Response::json_error(500, "Store error")
+        }
     }
 }
 

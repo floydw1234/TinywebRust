@@ -1,9 +1,11 @@
-//! `/family/parent-links`, `/family/roles` and `/family/remove`.
+//! `/family/parent-links`, `/family/roles`, `/family/remove` and
+//! `/family/neighborhoods`.
 
 use serde_json::json;
 
 use crate::store::{now_epoch, PUBKEY_SIZE};
 use crate::api::{ApiState, json_body, json_hex_32};
+use crate::api::datasets::DatasetRouter;
 use crate::api::http::{Request, Response};
 use crate::api::auth::{authenticate_enrolled, enforce, load_person};
 use crate::hex_encode;
@@ -523,4 +525,72 @@ pub(crate) fn handle_family_remove(state: &ApiState, request: &Request) -> Respo
         })
         .to_string(),
     )
+}
+
+/// `GET /family/neighborhoods` — the neighborhoods the caller is in
+/// through this family: `dataset` is each one's name on this box.
+/// Families join neighborhoods and people belong to families, so a
+/// phone asks its family's box here and keeps no list of its own.
+///
+/// The family holds the references; the neighborhood each one names
+/// says whether the family is in it. It is listed for everyone who lives
+/// in the family (`status` `active`). One the family accepted
+/// that has not opened yet is `waiting`, and only the founder, who
+/// accepted, sees it.
+pub(crate) fn handle_family_neighborhoods(
+    state: &ApiState,
+    request: &Request,
+    on_box: Option<&DatasetRouter>,
+) -> Response {
+    let requester = match authenticate_enrolled(state, request, "family neighborhoods") {
+        Ok(k) => k,
+        Err(r) => return r,
+    };
+    let here = on_box.map(DatasetRouter::current_neighborhoods).unwrap_or_default();
+    let own = {
+        let store = crate::store::lock_store(&state.store);
+        store
+            .member_role_founders_pubkey()
+            .and_then(|founder| {
+                // Helpers have no place in the neighborhoods.
+                let lives_here = store.family_people()?.iter().any(|p| p.member_pubkey == requester);
+                Ok((founder, store.family_neighborhoods_list()?, lives_here))
+            })
+    };
+    let (founder, joined, lives_here) = match own {
+        Ok((Some(founder), joined, lives_here)) => (founder, joined, lives_here),
+        Ok((None, ..)) => return Response::json(200, json!({ "neighborhoods": [] }).to_string()),
+        Err(e) => return family_neighborhoods_store_error(e),
+    };
+    let mut neighborhoods = Vec::new();
+    for (dataset, hood) in here {
+        let read = {
+            let store = crate::store::lock_store(&hood.store);
+            store.neighborhood_identity().and_then(|held| {
+                let family = store.neighborhood_member_get(&founder)?;
+                Ok((held, family))
+            })
+        };
+        let (held, family) = match read {
+            Ok((Some(held), family)) => (held, family),
+            Ok((None, _)) => continue,
+            Err(e) => return family_neighborhoods_store_error(e),
+        };
+        if !joined.contains(&held) {
+            continue;
+        }
+        let status = match family.as_ref().map(|row| row.status.as_str()) {
+            Some("active") if lives_here => "active",
+            None | Some("pending") if requester == founder => "waiting",
+            _ => continue,
+        };
+        neighborhoods.push(json!({ "dataset": dataset, "name": held.name, "status": status }));
+    }
+    Response::json(200, json!({ "neighborhoods": neighborhoods }).to_string())
+}
+
+/// Never answered as an empty list: a phone would forget them all.
+fn family_neighborhoods_store_error(e: crate::store::Error) -> Response {
+    eprintln!("api family-neighborhoods: store error: {e}");
+    Response::json_error(500, "Store error")
 }

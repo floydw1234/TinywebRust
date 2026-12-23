@@ -10,6 +10,7 @@ use crate::enroll::routes::enroll_key_prefix;
 use crate::api::auth::{authenticate, authenticate_enrolled, enforce, hood_pair_bootstrap_open};
 use crate::api::datasets::hood_home_founder_authorized;
 use crate::boxpairing::tables::FamilyBox;
+use crate::neighborhood::boxes::BoxRecord;
 use crate::hex_encode;
 
 fn sync_pair_reject(context: &str, reason: &str) {
@@ -62,22 +63,7 @@ fn authenticate_untrusted_node(request: &Request, context: &str) -> Result<[u8; 
     Ok(node_pubkey)
 }
 
-/// How this box introduces itself to another family's.
-pub(crate) fn own_box_json(state: &ApiState, address: &str, api_port: u16) -> serde_json::Value {
-    json!({
-        "node_pubkey": state.node_pubkey.map(|k| hex_encode(&k)),
-        // As pair status says it; the other box prefers the address the
-        // invite went through.
-        "address": if address.is_empty() { "unknown" } else { address },
-        "api_port": api_port,
-        "gossip_port": state.node_gossip_port,
-        // The certificate belongs to this box's own port; a proxy in
-        // front of it has another.
-        "tls_cert_sha256": (api_port == state.node_api_port).then(|| state.tls_cert_sha256.clone()).flatten(),
-    })
-}
-
-/// Read what [`own_box_json`] wrote.
+/// Read where a box says it is.
 pub(crate) fn family_box_from_json(v: &serde_json::Value) -> Option<FamilyBox> {
     let port = |key: &str| v.get(key).and_then(|p| p.as_u64()).and_then(|p| u16::try_from(p).ok());
     let tls_cert_sha256 = match v.get("tls_cert_sha256") {
@@ -102,16 +88,16 @@ pub(crate) fn family_box_from_json(v: &serde_json::Value) -> Option<FamilyBox> {
 pub(crate) fn introduced_box(
     request: &Request,
     body: &serde_json::Value,
-) -> Result<Option<FamilyBox>, Response> {
+) -> Result<Option<BoxRecord>, Response> {
     let Some(described) = body.get("box") else {
         return Ok(None);
     };
     let signer = authenticate_untrusted_node(request, "neighborhood accept")?;
-    let Some(joining) = family_box_from_json(described) else {
+    let Some(joining) = BoxRecord::from_json(described) else {
         sync_pair_reject("neighborhood accept", "malformed box");
         return Err(Response::json_error(400, "Missing or invalid box"));
     };
-    if joining.node_pubkey != signer {
+    if joining.at.node_pubkey != signer {
         sync_pair_reject("neighborhood accept", "box node_pubkey does not match the signer");
         return Err(Response::json_error(400, "node_pubkey mismatch"));
     }

@@ -1,8 +1,7 @@
 use super::*;
 use crate::store::{Error};
 use crate::visits::tables::NeighborhoodGuestVisit;
-use crate::neighborhood::tables::NeighborhoodFamilyRoster;
-use ed25519_dalek::{Signer as _, SigningKey};
+use ed25519_dalek::SigningKey;
 
 const NOW: u64 = 1_000;
 
@@ -21,35 +20,22 @@ struct Hood {
     store: Store,
     neighborhood_founder: MemberKey,
     family_founder: MemberKey,
-    roster_member: MemberKey,
+    member: MemberKey,
 }
 
-/// One active member family with a signed two-person roster.
+/// One active member family of two.
 fn hood() -> Hood {
     let store = store(DatasetKind::Neighborhood);
     let neighborhood_founder = pk(&SigningKey::from_bytes(&[1; 32]));
-    let family_key = SigningKey::from_bytes(&[2; 32]);
-    let family_founder = pk(&family_key);
-    let roster_member = pk(&SigningKey::from_bytes(&[3; 32]));
-    store.seed_active_member(&family_founder, "Family", &neighborhood_founder, 100);
-    let members = vec![family_founder, roster_member];
-    let signature = family_key
-        .sign(&crate::identity::neighborhood_roster_digest(&family_founder, &members, 102))
-        .to_bytes()
-        .to_vec();
-    store
-        .neighborhood_family_roster_set(&NeighborhoodFamilyRoster {
-            household_founder_pubkey: family_founder,
-            member_pubkeys: members,
-            updated_at: 102,
-            signature,
-        })
-        .unwrap();
-    Hood { store, neighborhood_founder, family_founder, roster_member }
+    let family_founder = pk(&SigningKey::from_bytes(&[2; 32]));
+    let member = pk(&SigningKey::from_bytes(&[3; 32]));
+    store.seed_active_member(&family_founder, &neighborhood_founder, 100);
+    store.family_says(&family_founder, &[member], &[]);
+    Hood { store, neighborhood_founder, family_founder, member }
 }
 
 #[test]
-fn neighborhood_answers_from_the_roster_and_never_from_users() {
+fn neighborhood_answers_from_its_families_and_never_from_users() {
     let hood = hood();
     // A stray users row must grant nothing here.
     let stray = [0x55; PUBKEY_SIZE];
@@ -62,12 +48,12 @@ fn neighborhood_answers_from_the_roster_and_never_from_users() {
     assert!(!m.is_parent_class(&stray).unwrap());
     assert_eq!(m.role(&stray).unwrap(), None);
 
-    assert!(m.is_enrolled(&hood.roster_member, NOW).unwrap());
-    assert_eq!(m.role(&hood.roster_member).unwrap(), Some(HouseholdMemberRole::User));
+    assert!(m.is_enrolled(&hood.member, NOW).unwrap());
+    assert_eq!(m.role(&hood.member).unwrap(), Some(HouseholdMemberRole::User));
     assert_eq!(m.role(&hood.family_founder).unwrap(), Some(HouseholdMemberRole::Founder));
     assert_eq!(m.founder().unwrap(), Some(hood.neighborhood_founder));
 
-    let mut want = vec![hood.neighborhood_founder, hood.family_founder, hood.roster_member];
+    let mut want = vec![hood.neighborhood_founder, hood.family_founder, hood.member];
     want.sort();
     assert_eq!(m.enrolled_members(NOW).unwrap(), want);
 }
@@ -108,7 +94,7 @@ fn a_guest_is_only_ever_a_guest() {
     assert!(!m.enrolled_members(NOW).unwrap().contains(&guest));
     // Over once the visit expires; a member is never guest-only.
     assert!(!m.is_member_or_guest(&guest, 2_001).unwrap());
-    assert!(!m.is_guest_only(&hood.roster_member, NOW).unwrap());
+    assert!(!m.is_guest_only(&hood.member, NOW).unwrap());
 }
 
 #[test]

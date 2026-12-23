@@ -1,5 +1,6 @@
-//! Neighborhood membership: member households and their rosters.
-//! Reads no `users` row and no device row.
+//! Neighborhood membership: which families are in it, and who those
+//! families say lives with them (`crate::neighborhood::people`). Reads no
+//! `users` row and no device row.
 
 use super::{MemberKey, Membership};
 use crate::store::{Result, Store};
@@ -25,7 +26,7 @@ impl Membership for NeighborhoodMembership<'_> {
     }
 
     /// Founder for a member family's founder and the neighborhood
-    /// founder, User for anyone else on an active family's roster.
+    /// founder; anyone else's role is the one their family gives them.
     fn role(&self, key: &MemberKey) -> Result<Option<HouseholdMemberRole>> {
         self.store.hood_member_role(key)
     }
@@ -38,16 +39,14 @@ impl Membership for NeighborhoodMembership<'_> {
         self.store.hood_neighborhood_founder_pubkey_checked()
     }
 
-    /// Everyone named by a member row or roster that the role rule
-    /// admits (it drops withdrawn families and unsigned rosters).
+    /// Everyone in a family that is in it now, as far as those families
+    /// can be reached. Someone left out because theirs cannot be is
+    /// [`Store::may_be_out_of_reach`].
     fn enrolled_members(&self, _now: u64) -> Result<Vec<MemberKey>> {
         let mut named: Vec<MemberKey> = Vec::new();
-        for row in self.store.neighborhood_members_list()? {
-            named.push(row.household_founder_pubkey);
-            named.push(row.neighborhood_founder_pubkey);
-        }
-        for roster in self.store.neighborhood_family_rosters_list()? {
-            named.extend(roster.member_pubkeys);
+        for family in self.store.active_families()? {
+            named.push(family);
+            named.extend(self.store.people_in_family(&family).into_iter().flatten().map(|p| p.member_pubkey));
         }
         named.extend(self.founder()?);
         named.sort();
