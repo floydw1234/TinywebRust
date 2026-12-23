@@ -107,7 +107,7 @@ pub(crate) fn handle_neighborhood_members(state: &ApiState, request: &Request) -
         Err(r) => return r,
     };
     let store = crate::store::lock_store(&state.store);
-    match neighborhood_members_json(state, &store, &requester) {
+    match neighborhood_members_json(&store, &requester) {
         Ok(body) => Response::json(200, body.to_string()),
         Err(e) => {
             neighborhood_reject(&format!("store error listing members: {e}"));
@@ -116,22 +116,8 @@ pub(crate) fn handle_neighborhood_members(state: &ApiState, request: &Request) -
     }
 }
 
-/// What the founder's invite calls a family that is not in yet. Its box
-/// has nothing to say here before it joins.
-fn invited_name(state: &ApiState, m: &crate::neighborhood::tables::NeighborhoodMember) -> Option<String> {
-    let (home, _) = state.hood_homes.get(&m.neighborhood_founder_pubkey)?;
-    let invites = crate::store::lock_store(&home).founding_invites_list().ok()?;
-    invites
-        .into_iter()
-        .rev()
-        .filter(|i| i.direction == "outgoing")
-        .find(|i| i.invited_household_founder_pubkey == Some(m.household_founder_pubkey) && !i.invited_household_name.is_empty())
-        .map(|i| i.invited_household_name)
-}
-
 /// The member families, and what `viewer` may do here.
 fn neighborhood_members_json(
-    state: &ApiState,
     store: &Store,
     viewer: &[u8; PUBKEY_SIZE],
 ) -> crate::store::Result<serde_json::Value> {
@@ -139,13 +125,7 @@ fn neighborhood_members_json(
     let members: Vec<serde_json::Value> = store
         .neighborhood_members_list()?
         .iter()
-        .map(|m| {
-            let mut row = neighborhood_member_json(store, m, viewer, founder.as_ref());
-            if m.status == "pending" && row["household_name"] == "" {
-                row["household_name"] = json!(invited_name(state, m).unwrap_or_default());
-            }
-            row
-        })
+        .map(|m| neighborhood_member_json(store, m, viewer, founder.as_ref()))
         .collect();
     let may_approve = crate::policy::neighborhood::approve_family(viewer, founder.as_ref());
     Ok(json!({
@@ -835,7 +815,7 @@ pub(crate) fn handle_neighborhood_clan(state: &ApiState, request: &Request) -> R
         Err(r) => return r,
     };
     let store = crate::store::lock_store(&state.store);
-    match neighborhood_members_json(state, &store, &requester) {
+    match neighborhood_members_json(&store, &requester) {
         Ok(mut body) => {
             body["clan_config"] = json!(store.clan_config_get().map(|c| c.to_json_value()));
             Response::json(200, body.to_string())

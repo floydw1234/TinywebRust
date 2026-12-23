@@ -3916,7 +3916,7 @@ fn phone_invite_end_to_end(accept_first: bool) {
             let list: serde_json::Value = serde_json::from_slice(&list.body).unwrap();
             let row = list["members"].as_array().unwrap().iter()
                 .find(|m| m["household_founder_pubkey"] == json!(learned_pubkey_hex)).unwrap();
-            assert_eq!(row["household_name"], json!(learned_name), "until they join, the invite says who they are");
+            assert_eq!(row["household_name"], json!(""), "until they join, nobody here can say what they are called");
         }
     };
     if !accept_first {
