@@ -545,13 +545,13 @@ pub const NEIGHBORHOOD_ACCEPT_DOMAIN: &[u8] = b"TWNBHACCEPT\0";
 
 /// Signing digest for a neighborhood admission:
 /// `SHA256("TWNBHADMIT\0" || neighborhood_founder (32) ||
-/// household_founder (32) || admitted_at (u64 LE) ||
-/// SHA256(household_name))`. Signed by the neighborhood
+/// household_founder (32) || admitted_at (u64 LE))`.
+/// What the household is called is not signed: a family is its
+/// founder's key, and its name may change. Signed by the neighborhood
 /// founder's member key.
 pub fn neighborhood_admit_digest(
     neighborhood_founder: &[u8; SIGN_PUBKEY_SIZE],
     household_founder: &[u8; SIGN_PUBKEY_SIZE],
-    household_name: &str,
     admitted_at: u64,
 ) -> [u8; 32] {
     let mut hasher = Sha256::new();
@@ -559,19 +559,18 @@ pub fn neighborhood_admit_digest(
     hasher.update(neighborhood_founder);
     hasher.update(household_founder);
     hasher.update(admitted_at.to_le_bytes());
-    hasher.update(sha256(household_name.as_bytes()));
     hasher.finalize().into()
 }
 
 /// Signing digest for a household's neighborhood acceptance:
 /// `SHA256("TWNBHACCEPT\0" || neighborhood_founder (32) ||
-/// household_founder (32) || accepted_at (u64 LE) ||
-/// SHA256(household_name))`. Signed by the household founder's
+/// household_founder (32) || accepted_at (u64 LE))`.
+/// What the household is called is not signed: a family is its
+/// founder's key, and its name may change. Signed by the household founder's
 /// member key.
 pub fn neighborhood_accept_digest(
     neighborhood_founder: &[u8; SIGN_PUBKEY_SIZE],
     household_founder: &[u8; SIGN_PUBKEY_SIZE],
-    household_name: &str,
     accepted_at: u64,
 ) -> [u8; 32] {
     let mut hasher = Sha256::new();
@@ -579,7 +578,6 @@ pub fn neighborhood_accept_digest(
     hasher.update(neighborhood_founder);
     hasher.update(household_founder);
     hasher.update(accepted_at.to_le_bytes());
-    hasher.update(sha256(household_name.as_bytes()));
     hasher.finalize().into()
 }
 
@@ -587,11 +585,10 @@ pub fn neighborhood_accept_digest(
 pub fn verify_neighborhood_admit(
     neighborhood_founder: &[u8; SIGN_PUBKEY_SIZE],
     household_founder: &[u8; SIGN_PUBKEY_SIZE],
-    household_name: &str,
     admitted_at: u64,
     signature: &[u8],
 ) -> Result<()> {
-    let digest = neighborhood_admit_digest(neighborhood_founder, household_founder, household_name, admitted_at);
+    let digest = neighborhood_admit_digest(neighborhood_founder, household_founder, admitted_at);
     match verify_signature(neighborhood_founder, &digest, signature) {
         Ok(()) => Ok(()),
         Err(e) => {
@@ -605,11 +602,10 @@ pub fn verify_neighborhood_admit(
 pub fn verify_neighborhood_accept(
     neighborhood_founder: &[u8; SIGN_PUBKEY_SIZE],
     household_founder: &[u8; SIGN_PUBKEY_SIZE],
-    household_name: &str,
     accepted_at: u64,
     signature: &[u8],
 ) -> Result<()> {
-    let digest = neighborhood_accept_digest(neighborhood_founder, household_founder, household_name, accepted_at);
+    let digest = neighborhood_accept_digest(neighborhood_founder, household_founder, accepted_at);
     match verify_signature(household_founder, &digest, signature) {
         Ok(()) => Ok(()),
         Err(e) => {
@@ -1600,5 +1596,13 @@ mod tests {
             verify_backup_blessing(&backup_pk, &member_pk, &device_pk, "phone", NOW, &wrong_sig),
             Err(Error::BadSignature)
         ));
+    }
+
+    /// The phone apps pin these same values.
+    #[test]
+    fn neighborhood_approval_digests_known_answers() {
+        let (neighborhood, household) = ([0x11u8; 32], [0x22u8; 32]);
+        assert_eq!(hex(&neighborhood_admit_digest(&neighborhood, &household, 1_800_000_000)), "29a8f3673a564b080a27f84052fdec73d22a7119bffd4312a08553db003d2f4a");
+        assert_eq!(hex(&neighborhood_accept_digest(&neighborhood, &household, 1_800_000_000)), "dfea226adc626f80370741a1b9ced31e081da310f1758d098d23989ae3d79a9b");
     }
 }

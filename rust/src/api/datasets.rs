@@ -1430,10 +1430,8 @@ impl DatasetRouter {
         if crate::identity::verify_neighborhood_admit(
             requester,
             requester,
-            &founding_household_name,
             founded_at,
-            &admit_signature,
-        )
+            &admit_signature)
         .is_err()
         {
             return Response::json_error(401, "Invalid admit signature");
@@ -1441,10 +1439,8 @@ impl DatasetRouter {
         if crate::identity::verify_neighborhood_accept(
             requester,
             requester,
-            &founding_household_name,
             founded_at,
-            &accept_signature,
-        )
+            &accept_signature)
         .is_err()
         {
             return Response::json_error(401, "Invalid accept signature");

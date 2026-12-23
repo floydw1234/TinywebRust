@@ -94,7 +94,7 @@ def main():
     F.report("buy-in: B founder sees pending join", s == 200 and len(inc) == 1, f"-> {s} {v}")
 
     aat = h.now()
-    asig = FB.member.sign(sha(b"TWNBHACCEPT\0" + FA.member_pk + FB.member_pk + le64(aat) + sha(b"Household B"))).signature.hex()
+    asig = FB.member.sign(sha(b"TWNBHACCEPT\0" + FA.member_pk + FB.member_pk + le64(aat))).signature.hex()
     # FB family roster incl. ordinary member MA (non-founder control).
     s, v = h.req(FB, "POST", B, "/frontdoor/inbox/accept",
                  {"invite_id": inv["invite_id"], "accepted_at": aat, "accept_signature": asig,

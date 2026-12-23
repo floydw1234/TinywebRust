@@ -338,9 +338,9 @@ impl Store {
     /// The one rule for when a join is complete, and the only place
     /// this box makes a household `active` (roster sync merges rows
     /// completed elsewhere). A household joins when this box holds a
-    /// valid admission and a valid acceptance for the same household,
-    /// name and neighborhood, whichever came first. Safe to call at any
-    /// time. The acceptance is kept: what came with it is still to be
+    /// valid admission and a valid acceptance for the same household and
+    /// neighborhood, whichever came first. The household is called what it
+    /// called itself when it accepted. Safe to call at any time. The acceptance is kept: what came with it is still to be
     /// acted on.
     pub fn neighborhood_member_try_complete(
         &self,
@@ -359,21 +359,17 @@ impl Store {
             (None, None) => return Ok(JoinProgress::NotJoining),
         };
         let neighborhood = &acceptance.neighborhood_founder_pubkey;
-        let name = &acceptance.household_name;
-        if crate::identity::verify_neighborhood_accept(neighborhood, household_founder, name, acceptance.accepted_at, &acceptance.accept_signature).is_err() {
+        if crate::identity::verify_neighborhood_accept(neighborhood, household_founder, acceptance.accepted_at, &acceptance.accept_signature).is_err() {
             return Ok(JoinProgress::Waiting(MissingApproval::Acceptance));
         }
-        // The family says what it is called; an admission under another
-        // name is not of the household that accepted.
-        if row.household_name != *name
-            || row.neighborhood_founder_pubkey != *neighborhood
-            || crate::identity::verify_neighborhood_admit(neighborhood, household_founder, name, row.admitted_at, &row.admit_signature).is_err()
+        if row.neighborhood_founder_pubkey != *neighborhood
+            || crate::identity::verify_neighborhood_admit(neighborhood, household_founder, row.admitted_at, &row.admit_signature).is_err()
         {
             return Ok(JoinProgress::Waiting(MissingApproval::Admission));
         }
         self.conn.execute(
-            "UPDATE neighborhood_members SET status='active', accepted_at=?, accept_signature=?, removed_at=NULL, removed_signature=X'' WHERE household_founder_pubkey=? AND status='pending'",
-            params![acceptance.accepted_at as i64, &acceptance.accept_signature[..], &household_founder[..]],
+            "UPDATE neighborhood_members SET status='active', household_name=?, accepted_at=?, accept_signature=?, removed_at=NULL, removed_signature=X'' WHERE household_founder_pubkey=? AND status='pending'",
+            params![acceptance.household_name, acceptance.accepted_at as i64, &acceptance.accept_signature[..], &household_founder[..]],
         )?;
         Ok(JoinProgress::Completed)
     }
@@ -412,7 +408,11 @@ impl Store {
     /// precedence, and the cleanup around it. Used by roster
     /// sync. A precedence refusal is a normal merge outcome
     /// (`Ok`), matching this function's historical contract.
+    ///
+    /// Names are not signed, so a member's name already here stands: a
+    /// neighbor's box must not be able to rename another family.
     pub fn neighborhood_member_merge(&self, m: &NeighborhoodMember) -> Result<()> {
+        let mut name = m.household_name.clone();
         if m.status == "removed" || m.status == "withdrawn" {
             return match self.neighborhood_household_remove_safe(m) {
                 Ok(_) => Ok(()),
@@ -437,11 +437,14 @@ impl Store {
                 if m.status != "active" && m.admitted_at <= local.admitted_at {
                     return Ok(());
                 }
+                if local.status == "active" && !local.household_name.is_empty() {
+                    name = local.household_name;
+                }
             }
         }
         self.conn.execute(
             "INSERT OR REPLACE INTO neighborhood_members (household_founder_pubkey, household_name, neighborhood_founder_pubkey, status, admitted_at, admit_signature, accepted_at, accept_signature, removed_at, removed_signature) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-            params![&m.household_founder_pubkey[..], m.household_name, &m.neighborhood_founder_pubkey[..], m.status, m.admitted_at as i64, &m.admit_signature[..], m.accepted_at.map(|v| v as i64), &m.accept_signature[..], m.removed_at.map(|v| v as i64), &m.removed_signature[..]],
+            params![&m.household_founder_pubkey[..], name, &m.neighborhood_founder_pubkey[..], m.status, m.admitted_at as i64, &m.admit_signature[..], m.accepted_at.map(|v| v as i64), &m.accept_signature[..], m.removed_at.map(|v| v as i64), &m.removed_signature[..]],
         )?;
         Ok(())
     }

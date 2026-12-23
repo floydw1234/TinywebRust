@@ -239,7 +239,7 @@ fn pending_admission_written_by_the_previous_build_completes_after_reopen() {
     let household = SigningKey::from_bytes(&[0x32; 32]);
     let hf = household.verifying_key().to_bytes();
     let admit = neighborhood
-        .sign(&crate::identity::neighborhood_admit_digest(&nf, &hf, "Household", 100))
+        .sign(&crate::identity::neighborhood_admit_digest(&nf, &hf, 100))
         .to_bytes();
     {
         let store = Store::open(&path).unwrap();
@@ -262,7 +262,7 @@ fn pending_admission_written_by_the_previous_build_completes_after_reopen() {
         JoinProgress::Waiting(MissingApproval::Acceptance)
     );
     let accept = household
-        .sign(&crate::identity::neighborhood_accept_digest(&nf, &hf, "Household", 101))
+        .sign(&crate::identity::neighborhood_accept_digest(&nf, &hf, 101))
         .to_bytes();
     store.neighborhood_member_accept(&NeighborhoodAcceptance::new(&hf, "Household", &nf, 101, &accept)).unwrap();
     assert_eq!(store.neighborhood_member_try_complete(&hf).unwrap(), JoinProgress::Completed);

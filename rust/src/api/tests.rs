@@ -1527,18 +1527,14 @@ fn test_found_hood_via_primary(
         .sign(&crate::identity::neighborhood_admit_digest(
             &founder.member_pk,
             &founder.member_pk,
-            founding_household_name,
-            founded_at,
-        ))
+            founded_at))
         .to_bytes();
     let accept = founder
         .member
         .sign(&crate::identity::neighborhood_accept_digest(
             &founder.member_pk,
             &founder.member_pk,
-            founding_household_name,
-            founded_at,
-        ))
+            founded_at))
         .to_bytes();
     let body = json!({
         "neighborhood_name": clan_name,
@@ -2518,7 +2514,7 @@ fn neighborhood_family_flags_match_what_the_box_allows() {
                 let (told, body) = match action {
                     "admit" => {
                         let newcomer = [0x77u8; 32];
-                        let sig = signing.sign(&neighborhood_admit_digest(&key, &newcomer, "New", at)).to_bytes();
+                        let sig = signing.sign(&neighborhood_admit_digest(&key, &newcomer, at)).to_bytes();
                         (&listed["capabilities"]["can_approve_families"], json!({
                             "neighborhood_founder_pubkey": hex_encode(&key), "household_founder_pubkey": hex_encode(&newcomer),
                             "household_name": "New", "admitted_at": at, "admit_signature": hex_encode(&sig),
@@ -2987,7 +2983,7 @@ fn only_the_neighborhood_founder_approves_a_new_family() {
     test_found_hood_via_primary(&router, &nf, &recovery_pk, now, "Pair Clan", "Founding Household");
     let admit = |approver: &TestIdentity| {
         let at = now_epoch();
-        let sig = approver.member.sign(&crate::identity::neighborhood_admit_digest(&approver.member_pk, &hf.member_pk, "Household A", at)).to_bytes();
+        let sig = approver.member.sign(&crate::identity::neighborhood_admit_digest(&approver.member_pk, &hf.member_pk, at)).to_bytes();
         let mut r = bare_request("POST", "/neighborhood/admit");
         r.body = json!({
             "neighborhood_founder_pubkey": hex_encode(&approver.member_pk),
@@ -2999,7 +2995,7 @@ fn only_the_neighborhood_founder_approves_a_new_family() {
     };
     let accept = |approver: &TestIdentity| {
         let at = now_epoch();
-        let sig = hf.member.sign(&crate::identity::neighborhood_accept_digest(&approver.member_pk, &hf.member_pk, "Household A", at)).to_bytes();
+        let sig = hf.member.sign(&crate::identity::neighborhood_accept_digest(&approver.member_pk, &hf.member_pk, at)).to_bytes();
         let mut r = bare_request("POST", "/neighborhood/accept");
         r.body = json!({
             "neighborhood_founder_pubkey": hex_encode(&approver.member_pk),
@@ -3114,7 +3110,7 @@ fn neighborhood_join_needs_both_signed_approvals() {
     test_found_hood_via_primary(&router, &nf, &recovery_pk, now, "Join Clan", "Founding Household");
 
     let admit_at = now;
-    let admit_sig = nf.member.sign(&crate::identity::neighborhood_admit_digest(&nf.member_pk, &hf.member_pk, "Household A", admit_at)).to_bytes();
+    let admit_sig = nf.member.sign(&crate::identity::neighborhood_admit_digest(&nf.member_pk, &hf.member_pk, admit_at)).to_bytes();
     let mut req = bare_request("POST", "/neighborhood/admit");
     req.body = json!({
         "neighborhood_founder_pubkey": hex_encode(&nf.member_pk),
@@ -3124,7 +3120,7 @@ fn neighborhood_join_needs_both_signed_approvals() {
     }).to_string().into_bytes();
     // Accept before admit is refused.
     let accept_at = now + 1;
-    let accept_sig = hf.member.sign(&crate::identity::neighborhood_accept_digest(&nf.member_pk, &hf.member_pk, "Household A", accept_at)).to_bytes();
+    let accept_sig = hf.member.sign(&crate::identity::neighborhood_accept_digest(&nf.member_pk, &hf.member_pk, accept_at)).to_bytes();
     let mut areq = bare_request("POST", "/neighborhood/accept");
     areq.body = json!({
         "neighborhood_founder_pubkey": hex_encode(&nf.member_pk),
@@ -3211,8 +3207,8 @@ fn founding_flow_found_invite_inbox_decline_burn_remove_withdraw() {
     let found_at = now;
     let found_body = |name: &str| {
         let sig = fa.member.sign(&crate::identity::clan_founding_digest(&fa.member_pk, &household_id, name, found_at)).to_bytes();
-        let admit = fa.member.sign(&crate::identity::neighborhood_admit_digest(&fa.member_pk, &fa.member_pk, "Founding Household", found_at)).to_bytes();
-        let accept = fa.member.sign(&crate::identity::neighborhood_accept_digest(&fa.member_pk, &fa.member_pk, "Founding Household", found_at)).to_bytes();
+        let admit = fa.member.sign(&crate::identity::neighborhood_admit_digest(&fa.member_pk, &fa.member_pk, found_at)).to_bytes();
+        let accept = fa.member.sign(&crate::identity::neighborhood_accept_digest(&fa.member_pk, &fa.member_pk, found_at)).to_bytes();
         json!({
             "neighborhood_name": name, "household_id": household_id,
             "founding_household_name": "Founding Household", "founded_at": found_at,
@@ -3286,7 +3282,7 @@ fn founding_flow_found_invite_inbox_decline_burn_remove_withdraw() {
         (invite_id, word_key, payload)
     };
     let admit_hb = |router: &DatasetRouter, at: u64| {
-        let sig = fa.member.sign(&crate::identity::neighborhood_admit_digest(&fa.member_pk, &hb.member_pk, "Household B", at)).to_bytes();
+        let sig = fa.member.sign(&crate::identity::neighborhood_admit_digest(&fa.member_pk, &hb.member_pk, at)).to_bytes();
         let mut req = bare_request("POST", "/neighborhood/admit");
         req.body = json!({
             "neighborhood_founder_pubkey": household_id,
@@ -3435,7 +3431,7 @@ fn founding_flow_found_invite_inbox_decline_burn_remove_withdraw() {
     assert_eq!(v["in_inbox"], true);
     assert_eq!(v["transport"], "words");
     let accepted_at = now + 30;
-    let accept_sig = hb.member.sign(&crate::identity::neighborhood_accept_digest(&fa.member_pk, &hb.member_pk, "Household B", accepted_at)).to_bytes();
+    let accept_sig = hb.member.sign(&crate::identity::neighborhood_accept_digest(&fa.member_pk, &hb.member_pk, accepted_at)).to_bytes();
     let accept_body = json!({
         "invite_id": invite3, "accepted_at": accepted_at,
         "accept_signature": hex_encode(&accept_sig),
@@ -3475,7 +3471,7 @@ fn founding_flow_found_invite_inbox_decline_burn_remove_withdraw() {
     let resp = admit_hb(&router, now + 50);
     assert_eq!(resp.status, 200);
     let accept2_at = now + 51;
-    let accept2_sig = hb.member.sign(&crate::identity::neighborhood_accept_digest(&fa.member_pk, &hb.member_pk, "Household B", accept2_at)).to_bytes();
+    let accept2_sig = hb.member.sign(&crate::identity::neighborhood_accept_digest(&fa.member_pk, &hb.member_pk, accept2_at)).to_bytes();
     let mut req = bare_request("POST", "/neighborhood/accept");
     req.body = json!({
         "neighborhood_founder_pubkey": household_id,
@@ -3575,10 +3571,9 @@ fn nameless_phone_invite_resolves_to_own_household_and_accepts() {
         req.body = payload.to_string().into_bytes();
         handle_request(state, &req)
     };
-    let accept = |state: &ApiState, who: &TestIdentity, invite_id: &str, name: &str, at: u64| {
+    let accept = |state: &ApiState, who: &TestIdentity, invite_id: &str, at: u64| {
         let sig = who.member.sign(&crate::identity::neighborhood_accept_digest(
-            &fa.member_pk, &who.member_pk, name, at,
-        )).to_bytes();
+            &fa.member_pk, &who.member_pk, at)).to_bytes();
         let body = json!({
             "invite_id": invite_id, "accepted_at": at,
             "accept_signature": hex_encode(&sig),
@@ -3611,19 +3606,15 @@ fn nameless_phone_invite_resolves_to_own_household_and_accepts() {
         assert_eq!(kept.invited_household_name, "Household B");
     }
     assert!(inbox_names(&state_b, &hb).contains(&(invite_a.clone(), "Household B".to_string())));
-    // A signature over the empty name does not verify; over the
-    // resolved name it does (the 502 is the URL-less founding box,
-    // reached only past the signature gate).
-    let resp = accept(&state_b, &hb, &invite_a, "", now + 30);
-    assert_eq!(resp.status, 401, "empty-name sig: {}", String::from_utf8_lossy(&resp.body));
-    let resp = accept(&state_b, &hb, &invite_a, "Household B", now + 30);
+    // The 502 is the URL-less founding box, reached only past the
+    // signature gate.
+    let resp = accept(&state_b, &hb, &invite_a, now + 30);
     assert_eq!(resp.status, 502, "resolved-name sig: {}", String::from_utf8_lossy(&resp.body));
     assert!(String::from_utf8_lossy(&resp.body).contains("Founding box unreachable"));
     // The join then proceeds on the founding hood with that same
     // signature and resolved name.
     let admit_sig = fa.member.sign(&crate::identity::neighborhood_admit_digest(
-        &fa.member_pk, &hb.member_pk, "Household B", now,
-    )).to_bytes();
+        &fa.member_pk, &hb.member_pk, now)).to_bytes();
     let mut req = bare_request("POST", "/neighborhood/admit");
     req.body = json!({
         "neighborhood_founder_pubkey": household_id,
@@ -3633,8 +3624,7 @@ fn nameless_phone_invite_resolves_to_own_household_and_accepts() {
     }).to_string().into_bytes();
     assert_eq!(router.handle(&prefixed(req, "/d/hood")).status, 200);
     let accept_sig = hb.member.sign(&crate::identity::neighborhood_accept_digest(
-        &fa.member_pk, &hb.member_pk, "Household B", now + 30,
-    )).to_bytes();
+        &fa.member_pk, &hb.member_pk, now + 30)).to_bytes();
     let mut req = bare_request("POST", "/neighborhood/accept");
     req.body = json!({
         "neighborhood_founder_pubkey": household_id,
@@ -3665,7 +3655,7 @@ fn nameless_phone_invite_resolves_to_own_household_and_accepts() {
     assert_eq!(resp.status, 200, "deliver explicit: {}", String::from_utf8_lossy(&resp.body));
     let v: serde_json::Value = serde_json::from_slice(&resp.body).unwrap();
     assert_eq!(v["invited_household_name"], "Household B");
-    let resp = accept(&state_b, &hb, &invite_b, "Household B", now + 31);
+    let resp = accept(&state_b, &hb, &invite_b, now + 31);
     assert_eq!(resp.status, 502, "explicit-name accept: {}", String::from_utf8_lossy(&resp.body));
 
     // (c) What the sender calls this family does not matter: the
@@ -3675,11 +3665,10 @@ fn nameless_phone_invite_resolves_to_own_household_and_accepts() {
     assert_eq!(resp.status, 200, "deliver different: {}", String::from_utf8_lossy(&resp.body));
     let v: serde_json::Value = serde_json::from_slice(&resp.body).unwrap();
     assert_eq!(v["invited_household_name"], "Household B");
-    assert_eq!(accept(&state_b, &hb, &invite_c, "Household C", now + 32).status, 401);
     // Renamed since: accepted under the name it has now.
     state_b.store.lock().unwrap().household_set_name("Household Bee", &hb.member_pk, now + 1).unwrap();
     assert!(inbox_names(&state_b, &hb).contains(&(invite_c.clone(), "Household Bee".to_string())));
-    let resp = accept(&state_b, &hb, &invite_c, "Household Bee", now + 32);
+    let resp = accept(&state_b, &hb, &invite_c, now + 32);
     assert_eq!(resp.status, 502, "renamed accept: {}", String::from_utf8_lossy(&resp.body));
     state_b.store.lock().unwrap().household_set_name("Household B", &hb.member_pk, now + 2).unwrap();
 
@@ -3690,7 +3679,7 @@ fn nameless_phone_invite_resolves_to_own_household_and_accepts() {
     assert_eq!(resp.status, 200, "deliver mismatched: {}", String::from_utf8_lossy(&resp.body));
     let v: serde_json::Value = serde_json::from_slice(&resp.body).unwrap();
     assert_eq!(v["invited_household_name"], "Household B");
-    let resp = accept(&state_b, &hb, &invite_d, "Household B", now + 33);
+    let resp = accept(&state_b, &hb, &invite_d, now + 33);
     assert_eq!(resp.status, 403, "founder-mismatch accept: {}", String::from_utf8_lossy(&resp.body));
     assert!(String::from_utf8_lossy(&resp.body).contains("names a different household"));
 
@@ -3701,13 +3690,13 @@ fn nameless_phone_invite_resolves_to_own_household_and_accepts() {
     assert_eq!(resp.status, 200, "deliver unresolvable: {}", String::from_utf8_lossy(&resp.body));
     let v: serde_json::Value = serde_json::from_slice(&resp.body).unwrap();
     assert_eq!(v["invited_household_name"], "");
-    let resp = accept(&state_u, &unnamed, &invite_u, "", now + 34);
+    let resp = accept(&state_u, &unnamed, &invite_u, now + 34);
     assert_eq!(resp.status, 400, "unresolvable accept: {}", String::from_utf8_lossy(&resp.body));
     assert!(String::from_utf8_lossy(&resp.body).contains("Give your family a name first"));
     // Naming the family afterwards is enough; the invite is not stuck.
     state_u.store.lock().unwrap().household_set_name("Household U", &unnamed.member_pk, now).unwrap();
     assert!(inbox_names(&state_u, &unnamed).contains(&(invite_u.clone(), "Household U".to_string())));
-    let resp = accept(&state_u, &unnamed, &invite_u, "Household U", now + 34);
+    let resp = accept(&state_u, &unnamed, &invite_u, now + 34);
     assert_eq!(resp.status, 502, "named accept: {}", String::from_utf8_lossy(&resp.body));
 }
 
@@ -3904,8 +3893,7 @@ fn phone_invite_end_to_end(accept_first: bool) {
     {
         let probe_at = now_epoch();
         let probe_sig = hb.member.sign(&crate::identity::neighborhood_accept_digest(
-            &fa.member_pk, &learned_pubkey, &learned_name, probe_at,
-        )).to_bytes();
+            &fa.member_pk, &learned_pubkey, probe_at)).to_bytes();
         let mut req = bare_request("POST", "/neighborhood/accept");
         req.body = json!({
             "neighborhood_founder_pubkey": household_id,
@@ -3924,8 +3912,7 @@ fn phone_invite_end_to_end(accept_first: bool) {
         // outgoing row / invite reply, POST to the hood dataset's admit.
         let admitted_at = now_epoch();
         let admit_sig = fa.member.sign(&crate::identity::neighborhood_admit_digest(
-            &fa.member_pk, &learned_pubkey, &learned_name, admitted_at,
-        )).to_bytes();
+            &fa.member_pk, &learned_pubkey, admitted_at)).to_bytes();
         let mut req = bare_request("POST", "/neighborhood/admit");
         req.body = json!({
             "neighborhood_founder_pubkey": household_id,
@@ -3955,8 +3942,7 @@ fn phone_invite_end_to_end(accept_first: bool) {
     crate::keystore::keystore_load_raw_ed25519_keypair(&node_b_secret).unwrap();
     let accepted_at = now_epoch();
     let accept_sig = hb.member.sign(&crate::identity::neighborhood_accept_digest(
-        &fa.member_pk, &learned_pubkey, &learned_name, accepted_at,
-    )).to_bytes();
+        &fa.member_pk, &learned_pubkey, accepted_at)).to_bytes();
     let accept_body = json!({
         "invite_id": invite_id, "accepted_at": accepted_at,
         "accept_signature": hex_encode(&accept_sig),
@@ -4134,8 +4120,7 @@ fn frontdoor_delivery_routes_to_sub_dataset_family_inbox() {
     // URL-less founding-box refusal (502), as on a primary box.
     let accepted_at = now + 30;
     let accept_sig = sub_founder.member.sign(&crate::identity::neighborhood_accept_digest(
-        &issuer.member_pk, &sub_founder.member_pk, "Sub Household", accepted_at,
-    )).to_bytes();
+        &issuer.member_pk, &sub_founder.member_pk, accepted_at)).to_bytes();
     let accept_body = json!({
         "invite_id": invite_sub, "accepted_at": accepted_at,
         "accept_signature": hex_encode(&accept_sig),
@@ -4258,12 +4243,12 @@ fn purge_found_and_join(now: u64) -> (DatasetRouter, DatasetRouter, TestIdentity
     let resp = multi_hood_found_hood(&router_a, &fa, "Maple Clan", now);
     assert_eq!(resp.status, 200, "found: {}", String::from_utf8_lossy(&resp.body));
     let admit_at = now + 10;
-    let admit_sig = fa.member.sign(&crate::identity::neighborhood_admit_digest(&fa.member_pk, &hb.member_pk, "Household B", admit_at)).to_bytes();
+    let admit_sig = fa.member.sign(&crate::identity::neighborhood_admit_digest(&fa.member_pk, &hb.member_pk, admit_at)).to_bytes();
     let mut req = bare_request("POST", "/neighborhood/admit");
     req.body = json!({"neighborhood_founder_pubkey": hex_encode(&fa.member_pk), "household_founder_pubkey": hex_encode(&hb.member_pk), "household_name": "Household B", "admitted_at": admit_at, "admit_signature": hex_encode(&admit_sig)}).to_string().into_bytes();
     assert_eq!(router_a.handle(&prefixed(req, "/d/hood")).status, 200);
     let accept_at = now + 11;
-    let accept_sig = hb.member.sign(&crate::identity::neighborhood_accept_digest(&fa.member_pk, &hb.member_pk, "Household B", accept_at)).to_bytes();
+    let accept_sig = hb.member.sign(&crate::identity::neighborhood_accept_digest(&fa.member_pk, &hb.member_pk, accept_at)).to_bytes();
     let mut req = bare_request("POST", "/neighborhood/accept");
     req.body = json!({"neighborhood_founder_pubkey": hex_encode(&fa.member_pk), "household_founder_pubkey": hex_encode(&hb.member_pk), "household_name": "Household B", "accepted_at": accept_at, "accept_signature": hex_encode(&accept_sig), "family_roster": multi_hood_signed_roster(&hb, &[hb.member_pk, mb.member_pk], accept_at)}).to_string().into_bytes();
     let resp = router_a.handle(&prefixed(req, "/d/hood"));
@@ -4422,14 +4407,14 @@ fn hood_withdraw_on_own_box_keeps_flagged_copy_then_rejoin_clears_it() {
     // hood: admission pending, then acceptance active — the
     // approval clears the flag and access is restored.
     let admit_at = now + 70;
-    let admit_sig = fa.member.sign(&crate::identity::neighborhood_admit_digest(&fa.member_pk, &hb.member_pk, "Household B", admit_at)).to_bytes();
+    let admit_sig = fa.member.sign(&crate::identity::neighborhood_admit_digest(&fa.member_pk, &hb.member_pk, admit_at)).to_bytes();
     let mut req = bare_request("POST", "/neighborhood/admit");
     req.body = json!({"neighborhood_founder_pubkey": hex_encode(&fa.member_pk), "household_founder_pubkey": hex_encode(&hb.member_pk), "household_name": "Household B", "admitted_at": admit_at, "admit_signature": hex_encode(&admit_sig)}).to_string().into_bytes();
     let resp = router_b.handle(&prefixed(req, "/d/hood"));
     assert_eq!(resp.status, 200, "rejoin admit: {}", String::from_utf8_lossy(&resp.body));
     assert_eq!(serde_json::from_slice::<serde_json::Value>(&resp.body).unwrap()["status"], "pending");
     let accept_at = now + 71;
-    let accept_sig = hb.member.sign(&crate::identity::neighborhood_accept_digest(&fa.member_pk, &hb.member_pk, "Household B", accept_at)).to_bytes();
+    let accept_sig = hb.member.sign(&crate::identity::neighborhood_accept_digest(&fa.member_pk, &hb.member_pk, accept_at)).to_bytes();
     let mut req = bare_request("POST", "/neighborhood/accept");
     req.body = json!({"neighborhood_founder_pubkey": hex_encode(&fa.member_pk), "household_founder_pubkey": hex_encode(&hb.member_pk), "household_name": "Household B", "accepted_at": accept_at, "accept_signature": hex_encode(&accept_sig), "family_roster": multi_hood_signed_roster(&hb, &[hb.member_pk, mb.member_pk], accept_at)}).to_string().into_bytes();
     let resp = router_b.handle(&prefixed(req, "/d/hood"));
@@ -4644,18 +4629,14 @@ fn founding_records_roster_and_devices_without_hood_users() {
         .sign(&crate::identity::neighborhood_admit_digest(
             &fa.member_pk,
             &fa.member_pk,
-            "Founding Household",
-            now,
-        ))
+            now))
         .to_bytes();
     let accept = fa
         .member
         .sign(&crate::identity::neighborhood_accept_digest(
             &fa.member_pk,
             &fa.member_pk,
-            "Founding Household",
-            now,
-        ))
+            now))
         .to_bytes();
     let body = json!({
         "neighborhood_name": "Maple Clan", "household_id": hid,
@@ -4793,18 +4774,14 @@ fn founding_bootstrap_family_membership_on_empty_hood() {
             .sign(&crate::identity::neighborhood_admit_digest(
                 &signer.member_pk,
                 &signer.member_pk,
-                household_name,
-                at,
-            ))
+                at))
             .to_bytes();
         let accept = signer
             .member
             .sign(&crate::identity::neighborhood_accept_digest(
                 &signer.member_pk,
                 &signer.member_pk,
-                household_name,
-                at,
-            ))
+                at))
             .to_bytes();
         json!({
             "neighborhood_name": name, "household_id": hid,
@@ -4918,9 +4895,7 @@ fn founding_bootstrap_family_membership_on_empty_hood() {
         .sign(&crate::identity::neighborhood_admit_digest(
             &fa.member_pk,
             &hb.member_pk,
-            "Household B",
-            admit_at,
-        ))
+            admit_at))
         .to_bytes();
     let mut req = bare_request("POST", "/neighborhood/admit");
     req.body = json!({
@@ -4940,9 +4915,7 @@ fn founding_bootstrap_family_membership_on_empty_hood() {
         .sign(&crate::identity::neighborhood_accept_digest(
             &fa.member_pk,
             &hb.member_pk,
-            "Household B",
-            accept_at,
-        ))
+            accept_at))
         .to_bytes();
     // Family B's roster, read from its own primary dataset
     // and signed by its founder, travels with the accept.
@@ -5473,12 +5446,12 @@ fn hood_pair_bootstrap_replicated_founder_sequence_proceeds() {
     );
     assert_eq!(resp.status, 200, "found A: {}", String::from_utf8_lossy(&resp.body));
     let admit_at = now + 10;
-    let admit_sig = fa.member.sign(&crate::identity::neighborhood_admit_digest(&fa.member_pk, &fb.member_pk, "Household B", admit_at)).to_bytes();
+    let admit_sig = fa.member.sign(&crate::identity::neighborhood_admit_digest(&fa.member_pk, &fb.member_pk, admit_at)).to_bytes();
     let mut req = bare_request("POST", "/neighborhood/admit");
     req.body = json!({"neighborhood_founder_pubkey": hex_encode(&fa.member_pk), "household_founder_pubkey": hex_encode(&fb.member_pk), "household_name": "Household B", "admitted_at": admit_at, "admit_signature": hex_encode(&admit_sig)}).to_string().into_bytes();
     assert_eq!(handle_request(&hood_a, &req).status, 200);
     let accept_at = now + 11;
-    let accept_sig = fb.member.sign(&crate::identity::neighborhood_accept_digest(&fa.member_pk, &fb.member_pk, "Household B", accept_at)).to_bytes();
+    let accept_sig = fb.member.sign(&crate::identity::neighborhood_accept_digest(&fa.member_pk, &fb.member_pk, accept_at)).to_bytes();
     let mut req = bare_request("POST", "/neighborhood/accept");
     req.body = json!({"neighborhood_founder_pubkey": hex_encode(&fa.member_pk), "household_founder_pubkey": hex_encode(&fb.member_pk), "household_name": "Household B", "accepted_at": accept_at, "accept_signature": hex_encode(&accept_sig), "family_roster": multi_hood_signed_roster(&fb, &[fb.member_pk, mb.member_pk], accept_at)}).to_string().into_bytes();
     let resp = handle_request(&hood_a, &req);
@@ -5823,14 +5796,12 @@ fn multi_hood_found_body(
     let admit = signer
         .member
         .sign(&crate::identity::neighborhood_admit_digest(
-            &signer.member_pk, &signer.member_pk, household_name, at,
-        ))
+            &signer.member_pk, &signer.member_pk, at))
         .to_bytes();
     let accept = signer
         .member
         .sign(&crate::identity::neighborhood_accept_digest(
-            &signer.member_pk, &signer.member_pk, household_name, at,
-        ))
+            &signer.member_pk, &signer.member_pk, at))
         .to_bytes();
     json!({
         "neighborhood_name": name, "household_id": hid,
@@ -5962,7 +5933,7 @@ fn multiple_neighborhoods_two_founded_side_by_side_independent_rosters() {
     let admit_at = now + 300;
     let admit_sig = fa
         .member
-        .sign(&crate::identity::neighborhood_admit_digest(&fa.member_pk, &hb.member_pk, "Household B", admit_at))
+        .sign(&crate::identity::neighborhood_admit_digest(&fa.member_pk, &hb.member_pk, admit_at))
         .to_bytes();
     let mut req = bare_request("POST", "/neighborhood/admit");
     req.body = json!({
@@ -5978,7 +5949,7 @@ fn multiple_neighborhoods_two_founded_side_by_side_independent_rosters() {
     let accept_at = now + 301;
     let accept_sig = hb
         .member
-        .sign(&crate::identity::neighborhood_accept_digest(&fa.member_pk, &hb.member_pk, "Household B", accept_at))
+        .sign(&crate::identity::neighborhood_accept_digest(&fa.member_pk, &hb.member_pk, accept_at))
         .to_bytes();
     let accept_body = json!({
         "neighborhood_founder_pubkey": hex_encode(&fa.member_pk),
@@ -6036,7 +6007,7 @@ fn multiple_neighborhoods_second_family_joins_and_gets_local_dataset() {
     let admit_at = now + 300;
     let admit_sig = fa
         .member
-        .sign(&crate::identity::neighborhood_admit_digest(&fa.member_pk, &hb.member_pk, "Household B", admit_at))
+        .sign(&crate::identity::neighborhood_admit_digest(&fa.member_pk, &hb.member_pk, admit_at))
         .to_bytes();
     let mut req = bare_request("POST", "/neighborhood/admit");
     req.body = json!({
@@ -6052,7 +6023,7 @@ fn multiple_neighborhoods_second_family_joins_and_gets_local_dataset() {
     let accept_at = now + 301;
     let accept_sig = hb
         .member
-        .sign(&crate::identity::neighborhood_accept_digest(&fa.member_pk, &hb.member_pk, "Household B", accept_at))
+        .sign(&crate::identity::neighborhood_accept_digest(&fa.member_pk, &hb.member_pk, accept_at))
         .to_bytes();
     let accept_body = json!({
         "neighborhood_founder_pubkey": hex_encode(&fa.member_pk),
@@ -6153,7 +6124,7 @@ fn admit_family_b(router: &DatasetRouter, fa: &TestIdentity, hb: &TestIdentity, 
     use ed25519_dalek::Signer as _;
     let sig = fa
         .member
-        .sign(&crate::identity::neighborhood_admit_digest(&fa.member_pk, &hb.member_pk, "Household B", at))
+        .sign(&crate::identity::neighborhood_admit_digest(&fa.member_pk, &hb.member_pk, at))
         .to_bytes();
     let mut req = bare_request("POST", "/neighborhood/admit");
     req.body = json!({
@@ -6181,7 +6152,7 @@ fn accept_through_box(
     use ed25519_dalek::Signer as _;
     let sig = hb
         .member
-        .sign(&crate::identity::neighborhood_accept_digest(&fa.member_pk, &hb.member_pk, "Household B", accepted_at))
+        .sign(&crate::identity::neighborhood_accept_digest(&fa.member_pk, &hb.member_pk, accepted_at))
         .to_bytes();
     let mut req = bare_request("POST", "/neighborhood/accept");
     req.body = json!({
@@ -6342,7 +6313,7 @@ fn accept_invite(
     use ed25519_dalek::Signer as _;
     let sig = hb
         .member
-        .sign(&crate::identity::neighborhood_accept_digest(&fa.member_pk, &hb.member_pk, "Household B", at))
+        .sign(&crate::identity::neighborhood_accept_digest(&fa.member_pk, &hb.member_pk, at))
         .to_bytes();
     let mut req = bare_request("POST", "/neighborhood/accept");
     req.body = json!({
@@ -6517,7 +6488,7 @@ fn unfinished_joins_are_carried_on_at_start() {
     admit_family_b(&router, &fa, &hb, now);
     let sig = hb
         .member
-        .sign(&crate::identity::neighborhood_accept_digest(&fa.member_pk, &hb.member_pk, "Household B", now))
+        .sign(&crate::identity::neighborhood_accept_digest(&fa.member_pk, &hb.member_pk, now))
         .to_bytes();
     hood_store_of(&router).lock().unwrap().conn.execute(
         "UPDATE neighborhood_members SET status='active', accepted_at=?, accept_signature=?, removed_at=NULL, removed_signature=X'' WHERE household_founder_pubkey=? AND status='pending'",
@@ -6533,7 +6504,7 @@ fn unfinished_joins_are_carried_on_at_start() {
     assert_eq!(accept_invite(&router, &fa, &hb, now, Some(&invite), None).0, 200);
     let admit = fa
         .member
-        .sign(&crate::identity::neighborhood_admit_digest(&fa.member_pk, &hb.member_pk, "Household B", now))
+        .sign(&crate::identity::neighborhood_admit_digest(&fa.member_pk, &hb.member_pk, now))
         .to_bytes();
     hood_store_of(&router).lock().unwrap()
         .neighborhood_member_admit(&hb.member_pk, "Household B", &fa.member_pk, now, &admit).unwrap();
@@ -6546,7 +6517,7 @@ fn unfinished_joins_are_carried_on_at_start() {
     let node = SigningKey::from_bytes(&[51u8; 32]);
     let sig = hb
         .member
-        .sign(&crate::identity::neighborhood_accept_digest(&fa.member_pk, &hb.member_pk, "Household B", now))
+        .sign(&crate::identity::neighborhood_accept_digest(&fa.member_pk, &hb.member_pk, now))
         .to_bytes();
     {
         let hood = hood_store_of(&router);

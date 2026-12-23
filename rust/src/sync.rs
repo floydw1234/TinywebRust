@@ -1173,7 +1173,7 @@ fn parse_roster_neighborhood_members(
         let name = e.get("household_name").and_then(|v| v.as_str()).unwrap_or("").to_string();
         let admitted_at = e.get("admitted_at").and_then(|v| v.as_u64()).unwrap_or(0);
         let admit_sig = e.get("admit_signature").and_then(|v| v.as_str()).and_then(hex_decode).unwrap_or_default();
-        if crate::identity::verify_neighborhood_admit(&neighborhood, &household, &name, admitted_at, &admit_sig).is_err() {
+        if crate::identity::verify_neighborhood_admit(&neighborhood, &household, admitted_at, &admit_sig).is_err() {
             eprintln!("sync roster: refused neighborhood member {}: admit signature invalid", hex_encode(&household));
             continue;
         }
@@ -1182,7 +1182,7 @@ fn parse_roster_neighborhood_members(
         let accept_sig = e.get("accept_signature").and_then(|v| v.as_str()).and_then(hex_decode).unwrap_or_default();
         if status == "active" {
             let Some(at) = accepted_at else { continue };
-            if crate::identity::verify_neighborhood_accept(&neighborhood, &household, &name, at, &accept_sig).is_err() {
+            if crate::identity::verify_neighborhood_accept(&neighborhood, &household, at, &accept_sig).is_err() {
                 eprintln!("sync roster: refused neighborhood member {}: accept signature invalid", hex_encode(&household));
                 continue;
             }
@@ -3748,8 +3748,8 @@ mod tests {
         let hf_pk = hf.verifying_key().to_bytes();
         let source = test_store();
         let now = now_unix();
-        let admit_sig = nf.sign(&crate::identity::neighborhood_admit_digest(&nf_pk, &hf_pk, "Household A", now)).to_bytes().to_vec();
-        let accept_sig = hf.sign(&crate::identity::neighborhood_accept_digest(&nf_pk, &hf_pk, "Household A", now + 1)).to_bytes().to_vec();
+        let admit_sig = nf.sign(&crate::identity::neighborhood_admit_digest(&nf_pk, &hf_pk, now)).to_bytes().to_vec();
+        let accept_sig = hf.sign(&crate::identity::neighborhood_accept_digest(&nf_pk, &hf_pk, now + 1)).to_bytes().to_vec();
         source.neighborhood_member_admit(&hf_pk, "Household A", &nf_pk, now, &admit_sig).unwrap();
         source.neighborhood_member_accept(&crate::neighborhood::tables::NeighborhoodAcceptance::new(&hf_pk, "Household A", &nf_pk, now + 1, &accept_sig)).unwrap();
         assert_eq!(source.neighborhood_member_try_complete(&hf_pk).unwrap(), crate::neighborhood::tables::JoinProgress::Completed);
@@ -3794,8 +3794,8 @@ mod tests {
         let stranger_pk = stranger.verifying_key().to_bytes();
         let now = now_unix();
         let source = test_store();
-        let admit_sig = nf.sign(&crate::identity::neighborhood_admit_digest(&nf_pk, &hf_pk, "Household A", now)).to_bytes().to_vec();
-        let accept_sig = hf.sign(&crate::identity::neighborhood_accept_digest(&nf_pk, &hf_pk, "Household A", now + 1)).to_bytes().to_vec();
+        let admit_sig = nf.sign(&crate::identity::neighborhood_admit_digest(&nf_pk, &hf_pk, now)).to_bytes().to_vec();
+        let accept_sig = hf.sign(&crate::identity::neighborhood_accept_digest(&nf_pk, &hf_pk, now + 1)).to_bytes().to_vec();
         source.neighborhood_member_admit(&hf_pk, "Household A", &nf_pk, now, &admit_sig).unwrap();
         source.neighborhood_member_accept(&crate::neighborhood::tables::NeighborhoodAcceptance::new(&hf_pk, "Household A", &nf_pk, now + 1, &accept_sig)).unwrap();
         assert_eq!(source.neighborhood_member_try_complete(&hf_pk).unwrap(), crate::neighborhood::tables::JoinProgress::Completed);
@@ -3904,8 +3904,8 @@ mod tests {
         // founder-signed roster, but NO device row for the local
         // founder — the snapshot leg structurally cannot carry it.
         let source = test_store();
-        let admit_sig = nf.sign(&crate::identity::neighborhood_admit_digest(&nf_pk, &hf_pk, "Household B", now)).to_bytes().to_vec();
-        let accept_sig = hf_signing.sign(&crate::identity::neighborhood_accept_digest(&nf_pk, &hf_pk, "Household B", now + 1)).to_bytes().to_vec();
+        let admit_sig = nf.sign(&crate::identity::neighborhood_admit_digest(&nf_pk, &hf_pk, now)).to_bytes().to_vec();
+        let accept_sig = hf_signing.sign(&crate::identity::neighborhood_accept_digest(&nf_pk, &hf_pk, now + 1)).to_bytes().to_vec();
         source.neighborhood_member_admit(&hf_pk, "Household B", &nf_pk, now, &admit_sig).unwrap();
         source.neighborhood_member_accept(&crate::neighborhood::tables::NeighborhoodAcceptance::new(&hf_pk, "Household B", &nf_pk, now + 1, &accept_sig)).unwrap();
         assert_eq!(source.neighborhood_member_try_complete(&hf_pk).unwrap(), crate::neighborhood::tables::JoinProgress::Completed);
@@ -3984,8 +3984,8 @@ mod tests {
             None,
         );
         let source = test_store();
-        let admit_sig = nf.sign(&crate::identity::neighborhood_admit_digest(&nf_pk, &hf_pk, "Household B", now)).to_bytes().to_vec();
-        let accept_sig = hf_signing.sign(&crate::identity::neighborhood_accept_digest(&nf_pk, &hf_pk, "Household B", now + 1)).to_bytes().to_vec();
+        let admit_sig = nf.sign(&crate::identity::neighborhood_admit_digest(&nf_pk, &hf_pk, now)).to_bytes().to_vec();
+        let accept_sig = hf_signing.sign(&crate::identity::neighborhood_accept_digest(&nf_pk, &hf_pk, now + 1)).to_bytes().to_vec();
         source.neighborhood_member_admit(&hf_pk, "Household B", &nf_pk, now, &admit_sig).unwrap();
         source.neighborhood_member_accept(&crate::neighborhood::tables::NeighborhoodAcceptance::new(&hf_pk, "Household B", &nf_pk, now + 1, &accept_sig)).unwrap();
         assert_eq!(source.neighborhood_member_try_complete(&hf_pk).unwrap(), crate::neighborhood::tables::JoinProgress::Completed);
@@ -4050,14 +4050,12 @@ mod tests {
         let source = test_store();
         let admit_sig = nf
             .sign(&crate::identity::neighborhood_admit_digest(
-                &nf_pk, &hf_pk, "Household B", now,
-            ))
+                &nf_pk, &hf_pk, now))
             .to_bytes()
             .to_vec();
         let accept_sig = hf
             .sign(&crate::identity::neighborhood_accept_digest(
-                &nf_pk, &hf_pk, "Household B", now + 1,
-            ))
+                &nf_pk, &hf_pk, now + 1))
             .to_bytes()
             .to_vec();
         source
@@ -4125,8 +4123,8 @@ mod tests {
         let now = now_unix();
         let make_source = |signature: Vec<u8>| {
             let source = test_store();
-            let admit_sig = nf.sign(&crate::identity::neighborhood_admit_digest(&nf_pk, &hf_pk, "Household A", now)).to_bytes().to_vec();
-            let accept_sig = hf.sign(&crate::identity::neighborhood_accept_digest(&nf_pk, &hf_pk, "Household A", now + 1)).to_bytes().to_vec();
+            let admit_sig = nf.sign(&crate::identity::neighborhood_admit_digest(&nf_pk, &hf_pk, now)).to_bytes().to_vec();
+            let accept_sig = hf.sign(&crate::identity::neighborhood_accept_digest(&nf_pk, &hf_pk, now + 1)).to_bytes().to_vec();
             source.neighborhood_member_admit(&hf_pk, "Household A", &nf_pk, now, &admit_sig).unwrap();
             source.neighborhood_member_accept(&crate::neighborhood::tables::NeighborhoodAcceptance::new(&hf_pk, "Household A", &nf_pk, now + 1, &accept_sig)).unwrap();
             assert_eq!(source.neighborhood_member_try_complete(&hf_pk).unwrap(), crate::neighborhood::tables::JoinProgress::Completed);
@@ -4182,8 +4180,8 @@ mod tests {
             signature: found_sig.clone(),
         };
         source.clan_config_set(&clan).unwrap();
-        let admit_sig = nf.sign(&crate::identity::neighborhood_admit_digest(&nf_pk, &hf_pk, "Household A", now)).to_bytes().to_vec();
-        let accept_sig = hf.sign(&crate::identity::neighborhood_accept_digest(&nf_pk, &hf_pk, "Household A", now + 1)).to_bytes().to_vec();
+        let admit_sig = nf.sign(&crate::identity::neighborhood_admit_digest(&nf_pk, &hf_pk, now)).to_bytes().to_vec();
+        let accept_sig = hf.sign(&crate::identity::neighborhood_accept_digest(&nf_pk, &hf_pk, now + 1)).to_bytes().to_vec();
         source.neighborhood_member_admit(&hf_pk, "Household A", &nf_pk, now, &admit_sig).unwrap();
         source.neighborhood_member_accept(&crate::neighborhood::tables::NeighborhoodAcceptance::new(&hf_pk, "Household A", &nf_pk, now + 1, &accept_sig)).unwrap();
         assert_eq!(source.neighborhood_member_try_complete(&hf_pk).unwrap(), crate::neighborhood::tables::JoinProgress::Completed);
@@ -4286,8 +4284,8 @@ mod tests {
         let base = now_unix();
         // Source: admitted, accepted, then removed at base+10.
         let source = test_store();
-        let admit_sig = nf.sign(&crate::identity::neighborhood_admit_digest(&nf_pk, &hf_pk, "Household A", base)).to_bytes().to_vec();
-        let accept_sig = hf.sign(&crate::identity::neighborhood_accept_digest(&nf_pk, &hf_pk, "Household A", base + 1)).to_bytes().to_vec();
+        let admit_sig = nf.sign(&crate::identity::neighborhood_admit_digest(&nf_pk, &hf_pk, base)).to_bytes().to_vec();
+        let accept_sig = hf.sign(&crate::identity::neighborhood_accept_digest(&nf_pk, &hf_pk, base + 1)).to_bytes().to_vec();
         source.neighborhood_member_admit(&hf_pk, "Household A", &nf_pk, base, &admit_sig).unwrap();
         source.neighborhood_member_accept(&crate::neighborhood::tables::NeighborhoodAcceptance::new(&hf_pk, "Household A", &nf_pk, base + 1, &accept_sig)).unwrap();
         assert_eq!(source.neighborhood_member_try_complete(&hf_pk).unwrap(), crate::neighborhood::tables::JoinProgress::Completed);
@@ -4308,7 +4306,7 @@ mod tests {
         // (pending at base+20) with its roster copy restored.
         let peer = test_store();
         wire_paired_peer(&peer, "box-a", &node_pk);
-        let admit_sig2 = nf.sign(&crate::identity::neighborhood_admit_digest(&nf_pk, &hf_pk, "Household A", base + 20)).to_bytes().to_vec();
+        let admit_sig2 = nf.sign(&crate::identity::neighborhood_admit_digest(&nf_pk, &hf_pk, base + 20)).to_bytes().to_vec();
         peer.neighborhood_member_admit(&hf_pk, "Household A", &nf_pk, base + 20, &admit_sig2).unwrap();
         let roster_sig = hf
             .sign(&crate::identity::neighborhood_roster_digest(&hf_pk, &[hf_pk, m1_pk], base + 21))
