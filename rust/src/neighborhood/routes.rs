@@ -407,7 +407,7 @@ fn ask_founder_to_admit(
     state: &ApiState,
     invite: &crate::frontdoor::tables::FoundingInvite,
     acceptance: &NeighborhoodAcceptance,
-    household_name: &str,
+    introduced_as: Option<&str>,
 ) {
     let founder = &invite.neighborhood_founder_pubkey;
     let Some((home, _)) = state.hood_homes.get(founder) else {
@@ -417,7 +417,7 @@ fn ask_founder_to_admit(
         let store = crate::store::lock_store(&home);
         let named = store.founding_invite_record_household_name(
             &invite.invite_id,
-            Some(household_name),
+            introduced_as,
             Some(&acceptance.household_founder_pubkey),
         );
         let marked = store.founding_invite_set_status(&invite.invite_id, "awaiting_founder", None);
@@ -435,10 +435,11 @@ fn ask_founder_to_admit(
 /// `POST /neighborhood/accept` — the household founder accepts
 /// an admission, or an invite whose admission has not come yet.
 /// Body: `neighborhood_founder_pubkey`,
-/// `household_founder_pubkey`, `household_name`, `accepted_at`,
-/// `accept_signature` (hex), and optionally `invite_id` and
-/// `box`. The name is an introduction: it goes on the founder's
-/// invite and is not kept here. The signature is the household founder
+/// `household_founder_pubkey`, `accepted_at`,
+/// `accept_signature` (hex), and optionally `invite_id`, `box` and
+/// `household_name`. The name is an introduction, for a founder who
+/// must decide about a family that is not in yet: it goes on their
+/// invite, and nothing here needs or keeps it. The signature is the household founder
 /// member key over `identity::neighborhood_accept_digest`.
 /// `accepted_at` must be current when it arrives; it is not
 /// checked again if it then waits (William, Dec 22, 2026).
@@ -456,10 +457,6 @@ pub(crate) fn handle_neighborhood_accept(state: &ApiState, request: &Request) ->
     let Some(household_founder) = json_hex_32(&body, "household_founder_pubkey") else {
         neighborhood_reject("accept missing household_founder_pubkey");
         return Response::json_error(400, "Missing or invalid household_founder_pubkey");
-    };
-    let Some(household_name) = body.get("household_name").and_then(|v| v.as_str()).map(|s| s.trim().to_string()).filter(|s| !s.is_empty()) else {
-        neighborhood_reject("accept missing household_name");
-        return Response::json_error(400, "Missing or invalid household_name");
     };
     let Some(accepted_at) = body.get("accepted_at").and_then(|v| v.as_u64()) else {
         neighborhood_reject("accept missing accepted_at");
@@ -605,14 +602,14 @@ pub(crate) fn handle_neighborhood_accept(state: &ApiState, request: &Request) ->
         (Ok(JoinProgress::Waiting(_)), Some(invite)) => {
             drop(store);
             if matches!(waiting_before, Ok(None)) {
-                ask_founder_to_admit(state, &invite, &acceptance, &household_name);
+                let introduced_as = body.get("household_name").and_then(|v| v.as_str()).map(str::trim).filter(|name| !name.is_empty());
+                ask_founder_to_admit(state, &invite, &acceptance, introduced_as);
             }
             Response::json(
                 200,
                 json!({
                     "status": "awaiting_founder",
                     "household_founder_pubkey": hex_encode(&household_founder),
-                    "household_name": household_name,
                     "accepted_at": accepted_at,
                 })
                 .to_string(),
