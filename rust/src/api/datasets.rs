@@ -249,8 +249,7 @@ fn dataset_identity(state: &ApiState) -> Option<NeighborhoodIdentity> {
 
 fn dataset_unclaimed(state: &ApiState) -> Result<bool, Response> {
     crate::store::lock_store(&state.store)
-        .neighborhood_identity()
-        .map(|held| held.is_none())
+        .neighborhood_unclaimed()
         .map_err(|_| Response::json_error(500, "Store error"))
 }
 
@@ -612,6 +611,15 @@ impl DatasetRouter {
         self.neighborhoods()
             .into_iter()
             .find(|(_, state)| dataset_identity(state).as_ref() == Some(wanted))
+    }
+
+    /// The dataset here of the neighborhood `wanted` would found again.
+    fn founded_as(&self, wanted: &NeighborhoodIdentity) -> Option<(String, ApiState)> {
+        self.neighborhoods().into_iter().find(|(_, state)| {
+            dataset_identity(state).is_some_and(|held| {
+                held == *wanted || (held.founder_pubkey == wanted.founder_pubkey && held.name == wanted.name)
+            })
+        })
     }
 
     fn neighborhoods(&self) -> Vec<(String, ApiState)> {
@@ -1082,12 +1090,12 @@ impl DatasetRouter {
         handle_box_request(&self.primary, request, Some(self))
     }
 
-    /// Who founded the neighborhood this box serves as `dataset`, by
-    /// that neighborhood's own record. `None` when there is none.
-    pub(crate) fn neighborhood_founder(
+    /// The neighborhood this box serves as `dataset`, by its own record.
+    /// `None` when there is none.
+    pub(crate) fn neighborhood_at(
         &self,
         dataset: &str,
-    ) -> crate::store::Result<Option<[u8; PUBKEY_SIZE]>> {
+    ) -> crate::store::Result<Option<NeighborhoodIdentity>> {
         let Some(state) = self.dataset_state(dataset).filter(|s| s.is_neighborhood) else {
             return Ok(None);
         };
@@ -1095,8 +1103,7 @@ impl DatasetRouter {
             return Ok(None);
         }
         let store = crate::store::lock_store(&state.store);
-        let founder = store.membership().founder()?;
-        Ok(founder)
+        store.neighborhood_identity()
     }
 
     /// `GET /datasets`: one object per dataset, primary first.
@@ -1239,14 +1246,9 @@ impl DatasetRouter {
         else {
             return Response::json_error(400, "Missing or invalid neighborhood_name");
         };
-        let household_id = body
-            .get("household_id")
-            .and_then(|v| v.as_str())
-            .map(|s| s.trim().to_string())
-            .unwrap_or_else(|| hex_encode(requester));
-        if household_id != hex_encode(requester) {
-            return Response::json_error(400, "household_id must be the founding household id");
-        }
+        let Some(neighborhood_id) = json_hex_32(body, "neighborhood_id") else {
+            return Response::json_error(400, "Missing or invalid neighborhood_id");
+        };
         let founded_at = body
             .get("founded_at")
             .and_then(|v| v.as_u64())
@@ -1282,7 +1284,7 @@ impl DatasetRouter {
         let config = crate::neighborhood::tables::ClanConfig {
             neighborhood_name: neighborhood_name.clone(),
             neighborhood_founder_pubkey: *requester,
-            household_id: household_id.clone(),
+            neighborhood_id,
             founded_at,
             signature,
         };
@@ -1291,6 +1293,7 @@ impl DatasetRouter {
         }
         if crate::identity::verify_neighborhood_admit(
             requester,
+            &neighborhood_id,
             requester,
             founded_at,
             &admit_signature)
@@ -1303,7 +1306,7 @@ impl DatasetRouter {
         };
         if crate::identity::verify_neighborhood_accept(
             requester,
-            &neighborhood_name,
+            &neighborhood_id,
             requester,
             &own,
             founded_at,
@@ -1312,14 +1315,10 @@ impl DatasetRouter {
         {
             return Response::json_error(401, "Invalid accept signature");
         }
-        // Founding the same one again, as after a reply that got lost,
-        // answers with it. A twin would share its name between boxes.
-        let founding = NeighborhoodIdentity {
-            founder_pubkey: *requester,
-            name: neighborhood_name.clone(),
-            household_id: household_id.clone(),
-        };
-        if let Some((name, state)) = self.held_neighborhood(&founding) {
+        // Founding one again, as after a reply that got lost, answers
+        // with it. The phone may have picked another id by then, so the
+        // founder's own name for it will do as well.
+        if let Some((name, state)) = self.founded_as(&config.identity()) {
             state.ask_families();
             let store = crate::store::lock_store(&state.store);
             let config = store.clan_config_get();
@@ -1351,11 +1350,7 @@ impl DatasetRouter {
                     if unclaimed {
                         (crate::STRUCTURAL_HOOD_DATASET.to_string(), hood, false)
                     } else {
-                        let name = crate::derive_neighborhood_dataset_name(
-                            requester,
-                            &neighborhood_name,
-                            founded_at,
-                        );
+                        let name = config.identity().shared_dataset_name();
                         if let Some(existing) = self.dataset_state(&name) {
                             let unclaimed = match dataset_unclaimed(&existing) {
                                 Ok(unclaimed) => unclaimed,
@@ -1519,18 +1514,13 @@ impl DatasetRouter {
         let Some(neighborhood_founder) = json_hex_32(body, "neighborhood_founder_pubkey") else {
             return Response::json_error(400, "Missing or invalid neighborhood_founder_pubkey");
         };
-        let Some(neighborhood_household_id) = body
-            .get("neighborhood_household_id")
-            .and_then(|v| v.as_str())
-            .map(|s| s.trim().to_string())
-            .filter(|s| !s.is_empty())
-        else {
-            return Response::json_error(400, "Missing or invalid neighborhood_household_id");
+        let Some(neighborhood_id) = json_hex_32(body, "neighborhood_id") else {
+            return Response::json_error(400, "Missing or invalid neighborhood_id");
         };
         let joining = NeighborhoodIdentity {
             founder_pubkey: neighborhood_founder,
+            id: neighborhood_id,
             name: neighborhood_name,
-            household_id: neighborhood_household_id,
         };
         match self.join_neighborhood(&joining, &remote_dataset) {
             Ok(joined) => Response::json(

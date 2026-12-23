@@ -7,6 +7,7 @@ use crate::store::{
     hex_text_to_pubkey, invalid, now_epoch, PUBKEY_SIZE, Result, Store,
 };
 use crate::family::tables::HouseholdMemberRole;
+use crate::identity::NEIGHBORHOOD_ID_SIZE;
 
 /// One member household of a neighborhood dataset (P2): a
 /// reference to the family by its founder's member pubkey (what it is
@@ -116,8 +117,8 @@ pub struct NeighborhoodHouseholdRemovalReport {
 pub struct ClanConfig {
     pub neighborhood_name: String,
     pub neighborhood_founder_pubkey: [u8; PUBKEY_SIZE],
-    /// Founding household id (founding founder member pubkey hex).
-    pub household_id: String,
+    /// What every approval names ([`NeighborhoodIdentity::id`]).
+    pub neighborhood_id: [u8; NEIGHBORHOOD_ID_SIZE],
     pub founded_at: u64,
     /// Neighborhood founder member signature over
     /// `identity::clan_founding_digest` (hex at the JSON layer).
@@ -125,29 +126,39 @@ pub struct ClanConfig {
 }
 
 /// What tells one neighborhood from another on every box, whatever
-/// each box calls its own copy.
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// each box calls its own copy: who founded it, and the id they gave it.
+/// The name is only what it is called.
+#[derive(Debug, Clone, Eq)]
 pub struct NeighborhoodIdentity {
     pub founder_pubkey: [u8; PUBKEY_SIZE],
+    pub id: [u8; NEIGHBORHOOD_ID_SIZE],
     pub name: String,
-    pub household_id: String,
+}
+
+/// The id a test's neighborhood has: any will do that differs.
+#[cfg(test)]
+pub(crate) fn nid(name: &str) -> [u8; NEIGHBORHOOD_ID_SIZE] {
+    use sha2::Digest as _;
+    sha2::Sha256::digest(name.as_bytes()).into()
+}
+
+impl PartialEq for NeighborhoodIdentity {
+    fn eq(&self, other: &Self) -> bool {
+        self.founder_pubkey == other.founder_pubkey && self.id == other.id
+    }
 }
 
 impl NeighborhoodIdentity {
     /// The dataset name every box answers to for this neighborhood.
     pub fn shared_dataset_name(&self) -> String {
-        crate::derive_joined_neighborhood_dataset_name(
-            &self.founder_pubkey,
-            &self.name,
-            &self.household_id,
-        )
+        crate::derive_neighborhood_dataset_name(&self.founder_pubkey, &self.id)
     }
 
     fn to_json(&self) -> String {
         serde_json::json!({
             "neighborhood_founder_pubkey": crate::hex_encode(&self.founder_pubkey),
+            "neighborhood_id": crate::hex_encode(&self.id),
             "neighborhood_name": self.name,
-            "household_id": self.household_id,
         })
         .to_string()
     }
@@ -159,13 +170,21 @@ impl NeighborhoodIdentity {
                 .get("neighborhood_founder_pubkey")
                 .and_then(|x| x.as_str())
                 .and_then(hex_text_to_pubkey)?,
+            id: hex_text_to_pubkey(v.get("neighborhood_id")?.as_str()?)?,
             name: v.get("neighborhood_name")?.as_str()?.to_string(),
-            household_id: v.get("household_id")?.as_str()?.to_string(),
         })
     }
 }
 
 impl ClanConfig {
+    pub fn identity(&self) -> NeighborhoodIdentity {
+        NeighborhoodIdentity {
+            founder_pubkey: self.neighborhood_founder_pubkey,
+            id: self.neighborhood_id,
+            name: self.neighborhood_name.clone(),
+        }
+    }
+
     /// THE clan-config JSON parse — the only one, owned by Store.
     /// The stored blob ([`Store::clan_config_get`]), the sync wire
     /// value, and neighborhood-founder resolution all read through
@@ -173,7 +192,7 @@ impl ClanConfig {
     /// nowhere: there is no founder-only scrape that can diverge
     /// from the handlers' read. Required fields:
     /// `neighborhood_name`, `neighborhood_founder_pubkey`
-    /// (32-byte hex), `household_id`, `founded_at`, and `signature`
+    /// and `neighborhood_id` (32-byte hex), `founded_at`, and `signature`
     /// (hex).
     pub fn from_json_value(v: &serde_json::Value) -> Option<ClanConfig> {
         Some(ClanConfig {
@@ -182,7 +201,7 @@ impl ClanConfig {
                 .get("neighborhood_founder_pubkey")
                 .and_then(|x| x.as_str())
                 .and_then(hex_text_to_pubkey)?,
-            household_id: v.get("household_id")?.as_str()?.to_string(),
+            neighborhood_id: hex_text_to_pubkey(v.get("neighborhood_id")?.as_str()?)?,
             founded_at: v.get("founded_at")?.as_u64()?,
             signature: v
                 .get("signature")
@@ -206,7 +225,7 @@ impl ClanConfig {
         serde_json::json!({
             "neighborhood_name": self.neighborhood_name,
             "neighborhood_founder_pubkey": hex_encode_pubkey(&self.neighborhood_founder_pubkey),
-            "household_id": self.household_id,
+            "neighborhood_id": crate::hex_encode(&self.neighborhood_id),
             "founded_at": self.founded_at,
             "signature": hex_encode_bytes(&self.signature),
         })
@@ -222,7 +241,7 @@ impl ClanConfig {
     pub fn signature_valid(&self) -> bool {
         crate::identity::verify_clan_founding(
             &self.neighborhood_founder_pubkey,
-            &self.household_id,
+            &self.neighborhood_id,
             &self.neighborhood_name,
             self.founded_at,
             &self.signature,
@@ -348,11 +367,11 @@ impl Store {
             (None, None) => return Ok(JoinProgress::NotJoining),
         };
         let neighborhood = &acceptance.neighborhood_founder_pubkey;
-        if !accepted {
+        let Some(held) = self.neighborhood_identity()?.filter(|_| accepted) else {
             return Ok(JoinProgress::Waiting(MissingApproval::Acceptance));
-        }
+        };
         if row.neighborhood_founder_pubkey != *neighborhood
-            || crate::identity::verify_neighborhood_admit(neighborhood, household_founder, row.admitted_at, &row.admit_signature).is_err()
+            || crate::identity::verify_neighborhood_admit(neighborhood, &held.id, household_founder, row.admitted_at, &row.admit_signature).is_err()
         {
             return Ok(JoinProgress::Waiting(MissingApproval::Admission));
         }
@@ -361,6 +380,14 @@ impl Store {
             params![acceptance.accepted_at as i64, &acceptance.accept_signature[..], &acceptance.box_node_pubkey[..], &household_founder[..]],
         )?;
         Ok(JoinProgress::Completed)
+    }
+
+    /// Test fixture: this dataset is `founder`'s neighborhood `name`,
+    /// whose founding record is on its way.
+    #[cfg(test)]
+    pub(crate) fn seed_neighborhood(&self, founder: &[u8; PUBKEY_SIZE], name: &str) {
+        let joined = NeighborhoodIdentity { founder_pubkey: *founder, id: nid(name), name: name.to_string() };
+        self.neighborhood_join_set(&joined, 1).unwrap();
     }
 
     /// Test fixture: an active household, as roster sync would merge
@@ -927,13 +954,16 @@ impl Store {
     /// `None` when nothing has claimed the dataset.
     pub fn neighborhood_identity(&self) -> Result<Option<NeighborhoodIdentity>> {
         if let Some(clan) = self.clan_config_get() {
-            return Ok(Some(NeighborhoodIdentity {
-                founder_pubkey: clan.neighborhood_founder_pubkey,
-                name: clan.neighborhood_name,
-                household_id: clan.household_id,
-            }));
+            return Ok(Some(clan.identity()));
         }
         self.neighborhood_join_get()
+    }
+
+    /// Whether this dataset may become some neighborhood's. One made
+    /// before neighborhoods had ids is nobody's now, but its families are
+    /// still in it.
+    pub fn neighborhood_unclaimed(&self) -> Result<bool> {
+        Ok(self.neighborhood_identity()?.is_none() && self.neighborhood_members_list()?.is_empty())
     }
 
     /// Undo a partial founding in this neighborhood dataset:

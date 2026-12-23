@@ -84,7 +84,7 @@ def main():
     ok = s == 200 and v.get("member", {}).get("status") == "active"
     F.report("create: clan founded on A", ok, f"-> {s} {v}")
 
-    inv, _wk = F.make_invite("hp-one", h.now() + 24 * 3600)
+    inv, _wk = F.make_invite("hp-one", h.now() + 24 * 3600, F.HOOD_ID)
     s, v = F.admit_b(h.now())
     F.report("invite: hood admission pending for B", s == 200 and v.get("status") == "pending", f"-> {s} {v}")
     s, v = h.req(FA, "POST", A, "/neighborhood/invite", inv)

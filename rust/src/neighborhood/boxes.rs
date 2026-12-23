@@ -88,10 +88,12 @@ impl Store {
     /// Whether a household's founder signed this acceptance for the
     /// neighborhood held here.
     pub(crate) fn neighborhood_accept_valid(&self, a: &NeighborhoodAcceptance) -> Result<bool> {
-        let name = self.neighborhood_identity()?.map(|held| held.name).unwrap_or_default();
+        let Some(held) = self.neighborhood_identity()? else {
+            return Ok(false);
+        };
         Ok(crate::identity::verify_neighborhood_accept(
             &a.neighborhood_founder_pubkey,
-            &name,
+            &held.id,
             &a.household_founder_pubkey,
             &a.box_node_pubkey,
             a.accepted_at,
@@ -205,6 +207,7 @@ pub(crate) fn membership_proven(m: &NeighborhoodMember, held: &NeighborhoodIdent
     m.neighborhood_founder_pubkey == held.founder_pubkey
         && crate::identity::verify_neighborhood_admit(
             &held.founder_pubkey,
+            &held.id,
             &m.household_founder_pubkey,
             m.admitted_at,
             &m.admit_signature,
@@ -212,7 +215,7 @@ pub(crate) fn membership_proven(m: &NeighborhoodMember, held: &NeighborhoodIdent
         .is_ok()
         && crate::identity::verify_neighborhood_accept(
             &held.founder_pubkey,
-            &held.name,
+            &held.id,
             &m.household_founder_pubkey,
             &node,
             accepted_at,
@@ -410,7 +413,7 @@ fn answer_body(
 ) -> serde_json::Value {
     json!({
         "neighborhood_founder_pubkey": hex_encode(&neighborhood.founder_pubkey),
-        "neighborhood_name": neighborhood.name,
+        "neighborhood_id": hex_encode(&neighborhood.id),
         "household_founder_pubkey": hex_encode(household_founder),
         "nonce": nonce,
         "name": name,

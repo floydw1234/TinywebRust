@@ -20,6 +20,7 @@ static STEPS: &[Step] = &[
     family_neighborhoods,
     neighborhood_boxes,
     notice_neighborhood_column,
+    invite_neighborhood_id,
 ];
 
 /// Step 2: the push module's notification tables (Wave 6):
@@ -54,7 +55,7 @@ fn neighborhood_acceptances(conn: &Connection) -> Result<()> {
 /// Step 5: a family's references to the neighborhoods it is in.
 fn family_neighborhoods(conn: &Connection) -> Result<()> {
     conn.execute_batch(
-        "CREATE TABLE IF NOT EXISTS family_neighborhoods ( neighborhood_founder_pubkey BLOB NOT NULL, neighborhood_name TEXT NOT NULL, household_id TEXT NOT NULL, joined_at INTEGER NOT NULL, PRIMARY KEY (neighborhood_founder_pubkey, neighborhood_name, household_id));",
+        "CREATE TABLE IF NOT EXISTS family_neighborhoods ( neighborhood_founder_pubkey BLOB NOT NULL, neighborhood_id BLOB NOT NULL, neighborhood_name TEXT NOT NULL, joined_at INTEGER NOT NULL, PRIMARY KEY (neighborhood_founder_pubkey, neighborhood_id));",
     )?;
     Ok(())
 }
@@ -76,6 +77,15 @@ fn neighborhood_boxes(conn: &Connection) -> Result<()> {
 /// Step 7: which neighborhood a notice came from, by name. Empty for home.
 fn notice_neighborhood_column(conn: &Connection) -> Result<()> {
     add_column(conn, "notification_digest_queue", "neighborhood", "TEXT NOT NULL DEFAULT ''")
+}
+
+/// Step 8: a neighborhood has an id, and an invite names it by that. One
+/// that does not can no longer be answered.
+fn invite_neighborhood_id(conn: &Connection) -> Result<()> {
+    add_column(conn, "frontdoor_invites", "neighborhood_id", "BLOB NOT NULL DEFAULT X''")?;
+    drop_column(conn, "frontdoor_invites", "neighborhood_household_id")?;
+    conn.execute("DELETE FROM frontdoor_invites WHERE length(neighborhood_id) != 32", [])?;
+    Ok(())
 }
 
 /// Take the steps this database has not taken. Each is all or nothing.

@@ -1,6 +1,7 @@
 //! The schema a database ends up with, whatever it started as.
 
 use super::*;
+use crate::neighborhood::tables::nid;
 use std::fmt::Write as _;
 use sha2::{Digest, Sha256};
 
@@ -239,7 +240,7 @@ fn pending_admission_written_by_the_previous_build_completes_after_reopen() {
     let household = SigningKey::from_bytes(&[0x32; 32]);
     let hf = household.verifying_key().to_bytes();
     let admit = neighborhood
-        .sign(&crate::identity::neighborhood_admit_digest(&nf, &hf, 100))
+        .sign(&crate::identity::neighborhood_admit_digest(&nf, &nid("Maple Clan"), &hf, 100))
         .to_bytes();
     {
         let store = Store::open(&path).unwrap();
@@ -263,12 +264,13 @@ fn pending_admission_written_by_the_previous_build_completes_after_reopen() {
     }
     let store = Store::open(&path).unwrap();
     store.init_schema().unwrap();
+    store.seed_neighborhood(&nf, "Maple Clan");
     assert_eq!(
         store.neighborhood_member_try_complete(&hf).unwrap(),
         JoinProgress::Waiting(MissingApproval::Acceptance)
     );
     let accept = household
-        .sign(&crate::identity::neighborhood_accept_digest(&nf, "", &hf, &[0xB0; 32], 101))
+        .sign(&crate::identity::neighborhood_accept_digest(&nf, &nid("Maple Clan"), &hf, &[0xB0; 32], 101))
         .to_bytes();
     store.neighborhood_member_accept(&NeighborhoodAcceptance::new(&hf, &nf, &[0xB0; 32], 101, &accept)).unwrap();
     assert_eq!(store.neighborhood_member_try_complete(&hf).unwrap(), JoinProgress::Completed);
@@ -280,38 +282,36 @@ fn pending_admission_written_by_the_previous_build_completes_after_reopen() {
 /// saved an incoming invite with no name, because the family had none, or
 /// with a name the family has since changed. Both read as this family's
 /// now, so both can be accepted.
+/// The previous build's invites do not say which neighborhood they are
+/// for, so nobody can answer them any more.
 #[test]
-fn invites_stranded_by_the_previous_build_name_the_family_after_reopen() {
+fn invites_without_a_neighborhood_id_are_dropped_after_reopen() {
     let path = std::env::temp_dir().join(format!(
-        "tinyweb_hood_invite_v3_{}_{}.db",
+        "tinyweb_hood_invite_v7_{}_{}.db",
         std::process::id(),
         now_epoch()
     ));
     let _ = std::fs::remove_file(&path);
-    let founder = [0x32u8; PUBKEY_SIZE];
     {
         let store = Store::open(&path).unwrap();
         store.init_schema().unwrap();
-        for (id, name) in [("a1", ""), ("a2", "The Old Name")] {
-            store
-                .conn
-                .execute(
-                    "INSERT INTO frontdoor_invites (invite_id, direction, neighborhood_name, neighborhood_dataset, neighborhood_founder_pubkey, neighborhood_household_id, founding_box_url, invited_household_founder_pubkey, invited_household_name, transport, status, verifier_hash, expires_at) VALUES (?, 'incoming', 'Maple', 'hood', ?, 'h', 'https://founding', ?, ?, 'direct', 'delivered', ?, 4000000000)",
-                    rusqlite::params![id, &[0x31u8; 32][..], &founder[..], name, &[0u8; 32][..]],
-                )
-                .unwrap();
-        }
-        store.conn.execute_batch("DROP TABLE neighborhood_acceptances;").unwrap();
-        store.conn.pragma_update(None, "user_version", 3).unwrap();
+        store
+            .conn
+            .execute_batch(
+                "ALTER TABLE frontdoor_invites DROP COLUMN neighborhood_id;
+                 ALTER TABLE frontdoor_invites ADD COLUMN neighborhood_household_id TEXT NOT NULL DEFAULT '';
+                 INSERT INTO frontdoor_invites (invite_id, neighborhood_name, neighborhood_founder_pubkey, neighborhood_household_id, verifier_hash, expires_at) VALUES ('a1', 'Maple', zeroblob(32), 'h', zeroblob(32), 4000000000);",
+            )
+            .unwrap();
+        store.conn.pragma_update(None, "user_version", 7).unwrap();
     }
     let store = Store::open(&path).unwrap();
     store.init_schema().unwrap();
-    store.household_set_name("The New Name", &founder, 1).unwrap();
-    for id in ["a1", "a2"] {
-        let invite = store.founding_invite_get(id).unwrap().unwrap();
-        assert_eq!(invite.invited_household_name, "The New Name");
-        assert!(invite.is_unresolved() && !invite.is_expired(now_epoch()));
-    }
+    let kept: i64 = store
+        .conn
+        .query_row("SELECT COUNT(*) FROM frontdoor_invites", [], |row| row.get(0))
+        .unwrap();
+    assert_eq!(kept, 0);
     drop(store);
     let _ = std::fs::remove_file(&path);
 }

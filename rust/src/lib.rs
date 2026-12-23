@@ -648,35 +648,16 @@ pub fn neighborhood_manifest_path() -> PathBuf {
     PathBuf::from("state/neighborhood_datasets.json")
 }
 
-/// Derive an additional neighborhood's dataset name from its
-/// stable identity: SHA-256 over (founder pubkey || name ||
-/// founded_at LE), first 12 hex chars, as `hood-<id>`. Never from
-/// the human-typed name alone.
+/// The dataset name for a neighborhood, from who founded it and its id.
+/// Every box answers to it; the first one a box holds is served as
+/// `hood` as well.
 pub fn derive_neighborhood_dataset_name(
     founder_pubkey: &[u8; 32],
-    neighborhood_name: &str,
-    founded_at: u64,
+    neighborhood_id: &[u8; identity::NEIGHBORHOOD_ID_SIZE],
 ) -> String {
     let mut hasher = Sha256::new();
     hasher.update(founder_pubkey);
-    hasher.update(neighborhood_name.as_bytes());
-    hasher.update(founded_at.to_le_bytes());
-    let digest: [u8; 32] = hasher.finalize().into();
-    format!("hood-{}", hex_encode(&digest[..6]))
-}
-
-/// Derive a local dataset name for a joined (replicated)
-/// neighborhood when the remote name is taken: same derivation
-/// over the remote founder key, name, and household id.
-pub fn derive_joined_neighborhood_dataset_name(
-    neighborhood_founder_pubkey: &[u8; 32],
-    neighborhood_name: &str,
-    neighborhood_household_id: &str,
-) -> String {
-    let mut hasher = Sha256::new();
-    hasher.update(neighborhood_founder_pubkey);
-    hasher.update(neighborhood_name.as_bytes());
-    hasher.update(neighborhood_household_id.as_bytes());
+    hasher.update(neighborhood_id);
     let digest: [u8; 32] = hasher.finalize().into();
     format!("hood-{}", hex_encode(&digest[..6]))
 }
@@ -2598,9 +2579,9 @@ mod tests {
     #[test]
     fn neighborhood_dataset_name_derives_from_stable_identity_not_name_alone() {
         let founder = [7u8; 32];
-        let a = derive_neighborhood_dataset_name(&founder, "Birch Clan", 100);
-        let b = derive_neighborhood_dataset_name(&founder, "Birch Clan", 101);
-        let c = derive_neighborhood_dataset_name(&[8u8; 32], "Birch Clan", 100);
+        let a = derive_neighborhood_dataset_name(&founder, &[1; 32]);
+        let b = derive_neighborhood_dataset_name(&founder, &[2; 32]);
+        let c = derive_neighborhood_dataset_name(&[8u8; 32], &[1; 32]);
         assert!(a.starts_with("hood-") && a.len() == 17, "name: {a}");
         assert!(dataset_name_valid(&a));
         assert_ne!(a, b, "founded_at is part of the founding identity");

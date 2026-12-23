@@ -41,47 +41,53 @@ def until(what, seconds):
         time.sleep(0.5)
     return False
 
+# Every neighborhood has its own id; a phone picks it at random.
+HOODS = {name: os.urandom(32) for name in ("Maple", "Birch", "Cedar", "Oak", "Rowan")}
+
+def sign(who, domain, *parts):
+    return who.member.sign(f.sha(domain + b"\0" + b"".join(parts))).signature.hex()
+
+def node_key(base):
+    return bytes.fromhex(h.jhttp("GET", base, "/node/info")[1]["node_pubkey"])
+
 def found(base, who, name):
-    at = h.now()
-    hid = who.member_pk.hex()
-    sign = lambda d: who.member.sign(f.sha(d)).signature.hex()
-    pair = who.member_pk + who.member_pk + f.le64(at)
+    at, me, hood = h.now(), who.member_pk, HOODS[name]
     s, v = h.req(who, "POST", base, "/neighborhoods/create", {
-        "neighborhood_name": name, "household_id": hid, "founding_household_name": "Home", "founded_at": at,
-        "signature": sign(b"TWCLANFOUND\0" + who.member_pk + f.sha(hid.encode()) + f.sha(name.encode()) + f.le64(at)),
-        "admit_signature": sign(b"TWNBHADMIT\0" + pair), "accept_signature": sign(b"TWNBHACCEPT\0" + pair),
-        "family_roster": f.roster_body(who, [who.member_pk], at)})
+        "neighborhood_name": name, "neighborhood_id": hood.hex(), "founded_at": at,
+        "signature": sign(who, b"TWCLANFOUND", me, hood, f.sha(name.encode()), f.le64(at)),
+        "admit_signature": sign(who, b"TWNBHADMIT", me, hood, me, f.le64(at)),
+        "accept_signature": sign(who, b"TWNBHACCEPT", me, hood, me, node_key(base), f.le64(at))})
     check(f"{name} founded", s == 200, f"{s} {v}")
     return v.get("neighborhood_dataset")
 
-def admit_b(dataset):
-    sig = h.neighborhood_sig(b"TWNBHADMIT\0", FA, FA.member_pk, FB.member_pk, h.now())
+def admit_b(name, dataset):
+    at = h.now()
+    sig = sign(FA, b"TWNBHADMIT", FA.member_pk, HOODS[name], FB.member_pk, f.le64(at))
     s, v = h.jhttp("POST", A, f"/d/{dataset}/neighborhood/admit", {
         "neighborhood_founder_pubkey": FA.member_pk.hex(), "household_founder_pubkey": FB.member_pk.hex(),
-        "household_name": "Household B", "admitted_at": h.now(), "admit_signature": sig})
+        "admitted_at": at, "admit_signature": sig})
     return s, v
 
 def invite_b(name, dataset, label, admitted=True):
-    s, v = admit_b(dataset) if admitted else (200, None)
-    invite, _ = f.make_invite(label, h.now() + 3600)
+    s, v = admit_b(name, dataset) if admitted else (200, None)
+    invite, _ = f.make_invite(label, h.now() + 3600, HOODS[name])
     invite.update(neighborhood_name=name, neighborhood_dataset=dataset, founding_box_url=A, target_box_url=B)
     s2, v2 = h.req(FA, "POST", A, "/neighborhood/invite", invite)
     check(f"{name}: invite delivered to B", s == 200 and v2.get("delivered") is True, f"{s} {v} {s2} {v2}")
     return invite["invite_id"]
 
-def accept(invite_id):
+def accept(name, invite_id):
     at = h.now()
-    sig = h.neighborhood_sig(b"TWNBHACCEPT\0", FB, FA.member_pk, FB.member_pk, at)
+    sig = sign(FB, b"TWNBHACCEPT", FA.member_pk, HOODS[name], FB.member_pk, node_key(B), f.le64(at))
     return h.req(FB, "POST", B, "/frontdoor/inbox/accept", {
-        "invite_id": invite_id, "accepted_at": at, "accept_signature": sig,
-        "family_roster": f.roster_body(FB, [FB.member_pk], at)})
+        "invite_id": invite_id, "accepted_at": at, "accept_signature": sig})
 
 def join(name, dataset, label):
     invite = invite_b(name, dataset, label)
-    s, v = accept(invite)
+    s, v = accept(name, invite)
     check(f"{name}: accepted, and already synced when the accept returns", s == 200 and v.get("synced") is True, f"{s} {v}")
     local = v.get("neighborhood_dataset")
-    s, v = accept(invite)
+    s, v = accept(name, invite)
     check(f"{name}: accepting again, as after a lost reply, gives the same answer",
           s == 200 and v.get("neighborhood_dataset") == local and v.get("synced") is True, f"{s} {v}")
     s, v = h.req(FB, "GET", B, f"/d/{local}/neighborhood/clan")
@@ -97,13 +103,13 @@ def accept_first():
     """B answers before A's founder has approved B; nobody asks B again."""
     dataset = found(A, FA, "Oak")
     invite = invite_b("Oak", dataset, "join-oak", admitted=False)
-    s, v = accept(invite)
+    s, v = accept("Oak", invite)
     check("Oak: accepting first waits for the founder", s == 200 and v.get("status") == "awaiting_founder", f"{s} {v}")
     check("Oak: no half-filled member row, which the iPhone app cannot read", v.get("member") is None, f"{v}")
     local = v.get("neighborhood_dataset")
     check("Oak: A's sent invite says so", sent_status(invite) == "awaiting_founder")
     check("Oak: B may not sync it yet", node_status(f"/d/{dataset}") == 401)
-    s, v = admit_b(dataset)
+    s, v = admit_b("Oak", dataset)
     check("Oak: the founder's approval completes it", s == 200 and v.get("status") == "active", f"{s} {v}")
     check("Oak: A's sent invite is accepted", sent_status(invite) == "accepted")
     count = lambda: h.req(FB, "GET", B, f"/d/{local}/neighborhood/clan")[1].get("count")
@@ -116,7 +122,7 @@ def take_back():
     """B accepts, then changes its mind before A's founder approves it."""
     dataset = found(A, FA, "Rowan")
     invite = invite_b("Rowan", dataset, "join-rowan", admitted=False)
-    s, v = accept(invite)
+    s, v = accept("Rowan", invite)
     local = v.get("neighborhood_dataset")
     check("Rowan: accepting first waits for the founder", s == 200 and v.get("status") == "awaiting_founder", f"{s} {v}")
     at = h.now()
@@ -125,7 +131,7 @@ def take_back():
         "invite_id": invite, "declined_at": at, "signature": FB.member.sign(f.sha(digest)).signature.hex()})
     check("Rowan: taking it back names the neighborhood B gave up", s == 200 and local and v.get("neighborhood_dataset") == local, f"{s} {v}")
     check("Rowan: A's sent invite is declined", sent_status(invite) == "declined")
-    s, v = admit_b(dataset)
+    s, v = admit_b("Rowan", dataset)
     check("Rowan: approving B afterwards does not make it a member", s == 200 and v.get("status") == "pending", f"{s} {v}")
 
 def node_status(dataset):
@@ -171,7 +177,12 @@ def run():
           not {"from A", "from B"} & set(titles(B, b_cedar, FB) + titles(B, birch, FB) + titles(A, cedar, FA)))
 
     at = h.now()
-    sig = FA.member.sign(f.sha(b"TWNBHREMOVE\0" + FA.member_pk + FB.member_pk + f.le64(at))).signature.hex()
+    sig = sign(FA, b"TWNBHREMOVE", FA.member_pk, HOODS["Cedar"], FB.member_pk, f.le64(at))
+    s, _ = h.jhttp("POST", A, f"/d/{maple}/neighborhood/remove", {
+        "neighborhood_founder_pubkey": FA.member_pk.hex(), "household_founder_pubkey": FB.member_pk.hex(),
+        "removed_at": at, "signature": sig})
+    check("a removal signed for Cedar does nothing in Maple", s == 401 and node_status(f"/d/{maple}") == 200, f"{s}")
+    sig = sign(FA, b"TWNBHREMOVE", FA.member_pk, HOODS["Maple"], FB.member_pk, f.le64(at))
     s, v = h.jhttp("POST", A, f"/d/{maple}/neighborhood/remove", {
         "neighborhood_founder_pubkey": FA.member_pk.hex(), "household_founder_pubkey": FB.member_pk.hex(),
         "removed_at": at, "signature": sig})

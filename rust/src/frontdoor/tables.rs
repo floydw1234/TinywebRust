@@ -18,7 +18,7 @@ pub struct FoundingInvite {
     /// Hood dataset name on both boxes (e.g. `hood`).
     pub neighborhood_dataset: String,
     pub neighborhood_founder_pubkey: [u8; PUBKEY_SIZE],
-    pub neighborhood_household_id: String,
+    pub neighborhood_id: [u8; crate::identity::NEIGHBORHOOD_ID_SIZE],
     pub founding_box_url: String,
     pub founding_tls_cert_sha256: Option<String>,
     /// Invited household founder, when known (the invited box reads
@@ -67,8 +67,8 @@ impl Store {
     /// reader sees it ([`Self::founding_invite_to_us`]).
     pub fn founding_invite_create(&self, invite: &mut FoundingInvite) -> Result<()> {
         self.conn.execute(
-            "INSERT INTO frontdoor_invites (invite_id, direction, neighborhood_name, neighborhood_dataset, neighborhood_founder_pubkey, neighborhood_household_id, founding_box_url, founding_tls_cert_sha256, invited_household_founder_pubkey, invited_household_name, member_families_json, target_box_url, transport, status, verifier_hash, sealed_payload, failed_attempts, signature, created_at, expires_at, resolved_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-            params![invite.invite_id, invite.direction, invite.neighborhood_name, invite.neighborhood_dataset, &invite.neighborhood_founder_pubkey[..], invite.neighborhood_household_id, invite.founding_box_url, invite.founding_tls_cert_sha256, invite.invited_household_founder_pubkey.map(|k| k.to_vec()), invite.invited_household_name, invite.member_families_json, invite.target_box_url, invite.transport, invite.status, &invite.verifier_hash[..], invite.sealed_payload, invite.failed_attempts as i64, &invite.signature[..], invite.created_at as i64, invite.expires_at as i64, invite.resolved_at.map(|v| v as i64)],
+            "INSERT INTO frontdoor_invites (invite_id, direction, neighborhood_name, neighborhood_dataset, neighborhood_founder_pubkey, neighborhood_id, founding_box_url, founding_tls_cert_sha256, invited_household_founder_pubkey, invited_household_name, member_families_json, target_box_url, transport, status, verifier_hash, sealed_payload, failed_attempts, signature, created_at, expires_at, resolved_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            params![invite.invite_id, invite.direction, invite.neighborhood_name, invite.neighborhood_dataset, &invite.neighborhood_founder_pubkey[..], &invite.neighborhood_id[..], invite.founding_box_url, invite.founding_tls_cert_sha256, invite.invited_household_founder_pubkey.map(|k| k.to_vec()), invite.invited_household_name, invite.member_families_json, invite.target_box_url, invite.transport, invite.status, &invite.verifier_hash[..], invite.sealed_payload, invite.failed_attempts as i64, &invite.signature[..], invite.created_at as i64, invite.expires_at as i64, invite.resolved_at.map(|v| v as i64)],
         )?;
         self.founding_invite_to_us(invite)
     }
@@ -250,7 +250,7 @@ fn founding_invite_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Foundin
         neighborhood_name: row.get("neighborhood_name")?,
         neighborhood_dataset: row.get("neighborhood_dataset")?,
         neighborhood_founder_pubkey: blob_to_array(&founder_blob),
-        neighborhood_household_id: row.get("neighborhood_household_id")?,
+        neighborhood_id: blob_to_array(&row.get::<_, Vec<u8>>("neighborhood_id")?),
         founding_box_url: row.get("founding_box_url")?,
         founding_tls_cert_sha256: row.get("founding_tls_cert_sha256")?,
         invited_household_founder_pubkey: invited_blob

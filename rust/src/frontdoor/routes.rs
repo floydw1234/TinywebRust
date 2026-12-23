@@ -24,7 +24,7 @@ fn founding_invite_json(invite: &crate::frontdoor::tables::FoundingInvite) -> se
         "neighborhood_name": invite.neighborhood_name,
         "neighborhood_dataset": invite.neighborhood_dataset,
         "neighborhood_founder_pubkey": hex_encode(&invite.neighborhood_founder_pubkey),
-        "neighborhood_household_id": invite.neighborhood_household_id,
+        "neighborhood_id": hex_encode(&invite.neighborhood_id),
         "founding_box_url": invite.founding_box_url,
         "founding_tls_cert_sha256": invite.founding_tls_cert_sha256,
         "invited_household_founder_pubkey": invite.invited_household_founder_pubkey.map(|k| hex_encode(&k)),
@@ -46,7 +46,7 @@ fn founding_invite_json(invite: &crate::frontdoor::tables::FoundingInvite) -> se
 /// Verify a founding invite's issuer signature, reusing the
 /// remote-intro digest (`sponsor` = neighborhood founder,
 /// role byte `user`, kind byte `resident`, `household_id` =
-/// founding household id).
+/// the neighborhood's id, hex).
 fn verify_founding_invite(invite: &crate::frontdoor::tables::FoundingInvite) -> bool {
     let Some(invite_bytes) = hex_decode(&invite.invite_id)
         .and_then(|b| <[u8; 16]>::try_from(b.as_slice()).ok())
@@ -59,7 +59,7 @@ fn verify_founding_invite(invite: &crate::frontdoor::tables::FoundingInvite) -> 
         enroll_role_byte(crate::family::tables::HouseholdMemberRole::User),
         &invite.neighborhood_founder_pubkey,
         enroll_kind_byte(crate::family::tables::MembershipKind::Resident),
-        &invite.neighborhood_household_id,
+        &hex_encode(&invite.neighborhood_id),
         invite.expires_at,
         &invite.verifier_hash,
         &invite.signature,
@@ -107,11 +107,7 @@ fn parse_founding_payload(
             .map(|s| s.trim().to_string())
             .filter(|s| !s.is_empty())?,
         neighborhood_founder_pubkey: neighborhood_founder,
-        neighborhood_household_id: body
-            .get("neighborhood_household_id")
-            .and_then(|v| v.as_str())
-            .map(|s| s.trim().to_string())
-            .filter(|s| !s.is_empty())?,
+        neighborhood_id: json_hex_32(body, "neighborhood_id")?,
         founding_box_url: body
             .get("founding_box_url")
             .and_then(|v| v.as_str())
@@ -303,7 +299,7 @@ fn require_family_representative(
 /// sealed, word-key verifier, founder signature over
 /// `identity::remote_invite_digest`). Body: `invite_id`,
 /// `neighborhood_name`, `neighborhood_dataset`,
-/// `neighborhood_household_id`, `founding_box_url`,
+/// `neighborhood_id`, `founding_box_url`,
 /// `target_box_url` (optional), `invited_household_founder_pubkey`
 /// (optional; when omitted, learned from the invited box's
 /// delivery response, never guessed from its dataset listing),
@@ -344,23 +340,23 @@ pub(crate) fn handle_neighborhood_invite(
         founding_reject("invite payload malformed");
         return Response::json_error(400, "Missing or invalid invite fields");
     };
-    let founder = match on_box.map(|b| b.neighborhood_founder(&invite.neighborhood_dataset)) {
-        Some(Ok(founder)) => founder,
+    let held = match on_box.map(|b| b.neighborhood_at(&invite.neighborhood_dataset)) {
+        Some(Ok(held)) => held,
         None => None,
         Some(Err(e)) => {
-            founding_reject(&format!("invite: store error reading the neighborhood's founder: {e}"));
+            founding_reject(&format!("invite: store error reading the neighborhood: {e}"));
             return Response::json_error(500, "Store error");
         }
     };
+    let founder = held.as_ref().map(|held| held.founder_pubkey);
     let verdict = crate::policy::neighborhood::invite_family(&requester, founder.as_ref());
     if let Err(r) = enforce("neighborhood invite", &requester, verdict) {
         return r;
     }
     invite.neighborhood_founder_pubkey = requester;
-    // A neighborhood is identified by its founder's household.
-    if invite.neighborhood_household_id != hex_encode(&requester) {
-        founding_reject("invite names another neighborhood's household id");
-        return Response::json_error(400, "neighborhood_household_id is not this neighborhood's");
+    if held.is_none_or(|held| held.id != invite.neighborhood_id) {
+        founding_reject("invite names another neighborhood");
+        return Response::json_error(400, "neighborhood_id is not this neighborhood's");
     }
     let now = now_epoch();
     if invite.expires_at <= now || invite.expires_at > now + REMOTE_INVITE_TTL_SECONDS + 60 {
@@ -736,8 +732,8 @@ pub(crate) fn handle_frontdoor_redeem(
 fn invited_to(invite: &crate::frontdoor::tables::FoundingInvite) -> NeighborhoodIdentity {
     NeighborhoodIdentity {
         founder_pubkey: invite.neighborhood_founder_pubkey,
+        id: invite.neighborhood_id,
         name: invite.neighborhood_name.clone(),
-        household_id: invite.neighborhood_household_id.clone(),
     }
 }
 
@@ -915,7 +911,7 @@ pub(crate) fn handle_frontdoor_accept(
     };
     if crate::identity::verify_neighborhood_accept(
         &invite.neighborhood_founder_pubkey,
-        &invite.neighborhood_name,
+        &invite.neighborhood_id,
         &requester,
         &node.0,
         accepted_at,

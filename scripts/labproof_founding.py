@@ -62,6 +62,8 @@ FB = h.Ident("founding-household-b")
 GHOST = h.Ident("founding-ghost")
 CLAN = "Maple Clan"
 HOUSEHOLD_ID = FA.member_pk.hex()
+# Which neighborhood: a phone picks 32 random bytes when it founds one.
+HOOD_ID = hashlib.sha256(CLAN.encode()).digest()
 
 def le64(n): return struct.pack("<Q", n)
 def sha(b): return hashlib.sha256(b).digest()
@@ -83,18 +85,18 @@ def roster_body(founder_ident, members, at):
     sig = founder_ident.member.sign(digest).signature.hex()
     return {"member_pubkeys": [p.hex() for p in sorted_pks], "updated_at": at, "signature": sig}
 
-def make_invite(label, expires):
+def make_invite(label, expires, hood_id):
     id_bytes = hashlib.sha256(("founding-invite-" + label).encode()).digest()[:16]
     word_key = sha(b"TWREMOTEWORDS1\0" + id_bytes + b"maple river stone")
     verifier = sha(b"TWREMOTEVERIFIER\0" + word_key)
     sig = FA.member.sign(sha(b"TWREMOTEINVITE2\0" + id_bytes + bytes([0]) + FA.member_pk + bytes([0])
-                             + sha(HOUSEHOLD_ID.encode()) + le64(expires) + verifier)).signature.hex()
+                             + sha(hood_id.hex().encode()) + le64(expires) + verifier)).signature.hex()
     return {
         "invite_id": id_bytes.hex(),
         "neighborhood_name": CLAN,
         "neighborhood_dataset": "hood",
         "neighborhood_founder_pubkey": HOUSEHOLD_ID,
-        "neighborhood_household_id": HOUSEHOLD_ID,
+        "neighborhood_id": hood_id.hex(),
         "founding_box_url": A,
         "target_box_url": B,
         "invited_household_founder_pubkey": FB.member_pk.hex(),
@@ -172,7 +174,7 @@ def main():
 
     # Invite #1 by box URL -> direct delivery into B's inbox.
     expires = h.now() + 24 * 3600
-    inv1, _wk = make_invite("one", expires)
+    inv1, _wk = make_invite("one", expires, HOOD_ID)
     s, v = admit_b(h.now())
     report("invite: hood admission pending for B", s == 200 and v.get("status") == "pending", f"-> {s} {v}")
     s, v = h.req(FA, "POST", A, "/neighborhood/invite", inv1)
@@ -205,7 +207,7 @@ def main():
            any(o.get("invite_id") == inv1["invite_id"] and o.get("status") == "declined" for o in out), f"-> {out}")
 
     # Re-invite -> accept -> bulletin replicates.
-    inv2, _wk2 = make_invite("two", h.now() + 24 * 3600)
+    inv2, _wk2 = make_invite("two", h.now() + 24 * 3600, HOOD_ID)
     s, v = admit_b(h.now())
     report("re-invite: hood admission pending again", s == 200 and v.get("status") == "pending", f"-> {s}")
     s, v = h.req(FA, "POST", A, "/neighborhood/invite", inv2)
@@ -270,7 +272,7 @@ def main():
 
     # Rejoin via the existing invite/admit/accept path: approval
     # clears the flag (no auto-rejoin on replication alone).
-    inv3, _wk3 = make_invite("three", h.now() + 24 * 3600)
+    inv3, _wk3 = make_invite("three", h.now() + 24 * 3600, HOOD_ID)
     s, v = admit_b(h.now())
     report("rejoin: hood admission pending (third invite)", s == 200 and v.get("status") == "pending", f"-> {s}")
     s, v = h.req(FA, "POST", A, "/neighborhood/invite", inv3)

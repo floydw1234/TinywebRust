@@ -277,11 +277,19 @@ pub(crate) fn handle_neighborhood_admit(state: &ApiState, request: &Request) -> 
     ) {
         return r;
     }
-    if let Err(e) = crate::identity::verify_neighborhood_admit(&neighborhood_founder, &household_founder, admitted_at, &admit_signature) {
+    let store = crate::store::lock_store(&state.store);
+    let held = match store.neighborhood_identity() {
+        Ok(Some(held)) => held,
+        Ok(None) => return Response::json_error(409, "Dataset has no founder yet"),
+        Err(e) => {
+            neighborhood_reject(&format!("admit store error: {e}"));
+            return Response::json_error(500, "Internal error");
+        }
+    };
+    if let Err(e) = crate::identity::verify_neighborhood_admit(&neighborhood_founder, &held.id, &household_founder, admitted_at, &admit_signature) {
         neighborhood_reject(&format!("admit signature rejected: {e}"));
         return Response::json_error(401, "Invalid admit signature");
     }
-    let store = crate::store::lock_store(&state.store);
     match store.neighborhood_member_admit(&household_founder, &neighborhood_founder, admitted_at, &admit_signature) {
         Ok(()) => {}
         Err(e) => {
@@ -654,8 +662,8 @@ pub(crate) fn handle_neighborhood_accept(state: &ApiState, request: &Request) ->
 /// founder founds the neighborhood on this (neighborhood)
 /// dataset: writes the signed clan-config and the founding
 /// household's own active member row. Body:
-/// `neighborhood_name`, `household_id` (must equal the
-/// requester's member pubkey hex), `founded_at`, `signature` (over
+/// `neighborhood_name`, `neighborhood_id` (32 random bytes, hex),
+/// `founded_at`, `signature` (over
 /// `identity::clan_founding_digest`), `admit_signature`,
 /// `accept_signature` (the P2 self-admission pair at
 /// `founded_at`). Founding bootstrap: TWREQUEST signature only
@@ -688,15 +696,10 @@ pub(crate) fn handle_neighborhood_found(state: &ApiState, request: &Request) -> 
         founding_reject("found missing neighborhood_name");
         return Response::json_error(400, "Missing or invalid neighborhood_name");
     };
-    let household_id = body
-        .get("household_id")
-        .and_then(|v| v.as_str())
-        .map(|s| s.trim().to_string())
-        .unwrap_or_else(|| hex_encode(&requester));
-    if household_id != hex_encode(&requester) {
-        founding_reject("found household_id is not the founder's household id");
-        return Response::json_error(400, "household_id must be the founding household id");
-    }
+    let Some(neighborhood_id) = json_hex_32(&body, "neighborhood_id") else {
+        founding_reject("found missing neighborhood_id");
+        return Response::json_error(400, "Missing or invalid neighborhood_id");
+    };
     let founded_at = body
         .get("founded_at")
         .and_then(|v| v.as_u64())
@@ -743,7 +746,7 @@ pub(crate) fn handle_neighborhood_found(state: &ApiState, request: &Request) -> 
     let config = crate::neighborhood::tables::ClanConfig {
         neighborhood_name: neighborhood_name.clone(),
         neighborhood_founder_pubkey: requester,
-        household_id: household_id.clone(),
+        neighborhood_id,
         founded_at,
         signature,
     };
@@ -751,7 +754,7 @@ pub(crate) fn handle_neighborhood_found(state: &ApiState, request: &Request) -> 
         founding_reject("founding signature rejected");
         return Response::json_error(401, "Invalid founding signature");
     }
-    if crate::identity::verify_neighborhood_admit(&requester, &requester, founded_at, &admit_signature).is_err() {
+    if crate::identity::verify_neighborhood_admit(&requester, &neighborhood_id, &requester, founded_at, &admit_signature).is_err() {
         founding_reject("found admit signature rejected");
         return Response::json_error(401, "Invalid admit signature");
     }
@@ -759,7 +762,7 @@ pub(crate) fn handle_neighborhood_found(state: &ApiState, request: &Request) -> 
         founding_reject("found: this box has no node key");
         return Response::json_error(500, "Node key unavailable");
     };
-    if crate::identity::verify_neighborhood_accept(&requester, &neighborhood_name, &requester, &own, founded_at, &accept_signature).is_err() {
+    if crate::identity::verify_neighborhood_accept(&requester, &neighborhood_id, &requester, &own, founded_at, &accept_signature).is_err() {
         founding_reject("found accept signature rejected");
         return Response::json_error(401, "Invalid accept signature");
     }
@@ -868,14 +871,19 @@ fn neighborhood_remove_common(
         founding_reject("remove/withdraw neighborhood founder mismatch");
         return Response::json_error(400, "neighborhood_founder_pubkey does not match the member row");
     }
+    let held = match store.neighborhood_identity() {
+        Ok(Some(held)) => held,
+        Ok(None) => return Response::json_error(409, "Dataset has no founder yet"),
+        Err(_) => return Response::json_error(500, "Internal error"),
+    };
     // No already-tombstoned fast path: every call is
     // signature-verified first, then routed through the store
     // gate, whose idempotent arm completes any leftover
     // cleanup on a duplicate remove.
     let verified = if withdrawn {
-        crate::identity::verify_neighborhood_withdraw(&neighborhood_founder, &household_founder, removed_at, signature)
+        crate::identity::verify_neighborhood_withdraw(&neighborhood_founder, &held.id, &household_founder, removed_at, signature)
     } else {
-        crate::identity::verify_neighborhood_remove(&neighborhood_founder, &household_founder, removed_at, signature)
+        crate::identity::verify_neighborhood_remove(&neighborhood_founder, &held.id, &household_founder, removed_at, signature)
     };
     if verified.is_err() {
         founding_reject("remove/withdraw signature rejected");

@@ -105,29 +105,29 @@ impl MembershipKind {
 impl Store {
     pub fn family_neighborhood_add(&self, joined: &NeighborhoodIdentity, now: u64) -> Result<()> {
         self.conn.execute(
-            "INSERT OR IGNORE INTO family_neighborhoods (neighborhood_founder_pubkey, neighborhood_name, household_id, joined_at) VALUES (?, ?, ?, ?)",
-            params![&joined.founder_pubkey[..], joined.name, joined.household_id, now as i64],
+            "INSERT OR IGNORE INTO family_neighborhoods (neighborhood_founder_pubkey, neighborhood_id, neighborhood_name, joined_at) VALUES (?, ?, ?, ?)",
+            params![&joined.founder_pubkey[..], &joined.id[..], joined.name, now as i64],
         )?;
         Ok(())
     }
 
     pub fn family_neighborhood_remove(&self, left: &NeighborhoodIdentity) -> Result<()> {
         self.conn.execute(
-            "DELETE FROM family_neighborhoods WHERE neighborhood_founder_pubkey = ? AND neighborhood_name = ? AND household_id = ?",
-            params![&left.founder_pubkey[..], left.name, left.household_id],
+            "DELETE FROM family_neighborhoods WHERE neighborhood_founder_pubkey = ? AND neighborhood_id = ?",
+            params![&left.founder_pubkey[..], &left.id[..]],
         )?;
         Ok(())
     }
 
     pub fn family_neighborhoods_list(&self) -> Result<Vec<NeighborhoodIdentity>> {
         let mut stmt = self.conn.prepare(
-            "SELECT neighborhood_founder_pubkey, neighborhood_name, household_id FROM family_neighborhoods ORDER BY joined_at, neighborhood_name",
+            "SELECT neighborhood_founder_pubkey, neighborhood_id, neighborhood_name FROM family_neighborhoods ORDER BY joined_at, neighborhood_name",
         )?;
         let rows = stmt.query_map([], |row| {
             Ok(NeighborhoodIdentity {
                 founder_pubkey: blob_to_array(&row.get::<_, Vec<u8>>(0)?),
-                name: row.get(1)?,
-                household_id: row.get(2)?,
+                id: blob_to_array(&row.get::<_, Vec<u8>>(1)?),
+                name: row.get(2)?,
             })
         })?;
         Ok(rows.collect::<std::result::Result<_, _>>()?)

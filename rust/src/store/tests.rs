@@ -1,3 +1,4 @@
+use crate::neighborhood::tables::nid;
 use super::*;
 use sha2::{Digest, Sha256};
 
@@ -145,7 +146,7 @@ fn clan_config_parse_rejects_malformed_founder_hex_without_panicking() {
         serde_json::json!({
             "neighborhood_name": "Maple Clan",
             "neighborhood_founder_pubkey": founder,
-            "household_id": "household-1",
+            "neighborhood_id": "cd".repeat(32),
             "founded_at": 1_700_000_000u64,
             "signature": ""
         })
@@ -156,7 +157,7 @@ fn clan_config_parse_rejects_malformed_founder_hex_without_panicking() {
         Some(ClanConfig {
             neighborhood_name: "Maple Clan".to_string(),
             neighborhood_founder_pubkey: [0xab; PUBKEY_SIZE],
-            household_id: "household-1".to_string(),
+            neighborhood_id: [0xcd; 32],
             founded_at: 1_700_000_000,
             signature: Vec::new(),
         })
@@ -216,7 +217,7 @@ fn clan_config_json_round_trips_through_the_one_serializer_and_parser() {
     let config = ClanConfig {
         neighborhood_name: "Maple Clan".to_string(),
         neighborhood_founder_pubkey: [0xab; PUBKEY_SIZE],
-        household_id: "household-1".to_string(),
+        neighborhood_id: [0xcd; 32],
         founded_at: 1_700_000_000,
         signature: vec![7u8; 64],
     };
@@ -575,7 +576,7 @@ fn hood_withdrawn_flag_gates_and_purge_predicate() {
     hood.clan_config_set(&ClanConfig {
         neighborhood_name: "Maple Clan".to_string(),
         neighborhood_founder_pubkey: nf_pk,
-        household_id: hex_encode_pubkey(&nf_pk),
+        neighborhood_id: nid("Maple Clan"),
         founded_at: 90,
         signature: vec![1u8; 64],
     })
@@ -3492,7 +3493,7 @@ fn neighborhood_rollback_unfounded_clears_clan_and_member() {
         .clan_config_set(&ClanConfig {
             neighborhood_name: "Maple".to_string(),
             neighborhood_founder_pubkey: founder,
-            household_id: hex_encode_pubkey(&founder),
+            neighborhood_id: nid("Maple Clan"),
             founded_at: 100,
             signature: vec![0u8; 64],
         })
@@ -3583,6 +3584,11 @@ impl Join {
             household: ed25519_dalek::SigningKey::from_bytes(&[0x42; 32]),
         }
     }
+    fn store(&self) -> Store {
+        let store = test_store();
+        store.seed_neighborhood(&self.nf(), "Maple Clan");
+        store
+    }
     fn nf(&self) -> [u8; 32] {
         self.neighborhood.verifying_key().to_bytes()
     }
@@ -3591,13 +3597,13 @@ impl Join {
     }
     fn admit(&self, store: &Store, at: u64) {
         use ed25519_dalek::Signer as _;
-        let digest = crate::identity::neighborhood_admit_digest(&self.nf(), &self.hf(), at);
+        let digest = crate::identity::neighborhood_admit_digest(&self.nf(), &nid("Maple Clan"), &self.hf(), at);
         let signature = self.neighborhood.sign(&digest).to_bytes();
         store.neighborhood_member_admit(&self.hf(), &self.nf(), at, &signature).unwrap();
     }
     fn accept(&self, store: &Store, at: u64) {
         use ed25519_dalek::Signer as _;
-        let digest = crate::identity::neighborhood_accept_digest(&self.nf(), "", &self.hf(), &[0xB0; 32], at);
+        let digest = crate::identity::neighborhood_accept_digest(&self.nf(), &nid("Maple Clan"), &self.hf(), &[0xB0; 32], at);
         self.accept_signed(store, at, &self.household.sign(&digest).to_bytes());
     }
     fn accept_signed(&self, store: &Store, at: u64, signature: &[u8]) {
@@ -3616,7 +3622,7 @@ fn a_join_completes_the_same_in_either_order() {
     use crate::neighborhood::tables::{JoinProgress, MissingApproval};
     let join = Join::new();
 
-    let admit_first = test_store();
+    let admit_first = join.store();
     assert_eq!(join.progress(&admit_first), JoinProgress::NotJoining);
     join.admit(&admit_first, 100);
     assert_eq!(join.progress(&admit_first), JoinProgress::Waiting(MissingApproval::Acceptance));
@@ -3625,7 +3631,7 @@ fn a_join_completes_the_same_in_either_order() {
     assert_eq!(admit_first.neighborhood_member_get(&join.hf()).unwrap().unwrap().status, "pending");
     assert_eq!(join.progress(&admit_first), JoinProgress::Completed);
 
-    let accept_first = test_store();
+    let accept_first = join.store();
     join.accept(&accept_first, 101);
     assert_eq!(join.progress(&accept_first), JoinProgress::Waiting(MissingApproval::Admission));
     assert!(accept_first.neighborhood_members_list().unwrap().is_empty(), "on no list before the founder admits them");
@@ -3642,7 +3648,7 @@ fn a_join_completes_the_same_in_either_order() {
 fn a_join_waits_for_approvals_that_verify_and_agree() {
     use crate::neighborhood::tables::{JoinProgress, MissingApproval};
     let join = Join::new();
-    let store = test_store();
+    let store = join.store();
 
     store.neighborhood_member_admit(&join.hf(), &join.nf(), 100, &[7; 64]).unwrap();
     join.accept(&store, 101);
@@ -3664,7 +3670,7 @@ fn a_join_waits_for_approvals_that_verify_and_agree() {
 fn an_ended_membership_needs_a_new_acceptance() {
     use crate::neighborhood::tables::{JoinProgress, MissingApproval};
     let join = Join::new();
-    let store = test_store();
+    let store = join.store();
     join.admit(&store, 100);
     join.accept(&store, 101);
     assert_eq!(join.progress(&store), JoinProgress::Completed);

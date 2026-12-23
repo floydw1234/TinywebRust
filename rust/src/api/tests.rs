@@ -4,6 +4,7 @@ mod game_routes;
 mod watch_routes;
 
 use super::*;
+use crate::neighborhood::tables::nid;
 use crate::proto::{
     BlobAnnouncement, CalendarEvent, ClientRequest, DeviceCertificate, Envelope, MemberLocation,
     Message, MessageList, MessageReaction,
@@ -1521,12 +1522,11 @@ fn test_found_hood_via_primary(
     .to_string()
     .into_bytes();
     assert_eq!(router.handle(&req).status, 200, "primary founder setup");
-    let household_id = hex_encode(&founder.member_pk);
     let sig = founder
         .member
         .sign(&crate::identity::clan_founding_digest(
             &founder.member_pk,
-            &household_id,
+            &nid(clan_name),
             clan_name,
             founded_at,
         ))
@@ -1534,18 +1534,18 @@ fn test_found_hood_via_primary(
     let admit = founder
         .member
         .sign(&crate::identity::neighborhood_admit_digest(
-            &founder.member_pk,
+            &founder.member_pk, &nid(clan_name),
             &founder.member_pk,
             founded_at))
         .to_bytes();
     let accept = founder
         .member
         .sign(&crate::identity::neighborhood_accept_digest(
-            &founder.member_pk, clan_name, &founder.member_pk, &router.primary().node_key().unwrap().0, founded_at))
+            &founder.member_pk, &nid(clan_name), &founder.member_pk, &router.primary().node_key().unwrap().0, founded_at))
         .to_bytes();
     let body = json!({
         "neighborhood_name": clan_name,
-        "household_id": household_id,
+        "neighborhood_id": hex_encode(&nid(clan_name)),
         "founded_at": founded_at,
         "signature": hex_encode(&sig),
         "admit_signature": hex_encode(&admit),
@@ -2134,6 +2134,7 @@ fn guest_scenario() -> GuestScenario {
     let host_member = p5_member(&hood, "HostMember", crate::family::tables::HouseholdMemberRole::User);
     let visitor_founder = group_test_member(&hood, "VisitorFounder");
     let guest = group_test_member(&hood, "GuestKid");
+    hood.store.lock().unwrap().seed_neighborhood(&host_founder.member_pk, "Maple Clan");
     seed_hood_family(&hood, &host_founder.member_pk, &host_founder.member_pk, &[host_founder.member_pk, host_parent.member_pk, host_member.member_pk]);
     seed_hood_family(&hood, &host_founder.member_pk, &visitor_founder.member_pk, &[visitor_founder.member_pk]);
     {
@@ -2503,21 +2504,21 @@ fn neighborhood_family_flags_match_what_the_box_allows() {
                 let (told, body) = match action {
                     "admit" => {
                         let newcomer = [0x77u8; 32];
-                        let sig = signing.sign(&neighborhood_admit_digest(&key, &newcomer, at)).to_bytes();
+                        let sig = signing.sign(&neighborhood_admit_digest(&key, &nid("Maple Clan"), &newcomer, at)).to_bytes();
                         (&listed["capabilities"]["can_approve_families"], json!({
                             "neighborhood_founder_pubkey": hex_encode(&key), "household_founder_pubkey": hex_encode(&newcomer),
                             "admitted_at": at, "admit_signature": hex_encode(&sig),
                         }))
                     }
                     "remove" => {
-                        let sig = signing.sign(&neighborhood_remove_digest(&key, &household, at)).to_bytes();
+                        let sig = signing.sign(&neighborhood_remove_digest(&key, &nid("Maple Clan"), &household, at)).to_bytes();
                         (&row["capabilities"]["can_remove"], json!({
                             "neighborhood_founder_pubkey": hex_encode(&key), "household_founder_pubkey": hex_encode(&household),
                             "removed_at": at, "signature": hex_encode(&sig),
                         }))
                     }
                     _ => {
-                        let sig = signing.sign(&neighborhood_withdraw_digest(&founder, &household, at)).to_bytes();
+                        let sig = signing.sign(&neighborhood_withdraw_digest(&founder, &nid("Maple Clan"), &household, at)).to_bytes();
                         (&row["capabilities"]["can_withdraw"], json!({
                             "neighborhood_founder_pubkey": hex_encode(&founder), "household_founder_pubkey": hex_encode(&household),
                             "removed_at": at, "signature": hex_encode(&sig),
@@ -2954,7 +2955,7 @@ fn only_the_neighborhood_founder_approves_a_new_family() {
     test_found_hood_via_primary(&router, &nf, &recovery_pk, now, "Pair Clan");
     let admit = |approver: &TestIdentity| {
         let at = now_epoch();
-        let sig = approver.member.sign(&crate::identity::neighborhood_admit_digest(&approver.member_pk, &hf.member_pk, at)).to_bytes();
+        let sig = approver.member.sign(&crate::identity::neighborhood_admit_digest(&approver.member_pk, &nid("Pair Clan"), &hf.member_pk, at)).to_bytes();
         let mut r = bare_request("POST", "/neighborhood/admit");
         r.body = json!({
             "neighborhood_founder_pubkey": hex_encode(&approver.member_pk),
@@ -2967,7 +2968,7 @@ fn only_the_neighborhood_founder_approves_a_new_family() {
     let accept = |approver: &TestIdentity| {
         let at = now_epoch();
         let sig = hf.member.sign(&crate::identity::neighborhood_accept_digest(
-            &approver.member_pk, "Pair Clan", &hf.member_pk, &test_box(), at)).to_bytes();
+            &approver.member_pk, &nid("Pair Clan"), &hf.member_pk, &test_box(), at)).to_bytes();
         let mut r = bare_request("POST", "/neighborhood/accept");
         r.body = json!({
             "neighborhood_founder_pubkey": hex_encode(&approver.member_pk),
@@ -3006,8 +3007,10 @@ fn only_the_neighborhoods_founder_sends_its_invites() {
     let keys: Vec<[u8; 32]> = family.iter().map(|(_, m)| m.member_pk).collect();
     let others = group_test_member(&empty_state(), "Neighbor").member_pk;
     let started = empty_state().with_neighborhood(true);
+    started.store.lock().unwrap().seed_neighborhood(&ours, "started");
     seed_hood_family(&started, &ours, &ours, &keys);
     let joined = empty_state().with_neighborhood(true);
+    joined.store.lock().unwrap().seed_neighborhood(&others, "joined");
     seed_hood_family(&joined, &others, &others, &[others]);
     seed_hood_family(&joined, &others, &ours, &keys);
     let router = DatasetRouter::new(home)
@@ -3016,7 +3019,7 @@ fn only_the_neighborhoods_founder_sends_its_invites() {
         .with_dataset("cousins", empty_state());
 
     let mut seed = 0u8;
-    let mut invite = |who: &GroupTestMember, dataset: &str, household: &[u8; 32]| {
+    let mut invite = |who: &GroupTestMember, dataset: &str, neighborhood: &[u8; 32]| {
         seed += 1;
         let id = [seed; 16];
         let expires = now_epoch() + REMOTE_INVITE_TTL_SECONDS;
@@ -3024,13 +3027,13 @@ fn only_the_neighborhoods_founder_sends_its_invites() {
         let sig = who.signing.sign(&crate::identity::remote_invite_digest(
             &id, enroll_role_byte(Role::User), &who.member_pk,
             enroll_kind_byte(crate::family::tables::MembershipKind::Resident),
-            &hex_encode(household), expires, &verifier,
+            &hex_encode(neighborhood), expires, &verifier,
         ));
         let body = json!({
             "invite_id": hex_encode(&id), "neighborhood_name": "Maple",
             "neighborhood_dataset": dataset,
             "neighborhood_founder_pubkey": hex_encode(&who.member_pk),
-            "neighborhood_household_id": hex_encode(household),
+            "neighborhood_id": hex_encode(neighborhood),
             "invited_household_name": "New family", "expires_at": expires,
             "verifier_hash": hex_encode(&verifier), "sealed_payload": "c2VhbGVk",
             "signature": hex_encode(&sig.to_bytes()),
@@ -3047,12 +3050,12 @@ fn only_the_neighborhoods_founder_sends_its_invites() {
     };
 
     for (name, who) in &family {
-        for (dataset, founder) in [("started", ours), ("joined", others)] {
+        for dataset in ["started", "joined"] {
             let read = prefixed(signed_get(who, "/neighborhood/members", ""), &format!("/d/{dataset}"));
             let listed: serde_json::Value =
                 serde_json::from_slice(&router.handle(&read).body).unwrap();
             let told = listed["capabilities"]["can_approve_families"].as_bool().unwrap();
-            let (status, text) = invite(who, dataset, &founder);
+            let (status, text) = invite(who, dataset, &nid(dataset));
             assert_eq!(told, status == 200, "{name} {dataset}: {text}");
             assert_eq!(told, *name == "founder" && dataset == "started", "{name} {dataset}");
             if *name == "founder" && !told {
@@ -3063,12 +3066,12 @@ fn only_the_neighborhoods_founder_sends_its_invites() {
     }
     // No such neighborhood here, or a family's dataset: nobody's to invite to.
     for dataset in ["nowhere", "cousins", "primary"] {
-        let (status, text) = invite(&family[0].1, dataset, &ours);
+        let (status, text) = invite(&family[0].1, dataset, &nid("started"));
         assert_eq!(status, 403, "{dataset}");
         assert!(text.contains("neighborhood_founder_only"), "{text}");
     }
-    // Theirs to invite to, but labelled as someone else's.
-    assert_eq!(invite(&family[0].1, "started", &others).0, 400);
+    // Theirs to invite to, but labelled as another neighborhood.
+    assert_eq!(invite(&family[0].1, "started", &nid("joined")).0, 400);
 }
 
 #[test]
@@ -3082,7 +3085,7 @@ fn neighborhood_join_needs_both_signed_approvals() {
     test_found_hood_via_primary(&router, &nf, &recovery_pk, now, "Join Clan");
 
     let admit_at = now;
-    let admit_sig = nf.member.sign(&crate::identity::neighborhood_admit_digest(&nf.member_pk, &hf.member_pk, admit_at)).to_bytes();
+    let admit_sig = nf.member.sign(&crate::identity::neighborhood_admit_digest(&nf.member_pk, &nid("Join Clan"), &hf.member_pk, admit_at)).to_bytes();
     let mut req = bare_request("POST", "/neighborhood/admit");
     req.body = json!({
         "neighborhood_founder_pubkey": hex_encode(&nf.member_pk),
@@ -3093,7 +3096,7 @@ fn neighborhood_join_needs_both_signed_approvals() {
     // Accept before admit is refused.
     let accept_at = now + 1;
     let accept_sig = hf.member.sign(&crate::identity::neighborhood_accept_digest(
-            &nf.member_pk, "Join Clan", &hf.member_pk, &test_box(), accept_at)).to_bytes();
+            &nf.member_pk, &nid("Join Clan"), &hf.member_pk, &test_box(), accept_at)).to_bytes();
     let mut areq = bare_request("POST", "/neighborhood/accept");
     areq.body = json!({
         "neighborhood_founder_pubkey": hex_encode(&nf.member_pk),
@@ -3179,12 +3182,12 @@ fn founding_flow_found_invite_inbox_decline_burn_remove_withdraw() {
     let household_id = hex_encode(&fa.member_pk);
     let found_at = now;
     let found_body = |name: &str| {
-        let sig = fa.member.sign(&crate::identity::clan_founding_digest(&fa.member_pk, &household_id, name, found_at)).to_bytes();
-        let admit = fa.member.sign(&crate::identity::neighborhood_admit_digest(&fa.member_pk, &fa.member_pk, found_at)).to_bytes();
+        let sig = fa.member.sign(&crate::identity::clan_founding_digest(&fa.member_pk, &nid(name), name, found_at)).to_bytes();
+        let admit = fa.member.sign(&crate::identity::neighborhood_admit_digest(&fa.member_pk, &nid(name), &fa.member_pk, found_at)).to_bytes();
         let accept = fa.member.sign(&crate::identity::neighborhood_accept_digest(
-            &fa.member_pk, name, &fa.member_pk, &test_box(), found_at)).to_bytes();
+            &fa.member_pk, &nid(name), &fa.member_pk, &test_box(), found_at)).to_bytes();
         json!({
-            "neighborhood_name": name, "household_id": household_id,
+            "neighborhood_name": name, "neighborhood_id": hex_encode(&nid(name)),
             "founded_at": found_at,
             "signature": hex_encode(&sig), "admit_signature": hex_encode(&admit),
             "accept_signature": hex_encode(&accept),
@@ -3206,7 +3209,7 @@ fn founding_flow_found_invite_inbox_decline_burn_remove_withdraw() {
     assert_eq!(resp.status, 200, "found: {}", String::from_utf8_lossy(&resp.body));
     let v: serde_json::Value = serde_json::from_slice(&resp.body).unwrap();
     assert_eq!(v["clan_config"]["neighborhood_name"], "Maple Clan");
-    assert_eq!(v["clan_config"]["household_id"], household_id);
+    assert_eq!(v["clan_config"]["neighborhood_id"], hex_encode(&nid("Maple Clan")));
     assert_eq!(v["member"]["status"], "active");
     assert_eq!(v["member"]["household_founder_pubkey"], household_id);
     // Clan view shows exactly the founding household.
@@ -3234,7 +3237,7 @@ fn founding_flow_found_invite_inbox_decline_burn_remove_withdraw() {
             enroll_role_byte(crate::family::tables::HouseholdMemberRole::User),
             &fa.member_pk,
             enroll_kind_byte(crate::family::tables::MembershipKind::Resident),
-            &household_id,
+            &hex_encode(&nid("Maple Clan")),
             expires,
             &verifier,
         )).to_bytes();
@@ -3243,7 +3246,7 @@ fn founding_flow_found_invite_inbox_decline_burn_remove_withdraw() {
             "neighborhood_name": "Maple Clan",
             "neighborhood_dataset": "hood",
             "neighborhood_founder_pubkey": household_id,
-            "neighborhood_household_id": household_id,
+            "neighborhood_id": hex_encode(&nid("Maple Clan")),
             "founding_box_url": "",
             "invited_household_founder_pubkey": hex_encode(&hb.member_pk),
             "invited_household_name": "Household B",
@@ -3256,7 +3259,7 @@ fn founding_flow_found_invite_inbox_decline_burn_remove_withdraw() {
         (invite_id, word_key, payload)
     };
     let admit_hb = |router: &DatasetRouter, at: u64| {
-        let sig = fa.member.sign(&crate::identity::neighborhood_admit_digest(&fa.member_pk, &hb.member_pk, at)).to_bytes();
+        let sig = fa.member.sign(&crate::identity::neighborhood_admit_digest(&fa.member_pk, &nid("Maple Clan"), &hb.member_pk, at)).to_bytes();
         let mut req = bare_request("POST", "/neighborhood/admit");
         req.body = json!({
             "neighborhood_founder_pubkey": household_id,
@@ -3406,7 +3409,7 @@ fn founding_flow_found_invite_inbox_decline_burn_remove_withdraw() {
     assert_eq!(v["transport"], "words");
     let accepted_at = now + 30;
     let accept_sig = hb.member.sign(&crate::identity::neighborhood_accept_digest(
-            &fa.member_pk, "Maple Clan", &hb.member_pk, &test_box(), accepted_at)).to_bytes();
+            &fa.member_pk, &nid("Maple Clan"), &hb.member_pk, &test_box(), accepted_at)).to_bytes();
     let accept_body = json!({
         "invite_id": invite3, "accepted_at": accepted_at,
         "accept_signature": hex_encode(&accept_sig),
@@ -3430,7 +3433,7 @@ fn founding_flow_found_invite_inbox_decline_burn_remove_withdraw() {
 
     // -- Withdraw (own founder), rejoin, remove (clan founder).
     let withdraw_at = now + 40;
-    let withdraw_sig = hb.member.sign(&crate::identity::neighborhood_withdraw_digest(&fa.member_pk, &hb.member_pk, withdraw_at)).to_bytes();
+    let withdraw_sig = hb.member.sign(&crate::identity::neighborhood_withdraw_digest(&fa.member_pk, &nid("Maple Clan"), &hb.member_pk, withdraw_at)).to_bytes();
     let mut req = bare_request("POST", "/neighborhood/withdraw");
     req.body = json!({
         "neighborhood_founder_pubkey": household_id,
@@ -3447,7 +3450,7 @@ fn founding_flow_found_invite_inbox_decline_burn_remove_withdraw() {
     assert_eq!(resp.status, 200);
     let accept2_at = now + 51;
     let accept2_sig = hb.member.sign(&crate::identity::neighborhood_accept_digest(
-            &fa.member_pk, "Maple Clan", &hb.member_pk, &test_box(), accept2_at)).to_bytes();
+            &fa.member_pk, &nid("Maple Clan"), &hb.member_pk, &test_box(), accept2_at)).to_bytes();
     let mut req = bare_request("POST", "/neighborhood/accept");
     req.body = json!({
         "neighborhood_founder_pubkey": household_id,
@@ -3459,7 +3462,7 @@ fn founding_flow_found_invite_inbox_decline_burn_remove_withdraw() {
     assert_eq!(resp.status, 200, "re-accept: {}", String::from_utf8_lossy(&resp.body));
     // A removal signed by the wrong founder is refused.
     let remove_at = now + 60;
-    let bad_sig = hb.member.sign(&crate::identity::neighborhood_remove_digest(&fa.member_pk, &hb.member_pk, remove_at)).to_bytes();
+    let bad_sig = hb.member.sign(&crate::identity::neighborhood_remove_digest(&fa.member_pk, &nid("Maple Clan"), &hb.member_pk, remove_at)).to_bytes();
     let mut req = bare_request("POST", "/neighborhood/remove");
     req.body = json!({
         "neighborhood_founder_pubkey": household_id,
@@ -3468,7 +3471,7 @@ fn founding_flow_found_invite_inbox_decline_burn_remove_withdraw() {
     }).to_string().into_bytes();
     let resp = router.handle(&prefixed(req.clone(), "/d/hood"));
     assert_eq!(resp.status, 401);
-    let remove_sig = fa.member.sign(&crate::identity::neighborhood_remove_digest(&fa.member_pk, &hb.member_pk, remove_at)).to_bytes();
+    let remove_sig = fa.member.sign(&crate::identity::neighborhood_remove_digest(&fa.member_pk, &nid("Maple Clan"), &hb.member_pk, remove_at)).to_bytes();
     let mut body: serde_json::Value = serde_json::from_slice(&req.body).unwrap();
     body["signature"] = json!(hex_encode(&remove_sig));
     req.body = body.to_string().into_bytes();
@@ -3518,7 +3521,7 @@ fn nameless_phone_invite_resolves_to_own_household_and_accepts() {
             enroll_role_byte(crate::family::tables::HouseholdMemberRole::User),
             &fa.member_pk,
             enroll_kind_byte(crate::family::tables::MembershipKind::Resident),
-            &household_id,
+            &hex_encode(&nid("Maple Clan")),
             expires,
             &verifier,
         )).to_bytes();
@@ -3527,7 +3530,7 @@ fn nameless_phone_invite_resolves_to_own_household_and_accepts() {
             "neighborhood_name": "Maple Clan",
             "neighborhood_dataset": "hood",
             "neighborhood_founder_pubkey": household_id,
-            "neighborhood_household_id": household_id,
+            "neighborhood_id": hex_encode(&nid("Maple Clan")),
             "founding_box_url": "",
             "member_families": [{ "household_founder_pubkey": household_id, "household_name": "Founding Household" }],
             "expires_at": expires,
@@ -3549,7 +3552,7 @@ fn nameless_phone_invite_resolves_to_own_household_and_accepts() {
     };
     let accept = |state: &ApiState, who: &TestIdentity, invite_id: &str, at: u64| {
         let sig = who.member.sign(&crate::identity::neighborhood_accept_digest(
-            &fa.member_pk, "Maple Clan", &who.member_pk, &test_box(), at)).to_bytes();
+            &fa.member_pk, &nid("Maple Clan"), &who.member_pk, &test_box(), at)).to_bytes();
         let body = json!({
             "invite_id": invite_id, "accepted_at": at,
             "accept_signature": hex_encode(&sig),
@@ -3590,7 +3593,7 @@ fn nameless_phone_invite_resolves_to_own_household_and_accepts() {
     // The join then proceeds on the founding hood with that same
     // signature and resolved name.
     let admit_sig = fa.member.sign(&crate::identity::neighborhood_admit_digest(
-        &fa.member_pk, &hb.member_pk, now)).to_bytes();
+        &fa.member_pk, &nid("Maple Clan"), &hb.member_pk, now)).to_bytes();
     let mut req = bare_request("POST", "/neighborhood/admit");
     req.body = json!({
         "neighborhood_founder_pubkey": household_id,
@@ -3600,7 +3603,7 @@ fn nameless_phone_invite_resolves_to_own_household_and_accepts() {
     }).to_string().into_bytes();
     assert_eq!(router.handle(&prefixed(req, "/d/hood")).status, 200);
     let accept_sig = hb.member.sign(&crate::identity::neighborhood_accept_digest(
-            &fa.member_pk, "Maple Clan", &hb.member_pk, &test_box(), now + 30)).to_bytes();
+            &fa.member_pk, &nid("Maple Clan"), &hb.member_pk, &test_box(), now + 30)).to_bytes();
     let mut req = bare_request("POST", "/neighborhood/accept");
     req.body = json!({
         "neighborhood_founder_pubkey": household_id,
@@ -3804,7 +3807,7 @@ fn phone_invite_end_to_end(accept_first: bool) {
         enroll_role_byte(crate::family::tables::HouseholdMemberRole::User),
         &fa.member_pk,
         enroll_kind_byte(crate::family::tables::MembershipKind::Resident),
-        &household_id,
+        &hex_encode(&nid("Maple Clan")),
         expires,
         &verifier,
     )).to_bytes();
@@ -3813,7 +3816,7 @@ fn phone_invite_end_to_end(accept_first: bool) {
         "neighborhood_name": "Maple Clan",
         "neighborhood_dataset": "hood",
         "neighborhood_founder_pubkey": household_id,
-        "neighborhood_household_id": household_id,
+        "neighborhood_id": hex_encode(&nid("Maple Clan")),
         "founding_box_url": base_a,
         "target_box_url": base_b,
         "member_families": [{ "household_founder_pubkey": household_id, "household_name": "Founding Household" }],
@@ -3873,7 +3876,7 @@ fn phone_invite_end_to_end(accept_first: bool) {
     {
         let probe_at = now_epoch();
         let probe_sig = hb.member.sign(&crate::identity::neighborhood_accept_digest(
-            &fa.member_pk, "Maple Clan", &learned_pubkey, &node_a_pk, probe_at)).to_bytes();
+            &fa.member_pk, &nid("Maple Clan"), &learned_pubkey, &node_a_pk, probe_at)).to_bytes();
         let mut req = bare_request("POST", "/neighborhood/accept");
         req.body = json!({
             "neighborhood_founder_pubkey": household_id,
@@ -3892,7 +3895,7 @@ fn phone_invite_end_to_end(accept_first: bool) {
         // outgoing row / invite reply, POST to the hood dataset's admit.
         let admitted_at = now_epoch();
         let admit_sig = fa.member.sign(&crate::identity::neighborhood_admit_digest(
-            &fa.member_pk, &learned_pubkey, admitted_at)).to_bytes();
+            &fa.member_pk, &nid("Maple Clan"), &learned_pubkey, admitted_at)).to_bytes();
         let mut req = bare_request("POST", "/neighborhood/admit");
         req.body = json!({
             "neighborhood_founder_pubkey": household_id,
@@ -3929,7 +3932,7 @@ fn phone_invite_end_to_end(accept_first: bool) {
     crate::keystore::keystore_load_raw_ed25519_keypair(&node_b_secret).unwrap();
     let accepted_at = now_epoch();
     let accept_sig = hb.member.sign(&crate::identity::neighborhood_accept_digest(
-            &fa.member_pk, "Maple Clan", &learned_pubkey, &node_b_pk, accepted_at)).to_bytes();
+            &fa.member_pk, &nid("Maple Clan"), &learned_pubkey, &node_b_pk, accepted_at)).to_bytes();
     let accept_body = json!({
         "invite_id": invite_id, "accepted_at": accepted_at,
         "accept_signature": hex_encode(&accept_sig),
@@ -4046,7 +4049,7 @@ fn frontdoor_delivery_routes_to_sub_dataset_family_inbox() {
             enroll_role_byte(crate::family::tables::HouseholdMemberRole::User),
             &issuer.member_pk,
             enroll_kind_byte(crate::family::tables::MembershipKind::Resident),
-            &household_id,
+            &hex_encode(&nid("Maple Clan")),
             expires,
             &verifier,
         )).to_bytes();
@@ -4055,7 +4058,7 @@ fn frontdoor_delivery_routes_to_sub_dataset_family_inbox() {
             "neighborhood_name": "Maple Clan",
             "neighborhood_dataset": "hood",
             "neighborhood_founder_pubkey": household_id,
-            "neighborhood_household_id": household_id,
+            "neighborhood_id": hex_encode(&nid("Maple Clan")),
             "founding_box_url": "",
             "invited_household_founder_pubkey": hex_encode(&invited.member_pk),
             "invited_household_name": invited_name,
@@ -4109,7 +4112,7 @@ fn frontdoor_delivery_routes_to_sub_dataset_family_inbox() {
     // URL-less founding-box refusal (502), as on a primary box.
     let accepted_at = now + 30;
     let accept_sig = sub_founder.member.sign(&crate::identity::neighborhood_accept_digest(
-            &issuer.member_pk, "Maple Clan", &sub_founder.member_pk, &test_box(), accepted_at)).to_bytes();
+            &issuer.member_pk, &nid("Maple Clan"), &sub_founder.member_pk, &test_box(), accepted_at)).to_bytes();
     let accept_body = json!({
         "invite_id": invite_sub, "accepted_at": accepted_at,
         "accept_signature": hex_encode(&accept_sig),
@@ -4229,13 +4232,13 @@ fn purge_found_and_join(now: u64) -> (DatasetRouter, DatasetRouter, TestIdentity
     let resp = multi_hood_found_hood(&router_a, &fa, "Maple Clan", now);
     assert_eq!(resp.status, 200, "found: {}", String::from_utf8_lossy(&resp.body));
     let admit_at = now + 10;
-    let admit_sig = fa.member.sign(&crate::identity::neighborhood_admit_digest(&fa.member_pk, &hb.member_pk, admit_at)).to_bytes();
+    let admit_sig = fa.member.sign(&crate::identity::neighborhood_admit_digest(&fa.member_pk, &nid("Maple Clan"), &hb.member_pk, admit_at)).to_bytes();
     let mut req = bare_request("POST", "/neighborhood/admit");
     req.body = json!({"neighborhood_founder_pubkey": hex_encode(&fa.member_pk), "household_founder_pubkey": hex_encode(&hb.member_pk), "admitted_at": admit_at, "admit_signature": hex_encode(&admit_sig)}).to_string().into_bytes();
     assert_eq!(router_a.handle(&prefixed(req, "/d/hood")).status, 200);
     let accept_at = now + 11;
     let accept_sig = hb.member.sign(&crate::identity::neighborhood_accept_digest(
-            &fa.member_pk, "Maple Clan", &hb.member_pk, &test_box(), accept_at)).to_bytes();
+            &fa.member_pk, &nid("Maple Clan"), &hb.member_pk, &test_box(), accept_at)).to_bytes();
     let mut req = bare_request("POST", "/neighborhood/accept");
     req.body = json!({"neighborhood_founder_pubkey": hex_encode(&fa.member_pk), "household_founder_pubkey": hex_encode(&hb.member_pk), "household_name": "Household B", "accepted_at": accept_at, "accept_signature": hex_encode(&accept_sig)}).to_string().into_bytes();
     let resp = router_a.handle(&prefixed(req, "/d/hood"));
@@ -4264,7 +4267,7 @@ fn hood_purge_removed_family_box_stops_serving_other_unaffected() {
     assert!(purge_datasets(&router_b).contains(&"hood".to_string()));
     // Founder (box A) removes family B.
     let remove_at = now + 60;
-    let sig = fa.member.sign(&crate::identity::neighborhood_remove_digest(&fa.member_pk, &hb.member_pk, remove_at)).to_bytes();
+    let sig = fa.member.sign(&crate::identity::neighborhood_remove_digest(&fa.member_pk, &nid("Maple Clan"), &hb.member_pk, remove_at)).to_bytes();
     let mut req = bare_request("POST", "/neighborhood/remove");
     req.body = json!({"neighborhood_founder_pubkey": hex_encode(&fa.member_pk), "household_founder_pubkey": hex_encode(&hb.member_pk), "removed_at": remove_at, "signature": hex_encode(&sig)}).to_string().into_bytes();
     let resp = router_a.handle(&prefixed(req, "/d/hood"));
@@ -4289,7 +4292,7 @@ fn hood_remove_duplicate_is_verified_and_gated() {
     let now = now_epoch();
     let (router_a, _router_b, fa, _ma, hb, _mb, _hood_a, _hood_b) = purge_found_and_join(now);
     let remove_at = now + 60;
-    let sig = fa.member.sign(&crate::identity::neighborhood_remove_digest(&fa.member_pk, &hb.member_pk, remove_at)).to_bytes();
+    let sig = fa.member.sign(&crate::identity::neighborhood_remove_digest(&fa.member_pk, &nid("Maple Clan"), &hb.member_pk, remove_at)).to_bytes();
     let remove_body = |signature: &[u8]| {
         json!({"neighborhood_founder_pubkey": hex_encode(&fa.member_pk), "household_founder_pubkey": hex_encode(&hb.member_pk), "removed_at": remove_at, "signature": hex_encode(signature)}).to_string()
     };
@@ -4320,7 +4323,7 @@ fn hood_withdraw_on_own_box_keeps_flagged_copy_then_rejoin_clears_it() {
     // Self-withdraw on its own box: the local copy is KEPT,
     // flagged withdrawn on B's member row — never purged.
     let at = now + 60;
-    let sig = hb.member.sign(&crate::identity::neighborhood_withdraw_digest(&fa.member_pk, &hb.member_pk, at)).to_bytes();
+    let sig = hb.member.sign(&crate::identity::neighborhood_withdraw_digest(&fa.member_pk, &nid("Maple Clan"), &hb.member_pk, at)).to_bytes();
     let mut req = bare_request("POST", "/neighborhood/withdraw");
     req.body = json!({"neighborhood_founder_pubkey": hex_encode(&fa.member_pk), "household_founder_pubkey": hex_encode(&hb.member_pk), "removed_at": at, "signature": hex_encode(&sig)}).to_string().into_bytes();
     let resp = router_b.handle(&prefixed(req, "/d/hood"));
@@ -4373,7 +4376,7 @@ fn hood_withdraw_on_own_box_keeps_flagged_copy_then_rejoin_clears_it() {
     // hood: admission pending, then acceptance active — the
     // approval clears the flag and access is restored.
     let admit_at = now + 70;
-    let admit_sig = fa.member.sign(&crate::identity::neighborhood_admit_digest(&fa.member_pk, &hb.member_pk, admit_at)).to_bytes();
+    let admit_sig = fa.member.sign(&crate::identity::neighborhood_admit_digest(&fa.member_pk, &nid("Maple Clan"), &hb.member_pk, admit_at)).to_bytes();
     let mut req = bare_request("POST", "/neighborhood/admit");
     req.body = json!({"neighborhood_founder_pubkey": hex_encode(&fa.member_pk), "household_founder_pubkey": hex_encode(&hb.member_pk), "admitted_at": admit_at, "admit_signature": hex_encode(&admit_sig)}).to_string().into_bytes();
     let resp = router_b.handle(&prefixed(req, "/d/hood"));
@@ -4381,7 +4384,7 @@ fn hood_withdraw_on_own_box_keeps_flagged_copy_then_rejoin_clears_it() {
     assert_eq!(serde_json::from_slice::<serde_json::Value>(&resp.body).unwrap()["status"], "pending");
     let accept_at = now + 71;
     let accept_sig = hb.member.sign(&crate::identity::neighborhood_accept_digest(
-            &fa.member_pk, "Maple Clan", &hb.member_pk, &test_box(), accept_at)).to_bytes();
+            &fa.member_pk, &nid("Maple Clan"), &hb.member_pk, &test_box(), accept_at)).to_bytes();
     let mut req = bare_request("POST", "/neighborhood/accept");
     req.body = json!({"neighborhood_founder_pubkey": hex_encode(&fa.member_pk), "household_founder_pubkey": hex_encode(&hb.member_pk), "household_name": "Household B", "accepted_at": accept_at, "accept_signature": hex_encode(&accept_sig)}).to_string().into_bytes();
     let resp = router_b.handle(&prefixed(req, "/d/hood"));
@@ -4414,7 +4417,7 @@ fn hood_founder_withdraw_dissolve_keeps_founder_box_retires_member_box() {
     // store predicate); member boxes, whose local household
     // did not withdraw, retire when the tombstone lands.
     let at = now + 60;
-    let sig = fa.member.sign(&crate::identity::neighborhood_withdraw_digest(&fa.member_pk, &fa.member_pk, at)).to_bytes();
+    let sig = fa.member.sign(&crate::identity::neighborhood_withdraw_digest(&fa.member_pk, &nid("Maple Clan"), &fa.member_pk, at)).to_bytes();
     let mut req = bare_request("POST", "/neighborhood/withdraw");
     req.body = json!({"neighborhood_founder_pubkey": hex_encode(&fa.member_pk), "household_founder_pubkey": hex_encode(&fa.member_pk), "removed_at": at, "signature": hex_encode(&sig)}).to_string().into_bytes();
     let resp = router_a.handle(&prefixed(req, "/d/hood"));
@@ -4442,14 +4445,13 @@ fn hood_founder_withdraw_dissolve_keeps_founder_box_retires_member_box() {
 }
 
 #[test]
-fn hood_remove_founder_gate_uses_member_row_resolver_without_clan() {
+fn a_box_that_does_not_know_its_neighborhood_takes_no_removal() {
     use ed25519_dalek::Signer as _;
     let now = now_epoch();
     let (router_a, _router_b, fa, _ma, hb, _mb, hood_a, _hood_b) = purge_found_and_join(now);
-    // Clan-config JSON has not landed on this copy (replication
-    // stage): active member rows still name the founder. The
-    // remove gate must resolve through the same Store resolver
-    // as admit (CB-8/B1), not clan-config-only.
+    // This copy has the families but not yet the founding record:
+    // it knows who the founder is, not which of the founder's
+    // neighborhoods this is.
     {
         let s = hood_a.lock().unwrap();
         s.connection()
@@ -4461,23 +4463,23 @@ fn hood_remove_founder_gate_uses_member_row_resolver_without_clan() {
     // A non-founder claiming founder authority is refused.
     let bad_sig = hb
         .member
-        .sign(&crate::identity::neighborhood_remove_digest(&hb.member_pk, &hb.member_pk, at))
+        .sign(&crate::identity::neighborhood_remove_digest(&hb.member_pk, &nid("Maple Clan"), &hb.member_pk, at))
         .to_bytes();
     let mut req = bare_request("POST", "/neighborhood/remove");
     req.body = json!({"neighborhood_founder_pubkey": hex_encode(&hb.member_pk), "household_founder_pubkey": hex_encode(&hb.member_pk), "removed_at": at, "signature": hex_encode(&bad_sig)}).to_string().into_bytes();
     assert_eq!(router_a.handle(&prefixed(req, "/d/hood")).status, 403);
-    // The neighborhood founder (member-row stage) removes B.
+    // Nor can the founder's own removal be checked yet.
     let sig = fa
         .member
-        .sign(&crate::identity::neighborhood_remove_digest(&fa.member_pk, &hb.member_pk, at))
+        .sign(&crate::identity::neighborhood_remove_digest(&fa.member_pk, &nid("Maple Clan"), &hb.member_pk, at))
         .to_bytes();
     let mut req = bare_request("POST", "/neighborhood/remove");
     req.body = json!({"neighborhood_founder_pubkey": hex_encode(&fa.member_pk), "household_founder_pubkey": hex_encode(&hb.member_pk), "removed_at": at, "signature": hex_encode(&sig)}).to_string().into_bytes();
     let resp = router_a.handle(&prefixed(req, "/d/hood"));
-    assert_eq!(resp.status, 200, "remove without clan: {}", String::from_utf8_lossy(&resp.body));
+    assert_eq!(resp.status, 409, "remove without clan: {}", String::from_utf8_lossy(&resp.body));
     let s = hood_a.lock().unwrap();
     let row = s.neighborhood_member_get(&hb.member_pk).unwrap().expect("member row");
-    assert_eq!(row.status, "removed");
+    assert_eq!(row.status, "active");
 }
 
 #[test]
@@ -4509,25 +4511,25 @@ fn hood_partial_clan_blob_is_unfounded_in_parse_and_resolver() {
     assert_eq!(resp.status, 200, "clan: {}", String::from_utf8_lossy(&resp.body));
     let v: serde_json::Value = serde_json::from_slice(&resp.body).unwrap();
     assert!(v["clan_config"].is_null(), "clan_config must be null for partial blob: {v}");
-    // The founder gate follows the resolver, not the scrape:
-    // fa (member rows) may remove hb; the partial blob's
-    // named founder hb may not.
+    // The founder gate follows the resolver, not the scrape: the
+    // partial blob's named founder hb is refused as not the founder;
+    // fa is, but which neighborhood this is stays unknown.
     let at = now + 60;
     let bad_sig = hb
         .member
-        .sign(&crate::identity::neighborhood_remove_digest(&hb.member_pk, &hb.member_pk, at))
+        .sign(&crate::identity::neighborhood_remove_digest(&hb.member_pk, &nid("Maple Clan"), &hb.member_pk, at))
         .to_bytes();
     let mut req = bare_request("POST", "/neighborhood/remove");
     req.body = json!({"neighborhood_founder_pubkey": hex_encode(&hb.member_pk), "household_founder_pubkey": hex_encode(&hb.member_pk), "removed_at": at, "signature": hex_encode(&bad_sig)}).to_string().into_bytes();
     assert_eq!(router_a.handle(&prefixed(req, "/d/hood")).status, 403);
     let sig = fa
         .member
-        .sign(&crate::identity::neighborhood_remove_digest(&fa.member_pk, &hb.member_pk, at))
+        .sign(&crate::identity::neighborhood_remove_digest(&fa.member_pk, &nid("Maple Clan"), &hb.member_pk, at))
         .to_bytes();
     let mut req = bare_request("POST", "/neighborhood/remove");
     req.body = json!({"neighborhood_founder_pubkey": hex_encode(&fa.member_pk), "household_founder_pubkey": hex_encode(&hb.member_pk), "removed_at": at, "signature": hex_encode(&sig)}).to_string().into_bytes();
     let resp = router_a.handle(&prefixed(req, "/d/hood"));
-    assert_eq!(resp.status, 200, "remove over partial blob: {}", String::from_utf8_lossy(&resp.body));
+    assert_eq!(resp.status, 409, "remove over partial blob: {}", String::from_utf8_lossy(&resp.body));
 }
 
 #[test]
@@ -4586,25 +4588,24 @@ fn the_founding_family_is_known_with_its_devices_and_no_hood_users() {
         .with_home_carry(Some(primary.store.clone()), None);
     let hood_store_handle = hood.store.clone();
     let router = DatasetRouter::new(primary).with_dataset("hood", hood);
-    let hid = hex_encode(&fa.member_pk);
     let sig = fa
         .member
-        .sign(&crate::identity::clan_founding_digest(&fa.member_pk, &hid, "Maple Clan", now))
+        .sign(&crate::identity::clan_founding_digest(&fa.member_pk, &nid("Maple Clan"), "Maple Clan", now))
         .to_bytes();
     let admit = fa
         .member
         .sign(&crate::identity::neighborhood_admit_digest(
-            &fa.member_pk,
+            &fa.member_pk, &nid("Maple Clan"),
             &fa.member_pk,
             now))
         .to_bytes();
     let accept = fa
         .member
         .sign(&crate::identity::neighborhood_accept_digest(
-            &fa.member_pk, "Maple Clan", &fa.member_pk, &test_box(), now))
+            &fa.member_pk, &nid("Maple Clan"), &fa.member_pk, &test_box(), now))
         .to_bytes();
     let body = json!({
-        "neighborhood_name": "Maple Clan", "household_id": hid,
+        "neighborhood_name": "Maple Clan", "neighborhood_id": hex_encode(&nid("Maple Clan")),
         "founded_at": now,
         "signature": hex_encode(&sig), "admit_signature": hex_encode(&admit),
         "accept_signature": hex_encode(&accept),
@@ -4707,12 +4708,11 @@ fn founding_bootstrap_family_membership_on_empty_hood() {
         ))
     };
     let found_body = |signer: &TestIdentity, name: &str, at: u64| {
-        let hid = hex_encode(&signer.member_pk);
         let sig = signer
             .member
             .sign(&crate::identity::clan_founding_digest(
                 &signer.member_pk,
-                &hid,
+                &nid(name),
                 name,
                 at,
             ))
@@ -4720,17 +4720,17 @@ fn founding_bootstrap_family_membership_on_empty_hood() {
         let admit = signer
             .member
             .sign(&crate::identity::neighborhood_admit_digest(
-                &signer.member_pk,
+                &signer.member_pk, &nid(name),
                 &signer.member_pk,
                 at))
             .to_bytes();
         let accept = signer
             .member
             .sign(&crate::identity::neighborhood_accept_digest(
-            &signer.member_pk, name, &signer.member_pk, &test_box(), at))
+            &signer.member_pk, &nid(name), &signer.member_pk, &test_box(), at))
             .to_bytes();
         json!({
-            "neighborhood_name": name, "household_id": hid,
+            "neighborhood_name": name, "neighborhood_id": hex_encode(&nid(name)),
             "founded_at": at,
             "signature": hex_encode(&sig), "admit_signature": hex_encode(&admit),
             "accept_signature": hex_encode(&accept),
@@ -4833,7 +4833,7 @@ fn founding_bootstrap_family_membership_on_empty_hood() {
     let admit_sig = fa
         .member
         .sign(&crate::identity::neighborhood_admit_digest(
-            &fa.member_pk,
+            &fa.member_pk, &nid("Maple Clan"),
             &hb.member_pk,
             admit_at))
         .to_bytes();
@@ -4853,7 +4853,7 @@ fn founding_bootstrap_family_membership_on_empty_hood() {
     let accept_sig = hb
         .member
         .sign(&crate::identity::neighborhood_accept_digest(
-            &fa.member_pk, "Maple Clan", &hb.member_pk, &test_box(), accept_at))
+            &fa.member_pk, &nid("Maple Clan"), &hb.member_pk, &test_box(), accept_at))
         .to_bytes();
     let accept_body = json!({
         "neighborhood_founder_pubkey": hex_encode(&fa.member_pk),
@@ -4987,7 +4987,7 @@ fn neighbors_known_only_to_their_families_use_every_surface() {
         let cfg = crate::neighborhood::tables::ClanConfig {
             neighborhood_name: "Maple".to_string(),
             neighborhood_founder_pubkey: fa.member_pk,
-            household_id: hex_encode(&fa.member_pk),
+            neighborhood_id: nid("Maple Clan"),
             founded_at: now,
             signature: vec![7u8; 64],
         };
@@ -5264,13 +5264,13 @@ fn hood_pair_bootstrap_replicated_founder_sequence_proceeds() {
     );
     assert_eq!(resp.status, 200, "found A: {}", String::from_utf8_lossy(&resp.body));
     let admit_at = now + 10;
-    let admit_sig = fa.member.sign(&crate::identity::neighborhood_admit_digest(&fa.member_pk, &fb.member_pk, admit_at)).to_bytes();
+    let admit_sig = fa.member.sign(&crate::identity::neighborhood_admit_digest(&fa.member_pk, &nid("Hood Presence Clan"), &fb.member_pk, admit_at)).to_bytes();
     let mut req = bare_request("POST", "/neighborhood/admit");
     req.body = json!({"neighborhood_founder_pubkey": hex_encode(&fa.member_pk), "household_founder_pubkey": hex_encode(&fb.member_pk), "admitted_at": admit_at, "admit_signature": hex_encode(&admit_sig)}).to_string().into_bytes();
     assert_eq!(handle_request(&hood_a, &req).status, 200);
     let accept_at = now + 11;
     let accept_sig = fb.member.sign(&crate::identity::neighborhood_accept_digest(
-            &fa.member_pk, "Hood Presence Clan", &fb.member_pk, &test_box(), accept_at)).to_bytes();
+            &fa.member_pk, &nid("Hood Presence Clan"), &fb.member_pk, &test_box(), accept_at)).to_bytes();
     let mut req = bare_request("POST", "/neighborhood/accept");
     req.body = json!({"neighborhood_founder_pubkey": hex_encode(&fa.member_pk), "household_founder_pubkey": hex_encode(&fb.member_pk), "household_name": "Household B", "accepted_at": accept_at, "accept_signature": hex_encode(&accept_sig)}).to_string().into_bytes();
     let resp = handle_request(&hood_a, &req);
@@ -5356,7 +5356,7 @@ fn hood_lobby_signals_delivered_to_a_neighbor() {
         let cfg = crate::neighborhood::tables::ClanConfig {
             neighborhood_name: "Maple".to_string(),
             neighborhood_founder_pubkey: fa.member_pk,
-            household_id: hex_encode(&fa.member_pk),
+            neighborhood_id: nid("Maple Clan"),
             founded_at: now,
             signature: vec![7u8; 64],
         };
@@ -5416,31 +5416,30 @@ fn hood_lobby_signals_delivered_to_a_neighbor() {
 
 // -- multiple neighborhoods per family (server slice) --------
 
-fn multi_hood_found_body(
-    signer: &TestIdentity,
-    name: &str,
-    at: u64,
-) -> Vec<u8> {
+fn multi_hood_found_body(signer: &TestIdentity, name: &str, at: u64) -> Vec<u8> {
+    found_body_with_id(signer, name, &nid(name), at)
+}
+
+fn found_body_with_id(signer: &TestIdentity, name: &str, id: &[u8; 32], at: u64) -> Vec<u8> {
     use ed25519_dalek::Signer as _;
-    let hid = hex_encode(&signer.member_pk);
     let sig = signer
         .member
         .sign(&crate::identity::clan_founding_digest(
-            &signer.member_pk, &hid, name, at,
+            &signer.member_pk, id, name, at,
         ))
         .to_bytes();
     let admit = signer
         .member
         .sign(&crate::identity::neighborhood_admit_digest(
-            &signer.member_pk, &signer.member_pk, at))
+            &signer.member_pk, id, &signer.member_pk, at))
         .to_bytes();
     let accept = signer
         .member
         .sign(&crate::identity::neighborhood_accept_digest(
-            &signer.member_pk, name, &signer.member_pk, &test_box(), at))
+            &signer.member_pk, id, &signer.member_pk, &test_box(), at))
         .to_bytes();
     json!({
-        "neighborhood_name": name, "household_id": hid,
+        "neighborhood_name": name, "neighborhood_id": hex_encode(id),
         "founded_at": at,
         "signature": hex_encode(&sig), "admit_signature": hex_encode(&admit),
         "accept_signature": hex_encode(&accept),
@@ -5550,7 +5549,7 @@ fn multiple_neighborhoods_two_founded_side_by_side_independent_rosters() {
     let admit_at = now + 300;
     let admit_sig = fa
         .member
-        .sign(&crate::identity::neighborhood_admit_digest(&fa.member_pk, &hb.member_pk, admit_at))
+        .sign(&crate::identity::neighborhood_admit_digest(&fa.member_pk, &nid("Birch Clan"), &hb.member_pk, admit_at))
         .to_bytes();
     let mut req = bare_request("POST", "/neighborhood/admit");
     req.body = json!({
@@ -5567,7 +5566,7 @@ fn multiple_neighborhoods_two_founded_side_by_side_independent_rosters() {
     let accept_sig = hb
         .member
         .sign(&crate::identity::neighborhood_accept_digest(
-            &fa.member_pk, "Birch Clan", &hb.member_pk, &test_box(), accept_at))
+            &fa.member_pk, &nid("Birch Clan"), &hb.member_pk, &test_box(), accept_at))
         .to_bytes();
     let accept_body = json!({
         "neighborhood_founder_pubkey": hex_encode(&fa.member_pk),
@@ -5620,12 +5619,12 @@ fn multiple_neighborhoods_second_family_joins_and_gets_local_dataset() {
     assert_eq!(resp.status, 200, "create: {}", String::from_utf8_lossy(&resp.body));
     let created: serde_json::Value = serde_json::from_slice(&resp.body).unwrap();
     let second = created["neighborhood_dataset"].as_str().unwrap().to_string();
-    let household_id = created["clan_config"]["household_id"].as_str().unwrap().to_string();
+    assert_eq!(created["clan_config"]["neighborhood_id"], hex_encode(&nid("Birch Clan")));
     // Family B joins the second neighborhood on the founding box.
     let admit_at = now + 300;
     let admit_sig = fa
         .member
-        .sign(&crate::identity::neighborhood_admit_digest(&fa.member_pk, &hb.member_pk, admit_at))
+        .sign(&crate::identity::neighborhood_admit_digest(&fa.member_pk, &nid("Birch Clan"), &hb.member_pk, admit_at))
         .to_bytes();
     let mut req = bare_request("POST", "/neighborhood/admit");
     req.body = json!({
@@ -5642,7 +5641,7 @@ fn multiple_neighborhoods_second_family_joins_and_gets_local_dataset() {
     let accept_sig = hb
         .member
         .sign(&crate::identity::neighborhood_accept_digest(
-            &fa.member_pk, "Birch Clan", &hb.member_pk, &test_box(), accept_at))
+            &fa.member_pk, &nid("Birch Clan"), &hb.member_pk, &test_box(), accept_at))
         .to_bytes();
     let accept_body = json!({
         "neighborhood_founder_pubkey": hex_encode(&fa.member_pk),
@@ -5677,7 +5676,7 @@ fn multiple_neighborhoods_second_family_joins_and_gets_local_dataset() {
         "neighborhood_name": "Birch Clan",
         "neighborhood_dataset": second,
         "neighborhood_founder_pubkey": hex_encode(&fa.member_pk),
-        "neighborhood_household_id": household_id,
+        "neighborhood_id": hex_encode(&nid("Birch Clan")),
     })
     .to_string()
     .into_bytes();
@@ -5740,7 +5739,7 @@ fn admit_family_b(router: &DatasetRouter, fa: &TestIdentity, hb: &TestIdentity, 
     use ed25519_dalek::Signer as _;
     let sig = fa
         .member
-        .sign(&crate::identity::neighborhood_admit_digest(&fa.member_pk, &hb.member_pk, at))
+        .sign(&crate::identity::neighborhood_admit_digest(&fa.member_pk, &nid("Maple Clan"), &hb.member_pk, at))
         .to_bytes();
     let mut req = bare_request("POST", "/neighborhood/admit");
     req.body = json!({
@@ -5783,7 +5782,7 @@ fn accept_through_box(
     let sig = hb
         .member
         .sign(&crate::identity::neighborhood_accept_digest(
-            &fa.member_pk, "Maple Clan", &hb.member_pk, &claimed.verifying_key().to_bytes(), accepted_at))
+            &fa.member_pk, &nid("Maple Clan"), &hb.member_pk, &claimed.verifying_key().to_bytes(), accepted_at))
         .to_bytes();
     let mut req = bare_request("POST", "/neighborhood/accept");
     req.body = json!({
@@ -5877,7 +5876,7 @@ fn removing_a_family_drops_its_box_without_being_told_which() {
     assert_eq!(accept_through_box(&router, &fa, &hb, now, &node, &node).status, 200);
     let sig = fa
         .member
-        .sign(&crate::identity::neighborhood_remove_digest(&fa.member_pk, &hb.member_pk, now + 1))
+        .sign(&crate::identity::neighborhood_remove_digest(&fa.member_pk, &nid("Maple Clan"), &hb.member_pk, now + 1))
         .to_bytes();
     let mut req = bare_request("POST", "/neighborhood/remove");
     req.body = json!({
@@ -5905,7 +5904,7 @@ fn sent_invite(router: &DatasetRouter, fa: &TestIdentity, seed: u8, invited: Opt
         neighborhood_name: "Maple Clan".to_string(),
         neighborhood_dataset: "hood".to_string(),
         neighborhood_founder_pubkey: fa.member_pk,
-        neighborhood_household_id: hex_encode(&fa.member_pk),
+        neighborhood_id: nid("Maple Clan"),
         founding_box_url: "https://founding-box".to_string(),
         founding_tls_cert_sha256: None,
         invited_household_founder_pubkey: invited.map(|i| i.member_pk),
@@ -5940,7 +5939,7 @@ fn accept_invite(
     let sig = hb
         .member
         .sign(&crate::identity::neighborhood_accept_digest(
-            &fa.member_pk, "Maple Clan", &hb.member_pk, &test_box(), at))
+            &fa.member_pk, &nid("Maple Clan"), &hb.member_pk, &test_box(), at))
         .to_bytes();
     let mut req = bare_request("POST", "/neighborhood/accept");
     req.body = json!({
@@ -6105,7 +6104,7 @@ fn unfinished_joins_are_carried_on_at_start() {
     let sig = hb
         .member
         .sign(&crate::identity::neighborhood_accept_digest(
-            &fa.member_pk, "Maple Clan", &hb.member_pk, &test_box(), now))
+            &fa.member_pk, &nid("Maple Clan"), &hb.member_pk, &test_box(), now))
         .to_bytes();
     hood_store_of(&router).lock().unwrap().conn.execute(
         "UPDATE neighborhood_members SET status='active', accepted_at=?, accept_signature=?, removed_at=NULL, removed_signature=X'' WHERE household_founder_pubkey=? AND status='pending'",
@@ -6121,7 +6120,7 @@ fn unfinished_joins_are_carried_on_at_start() {
     assert_eq!(accept_invite(&router, &fa, &hb, now, Some(&invite)).0, 200);
     let admit = fa
         .member
-        .sign(&crate::identity::neighborhood_admit_digest(&fa.member_pk, &hb.member_pk, now))
+        .sign(&crate::identity::neighborhood_admit_digest(&fa.member_pk, &nid("Maple Clan"), &hb.member_pk, now))
         .to_bytes();
     hood_store_of(&router).lock().unwrap()
         .neighborhood_member_admit(&hb.member_pk, &fa.member_pk, now, &admit).unwrap();
@@ -6135,7 +6134,7 @@ fn unfinished_joins_are_carried_on_at_start() {
     let sig = hb
         .member
         .sign(&crate::identity::neighborhood_accept_digest(
-            &fa.member_pk, "Maple Clan", &hb.member_pk, &node.verifying_key().to_bytes(), now))
+            &fa.member_pk, &nid("Maple Clan"), &hb.member_pk, &node.verifying_key().to_bytes(), now))
         .to_bytes();
     {
         let hood = hood_store_of(&router);
@@ -6163,7 +6162,7 @@ fn an_acceptance_from_before_a_removal_brings_nobody_back() {
     assert_eq!(accept_invite(&router, &fa, &hb, now, None).1["status"], "active");
     let sig = fa
         .member
-        .sign(&crate::identity::neighborhood_remove_digest(&fa.member_pk, &hb.member_pk, now + 1))
+        .sign(&crate::identity::neighborhood_remove_digest(&fa.member_pk, &nid("Maple Clan"), &hb.member_pk, now + 1))
         .to_bytes();
     let mut req = bare_request("POST", "/neighborhood/remove");
     req.body = json!({
@@ -6226,7 +6225,7 @@ fn neighborhood_of(founder: u8, name: &str) -> crate::neighborhood::tables::Neig
     crate::neighborhood::tables::NeighborhoodIdentity {
         founder_pubkey: [founder; 32],
         name: name.to_string(),
-        household_id: hex_encode(&[founder; 32]),
+        id: nid(name),
     }
 }
 
@@ -6269,7 +6268,89 @@ fn founding_the_same_neighborhood_again_makes_no_twin() {
     }
     assert_ne!(answers[0], answers[1]);
     assert_eq!(answers[..2], answers[2..]);
+    // A phone that never heard back may have picked a new id.
+    let resp = router.handle(&signed_request_with_body(
+        &fa.member, &fa.member_pk, "POST", "/neighborhoods/create", "", now_epoch(),
+        &found_body_with_id(&fa, "Birch Clan", &nid("second try"), now + 6),
+    ));
+    assert_eq!(resp.status, 200, "{}", String::from_utf8_lossy(&resp.body));
+    let v: serde_json::Value = serde_json::from_slice(&resp.body).unwrap();
+    assert_eq!(v["neighborhood_dataset"], answers[1]);
+    assert_eq!(v["clan_config"]["neighborhood_id"], hex_encode(&nid("Birch Clan")), "the first id stands");
     assert_eq!(router.dataset_names().len(), 2);
+}
+
+/// What a founder and a family sign for one neighborhood does nothing in
+/// the founder's other one.
+#[test]
+fn approvals_count_only_in_the_neighborhood_they_were_signed_for() {
+    use ed25519_dalek::Signer as _;
+    let now = now_epoch();
+    let (router, fa, _ma, hb, _mb) = multi_hood_router();
+    assert_eq!(multi_hood_found_hood(&router, &fa, "Maple Clan", now).status, 200);
+    let resp = multi_hood_create(&router, &fa, "Birch Clan", now);
+    let v: serde_json::Value = serde_json::from_slice(&resp.body).unwrap();
+    let birch = v["neighborhood_dataset"].as_str().unwrap().to_string();
+    let maple = nid("Maple Clan");
+    let post = |dataset: &str, path: &str, body: serde_json::Value| {
+        let mut req = bare_request("POST", path);
+        req.body = body.to_string().into_bytes();
+        router.handle(&prefixed(req, &format!("/d/{dataset}"))).status
+    };
+    let status = |dataset: &str| {
+        let state = router.dataset_state(dataset).unwrap();
+        let store = state.store.lock().unwrap();
+        store.neighborhood_member_get(&hb.member_pk).unwrap().map(|row| row.status)
+    };
+    let (founder, family) = (hex_encode(&fa.member_pk), hex_encode(&hb.member_pk));
+
+    let sig = fa.member.sign(&crate::identity::neighborhood_admit_digest(
+        &fa.member_pk, &maple, &hb.member_pk, now)).to_bytes();
+    let admit = json!({
+        "neighborhood_founder_pubkey": founder, "household_founder_pubkey": family,
+        "admitted_at": now, "admit_signature": hex_encode(&sig),
+    });
+    assert_eq!(post(&birch, "/neighborhood/admit", admit.clone()), 401);
+    assert_eq!(status(&birch), None);
+    assert_eq!(post("hood", "/neighborhood/admit", admit), 200);
+
+    // Now admitted to both, by approvals signed for each.
+    let sig = fa.member.sign(&crate::identity::neighborhood_admit_digest(
+        &fa.member_pk, &nid("Birch Clan"), &hb.member_pk, now)).to_bytes();
+    assert_eq!(post(&birch, "/neighborhood/admit", json!({
+        "neighborhood_founder_pubkey": founder, "household_founder_pubkey": family,
+        "admitted_at": now, "admit_signature": hex_encode(&sig),
+    })), 200);
+    let sig = hb.member.sign(&crate::identity::neighborhood_accept_digest(
+        &fa.member_pk, &maple, &hb.member_pk, &test_box(), now + 1)).to_bytes();
+    let accept = json!({
+        "neighborhood_founder_pubkey": founder, "household_founder_pubkey": family,
+        "household_name": "Household B", "accepted_at": now + 1, "accept_signature": hex_encode(&sig),
+    });
+    assert_eq!(post(&birch, "/neighborhood/accept", accept.clone()), 401);
+    assert_eq!(status(&birch).as_deref(), Some("pending"));
+    assert_eq!(post("hood", "/neighborhood/accept", accept), 200);
+    let sig = hb.member.sign(&crate::identity::neighborhood_accept_digest(
+        &fa.member_pk, &nid("Birch Clan"), &hb.member_pk, &test_box(), now + 1)).to_bytes();
+    assert_eq!(post(&birch, "/neighborhood/accept", json!({
+        "neighborhood_founder_pubkey": founder, "household_founder_pubkey": family,
+        "household_name": "Household B", "accepted_at": now + 1, "accept_signature": hex_encode(&sig),
+    })), 200);
+    assert_eq!((status("hood").as_deref(), status(&birch).as_deref()), (Some("active"), Some("active")));
+
+    let end = |signature: [u8; 64]| json!({
+        "neighborhood_founder_pubkey": founder, "household_founder_pubkey": family,
+        "removed_at": now + 2, "signature": hex_encode(&signature),
+    });
+    let withdraw = end(hb.member.sign(&crate::identity::neighborhood_withdraw_digest(
+        &fa.member_pk, &maple, &hb.member_pk, now + 2)).to_bytes());
+    let remove = end(fa.member.sign(&crate::identity::neighborhood_remove_digest(
+        &fa.member_pk, &maple, &hb.member_pk, now + 2)).to_bytes());
+    assert_eq!(post(&birch, "/neighborhood/withdraw", withdraw), 401);
+    assert_eq!(post(&birch, "/neighborhood/remove", remove.clone()), 401);
+    assert_eq!(status(&birch).as_deref(), Some("active"));
+    assert_eq!(post("hood", "/neighborhood/remove", remove), 200);
+    assert_eq!((status("hood").as_deref(), status(&birch).as_deref()), (Some("removed"), Some("active")));
 }
 
 #[test]
@@ -6457,7 +6538,7 @@ fn everyone_in_the_family_sees_the_neighborhoods_its_founder_joins_and_leaves() 
 
     let left_at = now_epoch();
     let sig = founder.member.sign(&crate::identity::neighborhood_withdraw_digest(
-        &founder.member_pk, &founder.member_pk, left_at)).to_bytes();
+        &founder.member_pk, &nid("Maple Clan"), &founder.member_pk, left_at)).to_bytes();
     let mut req = bare_request("POST", "/neighborhood/withdraw");
     req.body = json!({
         "neighborhood_founder_pubkey": hex_encode(&founder.member_pk),
@@ -6537,7 +6618,7 @@ fn a_familys_box_says_who_lives_there_now_to_its_neighborhoods_boxes_only() {
     hosted.store.lock().unwrap().family_neighborhood_add(&maple, now).unwrap();
     assert_eq!(people(&hosted_founder), [who(&hosted_founder, "founder", 1)]);
     // Another neighborhood of the same name is another neighborhood.
-    let other = crate::neighborhood::tables::NeighborhoodIdentity { household_id: "other".to_string(), ..maple.clone() };
+    let other = crate::neighborhood::tables::NeighborhoodIdentity { id: nid("other"), ..maple.clone() };
     hosted.store.lock().unwrap().family_neighborhood_add(&other, now).unwrap();
     hosted.store.lock().unwrap().family_neighborhood_remove(&maple).unwrap();
     assert_eq!(ask(&asker, "/d/hood", &hosted_founder).status, 404, "it left");
@@ -6615,7 +6696,7 @@ impl StreetBox {
         let maple = founding.hood().store.lock().unwrap().neighborhood_identity().unwrap().unwrap();
         admit_family_b(&founding.router, &founding.founder, &self.founder, now);
         let signature = self.founder.member.sign(&crate::identity::neighborhood_accept_digest(
-            &founding.founder.member_pk, "Maple Clan", &self.founder.member_pk, &self.node(), now)).to_bytes();
+            &founding.founder.member_pk, &nid("Maple Clan"), &self.founder.member_pk, &self.node(), now)).to_bytes();
         let hood = self.hood();
         let record = {
             let store = hood.store.lock().unwrap();
@@ -6702,7 +6783,7 @@ fn street_found_body(a: &StreetBox, now: u64) -> Vec<u8> {
     let mut body: serde_json::Value =
         serde_json::from_slice(&multi_hood_found_body(&a.founder, "Maple Clan", now)).unwrap();
     let accept = a.founder.member.sign(&crate::identity::neighborhood_accept_digest(
-        &a.founder.member_pk, "Maple Clan", &a.founder.member_pk, &a.node(), now)).to_bytes();
+        &a.founder.member_pk, &nid("Maple Clan"), &a.founder.member_pk, &a.node(), now)).to_bytes();
     body["accept_signature"] = json!(hex_encode(&accept));
     body.to_string().into_bytes()
 }
@@ -6710,7 +6791,7 @@ fn street_found_body(a: &StreetBox, now: u64) -> Vec<u8> {
 fn remove_family(a: &StreetBox, gone: &StreetBox, at: u64) {
     use ed25519_dalek::Signer as _;
     let sig = a.founder.member.sign(&crate::identity::neighborhood_remove_digest(
-        &a.founder.member_pk, &gone.founder.member_pk, at)).to_bytes();
+        &a.founder.member_pk, &nid("Maple Clan"), &gone.founder.member_pk, at)).to_bytes();
     let mut req = bare_request("POST", "/neighborhood/remove");
     req.body = json!({
         "neighborhood_founder_pubkey": hex_encode(&a.founder.member_pk),
@@ -7156,10 +7237,10 @@ fn a_box_is_believed_only_about_itself_and_only_while_proven() {
         "status": "active",
         "admitted_at": admitted,
         "admit_signature": hex_encode(&approver.member.sign(&crate::identity::neighborhood_admit_digest(
-            &approver.member_pk, &family.member_pk, admitted)).to_bytes()),
+            &approver.member_pk, &nid(name), &family.member_pk, admitted)).to_bytes()),
         "accepted_at": accepted,
         "accept_signature": hex_encode(&family.member.sign(&crate::identity::neighborhood_accept_digest(
-            &approver.member_pk, name, &family.member_pk, node, accepted)).to_bytes()),
+            &approver.member_pk, &nid(name), &family.member_pk, node, accepted)).to_bytes()),
         "box_node_pubkey": hex_encode(node),
     });
     let is_member = |node: &[u8; 32]| b.hood().store.lock().unwrap().neighborhood_box_is_member(node).unwrap();
@@ -7253,13 +7334,12 @@ fn multi_hood_join_body(
     name: &str,
     dataset: &str,
     founder: &TestIdentity,
-    household_id: &str,
 ) -> Vec<u8> {
     json!({
         "neighborhood_name": name,
         "neighborhood_dataset": dataset,
         "neighborhood_founder_pubkey": hex_encode(&founder.member_pk),
-        "neighborhood_household_id": household_id,
+        "neighborhood_id": hex_encode(&nid(name)),
     })
     .to_string()
     .into_bytes()
@@ -7276,7 +7356,7 @@ fn multi_hood_seed_clan(state: &ApiState, founder: &[u8; 32], name: &str, at: u6
     let config = crate::neighborhood::tables::ClanConfig {
         neighborhood_name: name.to_string(),
         neighborhood_founder_pubkey: *founder,
-        household_id: hex_encode(founder),
+        neighborhood_id: nid(name),
         founded_at: at,
         signature: vec![0u8; 64],
     };
@@ -7297,7 +7377,7 @@ fn join_create_rejects_unvalidated_remote_dataset_name_and_records_valid_join() 
     let router = router.with_neighborhood_storage(datasets_root.clone(), manifest.clone());
     for bad in ["../escape", "a/b", "bad name", "primary", "..", "a\\b", "hood/../../escape", "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"] {
         let names_before = router.dataset_names();
-        let body = multi_hood_join_body("Birch Clan", bad, &hb, &hex_encode(&hb.member_pk));
+        let body = multi_hood_join_body("Birch Clan", bad, &hb);
         let resp = multi_hood_join(&router, &fa, &body);
         assert_eq!(resp.status, 400, "bad name {bad:?}: {}", String::from_utf8_lossy(&resp.body));
         assert_eq!(router.dataset_names(), names_before, "bad name {bad:?} must create nothing");
@@ -7306,7 +7386,7 @@ fn join_create_rejects_unvalidated_remote_dataset_name_and_records_valid_join() 
     assert!(crate::load_created_neighborhood_datasets(&manifest).is_empty());
     // A valid join is recorded in the manifest like found mode,
     // so it survives restart.
-    let body = multi_hood_join_body("Birch Clan", "hood-abc123abc123", &hb, &hex_encode(&hb.member_pk));
+    let body = multi_hood_join_body("Birch Clan", "hood-abc123abc123", &hb);
     let resp = multi_hood_join(&router, &fa, &body);
     assert_eq!(resp.status, 200, "valid join: {}", String::from_utf8_lossy(&resp.body));
     let joined: serde_json::Value = serde_json::from_slice(&resp.body).unwrap();
@@ -7325,13 +7405,12 @@ fn join_create_derived_collision_with_different_neighborhood_conflicts_and_same_
     let resp = multi_hood_found_hood(&router, &fa, "Maple Clan", now);
     assert_eq!(resp.status, 200);
     // Occupy the derived join name with a DIFFERENT neighborhood.
-    let household_id = hex_encode(&hb.member_pk);
-    let derived = crate::derive_joined_neighborhood_dataset_name(&hb.member_pk, "Birch Clan", &household_id);
+    let derived = crate::derive_neighborhood_dataset_name(&hb.member_pk, &nid("Birch Clan"));
     let conflict = empty_state().with_neighborhood(true);
     multi_hood_seed_clan(&conflict, &mb.member_pk, "Other Clan", now);
     assert!(router.register_dataset(derived.clone(), conflict));
     let names_before = router.dataset_names();
-    let body = multi_hood_join_body("Birch Clan", "hood", &hb, &household_id);
+    let body = multi_hood_join_body("Birch Clan", "hood", &hb);
     let resp = multi_hood_join(&router, &fa, &body);
     assert_eq!(resp.status, 409, "different-neighborhood collision must fail loudly: {}", String::from_utf8_lossy(&resp.body));
     assert_eq!(router.dataset_names(), names_before);
@@ -7340,7 +7419,7 @@ fn join_create_derived_collision_with_different_neighborhood_conflicts_and_same_
     assert_eq!(store.clan_config_get().unwrap().neighborhood_name, "Other Clan");
     drop(store);
     // Joining the SAME neighborhood twice stays idempotent.
-    let body = multi_hood_join_body("Birch Clan", "hood-111aaa222bbb", &hb, &household_id);
+    let body = multi_hood_join_body("Birch Clan", "hood-111aaa222bbb", &hb);
     let resp = multi_hood_join(&router, &fa, &body);
     assert_eq!(resp.status, 200, "first join: {}", String::from_utf8_lossy(&resp.body));
     let first: serde_json::Value = serde_json::from_slice(&resp.body).unwrap();
@@ -7384,7 +7463,7 @@ fn found_create_failed_founding_leaves_no_half_created_dataset() {
     assert_eq!(resp.status, 200, "retry: {}", String::from_utf8_lossy(&resp.body));
     // A founding whose derived name collides with a different
     // neighborhood fails and creates nothing new.
-    let derived = crate::derive_neighborhood_dataset_name(&fa.member_pk, "Cedar Clan", now + 500);
+    let derived = crate::derive_neighborhood_dataset_name(&fa.member_pk, &nid("Cedar Clan"));
     let conflict = empty_state().with_neighborhood(true);
     multi_hood_seed_clan(&conflict, &mb.member_pk, "Other Clan", now);
     assert!(router.register_dataset(derived.clone(), conflict));
@@ -7799,7 +7878,7 @@ fn build_dataset_state_refuses_unpaired_signing_key_without_shared_classifier() 
 fn runtime_created_hood_honors_validator_off_and_light_posture() {
     let now = now_epoch();
     let (router, fa, _ma, hb, _mb) = multi_hood_router();
-    let derived = crate::derive_neighborhood_dataset_name(&fa.member_pk, "Birch Clan", now + 100);
+    let derived = crate::derive_neighborhood_dataset_name(&fa.member_pk, &nid("Birch Clan"));
     let router = router.with_dataset_policy(DatasetBuildPolicy {
         classifier_enabled: true,
         light_datasets: Vec::new(),
@@ -7823,7 +7902,7 @@ fn runtime_created_hood_honors_validator_off_and_light_posture() {
     assert_eq!(resp.status, 403, "validator-off hood refuses: {}", String::from_utf8_lossy(&resp.body));
     // Join-create at runtime for a foreign neighborhood: LIGHT
     // by the same neighborhood-default rule startup applies.
-    let body = multi_hood_join_body("Cedar Clan", "hood-joinlight", &hb, &hex_encode(&hb.member_pk));
+    let body = multi_hood_join_body("Cedar Clan", "hood-joinlight", &hb);
     let resp = multi_hood_join(&router, &fa, &body);
     assert_eq!(resp.status, 200, "join: {}", String::from_utf8_lossy(&resp.body));
     let joined = router.dataset_state("hood-joinlight").unwrap();
@@ -15444,7 +15523,7 @@ fn push_frontdoor_end_to_end_wakes_founder_and_super() {
         enroll_role_byte(HouseholdMemberRole::User),
         &fa.member_pk,
         enroll_kind_byte(crate::family::tables::MembershipKind::Resident),
-        &household_id,
+        &hex_encode(&nid("Maple Clan")),
         expires,
         &verifier,
     )).to_bytes();
@@ -15453,7 +15532,7 @@ fn push_frontdoor_end_to_end_wakes_founder_and_super() {
         "neighborhood_name": "Maple Clan",
         "neighborhood_dataset": "hood",
         "neighborhood_founder_pubkey": household_id,
-        "neighborhood_household_id": household_id,
+        "neighborhood_id": hex_encode(&nid("Maple Clan")),
         "founding_box_url": "",
         "invited_household_founder_pubkey": hex_encode(&founder.member_pk),
         "invited_household_name": "Door Household",
