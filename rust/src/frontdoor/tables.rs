@@ -165,7 +165,7 @@ impl Store {
     pub fn founding_invites_answered(
         &self,
         neighborhood_founder: &[u8; PUBKEY_SIZE],
-        neighborhood_name: &str,
+        neighborhood_id: &[u8; crate::identity::NEIGHBORHOOD_ID_SIZE],
         household_founder: &[u8; PUBKEY_SIZE],
         named: Option<&str>,
         joined_at: u64,
@@ -174,7 +174,7 @@ impl Store {
         sent.retain(|i| {
             i.direction == "outgoing"
                 && i.neighborhood_founder_pubkey == *neighborhood_founder
-                && i.neighborhood_name == neighborhood_name
+                && i.neighborhood_id == *neighborhood_id
                 && match &i.invited_household_founder_pubkey {
                     Some(invited) => invited == household_founder,
                     None => named == Some(i.invite_id.as_str()),

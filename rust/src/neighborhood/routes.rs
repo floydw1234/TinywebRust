@@ -366,8 +366,8 @@ fn mark_invites_joined(
     let founder = &clan.neighborhood_founder_pubkey;
     if let Some((home, _)) = state.hood_homes.get(founder) {
         let home = crate::store::lock_store(&home);
-        let name = &clan.neighborhood_name;
-        for invite in home.founding_invites_answered(founder, name, household_founder, answered, joined_at)? {
+        let id = &clan.neighborhood_id;
+        for invite in home.founding_invites_answered(founder, id, household_founder, answered, joined_at)? {
             if home.founding_invite_set_status(&invite, "accepted", Some(joined_at))? {
                 // A link did not say who was invited.
                 home.founding_invite_record_household_name(&invite, None, Some(household_founder))?;
@@ -393,7 +393,7 @@ fn invite_for_acceptance(
         && invite.is_unresolved()
         && !invite.is_expired(now_epoch())
         && invite.neighborhood_founder_pubkey == neighborhood.neighborhood_founder_pubkey
-        && invite.neighborhood_name == neighborhood.neighborhood_name
+        && invite.neighborhood_id == neighborhood.neighborhood_id
         && invite.invited_household_founder_pubkey.is_none_or(|invited| invited == *household_founder);
     stands.then_some(invite)
 }
