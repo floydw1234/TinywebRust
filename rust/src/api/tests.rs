@@ -5168,7 +5168,7 @@ fn multiple_neighborhoods_two_founded_side_by_side_independent_rosters() {
         assert_eq!(resp.status, 401, "outsider clan {dataset}: {}", String::from_utf8_lossy(&resp.body));
     }
     // Admit + accept family B into the SECOND neighborhood only.
-    let admit_at = now + 300;
+    let admit_at = now + 120;
     let admit_sig = fa
         .member
         .sign(&crate::identity::neighborhood_admit_digest(&fa.member_pk, &nid("Birch Clan"), &hb.member_pk, admit_at))
@@ -5184,7 +5184,8 @@ fn multiple_neighborhoods_two_founded_side_by_side_independent_rosters() {
     .into_bytes();
     let resp = router.handle(&prefixed(req, &format!("/d/{second}")));
     assert_eq!(resp.status, 200, "admit B second: {}", String::from_utf8_lossy(&resp.body));
-    let accept_at = now + 301;
+    // Inside the 300-second window the box allows for an acceptance.
+    let accept_at = now + 121;
     let accept_sig = hb
         .member
         .sign(&crate::identity::neighborhood_accept_digest(
@@ -5243,7 +5244,7 @@ fn multiple_neighborhoods_second_family_joins_and_gets_local_dataset() {
     let second = created["neighborhood_dataset"].as_str().unwrap().to_string();
     assert_eq!(created["clan_config"]["neighborhood_id"], hex_encode(&nid("Birch Clan")));
     // Family B joins the second neighborhood on the founding box.
-    let admit_at = now + 300;
+    let admit_at = now + 120;
     let admit_sig = fa
         .member
         .sign(&crate::identity::neighborhood_admit_digest(&fa.member_pk, &nid("Birch Clan"), &hb.member_pk, admit_at))
@@ -5259,7 +5260,8 @@ fn multiple_neighborhoods_second_family_joins_and_gets_local_dataset() {
     .into_bytes();
     let resp = router_a.handle(&prefixed(req, &format!("/d/{second}")));
     assert_eq!(resp.status, 200, "admit B: {}", String::from_utf8_lossy(&resp.body));
-    let accept_at = now + 301;
+    // Inside the 300-second window the box allows for an acceptance.
+    let accept_at = now + 121;
     let accept_sig = hb
         .member
         .sign(&crate::identity::neighborhood_accept_digest(
