@@ -8,8 +8,7 @@
 //! * [`EnvelopeDispatcher`] is the content-type handler registry
 //!   (ported from the C `envelope_dispatcher.c`).
 //!
-//! DESIGN.md 4.2: `gossip_envelopes` is the ONLY content store;
-//! the legacy `gossip_messages` table is never written here.
+//! DESIGN.md 4.2: `gossip_envelopes` is the ONLY content store.
 //! Payload decryption is an injectable hook ([`EnvelopeDecryptor`]);
 //! with none installed, handlers run with no plaintext.
 
@@ -26,8 +25,6 @@ use crate::validation::{
     self, GossipValidationConfig, GossipValidationError, MessageValidationError,
 };
 
-/// `CONTENT_GROUP_KEY_SHARE` (`envelope.proto`, Phase B4).
-pub const CONTENT_GROUP_KEY_SHARE: u32 = 25;
 /// `CONTENT_EMERGENCY_ALERT` (`content.proto`).
 pub const CONTENT_EMERGENCY_ALERT: u32 = 34;
 /// `CONTENT_NODE_REGISTRATION` (`content.proto`).
@@ -237,15 +234,6 @@ impl EnvelopeDispatcher {
         dispatcher
     }
 
-    /// Dispatcher with no handlers at all (the state after C
-    /// `envelope_dispatcher_cleanup`).
-    pub fn empty() -> Self {
-        EnvelopeDispatcher {
-            handlers: RwLock::new(HashMap::new()),
-            decryptor: None,
-        }
-    }
-
     fn register_default_handlers(&self) {
         let _ = self.register_handler(
             CONTENT_EMERGENCY_ALERT,
@@ -269,17 +257,6 @@ impl EnvelopeDispatcher {
         }
         handlers.insert(content_type, handler);
         Ok(())
-    }
-
-    /// Remove the handler for `content_type`, if any
-    /// (C `envelope_unregister_handler`).
-    pub fn unregister_handler(&self, content_type: u32) {
-        self.handlers.write().unwrap().remove(&content_type);
-    }
-
-    /// Number of registered content types.
-    pub fn handler_count(&self) -> usize {
-        self.handlers.read().unwrap().len()
     }
 
     /// Route an envelope to its content handler (C
@@ -370,6 +347,7 @@ impl IngestPipeline {
     }
 
     /// The dispatcher this pipeline routes stored envelopes to.
+    #[cfg(test)]
     pub fn dispatcher(&self) -> &Arc<EnvelopeDispatcher> {
         &self.dispatcher
     }
@@ -393,8 +371,7 @@ impl IngestPipeline {
 
     /// Ingest one envelope, in order: validate, trust, dedup
     /// (seen digest of the serialized envelope), store envelope +
-    /// recipients into `gossip_envelopes` (DESIGN.md 4.2: never
-    /// `gossip_messages`), mark seen, fold into read tables,
+    /// recipients into `gossip_envelopes`, mark seen, fold into read tables,
     /// content dispatch (failure is logged, not fatal). A
     /// duplicate returns `Ok` without re-storing. Every rejection
     /// — and every duplicate drop — is logged with its reason
@@ -683,7 +660,7 @@ mod tests {
         assert_eq!(envelope_content_type_name(40), "NodeRegistration");
         assert_eq!(envelope_content_type_name(9999), "Unknown");
 
-        let dispatcher = EnvelopeDispatcher::empty();
+        let dispatcher = EnvelopeDispatcher::new(None);
         let (envelope, _) = signed_envelope(7, 1234);
         assert!(matches!(
             dispatcher.dispatch(&envelope),
@@ -705,8 +682,6 @@ mod tests {
             .unwrap();
         dispatcher.dispatch(&envelope).unwrap();
         assert_eq!(*seen.lock().unwrap(), vec![(1234, true)]);
-        dispatcher.unregister_handler(1234);
-        assert_eq!(dispatcher.handler_count(), 0);
     }
 
     #[test]

@@ -12,9 +12,8 @@
 //! the port dependency-light; no HTTP crate is used.
 //!
 //! DESIGN.md 2.1: `ClientRequest` disappears as a wire format.
-//! Nothing here writes the legacy `gossip_messages` table
-//! (DESIGN.md 4.2); messages go to the `user_messages`
-//! projection via the store module.
+//! Messages go to the `user_messages` projection via the store
+//! module.
 
 pub(crate) mod bench;
 pub(crate) mod datasets;

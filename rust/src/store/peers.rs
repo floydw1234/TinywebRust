@@ -41,65 +41,7 @@ pub struct NodeTrustEntry {
     pub source: String,
 }
 
-/// One row of the C `nodes` table (`nodes_get_by_id` out-params).
-/// Nullable text columns surface as empty strings, as in C.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct NodeRecord {
-    pub node_id: String,
-    pub node_name: String,
-    pub hostname: String,
-    pub gossip_port: u16,
-    pub api_port: u16,
-    pub discovery_mode: String,
-    pub hostname_prefix: String,
-    pub dns_domain: String,
-}
-
-/// `SQL_INSERT_OR_UPDATE_NODE` (`schema.c`).
-pub const SQL_INSERT_OR_UPDATE_NODE: &str = "INSERT INTO nodes (node_id, node_name, hostname, gossip_port, api_port, discovery_mode, hostname_prefix, dns_domain, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, strftime('%s','now')) ON CONFLICT(node_id) DO UPDATE SET node_name=excluded.node_name, hostname=excluded.hostname, gossip_port=excluded.gossip_port, api_port=excluded.api_port, discovery_mode=excluded.discovery_mode, hostname_prefix=excluded.hostname_prefix, dns_domain=excluded.dns_domain, updated_at=strftime('%s','now');";
-
-/// `SQL_SELECT_NODE_BY_ID` (`schema.c`).
-pub const SQL_SELECT_NODE_BY_ID: &str = "SELECT node_id, node_name, hostname, gossip_port, api_port, discovery_mode, hostname_prefix, dns_domain FROM nodes WHERE node_id = ?;";
-
 impl Store {
-    /// `nodes_insert_or_update`. `None` prefix/domain bind as the
-    /// empty string, exactly as the C code does.
-    pub fn nodes_insert_or_update(&self, node: &NodeRecord) -> Result<()> {
-        self.conn.execute(
-            SQL_INSERT_OR_UPDATE_NODE,
-            params![
-                node.node_id,
-                node.node_name,
-                node.hostname,
-                node.gossip_port as i64,
-                node.api_port as i64,
-                node.discovery_mode,
-                node.hostname_prefix.as_str(),
-                node.dns_domain.as_str(),
-            ],
-        )?;
-        Ok(())
-    }
-
-    /// `nodes_get_by_id`: `Ok(None)` is C's "not found" (return 1).
-    pub fn nodes_get_by_id(&self, node_id: &str) -> Result<Option<NodeRecord>> {
-        let mut stmt = self.conn.prepare(SQL_SELECT_NODE_BY_ID)?;
-        let mut rows = stmt.query(params![node_id])?;
-        match rows.next()? {
-            Some(row) => Ok(Some(NodeRecord {
-                node_id: row.get(0)?,
-                node_name: row.get(1)?,
-                hostname: row.get(2)?,
-                gossip_port: row.get::<_, i64>(3)? as u16,
-                api_port: row.get::<_, i64>(4)? as u16,
-                discovery_mode: row.get(5)?,
-                hostname_prefix: row.get::<_, Option<String>>(6)?.unwrap_or_default(),
-                dns_domain: row.get::<_, Option<String>>(7)?.unwrap_or_default(),
-            })),
-            None => Ok(None),
-        }
-    }
-
     /// Stored TLS certificate pin for a gossip peer, if any.
     pub fn gossip_peers_tls_pin_get(&self, hostname: &str) -> Result<Option<String>> {
         let mut stmt = self
@@ -162,22 +104,6 @@ impl Store {
                 tags,
             ],
         )?;
-        Ok(())
-    }
-
-    /// `gossip_peers_touch`: bump `last_seen`; insert a placeholder
-    /// row with zero ports when the hostname is unknown.
-    pub fn gossip_peers_touch(&self, hostname: &str) -> Result<()> {
-        if hostname.is_empty() {
-            return Err(invalid("hostname is empty"));
-        }
-        let changed = self.conn.execute(
-            "UPDATE gossip_peers SET last_seen = ? WHERE hostname = ?",
-            params![now_epoch() as i64, hostname],
-        )?;
-        if changed == 0 {
-            self.gossip_peers_add_or_update(hostname, 0, 0, None)?;
-        }
         Ok(())
     }
 

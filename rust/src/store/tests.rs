@@ -13,7 +13,7 @@ use crate::devices::tables::DeviceStatus;
 use crate::enroll::tables::{EnrollMemberRole, PairingApproval, PairingCompleteOutcome};
 use crate::monitoring::tables::MonitoringSetting;
 use crate::neighborhood::tables::{ClanConfig, NeighborhoodFamilyRoster};
-use crate::store::peers::{NodeRecord, NodeTrustEntry};
+use crate::store::peers::NodeTrustEntry;
 use crate::store::permissions::{
     CONDITION_ALWAYS, CONDITION_TIME_RESTRICTED, PERMISSION_FORWARD_MESSAGE,
     PERMISSION_READ_MESSAGE, PERMISSION_SEND_MESSAGE, PermissionScope,
@@ -326,7 +326,6 @@ fn old_shaped_db_self_heals_on_init_schema() {
     store.init_schema().unwrap();
     store.init_schema().unwrap(); // idempotent
     assert!(table_exists(&store, "household_config"));
-    assert!(table_exists(&store, "nodes"));
     assert!(table_exists(&store, "box_pair_requests"));
     assert!(table_exists(&store, "devices"));
     // Accessors that hard-failed with "no such table" on the Pi.
@@ -337,7 +336,6 @@ fn old_shaped_db_self_heals_on_init_schema() {
         .unwrap();
     assert_eq!(store.household_enabled_apps().unwrap(), apps);
     assert_eq!(store.user_count().unwrap(), 1);
-    assert!(store.nodes_get_by_id("nope").unwrap().is_none());
     let digests = store.gossip_store_envelope_digests().unwrap();
     assert!(digests.is_empty());
 }
@@ -773,31 +771,7 @@ fn box_capabilities_reader_preserved_and_sync_founder_newest_wins() {
     assert_eq!(store.household_box_capabilities().unwrap()[&hex_encode_pubkey(&node)].reader_pubkey, Some(reader));
 }
 
-#[test]
-fn nodes_insert_and_get() {
-    let store = test_store();
-    let node = NodeRecord {
-        node_id: "node1".to_string(),
-        node_name: "Node One".to_string(),
-        hostname: "host1".to_string(),
-        gossip_port: 9000,
-        api_port: 8000,
-        discovery_mode: "static".to_string(),
-        hostname_prefix: String::new(),
-        dns_domain: String::new(),
-    };
-    store.nodes_insert_or_update(&node).unwrap();
-    let got = store.nodes_get_by_id("node1").unwrap().expect("node found");
-    assert_eq!(got, node);
-    assert!(store.nodes_get_by_id("missing").unwrap().is_none());
-    let mut updated = node.clone();
-    updated.api_port = 8001;
-    store.nodes_insert_or_update(&updated).unwrap();
-    assert_eq!(
-        store.nodes_get_by_id("node1").unwrap().unwrap().api_port,
-        8001
-    );
-}
+
 #[test]
 fn message_insert_recent_and_conversation() {
     let mut store = test_store();
@@ -1268,12 +1242,10 @@ fn gossip_peer_add_list_remove() {
     assert_eq!(peers[0].tags, "alpha");
     assert_eq!(peers[0].first_seen, first_seen);
 
-    // Touch on an unknown host inserts a zero-port placeholder.
-    store.gossip_peers_touch("host-c").unwrap();
-    let peers = store.gossip_peers_fetch_all().unwrap();
-    assert_eq!(peers.len(), 3);
-    assert_eq!(peers[2].hostname, "host-c");
-    assert_eq!(peers[2].gossip_port, 0);
+    store
+        .gossip_peers_add_or_update("host-c", 0, 0, None)
+        .unwrap();
+    assert_eq!(store.gossip_peers_fetch_all().unwrap().len(), 3);
 
     // Remove: first removal reports true, second false.
     assert!(store.gossip_peers_remove("host-c").unwrap());
@@ -1553,19 +1525,18 @@ fn gossip_peers_api_port_survives_zero_updates() {
 /// the peer sink performs, plus touch) must never erase a
 /// trusted key.
 #[test]
-fn node_trust_survives_discovery_upserts() {
+fn node_trust_survives_address_book_upserts() {
     let store = test_store();
     let key = [0x42u8; 32];
     store.node_trust_add(&key, Some("host-a"), "seed").unwrap();
 
-    // Address-book writes of every flavour discovery makes.
+    // Repeated address-book writes for the same host.
     store
         .gossip_peers_add_or_update("host-a", 9000, 8000, None)
         .unwrap();
     store
         .gossip_peers_add_or_update("host-a", 9000, 0, None)
         .unwrap();
-    store.gossip_peers_touch("host-a").unwrap();
 
     assert!(store.node_trust_is_trusted(&key).unwrap());
     let entry = store.node_trust_get(&key).unwrap().unwrap();

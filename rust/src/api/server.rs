@@ -66,7 +66,7 @@ pub(crate) fn run_accept_loop<C>(
     }
 }
 
-/// The HTTP API server (C `GossipApiServer` / `gossip_api_start`).
+/// The HTTP API server.
 pub struct ApiServer {
     port: u16,
     running: Arc<AtomicBool>,
@@ -75,7 +75,7 @@ pub struct ApiServer {
 
 impl ApiServer {
     /// Bind `0.0.0.0:port` and serve HTTPS on a background thread
-    /// (C `gossip_api_start`; TLS wraps the same TCP listener).
+    /// (TLS wraps the same TCP listener).
     pub fn start(
         port: u16,
         state: ApiState,
@@ -125,12 +125,12 @@ impl ApiServer {
         self.port
     }
 
-    /// Whether the accept loop is running (C `gossip_api_is_running`).
+    /// Whether the accept loop is running.
     pub fn is_running(&self) -> bool {
         self.running.load(Ordering::SeqCst)
     }
 
-    /// Stop accepting and join the accept thread (C `gossip_api_stop`).
+    /// Stop accepting and join the accept thread.
     pub fn stop(&mut self) {
         self.running.store(false, Ordering::SeqCst);
         if let Some(thread) = self.thread.take() {

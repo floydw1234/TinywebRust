@@ -57,13 +57,8 @@ pub mod watch;
 // the ingest pipeline (with its envelope dispatcher), box-to-box
 // sync, HTTP API start, and signal-driven clean shutdown.
 //
-// Simplification versus C, as sanctioned for this port: the
-// database-backed node-config layer (`nodes_get_by_id` /
-// `nodes_insert_or_update` in `main.c`, populated during C
-// initialisation) is not replayed — configuration here is
-// defaults, then environment, then command-line flags, which
-// are also the layers an operator can actually observe. The
-// `nodes` table itself is still created by the store schema.
+// Configuration is defaults, then environment, then command-line
+// flags.
 
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};

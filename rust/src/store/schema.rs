@@ -118,7 +118,6 @@ fn trust_paired_boxes(conn: &Connection) -> Result<()> {
 }
 
 const TABLES: &str = "
-CREATE TABLE IF NOT EXISTS gossip_messages (id INTEGER PRIMARY KEY AUTOINCREMENT,type INTEGER NOT NULL,sender BLOB NOT NULL,timestamp INTEGER NOT NULL,payload BLOB NOT NULL,payload_size INTEGER NOT NULL,expires_at INTEGER NOT NULL,created_at INTEGER NOT NULL DEFAULT (strftime('%s','now')));
 CREATE TABLE IF NOT EXISTS gossip_envelopes (id INTEGER PRIMARY KEY AUTOINCREMENT,version INTEGER NOT NULL,content_type INTEGER NOT NULL,schema_version INTEGER NOT NULL,timestamp INTEGER NOT NULL,sender BLOB NOT NULL,group_id BLOB,payload_nonce BLOB NOT NULL,ephemeral_pubkey BLOB NOT NULL,encrypted_payload BLOB NOT NULL,signature BLOB NOT NULL,expires_at INTEGER NOT NULL,created_at INTEGER NOT NULL DEFAULT (strftime('%s','now')));
 CREATE TABLE IF NOT EXISTS gossip_envelope_recipients (envelope_id INTEGER NOT NULL,recipient_pubkey BLOB NOT NULL,key_nonce BLOB NOT NULL,wrapped_key BLOB NOT NULL,PRIMARY KEY (envelope_id, recipient_pubkey),FOREIGN KEY (envelope_id) REFERENCES gossip_envelopes(id) ON DELETE CASCADE);
 CREATE TABLE IF NOT EXISTS users (    id INTEGER PRIMARY KEY AUTOINCREMENT,    pubkey TEXT NOT NULL UNIQUE,    username TEXT NOT NULL,    age INTEGER,    registration_transaction_id INTEGER,    created_at INTEGER NOT NULL DEFAULT (strftime('%s','now')),    updated_at INTEGER NOT NULL DEFAULT (strftime('%s','now')),    is_active INTEGER DEFAULT 1,    is_fledgling INTEGER NOT NULL DEFAULT 0,    fledgling_sponsor_pubkey TEXT,    role TEXT NOT NULL DEFAULT 'user',    removed_at INTEGER,    removed_by TEXT);
@@ -128,7 +127,6 @@ CREATE TABLE IF NOT EXISTS user_roles (    id INTEGER PRIMARY KEY AUTOINCREMENT,
 CREATE TABLE IF NOT EXISTS role_permissions (    id INTEGER PRIMARY KEY AUTOINCREMENT,    role_id INTEGER NOT NULL,    permission_id INTEGER NOT NULL,    granted_at INTEGER NOT NULL DEFAULT (strftime('%s','now')),    granted_by_user_id INTEGER,    grant_transaction_id INTEGER,    scope_flags INTEGER NOT NULL DEFAULT 0,    condition_flags INTEGER NOT NULL DEFAULT 0,    time_start INTEGER,    time_end INTEGER,    is_active INTEGER DEFAULT 1,    UNIQUE(role_id, permission_id));
 CREATE TABLE IF NOT EXISTS transaction_permissions (    txn_type INTEGER PRIMARY KEY,    required_permission INTEGER NOT NULL,    required_scope INTEGER NOT NULL);
 CREATE TABLE IF NOT EXISTS gossip_seen (    digest BLOB PRIMARY KEY,    expires_at INTEGER NOT NULL);
-CREATE TABLE IF NOT EXISTS nodes (    node_id TEXT PRIMARY KEY,    node_name TEXT NOT NULL,    hostname TEXT NOT NULL,    gossip_port INTEGER NOT NULL,    api_port INTEGER NOT NULL,    discovery_mode TEXT NOT NULL,    hostname_prefix TEXT,    dns_domain TEXT,    created_at INTEGER NOT NULL DEFAULT (strftime('%s','now')),    updated_at INTEGER NOT NULL DEFAULT (strftime('%s','now')));
 CREATE TABLE IF NOT EXISTS user_messages (id INTEGER PRIMARY KEY AUTOINCREMENT,version INTEGER NOT NULL,timestamp INTEGER NOT NULL,sender_pubkey BLOB NOT NULL,recipient_pubkey BLOB NOT NULL,group_id BLOB,payload_nonce BLOB NOT NULL,ephemeral_pubkey BLOB NOT NULL,encrypted_payload BLOB NOT NULL,signature BLOB NOT NULL,expires_at INTEGER NOT NULL,created_at INTEGER NOT NULL DEFAULT (strftime('%s','now')));
 CREATE TABLE IF NOT EXISTS message_recipients (message_id INTEGER NOT NULL,recipient_pubkey BLOB NOT NULL,key_nonce BLOB NOT NULL,wrapped_key BLOB NOT NULL,ord INTEGER,PRIMARY KEY (message_id, recipient_pubkey),FOREIGN KEY (message_id) REFERENCES user_messages(id) ON DELETE CASCADE);
 CREATE TABLE IF NOT EXISTS gossip_peers ( hostname TEXT PRIMARY KEY, gossip_port INTEGER NOT NULL, api_port INTEGER NOT NULL, node_pubkey BLOB, first_seen INTEGER NOT NULL, last_seen INTEGER NOT NULL, tags TEXT);
@@ -238,8 +236,6 @@ const ADDED_COLUMNS: &[(&str, &str, &str)] = &[
 ];
 
 const INDEXES: &str = "
-CREATE INDEX IF NOT EXISTS idx_gossip_expires_at ON gossip_messages(expires_at);
-CREATE INDEX IF NOT EXISTS idx_gossip_sender ON gossip_messages(sender);
 CREATE INDEX IF NOT EXISTS idx_gossip_env_expires ON gossip_envelopes(expires_at);
 CREATE INDEX IF NOT EXISTS idx_gossip_env_sender ON gossip_envelopes(sender);
 CREATE INDEX IF NOT EXISTS idx_gossip_env_recipient ON gossip_envelope_recipients(recipient_pubkey);
@@ -249,7 +245,6 @@ CREATE INDEX IF NOT EXISTS idx_user_roles_user ON user_roles(user_id);
 CREATE INDEX IF NOT EXISTS idx_user_roles_role ON user_roles(role_id);
 CREATE INDEX IF NOT EXISTS idx_role_permissions_role ON role_permissions(role_id);
 CREATE INDEX IF NOT EXISTS idx_gossip_seen_expires ON gossip_seen(expires_at);
-CREATE INDEX IF NOT EXISTS idx_nodes_node_id ON nodes(node_id);
 CREATE INDEX IF NOT EXISTS idx_user_messages_timestamp ON user_messages(timestamp DESC);
 CREATE INDEX IF NOT EXISTS idx_user_messages_sender ON user_messages(sender_pubkey, timestamp DESC);
 CREATE INDEX IF NOT EXISTS idx_user_messages_recipient ON user_messages(recipient_pubkey, timestamp DESC);
