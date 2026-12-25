@@ -5,7 +5,6 @@ import { getRawCalls, subscribeRawCalls, type RawCall } from './api'
 import { shortHex } from './utils/hex'
 import Dashboard from './pages/Dashboard'
 import Messages from './pages/Messages'
-import Location from './pages/Location'
 import Events from './pages/Events'
 import Watch from './pages/Watch'
 import Calls from './pages/Calls'
@@ -25,7 +24,6 @@ import { isNeighborhoodKind } from './utils/bulletin'
 type Tab =
   | 'dashboard'
   | 'messages'
-  | 'location'
   | 'events'
   | 'watch'
   | 'calls'
@@ -149,11 +147,6 @@ export default function App() {
           <button className={tab === 'messages' ? 'active' : ''} onClick={() => setTab('messages')}>
             Messages
           </button>
-          {!isNeighborhood && (
-          <button className={tab === 'location' ? 'active' : ''} onClick={() => setTab('location')}>
-            Location
-          </button>
-          )}
           <button className={tab === 'events' ? 'active' : ''} onClick={() => setTab('events')}>
             Events
           </button>
@@ -213,7 +206,6 @@ export default function App() {
           <Dashboard identity={identity} onIdentityChanged={refreshIdentity} rawCalls={rawCalls} />
         )}
         {tab === 'messages' && <Messages identity={identity} />}
-        {tab === 'location' && <Location identity={identity} />}
         {tab === 'events' && <Events identity={identity} />}
         {tab === 'watch' && <Watch identity={identity} />}
         {tab === 'calls' && <Calls identity={identity} />}

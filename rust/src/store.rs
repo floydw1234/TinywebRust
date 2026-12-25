@@ -43,10 +43,6 @@ pub const GOSSIP_SEEN_DIGEST_SIZE: usize = 32;
 /// callers pass `expires_at` explicitly and
 /// [`Store::gossip_store_cleanup`] deletes rows at/past it.
 pub const DEFAULT_TTL_SECS: u64 = 30 * 24 * 60 * 60;
-/// `CONTENT_LOCATION_UPDATE` from `envelope.proto`; hard-coded by
-/// the C location store when reconstructing rows, because
-/// `location_updates` has no content-type column.
-pub const CONTENT_LOCATION_UPDATE: u32 = 33;
 
 /// Expiry instant for a payload created at `timestamp` under the
 /// default 30-day TTL.

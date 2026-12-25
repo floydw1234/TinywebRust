@@ -113,7 +113,6 @@ fn test_state() -> (ApiState, [u8; 32], SigningKey) {
         .unwrap();
     let state = ApiState::new(
         Arc::new(Mutex::new(store)),
-        None,
         GossipValidationConfig {
             max_clock_skew_seconds: 300,
             message_ttl_seconds: 30 * 24 * 60 * 60,
@@ -688,35 +687,16 @@ fn route_matching_matches_c_dispatch() {
     assert_eq!(route("/messages/recent"), Route::RecentMessages);
     assert_eq!(route("/messages/conversations"), Route::Conversations);
     assert_eq!(route("/messages/conversation"), Route::Conversation);
-    assert_eq!(route("/gossip/peers"), Route::GossipPeers);
     assert_eq!(route("/health"), Route::Health);
     assert_eq!(route("/node/info"), Route::NodeInfo);
-    assert_eq!(route("/gossip/message"), Route::GossipMessage);
     assert_eq!(route("/auth/login"), Route::Login);
     assert_eq!(route("/users"), Route::Users);
-    let id = "ab".repeat(32);
-    assert_eq!(
-        route(&format!("/location/{id}")),
-        Route::Location { user_id: id.clone() }
-    );
-    assert_eq!(
-        route(&format!("/location/history/{id}")),
-        Route::LocationHistory { user_id: id }
-    );
-    // History must not fall through to the plain location route.
-    assert_ne!(
-        route("/location/history/aa"),
-        Route::Location {
-            user_id: "history".to_string()
-        }
-    );
     assert_eq!(route("/nope"), Route::NotFound);
-    assert_eq!(route("/location/"), Route::NotFound);
     assert_eq!(route("/messages/submit/"), Route::NotFound);
 }
 
 #[test]
-fn health_peers_404_and_options_without_live_node() {
+fn health_404_and_options_without_live_node() {
     let (state, _pubkey, _signing) = test_state();
     let health = handle_request(&state, &bare_request("GET", "/health"));
     assert_eq!(health.status, 200);
@@ -725,12 +705,6 @@ fn health_peers_404_and_options_without_live_node() {
     assert_eq!(health_json["status"], "healthy");
     assert_eq!(health_json["service"], "tinyweb");
     assert!(health_json.get("tls_cert_sha256").is_some());
-    let peers = handle_request(&state, &bare_request("GET", "/gossip/peers"));
-    assert_eq!(peers.status, 200);
-    let v: serde_json::Value =
-        serde_json::from_slice(&peers.body).unwrap();
-    assert_eq!(v["count"], 0);
-    assert_eq!(v["peers"].as_array().unwrap().len(), 0);
 
     let missing = handle_request(&state, &bare_request("GET", "/nope"));
     assert_eq!(missing.status, 404);
@@ -753,7 +727,7 @@ fn health_peers_404_and_options_without_live_node() {
         .unwrap()
         .1;
     assert_eq!(methods, "POST, OPTIONS");
-    let pre = handle_request(&state, &bare_request("OPTIONS", "/location/abcd"));
+    let pre = handle_request(&state, &bare_request("OPTIONS", "/users"));
     let methods = &pre
         .extra_headers
         .iter()
@@ -896,7 +870,6 @@ fn empty_state() -> ApiState {
     store.init_schema().unwrap();
     ApiState::new(
         Arc::new(Mutex::new(store)),
-        None,
         GossipValidationConfig {
             max_clock_skew_seconds: 300,
             message_ttl_seconds: 30 * 24 * 60 * 60,
@@ -6399,7 +6372,7 @@ fn multiple_neighborhoods_file_backed_restart_restores_both() {
         }
         let primary_store = primary.store.clone();
         // Structural hood reopened from its file store.
-        let hood = ApiState::new(file_store("hood"), None, GossipValidationConfig {
+        let hood = ApiState::new(file_store("hood"), GossipValidationConfig {
             max_clock_skew_seconds: 300,
             message_ttl_seconds: 30 * 24 * 60 * 60,
             max_payload_bytes: 1024 * 1024,
@@ -6420,7 +6393,7 @@ fn multiple_neighborhoods_file_backed_restart_restores_both() {
         let mut cfg = crate::NodeConfig::default();
         crate::merge_created_neighborhood_datasets(&mut cfg, &created);
         for name in cfg.datasets.iter().filter(|n| n.as_str() != "hood") {
-            let state = ApiState::new(file_store(name), None, GossipValidationConfig {
+            let state = ApiState::new(file_store(name), GossipValidationConfig {
                 max_clock_skew_seconds: 300,
                 message_ttl_seconds: 30 * 24 * 60 * 60,
                 max_payload_bytes: 1024 * 1024,
@@ -6757,7 +6730,6 @@ fn build_dataset_state_one_builder_for_startup_and_runtime_hoods() {
     let restored_store = fresh_store();
     let restored_seed = ApiState::new(
         restored_store.clone(),
-        None,
         GossipValidationConfig {
             max_clock_skew_seconds: 300,
             message_ttl_seconds: 30 * 24 * 60 * 60,

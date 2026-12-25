@@ -620,7 +620,6 @@ impl DatasetRouter {
             !validator_enabled_for_dataset(is_neighborhood, name, &policy.validator_off_datasets);
         let mut state = ApiState::with_blob_dir(
             store,
-            None,
             self.primary.validation_config,
             blob_dir,
         )

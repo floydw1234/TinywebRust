@@ -11,15 +11,11 @@ import {
 } from './utils/chores'
 import {
   CONTENT_BLOB_ANNOUNCEMENT,
-  decodeLocationUpdate,
   deserializeBlobAnnouncement,
-  deserializeClientRequest,
-  deserializeEnvelope,
   deserializeMessageList,
   deserializeRawEnvelope,
   decodeConversationList,
   type ConversationSummary,
-  type LocationUpdateData,
   type TinyMessage,
 } from './utils/protobuf'
 import { buildPhotoCommentEnvelope } from './utils/photoComments'
@@ -217,12 +213,6 @@ export async function getHealth(): Promise<unknown> {
   return r.json ?? r.text
 }
 
-export async function getPeers(): Promise<unknown> {
-  const r = await rawFetch('GET', '/gossip/peers')
-  throwIfError(r, 'Failed to get peers')
-  return r.json ?? r.text
-}
-
 export interface SetupStatus {
   fresh: boolean
   member_count: number
@@ -302,56 +292,6 @@ export async function getConversation(
   )
   throwIfError(r, 'Failed to get conversation')
   return deserializeMessageList(r.bytes)
-}
-
-/** Decode + decrypt one stored location record (Envelope or ClientRequest bytes, hex). */
-export async function decryptLocationRecord(
-  dataHex: string,
-  isEnvelope: boolean,
-): Promise<LocationUpdateData> {
-  await sodium.ready
-  const bytes = fromHex(dataHex)
-  const decoded = isEnvelope ? deserializeEnvelope(bytes) : deserializeClientRequest(bytes)
-  const recipientsX = decoded.header.recipientsPubkey.map((pk) =>
-    sodium.crypto_sign_ed25519_pk_to_curve25519(pk),
-  )
-  const plaintext = await decryptPayload(decoded.encryptedPayload, recipientsX)
-  return decodeLocationUpdate(plaintext)
-}
-
-export async function getLocation(userPubkeyHex: string): Promise<LocationUpdateData> {
-  const r = await rawFetch('GET', `/location/${userPubkeyHex}`, { signed: true })
-  throwIfError(r, 'Failed to get location')
-  if (!r.json?.data_hex) throw new Error('Invalid response (missing data_hex)')
-  return decryptLocationRecord(r.json.data_hex, !!r.json.is_envelope)
-}
-
-export async function getLocationHistory(
-  userPubkeyHex: string,
-  limit = 50,
-  offset = 0,
-): Promise<{ updates: LocationUpdateData[]; failed: number }> {
-  const r = await rawFetch(
-    'GET',
-    `/location/history/${userPubkeyHex}?limit=${limit}&offset=${offset}`,
-    { signed: true },
-  )
-  throwIfError(r, 'Failed to get location history')
-  const records = (r.json?.updates || []) as Array<{ data_hex?: string; is_envelope?: boolean }>
-  const updates: LocationUpdateData[] = []
-  let failed = 0
-  for (const rec of records) {
-    if (!rec.data_hex) {
-      failed++
-      continue
-    }
-    try {
-      updates.push(await decryptLocationRecord(rec.data_hex, !!rec.is_envelope))
-    } catch {
-      failed++
-    }
-  }
-  return { updates, failed }
 }
 
 // ---- Enrollment (Phase B3/B5) ----

@@ -58,11 +58,6 @@ CREATE TABLE lobby_presence_meta ( key TEXT PRIMARY KEY, value INTEGER NOT NULL)
 CREATE TABLE lobby_signals ( id INTEGER PRIMARY KEY AUTOINCREMENT, room TEXT NOT NULL, kind TEXT NOT NULL DEFAULT '', to_device_pubkey BLOB NOT NULL, to_member_pubkey BLOB NOT NULL, from_member_pubkey BLOB NOT NULL, from_device_pubkey BLOB NOT NULL, data TEXT NOT NULL DEFAULT '', ts INTEGER NOT NULL DEFAULT 0, envelope_digest BLOB NOT NULL, payload BLOB NOT NULL);
 CREATE INDEX idx_lobby_signals_to ON lobby_signals(to_member_pubkey, to_device_pubkey, ts);
 CREATE TABLE lobby_signals_meta ( key TEXT PRIMARY KEY, value INTEGER NOT NULL);
-CREATE TABLE location_keywraps (location_id INTEGER NOT NULL,recipient_pubkey BLOB NOT NULL,key_nonce BLOB NOT NULL,wrapped_key BLOB NOT NULL,PRIMARY KEY (location_id, recipient_pubkey),FOREIGN KEY (location_id) REFERENCES location_updates(id) ON DELETE CASCADE);
-CREATE INDEX idx_location_keywraps_recipient ON location_keywraps(recipient_pubkey);
-CREATE TABLE location_updates (id INTEGER PRIMARY KEY AUTOINCREMENT,user_pubkey BLOB NOT NULL,timestamp INTEGER NOT NULL,payload_nonce BLOB NOT NULL,ephemeral_pubkey BLOB NOT NULL,encrypted_payload BLOB NOT NULL,signature BLOB NOT NULL,expires_at INTEGER NOT NULL,created_at INTEGER NOT NULL DEFAULT (strftime('%s','now')),is_envelope INTEGER NOT NULL DEFAULT 0);
-CREATE INDEX idx_location_updates_expires ON location_updates(expires_at);
-CREATE INDEX idx_location_updates_user_timestamp ON location_updates(user_pubkey, timestamp DESC);
 CREATE TABLE member_locations ( actor_member_pubkey BLOB PRIMARY KEY, latitude REAL NOT NULL DEFAULT 0, longitude REAL NOT NULL DEFAULT 0, accuracy REAL NOT NULL DEFAULT 0, sharing_off INTEGER NOT NULL DEFAULT 0, updated_at INTEGER NOT NULL DEFAULT 0, envelope_digest BLOB NOT NULL, payload BLOB NOT NULL);
 CREATE TABLE member_locations_meta ( key TEXT PRIMARY KEY, value INTEGER NOT NULL);
 CREATE TABLE message_recipients (message_id INTEGER NOT NULL,recipient_pubkey BLOB NOT NULL,key_nonce BLOB NOT NULL,wrapped_key BLOB NOT NULL,ord INTEGER,PRIMARY KEY (message_id, recipient_pubkey),FOREIGN KEY (message_id) REFERENCES user_messages(id) ON DELETE CASCADE);

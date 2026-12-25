@@ -2,7 +2,7 @@ use super::*;
 use sha2::{Digest, Sha256};
 
 use crate::proto::{
-    CalendarEvent, ClientRequest, ClientRequestHeader, ClientRequestKeyWrap, DeviceCertificate,
+    CalendarEvent, DeviceCertificate,
     EnvelopeHeader, Message, MessageHeader, MessageRecipientKeyWrap, RecipientKeyWrap,
 };
 use crate::household::tables::{BoxCapabilitiesSetting, BoxCapability, DEFAULT_ENABLED_APPS};
@@ -276,29 +276,6 @@ fn make_envelope(sender: &[u8; 32], recipient: &[u8; 32], timestamp: u64) -> Env
         ephemeral_pubkey: vec![0x02; 32],
         payload_ciphertext: vec![0x03; 16],
         keywraps: vec![RecipientKeyWrap {
-            recipient_pubkey: recipient.to_vec(),
-            key_nonce: vec![0x04; 24],
-            wrapped_key: vec![0x05; 32],
-        }],
-        signature: vec![0x06; 64],
-    }
-}
-
-fn make_client_request(sender: &[u8; 32], recipient: &[u8; 32], timestamp: u64) -> ClientRequest {
-    ClientRequest {
-        header: Some(ClientRequestHeader {
-            version: 1,
-            content_type: CONTENT_LOCATION_UPDATE,
-            schema_version: 1,
-            timestamp,
-            sender_pubkey: sender.to_vec(),
-            recipients_pubkey: vec![recipient.to_vec()],
-            group_id: Vec::new(),
-        }),
-        payload_nonce: vec![0x01; 24],
-        ephemeral_pubkey: vec![0x02; 32],
-        payload_ciphertext: vec![0x03; 16],
-        keywraps: vec![ClientRequestKeyWrap {
             recipient_pubkey: recipient.to_vec(),
             key_nonce: vec![0x04; 24],
             wrapped_key: vec![0x05; 32],
@@ -1131,9 +1108,8 @@ fn seen_digest_deduplication() {
     assert!(!store.message_store_has_seen(&digest).unwrap());
     store.message_store_mark_seen(&digest, 9_999_999_999).unwrap();
     assert!(store.message_store_has_seen(&digest).unwrap());
-    // The gossip/location views share the same table, as in C.
+    // The gossip view shares the same table, as in C.
     assert!(store.gossip_store_has_seen(&digest).unwrap());
-    assert!(store.location_store_has_seen(&digest).unwrap());
 }
 
 #[test]
@@ -1221,51 +1197,6 @@ fn envelope_save_and_fetch() {
     let mut bad = make_envelope(&alice, &bob, 600);
     bad.header = None;
     assert!(store.gossip_store_save_envelope(&bad, 9_999_999_999).is_err());
-}
-
-#[test]
-fn location_update_latest_and_history() {
-    let mut store = test_store();
-    let alice = [0x11u8; 32];
-    let bob = [0x22u8; 32];
-    store
-        .location_store_save(&make_client_request(&alice, &bob, 100), 9_999_999_999)
-        .unwrap();
-    store
-        .location_store_save(&make_client_request(&alice, &bob, 200), 9_999_999_999)
-        .unwrap();
-    store
-        .location_store_save_envelope(&make_envelope(&alice, &bob, 300), 9_999_999_999)
-        .unwrap();
-
-    // Latest is the envelope update at t=300.
-    let latest = store.location_store_get_latest(&alice).unwrap().unwrap();
-    assert!(latest.is_envelope);
-    let env = Envelope::decode(&latest.data[..]).unwrap();
-    assert_eq!(env.header.as_ref().unwrap().timestamp, 300);
-    assert_eq!(
-        env.header.as_ref().unwrap().content_type,
-        CONTENT_LOCATION_UPDATE
-    );
-
-    // History is newest-first with per-row envelope flags.
-    let history = store.location_store_get_history(&alice, 10, 0).unwrap();
-    assert_eq!(history.len(), 3);
-    assert!(history[0].is_envelope);
-    assert!(!history[1].is_envelope);
-    let req = ClientRequest::decode(&history[1].data[..]).unwrap();
-    assert_eq!(req.header.as_ref().unwrap().timestamp, 200);
-    assert_eq!(
-        req.header.as_ref().unwrap().recipients_pubkey,
-        vec![bob.to_vec()]
-    );
-    // Limit/offset page through history.
-    let page = store.location_store_get_history(&alice, 1, 2).unwrap();
-    assert_eq!(page.len(), 1);
-    let oldest = ClientRequest::decode(&page[0].data[..]).unwrap();
-    assert_eq!(oldest.header.as_ref().unwrap().timestamp, 100);
-    // Unknown user: no latest, empty history.
-    assert!(store.location_store_get_latest(&bob).unwrap().is_none());
 }
 
 #[test]

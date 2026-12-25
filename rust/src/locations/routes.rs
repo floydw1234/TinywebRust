@@ -1,16 +1,15 @@
-//! `/locations` and `/location/*`.
+//! `/locations`.
 
 use serde_json::json;
 
 use crate::locations::tables::LocationRecord;
-use crate::api::{ApiState, query_limit, Request, Response};
-use crate::api::auth::{authenticate, authenticate_enrolled};
+use crate::api::{ApiState, Request, Response};
+use crate::api::auth::authenticate_enrolled;
 use crate::hex_encode;
 use crate::proto::{ClientRequest, Envelope};
 use crate::store::{PUBKEY_SIZE, Store};
 use crate::store::permissions::PermissionScope;
 use crate::store::permissions::PERMISSION_VIEW_LOCATION;
-use crate::sync::hex_decode_32;
 
 fn locations_reject(context: &str, reason: &str) {
     eprintln!("api locations: rejected {context}: {reason}");
@@ -168,76 +167,5 @@ pub(crate) fn location_can_view(
         requester,
         PERMISSION_VIEW_LOCATION,
         PermissionScope::Direct,
-    )
-}
-
-fn path_user_pubkey(request: &Request) -> Option<[u8; PUBKEY_SIZE]> {
-    let segment = request.path.rsplit('/').next()?;
-    hex_decode_32(segment)
-}
-
-pub(crate) fn handle_get_location(state: &ApiState, request: &Request) -> Response {
-    let requester = match authenticate(state, request) {
-        Ok(k) => k,
-        Err(r) => return r,
-    };
-    let Some(user) = path_user_pubkey(request) else {
-        return Response::json_error(400, "Invalid user_id format");
-    };
-    let latest = {
-        let store = crate::store::lock_store(&state.store);
-        if !location_can_view(&store, &requester, &user) {
-            return Response::json_error(403, "Forbidden");
-        }
-        store.location_store_get_latest(&user)
-    };
-    let latest = match latest {
-        Ok(Some(d)) => d,
-        Ok(None) => return Response::json_error(404, "Location not found"),
-        Err(_) => return Response::json_error(500, "Store error"),
-    };
-    let body = json!({
-        "is_envelope": latest.is_envelope,
-        "data_hex": hex_encode(&latest.data),
-    });
-    Response::json(200, body.to_string())
-}
-
-pub(crate) fn handle_get_location_history(state: &ApiState, request: &Request) -> Response {
-    let requester = match authenticate(state, request) {
-        Ok(k) => k,
-        Err(r) => return r,
-    };
-    let Some(user) = path_user_pubkey(request) else {
-        return Response::json_error(400, "Invalid user_id format");
-    };
-    let limit = query_limit(request, 50);
-    let offset: u32 = match request.query_var("offset") {
-        Some(v) => match v.parse::<i64>() {
-            Ok(parsed) if parsed >= 0 => parsed as u32,
-            _ => 0,
-        },
-        None => 0,
-    };
-    let history = {
-        let store = crate::store::lock_store(&state.store);
-        if !location_can_view(&store, &requester, &user) {
-            return Response::json_error(403, "Forbidden");
-        }
-        store.location_store_get_history(&user, limit, offset)
-    };
-    let history = match history {
-        Ok(h) => h,
-        Err(_) => return Response::json_error(500, "Failed to query history"),
-    };
-    let updates: Vec<_> = history
-        .iter()
-        .filter(|d| !d.data.is_empty())
-        .map(|d| json!({ "is_envelope": d.is_envelope, "data_hex": hex_encode(&d.data) }))
-        .collect();
-    let count = updates.len();
-    Response::json(
-        200,
-        json!({ "updates": updates, "count": count }).to_string(),
     )
 }

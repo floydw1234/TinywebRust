@@ -13,7 +13,7 @@ use std::sync::{Arc, Mutex};
 use ed25519_dalek::SigningKey;
 use prost::Message as _;
 use tinyweb::api::{ApiState, RelayServer};
-use tinyweb::gossip::{GossipService, IngestPipeline};
+use tinyweb::gossip::IngestPipeline;
 use tinyweb::proto::GroupKeyShare;
 use tinyweb::store::Store;
 use tinyweb::sync::{DirBlobStore, HttpSyncTransport, SyncTransport};
@@ -316,7 +316,7 @@ fn run_sync_round(
             }
         }
         pipeline
-            .ingest_envelope(env, None)
+            .ingest_envelope(env)
             .map_err(|e| format!("{e}"))
     };
     let blob_store = DirBlobStore {
@@ -424,7 +424,6 @@ fn run() -> i32 {
         Arc<IngestPipeline>,
         PathBuf,
     )> = Vec::new();
-    let mut services: Vec<GossipService> = Vec::new();
     for dataset in &config.datasets {
         let dataset_dir = home.join("state/datasets").join(&dataset.id);
         let storage_dir = dataset_dir.join("storage");
@@ -472,16 +471,12 @@ fn run() -> i32 {
                 return 1;
             }
         }
-        // Ingest pipeline over a gossip service that is never
-        // started (no UDP): allowed record types never need
-        // payload decryption, so no decryptor is attached.
-        let mut service = GossipService::new(0, None, None);
-        let pipeline = service.attach_ingest(store.clone(), validation_config, None);
-        services.push(service);
+        // Ingest pipeline: allowed record types never need payload
+        // decryption, so no decryptor is attached.
+        let pipeline = IngestPipeline::new(store.clone(), validation_config, None);
 
         let state = ApiState::with_blob_dir(
             store.clone(),
-            None,
             validation_config,
             blobs_dir.clone(),
         )
@@ -559,8 +554,6 @@ fn run() -> i32 {
     for thread in threads {
         let _ = thread.join();
     }
-    // Keep the never-started gossip services alive until here.
-    drop(services);
     tinyweb::keystore::keystore_cleanup();
     println!("Shutdown complete. Goodbye!");
     0

@@ -42,10 +42,6 @@ pub(crate) fn withdrawn_readable_route(r: &Route, method: &str) -> bool {
 /// The routes the C dispatcher knows, in dispatch order.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Route {
-    /// `POST /gossip/message` (gossipApi.c)
-    GossipMessage,
-    /// `GET /gossip/peers` (gossipApi.c)
-    GossipPeers,
     /// `GET /health` (gossipApi.c)
     Health,
     /// `GET /node/info` — node identity incl. TLS cert pin.
@@ -60,10 +56,6 @@ pub enum Route {
     Conversations,
     /// `GET /users` (userMessagesApi.c)
     Users,
-    /// `GET /location/:user_id` (locationApi.c)
-    Location { user_id: String },
-    /// `GET /location/history/:user_id` (locationApi.c)
-    LocationHistory { user_id: String },
     /// `POST /auth/login` (authApi.c)
     Login,
     /// `POST /enroll/begin` (Phase B3, DESIGN.md §5)
@@ -254,13 +246,10 @@ pub enum Route {
     NotFound,
 }
 
-/// Match a path to its route, mirroring the C dispatch:
-/// exact matches first, then the `/location/` prefix with
-/// `/location/history/` taking precedence over `/location/:id`.
+/// Match a path to its route: exact matches first, then the
+/// prefixed routes.
 pub fn route(path: &str) -> Route {
     match path {
-        "/gossip/message" => Route::GossipMessage,
-        "/gossip/peers" => Route::GossipPeers,
         "/health" => Route::Health,
         "/node/info" => Route::NodeInfo,
         "/messages/submit" => Route::SubmitMessage,
@@ -397,20 +386,6 @@ pub fn route(path: &str) -> Route {
                     _ => {}
                 }
             }
-            if let Some(rest) = path.strip_prefix("/location/history/") {
-                if !rest.is_empty() && !rest.contains('/') {
-                    return Route::LocationHistory {
-                        user_id: rest.to_string(),
-                    };
-                }
-            }
-            if let Some(rest) = path.strip_prefix("/location/") {
-                if !rest.is_empty() && !rest.contains('/') {
-                    return Route::Location {
-                        user_id: rest.to_string(),
-                    };
-                }
-            }
             Route::NotFound
         }
     }
@@ -421,7 +396,7 @@ pub fn route(path: &str) -> Route {
 pub(crate) fn allowed_methods_for(path: &str) -> &'static str {
     match path {
         "/members/backup-key" => "GET, POST, DELETE, OPTIONS",
-        "/messages/submit" | "/gossip/message" | "/enroll/begin"
+        "/messages/submit" | "/enroll/begin"
         | "/enroll/approve" | "/enroll/presence-challenge" | "/enroll/backup-approve"
         | "/setup/founder" | "/devices/revoke"
         | "/content/submit" | "/push/register" | "/push/unregister" => {
@@ -480,8 +455,7 @@ pub(crate) fn allowed_methods_for(path: &str) -> &'static str {
         _ if path.starts_with("/blobs/") => "GET, HEAD, PUT, OPTIONS",
         _ if path.starts_with("/events/") => "GET, POST, PUT, DELETE, OPTIONS",
         "/content/recent" => "GET, OPTIONS",
-        "/gossip/peers"
-        | "/health"
+        "/health"
         | "/node/info"
         | "/messages/recent"
         | "/messages/conversation"
@@ -492,7 +466,6 @@ pub(crate) fn allowed_methods_for(path: &str) -> &'static str {
         | "/enroll/status"
         | "/enroll/pending"
         | "/setup/status" => "GET, OPTIONS",
-        _ if path.starts_with("/location/") => "GET, OPTIONS",
         _ => "GET, POST, OPTIONS",
     }
 }
@@ -502,7 +475,6 @@ pub(crate) fn relay_allows_route(route: &Route, method: &str) -> bool {
     match route {
         Route::Health
         | Route::NodeInfo
-        | Route::GossipMessage
         | Route::SubmitMessage
         | Route::RecentMessages
         | Route::Conversation
@@ -542,8 +514,6 @@ pub(crate) fn neighborhood_refuses_route(r: &Route) -> bool {
         r,
         Route::Chores
             | Route::Locations
-            | Route::Location { .. }
-            | Route::LocationHistory { .. }
             | Route::HouseholdDevices
             | Route::MonitoringConversations
             | Route::MonitoringThread

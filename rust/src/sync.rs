@@ -2519,7 +2519,7 @@ pub fn run_dataset_sync_rounds_with_home_validator(
         let pipeline = pipeline.clone();
         let mut ingest = |env: &Envelope| {
             pipeline
-                .ingest_envelope(env, None)
+                .ingest_envelope(env)
                 .map_err(|e| format!("{e}"))
         };
         match sync_with_peer_and_home_validator(
@@ -3129,8 +3129,7 @@ mod tests {
         let validator_enabled = crate::validator_enabled_for(&cfg, "hood");
         assert!(!validator_enabled);
         let store = std::sync::Arc::new(Mutex::new(test_store()));
-        let mut service = crate::gossip::GossipService::new(0, None, None);
-        let pipeline = service.attach_ingest(
+        let pipeline = crate::gossip::IngestPipeline::new(
             store.clone(),
             crate::validation::GossipValidationConfig {
                 max_clock_skew_seconds: 300,
@@ -3626,7 +3625,6 @@ mod tests {
     fn roster_sync_replicates_member_and_enables_device_ingest() {
         use crate::groupcalls::{build_group_call_note_envelope, ID_SIZE};
         use crate::proto::GroupCallNote;
-        use crate::gossip::GossipService;
 
         let node_a = SigningKey::from_bytes(&[0xA1; 32]);
         let node_b = SigningKey::from_bytes(&[0xB2; 32]);
@@ -3659,11 +3657,8 @@ mod tests {
             message_ttl_seconds: 7 * 24 * 60 * 60,
             max_payload_bytes: 1024 * 1024,
         };
-        let pipeline = {
-            let mut service = GossipService::new(0, None, None);
-            service.attach_ingest(b.clone(), validation, None)
-        };
-        assert!(pipeline.ingest_envelope(&env, None).is_err());
+        let pipeline = crate::gossip::IngestPipeline::new(b.clone(), validation, None);
+        assert!(pipeline.ingest_envelope(&env).is_err());
 
         let transport = FakeTransport {
             peer: Mutex::new(a_store),
@@ -3673,7 +3668,7 @@ mod tests {
         let pipeline_for_ingest = pipeline.clone();
         let mut ingest = move |env: &Envelope| {
             pipeline_for_ingest
-                .ingest_envelope(env, None)
+                .ingest_envelope(env)
                 .map_err(|e| format!("{e}"))
         };
         let report =
@@ -4697,7 +4692,6 @@ mod tests {
         drop(listener);
         let state = crate::api::ApiState::new(
             store.clone(),
-            None,
             crate::validation::GossipValidationConfig {
                 max_clock_skew_seconds: 300,
                 message_ttl_seconds: 7 * 24 * 60 * 60,
@@ -4922,7 +4916,6 @@ mod tests {
         drop(listener);
         let state = crate::api::ApiState::new(
             store.clone(),
-            None,
             crate::validation::GossipValidationConfig {
                 max_clock_skew_seconds: 300,
                 message_ttl_seconds: 7 * 24 * 60 * 60,

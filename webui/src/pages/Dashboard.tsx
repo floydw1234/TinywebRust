@@ -4,7 +4,6 @@ import {
   getBaseUrl,
   setBaseUrl,
   getHealth,
-  getPeers,
   getUsers,
   getHouseholdOverview,
   getSyncStatus,
@@ -41,8 +40,6 @@ export default function Dashboard({ identity, onIdentityChanged, rawCalls }: Pro
   const [loginResult, setLoginResult] = useState('')
   const [health, setHealth] = useState<unknown>(null)
   const [healthErr, setHealthErr] = useState('')
-  const [peers, setPeers] = useState<unknown>(null)
-  const [peersErr, setPeersErr] = useState('')
   const [users, setUsers] = useState<NodeUser[] | null>(null)
   const [usersErr, setUsersErr] = useState('')
   const [household, setHousehold] = useState<HouseholdMember[] | null>(null)
@@ -91,16 +88,6 @@ export default function Dashboard({ identity, onIdentityChanged, rawCalls }: Pro
     }
   }
 
-  const refreshPeers = async () => {
-    setPeersErr('')
-    try {
-      setPeers(await getPeers())
-    } catch (e) {
-      setPeers(null)
-      setPeersErr(e instanceof Error ? e.message : String(e))
-    }
-  }
-
   useEffect(() => {
     setEnrollMeta(getEnrollmentMeta())
   }, [identity])
@@ -129,7 +116,6 @@ export default function Dashboard({ identity, onIdentityChanged, rawCalls }: Pro
 
   useEffect(() => {
     void refreshHealth()
-    void refreshPeers()
     void keyStore.init().then(() => {
       const err = keyStore.getLoadError()
       if (err) setIdentityErr(`Stored identity could not be loaded: ${err}`)
@@ -523,22 +509,6 @@ export default function Dashboard({ identity, onIdentityChanged, rawCalls }: Pro
         </div>
         {healthErr && <p className="status-line status-bad">{healthErr}</p>}
         {health != null && <pre className="raw">{JSON.stringify(health, null, 2)}</pre>}
-      </div>
-
-      <div className="card">
-        <h2>Gossip peers</h2>
-        <div className="row">
-          <button onClick={refreshPeers}>Refresh GET /gossip/peers</button>
-          {peers != null && (
-            <span>
-              {Array.isArray((peers as { peers?: unknown[] }).peers)
-                ? `${(peers as { peers: unknown[] }).peers.length} peer(s)`
-                : ''}
-            </span>
-          )}
-        </div>
-        {peersErr && <p className="status-line status-bad">{peersErr}</p>}
-        {peers != null && <pre className="raw">{JSON.stringify(peers, null, 2)}</pre>}
       </div>
 
       <div className="card">

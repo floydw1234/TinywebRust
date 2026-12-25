@@ -3,9 +3,7 @@
 //! Rust counterpart of the C HTTP API in `src/packages/comm/`
 //! (`gossipApi.c`, `messagesApi.c`, `userMessagesApi.c`,
 //! `locationApi.c`, `authApi.c` and `request_auth.c`): the
-//! TCP/8000 client-facing endpoints for submitting and fetching
-//! messages, location updates, gossip peer listing, and health
-//! checks.
+//! TCP/8000 client-facing endpoints.
 //!
 //! The wire behaviour mirrors the C Mongoose server: same paths,
 //! methods, JSON/protobuf response shapes, status codes and CORS
@@ -45,7 +43,6 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde_json::json;
 
-use crate::gossip::GossipService;
 use crate::store::{DatasetKind, Store, PUBKEY_SIZE};
 use crate::validation::GossipValidationConfig;
 use crate::events::routes::{
@@ -53,9 +50,7 @@ use crate::events::routes::{
     handle_update_event,
 };
 use crate::reactions::routes::handle_list_reactions;
-use crate::locations::routes::{
-    handle_get_location, handle_get_location_history, handle_list_locations,
-    };
+use crate::locations::routes::handle_list_locations;
 use crate::blobs::routes::{handle_blob_get, handle_blob_put};
 use crate::watch::routes::{
     handle_watch_item_delete, handle_watch_items, handle_watch_progress, handle_watch_stream_token,
@@ -81,7 +76,7 @@ use crate::enroll::routes::{
 };
 use crate::messages::routes::{
     handle_get_conversation, handle_get_conversations, handle_get_recent, handle_get_users,
-    handle_gossip_message, handle_submit_message,
+    handle_submit_message,
 };
 use crate::backupkeys::routes::{
     handle_backup_key_delete, handle_backup_key_get, handle_backup_key_register,
@@ -111,7 +106,7 @@ use crate::monitoring::routes::{
     handle_monitoring_flags, handle_monitoring_messages, handle_monitoring_thread,
 };
 use crate::sync::routes::{
-    handle_get_peers, handle_sync_blob, handle_sync_blob_fingerprint, handle_sync_blob_ids,
+    handle_sync_blob, handle_sync_blob_fingerprint, handle_sync_blob_ids,
     handle_sync_digests, handle_sync_fingerprint, handle_sync_message_digests,
     handle_sync_message_pull, handle_sync_pull, handle_sync_roster,
     handle_sync_status,
@@ -178,13 +173,11 @@ pub(crate) fn hex_decode_32(hex: &str) -> Option<[u8; 32]> {
 // Shared API state
 // ---------------------------------------------------------------------------
 
-/// State shared by all API connections: the node store, the
-/// gossip service (for broadcasts; `None` in tests) and the
-/// gossip validation limits from the node config.
+/// State shared by all API connections: the node store and the
+/// validation limits from the node config.
 #[derive(Clone)]
 pub struct ApiState {
     pub store: Arc<Mutex<Store>>,
-    pub gossip: Option<Arc<Mutex<GossipService>>>,
     pub validation_config: GossipValidationConfig,
     /// Directory holding blob ciphertext files, named by
     /// blob id (Phase D1). Defaults to a per-process scratch
@@ -266,12 +259,10 @@ pub struct ApiState {
 impl ApiState {
     pub fn new(
         store: Arc<Mutex<Store>>,
-        gossip: Option<Arc<Mutex<GossipService>>>,
         validation_config: GossipValidationConfig,
     ) -> Self {
         ApiState {
             store,
-            gossip,
             validation_config,
             blob_dir: std::env::temp_dir()
                 .join(format!("tinyweb-blobs-{}", std::process::id())),
@@ -301,13 +292,11 @@ impl ApiState {
     /// (the node binary's `state/blobs`).
     pub fn with_blob_dir(
         store: Arc<Mutex<Store>>,
-        gossip: Option<Arc<Mutex<GossipService>>>,
         validation_config: GossipValidationConfig,
         blob_dir: std::path::PathBuf,
     ) -> Self {
         ApiState {
             store,
-            gossip,
             validation_config,
             blob_dir,
             wake_service: None,
@@ -560,20 +549,6 @@ fn handle_box_request(
     }
 
     match route(&request.path) {
-        Route::GossipMessage => {
-            if request.method == "POST" {
-                handle_gossip_message(state, request)
-            } else {
-                Response::json_error(405, "Method Not Allowed")
-            }
-        }
-        Route::GossipPeers => {
-            if request.method == "GET" {
-                handle_get_peers(state)
-            } else {
-                Response::json_error(405, "Method Not Allowed")
-            }
-        }
         Route::Health => {
             if request.method == "GET" {
                 Response::json(200, node_info_body(state).to_string())
@@ -620,14 +595,6 @@ fn handle_box_request(
                 Response::json_error(404, "Not Found")
             }
         }
-        Route::Location { .. } => match request.method.as_str() {
-            "GET" => handle_get_location(state, request),
-            _ => Response::plain(405, "Method Not Allowed"),
-        },
-        Route::LocationHistory { .. } => match request.method.as_str() {
-            "GET" => handle_get_location_history(state, request),
-            _ => Response::plain(405, "Method Not Allowed"),
-        },
         Route::Login => match request.method.as_str() {
             "POST" => handle_login(state, request),
             _ => Response::json_error(405, "Method Not Allowed"),

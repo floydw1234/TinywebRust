@@ -50,14 +50,6 @@ export interface ConversationSummary {
   lastMessagePreview: Uint8Array | null
 }
 
-export interface LocationUpdateData {
-  lat: number
-  lon: number
-  accuracy_m: number
-  timestamp: number // unix seconds
-  location_name: string
-}
-
 const PROTO_DEFINITION = `
   syntax = "proto3";
   package tinyweb;
@@ -180,14 +172,6 @@ const PROTO_DEFINITION = `
     bytes payload_ciphertext = 4;
     repeated RecipientKeyWrap keywraps = 5;
     bytes signature = 6;
-  }
-
-  message LocationUpdate {
-    double lat = 1;
-    double lon = 2;
-    uint32 accuracy_m = 3;
-    uint64 timestamp = 4;
-    string location_name = 5;
   }
 
   message DeviceCertificate {
@@ -377,7 +361,6 @@ interface Types {
   ConversationList: protobuf.Type
   ClientRequest: protobuf.Type
   Envelope: protobuf.Type
-  LocationUpdate: protobuf.Type
   DeviceCertificate: protobuf.Type
   GroupMessage: protobuf.Type
   GroupKeyShare: protobuf.Type
@@ -407,7 +390,6 @@ function types(): Types {
     ConversationList: root.lookupType('tinyweb.ConversationList'),
     ClientRequest: root.lookupType('tinyweb.ClientRequest'),
     Envelope: root.lookupType('tinyweb.Envelope'),
-    LocationUpdate: root.lookupType('tinyweb.LocationUpdate'),
     DeviceCertificate: root.lookupType('tinyweb.DeviceCertificate'),
     GroupMessage: root.lookupType('tinyweb.GroupMessage'),
     GroupKeyShare: root.lookupType('tinyweb.GroupKeyShare'),
@@ -607,8 +589,7 @@ export function deserializeClientRequest(bytes: Uint8Array): TinyClientRequest {
 // ---- Envelope (same field layout as ClientRequest) ----
 
 /**
- * Serialize a submission as an Envelope. Location updates are
- * envelopes on the wire (see utils/envelope.ts); the encoding is
+ * Serialize a submission as an Envelope. The encoding is
  * byte-identical to the ClientRequest layout, only the protobuf
  * type — and the signing domain — differ.
  */
@@ -638,26 +619,6 @@ export function serializeEnvelope(req: TinyClientRequest): Uint8Array {
 export function deserializeEnvelope(bytes: Uint8Array): TinyClientRequest {
   const t = types()
   return clientRequestFromDecoded(t.Envelope.decode(bytes))
-}
-
-// ---- LocationUpdate ----
-
-export function decodeLocationUpdate(bytes: Uint8Array): LocationUpdateData {
-  const t = types()
-  const loc = t.LocationUpdate.decode(bytes) as unknown as {
-    lat: number
-    lon: number
-    accuracy_m?: number
-    timestamp?: unknown
-    location_name?: string
-  }
-  return {
-    lat: loc.lat,
-    lon: loc.lon,
-    accuracy_m: loc.accuracy_m || 0,
-    timestamp: Number(loc.timestamp || 0),
-    location_name: loc.location_name || '',
-  }
 }
 
 // ---- DeviceCertificate (content.proto; enrollment, Phase B3) ----

@@ -1,47 +1,11 @@
-//! `/sync/*` except pairing, and `/gossip/peers`.
+//! `/sync/*` except pairing.
 
-use serde_json::json;
 
 use crate::api::ApiState;
 use crate::api::http::{MAX_BODY_BYTES, Request, Response};
 use crate::api::auth::authenticate_enrolled;
-use crate::sync::{hex_decode, hex_decode_32, hex_encode};
+use crate::sync::{hex_decode, hex_decode_32};
 use crate::blobs::routes::blob_bytes_response;
-
-fn gossip_peers_json_response(state: &ApiState) -> Response {
-    let peers = {
-        let store = crate::store::lock_store(&state.store);
-        store.gossip_peers_fetch_all()
-    };
-    let peers = match peers {
-        Ok(p) => p,
-        Err(_) => return Response::json_error(500, "Failed to fetch peers"),
-    };
-    let mut peer_objs = Vec::new();
-    for peer in &peers {
-        let mut obj = json!({
-            "hostname": peer.hostname,
-            "gossip_port": peer.gossip_port,
-            "api_port": peer.api_port,
-            "first_seen": peer.first_seen,
-            "last_seen": peer.last_seen,
-        });
-        if !peer.tags.is_empty() {
-            obj["tags"] = json!(peer.tags);
-        }
-        // C adds the hex pubkey when any of its 32 bytes is set.
-        if peer.node_pubkey.iter().any(|b| *b != 0) {
-            obj["node_pubkey"] = json!(hex_encode(&peer.node_pubkey));
-        }
-        peer_objs.push(obj);
-    }
-    let body = json!({ "peers": peer_objs, "count": peers.len() });
-    Response::json(200, body.to_string())
-}
-
-pub(crate) fn handle_get_peers(state: &ApiState) -> Response {
-    gossip_peers_json_response(state)
-}
 
 fn sync_reject(context: &str, reason: &str) {
     eprintln!("api sync: rejected {context}: {reason}");
