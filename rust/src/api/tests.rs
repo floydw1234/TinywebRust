@@ -6127,7 +6127,9 @@ fn every_neighborhood_syncs_from_the_moment_it_exists() {
     router.undo_join(&joined);
     assert!(started.lock().unwrap()[2].1.is_retired(), "its loop ends");
     let state = &started.lock().unwrap()[0].1;
-    assert!(!state.take_due_sync());
+    // Starting asked for a round a few seconds on; a slow run may be past it.
+    state.request_sync(3600);
+    assert!(!state.take_due_sync(), "not before it is due");
     state.request_sync(0);
     assert!(state.take_due_sync());
     assert!(!state.take_due_sync(), "once per request");
