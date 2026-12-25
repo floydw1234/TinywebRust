@@ -923,10 +923,12 @@ pub struct BoxScanner {
 impl BoxScanner {
     /// A scanner with the shipped default classifier (ONNX when
     /// it builds, wordlist fallback otherwise).
+    #[cfg(test)]
     pub fn new(node_signing: SigningKey, reader: Keystore) -> Result<Self> {
         Self::with_classifier(node_signing, reader, default_classifier())
     }
 
+    #[cfg(test)]
     /// A scanner with an explicit classifier (tests, fallback).
     pub fn with_classifier(
         node_signing: SigningKey,
@@ -952,17 +954,6 @@ impl BoxScanner {
             reader_pubkey,
             reader,
         })
-    }
-
-    /// Which classifier path shipped (`onnx-minilm` or
-    /// `wordlist-fallback`).
-    pub fn classifier_name(&self) -> &'static str {
-        self.classifier.name()
-    }
-
-    /// This box's node (signing) public key.
-    pub fn node_pubkey(&self) -> &[u8; PUBKEY_SIZE] {
-        &self.node_pubkey
     }
 
     /// This box's reader (encryption) public key.

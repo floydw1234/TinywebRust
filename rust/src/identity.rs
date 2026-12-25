@@ -32,7 +32,9 @@ use ed25519_dalek::{Signature, Signer, SigningKey, Verifier, VerifyingKey};
 use sha2::{Digest, Sha256};
 
 use crate::keystore::{Keystore, MemberKeystore, SIGN_PUBKEY_SIZE};
-use crate::proto::{DeviceCertificate, DeviceRevocation};
+use crate::proto::DeviceCertificate;
+#[cfg(test)]
+use crate::proto::DeviceRevocation;
 
 /// Domain separator for the device-certificate signing digest.
 pub const DEVICE_CERT_DOMAIN: &[u8] = b"TWDEVCERT\0";
@@ -260,6 +262,7 @@ fn verify_device_certificate_inner(cert: &DeviceCertificate, now: u64) -> Result
 // Device revocations
 // ---------------------------------------------------------------------------
 
+#[cfg(test)]
 /// Create a device revocation: `member` withdraws its vouch for
 /// `device_pubkey` at `revoked_at`. `reason` is free-form
 /// ("lost", "replaced", ...) and may be empty.
@@ -281,6 +284,7 @@ pub fn create_device_revocation(
     })
 }
 
+#[cfg(test)]
 /// Verify a device revocation: field shapes and the member-key
 /// signature over the revocation digest. Every rejection is
 /// logged with its reason before the error is returned.
@@ -298,6 +302,7 @@ pub fn verify_device_revocation(rev: &DeviceRevocation) -> Result<()> {
     }
 }
 
+#[cfg(test)]
 fn verify_device_revocation_inner(rev: &DeviceRevocation) -> Result<()> {
     let member_pubkey = pubkey_arg(&rev.member_pubkey, "member_pubkey")?;
     let device_pubkey = pubkey_arg(&rev.device_pubkey, "device_pubkey")?;
@@ -989,6 +994,7 @@ pub fn verify_remote_invite(
     }
 }
 
+#[cfg(test)]
 /// Word key for a remote invite (UX revision 2):
 /// `SHA256("TWREMOTEWORDS1\0" || invite_id (16 raw) || words)` where
 /// `words` is the 3 words lowercased, trimmed, joined by one space.

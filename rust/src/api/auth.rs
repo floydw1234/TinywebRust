@@ -70,6 +70,7 @@ impl RequestAuthResult {
     }
 }
 
+#[cfg(test)]
 /// Pre-body-binding TWREQUEST digest (no `SHA256(body)` term).
 /// Used in tests to assert such signatures are rejected.
 pub fn compute_request_digest_legacy(
@@ -105,6 +106,7 @@ pub fn parse_nonce(header: &str) -> Option<[u8; 16]> {
     <[u8; 16]>::try_from(hex_decode(header)?.as_slice()).ok()
 }
 
+#[cfg(test)]
 /// The request signing digest (current clients):
 /// `SHA256("TWREQUEST\0" || method || uri || query? || timestamp || pubkey32 || SHA256(body))`.
 /// `query` is included only when non-empty (C `hm->query.len > 0`).

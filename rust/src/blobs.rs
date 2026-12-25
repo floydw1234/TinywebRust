@@ -64,13 +64,19 @@ pub(crate) mod tables;
 use std::fmt;
 use std::path::{Path, PathBuf};
 
-use ed25519_dalek::{Signature, Signer, SigningKey, Verifier, VerifyingKey};
+use ed25519_dalek::{Signature, Verifier, VerifyingKey};
+#[cfg(test)]
+use ed25519_dalek::{Signer, SigningKey};
 use prost::Message as _;
 use sha2::{Digest, Sha256};
 
 use crate::content::{ContentKind, ReadTable, Rejection, Rules, Sound, Then};
-use crate::keystore::{self, MemberKeystore};
-use crate::proto::{BlobAnnouncement, Envelope, EnvelopeHeader};
+use crate::keystore;
+#[cfg(test)]
+use crate::keystore::MemberKeystore;
+use crate::proto::{BlobAnnouncement, Envelope};
+#[cfg(test)]
+use crate::proto::EnvelopeHeader;
 use crate::sessions::{GROUP_ID_SIZE, SESSION_ID_SIZE};
 use crate::store::{Store, PUBKEY_SIZE};
 use crate::validation;
@@ -200,6 +206,7 @@ fn key_arg<'a>(field: &'a [u8], name: &str) -> Result<&'a [u8; PUBKEY_SIZE]> {
         .map_err(|_| malformed(&format!("{name} is not {PUBKEY_SIZE} bytes")))
 }
 
+#[cfg(test)]
 fn sign_digest_with(signing: &SigningKey, digest: &[u8; 32]) -> Vec<u8> {
     signing.sign(digest).to_bytes().to_vec()
 }
@@ -276,6 +283,7 @@ pub fn blob_digest(announcement: &BlobAnnouncement) -> [u8; 32] {
     hasher.finalize().into()
 }
 
+#[cfg(test)]
 /// Build one signed blob envelope issuing `announcement` as
 /// a new version, signed by the device key `device_label` of
 /// member `actor`. The record's actor fields are filled in
@@ -306,6 +314,7 @@ pub fn build_blob_envelope(
     build_blob_envelope_with_keys(&actor_member_pubkey, &device_signing, announcement)
 }
 
+#[cfg(test)]
 /// [`build_blob_envelope`] with the acting member's pubkey
 /// and device signing key given directly.
 pub fn build_blob_envelope_with_keys(

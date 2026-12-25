@@ -12,12 +12,19 @@ pub(crate) mod tables;
 
 use std::fmt;
 
+#[cfg(test)]
 use ed25519_dalek::{Signer, SigningKey};
-use serde_json::{json, Value};
+use serde_json::Value;
+#[cfg(test)]
+use serde_json::json;
 
 use crate::content::{ContentKind, Length, ReadTable, Rejection, Rules, Sound, TextLimit, TooLong};
-use crate::keystore::{self, MemberKeystore};
-use crate::proto::{Envelope, EnvelopeHeader};
+use crate::keystore;
+#[cfg(test)]
+use crate::keystore::MemberKeystore;
+use crate::proto::Envelope;
+#[cfg(test)]
+use crate::proto::EnvelopeHeader;
 use crate::store::{DatasetKind, Store, PUBKEY_SIZE};
 use crate::validation;
 
@@ -103,6 +110,7 @@ fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
 
+#[cfg(test)]
 fn device_signing(actor: &MemberKeystore, label: &str) -> Result<SigningKey> {
     let ks = actor
         .device_keystore(label)
@@ -112,10 +120,12 @@ fn device_signing(actor: &MemberKeystore, label: &str) -> Result<SigningKey> {
         .map_err(|e| malformed(&format!("device secret invalid: {e}")))
 }
 
+#[cfg(test)]
 fn sign_digest_with(signing: &SigningKey, digest: &[u8; 32]) -> [u8; 64] {
     signing.sign(digest).to_bytes()
 }
 
+#[cfg(test)]
 pub fn house_announcement_payload_json(text: &str) -> Vec<u8> {
     json!({ "text": text }).to_string().into_bytes()
 }
@@ -137,6 +147,7 @@ pub fn parse_house_announcement_payload(payload: &[u8]) -> Result<String> {
     Ok(text.to_string())
 }
 
+#[cfg(test)]
 /// Build one signed house-announcement envelope.
 pub fn build_house_announcement_envelope(
     actor: &MemberKeystore,
@@ -154,6 +165,7 @@ pub fn build_house_announcement_envelope(
     )
 }
 
+#[cfg(test)]
 pub fn build_house_announcement_envelope_with_keys(
     _actor_member_pubkey: &[u8; PUBKEY_SIZE],
     device_signing: &SigningKey,

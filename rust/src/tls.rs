@@ -148,12 +148,14 @@ pub fn ensure_rustls_crypto_provider() {
     });
 }
 
+#[cfg(test)]
 /// Refuse the handshake unless the peer certificate DER matches `expected`.
 #[derive(Debug)]
 pub struct PinnedServerCertVerifier {
     pub expected: String,
 }
 
+#[cfg(test)]
 impl rustls::client::danger::ServerCertVerifier for PinnedServerCertVerifier {
     fn verify_server_cert(
         &self,
@@ -196,6 +198,7 @@ impl rustls::client::danger::ServerCertVerifier for PinnedServerCertVerifier {
     }
 }
 
+#[cfg(test)]
 fn client_config_with_verifier(
     verifier: Arc<dyn rustls::client::danger::ServerCertVerifier>,
 ) -> Arc<rustls::ClientConfig> {
@@ -208,6 +211,7 @@ fn client_config_with_verifier(
     )
 }
 
+#[cfg(test)]
 /// TLS client config that pins a single peer box certificate.
 pub fn pinned_client_config(expected_sha256: &str) -> Arc<rustls::ClientConfig> {
     client_config_with_verifier(Arc::new(PinnedServerCertVerifier {

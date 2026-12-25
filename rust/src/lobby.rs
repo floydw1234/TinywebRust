@@ -13,13 +13,19 @@ pub(crate) mod tables;
 
 use std::fmt;
 
-use ed25519_dalek::{Signature, Signer, SigningKey, Verifier, VerifyingKey};
+use ed25519_dalek::{Signature, Verifier, VerifyingKey};
+#[cfg(test)]
+use ed25519_dalek::{Signer, SigningKey};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 
 use crate::content::{ContentKind, Keep, ReadTable, Rejection, Rules, Sound};
-use crate::keystore::{self, MemberKeystore};
-use crate::proto::{Envelope, EnvelopeHeader};
+use crate::keystore;
+#[cfg(test)]
+use crate::keystore::MemberKeystore;
+use crate::proto::Envelope;
+#[cfg(test)]
+use crate::proto::EnvelopeHeader;
 use crate::store::{Store, PUBKEY_SIZE};
 use crate::validation;
 
@@ -311,10 +317,12 @@ fn verify_digest_signature(
         .map_err(|_| Error::BadSignature)
 }
 
+#[cfg(test)]
 fn sign_digest_with(signing: &SigningKey, digest: &[u8; 32]) -> [u8; 64] {
     signing.sign(digest).to_bytes()
 }
 
+#[cfg(test)]
 fn device_signing(actor: &MemberKeystore, label: &str) -> Result<SigningKey> {
     let ks = actor
         .device_keystore(label)
@@ -335,6 +343,7 @@ fn check_actor_enrolled(
         .map_err(|e| Error::ActorNotEnrolled(crate::store::actor_gate_message(e)))
 }
 
+#[cfg(test)]
 fn build_envelope(
     content_type: u32,
     ts: u64,
@@ -364,6 +373,7 @@ fn build_envelope(
     Ok(envelope)
 }
 
+#[cfg(test)]
 pub fn build_lobby_presence_envelope(
     actor: &MemberKeystore,
     device_label: &str,
@@ -376,6 +386,7 @@ pub fn build_lobby_presence_envelope(
     build_lobby_presence_envelope_with_keys(&actor_member_pubkey, &device_signing, room, action, ts)
 }
 
+#[cfg(test)]
 pub fn build_lobby_presence_envelope_with_keys(
     actor_member_pubkey: &[u8; PUBKEY_SIZE],
     device_signing: &SigningKey,
@@ -463,6 +474,7 @@ fn verify_lobby_presence_envelope_inner(
     Ok(record)
 }
 
+#[cfg(test)]
 pub fn build_lobby_signal_envelope(
     actor: &MemberKeystore,
     device_label: &str,
@@ -487,6 +499,7 @@ pub fn build_lobby_signal_envelope(
     )
 }
 
+#[cfg(test)]
 pub fn build_lobby_signal_envelope_with_keys(
     from_member_pubkey: &[u8; PUBKEY_SIZE],
     device_signing: &SigningKey,

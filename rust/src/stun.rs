@@ -124,6 +124,7 @@ fn encode_xor_mapped_address(mapped: SocketAddr, txn_id: &[u8]) -> Option<Vec<u8
     Some(attr)
 }
 
+#[cfg(test)]
 /// Parse XOR-MAPPED-ADDRESS from a Binding Success response (tests).
 pub fn xor_mapped_address(response: &[u8]) -> Option<SocketAddr> {
     if response.len() < 20 {
@@ -155,6 +156,7 @@ pub fn xor_mapped_address(response: &[u8]) -> Option<SocketAddr> {
     None
 }
 
+#[cfg(test)]
 fn decode_xor_mapped_address(value: &[u8], txn_id: &[u8]) -> Option<SocketAddr> {
     if value.len() < 4 {
         return None;
@@ -180,6 +182,7 @@ fn decode_xor_mapped_address(value: &[u8], txn_id: &[u8]) -> Option<SocketAddr> 
     }
 }
 
+#[cfg(test)]
 /// Sample RFC 5389 Binding Request (magic cookie + transaction id).
 pub fn sample_binding_request() -> Vec<u8> {
     let mut req = vec![0u8; 20];

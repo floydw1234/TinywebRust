@@ -21,10 +21,11 @@ pub(crate) mod paths;
 pub(crate) mod auth;
 pub(crate) mod http;
 
+pub use self::auth::{RequestReplayCache, validate_request_auth_at};
+#[cfg(test)]
 pub use self::auth::{
     compute_request_digest, compute_request_digest_legacy, compute_request_digest_with_nonce,
-    parse_nonce, REQUEST_FUTURE_SKEW, REQUEST_TIMESTAMP_WINDOW, RequestAuthResult,
-    RequestReplayCache, validate_request_auth_at,
+    REQUEST_FUTURE_SKEW, REQUEST_TIMESTAMP_WINDOW, RequestAuthResult,
 };
 pub use self::bench::validate_dev_bench_dir;
 pub use self::datasets::{

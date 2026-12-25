@@ -32,13 +32,19 @@ pub(crate) mod tables;
 
 use std::fmt;
 
-use ed25519_dalek::{Signature, Signer, SigningKey, Verifier, VerifyingKey};
+use ed25519_dalek::{Signature, Verifier, VerifyingKey};
+#[cfg(test)]
+use ed25519_dalek::{Signer, SigningKey};
 use prost::Message as _;
 use sha2::{Digest, Sha256};
 
 use crate::content::{ContentKind, ReadTable, Rejection, Rules, Sound};
-use crate::keystore::{self, MemberKeystore};
-use crate::proto::{Envelope, EnvelopeHeader, MessageReaction};
+use crate::keystore;
+#[cfg(test)]
+use crate::keystore::MemberKeystore;
+use crate::proto::{Envelope, MessageReaction};
+#[cfg(test)]
+use crate::proto::EnvelopeHeader;
 use crate::store::{Store, PUBKEY_SIZE};
 use crate::validation;
 
@@ -123,6 +129,7 @@ fn key_arg<'a>(field: &'a [u8], name: &str) -> Result<&'a [u8; PUBKEY_SIZE]> {
         .map_err(|_| malformed(&format!("{name} is not {PUBKEY_SIZE} bytes")))
 }
 
+#[cfg(test)]
 fn sign_digest_with(signing: &SigningKey, digest: &[u8; 32]) -> Vec<u8> {
     signing.sign(digest).to_bytes().to_vec()
 }
@@ -163,6 +170,7 @@ pub fn reaction_digest(reaction: &MessageReaction) -> [u8; 32] {
     hasher.finalize().into()
 }
 
+#[cfg(test)]
 /// Build one signed reaction envelope issuing `reaction` as a
 /// new version, signed by the device key `device_label` of
 /// member `actor`. The record's `actor_member_pubkey` and
@@ -189,6 +197,7 @@ pub fn build_reaction_envelope(
     build_reaction_envelope_with_keys(&actor_member_pubkey, &device_signing, reaction)
 }
 
+#[cfg(test)]
 /// [`build_reaction_envelope`] with the acting member's
 /// pubkey and device signing key given directly.
 pub fn build_reaction_envelope_with_keys(

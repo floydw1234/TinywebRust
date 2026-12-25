@@ -40,12 +40,15 @@ use std::fmt;
 use crypto_box::{
     aead::Aead, PublicKey, SalsaBox, SecretKey,
 };
+#[cfg(test)]
 use zeroize::Zeroizing;
 
-use crate::keystore::{
-    self, ed25519_pk_to_curve25519, fill_random, secretbox_easy, secretbox_open_easy, Keystore,
-};
-use crate::proto::{Envelope, Message, MessageRecipientKeyWrap, RecipientKeyWrap};
+use crate::keystore::{self, secretbox_open_easy, Keystore};
+#[cfg(test)]
+use crate::keystore::{ed25519_pk_to_curve25519, fill_random, secretbox_easy};
+use crate::proto::{Envelope, Message, RecipientKeyWrap};
+#[cfg(test)]
+use crate::proto::MessageRecipientKeyWrap;
 
 /// X25519/Ed25519 public key size (`PUBKEY_SIZE` in `encryption.h`).
 pub const PUBKEY_SIZE: usize = 32;
@@ -61,6 +64,7 @@ pub const SYMMETRIC_KEY_SIZE: usize = 32;
 pub const MAX_PLAINTEXT_SIZE: usize = 2048;
 /// Maximum ciphertext size (`MAX_CIPHERTEXT_SIZE`): plaintext + MAC.
 pub const MAX_CIPHERTEXT_SIZE: usize = MAX_PLAINTEXT_SIZE + MAC_SIZE;
+#[cfg(test)]
 /// Maximum number of recipients (`MAX_RECIPIENTS`).
 pub const MAX_RECIPIENTS: usize = 50;
 /// Size of each wrapped symmetric key (`ENCRYPTED_KEY_SIZE`): key + MAC.
@@ -122,6 +126,7 @@ fn crypto(msg: &str) -> Error {
 // the payload secretbox itself lives in `keystore`)
 // ---------------------------------------------------------------------------
 
+#[cfg(test)]
 /// libsodium `crypto_box_easy` with the `salsa20` (XSalsa20-Poly1305)
 /// construction: X25519 agreement between `ephemeral_secret` and
 /// `recipient_pubkey`, HSalsa20 key derivation, then secretbox.
@@ -164,6 +169,7 @@ fn box_open_easy(
 // are byte-for-byte copies of each other apart from the wrap type)
 // ---------------------------------------------------------------------------
 
+#[cfg(test)]
 /// One recipient's wrap, as raw fields shared by `RecipientKeyWrap`
 /// and `MessageRecipientKeyWrap`.
 struct WrapFields {
@@ -172,6 +178,7 @@ struct WrapFields {
     wrapped_key: Vec<u8>,
 }
 
+#[cfg(test)]
 /// The encrypted payload plus wraps, before they are mapped onto a
 /// specific protobuf type.
 struct SealedPayload {
@@ -181,6 +188,7 @@ struct SealedPayload {
     keywraps: Vec<WrapFields>,
 }
 
+#[cfg(test)]
 /// The body of C `encrypt_envelope_payload`/`encrypt_message_payload`,
 /// which are identical apart from the target struct.
 fn seal_payload(
@@ -310,6 +318,7 @@ fn open_payload<'a>(
 // Public API
 // ---------------------------------------------------------------------------
 
+#[cfg(test)]
 /// Encrypt `plaintext` for `recipient_pubkeys` (Ed25519 keys) and
 /// populate `envelope`'s `payload_nonce`, `ephemeral_pubkey`,
 /// `payload_ciphertext` and `keywraps` (C `encrypt_envelope_payload`).
@@ -353,6 +362,7 @@ pub fn decrypt_envelope_payload(envelope: &Envelope, keystore: &Keystore) -> Res
     )
 }
 
+#[cfg(test)]
 /// Encrypt `plaintext` for `recipient_pubkeys` (Ed25519 keys) and
 /// populate `message`'s payload fields (C `encrypt_message_payload`).
 /// Identical wire behaviour to [`encrypt_envelope_payload`].
@@ -397,6 +407,7 @@ pub fn decrypt_message_payload(message: &Message, keystore: &Keystore) -> Result
 // Single-key wraps (sender-session key shares, DESIGN.md §9)
 // ---------------------------------------------------------------------------
 
+#[cfg(test)]
 /// Wrap one specific 32-byte key for one recipient, using the
 /// same `crypto_box` machinery as the payload key wraps above:
 /// a fresh ephemeral X25519 keypair seals `key` to the
@@ -467,6 +478,7 @@ pub fn unwrap_wrapped_key(
         .map_err(|_| crypto("unwrapped key is not 32 bytes"))
 }
 
+#[cfg(test)]
 /// [`encrypt_envelope_payload`] using the module-level keystore
 /// singleton, for call sites shaped like the C code.
 pub fn encrypt_envelope_payload_global(

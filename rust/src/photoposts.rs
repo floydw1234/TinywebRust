@@ -14,13 +14,19 @@ pub(crate) mod tables;
 
 use std::fmt;
 
-use ed25519_dalek::{Signature, Signer, SigningKey, Verifier, VerifyingKey};
+use ed25519_dalek::{Signature, Verifier, VerifyingKey};
+#[cfg(test)]
+use ed25519_dalek::{Signer, SigningKey};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 
 use crate::content::{ContentKind, Length, ReadTable, Rejection, Rules, Sound, TextLimit, TooLong};
-use crate::keystore::{self, MemberKeystore};
-use crate::proto::{Envelope, EnvelopeHeader};
+use crate::keystore;
+#[cfg(test)]
+use crate::keystore::MemberKeystore;
+use crate::proto::Envelope;
+#[cfg(test)]
+use crate::proto::EnvelopeHeader;
 use crate::store::{Store, PUBKEY_SIZE};
 use crate::validation;
 
@@ -255,10 +261,12 @@ fn verify_digest_signature(
         .map_err(|_| Error::BadSignature)
 }
 
+#[cfg(test)]
 fn sign_digest_with(signing: &SigningKey, digest: &[u8; 32]) -> [u8; 64] {
     signing.sign(digest).to_bytes()
 }
 
+#[cfg(test)]
 fn device_signing(actor: &MemberKeystore, label: &str) -> Result<SigningKey> {
     let ks = actor
         .device_keystore(label)
@@ -268,6 +276,7 @@ fn device_signing(actor: &MemberKeystore, label: &str) -> Result<SigningKey> {
         .map_err(|e| malformed(&format!("device secret invalid: {e}")))
 }
 
+#[cfg(test)]
 /// Build one signed photo-post envelope.
 pub fn build_photo_post_envelope(
     actor: &MemberKeystore,
@@ -287,6 +296,7 @@ pub fn build_photo_post_envelope(
     )
 }
 
+#[cfg(test)]
 pub fn build_photo_post_envelope_with_keys(
     poster_member_pubkey: &[u8; PUBKEY_SIZE],
     device_signing: &SigningKey,

@@ -18,13 +18,19 @@ pub(crate) mod tables;
 
 use std::fmt;
 
-use ed25519_dalek::{Signature, Signer, SigningKey, Verifier, VerifyingKey};
+use ed25519_dalek::{Signature, Verifier, VerifyingKey};
+#[cfg(test)]
+use ed25519_dalek::{Signer, SigningKey};
 use prost::Message as _;
 use sha2::{Digest, Sha256};
 
 use crate::content::{ContentKind, Here, ReadTable, Refusal, Rejection, Rules, Sound};
-use crate::keystore::{self, MemberKeystore};
-use crate::proto::{Envelope, EnvelopeHeader, WatchLibraryItem, WatchProgress};
+use crate::keystore;
+#[cfg(test)]
+use crate::keystore::MemberKeystore;
+use crate::proto::{Envelope, WatchLibraryItem, WatchProgress};
+#[cfg(test)]
+use crate::proto::EnvelopeHeader;
 use crate::store::{Store, PUBKEY_SIZE};
 use crate::validation;
 
@@ -75,6 +81,7 @@ fn key_arg<'a>(field: &'a [u8], name: &str) -> Result<&'a [u8; PUBKEY_SIZE]> {
     <&[u8; PUBKEY_SIZE]>::try_from(field).map_err(|_| malformed(&format!("{name} is not {PUBKEY_SIZE} bytes")))
 }
 
+#[cfg(test)]
 fn sign_digest_with(signing: &SigningKey, digest: &[u8; 32]) -> Vec<u8> { signing.sign(digest).to_bytes().to_vec() }
 fn verify_digest_signature(pubkey: &[u8; PUBKEY_SIZE], digest: &[u8; 32], signature: &[u8]) -> Result<()> {
     let signature = <&[u8; 64]>::try_from(signature).map_err(|_| malformed("signature is not 64 bytes"))?;
@@ -146,6 +153,7 @@ pub fn format_content_type(format: &str) -> &'static str {
     }
 }
 
+#[cfg(test)]
 fn build_envelope(content_type: u32, updated_at: u64, device_pk: [u8; 32], signing: &SigningKey, payload: Vec<u8>) -> Result<Envelope> {
     let mut envelope = Envelope {
         header: Some(EnvelopeHeader { version: 1, content_type, schema_version: 1, timestamp: updated_at, sender_pubkey: device_pk.to_vec(), recipients_pubkey: Vec::new(), group_id: Vec::new() }),
@@ -156,6 +164,7 @@ fn build_envelope(content_type: u32, updated_at: u64, device_pk: [u8; 32], signi
     Ok(envelope)
 }
 
+#[cfg(test)]
 fn device_signing(actor: &MemberKeystore, label: &str) -> Result<(Vec<u8>, SigningKey)> {
     let mpk = actor.member_public_key()?;
     let ks = actor.device_keystore(label).ok_or_else(|| malformed(&format!("no device key labelled {label:?}")))?;
@@ -164,11 +173,13 @@ fn device_signing(actor: &MemberKeystore, label: &str) -> Result<(Vec<u8>, Signi
     Ok((mpk.to_vec(), signing))
 }
 
+#[cfg(test)]
 pub fn build_watch_item_envelope(actor: &MemberKeystore, device_label: &str, item: &WatchLibraryItem) -> Result<Envelope> {
     let (mpk, signing) = device_signing(actor, device_label)?;
     build_watch_item_envelope_with_keys(&<[u8; 32]>::try_from(mpk.as_slice()).unwrap(), &signing, item)
 }
 
+#[cfg(test)]
 pub fn build_watch_item_envelope_with_keys(actor_member_pubkey: &[u8; PUBKEY_SIZE], device_signing: &SigningKey, item: &WatchLibraryItem) -> Result<Envelope> {
     let device_pk = device_signing.verifying_key().to_bytes();
     let mut record = item.clone();
@@ -183,11 +194,13 @@ pub fn build_watch_item_envelope_with_keys(actor_member_pubkey: &[u8; PUBKEY_SIZ
     build_envelope(CONTENT_WATCH_LIBRARY_ITEM, record.updated_at, device_pk, device_signing, record.encode_to_vec())
 }
 
+#[cfg(test)]
 pub fn build_watch_progress_envelope(actor: &MemberKeystore, device_label: &str, progress: &WatchProgress) -> Result<Envelope> {
     let (mpk, signing) = device_signing(actor, device_label)?;
     build_watch_progress_envelope_with_keys(&<[u8; 32]>::try_from(mpk.as_slice()).unwrap(), &signing, progress)
 }
 
+#[cfg(test)]
 pub fn build_watch_progress_envelope_with_keys(actor_member_pubkey: &[u8; PUBKEY_SIZE], device_signing: &SigningKey, progress: &WatchProgress) -> Result<Envelope> {
     let device_pk = device_signing.verifying_key().to_bytes();
     let mut record = progress.clone();

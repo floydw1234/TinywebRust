@@ -1,11 +1,16 @@
 //! The phones each member has, and the ones taken off.
 
 use rusqlite::{Connection, params};
+#[cfg(test)]
 use sha2::{Digest, Sha256};
 use prost::Message as _;
 
-use crate::store::{blob_to_opt_pubkey, hex_encode_pubkey, invalid, PUBKEY_SIZE, Result, Store};
-use crate::proto::{DeviceCertificate, DeviceRevocation};
+use crate::store::{blob_to_opt_pubkey, hex_encode_pubkey, PUBKEY_SIZE, Result, Store};
+#[cfg(test)]
+use crate::store::invalid;
+use crate::proto::DeviceCertificate;
+#[cfg(test)]
+use crate::proto::DeviceRevocation;
 
 /// Lifecycle status of a row in the `devices` table
 /// (DESIGN.md §3.1).
@@ -146,6 +151,7 @@ impl Store {
         Ok(changed)
     }
 
+    #[cfg(test)]
     /// Record a member's device certificate (enrollment's write
     /// path). The certificate is verified first — signature and
     /// expiry at `now` — and an invalid one is rejected (the
@@ -245,6 +251,7 @@ impl Store {
         Ok(changed > 0)
     }
 
+    #[cfg(test)]
     /// Apply a signed device revocation (the gossiped record):
     /// the member-key signature is verified first (rejections
     /// are logged by the `identity` module), then the device is
