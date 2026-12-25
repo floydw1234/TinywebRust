@@ -756,6 +756,34 @@ fn push_device(
 /// enrolled + currently trusted devices, and the parental
 /// visibility rule for children in the conversation whose
 /// parents are not themselves members.
+/// The trusted devices of the group's other members that a sender
+/// session cannot reach: none of its shares came through this box to
+/// them. A message under such a session is one they could never read
+/// (Dec 25: an iPhone kept sending under a session the Android in the
+/// same neighborhood never held, so its posts showed "[could not
+/// decrypt]"), so the submit path refuses it as retired and the sender
+/// rotates to a session shared with every device. Only the group's
+/// members count, the people the message is addressed to: the sender's
+/// own other devices and the parents a kid's visibility adds are not
+/// what this guards, and their shares are left as they were.
+pub fn session_misses_devices(
+    store: &Store,
+    group_id: &[u8],
+    sender_member: &[u8; PUBKEY_SIZE],
+    session_id: &[u8],
+    now: u64,
+) -> Result<Vec<([u8; PUBKEY_SIZE], [u8; PUBKEY_SIZE])>> {
+    let reach = store.session_share_reach(session_id)?;
+    let sender_device = reach.first().map(|(device, _)| *device).unwrap_or([0u8; PUBKEY_SIZE]);
+    let reached: std::collections::BTreeSet<[u8; PUBKEY_SIZE]> = reach.iter().map(|(_, device)| *device).collect();
+    let members = store.conversation_members(group_id)?;
+    Ok(compute_distribution(store, group_id, sender_member, &sender_device, now)?
+        .devices
+        .into_iter()
+        .filter(|(member, device)| member != sender_member && members.contains(member) && !reached.contains(device))
+        .collect())
+}
+
 pub fn compute_distribution(
     store: &Store,
     group_id: &[u8],

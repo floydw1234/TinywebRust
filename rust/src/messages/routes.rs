@@ -299,6 +299,25 @@ pub(crate) fn handle_submit_message(state: &ApiState, request: &Request) -> Resp
                 Ok(false) => {}
                 Err(_) => return Response::json_error(500, "Store error"),
             }
+            match crate::sessions::session_misses_devices(&store, &header.group_id, &sender, &msg.session_id, now_epoch()) {
+                Ok(missed) if missed.is_empty() => {}
+                Ok(missed) => {
+                    eprintln!(
+                        "api groups: rejected group message from {}: session {} does not reach {} device(s) of group {} (first {} of member {}); the sender must rotate",
+                        hex_encode(&sender),
+                        hex_encode(&msg.session_id),
+                        missed.len(),
+                        hex_encode(&header.group_id),
+                        hex_encode(&missed[0].1[..4]),
+                        hex_encode(&missed[0].0[..4]),
+                    );
+                    return Response::json_error(
+                        403,
+                        "Session retired: it does not reach every device in the group; rotate the session",
+                    );
+                }
+                Err(_) => return Response::json_error(500, "Store error"),
+            }
         }
         }
     } else if !msg.session_id.is_empty() {

@@ -234,6 +234,29 @@ impl Store {
         Ok(())
     }
 
+    /// Where one session's shares went through this box: the
+    /// sending device and each recipient device, from the share
+    /// log. Empty when none of its shares came through here.
+    pub fn session_share_reach(
+        &self,
+        session_id: &[u8],
+    ) -> Result<Vec<([u8; PUBKEY_SIZE], [u8; PUBKEY_SIZE])>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT sender_device_pubkey, recipient_device_pubkey FROM group_key_shares WHERE session_id = ?",
+        )?;
+        let rows = stmt.query_map(params![session_id], |row| {
+            Ok((row.get::<_, Vec<u8>>(0)?, row.get::<_, Vec<u8>>(1)?))
+        })?;
+        let mut out = Vec::new();
+        for r in rows {
+            let (sender, recipient) = r?;
+            if let (Ok(s), Ok(d)) = (<[u8; PUBKEY_SIZE]>::try_from(sender.as_slice()), <[u8; PUBKEY_SIZE]>::try_from(recipient.as_slice())) {
+                out.push((s, d));
+            }
+        }
+        Ok(out)
+    }
+
     /// All recorded share envelopes for one session, oldest
     /// first, as serialized `Envelope` bytes.
     pub fn shares_for_session(&self, session_id: &[u8]) -> Result<Vec<Vec<u8>>> {

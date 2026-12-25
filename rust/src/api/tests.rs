@@ -10599,6 +10599,65 @@ fn group_session_messages_end_to_end_via_api() {
     assert!(decrypt_text(&state, &d, &msg_a).is_err());
 }
 
+/// Dec 25, bug 2: on the Android the iPhone's bulletin posts showed
+/// "[could not decrypt]". The iPhone kept sending under an old session
+/// whose shares never reached the Android's device. A session that does
+/// not reach every other member's trusted devices is refused as retired,
+/// and a rotated session that does is accepted.
+#[test]
+fn a_session_that_misses_a_members_device_is_refused_until_rotated() {
+    let state = empty_state();
+    let mut a = group_test_member(&state, "iPhone");
+    let mut b = group_test_member(&state, "Android");
+    let (_, created) = create_group(&state, &a, "Bulletin", &[&b]);
+    let (group_id, _) = group_id_of(&created);
+
+    // Reaching every device: accepted, as before.
+    let session1 = start_and_accept(&state, &a, &group_id, &[&b]);
+    let m1 = encrypt_group_msg(&state, &a, &session1, &group_id, &[&a, &b], "reaches the Android");
+    assert_eq!(submit(&state, &a, &m1).status, 202);
+
+    // The Android's member gets a second trusted device that session1
+    // was never shared to: a message under session1 could never be read
+    // there, so it is refused as retired (the word both apps rotate on).
+    let tablet = b.ks.add_device_key("tablet").unwrap();
+    let now = now_epoch();
+    let cert = crate::identity::issue_device_certificate(&b.ks, "tablet", now, 0).unwrap();
+    state.store.lock().unwrap().device_add(&cert, now).unwrap();
+    let m2 = encrypt_group_msg(&state, &a, &session1, &group_id, &[&a, &b], "misses the tablet");
+    let resp = submit(&state, &a, &m2);
+    assert_eq!(resp.status, 403, "{}", String::from_utf8_lossy(&resp.body));
+    assert!(String::from_utf8_lossy(&resp.body).to_lowercase().contains("retired"));
+    {
+        let store = state.store.lock().unwrap();
+        let missed = crate::sessions::session_misses_devices(&store, &group_id, &a.member_pk, &session1, now).unwrap();
+        assert_eq!(missed, vec![(b.member_pk, tablet)]);
+    }
+
+    // A session that never went through this box at all reaches nobody.
+    let unknown = [7u8; 16];
+    {
+        let store = state.store.lock().unwrap();
+        let missed = crate::sessions::session_misses_devices(&store, &group_id, &a.member_pk, &unknown, now).unwrap();
+        assert_eq!(missed.len(), 2, "both of the Android member's devices");
+    }
+
+    // The sender's own other devices do not count against it.
+    a.ks.add_device_key("ipad").unwrap();
+    let ipad = crate::identity::issue_device_certificate(&a.ks, "ipad", now, 0).unwrap();
+    state.store.lock().unwrap().device_add(&ipad, now).unwrap();
+
+    // Rotated to a session shared with both Android devices: accepted.
+    let session2 = {
+        let store = state.store.lock().unwrap();
+        let started = crate::sessions::start_session(&store, &a.ks, "phone", &group_id, now_epoch()).unwrap();
+        started.session_id
+    };
+    let m3 = encrypt_group_msg(&state, &a, &session2, &group_id, &[&a, &b], "reaches both");
+    let resp = submit(&state, &a, &m3);
+    assert_eq!(resp.status, 202, "{}", String::from_utf8_lossy(&resp.body));
+}
+
 #[test]
 fn group_add_member_rotates_sessions() {
     let state = empty_state();
