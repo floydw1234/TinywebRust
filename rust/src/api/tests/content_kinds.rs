@@ -206,24 +206,23 @@ fn game_records_passed_on_by_a_box_are_checked_but_not_for_order() {
     let home = empty_state();
     let alice = group_test_member(&home, "Alice");
     let bob = group_test_member(&home, "Bob");
-    let mut service = crate::gossip::GossipService::new(0, None, None);
-    let pipeline = service.attach_ingest(home.store.clone(), home.validation_config.clone(), None);
+    let pipeline = crate::gossip::IngestPipeline::new(home.store.clone(), home.validation_config.clone(), None);
 
     let mut forged = record(&alice, 0, "setout", &[&alice, &bob]);
     forged.payload_ciphertext = record(&bob, 0, "setout", &[&alice, &bob]).payload_ciphertext;
-    assert!(pipeline.ingest_envelope(&forged, None).is_err());
-    let empty = pipeline.ingest_envelope(&chat(&alice, ""), None).unwrap_err().to_string();
+    assert!(pipeline.ingest_envelope(&forged).is_err());
+    let empty = pipeline.ingest_envelope(&chat(&alice, "")).unwrap_err().to_string();
     assert!(empty.contains("game chat rejected: malformed: chat text is empty"), "{empty}");
     let no_players = pipeline
-        .ingest_envelope(&record(&alice, 0, "setout", &[]), None)
+        .ingest_envelope(&record(&alice, 0, "setout", &[]))
         .unwrap_err()
         .to_string();
     assert!(no_players.contains("game record rejected: malformed: setout must seat"), "{no_players}");
     assert_eq!(stored_envelopes(&home), 0);
 
-    pipeline.ingest_envelope(&record(&bob, 1, "move", &[]), None).unwrap();
-    pipeline.ingest_envelope(&record(&alice, 0, "setout", &[&alice, &bob]), None).unwrap();
-    pipeline.ingest_envelope(&chat(&bob, "hi"), None).unwrap();
+    pipeline.ingest_envelope(&record(&bob, 1, "move", &[])).unwrap();
+    pipeline.ingest_envelope(&record(&alice, 0, "setout", &[&alice, &bob])).unwrap();
+    pipeline.ingest_envelope(&chat(&bob, "hi")).unwrap();
     let store = home.store.lock().unwrap();
     assert_eq!(store.game_chain_len(&GAME).unwrap(), 2);
     assert_eq!(store.game_chats_for_game(&GAME, 0).unwrap().len(), 1);
@@ -688,15 +687,14 @@ fn simple_types_are_checked_when_passed_on_by_a_box() {
     add_photo(&home, &alice);
     make_parent(&home, &alice);
     make_parent(&home, &bob);
-    let mut service = crate::gossip::GossipService::new(0, None, None);
-    let pipeline = service.attach_ingest(home.store.clone(), home.validation_config.clone(), None);
+    let pipeline = crate::gossip::IngestPipeline::new(home.store.clone(), home.validation_config.clone(), None);
     for ty in simple_types(&alice, &bob) {
         let good = || (ty.good)(&alice, &home.store.lock().unwrap());
         let before = stored_envelopes(&home);
-        let error = pipeline.ingest_envelope(&(ty.bad)(&alice), None).unwrap_err().to_string();
+        let error = pipeline.ingest_envelope(&(ty.bad)(&alice)).unwrap_err().to_string();
         assert!(error.ends_with(&ty.passed_on_error), "{}: {error}", ty.name);
         assert_eq!(stored_envelopes(&home), before, "{}: a refused record is not stored", ty.name);
-        pipeline.ingest_envelope(&good(), None).unwrap();
+        pipeline.ingest_envelope(&good()).unwrap();
         assert_eq!((ty.held)(&home.store.lock().unwrap()), 1, "{}", ty.name);
     }
 }
@@ -880,15 +878,14 @@ fn a_watch_item_needs_its_film_on_the_box() {
     assert_eq!(stored_envelopes(&home), before);
 
     // Passed on by another box, it may arrive before its film.
-    let mut service = crate::gossip::GossipService::new(0, None, None);
-    let pipeline = service.attach_ingest(home.store.clone(), home.validation_config.clone(), None);
-    let error = pipeline.ingest_envelope(&item(""), None).unwrap_err().to_string();
+    let pipeline = crate::gossip::IngestPipeline::new(home.store.clone(), home.validation_config.clone(), None);
+    let error = pipeline.ingest_envelope(&item("")).unwrap_err().to_string();
     assert!(error.ends_with("watch item rejected: malformed: title is empty"), "{error}");
     let mut broken = film.clone();
     broken.kind = String::new();
-    let error = pipeline.ingest_envelope(&blob(&alice, &broken), None).unwrap_err().to_string();
+    let error = pipeline.ingest_envelope(&blob(&alice, &broken)).unwrap_err().to_string();
     assert!(error.ends_with("blob announcement rejected: malformed: blob kind is empty"), "{error}");
-    pipeline.ingest_envelope(&item("Film"), None).unwrap();
+    pipeline.ingest_envelope(&item("Film")).unwrap();
     assert!(home.store.lock().unwrap().watch_item_get(&[7; 16]).unwrap().is_some());
 
     assert_eq!(put_blob(&home, &alice, &hex_encode(&film.blob_id), &file).status, 200);
@@ -962,11 +959,10 @@ fn key_shares_between_members() {
     assert_eq!(logged_shares(&home, &SESSION), 1);
 
     // Passed on by another box: checked the same, not logged.
-    let mut service = crate::gossip::GossipService::new(0, None, None);
-    let pipeline = service.attach_ingest(home.store.clone(), home.validation_config.clone(), None);
-    let error = pipeline.ingest_envelope(&garbled, None).unwrap_err().to_string();
+    let pipeline = crate::gossip::IngestPipeline::new(home.store.clone(), home.validation_config.clone(), None);
+    let error = pipeline.ingest_envelope(&garbled).unwrap_err().to_string();
     assert!(error.contains("group key share rejected: "), "{error}");
-    pipeline.ingest_envelope(&share(&alice, &bob, &[0x54; 16]), None).unwrap();
+    pipeline.ingest_envelope(&share(&alice, &bob, &[0x54; 16])).unwrap();
     assert_eq!(logged_shares(&home, &[0x54; 16]), 0);
     assert_eq!(stored_envelopes(&home), 2);
 }
@@ -1042,12 +1038,11 @@ fn monitoring_flags_come_from_boxes_only() {
     assert_eq!(answer(&home, &alice, &sound), refused(400, "Content type 183 is not accepted here"));
     assert_eq!(stored_envelopes(&home), 0);
 
-    let mut service = crate::gossip::GossipService::new(0, None, None);
-    let pipeline = service.attach_ingest(home.store.clone(), home.validation_config.clone(), None);
+    let pipeline = crate::gossip::IngestPipeline::new(home.store.clone(), home.validation_config.clone(), None);
     let broken = with_payload(&alice, sound.clone(), b"{}".to_vec());
-    let error = pipeline.ingest_envelope(&broken, None).unwrap_err().to_string();
+    let error = pipeline.ingest_envelope(&broken).unwrap_err().to_string();
     assert!(error.contains("monitoring flag rejected: "), "{error}");
-    pipeline.ingest_envelope(&sound, None).unwrap();
+    pipeline.ingest_envelope(&sound).unwrap();
     let store = home.store.lock().unwrap();
     assert_eq!(store.monitoring_flags_project_pending().unwrap(), 0, "already folded");
     assert_eq!(store.gossip_store_envelope_digests().unwrap().len(), 1, "and offered to other boxes");
@@ -1100,15 +1095,14 @@ fn text_over_its_limit_is_refused_in_plain_words() {
         ("comment", "x".repeat(4_096), Box::new(|t| json_with(comment(&alice), "text", t))),
         ("chore name", "x".repeat(512), Box::new(|t| json_with(chore(&alice, &alice.member_pk), "title", t))),
     ];
-    let mut service = crate::gossip::GossipService::new(0, None, None);
-    let pipeline = service.attach_ingest(home.store.clone(), home.validation_config.clone(), None);
+    let pipeline = crate::gossip::IngestPipeline::new(home.store.clone(), home.validation_config.clone(), None);
     for (what, fits, build) in &texts {
         let sentence = format!("That {what} is too long.");
         let long = build(&format!("{fits}x"));
         let resp = submit_content(&home, &alice, &long);
         let body: serde_json::Value = serde_json::from_slice(&resp.body).unwrap();
         assert_eq!((resp.status, body), (400, json!({"error": sentence, "code": "too_long"})));
-        let passed_on = pipeline.ingest_envelope(&long, None).unwrap_err().to_string();
+        let passed_on = pipeline.ingest_envelope(&long).unwrap_err().to_string();
         assert!(passed_on.ends_with(&sentence), "{what}: {passed_on}");
         // Only the length was wrong: whatever else is said of the
         // shorter one, it is not that.

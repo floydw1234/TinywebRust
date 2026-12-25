@@ -1,48 +1,24 @@
 //! Node key storage.
 //!
-//! Rust counterpart of the C keystore package
-//! (`src/packages/keystore/`, `keystore.h`/`keystore.c`): holds the
-//! node Ed25519 identity keypair (with the X25519 encryption keypair
-//! converted from it), generates keypairs, and saves/loads the
-//! private key to/from a passphrase-encrypted file.
+//! Holds the node Ed25519 identity keypair (with the X25519
+//! encryption keypair converted from it), generates keypairs, and
+//! stores the box's raw node and reader keys through one guarded
+//! write path ([`write_key_bytes`]). Ported from the C keystore; a
+//! module-level singleton ([`GLOBAL_KEYSTORE`] plus the free
+//! `keystore_*` functions) holds the node key for the process.
 //!
-//! The C package keeps one global keypair behind a mutex
-//! (`sign_public_key`/`sign_secret_key`/`keypair_loaded` in
-//! `keystore.c`); the Rust port replaces that global with an owned
-//! [`Keystore`], and additionally keeps a module-level singleton
-//! ([`GLOBAL_KEYSTORE`] plus the free `keystore_*` functions at the
-//! bottom of this module) so other modules can use it the way C
-//! code does. Every public function mirrors the C function named in
-//! its doc comment, with `Result<T, Error>` in place of `int` error
-//! codes and owned arrays in place of out-params.
-//!
-//! Byte compatibility with the C/libsodium build is the hard
-//! requirement, and every primitive here is chosen for it:
 //! Ed25519 keypairs are libsodium `crypto_sign` keypairs (64-byte
-//! secret = 32-byte seed || 32-byte public key), the
-//! Ed25519 -> X25519 conversions are libsodium
+//! secret = 32-byte seed || 32-byte public key) and the
+//! Ed25519 -> X25519 conversions match libsodium
 //! `crypto_sign_ed25519_pk_to_curve25519` /
-//! `crypto_sign_ed25519_sk_to_curve25519`, the passphrase KDF is
-//! libsodium `crypto_pwhash` (Argon2id, interactive limits), and
-//! the file encryption is libsodium `crypto_secretbox_easy`
-//! (XSalsa20-Poly1305). Known-answer tests at the bottom of this
-//! module pin each of those against libsodium test vectors.
+//! `crypto_sign_ed25519_sk_to_curve25519`; known-answer tests at the
+//! bottom of this module pin them.
 //!
-//! Two locking defects in the C code are deliberately not
-//! reproduced: `keystore_load_private_key` returns success without
-//! unlocking `g_keystore_mutex`, and `keystore_load_user_key`
-//! unlocks a mutex it never locked (and `keystore_cleanup`
-//! destroys the mutex, making the keystore unusable afterwards).
-//! The Rust port has no equivalent failure mode: [`Keystore`] is a
-//! plain value, and cleanup only zeroizes the key material.
-//!
-//! The C design has exactly one key per process; the integrated
-//! design (DESIGN.md §3.1) has three kinds — the **node key**
-//! (this box on the gossip network), the **member key** (a
-//! person), and a **device key** per phone/laptop. [`Keystore`]
-//! remains the single-keypair primitive and the node key's home;
-//! [`MemberKeystore`] holds a member key plus that member's
-//! device keys, all in the same passphrase-encrypted file format.
+//! Three kinds of key exist (DESIGN.md §3.1): the **node key** (this
+//! box), the **member key** (a person) and a **device key** per
+//! phone/laptop. [`Keystore`] is the single-keypair primitive and
+//! the node key's home; [`MemberKeystore`] holds a member key plus
+//! that member's device keys (used by tests to act as a phone).
 //! Signing statements *about* device keys (certificates,
 //! revocations) lives in the `identity` module.
 
@@ -50,11 +26,11 @@ use std::fmt;
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, MutexGuard, OnceLock};
 
-use argon2::{Algorithm, Argon2, Params, Version};
 use crypto_secretbox::{
     aead::{Aead, KeyInit},
     XSalsa20Poly1305,
 };
+#[cfg(test)]
 use curve25519_dalek::edwards::CompressedEdwardsY;
 use ed25519_dalek::SigningKey;
 use sha2::{Digest, Sha512};
@@ -77,18 +53,6 @@ pub const SECRETBOX_KEY_SIZE: usize = 32;
 pub const SECRETBOX_NONCE_SIZE: usize = 24;
 /// Poly1305 MAC size (`crypto_secretbox_MACBYTES`).
 pub const SECRETBOX_MAC_SIZE: usize = 16;
-/// `crypto_pwhash_SALTBYTES`.
-pub const PWHASH_SALT_SIZE: usize = 16;
-/// `crypto_pwhash_OPSLIMIT_INTERACTIVE`.
-pub const PWHASH_OPSLIMIT_INTERACTIVE: u32 = 2;
-/// `crypto_pwhash_MEMLIMIT_INTERACTIVE` (64 MiB, in bytes as libsodium
-/// expresses it; the `argon2` crate takes the same quantity in KiB).
-pub const PWHASH_MEMLIMIT_INTERACTIVE: usize = 67_108_864;
-/// Total size of a key file written by `keystore_save_private_key`:
-/// 16-byte salt || 24-byte nonce || 80-byte secretbox ciphertext
-/// (64-byte secret key + 16-byte MAC).
-pub const KEY_FILE_SIZE: usize =
-    PWHASH_SALT_SIZE + SECRETBOX_NONCE_SIZE + SIGN_SECRET_SIZE + SECRETBOX_MAC_SIZE;
 
 /// Which of the three identity tiers a keypair belongs to
 /// (DESIGN.md §3.1). The tiers share one key format and one file
@@ -443,6 +407,7 @@ fn key_write_refusal(path: &Path) -> Option<String> {
     ))
 }
 
+#[cfg(test)]
 /// True when `path` may hold key material: canonically inside the
 /// designated key directory ([`designated_keys_dir`], itself
 /// validated against the tracked tree) or canonically inside the
@@ -468,8 +433,7 @@ pub fn check_key_write_path(path: &Path) -> Result<()> {
 /// The one API every key write goes through. Writes `bytes` to
 /// `path` (creating parent directories) with mode `0600` on Unix,
 /// after [`check_key_write_path`] has approved the target. Any
-/// caller that persists key material must use this function (or an
-/// API layered on it, such as [`Keystore::save_private_key`]) so
+/// caller that persists key material must use this function so
 /// the guard cannot be bypassed by a stray `std::fs::write`.
 pub fn write_key_bytes(path: &Path, bytes: &[u8]) -> Result<()> {
     check_key_write_path(path)?;
@@ -493,6 +457,7 @@ pub fn write_key_bytes(path: &Path, bytes: &[u8]) -> Result<()> {
 // `crypto_sign_ed25519_sk_to_curve25519`)
 // ---------------------------------------------------------------------------
 
+#[cfg(test)]
 /// Convert an Ed25519 public key to an X25519 public key, exactly
 /// libsodium `crypto_sign_ed25519_pk_to_curve25519`: the Edwards
 /// point `(x, y)` maps to the Montgomery `u = (1 + y) / (1 - y)`.
@@ -544,30 +509,7 @@ fn ed25519_sk_to_pk(ed25519_secret: &[u8; SIGN_SECRET_SIZE]) -> [u8; SIGN_PUBKEY
 // libsodium-compatible primitives shared with the encryption module
 // ---------------------------------------------------------------------------
 
-/// Derive a 32-byte key from `passphrase` and `salt`, exactly
-/// libsodium `crypto_pwhash` with `crypto_pwhash_ALG_DEFAULT`
-/// (Argon2id v1.3), `OPSLIMIT_INTERACTIVE` (2) and
-/// `MEMLIMIT_INTERACTIVE` (64 MiB, i.e. 65536 KiB in `argon2` units),
-/// one lane — the parameter set the C keystore derives file keys with.
-pub(crate) fn crypto_pwhash_interactive(
-    passphrase: &[u8],
-    salt: &[u8; PWHASH_SALT_SIZE],
-) -> Result<[u8; SECRETBOX_KEY_SIZE]> {
-    let params = Params::new(
-        (PWHASH_MEMLIMIT_INTERACTIVE / 1024) as u32,
-        PWHASH_OPSLIMIT_INTERACTIVE,
-        1,
-        Some(SECRETBOX_KEY_SIZE),
-    )
-    .map_err(|e| crypto(&format!("invalid Argon2 parameters: {e}")))?;
-    let argon = Argon2::new(Algorithm::Argon2id, Version::V0x13, params);
-    let mut out = [0u8; SECRETBOX_KEY_SIZE];
-    argon
-        .hash_password_into(passphrase, salt, &mut out)
-        .map_err(|e| crypto(&format!("crypto_pwhash failed: {e}")))?;
-    Ok(out)
-}
-
+#[cfg(test)]
 /// Encrypt with libsodium `crypto_secretbox_easy` (XSalsa20-Poly1305):
 /// the output is the 16-byte Poly1305 MAC followed by the ciphertext,
 /// `plaintext.len() + 16` bytes in total. Byte-identical to libsodium;
@@ -675,77 +617,6 @@ impl Keystore {
         Ok(())
     }
 
-    /// Save the Ed25519 private key to `filename`, encrypted with
-    /// `passphrase` (C `keystore_save_private_key`).
-    ///
-    /// File format, byte-identical to the C build so key files are
-    /// interchangeable: 16-byte random salt || 24-byte random nonce
-    /// || `crypto_secretbox_easy` ciphertext of the 64-byte secret
-    /// key under a key derived with `crypto_pwhash` (Argon2id,
-    /// interactive limits) — 120 bytes in total.
-    pub fn save_private_key(&self, filename: impl AsRef<Path>, passphrase: &str) -> Result<()> {
-        if !self.keypair_loaded {
-            return Err(Error::NotLoaded);
-        }
-        let mut salt = [0u8; PWHASH_SALT_SIZE];
-        let mut nonce = [0u8; SECRETBOX_NONCE_SIZE];
-        fill_random(&mut salt)?;
-        fill_random(&mut nonce)?;
-        let mut key = crypto_pwhash_interactive(passphrase.as_bytes(), &salt)?;
-        let ciphertext = secretbox_easy(&key, &nonce, &self.sign_secret_key);
-        key.zeroize();
-        let ciphertext = ciphertext?;
-
-        let mut file_bytes = Vec::with_capacity(KEY_FILE_SIZE);
-        file_bytes.extend_from_slice(&salt);
-        file_bytes.extend_from_slice(&nonce);
-        file_bytes.extend_from_slice(&ciphertext);
-        debug_assert_eq!(file_bytes.len(), KEY_FILE_SIZE);
-        // Guard: every key write goes through the one checked API.
-        write_key_bytes(filename.as_ref(), &file_bytes)?;
-        Ok(())
-    }
-
-    /// Load an Ed25519 private key from `filename`, decrypting it
-    /// with `passphrase` (C `keystore_load_private_key`); see
-    /// [`Keystore::save_private_key`] for the file format.
-    ///
-    /// Like the C code, only the first 120 bytes of the file are
-    /// read; trailing bytes are ignored. On failure the previously
-    /// loaded keypair (if any) is left in place — the C code
-    /// decrypts directly into its global buffer, the port decrypts
-    /// into a temporary and only commits on success.
-    pub fn load_private_key(&mut self, filename: impl AsRef<Path>, passphrase: &str) -> Result<()> {
-        let file_bytes = std::fs::read(filename.as_ref())?;
-        if file_bytes.len() < KEY_FILE_SIZE {
-            return Err(Error::Io(std::io::Error::new(
-                std::io::ErrorKind::UnexpectedEof,
-                "key file too short",
-            )));
-        }
-        let mut salt = [0u8; PWHASH_SALT_SIZE];
-        salt.copy_from_slice(&file_bytes[..PWHASH_SALT_SIZE]);
-        let mut nonce = [0u8; SECRETBOX_NONCE_SIZE];
-        nonce.copy_from_slice(
-            &file_bytes[PWHASH_SALT_SIZE..PWHASH_SALT_SIZE + SECRETBOX_NONCE_SIZE],
-        );
-        let ciphertext = &file_bytes[PWHASH_SALT_SIZE + SECRETBOX_NONCE_SIZE..KEY_FILE_SIZE];
-
-        let mut key = crypto_pwhash_interactive(passphrase.as_bytes(), &salt)?;
-        let plaintext = secretbox_open_easy(&key, &nonce, ciphertext);
-        key.zeroize();
-        let plaintext = plaintext.map_err(|_| {
-            crypto("failed to decrypt private key (wrong passphrase or corrupted file)")
-        })?;
-
-        let mut secret = [0u8; SIGN_SECRET_SIZE];
-        secret.copy_from_slice(&plaintext);
-        self.sign_public_key = ed25519_sk_to_pk(&secret);
-        self.sign_secret_key = secret;
-        self.keypair_loaded = true;
-        Ok(())
-    }
-
     /// [`ensure_node_keypair`], on this keystore.
     fn ensure_raw_keypair(&mut self, key_path: &Path) -> Result<bool> {
         let (mut secret, created) = match std::fs::read(key_path) {
@@ -783,52 +654,12 @@ impl Keystore {
         Ok(())
     }
 
-    /// Load a raw 64-byte Ed25519 secret key from
-    /// `{base_keys_path}/users/{user_id}/key.bin` (C
-    /// `keystore_load_user_key`). Unlike the passphrase-protected
-    /// format of [`Keystore::load_private_key`], that file holds the
-    /// bare 64-byte secret.
-    pub fn load_user_key(&mut self, base_keys_path: impl AsRef<Path>, user_id: &str) -> Result<()> {
-        if user_id.is_empty() {
-            return Err(invalid("user_id is empty"));
-        }
-        let key_path: PathBuf = base_keys_path
-            .as_ref()
-            .join("users")
-            .join(user_id)
-            .join("key.bin");
-        let bytes = std::fs::read(&key_path)?;
-        if bytes.len() < SIGN_SECRET_SIZE {
-            return Err(Error::Io(std::io::Error::new(
-                std::io::ErrorKind::UnexpectedEof,
-                "user key file too short",
-            )));
-        }
-        let mut secret = [0u8; SIGN_SECRET_SIZE];
-        secret.copy_from_slice(&bytes[..SIGN_SECRET_SIZE]);
-        self.load_raw_ed25519_keypair(&secret)
-    }
-
     /// The Ed25519 public key (C `keystore_get_public_key`).
     pub fn get_public_key(&self) -> Result<[u8; SIGN_PUBKEY_SIZE]> {
         if !self.keypair_loaded {
             return Err(Error::NotLoaded);
         }
         Ok(self.sign_public_key)
-    }
-
-    /// The X25519 public key converted from the Ed25519 public key
-    /// (C `keystore_get_encryption_public_key`).
-    ///
-    /// Note the C name is a misnomer in one caller: the encryption
-    /// package compares `RecipientKeyWrap.recipient_pubkey` (an
-    /// Ed25519 key) against this converted key. See the decryption
-    /// note in the encryption module.
-    pub fn get_encryption_public_key(&self) -> Result<[u8; PUBKEY_SIZE]> {
-        if !self.keypair_loaded {
-            return Err(Error::NotLoaded);
-        }
-        ed25519_pk_to_curve25519(&self.sign_public_key)
     }
 
     /// The raw 64-byte Ed25519 secret key (C `_keystore_get_private_key`;
@@ -1017,26 +848,9 @@ pub fn ensure_reader_keypair(keys_dir: &Path) -> Result<Keystore> {
 // Member keystore (DESIGN.md §3.1): a member key plus its device keys
 // ---------------------------------------------------------------------------
 
-/// Filename of the member key inside a [`MemberKeystore`]
-/// directory.
-pub const MEMBER_KEY_FILE: &str = "member.key";
-/// Subdirectory of a [`MemberKeystore`] directory holding the
-/// device key files, one `<label>.key` per device.
-pub const DEVICE_KEYS_DIR: &str = "devices";
-/// Maximum length of a device label. Labels double as filenames
-/// (see [`MemberKeystore::save`]), so they are restricted to
-/// `[A-Za-z0-9._-]` by [`MemberKeystore::add_device_key`].
+/// Maximum length of a device label, restricted to `[A-Za-z0-9._-]`
+/// by [`MemberKeystore::add_device_key`].
 pub const MAX_DEVICE_LABEL_LEN: usize = 64;
-
-/// One device key held by a [`MemberKeystore`]: the label the
-/// member gave the device and its public key.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct DeviceKeyInfo {
-    /// The device label (unique within the member keystore).
-    pub label: String,
-    /// The device's Ed25519 public key.
-    pub public_key: [u8; SIGN_PUBKEY_SIZE],
-}
 
 struct DeviceKey {
     label: String,
@@ -1053,11 +867,6 @@ struct DeviceKey {
 /// revoking that device key (the `identity` module's
 /// certificates/revocations, recorded in the store's `devices`
 /// table), never changing who the member is.
-///
-/// On disk the keystore is a directory: `member.key` plus
-/// `devices/<label>.key`, every file the same 120-byte
-/// passphrase-encrypted format as [`Keystore::save_private_key`],
-/// all under one passphrase.
 pub struct MemberKeystore {
     member: Keystore,
     devices: Vec<DeviceKey>,
@@ -1132,18 +941,6 @@ impl MemberKeystore {
         Ok(public_key)
     }
 
-    /// All device keys, in the order they were added (or, after
-    /// a load, in filename order).
-    pub fn device_keys(&self) -> Vec<DeviceKeyInfo> {
-        self.devices
-            .iter()
-            .map(|d| DeviceKeyInfo {
-                label: d.label.clone(),
-                public_key: d.public_key,
-            })
-            .collect()
-    }
-
     /// The public key of the device labelled `label`, if any.
     pub fn device_public_key(&self, label: &str) -> Option<[u8; SIGN_PUBKEY_SIZE]> {
         self.devices
@@ -1161,80 +958,9 @@ impl MemberKeystore {
             .map(|d| &d.keystore)
     }
 
-    /// Save the member key and every device key under `dir`,
-    /// each passphrase-encrypted in the standard key-file
-    /// format: `dir/member.key` and `dir/devices/<label>.key`.
-    /// The member key must be loaded.
-    pub fn save(&self, dir: impl AsRef<Path>, passphrase: &str) -> Result<()> {
-        if !self.member.is_keypair_loaded() {
-            return Err(Error::NotLoaded);
-        }
-        let dir = dir.as_ref();
-        // Guard: check before creating directories so a refused
-        // target leaves nothing behind.
-        check_key_write_path(&dir.join(MEMBER_KEY_FILE))?;
-        std::fs::create_dir_all(dir)?;
-        self.member
-            .save_private_key(dir.join(MEMBER_KEY_FILE), passphrase)?;
-        if !self.devices.is_empty() {
-            let devices_dir = dir.join(DEVICE_KEYS_DIR);
-            std::fs::create_dir_all(&devices_dir)?;
-            for device in &self.devices {
-                device
-                    .keystore
-                    .save_private_key(devices_dir.join(format!("{}.key", device.label)), passphrase)?;
-            }
-        }
-        Ok(())
-    }
-
-    /// Load a member keystore saved by [`MemberKeystore::save`].
-    /// Device files are read in filename order; a file whose
-    /// stem is not a valid device label fails the whole load,
-    /// as does any file that does not decrypt under
-    /// `passphrase`.
-    pub fn load(dir: impl AsRef<Path>, passphrase: &str) -> Result<Self> {
-        let dir = dir.as_ref();
-        let mut member = Keystore::with_kind(KeyKind::Member);
-        member.load_private_key(dir.join(MEMBER_KEY_FILE), passphrase)?;
-        let mut loaded = MemberKeystore {
-            member,
-            devices: Vec::new(),
-        };
-        let devices_dir = dir.join(DEVICE_KEYS_DIR);
-        if devices_dir.is_dir() {
-            let mut paths: Vec<PathBuf> = Vec::new();
-            for entry in std::fs::read_dir(&devices_dir)? {
-                let path = entry?.path();
-                if path.extension().is_some_and(|e| e == "key") {
-                    paths.push(path);
-                }
-            }
-            paths.sort();
-            for path in paths {
-                let label = path
-                    .file_stem()
-                    .and_then(|s| s.to_str())
-                    .unwrap_or_default()
-                    .to_string();
-                validate_device_label(&label)?;
-                let mut keystore = Keystore::with_kind(KeyKind::Device);
-                keystore.load_private_key(&path, passphrase)?;
-                let public_key = keystore.get_public_key()?;
-                loaded.devices.push(DeviceKey {
-                    label,
-                    public_key,
-                    keystore,
-                });
-            }
-        }
-        Ok(loaded)
-    }
 }
 
-/// Device labels double as filenames in
-/// [`MemberKeystore::save`], so they are kept to a conservative
-/// alphabet: 1–[`MAX_DEVICE_LABEL_LEN`] characters of
+/// Device labels are kept to a conservative alphabet: 1–[`MAX_DEVICE_LABEL_LEN`] characters of
 /// `[A-Za-z0-9._-]`, and never `.` or `..`.
 pub(crate) fn validate_device_label(label: &str) -> Result<()> {
     let ok = !label.is_empty()
@@ -1283,29 +1009,10 @@ pub fn keystore_init() -> Result<()> {
     Ok(())
 }
 
-/// C `keystore_generate_keypair`, on the module-level keystore.
-pub fn keystore_generate_keypair() -> Result<()> {
-    global_keystore_lock().generate_keypair()
-}
-
-/// C `keystore_save_private_key`, on the module-level keystore.
-pub fn keystore_save_private_key(filename: impl AsRef<Path>, passphrase: &str) -> Result<()> {
-    global_keystore_lock().save_private_key(filename, passphrase)
-}
-
-/// C `keystore_load_private_key`, on the module-level keystore.
-pub fn keystore_load_private_key(filename: impl AsRef<Path>, passphrase: &str) -> Result<()> {
-    global_keystore_lock().load_private_key(filename, passphrase)
-}
-
+#[cfg(test)]
 /// C `keystore_load_raw_ed25519_keypair`, on the module-level keystore.
 pub fn keystore_load_raw_ed25519_keypair(private_key: &[u8; SIGN_SECRET_SIZE]) -> Result<()> {
     global_keystore_lock().load_raw_ed25519_keypair(private_key)
-}
-
-/// C `keystore_load_user_key`, on the module-level keystore.
-pub fn keystore_load_user_key(base_keys_path: impl AsRef<Path>, user_id: &str) -> Result<()> {
-    global_keystore_lock().load_user_key(base_keys_path, user_id)
 }
 
 /// Load this box's own signing identity into the process keystore,
@@ -1322,16 +1029,12 @@ pub fn keystore_get_public_key() -> Result<[u8; SIGN_PUBKEY_SIZE]> {
     global_keystore_lock().get_public_key()
 }
 
-/// C `keystore_get_encryption_public_key`, on the module-level keystore.
-pub fn keystore_get_encryption_public_key() -> Result<[u8; PUBKEY_SIZE]> {
-    global_keystore_lock().get_encryption_public_key()
-}
-
 /// C `_keystore_get_private_key`, on the module-level keystore.
 pub fn keystore_get_private_key() -> Result<[u8; SIGN_SECRET_SIZE]> {
     global_keystore_lock().get_private_key()
 }
 
+#[cfg(test)]
 /// C `keystore_is_keypair_loaded`, on the module-level keystore.
 pub fn keystore_is_keypair_loaded() -> bool {
     global_keystore_lock().is_keypair_loaded()
@@ -1417,22 +1120,6 @@ mod tests {
     }
 
     #[test]
-    fn crypto_pwhash_interactive_kat() {
-        // libsodium crypto_pwhash(32, pw, salt, OPSLIMIT_INTERACTIVE,
-        // MEMLIMIT_INTERACTIVE, ALG_ARGON2ID13) outputs.
-        let salt: [u8; 16] = hex_array("000102030405060708090a0b0c0d0e0f");
-        assert_eq!(
-            crypto_pwhash_interactive(b"correct horse battery staple", &salt)
-                .expect("pwhash"),
-            hex_array::<32>("c05ce4c4dd7e0e45ee6011cc59d068ade47df1b01fc0cf9cd4678bdf68a5b7b0")
-        );
-        assert_eq!(
-            crypto_pwhash_interactive(b"hunter2", &[0xFFu8; 16]).expect("pwhash"),
-            hex_array::<32>("adb24cc7f10145d7148b022f5bfdbc27cb413c35c3f3cbb549f74ad0042e545f")
-        );
-    }
-
-    #[test]
     fn generate_accessors_and_cleanup() {
         let mut ks = Keystore::new();
         assert!(!ks.is_keypair_loaded());
@@ -1448,15 +1135,11 @@ mod tests {
         let secret = ks.get_private_key().expect("private key");
         // libsodium secret layout: seed || public key.
         assert_eq!(&secret[32..], &pk[..]);
-        assert_eq!(
-            ks.get_encryption_public_key().expect("encryption pk"),
-            ed25519_pk_to_curve25519(&pk).expect("conversion")
-        );
         let enc_sk = ks.get_encryption_private_key().expect("encryption sk");
         assert_eq!(enc_sk, ed25519_sk_to_curve25519(&secret));
         assert_eq!(
             MontgomeryPoint::mul_base_clamped(enc_sk).to_bytes(),
-            ks.get_encryption_public_key().expect("encryption pk")
+            ed25519_pk_to_curve25519(&pk).expect("conversion")
         );
 
         // A second generation replaces the keypair.
@@ -1480,112 +1163,13 @@ mod tests {
         assert_eq!(ks.get_public_key().expect("pk"), hex_array::<32>(SIGN2_PK));
         assert_eq!(ks.get_private_key().expect("sk"), sk);
         assert_eq!(
-            ks.get_encryption_public_key().expect("enc pk"),
+            ed25519_pk_to_curve25519(&ks.get_public_key().expect("pk")).expect("enc pk"),
             hex_array::<32>("cc4f2cdb695dd766f34118eb67b98652fed1d8bc49c330b119bbfa8a64989378")
         );
         assert_eq!(
             ks.get_encryption_private_key().expect("enc sk"),
             hex_array::<32>("90e7595fc89e52fdfddce9c6a43d74dbf6047025ee0462d2d172e8b6a2841d6e")
         );
-    }
-
-    #[test]
-    fn save_load_round_trip_and_wrong_passphrase() {
-        let path = temp_path("roundtrip");
-        let mut ks = Keystore::new();
-        // Saving with nothing loaded fails, as in C.
-        assert!(matches!(
-            ks.save_private_key(&path, "pw"),
-            Err(Error::NotLoaded)
-        ));
-        ks.generate_keypair().expect("generate");
-        let pk = ks.get_public_key().expect("pk");
-        let secret = ks.get_private_key().expect("sk");
-        ks.save_private_key(&path, "s3cret passphrase")
-            .expect("save");
-
-        let file_bytes = std::fs::read(&path).expect("read key file");
-        assert_eq!(file_bytes.len(), KEY_FILE_SIZE);
-        assert_eq!(KEY_FILE_SIZE, 120);
-        // The layout is salt || nonce || ciphertext: decrypting the
-        // tail with the interactive-KDF key (both primitives are
-        // KAT-anchored) must recover the secret, which pins the
-        // offsets a C reader would use.
-        let mut salt = [0u8; PWHASH_SALT_SIZE];
-        salt.copy_from_slice(&file_bytes[..16]);
-        let mut nonce = [0u8; SECRETBOX_NONCE_SIZE];
-        nonce.copy_from_slice(&file_bytes[16..40]);
-        let key = crypto_pwhash_interactive(b"s3cret passphrase", &salt).expect("kdf");
-        let opened = secretbox_open_easy(&key, &nonce, &file_bytes[40..]).expect("open");
-        assert_eq!(opened, secret.to_vec());
-
-        let mut loaded = Keystore::new();
-        // Wrong passphrase fails and loads nothing.
-        assert!(loaded
-            .load_private_key(&path, "wrong passphrase")
-            .is_err());
-        assert!(!loaded.is_keypair_loaded());
-        loaded
-            .load_private_key(&path, "s3cret passphrase")
-            .expect("load");
-        assert_eq!(loaded.get_public_key().expect("pk"), pk);
-        assert_eq!(loaded.get_private_key().expect("sk"), secret);
-
-        // A failed load keeps the previously loaded keypair.
-        assert!(loaded.load_private_key(&path, "wrong again").is_err());
-        assert_eq!(loaded.get_public_key().expect("pk"), pk);
-
-        // Missing and short files fail.
-        assert!(Keystore::new()
-            .load_private_key(temp_path("does-not-exist"), "pw")
-            .is_err());
-        let short_path = temp_path("short");
-        std::fs::write(&short_path, [0u8; 42]).expect("write short");
-        assert!(Keystore::new().load_private_key(&short_path, "pw").is_err());
-        let _ = std::fs::remove_file(&short_path);
-        let _ = std::fs::remove_file(&path);
-    }
-
-    #[test]
-    fn c_format_key_file_fixture_loads() {
-        // A 120-byte key file produced byte-for-byte by libsodium
-        // (salt 00..0f, nonce 00..17, crypto_pwhash interactive
-        // Argon2id key for "fixture-passphrase", crypto_secretbox_easy
-        // of the SIGN1 secret key above).
-        let fixture = hex_bytes(
-            "000102030405060708090a0b0c0d0e0f\
-             000102030405060708090a0b0c0d0e0f1011121314151617\
-             2cf0808253d0943d2dc76dd426231a56216dbff37e20be4936f3a3d5203520bc\
-             2b2ac1deb4187d9d4b8560ea513d29cb9351b030953b86e1551a1588c21cd85e\
-             556d768177f6bd790e93b0072efc04a4",
-        );
-        assert_eq!(fixture.len(), KEY_FILE_SIZE);
-        let path = temp_path("c-fixture");
-        std::fs::write(&path, &fixture).expect("write fixture");
-
-        let mut ks = Keystore::new();
-        ks.load_private_key(&path, "fixture-passphrase")
-            .expect("load C fixture");
-        assert_eq!(ks.get_public_key().expect("pk"), hex_array::<32>(SIGN1_PK));
-        assert_eq!(ks.get_private_key().expect("sk"), hex_array::<64>(SIGN1_SK));
-        let _ = std::fs::remove_file(&path);
-    }
-
-    #[test]
-    fn load_user_key_reads_raw_secret_file() {
-        let base = std::env::temp_dir().join(format!(
-            "tinyweb-keystore-test-{}-userkey",
-            std::process::id()
-        ));
-        let dir = base.join("users").join("alice");
-        std::fs::create_dir_all(&dir).expect("mkdir");
-        std::fs::write(dir.join("key.bin"), hex_array::<64>(SIGN2_SK)).expect("write");
-
-        let mut ks = Keystore::new();
-        ks.load_user_key(&base, "alice").expect("load user key");
-        assert_eq!(ks.get_public_key().expect("pk"), hex_array::<32>(SIGN2_PK));
-        assert!(Keystore::new().load_user_key(&base, "mallory").is_err());
-        let _ = std::fs::remove_dir_all(&base);
     }
 
     #[test]
@@ -1614,11 +1198,7 @@ mod tests {
         assert_ne!(phone, laptop);
         assert_ne!(phone, member.member_public_key().expect("member pk"));
 
-        let listed = member.device_keys();
-        assert_eq!(listed.len(), 2);
-        assert_eq!(listed[0].label, "phone");
-        assert_eq!(listed[0].public_key, phone);
-        assert_eq!(listed[1].label, "laptop");
+        assert_eq!(member.device_public_key("phone"), Some(phone));
         assert_eq!(member.device_public_key("laptop"), Some(laptop));
         assert_eq!(member.device_public_key("tablet"), None);
 
@@ -1633,72 +1213,7 @@ mod tests {
                 "label {bad:?} must be rejected"
             );
         }
-        assert_eq!(member.device_keys().len(), 2);
-    }
-
-    #[test]
-    fn member_keystore_save_load_round_trip() {
-        let dir = std::env::temp_dir().join(format!(
-            "tinyweb-keystore-test-{}-memberks",
-            std::process::id()
-        ));
-        let _ = std::fs::remove_dir_all(&dir);
-
-        let mut member = MemberKeystore::new();
-        // Saving before a member key exists fails.
-        assert!(matches!(
-            member.save(&dir, "pw"),
-            Err(Error::NotLoaded)
-        ));
-        member.generate_member_key().expect("member key");
-        let member_pk = member.member_public_key().expect("member pk");
-        let member_secret = member
-            .member_keystore()
-            .get_private_key()
-            .expect("member secret");
-        let phone = member.add_device_key("phone").expect("phone");
-        let laptop = member.add_device_key("laptop").expect("laptop");
-        member.save(&dir, "correct horse").expect("save");
-
-        // The on-disk layout is one standard-format key file
-        // per key.
-        assert_eq!(
-            std::fs::read(dir.join(MEMBER_KEY_FILE)).expect("member file").len(),
-            KEY_FILE_SIZE
-        );
-        assert_eq!(
-            std::fs::read(dir.join(DEVICE_KEYS_DIR).join("phone.key"))
-                .expect("phone file")
-                .len(),
-            KEY_FILE_SIZE
-        );
-
-        // Wrong passphrase loads nothing.
-        assert!(MemberKeystore::load(&dir, "wrong").is_err());
-
-        let loaded = MemberKeystore::load(&dir, "correct horse").expect("load");
-        assert_eq!(loaded.member_public_key().expect("member pk"), member_pk);
-        assert_eq!(
-            loaded
-                .member_keystore()
-                .get_private_key()
-                .expect("member secret"),
-            member_secret
-        );
-        assert_eq!(loaded.member_keystore().kind(), KeyKind::Member);
-        let devices = loaded.device_keys();
-        assert_eq!(devices.len(), 2);
-        // Load order is filename order: laptop before phone.
-        assert_eq!(devices[0].label, "laptop");
-        assert_eq!(devices[0].public_key, laptop);
-        assert_eq!(devices[1].label, "phone");
-        assert_eq!(devices[1].public_key, phone);
-        assert_eq!(
-            loaded.device_keystore("phone").expect("device").kind(),
-            KeyKind::Device
-        );
-
-        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(member.device_public_key("phone"), Some(phone));
     }
 
     #[test]
@@ -1845,9 +1360,7 @@ mod tests {
         assert!(check_key_write_path(&source_path).is_err());
         assert!(!key_write_path_allowed(&source_path));
 
-        let mut ks = Keystore::new();
-        ks.generate_keypair().expect("generate");
-        let result = ks.save_private_key(&source_path, "pw");
+        let result = write_key_bytes(&source_path, &[7u8; 64]);
         assert!(
             matches!(result, Err(Error::InvalidArgument(_))),
             "source-tree key write must be refused, got {result:?}"
@@ -1860,7 +1373,7 @@ mod tests {
         let _env_lock = lock_keys_dir_env();
         // (b) A normal key write through the guarded API lands
         // where asked (here the temp dir, where tests must write)
-        // and round-trips under its passphrase.
+        // and reads back unchanged.
         let dir = std::env::temp_dir().join(format!(
             "tinyweb-keystore-test-{}-guard-ok",
             std::process::id()
@@ -1869,20 +1382,8 @@ mod tests {
         let path = dir.join("member.key");
         assert!(key_write_path_allowed(&path));
 
-        let mut ks = Keystore::new();
-        ks.generate_keypair().expect("generate");
-        let pk = ks.get_public_key().expect("pk");
-        write_key_bytes(&dir.join("raw.key"), &[7u8; 64]).expect("guarded raw write");
-        ks.save_private_key(&path, "guard passphrase").expect("save");
-
-        let file_bytes = std::fs::read(&path).expect("read saved key");
-        assert_eq!(file_bytes.len(), KEY_FILE_SIZE);
-
-        let mut loaded = Keystore::new();
-        loaded
-            .load_private_key(&path, "guard passphrase")
-            .expect("load");
-        assert_eq!(loaded.get_public_key().expect("pk"), pk);
+        write_key_bytes(&path, &[7u8; 64]).expect("guarded write");
+        assert_eq!(std::fs::read(&path).expect("read key"), vec![7u8; 64]);
 
         let _ = std::fs::remove_dir_all(&dir);
     }

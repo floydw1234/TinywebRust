@@ -15,12 +15,6 @@ message StoredEnvelope {
   uint64 expires_at = 8;             // Expiration timestamp (seconds since epoch)
 }
 
-// EnvelopeList contains a list of stored envelopes for API responses
-message EnvelopeList {
-  repeated StoredEnvelope envelopes = 1;
-  uint32 total_count = 2;           // Total count (for pagination)
-}
-
 // ConversationSummary represents a conversation between two users
 message ConversationSummary {
   bytes partner_pubkey = 1;         // Conversation partner's public key (32 bytes)

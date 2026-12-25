@@ -99,19 +99,6 @@ pub fn edit_house_config(actor: &Person) -> Verdict {
     parent_only(actor, "Only a household admin may update the household config")
 }
 
-pub fn change_box_capabilities(actor: &Person) -> Verdict {
-    founder_only(actor, "Only the founder may change box capabilities")
-}
-
-pub fn manage_parent_links(actor: &Person) -> Verdict {
-    parent_only(actor, "Only a parent may manage parent links")
-}
-
-/// Let another box sync with this family's, or turn it away.
-pub fn decide_box_pairing(actor: &Person) -> Verdict {
-    parent_only(actor, "Only a parent may approve or deny box pairing")
-}
-
 /// Let someone new join, whatever role they get.
 pub fn approve_newcomer(actor: &Person) -> Verdict {
     parent_only(actor, "Only household admins may let someone join")

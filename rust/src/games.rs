@@ -26,13 +26,19 @@ mod tables;
 
 use std::fmt;
 
-use ed25519_dalek::{Signature, Signer, SigningKey, Verifier, VerifyingKey};
+use ed25519_dalek::{Signature, Verifier, VerifyingKey};
+#[cfg(test)]
+use ed25519_dalek::{Signer, SigningKey};
 use prost::Message as _;
 use sha2::{Digest, Sha256};
 
 use crate::content::{ContentKind, Here, Length, ReadTable, Refusal, Rejection, Rules, Sound, TextLimit, TooLong};
-use crate::keystore::{self, MemberKeystore};
-use crate::proto::{Envelope, EnvelopeHeader, GameChat, GameRecord};
+use crate::keystore;
+#[cfg(test)]
+use crate::keystore::MemberKeystore;
+use crate::proto::{Envelope, GameChat, GameRecord};
+#[cfg(test)]
+use crate::proto::EnvelopeHeader;
 use crate::store::{Store, PUBKEY_SIZE};
 use crate::validation;
 
@@ -127,6 +133,7 @@ fn key_arg<'a>(field: &'a [u8], name: &str) -> Result<&'a [u8; PUBKEY_SIZE]> {
         .map_err(|_| malformed(&format!("{name} is not {PUBKEY_SIZE} bytes")))
 }
 
+#[cfg(test)]
 fn sign_digest_with(signing: &SigningKey, digest: &[u8; 32]) -> Vec<u8> {
     signing.sign(digest).to_bytes().to_vec()
 }
@@ -194,6 +201,7 @@ pub fn game_chat_digest(chat: &GameChat) -> [u8; 32] {
     h.finalize().into()
 }
 
+#[cfg(test)]
 fn build_envelope(
     content_type: u32,
     created_at: u64,
@@ -223,6 +231,7 @@ fn build_envelope(
     Ok(envelope)
 }
 
+#[cfg(test)]
 fn device_signing(actor: &MemberKeystore, label: &str) -> Result<SigningKey> {
     let ks = actor
         .device_keystore(label)
@@ -232,6 +241,7 @@ fn device_signing(actor: &MemberKeystore, label: &str) -> Result<SigningKey> {
         .map_err(|e| malformed(&format!("device secret invalid: {e}")))
 }
 
+#[cfg(test)]
 /// Build one signed game-record envelope from the device key
 /// `device_label` of member `actor`. The record's actor fields
 /// are filled in from the keystore and the record signature is
@@ -250,6 +260,7 @@ pub fn build_game_record_envelope(
     build_game_record_envelope_with_keys(&actor_member_pubkey, &device_signing, record)
 }
 
+#[cfg(test)]
 /// [`build_game_record_envelope`] with the acting member's
 /// pubkey and device signing key given directly.
 pub fn build_game_record_envelope_with_keys(
@@ -276,6 +287,7 @@ pub fn build_game_record_envelope_with_keys(
     )
 }
 
+#[cfg(test)]
 /// Build one signed game-chat envelope from the device key
 /// `device_label` of member `actor`. The chat's actor fields
 /// are filled in from the keystore and the signature is
@@ -290,6 +302,7 @@ pub fn build_game_chat_envelope(
     build_game_chat_envelope_with_keys(&actor_member_pubkey, &device_signing, chat)
 }
 
+#[cfg(test)]
 /// [`build_game_chat_envelope`] with the acting member's
 /// pubkey and device signing key given directly.
 pub fn build_game_chat_envelope_with_keys(

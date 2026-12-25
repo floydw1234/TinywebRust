@@ -1,6 +1,5 @@
 import { useEffect, useState } from 'react'
 import {
-  getBoxCapabilitiesRaw,
   getFamilyMonitoringRaw,
   getMonitoringConversationsRaw,
   getMonitoringFlagsRaw,
@@ -50,7 +49,6 @@ export default function Monitoring({ identity }: Props) {
   const [users, setUsers] = useState<NodeUser[]>([])
   const [usersErr, setUsersErr] = useState('')
 
-  const [boxResult, setBoxResult] = useState<ApiResult | null>(null)
   const [familyResult, setFamilyResult] = useState<ApiResult | null>(null)
   const [boxError, setBoxError] = useState('')
   const [boxBusy, setBoxBusy] = useState(false)
@@ -100,9 +98,7 @@ export default function Monitoring({ identity }: Props) {
     setBoxBusy(true)
     setBoxError('')
     try {
-      const [caps, fam] = await Promise.all([getBoxCapabilitiesRaw(), getFamilyMonitoringRaw()])
-      setBoxResult(caps)
-      setFamilyResult(fam)
+      setFamilyResult(await getFamilyMonitoringRaw())
     } catch (e) {
       setBoxError(errText(e))
     } finally {
@@ -159,20 +155,15 @@ export default function Monitoring({ identity }: Props) {
     }
   }
 
-  const capsMap =
-    boxResult?.ok && boxResult.json && typeof boxResult.json === 'object'
-      ? (boxResult.json as Record<string, { key_holder?: boolean; reader_pubkey?: string }>)
-      : null
-
   return (
     <div>
       {usersErr && <p className="status-line status-bad">{usersErr}</p>}
 
       <div className="card">
-        <h2>Box capabilities</h2>
+        <h2>Household monitoring switch</h2>
         <div className="row">
           <button onClick={doBox} disabled={!identity || boxBusy}>
-            {boxBusy ? 'Working…' : 'Fetch box capabilities & monitoring switch'}
+            {boxBusy ? 'Working…' : 'Fetch monitoring switch'}
           </button>
         </div>
         {boxError && <p className="status-line status-bad">{boxError}</p>}
@@ -188,34 +179,6 @@ export default function Monitoring({ identity }: Props) {
             {familyResult.json.updated_at ? ` · updated ${new Date(Number(familyResult.json.updated_at) * 1000).toLocaleString()}` : ''}
           </p>
         )}
-        {capsMap && (
-          <table className="simple">
-            <thead>
-              <tr>
-                <th>Node pubkey</th>
-                <th>Key holder</th>
-                <th>Reader pubkey</th>
-              </tr>
-            </thead>
-            <tbody>
-              {Object.entries(capsMap).map(([node, cap]) => (
-                <tr key={node}>
-                  <td className="mono" title={node}>{shortHex(node)}</td>
-                  <td>{cap.key_holder ? 'yes' : 'no'}</td>
-                  <td className="mono" title={cap.reader_pubkey || ''}>
-                    {cap.reader_pubkey ? shortHex(cap.reader_pubkey) : ''}
-                  </td>
-                </tr>
-              ))}
-              {Object.keys(capsMap).length === 0 && (
-                <tr>
-                  <td colSpan={3}>No nodes returned.</td>
-                </tr>
-              )}
-            </tbody>
-          </table>
-        )}
-        <ResultBlock result={boxResult} />
         <ResultBlock result={familyResult} />
       </div>
 

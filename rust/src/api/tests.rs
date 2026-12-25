@@ -6,7 +6,7 @@ mod watch_routes;
 use super::*;
 use crate::neighborhood::tables::nid;
 use crate::proto::{
-    BlobAnnouncement, CalendarEvent, ClientRequest, DeviceCertificate, Envelope, MemberLocation,
+    BlobAnnouncement, CalendarEvent, DeviceCertificate, Envelope, MemberLocation,
     Message, MessageList, MessageReaction,
 };
 use ed25519_dalek::{Signer, SigningKey};
@@ -114,7 +114,6 @@ fn test_state() -> (ApiState, [u8; 32], SigningKey) {
         .unwrap();
     let state = ApiState::new(
         Arc::new(Mutex::new(store)),
-        None,
         GossipValidationConfig {
             max_clock_skew_seconds: 300,
             message_ttl_seconds: 30 * 24 * 60 * 60,
@@ -689,57 +688,16 @@ fn route_matching_matches_c_dispatch() {
     assert_eq!(route("/messages/recent"), Route::RecentMessages);
     assert_eq!(route("/messages/conversations"), Route::Conversations);
     assert_eq!(route("/messages/conversation"), Route::Conversation);
-    assert_eq!(route("/location/update"), Route::LocationUpdate);
-    assert_eq!(route("/gossip/peers"), Route::GossipPeers);
     assert_eq!(route("/health"), Route::Health);
     assert_eq!(route("/node/info"), Route::NodeInfo);
-    assert_eq!(route("/gossip/message"), Route::GossipMessage);
     assert_eq!(route("/auth/login"), Route::Login);
     assert_eq!(route("/users"), Route::Users);
-    let id = "ab".repeat(32);
-    assert_eq!(
-        route(&format!("/location/{id}")),
-        Route::Location { user_id: id.clone() }
-    );
-    assert_eq!(
-        route(&format!("/location/history/{id}")),
-        Route::LocationHistory { user_id: id }
-    );
-    // History must not fall through to the plain location route.
-    assert_ne!(
-        route("/location/history/aa"),
-        Route::Location {
-            user_id: "history".to_string()
-        }
-    );
     assert_eq!(route("/nope"), Route::NotFound);
-    assert_eq!(route("/location/"), Route::NotFound);
     assert_eq!(route("/messages/submit/"), Route::NotFound);
 }
 
 #[test]
-fn sync_peers_requires_enrolled_device_auth() {
-    assert_eq!(route("/sync/peers"), Route::SyncPeers);
-    let (state, parent, _child) = blob_state("sync-peers-auth");
-    let bare = handle_request(&state, &bare_request("GET", "/sync/peers"));
-    assert_eq!(bare.status, 401);
-
-    {
-        let store = state.store.lock().unwrap();
-        store
-            .gossip_peers_add_or_update("peer-a", 9000, 8000, None)
-            .unwrap();
-    }
-    let resp = handle_request(&state, &signed_get(&parent, "/sync/peers", ""));
-    assert_eq!(resp.status, 200);
-    let body: serde_json::Value = serde_json::from_slice(&resp.body).unwrap();
-    assert_eq!(body["count"], 1);
-    assert_eq!(body["peers"][0]["hostname"], "peer-a");
-    let _ = std::fs::remove_dir_all(&state.blob_dir);
-}
-
-#[test]
-fn health_peers_404_and_options_without_live_node() {
+fn health_404_and_options_without_live_node() {
     let (state, _pubkey, _signing) = test_state();
     let health = handle_request(&state, &bare_request("GET", "/health"));
     assert_eq!(health.status, 200);
@@ -748,12 +706,6 @@ fn health_peers_404_and_options_without_live_node() {
     assert_eq!(health_json["status"], "healthy");
     assert_eq!(health_json["service"], "tinyweb");
     assert!(health_json.get("tls_cert_sha256").is_some());
-    let peers = handle_request(&state, &bare_request("GET", "/gossip/peers"));
-    assert_eq!(peers.status, 200);
-    let v: serde_json::Value =
-        serde_json::from_slice(&peers.body).unwrap();
-    assert_eq!(v["count"], 0);
-    assert_eq!(v["peers"].as_array().unwrap().len(), 0);
 
     let missing = handle_request(&state, &bare_request("GET", "/nope"));
     assert_eq!(missing.status, 404);
@@ -776,7 +728,7 @@ fn health_peers_404_and_options_without_live_node() {
         .unwrap()
         .1;
     assert_eq!(methods, "POST, OPTIONS");
-    let pre = handle_request(&state, &bare_request("OPTIONS", "/location/abcd"));
+    let pre = handle_request(&state, &bare_request("OPTIONS", "/users"));
     let methods = &pre
         .extra_headers
         .iter()
@@ -845,189 +797,6 @@ fn signed_requests_still_served_after_a_panic_poisoned_the_store() {
     assert!(!state.store.is_poisoned(), "recovery cleared the poison");
 }
 
-#[test]
-fn client_request_conversion_copies_fields() {
-    let req = ClientRequest {
-        header: Some(crate::proto::ClientRequestHeader {
-            version: 1,
-            content_type: 33,
-            schema_version: 1,
-            timestamp: 42,
-            sender_pubkey: vec![1u8; 32],
-            recipients_pubkey: vec![vec![2u8; 32]],
-            group_id: Vec::new(),
-        }),
-        payload_nonce: vec![3u8; 24],
-        ephemeral_pubkey: vec![4u8; 32],
-        payload_ciphertext: b"cipher".to_vec(),
-        keywraps: vec![crate::proto::ClientRequestKeyWrap {
-            recipient_pubkey: vec![2u8; 32],
-            key_nonce: vec![5u8; 24],
-            wrapped_key: vec![6u8; 48],
-        }],
-        signature: vec![7u8; 64],
-    };
-    let env = client_request_to_envelope(&req).unwrap();
-    assert_eq!(env.header.as_ref().unwrap().content_type, 33);
-    assert_eq!(env.payload_ciphertext, b"cipher".to_vec());
-    assert_eq!(env.keywraps.len(), 1);
-    assert!(envelope_recipients_have_keywraps(&env));
-    // A bad nonce length is rejected, as in C.
-    let mut bad = req.clone();
-    bad.payload_nonce = vec![0u8; 3];
-    assert!(client_request_to_envelope(&bad).is_none());
-}
-
-fn unhex(s: &str) -> Vec<u8> {
-    (0..s.len())
-        .step_by(2)
-        .map(|i| u8::from_str_radix(&s[i..i + 2], 16).unwrap())
-        .collect()
-}
-
-/// Build a location-update envelope (content type 33, self as
-/// sole recipient, dummy ciphertext — the node never decrypts).
-/// With `client_request_digest` the signature is computed over
-/// the C-era client-request digest instead of the envelope
-/// digest; everything else is identical.
-fn build_location_envelope(
-    signing: &SigningKey,
-    pubkey: &[u8; 32],
-    timestamp: u64,
-    client_request_digest: bool,
-) -> Envelope {
-    let mut env = Envelope {
-        header: Some(crate::proto::EnvelopeHeader {
-            version: 1,
-            content_type: 33,
-            schema_version: 1,
-            timestamp,
-            sender_pubkey: pubkey.to_vec(),
-            recipients_pubkey: vec![pubkey.to_vec()],
-            group_id: Vec::new(),
-        }),
-        payload_nonce: vec![9u8; 24],
-        ephemeral_pubkey: vec![8u8; 32],
-        payload_ciphertext: b"location-ciphertext".to_vec(),
-        keywraps: vec![crate::proto::RecipientKeyWrap {
-            recipient_pubkey: pubkey.to_vec(),
-            key_nonce: vec![7u8; 24],
-            wrapped_key: vec![6u8; 48],
-        }],
-        signature: Vec::new(),
-    };
-    let digest = if client_request_digest {
-        let req = ClientRequest {
-            header: Some(crate::proto::ClientRequestHeader {
-                version: 1,
-                content_type: 33,
-                schema_version: 1,
-                timestamp,
-                sender_pubkey: pubkey.to_vec(),
-                recipients_pubkey: vec![pubkey.to_vec()],
-                group_id: Vec::new(),
-            }),
-            payload_nonce: env.payload_nonce.clone(),
-            ephemeral_pubkey: env.ephemeral_pubkey.clone(),
-            payload_ciphertext: env.payload_ciphertext.clone(),
-            keywraps: vec![crate::proto::ClientRequestKeyWrap {
-                recipient_pubkey: pubkey.to_vec(),
-                key_nonce: vec![7u8; 24],
-                wrapped_key: vec![6u8; 48],
-            }],
-            signature: Vec::new(),
-        };
-        validation::compute_client_request_signing_digest(&req).unwrap()
-    } else {
-        validation::compute_envelope_signing_digest(&env).unwrap()
-    };
-    env.signature = signing.sign(&digest).to_bytes().to_vec();
-    env
-}
-
-/// Regression test (Nov 14): a location update submitted through
-/// the API layer, signed over the envelope digest as the wire
-/// contract requires, is accepted and reads back through the
-/// latest + history endpoints.
-#[test]
-fn location_update_round_trip_through_api() {
-    let (state, pubkey, signing) = test_state();
-    let now = now_epoch();
-    let env = build_location_envelope(&signing, &pubkey, now, false);
-    let body = env.encode_to_vec();
-    let req = signed_request_with_body(
-        &signing,
-        &pubkey,
-        "POST",
-        "/location/update",
-        "",
-        now,
-        &body,
-    );
-    let resp = handle_request(&state, &req);
-    assert_eq!(
-        resp.status, 202,
-        "submit body: {}",
-        String::from_utf8_lossy(&resp.body)
-    );
-
-    let path = format!("/location/{}", hex_encode(&pubkey));
-    let req = signed_request(&signing, &pubkey, "GET", &path, "", now);
-    let resp = handle_request(&state, &req);
-    assert_eq!(
-        resp.status, 200,
-        "latest body: {}",
-        String::from_utf8_lossy(&resp.body)
-    );
-    let v: serde_json::Value = serde_json::from_slice(&resp.body).unwrap();
-    assert_eq!(v["is_envelope"], true);
-    let stored = Envelope::decode(unhex(v["data_hex"].as_str().unwrap()).as_slice()).unwrap();
-    assert_eq!(stored.payload_ciphertext, env.payload_ciphertext);
-    assert_eq!(stored.header.unwrap().content_type, 33);
-
-    let path = format!("/location/history/{}", hex_encode(&pubkey));
-    let req = signed_request(&signing, &pubkey, "GET", &path, "", now);
-    let resp = handle_request(&state, &req);
-    assert_eq!(
-        resp.status, 200,
-        "history body: {}",
-        String::from_utf8_lossy(&resp.body)
-    );
-    let v: serde_json::Value = serde_json::from_slice(&resp.body).unwrap();
-    assert_eq!(v["count"], 1);
-    assert_eq!(v["updates"][0]["is_envelope"], true);
-}
-
-/// Regression test (Nov 14): the exact failure the test page hit —
-/// a location submission signed over the client-request digest
-/// (TWCLIENTREQ, the C web-ui's scheme) instead of the envelope
-/// digest (TWENVELOPE) is rejected with "invalid signature". The
-/// wire layouts are identical, so this pins the signing domain
-/// as the contract.
-#[test]
-fn location_update_signed_as_client_request_is_rejected() {
-    let (state, pubkey, signing) = test_state();
-    let now = now_epoch();
-    let env = build_location_envelope(&signing, &pubkey, now, true);
-    let body = env.encode_to_vec();
-    let req = signed_request_with_body(
-        &signing,
-        &pubkey,
-        "POST",
-        "/location/update",
-        "",
-        now,
-        &body,
-    );
-    let resp = handle_request(&state, &req);
-    assert_eq!(resp.status, 400);
-    assert!(
-        String::from_utf8(resp.body)
-            .unwrap()
-            .contains("invalid signature")
-    );
-}
-
 // -- enrollment (Phase B3) -----------------------------------
 
 /// A member + device identity with its member-signed device
@@ -1070,7 +839,6 @@ fn empty_state() -> ApiState {
     store.init_schema().unwrap();
     ApiState::new(
         Arc::new(Mutex::new(store)),
-        None,
         GossipValidationConfig {
             max_clock_skew_seconds: 300,
             message_ttl_seconds: 30 * 24 * 60 * 60,
@@ -2220,7 +1988,7 @@ fn guest_host_close(
 }
 
 #[test]
-fn guest_visit_lifecycle_shared_only_and_revoke() {
+fn guest_visit_lifecycle_shared_only() {
     let sc = guest_scenario();
     let hood = &sc.hood;
     // A host home store that must stay untouched by the visit.
@@ -2257,7 +2025,7 @@ fn guest_visit_lifecycle_shared_only_and_revoke() {
 
     // A host super user admits remotely (signed request, no
     // presence): active for the day, expiring at the next
-    // ~02:00 local. Then the same super user revokes it.
+    // ~02:00 local.
     let (s, admitted) = guest_admit_as(hood, &sc.host_parent, &sc.host_founder.member_pk, &sc.guest, &visit_id, None);
     assert_eq!(s, 200, "super-user admit: {admitted}");
     assert_eq!(admitted["status"], "active");
@@ -2265,17 +2033,8 @@ fn guest_visit_lifecycle_shared_only_and_revoke() {
     let expires_at = admitted["expires_at"].as_u64().expect("admission always carries the day expiry");
     assert_eq!(expires_at, crate::visits::tables::guest_visit_day_expiry(admitted_at), "expiry is the day boundary");
     assert!(expires_at > admitted_at && expires_at <= admitted_at + 25 * 60 * 60);
-    let (s, revoked) = guest_host_close(hood, &sc.host_parent, "/neighborhood/visit/revoke", &visit_id);
-    assert_eq!(s, 200, "super-user revoke: {revoked}");
-    assert_eq!(revoked["status"], "revoked");
 
-    // Re-knock; the host founder admits: active, and a knock during the active visit returns it.
-    let (s, knock) = guest_knock(hood, &sc.guest, &sc.visitor_founder, &sc.visitor_founder.member_pk, &sc.host_founder.member_pk);
-    assert_eq!(s, 200, "re-knock: {knock}");
-    let visit_id = knock["visit_id"].as_str().unwrap().to_string();
-    let (s, admitted) = guest_admit(hood, &sc.host_founder, &sc.guest, &visit_id, None);
-    assert_eq!(s, 200, "admit: {admitted}");
-    assert_eq!(admitted["status"], "active");
+    // A knock during the active visit returns it.
     let (s, again) = guest_knock(hood, &sc.guest, &sc.visitor_founder, &sc.visitor_founder.member_pk, &sc.host_founder.member_pk);
     assert_eq!(s, 200);
     assert_eq!(again["visit_id"], visit_id);
@@ -2321,8 +2080,6 @@ fn guest_visit_lifecycle_shared_only_and_revoke() {
     }
     assert_eq!(handle_request(hood, &signed_get(&sc.guest, "/neighborhood/members", "")).status, 401);
     assert_eq!(handle_request(hood, &signed_get(&sc.guest, "/family/roles", "")).status, 401);
-    let (s, v) = guest_host_close(hood, &sc.guest, "/neighborhood/visit/revoke", &visit_id);
-    assert_eq!(s, 401, "guest cannot revoke (member-power route): {v}");
     let (s, v) = guest_host_close(hood, &sc.guest, "/neighborhood/visit/admit", &visit_id);
     assert!(s == 401 || s == 400, "guest cannot admit: {s} {v}");
 
@@ -2333,16 +2090,6 @@ fn guest_visit_lifecycle_shared_only_and_revoke() {
     let q = format!("host_household_founder_pubkey={}", hex_encode(&sc.host_founder.member_pk));
     assert_eq!(handle_request(hood, &signed_get(&sc.guest, "/neighborhood/visits", &q)).status, 403);
 
-    // Host revokes: the very next guest request fails.
-    let (s, revoked) = guest_host_close(hood, &sc.host_founder, "/neighborhood/visit/revoke", &visit_id);
-    assert_eq!(s, 200, "revoke: {revoked}");
-    assert_eq!(revoked["status"], "revoked");
-    assert_eq!(handle_request(hood, &signed_get(&sc.guest, "/groups", "")).status, 401, "revoked guest loses shared access at once");
-    {
-        let store = hood.store.lock().unwrap();
-        assert!(!store.hood_guest_authorized(&sc.guest.member_pk, now_epoch()).unwrap());
-    }
-
     // Nothing was written to the separate home store.
     {
         let store = home.store.lock().unwrap();
@@ -2352,7 +2099,7 @@ fn guest_visit_lifecycle_shared_only_and_revoke() {
 }
 
 #[test]
-fn guest_visit_deny_leave_expiry_and_membership_close() {
+fn guest_visit_deny_expiry_and_membership_close() {
     let sc = guest_scenario();
     let hood = &sc.hood;
     // Self-knock by the visitor founder (a roster member) at the host home.
@@ -2376,17 +2123,6 @@ fn guest_visit_deny_leave_expiry_and_membership_close() {
     assert_eq!(s, 200, "super-user deny: {denied}");
     assert_eq!(denied["status"], "denied");
 
-    // A far-future client expiry is capped at the day boundary.
-    let (s, knock) = knock_as_self(hood);
-    assert_eq!(s, 200);
-    let visit_id = knock["visit_id"].as_str().unwrap().to_string();
-    let (s, admitted) = guest_admit(hood, &sc.host_founder, &sc.visitor_founder, &visit_id, Some(now_epoch() + 7 * 24 * 60 * 60));
-    assert_eq!(s, 200, "admit far-future: {admitted}");
-    let admitted_at = admitted["admitted_at"].as_u64().unwrap();
-    assert_eq!(admitted["expires_at"].as_u64().unwrap(), crate::visits::tables::guest_visit_day_expiry(admitted_at), "expiry capped at ~02:00 local");
-    let (s, _) = guest_host_close(hood, &sc.host_founder, "/neighborhood/visit/revoke", &visit_id);
-    assert_eq!(s, 200, "revoke the capped visit so the next knock is fresh");
-
     // Expired visit fails authorization with no sweep, and lists as expired.
     let (s, knock) = knock_as_self(hood);
     assert_eq!(s, 200);
@@ -2406,6 +2142,16 @@ fn guest_visit_deny_leave_expiry_and_membership_close() {
     assert_eq!(resp.status, 200);
     assert!(String::from_utf8_lossy(&resp.body).contains("\"expired\""), "list reports expired: {}", String::from_utf8_lossy(&resp.body));
 
+    // After expiry a knock is fresh; a far-future client expiry
+    // is capped at the day boundary.
+    let (s, knock) = knock_as_self(hood);
+    assert_eq!(s, 200);
+    let visit_id = knock["visit_id"].as_str().unwrap().to_string();
+    let (s, admitted) = guest_admit(hood, &sc.host_founder, &sc.visitor_founder, &visit_id, Some(now_epoch() + 7 * 24 * 60 * 60));
+    assert_eq!(s, 200, "admit far-future: {admitted}");
+    let admitted_at = admitted["admitted_at"].as_u64().unwrap();
+    assert_eq!(admitted["expires_at"].as_u64().unwrap(), crate::visits::tables::guest_visit_day_expiry(admitted_at), "expiry capped at ~02:00 local");
+
     // Guest-only expiry: a guest kid admitted with a past expiry gets 401 on shared rooms.
     let (s, knock) = guest_knock(hood, &sc.guest, &sc.visitor_founder, &sc.visitor_founder.member_pk, &sc.host_founder.member_pk);
     assert_eq!(s, 200);
@@ -2414,27 +2160,13 @@ fn guest_visit_deny_leave_expiry_and_membership_close() {
     assert_eq!(s, 200);
     assert_eq!(handle_request(hood, &signed_get(&sc.guest, "/groups", "")).status, 401, "expired guest fails without a sweep");
 
-    // Leave ends a live visit.
-    let (s, knock) = guest_knock(hood, &sc.guest, &sc.visitor_founder, &sc.visitor_founder.member_pk, &sc.host_founder.member_pk);
-    assert_eq!(s, 200);
-    let kid_visit = knock["visit_id"].as_str().unwrap().to_string();
-    let (s, _) = guest_admit(hood, &sc.host_founder, &sc.guest, &kid_visit, None);
-    assert_eq!(s, 200);
-    assert_eq!(handle_request(hood, &signed_get(&sc.guest, "/groups", "")).status, 200);
-    let resp = handle_request(hood, &signed_json(&sc.guest, "POST", "/neighborhood/visit/leave", json!({
-        "visit_id": kid_visit, "closed_at": now_epoch(),
-    })));
-    assert_eq!(resp.status, 200, "leave: {}", String::from_utf8_lossy(&resp.body));
-    let v: serde_json::Value = serde_json::from_slice(&resp.body).unwrap();
-    assert_eq!(v["status"], "ended");
-    assert_eq!(handle_request(hood, &signed_get(&sc.guest, "/groups", "")).status, 401);
-
     // Either family leaving the neighborhood closes the visit at once.
     let (s, knock) = guest_knock(hood, &sc.guest, &sc.visitor_founder, &sc.visitor_founder.member_pk, &sc.host_founder.member_pk);
     assert_eq!(s, 200);
     let kid_visit = knock["visit_id"].as_str().unwrap().to_string();
     let (s, _) = guest_admit(hood, &sc.host_founder, &sc.guest, &kid_visit, None);
     assert_eq!(s, 200);
+    assert_eq!(handle_request(hood, &signed_get(&sc.guest, "/groups", "")).status, 200);
     {
         let store = hood.store.lock().unwrap();
         let mut tomb = store.neighborhood_member_get(&sc.host_founder.member_pk).unwrap().unwrap();
@@ -2453,10 +2185,8 @@ fn guest_visit_routes_conformance() {
     assert_eq!(route("/neighborhood/visit/knock"), Route::NeighborhoodVisitKnock);
     assert_eq!(route("/neighborhood/visit/admit"), Route::NeighborhoodVisitAdmit);
     assert_eq!(route("/neighborhood/visit/deny"), Route::NeighborhoodVisitDeny);
-    assert_eq!(route("/neighborhood/visit/leave"), Route::NeighborhoodVisitLeave);
-    assert_eq!(route("/neighborhood/visit/revoke"), Route::NeighborhoodVisitRevoke);
     assert_eq!(route("/neighborhood/visits"), Route::NeighborhoodVisits);
-    for path in ["/neighborhood/visit/knock", "/neighborhood/visit/admit", "/neighborhood/visit/deny", "/neighborhood/visit/leave", "/neighborhood/visit/revoke"] {
+    for path in ["/neighborhood/visit/knock", "/neighborhood/visit/admit", "/neighborhood/visit/deny"] {
         assert_eq!(allowed_methods_for(path), "POST, OPTIONS", "{path}");
     }
     assert_eq!(allowed_methods_for("/neighborhood/visits"), "GET, OPTIONS");
@@ -2552,34 +2282,26 @@ fn neighborhood_family_flags_match_what_the_box_allows() {
 #[test]
 fn visit_flags_match_what_the_box_allows() {
     let mut granted = Vec::new();
-    for who in ["host_founder", "host_parent", "host_member", "visitor_founder", "guest"] {
-        for action in ["admit", "deny", "revoke", "leave"] {
+    for who in ["host_founder", "host_parent", "host_member", "visitor_founder"] {
+        for action in ["admit", "deny"] {
             let sc = guest_scenario();
             let hood = &sc.hood;
             let (s, knock) = guest_knock(hood, &sc.guest, &sc.visitor_founder, &sc.visitor_founder.member_pk, &sc.host_founder.member_pk);
             assert_eq!(s, 200, "{knock}");
-            assert_eq!(knock["capabilities"], json!({"can_decide": false, "can_end": true}), "the sponsor who knocked");
+            assert_eq!(knock["capabilities"], json!({"can_decide": false}), "the sponsor who knocked");
             let visit_id = knock["visit_id"].as_str().unwrap().to_string();
-            // A guest can sign in only while a visit is running.
-            if who == "guest" || action == "revoke" {
-                assert_eq!(guest_admit(hood, &sc.host_founder, &sc.guest, &visit_id, None).0, 200);
-                if action == "admit" || action == "deny" {
-                    continue;
-                }
-            }
             let person = match who {
                 "host_founder" => &sc.host_founder,
                 "host_parent" => &sc.host_parent,
                 "host_member" => &sc.host_member,
-                "visitor_founder" => &sc.visitor_founder,
-                _ => &sc.guest,
+                _ => &sc.visitor_founder,
             };
             let query = format!("visitor_member_pubkey={}", hex_encode(&sc.guest.member_pk));
             let resp = handle_request(hood, &signed_get(person, "/neighborhood/visits", &query));
             assert_eq!(resp.status, 200, "{who}");
             let listed: serde_json::Value = serde_json::from_slice(&resp.body).unwrap();
             let caps = &listed["visits"][0]["capabilities"];
-            let told = caps[if action == "leave" { "can_end" } else { "can_decide" }].as_bool().unwrap();
+            let told = caps["can_decide"].as_bool().unwrap();
             let (status, reply) = if action == "admit" {
                 guest_admit_as(hood, person, &sc.host_founder.member_pk, &sc.guest, &visit_id, None)
             } else {
@@ -2589,18 +2311,14 @@ fn visit_flags_match_what_the_box_allows() {
             if told {
                 assert_eq!(reply["capabilities"], *caps, "{who} {action}");
                 granted.push(format!("{who} {action}"));
-            } else if who == "guest" {
-                assert_eq!(status, 401, "guests are stopped at sign-in, before the rule");
             } else {
-                let code = if action == "leave" { "visitor_family_only" } else { "host_parent_only" };
-                assert_eq!((status, reply["code"].as_str()), (403, Some(code)), "{who} {action}");
+                assert_eq!((status, reply["code"].as_str()), (403, Some("host_parent_only")), "{who} {action}");
             }
         }
     }
     assert_eq!(granted, [
-        "host_founder admit", "host_founder deny", "host_founder revoke",
-        "host_parent admit", "host_parent deny", "host_parent revoke",
-        "visitor_founder leave", "guest leave",
+        "host_founder admit", "host_founder deny",
+        "host_parent admit", "host_parent deny",
     ]);
 }
 
@@ -5238,102 +4956,6 @@ fn hood_founder_refused_once_the_removal_arrives() {
 }
 
 #[test]
-fn hood_pair_bootstrap_replicated_founder_sequence_proceeds() {
-    // (c) Dec 15 two-box sequence past the Dec 16 stop: A founds and
-    // admits family B; B's empty hood store accepts A's pairing via
-    // B's local primary founder (bootstrap); clan/member
-    // replication A->B then lands and the replicated founder acts
-    // on B (clan, lobby presence/signals) with no seeded hood row.
-    use ed25519_dalek::Signer as _;
-    let now = now_epoch();
-    let recovery_pk = SigningKey::from_bytes(&[99u8; 32]).verifying_key().to_bytes();
-    let fa = make_identity(31, 32, "phone", now);
-    let ma = make_identity(33, 34, "phone", now);
-    let fb = make_identity(41, 42, "phone", now);
-    let mb = make_identity(43, 44, "phone", now);
-
-    // Box A: primary founder seeded; hood founds, admits B, B accepts
-    // (proof run 2 order).
-    let primary_a = empty_state();
-    seed_founder(&primary_a, &fa, &recovery_pk, now);
-    let hood_a = empty_state().with_neighborhood(true);
-    let found_body = multi_hood_found_body(&fa, "Hood Presence Clan", now);
-    let resp = handle_request(
-        &hood_a,
-        &signed_request_with_body(&fa.member, &fa.member_pk, "POST", "/neighborhood/found", "", now, &found_body),
-    );
-    assert_eq!(resp.status, 200, "found A: {}", String::from_utf8_lossy(&resp.body));
-    let admit_at = now + 10;
-    let admit_sig = fa.member.sign(&crate::identity::neighborhood_admit_digest(&fa.member_pk, &nid("Hood Presence Clan"), &fb.member_pk, admit_at)).to_bytes();
-    let mut req = bare_request("POST", "/neighborhood/admit");
-    req.body = json!({"neighborhood_founder_pubkey": hex_encode(&fa.member_pk), "household_founder_pubkey": hex_encode(&fb.member_pk), "admitted_at": admit_at, "admit_signature": hex_encode(&admit_sig)}).to_string().into_bytes();
-    assert_eq!(handle_request(&hood_a, &req).status, 200);
-    let accept_at = now + 11;
-    let accept_sig = fb.member.sign(&crate::identity::neighborhood_accept_digest(
-            &fa.member_pk, &nid("Hood Presence Clan"), &fb.member_pk, &test_box(), accept_at)).to_bytes();
-    let mut req = bare_request("POST", "/neighborhood/accept");
-    req.body = json!({"neighborhood_founder_pubkey": hex_encode(&fa.member_pk), "household_founder_pubkey": hex_encode(&fb.member_pk), "accepted_at": accept_at, "accept_signature": hex_encode(&accept_sig)}).to_string().into_bytes();
-    let resp = handle_request(&hood_a, &req);
-    assert_eq!(resp.status, 200, "accept B on A: {}", String::from_utf8_lossy(&resp.body));
-    // Box B: home carry registered before B's primary founder is
-    // seeded (fresh-boot order); hood store empty.
-    let primary_b = empty_state();
-    let hood_b = empty_state()
-        .with_neighborhood(true)
-        .with_home_carry(Some(primary_b.store.clone()), None);
-    seed_founder(&primary_b, &fb, &recovery_pk, now);
-    {
-        let s = primary_b.store.lock().unwrap();
-        s.user_register_with_role(&mb.member_pk, "Member", crate::family::tables::HouseholdMemberRole::User).unwrap();
-    }
-    // Pre-pairing, FB has no hood standing on B yet.
-    let poll = handle_request(&hood_b, &signed_request(&fb.member, &fb.member_pk, "GET", "/lobby/presence", "room=game-room", now));
-    assert_eq!(poll.status, 401, "pre-pairing B poll: {}", String::from_utf8_lossy(&poll.body));
-
-    // A introduces itself to B's hood; FB bootstraps the approval.
-    let a_node = SigningKey::from_bytes(&[0xA6; 32]);
-    let a_pk = a_node.verifying_key().to_bytes();
-    let body = json!({"node_pubkey": hex_encode(&a_pk), "address": "a-box", "api_port": 19347, "gossip_port": 20347}).to_string().into_bytes();
-    let resp = handle_request(&hood_b, &signed_node_request(&a_node, "POST", "/sync/pair/request", body));
-    assert_eq!(resp.status, 200, "A->B pair request: {}", String::from_utf8_lossy(&resp.body));
-    let request_id = serde_json::from_slice::<serde_json::Value>(&resp.body).unwrap()["request_id"].as_i64().unwrap();
-    let approve_body = json!({ "request_id": request_id }).to_string().into_bytes();
-    let resp = handle_request(
-        &hood_b,
-        &signed_request_with_body(&fb.member, &fb.member_pk, "POST", "/sync/pair/approve", "", now, &approve_body),
-    );
-    assert_eq!(resp.status, 200, "B bootstrap approve A: {}", String::from_utf8_lossy(&resp.body));
-    {
-        let store = hood_b.store.lock().unwrap();
-        assert!(store.node_trust_is_pairing_trusted(&a_pk).unwrap(), "B must now trust A node for hood sync");
-    }
-
-    // Replication A->B lands: the neighborhood and its families. Family B
-    // is on this box, and family A's box answers.
-    purge_replicate(&hood_a.store, &hood_b.store, &fa, now);
-    hood_b.store.lock().unwrap().family_says(&fa.member_pk, &[ma.member_pk], &[&fa.cert, &ma.cert]);
-
-    // Replicated (non-seeded) founder FB now acts on B.
-    let clan = handle_request(&hood_b, &signed_request(&fb.member, &fb.member_pk, "GET", "/neighborhood/clan", "", now));
-    assert_eq!(clan.status, 200, "B clan as FB: {}", String::from_utf8_lossy(&clan.body));
-    let poll = handle_request(&hood_b, &signed_request(&fb.member, &fb.member_pk, "GET", "/lobby/presence", "room=game-room", now));
-    assert_eq!(poll.status, 200, "B presence as FB: {}", String::from_utf8_lossy(&poll.body));
-    let env177 = crate::lobby::build_lobby_presence_envelope_with_keys(&fb.member_pk, &fb.device, "game-room", "join", now).unwrap();
-    let submit177 = handle_request(&hood_b, &signed_request_with_body(&fb.member, &fb.member_pk, "POST", "/content/submit", "", now, &env177.encode_to_vec()));
-    assert_eq!(submit177.status, 202, "B 177: {}", String::from_utf8_lossy(&submit177.body));
-    let env178 = crate::lobby::build_lobby_signal_envelope_with_keys(&fb.member_pk, &fb.device, "game-room", fa.device_pk, fa.member_pk, "offer", "sdp", now).unwrap();
-    let submit178 = handle_request(&hood_b, &signed_request_with_body(&fb.member, &fb.member_pk, "POST", "/content/submit", "", now, &env178.encode_to_vec()));
-    assert_eq!(submit178.status, 202, "B 178: {}", String::from_utf8_lossy(&submit178.body));
-    let poll2 = handle_request(&hood_b, &signed_request(&fb.member, &fb.member_pk, "GET", "/lobby/presence", "room=game-room", now));
-    assert_eq!(poll2.status, 200, "B presence-after as FB: {}", String::from_utf8_lossy(&poll2.body));
-    let v: serde_json::Value = serde_json::from_slice(&poll2.body).unwrap();
-    assert_eq!(v["count"], 1, "{v}");
-    assert_eq!(v["members"][0]["member_pubkey"], hex_encode(&fb.member_pk));
-    let signals = handle_request(&hood_b, &signed_request(&fb.member, &fb.member_pk, "GET", "/lobby/signals", "", now));
-    assert_eq!(signals.status, 200, "B signals as FB: {}", String::from_utf8_lossy(&signals.body));
-}
-
-#[test]
 fn hood_lobby_signals_delivered_to_a_neighbor() {
     use prost::Message as _;
     // No hood users, no hood devices, only an active family.
@@ -6437,7 +6059,7 @@ fn multiple_neighborhoods_file_backed_restart_restores_both() {
         }
         let primary_store = primary.store.clone();
         // Structural hood reopened from its file store.
-        let hood = ApiState::new(file_store("hood"), None, GossipValidationConfig {
+        let hood = ApiState::new(file_store("hood"), GossipValidationConfig {
             max_clock_skew_seconds: 300,
             message_ttl_seconds: 30 * 24 * 60 * 60,
             max_payload_bytes: 1024 * 1024,
@@ -6459,7 +6081,7 @@ fn multiple_neighborhoods_file_backed_restart_restores_both() {
         let mut cfg = crate::NodeConfig::default();
         crate::merge_created_neighborhood_datasets(&mut cfg, &created);
         for name in cfg.datasets.iter().filter(|n| n.as_str() != "hood") {
-            let state = ApiState::new(file_store(name), None, GossipValidationConfig {
+            let state = ApiState::new(file_store(name), GossipValidationConfig {
                 max_clock_skew_seconds: 300,
                 message_ttl_seconds: 30 * 24 * 60 * 60,
                 max_payload_bytes: 1024 * 1024,
@@ -7632,7 +7254,6 @@ fn build_dataset_state_one_builder_for_startup_and_runtime_hoods() {
     let restored_store = fresh_store();
     let restored_seed = ApiState::new(
         restored_store.clone(),
-        None,
         GossipValidationConfig {
             max_clock_skew_seconds: 300,
             message_ttl_seconds: 30 * 24 * 60 * 60,
@@ -7911,6 +7532,7 @@ fn runtime_created_hood_honors_validator_off_and_light_posture() {
     assert!(!joined.validator_off);
 }
 
+#[test]
 fn router_datasets_listing_null_founder_and_light_posture() {
     let extra = empty_state().with_dataset_light(true);
     let router = DatasetRouter::new(empty_state()).with_dataset("b", extra);
@@ -8056,40 +7678,6 @@ fn enroll_happy_path_new_member_can_immediately_use_the_api() {
         "submit body: {}",
         String::from_utf8_lossy(&resp.body)
     );
-
-    // ...and location.
-    let env = build_location_envelope(
-        &newcomer.member,
-        &newcomer.member_pk,
-        now_epoch(),
-        false,
-    );
-    let body = env.encode_to_vec();
-    let req = signed_request_with_body(
-        &newcomer.member,
-        &newcomer.member_pk,
-        "POST",
-        "/location/update",
-        "",
-        now_epoch(),
-        &body,
-    );
-    let resp = handle_request(&state, &req);
-    assert_eq!(
-        resp.status, 202,
-        "location body: {}",
-        String::from_utf8_lossy(&resp.body)
-    );
-    let path = format!("/location/{}", hex_encode(&newcomer.member_pk));
-    let req = signed_request(
-        &newcomer.member,
-        &newcomer.member_pk,
-        "GET",
-        &path,
-        "",
-        now_epoch(),
-    );
-    assert_eq!(handle_request(&state, &req).status, 200);
 }
 
 #[test]
@@ -10269,7 +9857,6 @@ use crate::api::bench::{
 };
 use crate::api::paths::allowed_methods_for;
 use crate::api::http::{find_subslice, read_request, ReadRequestResult, write_response};
-use crate::locations::routes::{client_request_to_envelope, envelope_recipients_have_keywraps};
 use crate::remoteinvites::routes::{REMOTE_INVITE_MAX_FAILED_ATTEMPTS, REMOTE_INVITE_TTL_SECONDS};
 use crate::enroll::routes::{
     enroll_kind_byte, enroll_role_byte, pairing_code_hash, parse_membership_kind,
@@ -10280,7 +9867,6 @@ use crate::groups::routes::{
 };
 use crate::messages::routes::carry_neighborhood_message_to_home;
 use crate::devices::tables::DeviceStatus;
-use crate::store::permissions::{PERMISSION_VIEW_LOCATION, PermissionScope};
 use crate::validation;
 
 /// A group-capable test member: a `MemberKeystore` (member
@@ -12937,7 +12523,6 @@ fn blob_content_type_and_route_pin() {
         Route::Blob { blob_id: id }
     );
     assert_eq!(route("/household/config"), Route::HouseholdConfig);
-    assert_eq!(route("/family/parent-links"), Route::FamilyParentLinks);
 }
 
 #[test]
@@ -13765,13 +13350,9 @@ fn games_content_types_and_routes_pin() {
     assert_eq!(crate::games::CONTENT_GAME_CHAT, 175);
     assert_eq!(route("/games"), Route::Games);
     assert_eq!(route("/sync/fingerprint"), Route::SyncFingerprint);
-    assert_eq!(route("/sync/checkin"), Route::SyncCheckin);
     assert_eq!(route("/sync/digests"), Route::SyncDigests);
     assert_eq!(route("/sync/pull"), Route::SyncPull);
     assert_eq!(route("/sync/pair/request"), Route::SyncPairRequest);
-    assert_eq!(route("/sync/pair/pending"), Route::SyncPairPending);
-    assert_eq!(route("/sync/pair/approve"), Route::SyncPairApprove);
-    assert_eq!(route("/sync/pair/deny"), Route::SyncPairDeny);
     assert_eq!(route("/sync/pair/status"), Route::SyncPairStatus);
     assert_eq!(route("/game-chat"), Route::GameChat);
 }
@@ -13804,114 +13385,6 @@ fn signed_node_request(
         headers,
         body,
     }
-}
-
-#[test]
-fn box_pair_grant_flow_request_pending_approve_trust_and_status() {
-    let home_node = SigningKey::from_bytes(&[0xAA; 32]);
-    let home_pk = home_node.verifying_key().to_bytes();
-    let new_box = SigningKey::from_bytes(&[0xBB; 32]);
-    let new_pk = new_box.verifying_key().to_bytes();
-
-    let state = empty_state().with_node_identity(
-        "home-box".to_string(),
-        8000,
-        9000,
-        Some(home_pk),
-    );
-    let parent = group_test_member(&state, "Parent");
-    let child = group_test_member(&state, "Child");
-
-    let body = json!({
-        "node_pubkey": hex_encode(&new_pk),
-        "address": "new-box",
-        "api_port": 8001,
-        "gossip_port": 9001,
-    })
-    .to_string()
-    .into_bytes();
-    let resp = handle_request(
-        &state,
-        &signed_node_request(&new_box, "POST", "/sync/pair/request", body),
-    );
-    assert_eq!(resp.status, 200, "{}", String::from_utf8_lossy(&resp.body));
-    let begin: serde_json::Value = serde_json::from_slice(&resp.body).unwrap();
-    let request_id = begin["request_id"].as_i64().unwrap();
-
-    let pending = handle_request(&state, &signed_get(&parent, "/sync/pair/pending", ""));
-    assert_eq!(pending.status, 200);
-    let plist: serde_json::Value = serde_json::from_slice(&pending.body).unwrap();
-    assert_eq!(plist["count"], 1);
-    assert_eq!(plist["requests"][0]["id"], request_id);
-
-    // Untrusted node cannot pull roster yet.
-    assert_eq!(
-        handle_request(
-            &state,
-            &signed_node_request(&new_box, "GET", "/sync/roster", Vec::new()),
-        )
-        .status,
-        401
-    );
-
-    let deny_child = handle_request(
-        &state,
-        &signed_json(
-            &child,
-            "POST",
-            "/sync/pair/approve",
-            json!({ "request_id": request_id }),
-        ),
-    );
-    assert_eq!(deny_child.status, 403);
-
-    let approve = handle_request(
-        &state,
-        &signed_json(
-            &parent,
-            "POST",
-            "/sync/pair/approve",
-            json!({ "request_id": request_id }),
-        ),
-    );
-    assert_eq!(approve.status, 200);
-
-    {
-        let store = state.store.lock().unwrap();
-        assert!(store.node_trust_is_trusted(&new_pk).unwrap());
-        let peers = store.gossip_peers_fetch_all().unwrap();
-        assert!(
-            peers
-                .iter()
-                .any(|p| p.hostname == "new-box" && p.api_port == 8001)
-        );
-    }
-
-    let status = handle_request(
-        &state,
-        &signed_node_request(&new_box, "GET", "/sync/pair/status", Vec::new()),
-    );
-    assert_eq!(status.status, 200);
-    let st: serde_json::Value = serde_json::from_slice(&status.body).unwrap();
-    assert_eq!(st["status"], "approved");
-    assert_eq!(st["peer"]["address"], "home-box");
-    assert_eq!(st["peer"]["api_port"], 8000);
-    assert_eq!(st["peer"]["node_pubkey"], hex_encode(&home_pk));
-
-    // Bad node signature on a fresh request is refused.
-    let rogue = SigningKey::from_bytes(&[0xCC; 32]);
-    let body2 = json!({
-        "node_pubkey": hex_encode(&rogue.verifying_key().to_bytes()),
-        "address": "rogue-box",
-        "api_port": 8010,
-        "gossip_port": 9010,
-    })
-    .to_string()
-    .into_bytes();
-    let mut bad = signed_node_request(&rogue, "POST", "/sync/pair/request", body2);
-    bad.headers
-        .insert("x-node-signature".to_string(), "00".repeat(128));
-    assert_eq!(handle_request(&state, &bad).status, 401);
 }
 
 #[test]
@@ -13954,193 +13427,6 @@ fn sync_data_endpoints_require_node_auth_not_enrolled_member() {
         handle_request(&state, &signed_node_request(&rogue, "GET", "/sync/fingerprint", Vec::new())).status,
         401
     );
-}
-
-#[test]
-fn box_pair_deny_path() {
-    let newcomer = SigningKey::from_bytes(&[0xEE; 32]);
-    let new_pk = newcomer.verifying_key().to_bytes();
-    let state = empty_state();
-    let parent = group_test_member(&state, "Parent");
-
-    let body = json!({
-        "node_pubkey": hex_encode(&new_pk),
-        "address": "denied-box",
-        "api_port": 8011,
-        "gossip_port": 9011,
-    })
-    .to_string()
-    .into_bytes();
-    let resp = handle_request(
-        &state,
-        &signed_node_request(&newcomer, "POST", "/sync/pair/request", body),
-    );
-    let request_id = serde_json::from_slice::<serde_json::Value>(&resp.body).unwrap()["request_id"]
-        .as_i64()
-        .unwrap();
-
-    let deny = handle_request(
-        &state,
-        &signed_json(
-            &parent,
-            "POST",
-            "/sync/pair/deny",
-            json!({ "request_id": request_id }),
-        ),
-    );
-    assert_eq!(deny.status, 200);
-
-    let status = handle_request(
-        &state,
-        &signed_node_request(&newcomer, "GET", "/sync/pair/status", Vec::new()),
-    );
-    let st: serde_json::Value = serde_json::from_slice(&status.body).unwrap();
-    assert_eq!(st["status"], "denied");
-    assert!(st.get("peer").is_none());
-
-    let store = state.store.lock().unwrap();
-    assert!(!store.node_trust_is_trusted(&new_pk).unwrap());
-}
-
-#[test]
-fn hood_pair_approve_bootstrap_empty_store_local_founder_only() {
-    // (a) On an empty hood store the legitimate bootstrap approver is
-    // box B's own primary founder, resolved through the hood state's
-    // home carry. The carry is registered BEFORE the founder row
-    // exists (fresh-boot order: router built, founder seeded after),
-    // so it must resolve the founder live, not from a boot snapshot.
-    let now = now_epoch();
-    let recovery_pk = SigningKey::from_bytes(&[99u8; 32]).verifying_key().to_bytes();
-    let fb = make_identity(41, 42, "phone", now);
-    let mb = make_identity(43, 44, "phone", now);
-    let fa = make_identity(31, 32, "phone", now);
-    let stranger = make_identity(71, 72, "phone", now);
-    let primary_b = empty_state();
-    let b_node_pk = SigningKey::from_bytes(&[0xB0; 32]).verifying_key().to_bytes();
-    let hood_b = empty_state()
-        .with_neighborhood(true)
-        .with_node_identity("b-box".to_string(), 19447, 20447, Some(b_node_pk))
-        .with_home_carry(Some(primary_b.store.clone()), None);
-    assert!(hood_b.hood_homes.local_household_founders().is_empty());
-    seed_founder(&primary_b, &fb, &recovery_pk, now);
-    {
-        let s = primary_b.store.lock().unwrap();
-        s.user_register_with_role(
-            &mb.member_pk,
-            "Member",
-            crate::family::tables::HouseholdMemberRole::User,
-        )
-        .unwrap();
-    }
-    assert_eq!(
-        hood_b.hood_homes.local_household_founders(),
-        vec![fb.member_pk],
-        "carry registered before founder seeding must resolve live"
-    );
-
-    let peer_node = SigningKey::from_bytes(&[0xA6; 32]);
-    let peer_pk = peer_node.verifying_key().to_bytes();
-    let body = json!({
-        "node_pubkey": hex_encode(&peer_pk),
-        "address": "peer-box",
-        "api_port": 19447,
-        "gossip_port": 20447,
-    })
-    .to_string()
-    .into_bytes();
-    let resp = handle_request(
-        &hood_b,
-        &signed_node_request(&peer_node, "POST", "/sync/pair/request", body),
-    );
-    assert_eq!(resp.status, 200, "pair request: {}", String::from_utf8_lossy(&resp.body));
-    let request_id = serde_json::from_slice::<serde_json::Value>(&resp.body).unwrap()["request_id"]
-        .as_i64()
-        .unwrap();
-    let approve_body = json!({ "request_id": request_id }).to_string().into_bytes();
-
-    // (b) A stranger, and a founder of a different box, both stay
-    // 401 at the shared gate; no trust is granted and the request
-    // stays pending.
-    for who in [&stranger, &fa] {
-        let resp = handle_request(
-            &hood_b,
-            &signed_request_with_body(&who.member, &who.member_pk, "POST", "/sync/pair/approve", "", now, &approve_body),
-        );
-        assert_eq!(resp.status, 401, "stranger approve: {}", String::from_utf8_lossy(&resp.body));
-        assert!(
-            String::from_utf8_lossy(&resp.body).contains("User not registered"),
-            "{}",
-            String::from_utf8_lossy(&resp.body)
-        );
-    }
-    {
-        let store = hood_b.store.lock().unwrap();
-        assert!(!store.node_trust_is_pairing_trusted(&peer_pk).unwrap());
-    }
-    let st = handle_request(
-        &hood_b,
-        &signed_node_request(&peer_node, "GET", "/sync/pair/status", Vec::new()),
-    );
-    assert_eq!(st.status, 200);
-    assert_eq!(serde_json::from_slice::<serde_json::Value>(&st.body).unwrap()["status"], "pending");
-
-    // (a) B's local founder approves pairing on the empty hood store.
-    let resp = handle_request(
-        &hood_b,
-        &signed_request_with_body(&fb.member, &fb.member_pk, "POST", "/sync/pair/approve", "", now, &approve_body),
-    );
-    assert_eq!(resp.status, 200, "bootstrap approve: {}", String::from_utf8_lossy(&resp.body));
-    {
-        let store = hood_b.store.lock().unwrap();
-        assert!(store.node_trust_is_pairing_trusted(&peer_pk).unwrap());
-    }
-    let st = handle_request(
-        &hood_b,
-        &signed_node_request(&peer_node, "GET", "/sync/pair/status", Vec::new()),
-    );
-    assert_eq!(st.status, 200);
-    assert_eq!(serde_json::from_slice::<serde_json::Value>(&st.body).unwrap()["status"], "approved");
-
-    // Boundary: once the hood store holds a clan, the bootstrap is
-    // closed. The same local founder (not a hood member there) is
-    // 401 again; the hood founder's existing path still approves.
-    let hood_c = empty_state().with_neighborhood(true);
-    let found = handle_request(
-        &hood_c,
-        &signed_request_with_body(&fa.member, &fa.member_pk, "POST", "/neighborhood/found", "", now, &multi_hood_found_body(&fa, "Maple Clan", now)),
-    );
-    assert_eq!(found.status, 200, "found hood_c: {}", String::from_utf8_lossy(&found.body));
-    hood_c.store.lock().unwrap().family_says(&fa.member_pk, &[], &[]);
-    let hood_c = hood_c.with_home_carry(Some(primary_b.store.clone()), None);
-    let peer2_node = SigningKey::from_bytes(&[0xA7; 32]);
-    let peer2_pk = peer2_node.verifying_key().to_bytes();
-    let body2 = json!({
-        "node_pubkey": hex_encode(&peer2_pk),
-        "address": "peer2-box",
-        "api_port": 19448,
-        "gossip_port": 20448,
-    })
-    .to_string()
-    .into_bytes();
-    let resp = handle_request(
-        &hood_c,
-        &signed_node_request(&peer2_node, "POST", "/sync/pair/request", body2),
-    );
-    assert_eq!(resp.status, 200, "pair request2: {}", String::from_utf8_lossy(&resp.body));
-    let request_id2 = serde_json::from_slice::<serde_json::Value>(&resp.body).unwrap()["request_id"]
-        .as_i64()
-        .unwrap();
-    let approve_body2 = json!({ "request_id": request_id2 }).to_string().into_bytes();
-    let resp = handle_request(
-        &hood_c,
-        &signed_request_with_body(&fb.member, &fb.member_pk, "POST", "/sync/pair/approve", "", now, &approve_body2),
-    );
-    assert_eq!(resp.status, 401, "bootstrap closed on founded hood: {}", String::from_utf8_lossy(&resp.body));
-    let resp = handle_request(
-        &hood_c,
-        &signed_request_with_body(&fa.member, &fa.member_pk, "POST", "/sync/pair/approve", "", now, &approve_body2),
-    );
-    assert_eq!(resp.status, 200, "hood founder approve: {}", String::from_utf8_lossy(&resp.body));
 }
 
 #[test]
@@ -15132,127 +14418,7 @@ fn push_wake_failure_never_breaks_signal_submit() {
     assert!(store.push_token_get(&b.device_pk, "fcm").unwrap().is_some());
 }
 
-// -- Notification controls + decision wiring (Wave 6) ------
-
-fn controls_get(state: &ApiState, member: &GroupTestMember, query: &str) -> Response {
-    handle_request(state, &signed_get(member, "/push/controls", query))
-}
-
-fn controls_put(state: &ApiState, member: &GroupTestMember, body: serde_json::Value) -> Response {
-    handle_request(state, &signed_json(member, "PUT", "/push/controls", body))
-}
-
-fn body_json(resp: &Response) -> serde_json::Value {
-    serde_json::from_slice(&resp.body).unwrap_or(serde_json::Value::Null)
-}
-
-#[test]
-fn push_controls_defaults_write_auth_and_kid_rules() {
-    assert_eq!(route("/push/controls"), Route::PushControls);
-    assert!(allowed_methods_for("/push/controls").contains("PUT"));
-    let state = empty_state();
-    let founder = group_test_member(&state, "Founder");
-    let kid = group_test_member(&state, "Kid");
-    let other = group_test_member(&state, "Other");
-    {
-        let store = state.store.lock().unwrap();
-        store
-            .member_role_set(
-                &other.member_pk,
-                crate::family::tables::HouseholdMemberRole::SuperUser,
-                None,
-                now_epoch(),
-            )
-            .unwrap();
-    }
-
-    // Unauthenticated refused.
-    assert_eq!(handle_request(&state, &bare_request("GET", "/push/controls")).status, 401);
-
-    // Missing record reads as defaults: founder instant tier,
-    // kid (user role) stricter bundle, photo wall off for both.
-    let founder_view = body_json(&controls_get(&state, &founder, ""));
-    assert_eq!(founder_view["categories"]["direct_message"], "instant");
-    assert_eq!(founder_view["categories"]["announcement"], "instant");
-    assert_eq!(founder_view["categories"]["group_message"], "digest");
-    assert_eq!(founder_view["categories"]["photo_wall"], "off");
-    assert_eq!(founder_view["content_preview"], false);
-    assert_eq!(founder_view["explicit"], json!([]));
-    let kid_view = body_json(&controls_get(&state, &kid, ""));
-    assert_eq!(kid_view["categories"]["direct_message"], "digest");
-    assert_eq!(kid_view["categories"]["call"], "instant");
-    assert_eq!(kid_view["role"], "user");
-
-    // Bad shapes are 400s.
-    assert_eq!(
-        controls_put(&state, &kid, json!({"categories": {"nonsense": "instant"}})).status,
-        400
-    );
-    assert_eq!(
-        controls_put(&state, &kid, json!({"categories": {"direct_message": "loud"}})).status,
-        400
-    );
-    assert_eq!(
-        controls_put(&state, &kid, json!({"quiet_hours": {"start": "25:00", "end": "07:00"}})).status,
-        400
-    );
-
-    // A kid may quiet their own record but never loosen it;
-    // loosening is a founder decision (403), as is flipping the
-    // founder-controlled content-preview opt-in.
-    assert_eq!(
-        controls_put(&state, &kid, json!({"categories": {"direct_message": "instant"}})).status,
-        403
-    );
-    assert_eq!(controls_put(&state, &kid, json!({"content_preview": true})).status, 403);
-    let quieted = controls_put(
-        &state,
-        &kid,
-        json!({"categories": {"direct_message": "off"}, "quiet_hours": {"start": "22:00", "end": "07:00"}}),
-    );
-    assert_eq!(quieted.status, 200, "{}", String::from_utf8_lossy(&quieted.body));
-    let kid_view = body_json(&controls_get(&state, &kid, ""));
-    assert_eq!(kid_view["categories"]["direct_message"], "off");
-    assert_eq!(kid_view["explicit"], json!(["direct_message"]));
-    assert_eq!(kid_view["quiet_hours"], json!({"start": "22:00", "end": "07:00"}));
-
-    // The founder may read and loosen the kid's record...
-    let query = format!("member={}", hex_encode(&kid.member_pk));
-    assert_eq!(controls_get(&state, &founder, &query).status, 200);
-    let loosened = controls_put(
-        &state,
-        &founder,
-        json!({"member_pubkey": hex_encode(&kid.member_pk), "categories": {"direct_message": "instant"}}),
-    );
-    assert_eq!(loosened.status, 200);
-    assert_eq!(body_json(&loosened)["categories"]["direct_message"], "instant");
-    // ...set the content-preview opt-in on their own record...
-    assert_eq!(
-        controls_put(&state, &founder, json!({"content_preview": true})).status,
-        200
-    );
-    // ...but may not write another adult's record, and the kid
-    // may not write anyone else's.
-    assert_eq!(
-        controls_put(
-            &state,
-            &founder,
-            json!({"member_pubkey": hex_encode(&other.member_pk), "categories": {"direct_message": "off"}}),
-        )
-        .status,
-        403
-    );
-    assert_eq!(
-        controls_put(
-            &state,
-            &kid,
-            json!({"member_pubkey": hex_encode(&founder.member_pk), "categories": {"direct_message": "off"}}),
-        )
-        .status,
-        403
-    );
-    assert_eq!(controls_get(&state, &kid, &format!("member={}", hex_encode(&founder.member_pk))).status, 403);
-}
+// -- Notification decision wiring (Wave 6) ------
 
 #[test]
 fn push_dm_end_to_end_wakes_recipient_only() {
@@ -15316,7 +14482,7 @@ fn push_dm_end_to_end_wakes_recipient_only() {
     let told = |who: &GroupTestMember, body: serde_json::Value| {
         let resp = push_call(&state, who, "/push/notices", body);
         assert_eq!(resp.status, 200, "{}", String::from_utf8_lossy(&resp.body));
-        body_json(&resp)
+        serde_json::from_slice::<serde_json::Value>(&resp.body).unwrap()
     };
     let first = told(&b, json!({}));
     assert_eq!(first["notices"].as_array().unwrap().len(), 1);
@@ -16299,103 +15465,6 @@ fn health_includes_reader_pubkey_alongside_node_pubkey() {
     let v: serde_json::Value = serde_json::from_slice(&resp.body).unwrap();
     assert_eq!(v["node_pubkey"], hex_encode(&node_pk));
     assert_eq!(v["reader_pubkey"], hex_encode(&reader_pk));
-    assert_eq!(route("/family/box-capabilities"), Route::FamilyBoxCapabilities);
-}
-
-#[test]
-fn box_capabilities_default_empty_founder_round_trip_nonfounder_and_malformed() {
-    // Covers Brief S1 (b)-(e) over HTTP.
-    let state = empty_state();
-    let founder = group_test_member(&state, "Founder");
-    let kid = group_test_member(&state, "Kid");
-    let box_a = hex_encode(&[0xAAu8; 32]);
-    let box_b = hex_encode(&[0xBBu8; 32]);
-    let cap_map = |entries: &[(&str, bool)]| -> serde_json::Value {
-        let mut object = serde_json::Map::new();
-        for (key, holder) in entries {
-            object.insert(key.to_string(), json!({ "key_holder": holder }));
-        }
-        serde_json::Value::Object(object)
-    };
-    let single = |key: &str, value: serde_json::Value| -> serde_json::Value {
-        let mut object = serde_json::Map::new();
-        object.insert(key.to_string(), value);
-        serde_json::Value::Object(object)
-    };
-    // (b) capabilities default to empty, readable by any enrolled member.
-    let r = handle_request(&state, &signed_get(&kid, "/family/box-capabilities", ""));
-    assert_eq!(r.status, 200, "get: {}", String::from_utf8_lossy(&r.body));
-    let v: serde_json::Value = serde_json::from_slice(&r.body).unwrap();
-    assert_eq!(v, json!({}));
-    // (d) non-founder PUT is rejected (403) and stores nothing.
-    let r = handle_request(
-        &state,
-        &signed_json(
-            &kid,
-            "PUT",
-            "/family/box-capabilities",
-            cap_map(&[(&box_a, true)]),
-        ),
-    );
-    assert_eq!(r.status, 403, "non-founder put: {}", String::from_utf8_lossy(&r.body));
-    let r = handle_request(&state, &signed_get(&founder, "/family/box-capabilities", ""));
-    let v: serde_json::Value = serde_json::from_slice(&r.body).unwrap();
-    assert_eq!(v, json!({}));
-    // (e) malformed PUT bodies are rejected (400) for the founder.
-    for body in [
-        json!({ "not-hex": { "key_holder": true } }),
-        json!({ "aabb": { "key_holder": true } }),
-        single(&box_a, json!(true)),
-        single(&box_a, json!({ "key_holder": "yes" })),
-        single(&box_a, json!({})),
-        json!([{ "key_holder": true }]),
-    ] {
-        let r = handle_request(
-            &state,
-            &signed_json(&founder, "PUT", "/family/box-capabilities", body),
-        );
-        assert_eq!(r.status, 400, "malformed must be 400: {}", String::from_utf8_lossy(&r.body));
-    }
-    // (c) founder PUT then GET round-trips the map.
-    let map = cap_map(&[(&box_a, true), (&box_b, false)]);
-    let r = handle_request(
-        &state,
-        &signed_json(&founder, "PUT", "/family/box-capabilities", map.clone()),
-    );
-    assert_eq!(r.status, 200, "founder put: {}", String::from_utf8_lossy(&r.body));
-    let put_v: serde_json::Value = serde_json::from_slice(&r.body).unwrap();
-    assert_eq!(put_v, map);
-    let r = handle_request(&state, &signed_get(&kid, "/family/box-capabilities", ""));
-    assert_eq!(r.status, 200);
-    let get_v: serde_json::Value = serde_json::from_slice(&r.body).unwrap();
-    assert_eq!(get_v, map);
-    // S2: a box self-asserts its reader; a founder PUT carrying
-    // a bogus reader_pubkey must preserve, never accept, it.
-    let reader_pk = [0xCCu8; 32];
-    let bogus_pk = [0xDDu8; 32];
-    {
-        let store = state.store.lock().unwrap();
-        store.household_record_own_reader_pubkey(&[0xAAu8; 32], &reader_pk, now_epoch()).unwrap();
-    }
-    let r = handle_request(&state, &signed_get(&kid, "/family/box-capabilities", ""));
-    let get_v: serde_json::Value = serde_json::from_slice(&r.body).unwrap();
-    assert_eq!(get_v[&box_a]["reader_pubkey"], hex_encode(&reader_pk));
-    let bogus = single(&box_a, json!({ "key_holder": true, "reader_pubkey": hex_encode(&bogus_pk) }));
-    let mut bogus_map = bogus.as_object().unwrap().clone();
-    bogus_map.insert(box_b.clone(), json!({ "key_holder": false }));
-    let r = handle_request(
-        &state,
-        &signed_json(&founder, "PUT", "/family/box-capabilities", serde_json::Value::Object(bogus_map)),
-    );
-    assert_eq!(r.status, 200, "put with bogus reader: {}", String::from_utf8_lossy(&r.body));
-    let put_v: serde_json::Value = serde_json::from_slice(&r.body).unwrap();
-    assert_eq!(put_v[&box_a]["reader_pubkey"], hex_encode(&reader_pk));
-    assert_ne!(put_v[&box_a]["reader_pubkey"], hex_encode(&bogus_pk));
-    // Unauthenticated read is refused.
-    assert_eq!(
-        handle_request(&state, &bare_request("GET", "/family/box-capabilities")).status,
-        401
-    );
 }
 
 #[test]
@@ -17189,57 +16258,6 @@ fn watch_delete_flag_matches_what_the_box_allows() {
     }
 }
 
-/// Whoever may approve a box pairing may also deny it, in a
-/// neighborhood too (denying used to look for a family user there
-/// and refuse everyone).
-#[test]
-fn hood_pair_deny_follows_the_approve_rule() {
-    let now = now_epoch();
-    let recovery_pk = SigningKey::from_bytes(&[99u8; 32]).verifying_key().to_bytes();
-    let home_founder = make_identity(41, 42, "phone", now);
-    let hood_founder = make_identity(31, 32, "phone", now);
-    let stranger = make_identity(71, 72, "phone", now);
-    let primary = empty_state();
-    seed_founder(&primary, &home_founder, &recovery_pk, now);
-    let empty_hood = empty_state()
-        .with_neighborhood(true)
-        .with_home_carry(Some(primary.store.clone()), None);
-    let founded_hood = empty_state().with_neighborhood(true);
-    let found = handle_request(
-        &founded_hood,
-        &signed_request_with_body(
-            &hood_founder.member, &hood_founder.member_pk, "POST", "/neighborhood/found", "", now,
-            &multi_hood_found_body(&hood_founder, "Maple Clan", now),
-        ),
-    );
-    assert_eq!(found.status, 200);
-    founded_hood.store.lock().unwrap().family_says(&hood_founder.member_pk, &[], &[]);
-    for (hood, denier, refused) in [
-        (&empty_hood, &home_founder, &stranger),
-        (&founded_hood, &hood_founder, &home_founder),
-    ] {
-        let node = SigningKey::from_bytes(&[0xA6; 32]);
-        let body = json!({
-            "node_pubkey": hex_encode(&node.verifying_key().to_bytes()),
-            "address": "peer-box", "api_port": 19447, "gossip_port": 20447,
-        })
-        .to_string()
-        .into_bytes();
-        let resp = handle_request(hood, &signed_node_request(&node, "POST", "/sync/pair/request", body));
-        let v: serde_json::Value = serde_json::from_slice(&resp.body).unwrap();
-        let decision = json!({ "request_id": v["request_id"] }).to_string().into_bytes();
-        let deny = |who: &TestIdentity| {
-            handle_request(
-                hood,
-                &signed_request_with_body(&who.member, &who.member_pk, "POST", "/sync/pair/deny", "", now, &decision),
-            )
-        };
-        assert_eq!(deny(refused).status, 401);
-        let resp = deny(denier);
-        assert_eq!(resp.status, 200, "{}", String::from_utf8_lossy(&resp.body));
-    }
-}
-
 #[test]
 fn family_remove_super_user_only_fledglings_others_nobody() {
     let state = empty_state();
@@ -17441,7 +16459,7 @@ fn family_remove_roster_merge_keeps_removal_against_stale_active() {
 #[test]
 fn flat_roles_parent_link_alone_grants_no_admin_gate() {
     let state = empty_state();
-    let founder = group_test_member(&state, "Founder");
+    let _founder = group_test_member(&state, "Founder");
     let adult = group_test_member(&state, "Adult");
     let kid = group_test_member(&state, "Kid");
     {
@@ -17457,185 +16475,6 @@ fn flat_roles_parent_link_alone_grants_no_admin_gate() {
             .unwrap()
             .member_is_admin(&adult.member_pk)
             .unwrap()
-    );
-    let resp = handle_request(
-        &state,
-        &signed_json(
-            &adult,
-            "POST",
-            "/family/parent-links",
-            json!({
-                "parent_member_pubkey": hex_encode(&adult.member_pk),
-                "child_member_pubkey": hex_encode(&kid.member_pk),
-            }),
-        ),
-    );
-    assert_eq!(resp.status, 403);
-    assert_eq!(
-        handle_request(
-            &state,
-            &signed_json(
-                &founder,
-                "POST",
-                "/family/parent-links",
-                json!({
-                    "parent_member_pubkey": hex_encode(&adult.member_pk),
-                    "child_member_pubkey": hex_encode(&kid.member_pk),
-                }),
-            )
-        )
-        .status,
-        200
-    );
-}
-
-#[test]
-fn family_parent_links_crud_parent_gate_roster() {
-    use ed25519_dalek::SigningKey;
-
-    let state = empty_state();
-    let founder = group_test_member(&state, "Founder");
-    let kid = group_test_member(&state, "Kid");
-    let adult = group_test_member(&state, "Adult");
-
-    assert!(
-        state
-            .store
-            .lock()
-            .unwrap()
-            .is_household_parent(&founder.member_pk)
-            .unwrap()
-    );
-    assert!(
-        !state
-            .store
-            .lock()
-            .unwrap()
-            .is_household_parent(&adult.member_pk)
-            .unwrap()
-    );
-
-    let path = "/family/parent-links";
-    let link_body = |parent: &[u8; 32], child: &[u8; 32]| {
-        json!({
-            "parent_member_pubkey": hex_encode(parent),
-            "child_member_pubkey": hex_encode(child),
-        })
-    };
-
-    // Founder links kid.
-    let resp = handle_request(
-        &state,
-        &signed_json(&founder, "POST", path, link_body(&adult.member_pk, &kid.member_pk)),
-    );
-    assert_eq!(resp.status, 200, "founder link: {}", String::from_utf8_lossy(&resp.body));
-    let resp = handle_request(
-        &state,
-        &signed_json(&founder, "POST", path, link_body(&adult.member_pk, &adult.member_pk)),
-    );
-    assert_eq!(resp.status, 400, "self-link: {}", String::from_utf8_lossy(&resp.body));
-    assert!(
-        !state
-            .store
-            .lock()
-            .unwrap()
-            .is_household_parent(&adult.member_pk)
-            .unwrap(),
-        "parent link alone must not grant admin"
-    );
-
-    // Idempotent re-add.
-    let resp = handle_request(
-        &state,
-        &signed_json(&founder, "POST", path, link_body(&adult.member_pk, &kid.member_pk)),
-    );
-    assert_eq!(resp.status, 200);
-
-    // Non-parent write refused.
-    let resp = handle_request(
-        &state,
-        &signed_json(&kid, "POST", path, link_body(&kid.member_pk, &adult.member_pk)),
-    );
-    assert_eq!(resp.status, 403, "kid write: {}", String::from_utf8_lossy(&resp.body));
-
-    // Unknown member refused.
-    let unknown = [0x97u8; 32];
-    let resp = handle_request(
-        &state,
-        &signed_json(&founder, "POST", path, link_body(&unknown, &kid.member_pk)),
-    );
-    assert_eq!(resp.status, 403, "unknown: {}", String::from_utf8_lossy(&resp.body));
-
-    // Any enrolled member may read.
-    let resp = handle_request(&state, &signed_get(&kid, path, ""));
-    assert_eq!(resp.status, 200);
-    let v: serde_json::Value = serde_json::from_slice(&resp.body).unwrap();
-    assert_eq!(v["parent_links"].as_array().unwrap().len(), 1);
-    assert_eq!(
-        v["parent_links"][0]["parent_member_pubkey"],
-        json!(hex_encode(&adult.member_pk))
-    );
-    assert_eq!(
-        v["parent_links"][0]["child_member_pubkey"],
-        json!(hex_encode(&kid.member_pk))
-    );
-
-    // Non-admin cannot remove links.
-    let resp = handle_request(
-        &state,
-        &signed_json(&adult, "DELETE", path, link_body(&adult.member_pk, &kid.member_pk)),
-    );
-    assert_eq!(resp.status, 403, "adult delete: {}", String::from_utf8_lossy(&resp.body));
-    let resp = handle_request(
-        &state,
-        &signed_json(&founder, "DELETE", path, link_body(&adult.member_pk, &kid.member_pk)),
-    );
-    assert_eq!(resp.status, 200);
-    assert!(
-        state
-            .store
-            .lock()
-            .unwrap()
-            .parent_links_list()
-            .unwrap()
-            .is_empty()
-    );
-
-    // Links replicate via roster merge (export on founder box, import peer).
-    {
-        let store = state.store.lock().unwrap();
-        store
-            .parent_link_add(&adult.member_pk, &kid.member_pk)
-            .unwrap();
-    }
-    let node = SigningKey::from_bytes(&[0xF1; 32]);
-    let node_pk = node.verifying_key().to_bytes();
-    let snapshot = {
-        let store = state.store.lock().unwrap();
-        crate::sync::roster_snapshot_response_json(&store, &node_pk, &node, now_epoch())
-            .unwrap()
-    };
-    assert!(snapshot.get("parent_links").unwrap().as_array().unwrap().len() >= 1);
-
-    let peer = Store::open_in_memory().unwrap();
-    peer.init_schema().unwrap();
-    let local_founder = [0xD0u8; 32];
-    peer.user_register(&local_founder, "PeerFounder").unwrap();
-    peer.gossip_peers_add_or_update("peer-a", 9000, 9443, None)
-        .unwrap();
-    peer.node_trust_add(&node_pk, Some("peer-a"), "seed")
-        .unwrap();
-    crate::sync::apply_peer_roster_snapshot(&peer, &snapshot).unwrap();
-    assert!(
-        !peer.is_household_parent(&adult.member_pk).unwrap(),
-        "replicated parent link must not grant admin on peer"
-    );
-    assert!(
-        peer.parent_links_list()
-            .unwrap()
-            .iter()
-            .any(|l| l.parent_member_pubkey == adult.member_pk
-                && l.child_member_pubkey == kid.member_pk)
     );
 }
 
@@ -17792,8 +16631,7 @@ fn location_submit_fetch_supersede_stale_and_tombstone_via_api() {
     );
     assert_eq!(unauthenticated.status, 401);
 
-    // Submit + fetch: A publishes and reads its own location;
-    // B without view permission does not see A's location.
+    // Submit + fetch: A publishes; A and B both see it.
     let resp = send_location(
         &state,
         &a,
@@ -17802,7 +16640,7 @@ fn location_submit_fetch_supersede_stale_and_tombstone_via_api() {
     assert_eq!(resp.status, 202, "submit: {}", String::from_utf8_lossy(&resp.body));
     let (status, list) = list_locations(&state, &b);
     assert_eq!(status, 200);
-    assert_eq!(list["count"], 0, "B must not see A without permission: {list}");
+    assert_eq!(list["count"], 1, "B sees A's shared location: {list}");
     let (status, list) = list_locations(&state, &a);
     assert_eq!(status, 200);
     assert_eq!(list["count"], 1, "list: {list}");
@@ -17844,12 +16682,10 @@ fn location_submit_fetch_supersede_stale_and_tombstone_via_api() {
         &build_location_for(&b, &sample_location(40.0, -105.0, 20.0, false, now + 20)),
     );
     assert_eq!(resp.status, 202);
-    let (_, list) = list_locations(&state, &a);
-    assert_eq!(list["count"], 1, "A sees only self without permission: {list}");
-    assert_eq!(list["locations"][0]["member_pubkey"], hex_encode(&a.member_pk));
-    let (_, list) = list_locations(&state, &b);
-    assert_eq!(list["count"], 1, "B sees only self: {list}");
-    assert_eq!(list["locations"][0]["member_pubkey"], hex_encode(&b.member_pk));
+    for viewer in [&a, &b] {
+        let (_, list) = list_locations(&state, viewer);
+        assert_eq!(list["count"], 2, "both members see both: {list}");
+    }
 
     // Tombstone: A's newer sharing_off version removes A
     // from GET /locations; B's entry is untouched.
@@ -17859,16 +16695,51 @@ fn location_submit_fetch_supersede_stale_and_tombstone_via_api() {
         &build_location_for(&a, &sample_location(0.0, 0.0, 0.0, true, now + 30)),
     );
     assert_eq!(resp.status, 202, "tombstone: {}", String::from_utf8_lossy(&resp.body));
-    let (_, list) = list_locations(&state, &b);
-    assert_eq!(list["count"], 1, "list: {list}");
-    assert_eq!(
-        list["locations"][0]["member_pubkey"],
-        hex_encode(&b.member_pk)
-    );
+    for viewer in [&a, &b] {
+        let (_, list) = list_locations(&state, viewer);
+        assert_eq!(list["count"], 1, "list: {list}");
+        assert_eq!(
+            list["locations"][0]["member_pubkey"],
+            hex_encode(&b.member_pk)
+        );
+    }
 }
 
 #[test]
-fn locations_list_filters_by_view_permission_and_enrolled_gate() {
+fn locations_list_hides_helpers_but_helpers_see_residents() {
+    let state = empty_state();
+    let resident = group_test_member(&state, "Resident");
+    let helper = group_test_member(&state, "Helper");
+    let now = now_epoch();
+    {
+        let store = state.store.lock().unwrap();
+        store
+            .member_membership_kind_set(
+                &helper.member_pk,
+                crate::family::tables::MembershipKind::Helper,
+                now,
+            )
+            .unwrap();
+    }
+    for member in [&resident, &helper] {
+        let resp = send_location(
+            &state,
+            member,
+            &build_location_for(member, &sample_location(39.0, -104.0, 10.0, false, now)),
+        );
+        assert_eq!(resp.status, 202);
+    }
+    // Helpers do not live in the house: only the resident shows,
+    // to the resident and to the helper alike.
+    for viewer in [&resident, &helper] {
+        let (_, list) = list_locations(&state, viewer);
+        assert_eq!(list["count"], 1, "list: {list}");
+        assert_eq!(list["locations"][0]["member_pubkey"], hex_encode(&resident.member_pk));
+    }
+}
+
+#[test]
+fn locations_list_shows_every_sharing_member_and_enrolled_gate() {
     let state = empty_state();
     let a = group_test_member(&state, "A");
     let b = group_test_member(&state, "B");
@@ -17879,45 +16750,20 @@ fn locations_list_filters_by_view_permission_and_enrolled_gate() {
         &build_location_for(&a, &sample_location(39.0, -104.0, 10.0, false, now)),
     );
     assert_eq!(resp.status, 202);
-    // Self sees it, other enrolled member without permission does not.
+    // Every enrolled member sees every member who is sharing.
     assert_eq!(list_locations(&state, &a).1["count"], 1);
+    let (_, list) = list_locations(&state, &b);
+    assert_eq!(list["count"], 1, "list: {list}");
+    assert_eq!(list["locations"][0]["member_pubkey"], hex_encode(&a.member_pk));
+    // Turning sharing off hides A from everyone, A included.
+    let resp = send_location(
+        &state,
+        &a,
+        &build_location_for(&a, &sample_location(39.0, -104.0, 10.0, true, now + 1)),
+    );
+    assert_eq!(resp.status, 202);
+    assert_eq!(list_locations(&state, &a).1["count"], 0);
     assert_eq!(list_locations(&state, &b).1["count"], 0);
-    // Grant B VIEW_LOCATION (Global scope) via legacy RBAC tables.
-    {
-        let store = state.store.lock().unwrap();
-        let conn = store.connection();
-        conn.execute("INSERT INTO roles (name) VALUES ('viewer')", []).unwrap();
-        let role_id = conn.last_insert_rowid();
-        conn.execute(
-            "INSERT INTO permissions (name, permission_flags, scope_flags, condition_flags, category) VALUES ('view_location', ?1, 0, 0, 0)",
-            rusqlite::params![PERMISSION_VIEW_LOCATION as i64],
-        )
-        .unwrap();
-        let perm_id = conn.last_insert_rowid();
-        let user_id: i64 = conn
-            .query_row(
-                "SELECT id FROM users WHERE pubkey = ?1",
-                rusqlite::params![hex_encode(&b.member_pk)],
-                |r| r.get(0),
-            )
-            .unwrap();
-        conn.execute(
-            "INSERT INTO user_roles (user_id, role_id) VALUES (?1, ?2)",
-            rusqlite::params![user_id, role_id],
-        )
-        .unwrap();
-        conn.execute(
-            "INSERT INTO role_permissions (role_id, permission_id, scope_flags, condition_flags) VALUES (?1, ?2, ?3, ?4)",
-            rusqlite::params![
-                role_id,
-                perm_id,
-                PermissionScope::Global.bit() as i64,
-                crate::store::permissions::CONDITION_ALWAYS as i64
-            ],
-        )
-        .unwrap();
-    }
-    assert_eq!(list_locations(&state, &b).1["count"], 1);
     // Registered-but-not-enrolled member gets 403 on aligned read endpoints.
     let stranger = SigningKey::from_bytes(&[77u8; 32]);
     let stranger_pk = stranger.verifying_key().to_bytes();
@@ -18917,7 +17763,7 @@ fn b1_presence_challenge_device_read_failure_is_store_error_not_denial() {
 }
 
 #[test]
-fn b1_backup_key_delete_and_box_capabilities_role_read_failure_is_store_error() {
+fn b1_backup_key_delete_role_read_failure_is_store_error() {
     let state = empty_state();
     let founder = group_test_member(&state, "Founder");
     let member = group_test_member(&state, "Member");
@@ -18937,16 +17783,7 @@ fn b1_backup_key_delete_and_box_capabilities_role_read_failure_is_store_error() 
         })),
     );
     assert_eq!(resp.status, 403, "non-founder clear: {}", b1_body(&resp));
-    // Genuine: non-founder box-capabilities PUT refused.
-    let box_a = hex_encode(&[0xAAu8; 32]);
-    let resp = handle_request(
-        &state,
-        &signed_json(&member, "PUT", "/family/box-capabilities", json!({
-            box_a.clone(): { "key_holder": true },
-        })),
-    );
-    assert_eq!(resp.status, 403, "non-founder put: {}", b1_body(&resp));
-    // Storage failure on the role read: both founder gates
+    // Storage failure on the role read: the founder gate
     // surface 500 "Store error", never the 403 denial.
     b1_break_users_role(&state);
     let resp = handle_request(
@@ -18956,14 +17793,6 @@ fn b1_backup_key_delete_and_box_capabilities_role_read_failure_is_store_error() 
         })),
     );
     assert_eq!(resp.status, 500, "role-read failure delete: {}", b1_body(&resp));
-    assert!(b1_body(&resp).contains("Store error"));
-    let resp = handle_request(
-        &state,
-        &signed_json(&founder, "PUT", "/family/box-capabilities", json!({
-            box_a.clone(): { "key_holder": true },
-        })),
-    );
-    assert_eq!(resp.status, 500, "role-read failure put: {}", b1_body(&resp));
     assert!(b1_body(&resp).contains("Store error"));
 }
 
@@ -19326,8 +18155,6 @@ fn backup_blessing_restores_founder_device_and_founder_auth() {
         &signed_json(&founder, "PUT", "/family/monitoring", json!({"enabled": true})),
     );
     assert_eq!(resp.status, 200, "monitoring put: {}", String::from_utf8_lossy(&resp.body));
-    let resp = handle_request(&state, &signed_get(&founder, "/family/box-capabilities", ""));
-    assert_eq!(resp.status, 200, "box-capabilities get: {}", String::from_utf8_lossy(&resp.body));
 }
 
 // -- Relay gate (cloud relay) -------------------------------
@@ -19350,7 +18177,6 @@ fn relay_gate_refuses_non_allowlist_routes() {
         ("GET", "/monitoring/flags"),
         ("POST", "/enroll/begin"),
         ("POST", "/groups"),
-        ("POST", "/sync/pair/approve"),
         ("GET", "/calls/turn-credentials"),
     ] {
         let resp = handle_request(&state, &bare_request(method, path));

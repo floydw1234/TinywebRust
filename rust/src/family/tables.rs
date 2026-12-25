@@ -6,7 +6,10 @@ use crate::neighborhood::tables::NeighborhoodIdentity;
 use crate::store::{
     blob_to_array, hex_encode_pubkey, hex_text_to_pubkey, invalid, now_epoch, PUBKEY_SIZE, Result, Store,
 };
-use crate::store::permissions::SQL_SELECT_USER_BY_PUBKEY;
+
+/// One user row by pubkey (`schema.c`).
+const SQL_SELECT_USER_BY_PUBKEY: &str =
+    "SELECT id, pubkey, username, age, created_at, updated_at, is_active FROM users WHERE pubkey = ?;";
 
 /// One active member row for directory listings
 /// (`GET /users`, `GET /household/devices`): pubkey decoded
@@ -601,19 +604,6 @@ impl Store {
         Ok(n > 0)
     }
 
-    /// Remove one parent–child link. Missing rows are not an error.
-    pub fn parent_link_remove(
-        &self,
-        parent_member_pubkey: &[u8; PUBKEY_SIZE],
-        child_member_pubkey: &[u8; PUBKEY_SIZE],
-    ) -> Result<()> {
-        self.conn.execute(
-            "DELETE FROM parent_links WHERE parent_member_pubkey = ? AND child_member_pubkey = ?",
-            params![&parent_member_pubkey[..], &child_member_pubkey[..]],
-        )?;
-        Ok(())
-    }
-
     /// All recorded parents of a child member.
     pub fn parents_of(
         &self,
@@ -686,16 +676,6 @@ impl Store {
             .conn
             .query_row("SELECT COUNT(*) FROM users", [], |row| row.get(0))?;
         Ok(count as u64)
-    }
-
-    pub(crate) fn user_id_by_pubkey(&self, user_pubkey: &[u8; PUBKEY_SIZE]) -> Result<Option<i64>> {
-        let hex = hex_encode_pubkey(user_pubkey);
-        let mut stmt = self.conn.prepare(SQL_SELECT_USER_BY_PUBKEY)?;
-        let mut rows = stmt.query(params![hex])?;
-        match rows.next()? {
-            Some(row) => Ok(Some(row.get::<_, i64>(0)?)),
-            None => Ok(None),
-        }
     }
 
     /// `user_exists`: registered and `is_active = 1`. `Ok(false)`

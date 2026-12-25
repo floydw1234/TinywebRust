@@ -1,6 +1,5 @@
 import keyStore from '../src/utils/keystore'
 import {
-  getBoxCapabilitiesRaw,
   getFamilyMonitoringRaw,
   getMonitoringConversationsRaw,
   getMonitoringFlagsRaw,
@@ -32,7 +31,6 @@ export async function runMonitoringProof(childPubkey: string) {
   const zeroGroup = '0'.repeat(64)
   const calls: unknown[] = []
 
-  calls.push(await record('GET /family/box-capabilities', () => getBoxCapabilitiesRaw()))
   calls.push(await record('GET /family/monitoring', () => getFamilyMonitoringRaw()))
   calls.push(
     await record(`GET /family/visibility?member=${self}`, () => getVisibilityForRaw(self)),

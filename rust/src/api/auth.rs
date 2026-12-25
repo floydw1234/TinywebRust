@@ -76,6 +76,7 @@ impl RequestAuthResult {
     }
 }
 
+#[cfg(test)]
 /// Pre-body-binding TWREQUEST digest (no `SHA256(body)` term).
 /// Used in tests to assert such signatures are rejected.
 pub fn compute_request_digest_legacy(
@@ -111,6 +112,7 @@ pub fn parse_nonce(header: &str) -> Option<[u8; 16]> {
     <[u8; 16]>::try_from(hex_decode(header)?.as_slice()).ok()
 }
 
+#[cfg(test)]
 /// The request signing digest (current clients):
 /// `SHA256("TWREQUEST\0" || method || uri || query? || timestamp || pubkey32 || SHA256(body))`.
 /// `query` is included only when non-empty (C `hm->query.len > 0`).
@@ -192,18 +194,6 @@ impl RequestReplayCache {
         }
     }
 
-    /// Record a successful auth and return `true` when this triple
-    /// was already seen inside the replay window.
-    pub fn note_success(
-        &self,
-        device: &[u8; 32],
-        timestamp: u64,
-        signature: &[u8; 64],
-        now: u64,
-    ) -> bool {
-        self.note_success_with_nonce(device, timestamp, signature, None, now)
-    }
-
     /// Like [`Self::note_success`], but when `nonce` is present the
     /// replay key is `(device, nonce)` instead of the signature triple.
     pub fn note_success_with_nonce(
@@ -248,30 +238,6 @@ fn parse_timestamp_header(value: &str) -> Result<u64, RequestAuthResult> {
     trimmed
         .parse::<u64>()
         .map_err(|_| RequestAuthResult::InvalidTimestamp)
-}
-
-/// Validate a signed request at wall-clock time (C
-/// `validate_request_auth`). On success returns the requester's
-/// 32-byte public key.
-pub fn validate_request_auth(
-    request: &Request,
-    store: &Store,
-    replay: &RequestReplayCache,
-) -> Result<[u8; PUBKEY_SIZE], RequestAuthResult> {
-    validate_request_auth_at(request, store, replay, now_epoch())
-}
-
-/// Whether a hood store is still empty for the pair-decision bootstrap:
-/// no clan config and no member rows (any status).
-/// While this holds, no principal can be a hood member yet, so pairing
-/// approval resolves its approver through the box-local home carry
-/// instead (see `authorize_pair_decision`). Reads stay on the
-/// membership owners above; a storage failure propagates as `Err`.
-pub(crate) fn hood_pair_bootstrap_open(store: &Store) -> crate::store::Result<bool> {
-    if !store.neighborhood_members_list()?.is_empty() {
-        return Ok(false);
-    }
-    Ok(store.clan_config_get().is_none())
 }
 
 /// [`validate_request_auth`] as of `now` (deterministic core for
@@ -353,17 +319,7 @@ pub fn validate_request_auth_at(
     // box, and both handlers carry their own signed authorization,
     // so no caller could ever be a member first. Signature/digest/
     // replay checks above stay intact for them; every other route
-    // stays member-gated. Pairing bootstrap (same shape): on a
-    // neighborhood dataset whose store is still empty
-    // (`hood_pair_bootstrap_open`), `SyncPairApprove` and
-    // `SyncPairDeny` are exempt too —
-    // replication cannot create the membership a pair approver would
-    // need before the pairing that admits replication exists. The
-    // handler then carries its own authorization (the box-local home
-    // founder through the hood-homes carry); signature/digest/replay
-    // checks above stay intact, and the exemption closes as soon as
-    // the hood store holds a clan or member row. A
-    // withdrawn household founder keeps step 6 for the two
+    // stays member-gated. A withdrawn household founder keeps step 6 for the two
     // neighborhood-record reads only (`withdrawn_readable_route`:
     // clan/members GET, via `hood_withdrawn_household_founder`),
     // so the flagged record stays readable locally while every
@@ -371,24 +327,10 @@ pub fn validate_request_auth_at(
     // dataset there are no hood users (William, Dec 14, 2026).
     // Who is a member is the dataset's membership owner's answer
     // (`Store::membership`).
-    let pair_bootstrap_route = if store.dataset_kind() == DatasetKind::Neighborhood
-        && matches!(route(&request.path), Route::SyncPairApprove | Route::SyncPairDeny)
-    {
-        match hood_pair_bootstrap_open(store) {
-            Ok(v) => v,
-            Err(e) => {
-                eprintln!("request_auth: pair-bootstrap read failed for {}: {e}", hex_encode(&pubkey));
-                return Err(RequestAuthResult::Error);
-            }
-        }
-    } else {
-        false
-    };
-    let bootstrap_route = pair_bootstrap_route
-        || matches!(
-            route(&request.path),
-            Route::NeighborhoodFound | Route::NeighborhoodAccept
-        );
+    let bootstrap_route = matches!(
+        route(&request.path),
+        Route::NeighborhoodFound | Route::NeighborhoodAccept
+    );
     // Storage failure is its own outcome (CS-4 taxonomy): never
     // collapsed to `UserNotRegistered`.
     let membership = store.membership();

@@ -3,9 +3,7 @@
 //! Rust counterpart of the C HTTP API in `src/packages/comm/`
 //! (`gossipApi.c`, `messagesApi.c`, `userMessagesApi.c`,
 //! `locationApi.c`, `authApi.c` and `request_auth.c`): the
-//! TCP/8000 client-facing endpoints for submitting and fetching
-//! messages, location updates, gossip peer listing, and health
-//! checks.
+//! TCP/8000 client-facing endpoints.
 //!
 //! The wire behaviour mirrors the C Mongoose server: same paths,
 //! methods, JSON/protobuf response shapes, status codes and CORS
@@ -13,14 +11,8 @@
 //! `std::net::TcpListener` (one thread per connection) to keep
 //! the port dependency-light; no HTTP crate is used.
 //!
-//! DESIGN.md 2.1: `ClientRequest` disappears as a wire format.
-//! `POST /location/update` therefore takes a signed `Envelope`
-//! (the shape [`client_request_to_envelope`] — the port of
-//! `client_request_converter.c` — would have produced from a C
-//! client request), stores it through the envelope location
-//! store and broadcasts the envelope itself. Nothing here writes
-//! the legacy `gossip_messages` table (DESIGN.md 4.2); messages
-//! go to the `user_messages` projection via the store module.
+//! Messages go to the `user_messages` projection via the store
+//! module.
 
 pub(crate) mod bench;
 pub(crate) mod datasets;
@@ -29,15 +21,16 @@ pub(crate) mod paths;
 pub(crate) mod auth;
 pub(crate) mod http;
 
+pub use self::auth::{RequestReplayCache, validate_request_auth_at};
+#[cfg(test)]
 pub use self::auth::{
     compute_request_digest, compute_request_digest_legacy, compute_request_digest_with_nonce,
-    parse_nonce, REQUEST_FUTURE_SKEW, REQUEST_TIMESTAMP_WINDOW, RequestAuthResult,
-    RequestReplayCache, validate_request_auth, validate_request_auth_at,
+    REQUEST_FUTURE_SKEW, REQUEST_TIMESTAMP_WINDOW, RequestAuthResult,
 };
-pub use self::bench::{BenchConfig, validate_dev_bench_dir};
+pub use self::bench::validate_dev_bench_dir;
 pub use self::datasets::{
     BoxIdentity, dataset_founder_id, dataset_posture, DatasetBuildPolicy, DatasetPosture,
-    DatasetRouter, extra_dataset_posture, NeighborhoodStorage, validator_enabled_for_dataset,
+    DatasetRouter, extra_dataset_posture, validator_enabled_for_dataset,
 };
 pub use self::http::{inbound_body_byte_limit, MAX_BODY_BYTES, Request, Response};
 pub use self::paths::{route, Route};
@@ -49,7 +42,6 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde_json::json;
 
-use crate::gossip::GossipService;
 use crate::store::{DatasetKind, Store, PUBKEY_SIZE};
 use crate::validation::GossipValidationConfig;
 use crate::events::routes::{
@@ -57,17 +49,14 @@ use crate::events::routes::{
     handle_update_event,
 };
 use crate::reactions::routes::handle_list_reactions;
-use crate::locations::routes::{
-    handle_get_location, handle_get_location_history, handle_list_locations,
-    handle_submit_location_update,
-};
+use crate::locations::routes::handle_list_locations;
 use crate::blobs::routes::{handle_blob_get, handle_blob_put};
 use crate::watch::routes::{
     handle_watch_item_delete, handle_watch_items, handle_watch_progress, handle_watch_stream_token,
 };
 use crate::calls::routes::{handle_call_signals, handle_call_stats, handle_turn_credentials};
 use crate::push::routes::{
-    handle_push_controls_get, handle_push_controls_put, handle_push_notices, handle_push_register,
+    handle_push_notices, handle_push_register,
     handle_push_unregister,
 };
 use crate::tv::routes::{handle_watch_chat, handle_watch_couch, handle_watch_tv};
@@ -86,7 +75,7 @@ use crate::enroll::routes::{
 };
 use crate::messages::routes::{
     handle_get_conversation, handle_get_conversations, handle_get_recent, handle_get_users,
-    handle_gossip_message, handle_submit_message,
+    handle_submit_message,
 };
 use crate::backupkeys::routes::{
     handle_backup_key_delete, handle_backup_key_get, handle_backup_key_register,
@@ -104,12 +93,10 @@ use crate::groups::routes::{
 use crate::devices::routes::{handle_household_devices, handle_list_devices, handle_revoke_device};
 use crate::content::routes::{handle_content_recent, handle_content_submit};
 use crate::household::routes::{
-    handle_family_box_capabilities_get, handle_family_box_capabilities_put,
     handle_household_config_get, handle_household_config_set,
 };
 use crate::family::routes::{
-    handle_family_parent_links_add, handle_family_parent_links_get,
-    handle_family_neighborhoods, handle_family_parent_links_remove, handle_family_remove, handle_family_roles_get,
+    handle_family_neighborhoods, handle_family_remove, handle_family_roles_get,
     handle_family_roles_set,
 };
 use crate::visibility::routes::{handle_family_visibility_get, handle_family_visibility_put};
@@ -118,13 +105,12 @@ use crate::monitoring::routes::{
     handle_monitoring_flags, handle_monitoring_messages, handle_monitoring_thread,
 };
 use crate::sync::routes::{
-    handle_get_peers, handle_sync_blob, handle_sync_blob_fingerprint, handle_sync_blob_ids,
-    handle_sync_checkin, handle_sync_digests, handle_sync_fingerprint, handle_sync_message_digests,
-    handle_sync_message_pull, handle_sync_peers, handle_sync_pull, handle_sync_roster,
+    handle_sync_blob, handle_sync_blob_fingerprint, handle_sync_blob_ids,
+    handle_sync_digests, handle_sync_fingerprint, handle_sync_message_digests,
+    handle_sync_message_pull, handle_sync_pull, handle_sync_roster,
     handle_sync_status,
 };
 use crate::boxpairing::routes::{
-    handle_sync_pair_approve, handle_sync_pair_deny, handle_sync_pair_pending,
     handle_sync_pair_request, handle_sync_pair_status,
 };
 use crate::neighborhood::routes::{
@@ -139,8 +125,7 @@ use crate::frontdoor::routes::{
 };
 use crate::visits::routes::{
     handle_neighborhood_visit_admit, handle_neighborhood_visit_deny,
-    handle_neighborhood_visit_knock, handle_neighborhood_visit_leave,
-    handle_neighborhood_visit_revoke, handle_neighborhood_visits,
+    handle_neighborhood_visit_knock, handle_neighborhood_visits,
 };
 
 pub(crate) fn now_epoch() -> u64 {
@@ -187,13 +172,11 @@ pub(crate) fn hex_decode_32(hex: &str) -> Option<[u8; 32]> {
 // Shared API state
 // ---------------------------------------------------------------------------
 
-/// State shared by all API connections: the node store, the
-/// gossip service (for broadcasts; `None` in tests) and the
-/// gossip validation limits from the node config.
+/// State shared by all API connections: the node store and the
+/// validation limits from the node config.
 #[derive(Clone)]
 pub struct ApiState {
     pub store: Arc<Mutex<Store>>,
-    pub gossip: Option<Arc<Mutex<GossipService>>>,
     pub validation_config: GossipValidationConfig,
     /// Directory holding blob ciphertext files, named by
     /// blob id (Phase D1). Defaults to a per-process scratch
@@ -278,12 +261,10 @@ pub struct ApiState {
 impl ApiState {
     pub fn new(
         store: Arc<Mutex<Store>>,
-        gossip: Option<Arc<Mutex<GossipService>>>,
         validation_config: GossipValidationConfig,
     ) -> Self {
         ApiState {
             store,
-            gossip,
             validation_config,
             blob_dir: std::env::temp_dir()
                 .join(format!("tinyweb-blobs-{}", std::process::id())),
@@ -314,13 +295,11 @@ impl ApiState {
     /// (the node binary's `state/blobs`).
     pub fn with_blob_dir(
         store: Arc<Mutex<Store>>,
-        gossip: Option<Arc<Mutex<GossipService>>>,
         validation_config: GossipValidationConfig,
         blob_dir: std::path::PathBuf,
     ) -> Self {
         ApiState {
             store,
-            gossip,
             validation_config,
             blob_dir,
             wake_service: None,
@@ -603,20 +582,6 @@ fn handle_box_request(
     }
 
     match route(&request.path) {
-        Route::GossipMessage => {
-            if request.method == "POST" {
-                handle_gossip_message(state, request)
-            } else {
-                Response::json_error(405, "Method Not Allowed")
-            }
-        }
-        Route::GossipPeers => {
-            if request.method == "GET" {
-                handle_get_peers(state)
-            } else {
-                Response::json_error(405, "Method Not Allowed")
-            }
-        }
         Route::Health => {
             if request.method == "GET" {
                 Response::json(200, node_info_body(state).to_string())
@@ -663,18 +628,6 @@ fn handle_box_request(
                 Response::json_error(404, "Not Found")
             }
         }
-        Route::LocationUpdate => match request.method.as_str() {
-            "POST" => handle_submit_location_update(state, request),
-            _ => Response::plain(405, "Method Not Allowed"),
-        },
-        Route::Location { .. } => match request.method.as_str() {
-            "GET" => handle_get_location(state, request),
-            _ => Response::plain(405, "Method Not Allowed"),
-        },
-        Route::LocationHistory { .. } => match request.method.as_str() {
-            "GET" => handle_get_location_history(state, request),
-            _ => Response::plain(405, "Method Not Allowed"),
-        },
         Route::Login => match request.method.as_str() {
             "POST" => handle_login(state, request),
             _ => Response::json_error(405, "Method Not Allowed"),
@@ -809,12 +762,6 @@ fn handle_box_request(
             "POST" => handle_household_config_set(state, request),
             _ => Response::json_error(405, "Method Not Allowed"),
         },
-        Route::FamilyParentLinks => match request.method.as_str() {
-            "GET" => handle_family_parent_links_get(state, request),
-            "POST" => handle_family_parent_links_add(state, request),
-            "DELETE" => handle_family_parent_links_remove(state, request),
-            _ => Response::json_error(405, "Method Not Allowed"),
-        },
         Route::FamilyRoles => match request.method.as_str() {
             "GET" => handle_family_roles_get(state, request),
             "POST" => handle_family_roles_set(state, request),
@@ -844,11 +791,6 @@ fn handle_box_request(
         Route::FamilyMonitoring => match request.method.as_str() {
             "GET" => handle_family_monitoring_get(state, request),
             "PUT" => handle_family_monitoring_put(state, request),
-            _ => Response::json_error(405, "Method Not Allowed"),
-        },
-        Route::FamilyBoxCapabilities => match request.method.as_str() {
-            "GET" => handle_family_box_capabilities_get(state, request),
-            "PUT" => handle_family_box_capabilities_put(state, request),
             _ => Response::json_error(405, "Method Not Allowed"),
         },
         Route::FamilyRemove => match request.method.as_str() {
@@ -897,11 +839,6 @@ fn handle_box_request(
         },
         Route::PushNotices => match request.method.as_str() {
             "POST" => handle_push_notices(state, request),
-            _ => Response::json_error(405, "Method Not Allowed"),
-        },
-        Route::PushControls => match request.method.as_str() {
-            "GET" => handle_push_controls_get(state, request),
-            "PUT" => handle_push_controls_put(state, request),
             _ => Response::json_error(405, "Method Not Allowed"),
         },
         Route::WatchTv => match request.method.as_str() {
@@ -960,10 +897,6 @@ fn handle_box_request(
             "GET" => handle_sync_fingerprint(state, request),
             _ => Response::json_error(405, "Method Not Allowed"),
         },
-        Route::SyncCheckin => match request.method.as_str() {
-            "POST" => handle_sync_checkin(state, request),
-            _ => Response::json_error(405, "Method Not Allowed"),
-        },
         Route::SyncDigests => match request.method.as_str() {
             "GET" => handle_sync_digests(state, request),
             _ => Response::json_error(405, "Method Not Allowed"),
@@ -988,28 +921,12 @@ fn handle_box_request(
             "GET" => handle_sync_status(state, request),
             _ => Response::json_error(405, "Method Not Allowed"),
         },
-        Route::SyncPeers => match request.method.as_str() {
-            "GET" => handle_sync_peers(state, request),
-            _ => Response::json_error(405, "Method Not Allowed"),
-        },
         Route::SyncRoster => match request.method.as_str() {
             "GET" => handle_sync_roster(state, request),
             _ => Response::json_error(405, "Method Not Allowed"),
         },
         Route::SyncPairRequest => match request.method.as_str() {
             "POST" => handle_sync_pair_request(state, request),
-            _ => Response::json_error(405, "Method Not Allowed"),
-        },
-        Route::SyncPairPending => match request.method.as_str() {
-            "GET" => handle_sync_pair_pending(state, request),
-            _ => Response::json_error(405, "Method Not Allowed"),
-        },
-        Route::SyncPairApprove => match request.method.as_str() {
-            "POST" => handle_sync_pair_approve(state, request),
-            _ => Response::json_error(405, "Method Not Allowed"),
-        },
-        Route::SyncPairDeny => match request.method.as_str() {
-            "POST" => handle_sync_pair_deny(state, request),
             _ => Response::json_error(405, "Method Not Allowed"),
         },
         Route::SyncPairStatus => match request.method.as_str() {
@@ -1082,14 +999,6 @@ fn handle_box_request(
         },
         Route::NeighborhoodVisitDeny => match request.method.as_str() {
             "POST" => handle_neighborhood_visit_deny(state, request),
-            _ => Response::json_error(405, "Method Not Allowed"),
-        },
-        Route::NeighborhoodVisitLeave => match request.method.as_str() {
-            "POST" => handle_neighborhood_visit_leave(state, request),
-            _ => Response::json_error(405, "Method Not Allowed"),
-        },
-        Route::NeighborhoodVisitRevoke => match request.method.as_str() {
-            "POST" => handle_neighborhood_visit_revoke(state, request),
             _ => Response::json_error(405, "Method Not Allowed"),
         },
         Route::NeighborhoodVisits => match request.method.as_str() {

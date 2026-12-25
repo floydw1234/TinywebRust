@@ -24,6 +24,7 @@ pub fn pinned_client_config(expected_sha256: &str) -> Arc<ClientConfig> {
     )
 }
 
+#[cfg(test)]
 /// CA-trusting client: normal web trust against the Mozilla
 /// (webpki) roots, verified for the dialed hostname. The same
 /// construction `ureq` uses by default for the box's hosted

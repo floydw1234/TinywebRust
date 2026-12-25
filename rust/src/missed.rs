@@ -20,13 +20,19 @@ pub(crate) mod tables;
 
 use std::fmt;
 
-use ed25519_dalek::{Signature, Signer, SigningKey, Verifier, VerifyingKey};
+use ed25519_dalek::{Signature, Verifier, VerifyingKey};
+#[cfg(test)]
+use ed25519_dalek::{Signer, SigningKey};
 use prost::Message as _;
 use sha2::{Digest, Sha256};
 
 use crate::content::{ContentKind, ReadTable, Rejection, Rules, Sound};
-use crate::keystore::{self, MemberKeystore};
-use crate::proto::{Envelope, EnvelopeHeader, MissedCallNote};
+use crate::keystore;
+#[cfg(test)]
+use crate::keystore::MemberKeystore;
+use crate::proto::{Envelope, MissedCallNote};
+#[cfg(test)]
+use crate::proto::EnvelopeHeader;
 use crate::store::{Store, PUBKEY_SIZE};
 use crate::validation;
 
@@ -92,6 +98,7 @@ fn key_arg<'a>(field: &'a [u8], name: &str) -> Result<&'a [u8; PUBKEY_SIZE]> {
         .map_err(|_| malformed(&format!("{name} is not {PUBKEY_SIZE} bytes")))
 }
 
+#[cfg(test)]
 fn sign_digest_with(signing: &SigningKey, digest: &[u8; 32]) -> Vec<u8> {
     signing.sign(digest).to_bytes().to_vec()
 }
@@ -139,6 +146,7 @@ pub fn missed_note_digest(note: &MissedCallNote) -> [u8; 32] {
     h.finalize().into()
 }
 
+#[cfg(test)]
 fn build_envelope(
     created_at: u64,
     device_pk: [u8; 32],
@@ -167,6 +175,7 @@ fn build_envelope(
     Ok(envelope)
 }
 
+#[cfg(test)]
 fn device_signing(actor: &MemberKeystore, label: &str) -> Result<SigningKey> {
     let ks = actor
         .device_keystore(label)
@@ -176,6 +185,7 @@ fn device_signing(actor: &MemberKeystore, label: &str) -> Result<SigningKey> {
         .map_err(|e| malformed(&format!("device secret invalid: {e}")))
 }
 
+#[cfg(test)]
 /// Build one signed missed-note envelope leaving `note` from
 /// the device key `device_label` of member `actor` (the
 /// caller). The record's `caller_member_pubkey` and
@@ -196,6 +206,7 @@ pub fn build_missed_note_envelope(
     build_missed_note_envelope_with_keys(&actor_member_pubkey, &device_signing, note)
 }
 
+#[cfg(test)]
 /// [`build_missed_note_envelope`] with the calling member's
 /// pubkey and device signing key given directly.
 pub fn build_missed_note_envelope_with_keys(

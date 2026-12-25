@@ -1,9 +1,7 @@
-//! `/household/config` and `/family/box-capabilities`.
+//! `/household/config`.
 
 use serde_json::json;
 
-use crate::sync::hex_decode_32;
-use crate::hex_encode;
 use crate::api::{ApiState, json_body};
 use crate::api::http::{Request, Response};
 use crate::api::auth::{authenticate_enrolled, enforce, load_person};
@@ -13,136 +11,6 @@ use crate::content::{Length, TextLimit};
 
 fn household_reject(context: &str, reason: &str) {
     eprintln!("api household: rejected {context}: {reason}");
-}
-
-fn box_capabilities_reject(context: &str, reason: &str) {
-    eprintln!("api box-capabilities: rejected {context}: {reason}");
-}
-
-fn box_capabilities_json(
-    caps: &std::collections::BTreeMap<String, crate::household::tables::BoxCapability>,
-) -> serde_json::Value {
-    let mut object = serde_json::Map::new();
-    for (key, cap) in caps {
-        let mut entry = json!({ "key_holder": cap.key_holder });
-        if let Some(reader) = cap.reader_pubkey {
-            entry["reader_pubkey"] = json!(hex_encode(&reader));
-        }
-        object.insert(key.clone(), entry);
-    }
-    serde_json::Value::Object(object)
-}
-
-/// Validate a box-capabilities map body: a JSON object mapping
-/// 64-char hex pubkeys to `{"key_holder": bool}`. A wrapped
-/// `{"box_capabilities": {...}}` body is also accepted. Returns the
-/// normalized (lowercase-hex) map, or a clear error string.
-fn parse_box_capabilities_body(
-    body: &serde_json::Value,
-) -> std::result::Result<std::collections::BTreeMap<String, crate::household::tables::BoxCapability>, String> {
-    let map_value = match body.get("box_capabilities") {
-        Some(inner) => inner,
-        None => body,
-    };
-    let Some(object) = map_value.as_object() else {
-        return Err(
-            "Invalid box capabilities: body must be a JSON object mapping node pubkey hex to {\"key_holder\": bool}"
-                .to_string(),
-        );
-    };
-    let mut out = std::collections::BTreeMap::new();
-    for (key, entry) in object {
-        let Some(pubkey) = hex_decode_32(key) else {
-            return Err(format!(
-                "Invalid box capabilities: key {key:?} is not a 64-character hex pubkey"
-            ));
-        };
-        let Some(entry_object) = entry.as_object() else {
-            return Err(format!(
-                "Invalid box capabilities: value for {key} must be an object with a bool key_holder"
-            ));
-        };
-        let Some(key_holder) = entry_object.get("key_holder").and_then(|v| v.as_bool()) else {
-            return Err(format!(
-                "Invalid box capabilities: key_holder for {key} must be a bool"
-            ));
-        };
-        // `reader_pubkey` is never accepted from the caller: the
-        // store layer preserves the self-asserted stored value.
-        out.insert(
-            hex_encode(&pubkey),
-            crate::household::tables::BoxCapability { key_holder, reader_pubkey: None },
-        );
-    }
-    Ok(out)
-}
-
-/// `GET /family/box-capabilities` — any enrolled member reads the
-/// map (phones need this to decide key distribution). Returns the
-/// full JSON map: node pubkey hex -> `{"key_holder": bool}`.
-pub(crate) fn handle_family_box_capabilities_get(state: &ApiState, request: &Request) -> Response {
-    if let Err(r) = authenticate_enrolled(state, request, "box-capabilities get") {
-        return r;
-    }
-    let caps = {
-        let store = crate::store::lock_store(&state.store);
-        store.household_box_capabilities()
-    };
-    match caps {
-        Ok(caps) => Response::json(200, box_capabilities_json(&caps).to_string()),
-        Err(e) => {
-            box_capabilities_reject("get", &format!("store error: {e}"));
-            Response::json_error(500, "Store error")
-        }
-    }
-}
-
-/// `PUT /family/box-capabilities` — founder exactly (not
-/// super_user) replaces the map, mirroring
-/// `PUT /family/monitoring`. Body is the full JSON map; malformed
-/// bodies are refused with a clear error and logged.
-pub(crate) fn handle_family_box_capabilities_put(state: &ApiState, request: &Request) -> Response {
-    let requester = match authenticate_enrolled(state, request, "box-capabilities put") {
-        Ok(k) => k,
-        Err(r) => return r,
-    };
-    let verdict = match load_person(&crate::store::lock_store(&state.store), &requester) {
-        Ok(actor) => crate::policy::family::change_box_capabilities(&actor),
-        Err(r) => return r,
-    };
-    if let Err(r) = enforce("box capabilities", &requester, verdict) {
-        return r;
-    }
-    let Some(body) = json_body(request) else {
-        box_capabilities_reject("put", "body is not valid JSON");
-        return Response::json_error(400, "Invalid JSON body");
-    };
-    let caps = match parse_box_capabilities_body(&body) {
-        Ok(c) => c,
-        Err(e) => {
-            box_capabilities_reject("put", &e);
-            return Response::json_error(400, &e);
-        }
-    };
-    let now = now_epoch();
-    let result = {
-        let store = crate::store::lock_store(&state.store);
-        store.household_set_box_capabilities(&caps, &requester, now)
-    };
-    match result {
-        Ok(()) => {
-            // Reply with the stored map so preserved reader pubkeys show.
-            let stored = {
-                let store = crate::store::lock_store(&state.store);
-                store.household_box_capabilities().unwrap_or(caps)
-            };
-            Response::json(200, box_capabilities_json(&stored).to_string())
-        }
-        Err(e) => {
-            box_capabilities_reject("put", &format!("store error: {e}"));
-            Response::json_error(500, "Store error")
-        }
-    }
 }
 
 /// A family's display name (P4).

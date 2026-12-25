@@ -13,8 +13,7 @@ impl Store {
     /// `gossip_store_cleanup`: delete rows with
     /// `expires_at <= now_epoch` from gossip_envelopes and
     /// user_messages (missing tables ignored, as in C) and
-    /// gossip_seen (error if missing, as in C). Like the C code this
-    /// does NOT touch gossip_messages or location_updates.
+    /// gossip_seen (error if missing, as in C).
     pub fn gossip_store_cleanup(&self, now_epoch: u64) -> Result<()> {
         let now = now_epoch as i64;
         let _ = self.conn.execute(
@@ -146,6 +145,7 @@ impl Store {
     /// `gossip_store_fetch_recent_envelopes`. Preserves the C quirk:
     /// `envelope` carries only the `encrypted_payload` column here,
     /// not a serialized envelope (unlike the for-user variant).
+    #[cfg(test)]
     pub fn gossip_store_fetch_recent_envelopes(
         &self,
         limit: u32,
@@ -404,6 +404,7 @@ impl Store {
     /// Fold a freshly stored envelope into the read tables, the
     /// same pass [`crate::api::handle_content_submit`] runs after
     /// storage (gossip ingest and box sync ingest included).
+    #[cfg(test)]
     pub fn gossip_ingest_fold_projections(&self, content_type: u32) -> Result<()> {
         self.gossip_ingest_fold_projections_reporting(content_type)
             .map(|_| ())

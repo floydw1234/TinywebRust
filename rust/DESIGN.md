@@ -325,15 +325,13 @@ Existing (keep, re-implemented over the unified store):
 
 - `POST /messages/submit`, `GET /messages/recent`,
   `GET /messages/conversations`, `GET /messages/conversation`
-- `POST /location/update`, `GET /location/:user_id`,
-  `GET /location/history/:user_id`
-- `GET /gossip/peers`, `GET /health`
+- `GET /locations` (live family locations), `GET /health`
 
 Generalized content path (the pattern the specific endpoints are
 shortcuts for):
 
 - `POST /content/submit` — one signed `Envelope`, any content type;
-  `/messages/submit` and `/location/update` become typed aliases.
+  `/messages/submit` is a typed alias.
 - `GET /content/recent?content_type=&since=` — the app's sync cursor
   endpoint: "everything new for me since timestamp T", all features
   in one stream, ordered by timestamp. This is the endpoint the glue

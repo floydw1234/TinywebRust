@@ -4,7 +4,7 @@ import { toHex } from './hex'
 
 /**
  * Protobuf wire types — schemas and (de)serializers ported from the C
- * web-ui helpers (messageHelper.js, clientRequestHelper.js,
+ * web-ui helpers (messageHelper.js,
  * envelopeHelper.js, protobufDecode.js), matching src/proto/*.proto.
  */
 
@@ -26,7 +26,7 @@ export interface TinyMessage {
   messageIndex: number
 }
 
-export interface ClientRequestHeaderData {
+export interface EnvelopeHeaderData {
   version: number
   contentType: number
   schemaVersion: number
@@ -36,8 +36,8 @@ export interface ClientRequestHeaderData {
   groupId: Uint8Array | null
 }
 
-export interface TinyClientRequest {
-  header: ClientRequestHeaderData
+export interface TinyEnvelope {
+  header: EnvelopeHeaderData
   encryptedPayload: EncryptedPayload
   signature: Uint8Array
 }
@@ -49,17 +49,6 @@ export interface ConversationSummary {
   unreadCount: number
   lastMessagePreview: Uint8Array | null
 }
-
-export interface LocationUpdateData {
-  lat: number
-  lon: number
-  accuracy_m: number
-  timestamp: number // unix seconds
-  location_name: string
-}
-
-/** CONTENT_LOCATION_UPDATE in envelope.proto. */
-export const CONTENT_LOCATION_UPDATE = 33
 
 const PROTO_DEFINITION = `
   syntax = "proto3";
@@ -135,31 +124,6 @@ const PROTO_DEFINITION = `
     uint32 total_count = 2;
   }
 
-  message ClientRequestHeader {
-    uint32 version = 1;
-    uint32 content_type = 2;
-    uint32 schema_version = 3;
-    uint64 timestamp = 4;
-    bytes sender_pubkey = 5;
-    repeated bytes recipients_pubkey = 6;
-    bytes group_id = 7;
-  }
-
-  message ClientRequestKeyWrap {
-    bytes recipient_pubkey = 1;
-    bytes key_nonce = 2;
-    bytes wrapped_key = 3;
-  }
-
-  message ClientRequest {
-    ClientRequestHeader header = 1;
-    bytes payload_nonce = 2;
-    bytes ephemeral_pubkey = 3;
-    bytes payload_ciphertext = 4;
-    repeated ClientRequestKeyWrap keywraps = 5;
-    bytes signature = 6;
-  }
-
   message EnvelopeHeader {
     uint32 version = 1;
     uint32 content_type = 2;
@@ -183,14 +147,6 @@ const PROTO_DEFINITION = `
     bytes payload_ciphertext = 4;
     repeated RecipientKeyWrap keywraps = 5;
     bytes signature = 6;
-  }
-
-  message LocationUpdate {
-    double lat = 1;
-    double lon = 2;
-    uint32 accuracy_m = 3;
-    uint64 timestamp = 4;
-    string location_name = 5;
   }
 
   message DeviceCertificate {
@@ -378,9 +334,7 @@ interface Types {
   Message: protobuf.Type
   MessageList: protobuf.Type
   ConversationList: protobuf.Type
-  ClientRequest: protobuf.Type
   Envelope: protobuf.Type
-  LocationUpdate: protobuf.Type
   DeviceCertificate: protobuf.Type
   GroupMessage: protobuf.Type
   GroupKeyShare: protobuf.Type
@@ -408,9 +362,7 @@ function types(): Types {
     Message: root.lookupType('tinyweb.Message'),
     MessageList: root.lookupType('tinyweb.MessageList'),
     ConversationList: root.lookupType('tinyweb.ConversationList'),
-    ClientRequest: root.lookupType('tinyweb.ClientRequest'),
     Envelope: root.lookupType('tinyweb.Envelope'),
-    LocationUpdate: root.lookupType('tinyweb.LocationUpdate'),
     DeviceCertificate: root.lookupType('tinyweb.DeviceCertificate'),
     GroupMessage: root.lookupType('tinyweb.GroupMessage'),
     GroupKeyShare: root.lookupType('tinyweb.GroupKeyShare'),
@@ -573,49 +525,12 @@ export function decodeConversationList(bytes: Uint8Array): ConversationSummary[]
   })
 }
 
-// ---- ClientRequest (legacy decode only: stored pre-envelope ----
-// location records may still be ClientRequest bytes; new
-// submissions are Envelopes, so there is no serializeClientRequest.)
-
-// eslint-disable-next-line @typescript-eslint/no-explicit-any
-function clientRequestFromDecoded(r: any): TinyClientRequest {
-  const recipients = (r.header.recipients_pubkey || []).map((pk: unknown) => asBytes(pk))
-  return {
-    header: {
-      version: r.header.version,
-      contentType: r.header.content_type,
-      schemaVersion: r.header.schema_version,
-      timestamp: Number(r.header.timestamp),
-      senderPubkey: asBytes(r.header.sender_pubkey),
-      recipientsPubkey: recipients,
-      groupId:
-        r.header.group_id && r.header.group_id.length > 0 ? asBytes(r.header.group_id) : null,
-    },
-    encryptedPayload: payloadFromParts(
-      r.payload_ciphertext,
-      r.payload_nonce,
-      r.ephemeral_pubkey,
-      r.keywraps,
-      recipients,
-    ),
-    signature: asBytes(r.signature),
-  }
-}
-
-export function deserializeClientRequest(bytes: Uint8Array): TinyClientRequest {
-  const t = types()
-  return clientRequestFromDecoded(t.ClientRequest.decode(bytes))
-}
-
-// ---- Envelope (same field layout as ClientRequest) ----
+// ---- Envelope ----
 
 /**
- * Serialize a submission as an Envelope. Location updates are
- * envelopes on the wire (see utils/envelope.ts); the encoding is
- * byte-identical to the ClientRequest layout, only the protobuf
- * type — and the signing domain — differ.
+ * Serialize a submission as an Envelope.
  */
-export function serializeEnvelope(req: TinyClientRequest): Uint8Array {
+export function serializeEnvelope(req: TinyEnvelope): Uint8Array {
   const t = types()
   const proto = {
     header: {
@@ -636,45 +551,6 @@ export function serializeEnvelope(req: TinyClientRequest): Uint8Array {
   const err = t.Envelope.verify(proto)
   if (err) throw new Error(`Invalid Envelope: ${err}`)
   return new Uint8Array(t.Envelope.encode(t.Envelope.create(proto)).finish())
-}
-
-export function deserializeEnvelope(bytes: Uint8Array): TinyClientRequest {
-  const t = types()
-  return clientRequestFromDecoded(t.Envelope.decode(bytes))
-}
-
-// ---- LocationUpdate ----
-
-export function encodeLocationUpdate(loc: LocationUpdateData): Uint8Array {
-  const t = types()
-  const proto = {
-    lat: loc.lat,
-    lon: loc.lon,
-    accuracy_m: loc.accuracy_m || 0,
-    timestamp: loc.timestamp,
-    location_name: loc.location_name || '',
-  }
-  const err = t.LocationUpdate.verify(proto)
-  if (err) throw new Error(`Invalid LocationUpdate: ${err}`)
-  return new Uint8Array(t.LocationUpdate.encode(t.LocationUpdate.create(proto)).finish())
-}
-
-export function decodeLocationUpdate(bytes: Uint8Array): LocationUpdateData {
-  const t = types()
-  const loc = t.LocationUpdate.decode(bytes) as unknown as {
-    lat: number
-    lon: number
-    accuracy_m?: number
-    timestamp?: unknown
-    location_name?: string
-  }
-  return {
-    lat: loc.lat,
-    lon: loc.lon,
-    accuracy_m: loc.accuracy_m || 0,
-    timestamp: Number(loc.timestamp || 0),
-    location_name: loc.location_name || '',
-  }
 }
 
 // ---- DeviceCertificate (content.proto; enrollment, Phase B3) ----
@@ -823,14 +699,14 @@ export function serializeConversationMetadata(meta: ConversationMetadataData): U
 
 /**
  * An Envelope whose payload fields are carried verbatim — unlike
- * TinyClientRequest, whose payload is an EncryptedPayload (the
+ * TinyEnvelope, whose payload is an EncryptedPayload (the
  * location shape). Group key shares ride an envelope whose
  * payload_ciphertext is the serialized GroupKeyShare in the
  * clear and whose single key wrap carries the session root key,
  * so the share path needs the raw field layout.
  */
 export interface RawEnvelope {
-  header: ClientRequestHeaderData
+  header: EnvelopeHeaderData
   payloadNonce: Uint8Array
   ephemeralPubkey: Uint8Array
   payloadCiphertext: Uint8Array

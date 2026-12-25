@@ -39,13 +39,19 @@ pub(crate) mod tables;
 
 use std::fmt;
 
-use ed25519_dalek::{Signature, Signer, SigningKey, Verifier, VerifyingKey};
+use ed25519_dalek::{Signature, Verifier, VerifyingKey};
+#[cfg(test)]
+use ed25519_dalek::{Signer, SigningKey};
 use prost::Message as _;
 use sha2::{Digest, Sha256};
 
 use crate::content::{ContentKind, Keep, ReadTable, Rejection, Rules, Sound};
-use crate::keystore::{self, MemberKeystore};
-use crate::proto::{CalendarEvent, Envelope, EnvelopeHeader};
+use crate::keystore;
+#[cfg(test)]
+use crate::keystore::MemberKeystore;
+use crate::proto::{CalendarEvent, Envelope};
+#[cfg(test)]
+use crate::proto::EnvelopeHeader;
 use crate::store::{Store, PUBKEY_SIZE};
 use crate::validation;
 
@@ -145,6 +151,7 @@ fn key_arg<'a>(field: &'a [u8], name: &str) -> Result<&'a [u8; PUBKEY_SIZE]> {
         .map_err(|_| malformed(&format!("{name} is not {PUBKEY_SIZE} bytes")))
 }
 
+#[cfg(test)]
 fn sign_digest_with(signing: &SigningKey, digest: &[u8; 32]) -> Vec<u8> {
     signing.sign(digest).to_bytes().to_vec()
 }
@@ -193,6 +200,7 @@ pub fn calendar_event_digest(event: &CalendarEvent) -> [u8; 32] {
     hasher.finalize().into()
 }
 
+#[cfg(test)]
 /// Build one signed event envelope issuing `event` as a new
 /// version, signed by the device key `device_label` of member
 /// `actor`. The record's `created_by`, `actor_member_pubkey`
@@ -219,6 +227,7 @@ pub fn build_event_envelope(
     build_event_envelope_with_keys(&actor_member_pubkey, &device_signing, event)
 }
 
+#[cfg(test)]
 /// [`build_event_envelope`] with the acting member's pubkey
 /// and device signing key given directly (the founding
 /// parent's backup-card keys are the case this exists for:

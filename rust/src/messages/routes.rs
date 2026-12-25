@@ -1,4 +1,4 @@
-//! `/gossip/message`, `/messages/*` and `/users`.
+//! `/messages/*` and `/users`.
 
 use serde_json::json;
 use prost::Message as _;
@@ -142,59 +142,11 @@ fn scan_stored_message(state: &ApiState, msg: &Message) {
         scanner.scan_message(&store, msg, now_epoch())
     };
     match created {
-        Ok(flags) => {
-            if let Some(gossip) = &state.gossip {
-                let service = gossip.lock().unwrap();
-                for (_, flag_envelope) in &flags {
-                    let _ = service.broadcast_envelope(flag_envelope);
-                }
-            }
-        }
+        Ok(_) => {}
         Err(e) => {
             eprintln!("api: box scan failed for stored message: {e}");
         }
     }
-}
-
-/// `POST /gossip/message` (gossipApi.c `handle_gossip_message`):
-/// validate (422 on failure), dedup, store, rebroadcast.
-pub(crate) fn handle_gossip_message(state: &ApiState, request: &Request) -> Response {
-    if request.body.is_empty() {
-        return Response::json_error(400, "Empty body");
-    }
-    let msg = match Message::decode(request.body.as_slice()) {
-        Ok(m) => m,
-        Err(_) => return Response::json_error(400, "Invalid protobuf"),
-    };
-    if let Err(e) = validation::message_validate(&msg) {
-        let result = Err(e);
-        return Response::json_error(
-            422,
-            validation::message_validation_result_to_string(&result),
-        );
-    }
-    let digest = crate::messages::tables::message_store_compute_digest(&msg);
-    let expires_at = validation::message_validation_get_expiration(&msg);
-    {
-        let mut store = crate::store::lock_store(&state.store);
-        match store.message_store_has_seen(&digest) {
-            Ok(true) => return Response::json(200, "{\"status\":\"duplicate\"}"),
-            Ok(false) => {}
-            Err(_) => return Response::json_error(500, "Internal error"),
-        }
-        if store.message_store_save(&msg, expires_at).is_err() {
-            return Response::json_error(500, "Storage failed");
-        }
-        let _ = store.message_store_mark_seen(&digest, expires_at);
-    }
-    scan_stored_message(state, &msg);
-    carry_neighborhood_message_to_home(state, &msg);
-    notify_message_recipients(state, &msg);
-    if let Some(gossip) = &state.gossip {
-        let service = gossip.lock().unwrap();
-        let _ = service.rebroadcast_message(&msg, None);
-    }
-    Response::json(202, "{\"status\":\"accepted\"}")
 }
 
 /// `POST /messages/submit`: signed `Message` protobuf, requester
@@ -375,12 +327,6 @@ pub(crate) fn handle_submit_message(state: &ApiState, request: &Request) -> Resp
     scan_stored_message(state, &msg);
     carry_neighborhood_message_to_home(state, &msg);
     notify_message_recipients(state, &msg);
-    // Broadcast after the accept decision, as in C (which replies
-    // first); the outcome is identical from the client's view.
-    if let Some(gossip) = &state.gossip {
-        let service = gossip.lock().unwrap();
-        let _ = service.broadcast_message(&msg);
-    }
     Response::json(202, "{\"status\":\"accepted\"}")
 }
 

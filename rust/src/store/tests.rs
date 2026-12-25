@@ -3,7 +3,7 @@ use super::*;
 use sha2::{Digest, Sha256};
 
 use crate::proto::{
-    CalendarEvent, ClientRequest, ClientRequestHeader, ClientRequestKeyWrap, DeviceCertificate,
+    CalendarEvent, DeviceCertificate,
     EnvelopeHeader, Message, MessageHeader, MessageRecipientKeyWrap, RecipientKeyWrap,
 };
 use crate::household::tables::{BoxCapabilitiesSetting, BoxCapability, DEFAULT_ENABLED_APPS};
@@ -14,11 +14,7 @@ use crate::devices::tables::DeviceStatus;
 use crate::enroll::tables::{EnrollMemberRole, PairingApproval, PairingCompleteOutcome};
 use crate::monitoring::tables::MonitoringSetting;
 use crate::neighborhood::tables::ClanConfig;
-use crate::store::peers::{NodeRecord, NodeTrustEntry};
-use crate::store::permissions::{
-    CONDITION_ALWAYS, CONDITION_TIME_RESTRICTED, PERMISSION_FORWARD_MESSAGE,
-    PERMISSION_READ_MESSAGE, PERMISSION_SEND_MESSAGE, PermissionScope,
-};
+use crate::store::peers::NodeTrustEntry;
 use crate::sync::tables::RosterUserRow;
 
 fn test_store() -> Store {
@@ -282,29 +278,6 @@ fn make_envelope(sender: &[u8; 32], recipient: &[u8; 32], timestamp: u64) -> Env
     }
 }
 
-fn make_client_request(sender: &[u8; 32], recipient: &[u8; 32], timestamp: u64) -> ClientRequest {
-    ClientRequest {
-        header: Some(ClientRequestHeader {
-            version: 1,
-            content_type: CONTENT_LOCATION_UPDATE,
-            schema_version: 1,
-            timestamp,
-            sender_pubkey: sender.to_vec(),
-            recipients_pubkey: vec![recipient.to_vec()],
-            group_id: Vec::new(),
-        }),
-        payload_nonce: vec![0x01; 24],
-        ephemeral_pubkey: vec![0x02; 32],
-        payload_ciphertext: vec![0x03; 16],
-        keywraps: vec![ClientRequestKeyWrap {
-            recipient_pubkey: recipient.to_vec(),
-            key_nonce: vec![0x04; 24],
-            wrapped_key: vec![0x05; 32],
-        }],
-        signature: vec![0x06; 64],
-    }
-}
-
 fn table_exists(store: &Store, name: &str) -> bool {
     let mut stmt = store
         .connection()
@@ -347,7 +320,6 @@ fn old_shaped_db_self_heals_on_init_schema() {
     store.init_schema().unwrap();
     store.init_schema().unwrap(); // idempotent
     assert!(table_exists(&store, "household_config"));
-    assert!(table_exists(&store, "nodes"));
     assert!(table_exists(&store, "box_pair_requests"));
     assert!(table_exists(&store, "devices"));
     // Accessors that hard-failed with "no such table" on the Pi.
@@ -358,7 +330,6 @@ fn old_shaped_db_self_heals_on_init_schema() {
         .unwrap();
     assert_eq!(store.household_enabled_apps().unwrap(), apps);
     assert_eq!(store.user_count().unwrap(), 1);
-    assert!(store.nodes_get_by_id("nope").unwrap().is_none());
     let digests = store.gossip_store_envelope_digests().unwrap();
     assert!(digests.is_empty());
 }
@@ -788,31 +759,7 @@ fn box_capabilities_reader_preserved_and_sync_founder_newest_wins() {
     assert_eq!(store.household_box_capabilities().unwrap()[&hex_encode_pubkey(&node)].reader_pubkey, Some(reader));
 }
 
-#[test]
-fn nodes_insert_and_get() {
-    let store = test_store();
-    let node = NodeRecord {
-        node_id: "node1".to_string(),
-        node_name: "Node One".to_string(),
-        hostname: "host1".to_string(),
-        gossip_port: 9000,
-        api_port: 8000,
-        discovery_mode: "static".to_string(),
-        hostname_prefix: String::new(),
-        dns_domain: String::new(),
-    };
-    store.nodes_insert_or_update(&node).unwrap();
-    let got = store.nodes_get_by_id("node1").unwrap().expect("node found");
-    assert_eq!(got, node);
-    assert!(store.nodes_get_by_id("missing").unwrap().is_none());
-    let mut updated = node.clone();
-    updated.api_port = 8001;
-    store.nodes_insert_or_update(&updated).unwrap();
-    assert_eq!(
-        store.nodes_get_by_id("node1").unwrap().unwrap().api_port,
-        8001
-    );
-}
+
 #[test]
 fn message_insert_recent_and_conversation() {
     let mut store = test_store();
@@ -1123,9 +1070,8 @@ fn seen_digest_deduplication() {
     assert!(!store.message_store_has_seen(&digest).unwrap());
     store.message_store_mark_seen(&digest, 9_999_999_999).unwrap();
     assert!(store.message_store_has_seen(&digest).unwrap());
-    // The gossip/location views share the same table, as in C.
+    // The gossip view shares the same table, as in C.
     assert!(store.gossip_store_has_seen(&digest).unwrap());
-    assert!(store.location_store_has_seen(&digest).unwrap());
 }
 
 #[test]
@@ -1216,51 +1162,6 @@ fn envelope_save_and_fetch() {
 }
 
 #[test]
-fn location_update_latest_and_history() {
-    let mut store = test_store();
-    let alice = [0x11u8; 32];
-    let bob = [0x22u8; 32];
-    store
-        .location_store_save(&make_client_request(&alice, &bob, 100), 9_999_999_999)
-        .unwrap();
-    store
-        .location_store_save(&make_client_request(&alice, &bob, 200), 9_999_999_999)
-        .unwrap();
-    store
-        .location_store_save_envelope(&make_envelope(&alice, &bob, 300), 9_999_999_999)
-        .unwrap();
-
-    // Latest is the envelope update at t=300.
-    let latest = store.location_store_get_latest(&alice).unwrap().unwrap();
-    assert!(latest.is_envelope);
-    let env = Envelope::decode(&latest.data[..]).unwrap();
-    assert_eq!(env.header.as_ref().unwrap().timestamp, 300);
-    assert_eq!(
-        env.header.as_ref().unwrap().content_type,
-        CONTENT_LOCATION_UPDATE
-    );
-
-    // History is newest-first with per-row envelope flags.
-    let history = store.location_store_get_history(&alice, 10, 0).unwrap();
-    assert_eq!(history.len(), 3);
-    assert!(history[0].is_envelope);
-    assert!(!history[1].is_envelope);
-    let req = ClientRequest::decode(&history[1].data[..]).unwrap();
-    assert_eq!(req.header.as_ref().unwrap().timestamp, 200);
-    assert_eq!(
-        req.header.as_ref().unwrap().recipients_pubkey,
-        vec![bob.to_vec()]
-    );
-    // Limit/offset page through history.
-    let page = store.location_store_get_history(&alice, 1, 2).unwrap();
-    assert_eq!(page.len(), 1);
-    let oldest = ClientRequest::decode(&page[0].data[..]).unwrap();
-    assert_eq!(oldest.header.as_ref().unwrap().timestamp, 100);
-    // Unknown user: no latest, empty history.
-    assert!(store.location_store_get_latest(&bob).unwrap().is_none());
-}
-
-#[test]
 fn ttl_cleanup_removes_expired_keeps_fresh() {
     let mut store = test_store();
     let alice = [0x11u8; 32];
@@ -1329,12 +1230,10 @@ fn gossip_peer_add_list_remove() {
     assert_eq!(peers[0].tags, "alpha");
     assert_eq!(peers[0].first_seen, first_seen);
 
-    // Touch on an unknown host inserts a zero-port placeholder.
-    store.gossip_peers_touch("host-c").unwrap();
-    let peers = store.gossip_peers_fetch_all().unwrap();
-    assert_eq!(peers.len(), 3);
-    assert_eq!(peers[2].hostname, "host-c");
-    assert_eq!(peers[2].gossip_port, 0);
+    store
+        .gossip_peers_add_or_update("host-c", 0, 0, None)
+        .unwrap();
+    assert_eq!(store.gossip_peers_fetch_all().unwrap().len(), 3);
 
     // Remove: first removal reports true, second false.
     assert!(store.gossip_peers_remove("host-c").unwrap());
@@ -1614,19 +1513,18 @@ fn gossip_peers_api_port_survives_zero_updates() {
 /// the peer sink performs, plus touch) must never erase a
 /// trusted key.
 #[test]
-fn node_trust_survives_discovery_upserts() {
+fn node_trust_survives_address_book_upserts() {
     let store = test_store();
     let key = [0x42u8; 32];
     store.node_trust_add(&key, Some("host-a"), "seed").unwrap();
 
-    // Address-book writes of every flavour discovery makes.
+    // Repeated address-book writes for the same host.
     store
         .gossip_peers_add_or_update("host-a", 9000, 8000, None)
         .unwrap();
     store
         .gossip_peers_add_or_update("host-a", 9000, 0, None)
         .unwrap();
-    store.gossip_peers_touch("host-a").unwrap();
 
     assert!(store.node_trust_is_trusted(&key).unwrap());
     let entry = store.node_trust_get(&key).unwrap().unwrap();
@@ -2092,113 +1990,6 @@ fn devices_survive_reopen() {
     let _ = std::fs::remove_file(&path);
     let _ = std::fs::remove_file(format!("{}-wal", path.display()));
     let _ = std::fs::remove_file(format!("{}-shm", path.display()));
-}
-
-#[test]
-fn permission_checks() {
-    let store = test_store();
-    let alice = [0xABu8; 32];
-    let alice_hex = hex_encode_pubkey(&alice);
-    let conn = store.connection();
-    conn.execute(
-        "INSERT INTO users (pubkey, username, is_active) VALUES (?1, 'alice', 1)",
-        params![alice_hex],
-    )
-    .unwrap();
-    let user_id = conn.last_insert_rowid();
-    conn.execute("INSERT INTO roles (name) VALUES ('member')", params![])
-        .unwrap();
-    let role_id = conn.last_insert_rowid();
-    // Two permission rows sharing one scope/conditions group are
-    // OR-ed into a single set by load_role_permission_sets.
-    conn.execute(
-        "INSERT INTO permissions (name, permission_flags, scope_flags, condition_flags, category) VALUES ('send', ?1, 0, 0, 0)",
-        params![PERMISSION_SEND_MESSAGE as i64],
-    )
-    .unwrap();
-    let send_id = conn.last_insert_rowid();
-    conn.execute(
-        "INSERT INTO permissions (name, permission_flags, scope_flags, condition_flags, category) VALUES ('fwd', ?1, 0, 0, 0)",
-        params![PERMISSION_FORWARD_MESSAGE as i64],
-    )
-    .unwrap();
-    let fwd_id = conn.last_insert_rowid();
-    conn.execute(
-        "INSERT INTO user_roles (user_id, role_id) VALUES (?1, ?2)",
-        params![user_id, role_id],
-    )
-    .unwrap();
-    let direct = PermissionScope::Direct.bit() as i64;
-    conn.execute(
-        "INSERT INTO role_permissions (role_id, permission_id, scope_flags, condition_flags) VALUES (?1, ?2, ?3, ?4)",
-        params![role_id, send_id, direct, CONDITION_ALWAYS as i64],
-    )
-    .unwrap();
-    conn.execute(
-        "INSERT INTO role_permissions (role_id, permission_id, scope_flags, condition_flags) VALUES (?1, ?2, ?3, ?4)",
-        params![role_id, fwd_id, direct, CONDITION_ALWAYS as i64],
-    )
-    .unwrap();
-    // An expired time-restricted grant must not take effect.
-    conn.execute(
-        "INSERT INTO permissions (name, permission_flags, scope_flags, condition_flags, category) VALUES ('read', ?1, 0, 0, 0)",
-        params![PERMISSION_READ_MESSAGE as i64],
-    )
-    .unwrap();
-    let read_id = conn.last_insert_rowid();
-    conn.execute(
-        "INSERT INTO role_permissions (role_id, permission_id, scope_flags, condition_flags, time_start, time_end) VALUES (?1, ?2, ?3, ?4, 0, 1)",
-        params![role_id, read_id, direct, CONDITION_TIME_RESTRICTED as i64],
-    )
-    .unwrap();
-
-    assert!(store.user_exists(&alice).unwrap());
-    assert!(!store.user_exists(&[0xCDu8; 32]).unwrap());
-
-    let roles = store.load_user_roles(&alice).unwrap();
-    assert_eq!(roles.len(), 1);
-    assert_eq!(roles[0].role_name, "member");
-    assert_eq!(roles[0].permission_sets.len(), 2);
-    let grouped = roles[0]
-        .permission_sets
-        .iter()
-        .find(|s| s.conditions == CONDITION_ALWAYS)
-        .unwrap();
-    assert_eq!(
-        grouped.permissions,
-        PERMISSION_SEND_MESSAGE | PERMISSION_FORWARD_MESSAGE
-    );
-    assert!(store.load_user_roles(&[0xCDu8; 32]).unwrap().is_empty());
-
-    assert!(store.check_user_permission(
-        &alice,
-        PERMISSION_SEND_MESSAGE,
-        PermissionScope::Direct
-    ));
-    assert!(!store.check_user_permission(
-        &alice,
-        PERMISSION_SEND_MESSAGE,
-        PermissionScope::Community
-    ));
-    assert!(!store.check_user_permission(
-        &alice,
-        PERMISSION_READ_MESSAGE,
-        PermissionScope::Direct
-    ));
-    assert!(!store.check_user_permission(
-        &[0xCDu8; 32],
-        PERMISSION_SEND_MESSAGE,
-        PermissionScope::Direct
-    ));
-
-    // Inactive users do not exist, as in C.
-    let mallory = [0xEFu8; 32];
-    conn.execute(
-        "INSERT INTO users (pubkey, username, is_active) VALUES (?1, 'mallory', 0)",
-        params![hex_encode_pubkey(&mallory)],
-    )
-    .unwrap();
-    assert!(!store.user_exists(&mallory).unwrap());
 }
 
 #[test]

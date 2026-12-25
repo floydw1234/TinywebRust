@@ -67,20 +67,25 @@ use std::fmt;
 
 use chacha20poly1305::aead::{Aead, Payload};
 use chacha20poly1305::{Key, KeyInit, XChaCha20Poly1305, XNonce};
-use ed25519_dalek::{Signature, Signer, SigningKey, Verifier, VerifyingKey};
+use ed25519_dalek::{Signature, Verifier, VerifyingKey};
+#[cfg(test)]
+use ed25519_dalek::{Signer, SigningKey};
 use prost::Message as _;
 use sha2::{Digest, Sha256};
+#[cfg(test)]
 use zeroize::Zeroizing;
 
-use crate::encryption::{
-    self, wrap_key_for_recipient, SYMMETRIC_KEY_SIZE,
-};
+use crate::encryption::{self, SYMMETRIC_KEY_SIZE};
+#[cfg(test)]
+use crate::encryption::wrap_key_for_recipient;
 use crate::content::{ContentKind, Here, Refusal, Rejection, Rules, Sound, Then};
 use crate::scanner::BoxScanner;
-use crate::keystore::{self, fill_random, Keystore, MemberKeystore};
-use crate::proto::{
-    ConversationMetadata, Envelope, EnvelopeHeader, GroupKeyShare, Message, MessageHeader,
-};
+use crate::keystore::{self, Keystore};
+#[cfg(test)]
+use crate::keystore::{fill_random, MemberKeystore};
+use crate::proto::{Envelope, GroupKeyShare, Message};
+#[cfg(test)]
+use crate::proto::{ConversationMetadata, EnvelopeHeader, MessageHeader};
 use crate::store::{Store, PUBKEY_SIZE};
 use crate::visibility::tables::VisibilityLevel;
 use crate::family::tables::HouseholdMemberRole;
@@ -105,6 +110,7 @@ pub const MAX_MESSAGE_GAP: u64 = 1000;
 const CHAIN_STEP_DOMAIN: &[u8] = b"TWCHAINKEY\0";
 /// Domain separator for the message-key hash.
 const MESSAGE_KEY_DOMAIN: &[u8] = b"TWMESSAGEKEY\0";
+#[cfg(test)]
 /// Domain separator for the message-nonce hash.
 const MESSAGE_NONCE_DOMAIN: &[u8] = b"TWMSGNONCE\0";
 /// Domain separator for the AEAD associated data.
@@ -222,6 +228,7 @@ fn key_arg<'a>(field: &'a [u8], name: &str) -> Result<&'a [u8; PUBKEY_SIZE]> {
         .map_err(|_| malformed(&format!("{name} is not {PUBKEY_SIZE} bytes")))
 }
 
+#[cfg(test)]
 fn sign_digest(keystore: &Keystore, digest: &[u8; 32]) -> Result<Vec<u8>> {
     let secret = keystore.get_private_key()?;
     let signing = SigningKey::from_keypair_bytes(&secret)
@@ -267,6 +274,7 @@ pub fn advance_chain_key(chain_key: &[u8; SYMMETRIC_KEY_SIZE]) -> [u8; SYMMETRIC
     hasher.finalize().into()
 }
 
+#[cfg(test)]
 /// The 24-byte XChaCha nonce for a message key:
 /// `SHA256("TWMSGNONCE\0" || message_key)[..24]`. Message
 /// keys are used exactly once, so the derived nonce is
@@ -300,6 +308,7 @@ fn message_aad(
     aad
 }
 
+#[cfg(test)]
 fn seal_message(
     message_key: &[u8; SYMMETRIC_KEY_SIZE],
     nonce: &[u8; 24],
@@ -370,6 +379,7 @@ pub fn group_share_digest(
     hasher.finalize().into()
 }
 
+#[cfg(test)]
 /// Build one signed share envelope handing `root_key` of
 /// session `session_id` in conversation `group_id` from the
 /// sender's device `device_label` (in `sender`) to one
@@ -569,6 +579,7 @@ fn verify_share_envelope_inner_checked(
     Ok(share)
 }
 
+#[cfg(test)]
 /// Accept a share envelope as the recipient device: verify
 /// it (including the ingest enrollment checks), unwrap the
 /// session root key with our device key, and store our
@@ -624,6 +635,7 @@ pub fn accept_share(
     Ok(session_id)
 }
 
+#[cfg(test)]
 /// Build a share envelope for a key-holder box's reader pubkey.
 /// The reader key names both recipient fields: it is not a member
 /// device, so these envelopes must not go through
@@ -826,6 +838,7 @@ pub fn compute_distribution(
 // Session lifecycle
 // ---------------------------------------------------------------------------
 
+#[cfg(test)]
 /// A freshly started sender session: its id, the share
 /// envelopes to distribute (one per recipient device), and
 /// the distribution they were computed from (so the caller
@@ -842,6 +855,7 @@ pub struct StartedSession {
     pub distribution: ShareDistribution,
 }
 
+#[cfg(test)]
 /// Start a sender session for `group_id` from the sender's
 /// device `device_label`: generate a fresh root key, store
 /// our `own` ratchet state, and build one signed share
@@ -935,6 +949,7 @@ pub fn start_session(
     })
 }
 
+#[cfg(test)]
 /// Rotate a conversation's sender session after a membership
 /// change: a fresh session shared with the current device
 /// set. Identical to [`start_session`] by design — the name
@@ -954,6 +969,7 @@ pub fn rotate_session(
 // Session messages
 // ---------------------------------------------------------------------------
 
+#[cfg(test)]
 /// Encrypt one group message under our `own` session
 /// `session_id`: derive the message key at the current
 /// index, step and persist the ratchet BEFORE sealing (an
@@ -1119,6 +1135,7 @@ fn decrypt_session_message_inner(
 // Conversation metadata (recipients-and-times visibility)
 // ---------------------------------------------------------------------------
 
+#[cfg(test)]
 /// Build the content-free metadata envelope addressed to
 /// `parent_member` for one session message: conversation id,
 /// sender, the conversation's member list, the message
@@ -1174,6 +1191,7 @@ pub fn build_metadata_envelope(
     Ok(envelope)
 }
 
+#[cfg(test)]
 /// Collected per-session skipped-key state, for tests and
 /// diagnostics: how many skipped keys a device holds.
 pub fn skipped_key_count(

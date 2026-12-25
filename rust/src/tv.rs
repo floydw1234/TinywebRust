@@ -27,14 +27,20 @@ pub(crate) mod tables;
 
 use std::fmt;
 
-use ed25519_dalek::{Signature, Signer, SigningKey, Verifier, VerifyingKey};
+use ed25519_dalek::{Signature, Verifier, VerifyingKey};
+#[cfg(test)]
+use ed25519_dalek::{Signer, SigningKey};
 use prost::Message as _;
 use sha2::{Digest, Sha256};
 
 use crate::content::{ContentKind, Length, ReadTable, Rejection, Rules, Sound, TextLimit, TooLong};
 use crate::policy::family::{self, Person, Remote};
-use crate::keystore::{self, MemberKeystore};
-use crate::proto::{CouchChat, CouchSeat, Envelope, EnvelopeHeader, TvState};
+use crate::keystore;
+#[cfg(test)]
+use crate::keystore::MemberKeystore;
+use crate::proto::{CouchChat, CouchSeat, Envelope, TvState};
+#[cfg(test)]
+use crate::proto::EnvelopeHeader;
 use crate::store::{Store, PUBKEY_SIZE};
 use crate::tv::tables::TvStateRecord;
 use crate::validation;
@@ -119,6 +125,7 @@ impl From<TooLong> for Error {
     fn from(e: TooLong) -> Self { Error::TooLong(e) }
 }
 
+#[cfg(test)]
 fn sign_digest_with(signing: &SigningKey, digest: &[u8; 32]) -> Vec<u8> { signing.sign(digest).to_bytes().to_vec() }
 fn verify_digest_signature(pubkey: &[u8; PUBKEY_SIZE], digest: &[u8; 32], signature: &[u8]) -> Result<()> {
     let signature = <&[u8; 64]>::try_from(signature).map_err(|_| malformed("signature is not 64 bytes"))?;
@@ -192,6 +199,7 @@ pub fn couch_chat_digest(chat: &CouchChat) -> [u8; 32] {
     h.finalize().into()
 }
 
+#[cfg(test)]
 fn build_envelope(content_type: u32, timestamp: u64, device_pk: [u8; 32], signing: &SigningKey, payload: Vec<u8>) -> Result<Envelope> {
     let mut envelope = Envelope {
         header: Some(EnvelopeHeader { version: 1, content_type, schema_version: 1, timestamp, sender_pubkey: device_pk.to_vec(), recipients_pubkey: Vec::new(), group_id: Vec::new() }),
@@ -202,18 +210,21 @@ fn build_envelope(content_type: u32, timestamp: u64, device_pk: [u8; 32], signin
     Ok(envelope)
 }
 
+#[cfg(test)]
 fn device_signing(actor: &MemberKeystore, label: &str) -> Result<SigningKey> {
     let ks = actor.device_keystore(label).ok_or_else(|| malformed(&format!("no device key labelled {label:?}")))?;
     let secret = ks.get_private_key()?;
     SigningKey::from_keypair_bytes(&secret).map_err(|e| malformed(&format!("device secret invalid: {e}")))
 }
 
+#[cfg(test)]
 pub fn build_tv_state_envelope(actor: &MemberKeystore, device_label: &str, state: &TvState) -> Result<Envelope> {
     let mpk = actor.member_public_key()?;
     let signing = device_signing(actor, device_label)?;
     build_tv_state_envelope_with_keys(&mpk, &signing, state)
 }
 
+#[cfg(test)]
 pub fn build_tv_state_envelope_with_keys(actor_member_pubkey: &[u8; PUBKEY_SIZE], device_signing: &SigningKey, state: &TvState) -> Result<Envelope> {
     let device_pk = device_signing.verifying_key().to_bytes();
     let mut record = state.clone();
@@ -233,12 +244,14 @@ pub fn build_tv_state_envelope_with_keys(actor_member_pubkey: &[u8; PUBKEY_SIZE]
     build_envelope(CONTENT_TV_STATE, record.updated_at, device_pk, device_signing, record.encode_to_vec())
 }
 
+#[cfg(test)]
 pub fn build_couch_seat_envelope(actor: &MemberKeystore, device_label: &str, seat: &CouchSeat) -> Result<Envelope> {
     let mpk = actor.member_public_key()?;
     let signing = device_signing(actor, device_label)?;
     build_couch_seat_envelope_with_keys(&mpk, &signing, seat)
 }
 
+#[cfg(test)]
 pub fn build_couch_seat_envelope_with_keys(actor_member_pubkey: &[u8; PUBKEY_SIZE], device_signing: &SigningKey, seat: &CouchSeat) -> Result<Envelope> {
     let device_pk = device_signing.verifying_key().to_bytes();
     let mut record = seat.clone();
@@ -249,12 +262,14 @@ pub fn build_couch_seat_envelope_with_keys(actor_member_pubkey: &[u8; PUBKEY_SIZ
     build_envelope(CONTENT_COUCH_SEAT, record.updated_at, device_pk, device_signing, record.encode_to_vec())
 }
 
+#[cfg(test)]
 pub fn build_couch_chat_envelope(actor: &MemberKeystore, device_label: &str, chat: &CouchChat) -> Result<Envelope> {
     let mpk = actor.member_public_key()?;
     let signing = device_signing(actor, device_label)?;
     build_couch_chat_envelope_with_keys(&mpk, &signing, chat)
 }
 
+#[cfg(test)]
 pub fn build_couch_chat_envelope_with_keys(actor_member_pubkey: &[u8; PUBKEY_SIZE], device_signing: &SigningKey, chat: &CouchChat) -> Result<Envelope> {
     let device_pk = device_signing.verifying_key().to_bytes();
     let mut record = chat.clone();

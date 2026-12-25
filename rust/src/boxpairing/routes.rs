@@ -1,4 +1,4 @@
-//! `/sync/pair/*`.
+//! `/sync/pair/request` and `/sync/pair/status`.
 
 use serde_json::json;
 
@@ -7,8 +7,6 @@ use crate::store::PUBKEY_SIZE;
 use crate::sync::{hex_decode, hex_decode_32};
 use crate::api::{ApiState, json_body, json_hex_32, tls_pin_field};
 use crate::enroll::routes::enroll_key_prefix;
-use crate::api::auth::{authenticate, authenticate_enrolled, enforce, hood_pair_bootstrap_open};
-use crate::api::datasets::hood_home_founder_authorized;
 use crate::boxpairing::tables::FamilyBox;
 use crate::neighborhood::boxes::BoxRecord;
 use crate::hex_encode;
@@ -104,21 +102,6 @@ pub(crate) fn introduced_box(
     Ok(Some(joining))
 }
 
-fn box_pair_request_json(row: &crate::boxpairing::tables::BoxPairRequest) -> serde_json::Value {
-    let mut out = json!({
-        "id": row.id,
-        "node_pubkey": hex_encode(&row.node_pubkey),
-        "address": row.address,
-        "gossip_port": row.gossip_port,
-        "api_port": row.api_port,
-        "requested_at": row.requested_at,
-    });
-    if let Some(pin) = &row.tls_cert_sha256 {
-        out["tls_cert_sha256"] = json!(pin);
-    }
-    out
-}
-
 fn valid_box_port(port: u64) -> bool {
     (1024..=65535).contains(&port)
 }
@@ -210,157 +193,6 @@ pub(crate) fn handle_sync_pair_request(state: &ApiState, request: &Request) -> R
                 })
                 .to_string(),
             )
-        }
-        Err(_) => Response::json_error(500, "Store error"),
-    }
-}
-
-/// `GET /sync/pair/pending` — enrolled members list pending box
-/// pair requests for the parent app.
-pub(crate) fn handle_sync_pair_pending(state: &ApiState, request: &Request) -> Response {
-    if let Err(r) = authenticate_enrolled(state, request, "pair pending") {
-        return r;
-    }
-    let pending = {
-        let store = crate::store::lock_store(&state.store);
-        store.box_pair_list_pending()
-    };
-    match pending {
-        Ok(rows) => {
-            let requests: Vec<serde_json::Value> = rows
-                .iter()
-                .map(box_pair_request_json)
-                .collect();
-            let count = requests.len();
-            Response::json(200, json!({ "requests": requests, "count": count }).to_string())
-        }
-        Err(_) => Response::json_error(500, "Store error"),
-    }
-}
-
-/// Who decides a pending pair request, to approve or to deny it.
-///
-/// Pairing bootstrap: while a neighborhood dataset's store is still
-/// empty (`hood_pair_bootstrap_open`), step 6 is exempt for this route
-/// and the enrolled/parent gates are replaced by the box-local home
-/// founder check — the same principal `founding_founder_authorized`
-/// resolves through the hood-homes carry on a fresh box. No hood
-/// membership is created or consulted there; pair trust is still
-/// written only below, into this dataset's own pair table. A caller
-/// who is not that local founder gets the gate's own answer (401
-/// `User not registered`). Once the store holds a clan, member row, or
-/// roster the bootstrap closes and the enrolled hood-founder path
-/// below is the only way in.
-fn authorize_pair_decision(
-    state: &ApiState,
-    request: &Request,
-    action: &str,
-) -> Result<[u8; PUBKEY_SIZE], Response> {
-    let bootstrap_open = state.is_neighborhood && {
-        let store = crate::store::lock_store(&state.store);
-        hood_pair_bootstrap_open(&store).map_err(|e| {
-            sync_pair_reject(action, &format!("store error reading hood state: {e}"));
-            Response::json_error(500, "Store error")
-        })?
-    };
-    if bootstrap_open {
-        let requester = authenticate(state, request)?;
-        return match hood_home_founder_authorized(state, &requester) {
-            Ok(true) => Ok(requester),
-            Ok(false) => {
-                sync_pair_reject(
-                    action,
-                    &format!(
-                        "{} is not a box-local home founder (hood pair bootstrap)",
-                        hex_encode(&requester)
-                    ),
-                );
-                Err(Response::json_error(401, "User not registered"))
-            }
-            Err(e) => {
-                sync_pair_reject(action, &format!("store error reading home founder standing: {e}"));
-                Err(Response::json_error(500, "Store error"))
-            }
-        };
-    }
-    let requester = authenticate_enrolled(state, request, &format!("pair {action}"))?;
-    let verdict = crate::store::lock_store(&state.store)
-        .may_decide_box_pairing(&requester)
-        .map_err(|e| {
-            sync_pair_reject(action, &format!("store error reading standing: {e}"));
-            Response::json_error(500, "Store error")
-        })?;
-    enforce(&format!("pair {action}"), &requester, verdict)?;
-    Ok(requester)
-}
-
-/// `POST /sync/pair/approve` — approve a pending request
-/// ([`authorize_pair_decision`]).
-pub(crate) fn handle_sync_pair_approve(state: &ApiState, request: &Request) -> Response {
-    let requester = match authorize_pair_decision(state, request, "approve") {
-        Ok(k) => k,
-        Err(r) => return r,
-    };
-    let Some(body) = json_body(request) else {
-        sync_pair_reject("approve", "body is not valid JSON");
-        return Response::json_error(400, "Invalid JSON body");
-    };
-    let Some(request_id) = body.get("request_id").and_then(|v| v.as_i64()) else {
-        sync_pair_reject("approve", "missing or invalid request_id");
-        return Response::json_error(400, "Missing or invalid request_id");
-    };
-    let now = crate::sync::now_unix();
-    let approved = {
-        let store = crate::store::lock_store(&state.store);
-        store.box_pair_approve(request_id, now)
-    };
-    match approved {
-        Ok(true) => {
-            sync_pair_info(&format!(
-                "approved id={request_id} by parent={}",
-                enroll_key_prefix(&requester)
-            ));
-            Response::json(200, json!({ "status": "approved" }).to_string())
-        }
-        Ok(false) => {
-            sync_pair_reject("approve", &format!("unknown or non-pending id={request_id}"));
-            Response::json_error(404, "Unknown or non-pending request")
-        }
-        Err(_) => Response::json_error(500, "Store error"),
-    }
-}
-
-/// `POST /sync/pair/deny` — deny a pending request, under the same
-/// rule as approving one.
-pub(crate) fn handle_sync_pair_deny(state: &ApiState, request: &Request) -> Response {
-    let requester = match authorize_pair_decision(state, request, "deny") {
-        Ok(k) => k,
-        Err(r) => return r,
-    };
-    let Some(body) = json_body(request) else {
-        sync_pair_reject("deny", "body is not valid JSON");
-        return Response::json_error(400, "Invalid JSON body");
-    };
-    let Some(request_id) = body.get("request_id").and_then(|v| v.as_i64()) else {
-        sync_pair_reject("deny", "missing or invalid request_id");
-        return Response::json_error(400, "Missing or invalid request_id");
-    };
-    let now = crate::sync::now_unix();
-    let denied = {
-        let store = crate::store::lock_store(&state.store);
-        store.box_pair_deny(request_id, now)
-    };
-    match denied {
-        Ok(true) => {
-            sync_pair_info(&format!(
-                "denied id={request_id} by parent={}",
-                enroll_key_prefix(&requester)
-            ));
-            Response::json(200, json!({ "status": "denied" }).to_string())
-        }
-        Ok(false) => {
-            sync_pair_reject("deny", &format!("unknown or non-pending id={request_id}"));
-            Response::json_error(404, "Unknown or non-pending request")
         }
         Err(_) => Response::json_error(500, "Store error"),
     }

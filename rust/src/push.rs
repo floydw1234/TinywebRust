@@ -106,7 +106,6 @@ pub enum Category {
     GroupMention,
     Announcement,
     FrontdoorJoinRequest,
-    FrontdoorUpdate,
     NeighborhoodInvite,
     NeighborhoodKnock,
     WatchInvite,
@@ -117,30 +116,7 @@ pub enum Category {
     CalendarAdded,
     PhotoWall,
     Bulletin,
-    Membership,
 }
-
-/// Every category, in control-table order.
-pub const CATEGORIES: &[Category] = &[
-    Category::Call,
-    Category::DirectMessage,
-    Category::GroupMessage,
-    Category::GroupMention,
-    Category::Announcement,
-    Category::FrontdoorJoinRequest,
-    Category::FrontdoorUpdate,
-    Category::NeighborhoodInvite,
-    Category::NeighborhoodKnock,
-    Category::WatchInvite,
-    Category::GameInvite,
-    Category::YourTurn,
-    Category::GameEnded,
-    Category::CalendarReminder,
-    Category::CalendarAdded,
-    Category::PhotoWall,
-    Category::Bulletin,
-    Category::Membership,
-];
 
 impl Category {
     pub fn as_str(self) -> &'static str {
@@ -151,7 +127,6 @@ impl Category {
             Category::GroupMention => "group_mention",
             Category::Announcement => "announcement",
             Category::FrontdoorJoinRequest => "frontdoor_join_request",
-            Category::FrontdoorUpdate => "frontdoor_update",
             Category::NeighborhoodInvite => "neighborhood_invite",
             Category::NeighborhoodKnock => "neighborhood_knock",
             Category::WatchInvite => "watch_invite",
@@ -162,12 +137,30 @@ impl Category {
             Category::CalendarAdded => "calendar_added",
             Category::PhotoWall => "photo_wall",
             Category::Bulletin => "bulletin",
-            Category::Membership => "membership",
         }
     }
 
+    /// The category stored under `text`, the inverse of [`Category::as_str`].
     pub fn from_str(text: &str) -> Option<Category> {
-        CATEGORIES.iter().copied().find(|c| c.as_str() == text)
+        Some(match text {
+            "call" => Category::Call,
+            "direct_message" => Category::DirectMessage,
+            "group_message" => Category::GroupMessage,
+            "group_mention" => Category::GroupMention,
+            "announcement" => Category::Announcement,
+            "frontdoor_join_request" => Category::FrontdoorJoinRequest,
+            "neighborhood_invite" => Category::NeighborhoodInvite,
+            "neighborhood_knock" => Category::NeighborhoodKnock,
+            "watch_invite" => Category::WatchInvite,
+            "game_invite" => Category::GameInvite,
+            "your_turn" => Category::YourTurn,
+            "game_ended" => Category::GameEnded,
+            "calendar_reminder" => Category::CalendarReminder,
+            "calendar_added" => Category::CalendarAdded,
+            "photo_wall" => Category::PhotoWall,
+            "bulletin" => Category::Bulletin,
+            _ => return None,
+        })
     }
 
     /// What a phone shows for it. `who` did it, as this family calls them.
@@ -179,7 +172,6 @@ impl Category {
             Category::GroupMention => format!("{who} mentioned you"),
             Category::Announcement => format!("New announcement from {who}"),
             Category::FrontdoorJoinRequest => "Someone wants to join the family".to_string(),
-            Category::FrontdoorUpdate => "There is news at the front door".to_string(),
             Category::NeighborhoodInvite => "Your family is invited to a neighborhood".to_string(),
             Category::NeighborhoodKnock => "Someone is at your door".to_string(),
             Category::WatchInvite => format!("{who} is starting something to watch together"),
@@ -190,7 +182,6 @@ impl Category {
             Category::CalendarAdded => format!("{who} added something to the calendar"),
             Category::PhotoWall => format!("{who} added a photo to the wall"),
             Category::Bulletin => format!("{who} posted on the bulletin board"),
-            Category::Membership => "Someone joined or left".to_string(),
         };
         let mut letters = text.chars();
         letters.next().map(|first| first.to_uppercase().chain(letters).collect()).unwrap_or_default()
@@ -278,7 +269,6 @@ pub fn default_decision(
         (Category::Announcement, false) => Instant,
         (Category::Announcement, true) => Digest,
         (Category::FrontdoorJoinRequest, _) => Instant,
-        (Category::FrontdoorUpdate, _) => Digest,
         // Founder-aimed neighborhood invites buzz like a knock (Dec 21 #2).
         (Category::NeighborhoodInvite, _) => Instant,
         (Category::NeighborhoodKnock, _) => Instant,
@@ -291,7 +281,6 @@ pub fn default_decision(
         (Category::CalendarAdded, _) => Off,
         (Category::PhotoWall, _) => Off,
         (Category::Bulletin, _) => Digest,
-        (Category::Membership, _) => Digest,
     };
     if is_kid_role(role) && adult == Instant && category != Category::Call {
         Digest
@@ -896,20 +885,6 @@ pub struct WakeConfig {
 }
 
 impl WakeConfig {
-    /// `TINYWEB_WAKE_URL` (default [`DEFAULT_WAKE_URL`]) and
-    /// `TINYWEB_WAKE_SECRET` (no default; unset/empty disables
-    /// wake-ups).
-    pub fn from_env() -> Self {
-        let url = std::env::var("TINYWEB_WAKE_URL")
-            .ok()
-            .filter(|v| !v.is_empty())
-            .unwrap_or_else(|| DEFAULT_WAKE_URL.to_string());
-        let secret = std::env::var("TINYWEB_WAKE_SECRET")
-            .ok()
-            .filter(|v| !v.is_empty());
-        WakeConfig { url, secret }
-    }
-
     /// Build the wake service, or `None` when no secret is
     /// configured (wake-ups disabled; registration still works).
     pub fn service(&self) -> Option<Arc<WakeService>> {

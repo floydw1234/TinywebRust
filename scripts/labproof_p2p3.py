@@ -239,28 +239,9 @@ def phase_setup():
     report("P2 setup: hood replica seeded on A (same NF)", s in (200, 409), f"POST A /d/hood/setup/founder -> {s} {v}")
     s, v = setup_founder(A_BASE, "/d/housea", HF, "Household A Founder")
     report("P3/P2 setup: household A founded on A", s in (200, 409), f"POST A /d/housea/setup/founder -> {s} {v}")
-    # Pair A->B and B->A for hood dataset.
-    _, ha = jhttp("GET", A_BASE, "/health"); _, hb = jhttp("GET", B_BASE, "/health")
-    s, v = node_req(A_NODE_KEY, "POST", B_BASE, "/d/hood/sync/pair/request",
-                    {"node_pubkey": bytes(SigningKey(open(A_NODE_KEY,'rb').read()[:32]).verify_key).hex(),
-                     "address": "10.99.1.2", "api_port": 8001, "gossip_port": 9001,
-                     "tls_cert_sha256": ha.get("tls_cert_sha256")})
-    report("P2 pair: A->B pair request", s == 200, f"{s} {v}")
-    req_id_ab = v.get("request_id")
-    if req_id_ab:
-        s, v = req(NF, "GET", B_BASE, "/d/hood/sync/pair/pending")
-        ids = [r.get("id") for r in v.get("requests", [])]
-        s2, v2 = req(NF, "POST", B_BASE, "/d/hood/sync/pair/approve", {"request_id": req_id_ab})
-        report("P2 pair: B approves A", s2 == 200, f"pending={ids} approve->{s2} {v2}")
-    s, v = node_req(B_NODE_KEY, "POST", A_BASE, "/d/hood/sync/pair/request",
-                    {"node_pubkey": bytes(SigningKey(open(B_NODE_KEY,'rb').read()[:32]).verify_key).hex(),
-                     "address": "10.99.2.2", "api_port": 8002, "gossip_port": 9002,
-                     "tls_cert_sha256": hb.get("tls_cert_sha256")})
-    report("P2 pair: B->A pair request", s == 200, f"{s} {v}")
-    req_id_ba = v.get("request_id")
-    if req_id_ba:
-        s2, v2 = req(NF, "POST", A_BASE, "/d/hood/sync/pair/approve", {"request_id": req_id_ba})
-        report("P2 pair: A approves B", s2 == 200, f"approve->{s2} {v2}")
+    # Manual box pairing (/sync/pair/approve) is gone: boxes pair when a
+    # family accepts an invite (see labproof_founding.py). This phase
+    # still seeds the retired two-replica model and no longer syncs.
     # Join: admit + accept on B.
     name, ts = "Household A", now()
     admit_sig = neighborhood_sig(b"TWNBHADMIT\0", NF, NF.member_pk, HF.member_pk, ts)
@@ -338,23 +319,8 @@ def phase_light():
     s, ds = jhttp("GET", A_BASE, "/datasets")
     hood = next((d for d in ds if d.get("id") == "hood"), {}) if isinstance(ds, list) else {}
     report("P2-4 A hood posture LIGHT after restart", hood.get("posture") == "light", f"GET A /datasets -> {s} {ds}")
-    _, ha = jhttp("GET", A_BASE, "/health"); _, hb = jhttp("GET", B_BASE, "/health")
+    _, ha = jhttp("GET", A_BASE, "/health")
     reader = bytes.fromhex(ha["reader_pubkey"])
-    # Founder marks both boxes key-holders for hood (B first, so the
-    # founder-attributed caps roster-syncs to A; A's own reader survives).
-    s, v = req(NF, "PUT", B_BASE, "/d/hood/family/box-capabilities",
-               {ha["node_pubkey"]: {"key_holder": True}, hb["node_pubkey"]: {"key_holder": True}})
-    report("P2-4 setup: NF marks boxes key-holders for hood on B", s == 200, f"{s} {v}")
-    caps_ok, caps_last = False, None
-    deadline = time.time() + 240
-    while time.time() < deadline:
-        s, caps = req(NF, "GET", A_BASE, "/d/hood/family/box-capabilities")
-        caps_last = (s, caps)
-        entry = caps.get(ha["node_pubkey"], {}) if isinstance(caps, dict) else {}
-        if entry.get("key_holder") and entry.get("reader_pubkey") == ha["reader_pubkey"]:
-            caps_ok = True; break
-        time.sleep(5)
-    report("P2-4 A hood knows its reader as key-holder (caps synced)", caps_ok, f"last={caps_last}")
     env = box_share_envelope(NF, reader)
     s, v = req(NF, "POST", A_BASE, "/d/hood/content/submit", raw=env)
     report("P2-4 LIGHT member box refuses neighborhood box share (403)", s == 403 and "light" in str(v).lower(), f"POST A /d/hood/content/submit box-share -> {s} {v}")

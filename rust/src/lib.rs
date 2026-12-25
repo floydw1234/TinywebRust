@@ -6,7 +6,6 @@ pub mod calls;
 pub mod chores;
 pub mod content;
 pub mod devices;
-pub mod discovery;
 pub mod encryption;
 pub mod enroll;
 pub mod events;
@@ -55,31 +54,21 @@ pub mod watch;
 // Startup wiring mirroring the C node's `src/main.c`: argument
 // parsing, config (defaults + `TINYWEB_*` environment
 // overrides), state paths, store/keystore initialisation,
-// envelope dispatcher init (inside the gossip ingest pipeline),
-// discovery, gossip service start with the `main.c` ingest
-// handlers, node announcement, HTTP API start, and
-// signal-driven clean shutdown.
+// the ingest pipeline (with its envelope dispatcher), box-to-box
+// sync, HTTP API start, and signal-driven clean shutdown.
 //
-// Simplification versus C, as sanctioned for this port: the
-// database-backed node-config layer (`nodes_get_by_id` /
-// `nodes_insert_or_update` in `main.c`, populated during C
-// initialisation) is not replayed — configuration here is
-// defaults, then environment, then command-line flags, which
-// are also the layers an operator can actually observe. The
-// `nodes` table itself is still created by the store schema.
+// Configuration is defaults, then environment, then command-line
+// flags.
 
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use ed25519_dalek::{Signer, SigningKey};
+use ed25519_dalek::SigningKey;
 use prost::Message as _;
 
 use crate::api::DatasetPosture;
-use crate::discovery::{discover_peers, DiscoveryConfig};
-use crate::gossip::GossipService;
-use crate::proto::{Envelope, EnvelopeHeader, NodeRegistration};
 use sha2::{Digest, Sha256};
 use crate::stun::StunServer;
 use crate::store::Store;
@@ -90,7 +79,7 @@ use crate::validation::GossipValidationConfig;
 // ---------------------------------------------------------------------------
 
 /// Node configuration: the subset of C `NodeConfig` this binary
-/// consumes (validation limits, ports, identity, discovery).
+/// consumes (validation limits, ports, identity).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct NodeConfig {
     pub node_id: String,
@@ -98,9 +87,6 @@ pub struct NodeConfig {
     pub hostname: String,
     pub gossip_port: u16,
     pub api_port: u16,
-    pub discovery_mode: String,
-    pub hostname_prefix: String,
-    pub dns_domain: String,
     pub max_clock_skew_seconds: u64,
     pub message_ttl_seconds: u64,
     pub max_payload_bytes: usize,
@@ -168,9 +154,6 @@ impl Default for NodeConfig {
             hostname: String::new(),
             gossip_port: 9000,
             api_port: 8000,
-            discovery_mode: "static".to_string(),
-            hostname_prefix: String::new(),
-            dns_domain: String::new(),
             max_clock_skew_seconds: 300,
             message_ttl_seconds: 60 * 60 * 24 * 30,
             max_payload_bytes: 1024 * 1024,
@@ -400,21 +383,6 @@ pub fn apply_env_overrides(config: &mut NodeConfig) {
             }
         }
     }
-    if let Ok(v) = std::env::var("TINYWEB_DISCOVERY_MODE") {
-        if !v.is_empty() {
-            config.discovery_mode = v;
-        }
-    }
-    if let Ok(v) = std::env::var("TINYWEB_HOSTNAME_PREFIX") {
-        if !v.is_empty() {
-            config.hostname_prefix = v;
-        }
-    }
-    if let Ok(v) = std::env::var("TINYWEB_DNS_DOMAIN") {
-        if !v.is_empty() {
-            config.dns_domain = v;
-        }
-    }
     if let Ok(v) = std::env::var("TINYWEB_MAX_CLOCK_SKEW") {
         if let Ok(n) = v.parse::<u64>() {
             if n != 0 {
@@ -602,12 +570,6 @@ pub fn database_path() -> PathBuf {
 /// `state/keys/node_private.key`
 pub fn private_key_path() -> PathBuf {
     PathBuf::from("state/keys/node_private.key")
-}
-
-/// `state/keys/reader_private.key` — the reader (encryption)
-/// keypair file, a SEPARATE keypair from the node signing key.
-pub fn reader_key_path() -> PathBuf {
-    PathBuf::from("state/keys").join(keystore::READER_KEY_FILENAME)
 }
 
 /// `state/blobs/` — blob ciphertext files, named by blob id
@@ -1077,72 +1039,6 @@ fn bootstrap_founder(args: &[String]) -> i32 {
 }
 
 // ---------------------------------------------------------------------------
-// Node announcement (`send_node_announcement` in main.c)
-// ---------------------------------------------------------------------------
-
-/// Build, encrypt (for self, as in C), sign and broadcast the
-/// `NodeRegistration` announcement. Only called when a node key
-/// is loaded; failures are non-fatal in C and here.
-fn send_node_announcement(
-    service: &GossipService,
-    config: &NodeConfig,
-) -> Result<(), String> {
-    let node_pubkey = keystore::keystore_get_public_key()
-        .map_err(|e| format!("failed to get node public key: {e}"))?;
-    let node_address = if !config.hostname.is_empty() {
-        config.hostname.clone()
-    } else if !config.node_id.is_empty() {
-        config.node_id.clone()
-    } else {
-        "unknown".to_string()
-    };
-    let registration = NodeRegistration {
-        node_pubkey: node_pubkey.to_vec(),
-        node_address: node_address.clone(),
-        node_port: config.gossip_port as u32,
-        api_port: config.api_port as u32,
-        node_version: "1.0".to_string(),
-        stake_proof: Vec::new(),
-    };
-    let content = registration.encode_to_vec();
-    let mut envelope = Envelope {
-        header: Some(EnvelopeHeader {
-            version: 1,
-            content_type: gossip::CONTENT_NODE_REGISTRATION,
-            schema_version: 1,
-            timestamp: now_epoch(),
-            sender_pubkey: node_pubkey.to_vec(),
-            recipients_pubkey: vec![node_pubkey.to_vec()],
-            group_id: Vec::new(),
-        }),
-        payload_nonce: Vec::new(),
-        ephemeral_pubkey: Vec::new(),
-        payload_ciphertext: Vec::new(),
-        keywraps: Vec::new(),
-        signature: Vec::new(),
-    };
-    encryption::encrypt_envelope_payload_global(&content, &[node_pubkey], &mut envelope)
-        .map_err(|e| format!("failed to encrypt node announcement: {e}"))?;
-    let digest = validation::compute_envelope_signing_digest(&envelope)
-        .ok_or_else(|| "failed to compute announcement digest".to_string())?;
-    let secret = keystore::keystore_get_private_key()
-        .map_err(|e| format!("failed to get node private key: {e}"))?;
-    // libsodium secret keys are seed||pubkey; the seed signs.
-    let mut seed = [0u8; 32];
-    seed.copy_from_slice(&secret[..32]);
-    let signing = SigningKey::from_bytes(&seed);
-    envelope.signature = signing.sign(&digest).to_bytes().to_vec();
-    service
-        .broadcast_envelope(&envelope)
-        .map_err(|e| format!("failed to broadcast node announcement: {e}"))?;
-    println!(
-        "Sent node announcement: {} (port {})",
-        node_address, config.gossip_port
-    );
-    Ok(())
-}
-
-// ---------------------------------------------------------------------------
 // Signals (C `handle_signal` on SIGINT/SIGTERM)
 // ---------------------------------------------------------------------------
 
@@ -1219,8 +1115,7 @@ fn log_dataset_line(name: &str, db_path: &std::path::Path, founder_id: Option<&s
 /// Because `config` has passed through
 /// [`ensure_structural_hood_dataset`] by this point, the `hood`
 /// dataset is always among the extras on a normally started box.
-/// The primary state is built here (it is the only dataset with a
-/// gossip service; its reader identity is the designated keys
+/// The primary state is built here (its reader identity is the designated keys
 /// directory keypair); every extra is built by the one
 /// [`api::DatasetRouter::build_dataset_state`] — the same builder
 /// runtime hood creation uses — which derives the extra's own
@@ -1233,7 +1128,6 @@ fn build_dataset_router(
     shared: &SharedApiServices,
     config: &NodeConfig,
     primary_store: Arc<Mutex<Store>>,
-    gossip: Option<Arc<Mutex<GossipService>>>,
     validation_config: GossipValidationConfig,
     primary_posture: DatasetPosture,
     primary_scanner: Option<Arc<scanner::BoxScanner>>,
@@ -1249,7 +1143,7 @@ fn build_dataset_router(
     } else {
         Some(shared.tls_cert_sha256.clone())
     };
-    let api_state = api::ApiState::with_blob_dir(primary_store, gossip, validation_config, blob_dir())
+    let api_state = api::ApiState::with_blob_dir(primary_store, validation_config, blob_dir())
         .with_wake_service(shared.wake_service.clone())
         .with_turn_service(shared.turn_service.clone())
         .with_reader_pubkey(shared.primary_reader_pubkey)
@@ -1310,8 +1204,7 @@ fn build_dataset_router(
 
 /// Sync one dataset with its own peers until the box stops or the
 /// dataset is retired: every interval, and early when asked
-/// ([`api::ApiState::request_sync`]). Its ingest pipeline is its own,
-/// with no UDP gossip.
+/// ([`api::ApiState::request_sync`]). Its ingest pipeline is its own.
 fn start_dataset_sync_loop(
     name: String,
     state: api::ApiState,
@@ -1324,13 +1217,8 @@ fn start_dataset_sync_loop(
         println!("sync: dataset \"{name}\" sync loop skipped (validator off on this box)");
         return;
     }
-    let mut service = GossipService::new(0, None, None);
-    let pipeline = service.attach_ingest(state.store.clone(), validation_config, Some(decryptor));
+    let pipeline = gossip::IngestPipeline::new(state.store.clone(), validation_config, Some(decryptor));
     arm_dataset_pipeline(&pipeline, false);
-    // Set only when this box reads the dataset (FULL).
-    if let Some(scanner) = state.scanner.clone() {
-        pipeline.set_scanner(scanner);
-    }
     println!("sync: dataset \"{name}\" sync loop started (/d/{name})");
     std::thread::spawn(move || {
         let interval = std::env::var("TINYWEB_SYNC_INTERVAL_SECONDS")
@@ -1719,7 +1607,7 @@ pub fn run() -> i32 {
     } else {
         println!("Box auto-scan disabled (no node keypair loaded)");
     }
-    // The primary dataset's own scanner (gossip pipeline + its
+    // The primary dataset's own scanner (its
     // ApiState): primary reader keypair + box signing key over the
     // shared classifier, only when primary is Full. Extra datasets'
     // scanners are built by `DatasetRouter::build_dataset_state`
@@ -1767,30 +1655,17 @@ pub fn run() -> i32 {
         }
     }
 
-    // Gossip service with the `main.c` ingest handlers; attaching
-    // the ingest pipeline also initialises the envelope
-    // dispatcher with its default content handlers (C
-    // `envelope_dispatcher_init`).
+    // The primary dataset's ingest pipeline for records pulled from
+    // other boxes; building it also initialises the envelope
+    // dispatcher with its default content handlers.
     let decryptor: gossip::EnvelopeDecryptor = Arc::new(|envelope| {
         encryption::decrypt_envelope_payload_global(envelope).ok()
     });
-    let mut service = GossipService::new(config.gossip_port, None, None);
-    let _pipeline = service.attach_ingest(
+    let pipeline = gossip::IngestPipeline::new(
         store.clone(),
         validation_config,
         Some(decryptor.clone()),
     );
-    if let Some(scanner) = &box_scanner {
-        _pipeline.set_scanner(scanner.clone());
-    }
-    let service = Arc::new(Mutex::new(service));
-    {
-        let mut svc = service.lock().unwrap();
-        if let Err(e) = svc.start() {
-            eprintln!("error: failed to start gossip service: {e}");
-            return 1;
-        }
-    }
 
     // Push wake-ups: without a wake secret they are disabled
     // (registration endpoints still work); say so once, plainly.
@@ -1817,8 +1692,7 @@ pub fn run() -> i32 {
     // ApiState per dataset over the box-owned record. Built before
     // the sync loops below so each extra dataset's ingest pipeline
     // takes that dataset's own scanner from its built state
-    // (`build_dataset_state` derives it); extras get no gossip
-    // service (P1: API only).
+    // (`build_dataset_state` derives it).
     let shared_api = SharedApiServices {
         wake_service,
         turn_service,
@@ -1839,7 +1713,6 @@ pub fn run() -> i32 {
         &shared_api,
         &config,
         store.clone(),
-        Some(service.clone()),
         validation_config,
         posture,
         box_scanner.clone(),
@@ -1854,84 +1727,6 @@ pub fn run() -> i32 {
             return 1;
         }
     };
-
-    // Discovery (C `discover_peers` inside `start_gossip_service`,
-    // mode from config, default static). For static mode C first
-    // loads DB peers into `config->peers`, skipping self.
-    {
-        let mut peers: Vec<String> = Vec::new();
-        if config.discovery_mode.eq_ignore_ascii_case("static") {
-            let db_peers = {
-                let s = crate::store::lock_store(&store);
-                s.gossip_peers_fetch_all()
-            };
-            if let Ok(db_peers) = db_peers {
-                for peer in &db_peers {
-                    if peer.hostname.is_empty() || peer.gossip_port == 0 {
-                        continue;
-                    }
-                    if !config.hostname.is_empty() && peer.hostname == config.hostname {
-                        continue;
-                    }
-                    peers.push(format!("{}:{}", peer.hostname, peer.gossip_port));
-                }
-            }
-        }
-        let discovery_config = DiscoveryConfig {
-            discovery_mode: config.discovery_mode.clone(),
-            hostname: config.hostname.clone(),
-            hostname_prefix: config.hostname_prefix.clone(),
-            dns_domain: config.dns_domain.clone(),
-            peers,
-        };
-        let mut sink = {
-            let svc = service.lock().unwrap();
-            svc.peer_sink(Some(store.clone()))
-        };
-        match discover_peers(&mut sink, &discovery_config) {
-            Ok(found) => {
-                if !found.is_empty() {
-                    println!("Discovery found {} peer(s)", found.len());
-                }
-            }
-            Err(e) => {
-                // Non-fatal in C: fall back to database peers only.
-                println!("Discovery failed ({e}), falling back to database peers only");
-            }
-        }
-    }
-
-    // Bootstrap known peers from the database (C
-    // `bootstrap_known_peers`).
-    {
-        let db_peers = {
-            let s = crate::store::lock_store(&store);
-            s.gossip_peers_fetch_all()
-        };
-        if let Ok(db_peers) = db_peers {
-            let svc = service.lock().unwrap();
-            let mut added = 0usize;
-            for peer in &db_peers {
-                if peer.hostname.is_empty() || peer.gossip_port == 0 {
-                    continue;
-                }
-                if svc.add_peer(&peer.hostname, peer.gossip_port).is_ok() {
-                    added += 1;
-                }
-            }
-            if added > 0 {
-                println!("Loaded {added} bootstrap peers from database");
-            }
-        }
-    }
-
-    // Node announcement (only with a loaded key, as in C).
-    if key_loaded {
-        let svc = service.lock().unwrap();
-        if let Err(e) = send_node_announcement(&svc, &config) {
-            println!("Failed to send node announcement (non-fatal): {e}");
-        }
-    }
 
     // Expired-row cleanup loop (C `cleanup_loop`, every 60s).
     let cleanup_running = Arc::new(AtomicBool::new(true));
@@ -2008,7 +1803,7 @@ pub fn run() -> i32 {
     // contacted; with no trusted peers the loop is quiet.
     if key_loaded {
         let sync_store = store.clone();
-        let sync_pipeline = _pipeline.clone();
+        let sync_pipeline = pipeline.clone();
         let sync_running = cleanup_running.clone();
         let sync_hostname = config.hostname.clone();
         std::thread::spawn(move || {
@@ -2034,7 +1829,7 @@ pub fn run() -> i32 {
         });
         println!("sync: box-to-box sync loop started");
         // Per-dataset sync loops (P2): each additional dataset
-        // gets its own ingest pipeline (no UDP gossip) and sync
+        // gets its own ingest pipeline and sync
         // loop over its own store/blob dir under its `/d/<name>`
         // prefix. LIGHT datasets sync without a scanner.
         let ds_running = cleanup_running.clone();
@@ -2064,7 +1859,6 @@ pub fn run() -> i32 {
             eprintln!("error: failed to start HTTPS API on port {}: {e}", config.api_port);
             cleanup_running.store(false, Ordering::SeqCst);
             let _ = cleanup_thread.join();
-            service.lock().unwrap().stop();
             return 1;
         }
     };
@@ -2075,11 +1869,10 @@ pub fn run() -> i32 {
     let mut stun_server = start_stun_optional(stun::DEFAULT_STUN_PORT);
 
     println!("=================================================================");
-    println!("TinyWeb Gossip Node Online");
+    println!("TinyWeb Node Online");
     println!("=================================================================");
     println!("  Node ID:           {}", config.node_id);
     println!("  Node Name:         {}", config.node_name);
-    println!("  Gossip UDP Port:   {}", config.gossip_port);
     println!("  HTTPS API Port:    {}", config.api_port);
     println!("  TLS cert SHA-256:  {}", tls_identity.cert_sha256);
     match &stun_server {
@@ -2088,7 +1881,7 @@ pub fn run() -> i32 {
     }
     println!("  Storage Path:      {}", db_path.display());
     println!("-----------------------------------------------------------------");
-    println!("Waiting for gossip traffic... Press Ctrl+C to exit.");
+    println!("Press Ctrl+C to exit.");
 
     while RUNNING.load(Ordering::SeqCst) {
         std::thread::sleep(std::time::Duration::from_millis(200));
@@ -2101,7 +1894,6 @@ pub fn run() -> i32 {
     api_server.stop();
     cleanup_running.store(false, Ordering::SeqCst);
     let _ = cleanup_thread.join();
-    service.lock().unwrap().stop();
     keystore::keystore_cleanup();
     {
         let s = crate::store::lock_store(&store);
@@ -2129,7 +1921,6 @@ mod tests {
         assert_eq!(cfg.node_id, "node_01");
         assert_eq!(cfg.gossip_port, 9000);
         assert_eq!(cfg.api_port, 8000);
-        assert_eq!(cfg.discovery_mode, "static");
         assert!(!cfg.debug_mode);
     }
 
@@ -2437,7 +2228,6 @@ mod tests {
             &shared,
             config,
             fresh_store(),
-            None,
             GossipValidationConfig {
                 max_clock_skew_seconds: 300,
                 message_ttl_seconds: 30 * 24 * 60 * 60,
@@ -2847,15 +2637,13 @@ mod tests {
             max_payload_bytes: 1024 * 1024,
         };
         // OFF dataset: the pipeline the server runs is armed off.
-        let mut off_service = GossipService::new(0, None, None);
-        let off_pipeline = off_service.attach_ingest(fresh_store(), validation, None);
+        let off_pipeline = crate::gossip::IngestPipeline::new(fresh_store(), validation, None);
         arm_dataset_pipeline(&off_pipeline, !validator_enabled_for(&cfg, STRUCTURAL_HOOD_DATASET));
         assert!(off_pipeline.validator_off());
         // ON dataset: the same arming leaves the pipeline on.
         cfg.neighborhood_datasets.push("otherhood".to_string());
         cfg.datasets.push("otherhood".to_string());
-        let mut on_service = GossipService::new(0, None, None);
-        let on_pipeline = on_service.attach_ingest(fresh_store(), validation, None);
+        let on_pipeline = crate::gossip::IngestPipeline::new(fresh_store(), validation, None);
         arm_dataset_pipeline(&on_pipeline, !validator_enabled_for(&cfg, "otherhood"));
         assert!(!on_pipeline.validator_off());
     }

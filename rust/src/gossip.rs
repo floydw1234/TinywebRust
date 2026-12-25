@@ -1,87 +1,30 @@
-//! Gossip transport and envelope dispatch.
+//! Envelope ingest and dispatch.
 //!
-//! Rust counterpart of the C gossip package
-//! (`src/packages/comm/gossip/gossip.c` / `gossip.h`,
-//! `src/packages/comm/envelope_dispatcher.c` / `.h`) plus the
-//! ingest pipeline wired in `src/main.c`
-//! (`gossip_receive_envelope_handler` /
-//! `gossip_receive_message_handler` and their helpers
-//! `discover_peer_from_source` / `handle_node_announcement`).
-//!
-//! * [`GossipService`] is the `GossipService` UDP transport: it
-//!   binds a UDP socket, runs the receive loop on a thread, keeps
-//!   the 32-entry peer list with the C health fields, and
-//!   broadcasts / rebroadcasts prost-encoded `Envelope` /
-//!   `Message` protobufs. The prost encoding of these schemas is
-//!   byte-identical to the C protobuf-c packing, so the wire bytes
-//!   match what a C node sends.
-//! * [`IngestPipeline`] is the `main.c` receive pipeline, exposed
-//!   as handlers a later `main.rs` can install exactly like
-//!   `main.c` installs its C callbacks: validate, trust check
-//!   against the `node_trust` store, dedup via the store seen
-//!   set, store, discover-peer-from-source, node-registration
-//!   handling, content dispatch, rebroadcast to other peers.
+//! * [`IngestPipeline`] verifies and stores records that arrive
+//!   from another box (box-to-box sync pulls, the cloud relay):
+//!   validate, sender authorization, record check, dedup via the
+//!   store seen set, store, fold into read tables, then the
+//!   content dispatcher.
 //! * [`EnvelopeDispatcher`] is the content-type handler registry
-//!   from `envelope_dispatcher.c`, with its two default handlers.
+//!   (ported from the C `envelope_dispatcher.c`).
 //!
-//! Porting notes / deliberate deviations:
-//!
-//! * DESIGN.md 4.2: `gossip_envelopes` is the ONLY content store.
-//!   The legacy `gossip_messages` table is retired and is never
-//!   written here, even where older C code wrote to it. (Current
-//!   C ingest already stores envelopes in `gossip_envelopes` and
-//!   messages via `message_store_save` into `user_messages`; both
-//!   are kept, `gossip_messages` is not touched.)
-//! * `client_request_converter.c` is not ported (DESIGN.md 2.1
-//!   retires the `ClientRequest` wire format); nothing here
-//!   references it. The envelope path is kept faithful to C.
-//! * The encryption and keystore Rust modules are not yet
-//!   ported, so payload decryption (`decrypt_envelope_payload`)
-//!   is an injectable hook ([`EnvelopeDecryptor`]). With no hook
-//!   installed, decryption always "fails", which the C code
-//!   treats as "we may not be a recipient": dispatch still runs
-//!   its handlers with no plaintext, the location handler still
-//!   stores the encrypted envelope, the emergency handler returns
-//!   success, and node announcements are skipped (all non-fatal
-//!   in C as well).
-//! * C handlers take a `void* context`; Rust handlers are
-//!   closures that capture their context instead.
-//! * C `discover_peer_from_source` reverse-resolves the source
-//!   IP with `gethostbyaddr`; std has no reverse-DNS, so the
-//!   fallback C path (use the IP literal as the hostname) is
-//!   what runs. The peer is still added at the fixed gossip
-//!   port 9000 exactly as in C.
+//! DESIGN.md 4.2: `gossip_envelopes` is the ONLY content store.
+//! Payload decryption is an injectable hook ([`EnvelopeDecryptor`]);
+//! with none installed, handlers run with no plaintext.
 
 use std::collections::HashMap;
 use std::fmt;
-use std::net::{SocketAddr, ToSocketAddrs, UdpSocket};
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
-use std::thread::JoinHandle;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use prost::Message as _;
 
-use crate::discovery::{DiscoveryError, Peer, PeerSink};
-use crate::proto::{
-    EmergencyAlert, Envelope, Message, NodeRegistration,
-};
-use crate::store::{self, Store, GOSSIP_SEEN_DIGEST_SIZE};
+use crate::proto::{EmergencyAlert, Envelope};
+use crate::store::{self, Store};
 use crate::validation::{
     self, GossipValidationConfig, GossipValidationError, MessageValidationError,
 };
 
-/// Maximum peers in the peer list (`GOSSIP_MAX_PEERS`).
-pub const GOSSIP_MAX_PEERS: usize = 32;
-/// Maximum serialized datagram size (`GOSSIP_MAX_MESSAGE_SIZE`).
-pub const GOSSIP_MAX_MESSAGE_SIZE: usize = 8192;
-/// Default gossip UDP port (`GOSSIP_PORT` in the C sources).
-pub const GOSSIP_PORT: u16 = 9000;
-
-/// `CONTENT_LOCATION_UPDATE` (`content.proto`).
-pub const CONTENT_LOCATION_UPDATE: u32 = 33;
-/// `CONTENT_GROUP_KEY_SHARE` (`envelope.proto`, Phase B4).
-pub const CONTENT_GROUP_KEY_SHARE: u32 = 25;
 /// `CONTENT_EMERGENCY_ALERT` (`content.proto`).
 pub const CONTENT_EMERGENCY_ALERT: u32 = 34;
 /// `CONTENT_NODE_REGISTRATION` (`content.proto`).
@@ -90,21 +33,11 @@ pub const CONTENT_NODE_REGISTRATION: u32 = 40;
 /// Maximum registered content handlers (`MAX_HANDLERS`).
 pub const MAX_HANDLERS: usize = 256;
 
-/// Errors returned by the gossip service, ingest pipeline and
-/// dispatcher. C collapses these to `-1` returns / log lines.
+/// Errors returned by the ingest pipeline and dispatcher.
 #[derive(Debug)]
 pub enum Error {
-    /// Underlying UDP socket failure.
-    Io(std::io::Error),
-    /// Caller supplied an invalid argument (C `-1` before any I/O).
+    /// Caller supplied an invalid argument.
     InvalidArgument(String),
-    /// Serialized protobuf is empty or over
-    /// [`GOSSIP_MAX_MESSAGE_SIZE`] (C rejects both in the send path).
-    TooLarge(usize),
-    /// Service socket is not running (C: `socket_fd < 0`).
-    NotRunning,
-    /// Peer table already holds [`GOSSIP_MAX_PEERS`] peers.
-    PeerTableFull,
     /// Envelope/message validation failed (ingest rejection).
     Validation(String),
     /// Sender public key is not in the `node_trust` whitelist.
@@ -120,11 +53,7 @@ pub enum Error {
 impl fmt::Display for Error {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Error::Io(e) => write!(f, "gossip io error: {e}"),
             Error::InvalidArgument(m) => write!(f, "invalid argument: {m}"),
-            Error::TooLarge(n) => write!(f, "serialized size {n} exceeds limit"),
-            Error::NotRunning => write!(f, "gossip service is not running"),
-            Error::PeerTableFull => write!(f, "peer table full ({GOSSIP_MAX_PEERS} peers)"),
             Error::Validation(m) => write!(f, "validation failed: {m}"),
             Error::Unauthorized => {
                 write!(f, "sender is not a known household member or trusted paired node")
@@ -139,16 +68,9 @@ impl fmt::Display for Error {
 impl std::error::Error for Error {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
-            Error::Io(e) => Some(e),
             Error::Store(e) => Some(e),
             _ => None,
         }
-    }
-}
-
-impl From<std::io::Error> for Error {
-    fn from(e: std::io::Error) -> Self {
-        Error::Io(e)
     }
 }
 
@@ -185,14 +107,6 @@ fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
 
-/// Source label for ingest log lines (`local` when the
-/// datagram did not come from the network).
-fn source_label(source: Option<SocketAddr>) -> String {
-    source
-        .map(|s| s.to_string())
-        .unwrap_or_else(|| "local".to_string())
-}
-
 /// Best-effort record id for ingest dispatch log lines.
 fn gossip_ingest_record_id_hint(envelope: &Envelope) -> String {
     let Some(header) = envelope.header.as_ref() else {
@@ -219,58 +133,11 @@ fn legacy_dispatch_error_to_log(dispatch_result: Result<()>, was_folded: bool) -
     }
 }
 
-/// One peer-list entry (C `GossipPeer`). Times are epoch seconds
-/// (C `time_t`).
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct GossipPeer {
-    /// Hostname or address (`address[256]` in C).
-    pub address: String,
-    /// Gossip UDP port.
-    pub port: u16,
-    /// Last successful send (0 = never).
-    pub last_success: i64,
-    /// Last failed send (0 = never).
-    pub last_failure: i64,
-    /// Consecutive failed sends; 3 marks the peer unhealthy.
-    pub consecutive_failures: i32,
-    /// Health flag (circuit breaker in the C send path).
-    pub is_healthy: bool,
-    /// Last time an unhealthy peer was retried.
-    pub last_health_check: i64,
-}
-
-impl GossipPeer {
-    fn new(address: &str, port: u16) -> Self {
-        GossipPeer {
-            address: address.to_string(),
-            port,
-            last_success: 0,
-            last_failure: 0,
-            consecutive_failures: 0,
-            is_healthy: true,
-            last_health_check: 0,
-        }
-    }
-}
-
-/// Envelope handler signature (C `GossipEnvelopeHandler` without
-/// the service/context pointers: the closure captures context,
-/// and rebroadcast/store access goes through the captured
-/// [`IngestPipeline`] or handle). `source` is the datagram's
-/// sender (`const struct sockaddr_in*` in C).
-pub type EnvelopeHandler =
-    Arc<dyn Fn(&Envelope, SocketAddr) -> Result<()> + Send + Sync>;
-
-/// Message handler signature (C `GossipMessageHandler`).
-pub type MessageHandler =
-    Arc<dyn Fn(&Message, SocketAddr) -> Result<()> + Send + Sync>;
-
 /// Payload decryption hook standing in for C
 /// `decrypt_envelope_payload` until the encryption module is
 /// ported: `Some(plaintext)` on success, `None` when this node
 /// cannot decrypt (not a recipient / no key), exactly the C
-/// success/failure split the dispatcher and node-announcement
-/// handling branch on.
+/// success/failure split the dispatcher branches on.
 pub type EnvelopeDecryptor =
     Arc<dyn Fn(&Envelope) -> Option<Vec<u8>> + Send + Sync>;
 
@@ -351,46 +218,23 @@ pub fn envelope_content_type_name(content_type: u32) -> &'static str {
 /// `envelope_dispatcher_init` does.
 pub struct EnvelopeDispatcher {
     handlers: RwLock<HashMap<u32, EnvelopeContentHandler>>,
-    store: Option<Arc<Mutex<Store>>>,
     decryptor: Option<EnvelopeDecryptor>,
 }
 
 impl EnvelopeDispatcher {
-    /// Dispatcher with the C default handlers registered
-    /// (`envelope_dispatcher_init`): location updates and
-    /// emergency alerts. `store` backs the location handler;
+    /// Dispatcher with the C default handler registered
+    /// (`envelope_dispatcher_init`): emergency alerts.
     /// `decryptor` is the `decrypt_envelope_payload` hook.
-    pub fn new(
-        store: Option<Arc<Mutex<Store>>>,
-        decryptor: Option<EnvelopeDecryptor>,
-    ) -> Self {
+    pub fn new(decryptor: Option<EnvelopeDecryptor>) -> Self {
         let dispatcher = EnvelopeDispatcher {
             handlers: RwLock::new(HashMap::new()),
-            store,
             decryptor,
         };
         dispatcher.register_default_handlers();
         dispatcher
     }
 
-    /// Dispatcher with no handlers at all (the state after C
-    /// `envelope_dispatcher_cleanup`).
-    pub fn empty() -> Self {
-        EnvelopeDispatcher {
-            handlers: RwLock::new(HashMap::new()),
-            store: None,
-            decryptor: None,
-        }
-    }
-
     fn register_default_handlers(&self) {
-        let store = self.store.clone();
-        let _ = self.register_handler(
-            CONTENT_LOCATION_UPDATE,
-            Arc::new(move |envelope, _payload| {
-                handle_location_update(envelope, store.as_ref())
-            }),
-        );
         let _ = self.register_handler(
             CONTENT_EMERGENCY_ALERT,
             Arc::new(|envelope, payload| handle_emergency_alert(envelope, payload)),
@@ -413,17 +257,6 @@ impl EnvelopeDispatcher {
         }
         handlers.insert(content_type, handler);
         Ok(())
-    }
-
-    /// Remove the handler for `content_type`, if any
-    /// (C `envelope_unregister_handler`).
-    pub fn unregister_handler(&self, content_type: u32) {
-        self.handlers.write().unwrap().remove(&content_type);
-    }
-
-    /// Number of registered content types.
-    pub fn handler_count(&self) -> usize {
-        self.handlers.read().unwrap().len()
     }
 
     /// Route an envelope to its content handler (C
@@ -450,39 +283,6 @@ impl EnvelopeDispatcher {
     }
 }
 
-/// Default `CONTENT_LOCATION_UPDATE` handler (C
-/// `handle_location_update`): deduplicate by envelope digest,
-/// then store the ENCRYPTED envelope via the location store
-/// regardless of whether this node could decrypt it. The 7-day
-/// TTL matches the C handler. Without a store this is the one
-/// place the handler cannot run faithfully (C would fail the
-/// SQL call and return -1), so it returns an error.
-fn handle_location_update(
-    envelope: &Envelope,
-    store: Option<&Arc<Mutex<Store>>>,
-) -> Result<()> {
-    let header = envelope
-        .header
-        .as_ref()
-        .ok_or_else(|| Error::InvalidArgument("invalid envelope".into()))?;
-    let Some(store) = store else {
-        return Err(Error::Handler(
-            "location handler has no store configured".into(),
-        ));
-    };
-    let digest: [u8; GOSSIP_SEEN_DIGEST_SIZE] =
-        store::location_store_compute_digest_envelope(envelope);
-    let mut store = crate::store::lock_store(&store);
-    if store.location_store_has_seen(&digest)? {
-        return Ok(()); // Duplicate: not an error, as in C.
-    }
-    const LOCATION_TTL: u64 = 7 * 24 * 60 * 60;
-    let expires_at = header.timestamp.wrapping_add(LOCATION_TTL);
-    store.location_store_save_envelope(envelope, expires_at)?;
-    store.location_store_mark_seen(&digest, expires_at)?;
-    Ok(())
-}
-
 /// Default `CONTENT_EMERGENCY_ALERT` handler (C
 /// `handle_emergency_alert`): parse and report the alert. With
 /// no decrypted payload we are (probably) not a recipient,
@@ -501,465 +301,39 @@ fn handle_emergency_alert(envelope: &Envelope, payload: Option<&[u8]>) -> Result
     Ok(())
 }
 
-// ---------------------------------------------------------------------------
-// Gossip transport (`gossip.c`)
-// ---------------------------------------------------------------------------
-
-/// State shared between the service handle, its receive thread,
-/// the peer sink and the ingest pipeline (the C code shares one
-/// `GossipService` struct + `peer_lock` the same way).
-struct Shared {
-    listen_port: u16,
-    peers: Mutex<Vec<GossipPeer>>,
-    socket: Mutex<Option<Arc<UdpSocket>>>,
-    running: AtomicBool,
-}
-
-/// Add a peer to a shared peer list (C `gossip_service_add_peer`:
-/// the capacity check runs before the duplicate check, so even
-/// re-adding a known peer fails once the table is full).
-fn shared_add_peer(shared: &Shared, address: &str, port: u16) -> Result<()> {
-    let mut peers = shared.peers.lock().unwrap();
-    if peers.len() >= GOSSIP_MAX_PEERS {
-        return Err(Error::PeerTableFull);
-    }
-    if peers.iter().any(|p| p.address == address && p.port == port) {
-        return Ok(());
-    }
-    peers.push(GossipPeer::new(address, port));
-    Ok(())
-}
-
-/// Send `bytes` to every peer (C `gossip_service_send_data`),
-/// honouring the health circuit breaker and skipping the peer
-/// whose resolved address equals `exclude_source`.
-fn shared_send_data(
-    shared: &Shared,
-    bytes: &[u8],
-    exclude_source: Option<SocketAddr>,
-) -> Result<()> {
-    let socket = {
-        let guard = shared.socket.lock().unwrap();
-        guard.clone().ok_or(Error::NotRunning)?
-    };
-    let mut peers = shared.peers.lock().unwrap();
-    for peer in peers.iter_mut() {
-        if !peer.is_healthy {
-            let now = now_epoch() as i64;
-            if now - peer.last_health_check > 60 {
-                peer.last_health_check = now;
-            } else {
-                continue;
-            }
-        }
-        let addrs: Vec<SocketAddr> = match (peer.address.as_str(), peer.port).to_socket_addrs() {
-            Ok(iter) => iter.collect(),
-            Err(_) => continue,
-        };
-        for addr in addrs {
-            if exclude_source == Some(addr) {
-                continue;
-            }
-            let now = now_epoch() as i64;
-            match socket.send_to(bytes, addr) {
-                Ok(_) => {
-                    peer.last_success = now;
-                    peer.consecutive_failures = 0;
-                    peer.is_healthy = true;
-                }
-                Err(_) => {
-                    peer.last_failure = now;
-                    peer.consecutive_failures += 1;
-                    if peer.consecutive_failures >= 3 {
-                        peer.is_healthy = false;
-                    }
-                }
-            }
-        }
-    }
-    Ok(())
-}
-
-/// Serialize and send an envelope (C
-/// `gossip_service_send_envelope`); empty or oversized
-/// serializations are rejected before any send, as in C.
-fn shared_send_envelope(
-    shared: &Shared,
-    envelope: &Envelope,
-    exclude_source: Option<SocketAddr>,
-) -> Result<()> {
-    let bytes = envelope.encode_to_vec();
-    if bytes.is_empty() || bytes.len() > GOSSIP_MAX_MESSAGE_SIZE {
-        return Err(Error::TooLarge(bytes.len()));
-    }
-    shared_send_data(shared, &bytes, exclude_source)
-}
-
-/// Serialize and send a message (C message send path in
-/// `gossip_service_broadcast_message` / `_rebroadcast_message`).
-fn shared_send_message(
-    shared: &Shared,
-    message: &Message,
-    exclude_source: Option<SocketAddr>,
-) -> Result<()> {
-    let bytes = message.encode_to_vec();
-    if bytes.is_empty() || bytes.len() > GOSSIP_MAX_MESSAGE_SIZE {
-        return Err(Error::TooLarge(bytes.len()));
-    }
-    shared_send_data(shared, &bytes, exclude_source)
-}
-
-/// The UDP gossip transport (C `GossipService`). Construct with
-/// [`GossipService::new`] (C `gossip_service_init`), add peers,
-/// then [`GossipService::start`] / [`GossipService::stop`]
-/// (C `gossip_service_start` / `_stop`). Ingest handlers from an
-/// [`IngestPipeline`] can be installed with
-/// [`GossipService::set_handlers`], or all at once with
-/// [`GossipService::with_ingest`].
-pub struct GossipService {
-    shared: Arc<Shared>,
-    receive_thread: Option<JoinHandle<()>>,
-    envelope_handler: Option<EnvelopeHandler>,
-    message_handler: Option<MessageHandler>,
-}
-
-impl GossipService {
-    /// C `gossip_service_init`: a stopped service bound (on
-    /// start) to `listen_port`, dispatching datagrams to the
-    /// given handlers (either may be `None`, as in C).
-    pub fn new(
-        listen_port: u16,
-        envelope_handler: Option<EnvelopeHandler>,
-        message_handler: Option<MessageHandler>,
-    ) -> Self {
-        GossipService {
-            shared: Arc::new(Shared {
-                listen_port,
-                peers: Mutex::new(Vec::new()),
-                socket: Mutex::new(None),
-                running: AtomicBool::new(false),
-            }),
-            receive_thread: None,
-            envelope_handler,
-            message_handler,
-        }
-    }
-
-    /// A service with the `main.c` ingest pipeline wired as its
-    /// handlers: `store` is the shared node store (trust,
-    /// dedup, persistence, peer records), `config` the gossip
-    /// validation config, and `decryptor` the optional payload
-    /// decryption hook. This is the wiring `start_gossip_service`
-    /// + the two `gossip_receive_*_handler` callbacks perform
-    /// in C.
-    pub fn with_ingest(
-        listen_port: u16,
-        store: Arc<Mutex<Store>>,
-        config: GossipValidationConfig,
-        decryptor: Option<EnvelopeDecryptor>,
-    ) -> Self {
-        let mut service = GossipService::new(listen_port, None, None);
-        service.attach_ingest(store, config, decryptor);
-        service
-    }
-
-    /// Wire the `main.c` ingest pipeline into this service and
-    /// return it, so callers can also invoke ingest directly
-    /// (e.g. for envelopes arriving over another transport).
-    pub fn attach_ingest(
-        &mut self,
-        store: Arc<Mutex<Store>>,
-        config: GossipValidationConfig,
-        decryptor: Option<EnvelopeDecryptor>,
-    ) -> Arc<IngestPipeline> {
-        let pipeline = Arc::new(IngestPipeline::new(
-            self.shared.clone(),
-            store,
-            config,
-            decryptor,
-        ));
-        self.set_handlers(
-            Some(pipeline.envelope_handler()),
-            Some(pipeline.message_handler()),
-        );
-        pipeline
-    }
-
-    /// Install/replace the datagram handlers.
-    pub fn set_handlers(
-        &mut self,
-        envelope_handler: Option<EnvelopeHandler>,
-        message_handler: Option<MessageHandler>,
-    ) {
-        self.envelope_handler = envelope_handler;
-        self.message_handler = message_handler;
-    }
-
-    /// The configured listen port.
-    pub fn listen_port(&self) -> u16 {
-        self.shared.listen_port
-    }
-
-    /// The actual bound port once started (differs from
-    /// [`GossipService::listen_port`] when 0 was configured).
-    pub fn local_port(&self) -> Option<u16> {
-        let guard = self.shared.socket.lock().unwrap();
-        guard
-            .as_ref()
-            .and_then(|s| s.local_addr().ok())
-            .map(|a| a.port())
-    }
-
-    /// Whether the receive loop is running.
-    pub fn is_running(&self) -> bool {
-        self.shared.running.load(Ordering::SeqCst)
-    }
-
-    /// C `gossip_service_add_peer`: deduplicated by
-    /// address+port, at most [`GOSSIP_MAX_PEERS`] peers.
-    pub fn add_peer(&self, address: &str, port: u16) -> Result<()> {
-        shared_add_peer(&self.shared, address, port)
-    }
-
-    /// C `gossip_service_peer_count`.
-    pub fn peer_count(&self) -> usize {
-        self.shared.peers.lock().unwrap().len()
-    }
-
-    /// Snapshot of the current peer list.
-    pub fn peers(&self) -> Vec<GossipPeer> {
-        self.shared.peers.lock().unwrap().clone()
-    }
-
-    /// A cloneable peer sink so discovery results can be
-    /// registered into this service (and, when `store` is given,
-    /// the `gossip_peers` store) the way C `discover_peers`
-    /// registers them via `gossip_service_add_peer` +
-    /// `gossip_peers_add_or_update`. Usable before or after
-    /// [`GossipService::start`].
-    pub fn peer_sink(&self, store: Option<Arc<Mutex<Store>>>) -> GossipPeerSink {
-        GossipPeerSink {
-            shared: self.shared.clone(),
-            store,
-        }
-    }
-
-    /// C `gossip_service_start`: bind the UDP socket and spawn
-    /// the receive thread. Starting a running service is a
-    /// no-op success, as in C.
-    pub fn start(&mut self) -> Result<()> {
-        if self.shared.running.load(Ordering::SeqCst) {
-            return Ok(());
-        }
-        let socket = UdpSocket::bind(("0.0.0.0", self.shared.listen_port))?;
-        let socket = Arc::new(socket);
-        *self.shared.socket.lock().unwrap() = Some(socket.clone());
-        self.shared.running.store(true, Ordering::SeqCst);
-
-        let shared = self.shared.clone();
-        let envelope_handler = self.envelope_handler.clone();
-        let message_handler = self.message_handler.clone();
-        let handle = std::thread::spawn(move || {
-            receive_loop(&shared, &socket, envelope_handler, message_handler);
-        });
-        self.receive_thread = Some(handle);
-        Ok(())
-    }
-
-    /// C `gossip_service_stop`: wake and join the receive
-    /// thread, close the socket and clear the peer list.
-    pub fn stop(&mut self) {
-        if self.shared.running.swap(false, Ordering::SeqCst) {
-            // Wake the blocking recv, as the C one-byte send does.
-            if let Some(port) = self.local_port() {
-                if let Ok(wake) = UdpSocket::bind(("127.0.0.1", 0)) {
-                    let _ = wake.send_to(b"\0", ("127.0.0.1", port));
-                }
-            }
-            if let Some(handle) = self.receive_thread.take() {
-                let _ = handle.join();
-            }
-        } else if let Some(handle) = self.receive_thread.take() {
-            let _ = handle.join();
-        }
-        *self.shared.socket.lock().unwrap() = None;
-        self.shared.peers.lock().unwrap().clear();
-    }
-
-    /// C `gossip_service_broadcast_envelope`: send to all peers.
-    pub fn broadcast_envelope(&self, envelope: &Envelope) -> Result<()> {
-        shared_send_envelope(&self.shared, envelope, None)
-    }
-
-    /// C `gossip_service_broadcast_message`.
-    pub fn broadcast_message(&self, message: &Message) -> Result<()> {
-        shared_send_message(&self.shared, message, None)
-    }
-
-    /// C `gossip_service_rebroadcast_message`.
-    pub fn rebroadcast_message(
-        &self,
-        message: &Message,
-        source: Option<SocketAddr>,
-    ) -> Result<()> {
-        shared_send_message(&self.shared, message, source)
-    }
-
-}
-
-impl Drop for GossipService {
-    fn drop(&mut self) {
-        self.stop();
-    }
-}
-
-/// C registration surface: discovery backends call
-/// `PeerSink::add_peer`, which forwards to this service's peer
-/// list (C `gossip_service_add_peer`).
-impl PeerSink for GossipService {
-    fn add_peer(&mut self, peer: &Peer) -> std::result::Result<(), DiscoveryError> {
-        shared_add_peer(&self.shared, &peer.hostname, peer.port)
-            .map_err(|e| DiscoveryError::Sink(e.to_string()))
-    }
-}
-
-/// Cloneable [`PeerSink`] bound to a running (or stopped)
-/// service's shared peer list plus, optionally, the
-/// `gossip_peers` store. Registration counts only when both
-/// succeed, mirroring the discovery module's sink contract
-/// (and the C pair of calls).
-#[derive(Clone)]
-pub struct GossipPeerSink {
-    shared: Arc<Shared>,
-    store: Option<Arc<Mutex<Store>>>,
-}
-
-impl PeerSink for GossipPeerSink {
-    fn add_peer(&mut self, peer: &Peer) -> std::result::Result<(), DiscoveryError> {
-        shared_add_peer(&self.shared, &peer.hostname, peer.port)
-            .map_err(|e| DiscoveryError::Sink(e.to_string()))?;
-        if let Some(store) = &self.store {
-            let store = crate::store::lock_store(&store);
-            store
-                .gossip_peers_add_or_update(&peer.hostname, peer.port, 0, None)
-                .map_err(|e| DiscoveryError::Sink(e.to_string()))?;
-        }
-        Ok(())
-    }
-}
-
-/// The datagram decode routing of the C receive loop.
-fn dispatch_datagram(
-    data: &[u8],
-    source: SocketAddr,
-    envelope_handler: Option<&EnvelopeHandler>,
-    message_handler: Option<&MessageHandler>,
-) {
-    // 1. Try unpacking as Message first (new standard in C).
-    if let Ok(message) = Message::decode(data) {
-        let sane = message
-            .header
-            .as_ref()
-            .map(|h| h.sender_pubkey.len() == 32)
-            .unwrap_or(false);
-        if sane {
-            if let Some(handler) = message_handler {
-                let _ = handler(&message, source);
-            }
-            return;
-        }
-    }
-    // 2. Fall back to legacy Envelope.
-    if let Ok(envelope) = Envelope::decode(data) {
-        if let Some(handler) = envelope_handler {
-            let _ = handler(&envelope, source);
-        }
-        return;
-    }
-    // Undecodable datagram: C logs and drops it; so do we.
-}
-
-/// The receive thread (C `gossip_receive_loop`).
-fn receive_loop(
-    shared: &Shared,
-    socket: &Arc<UdpSocket>,
-    envelope_handler: Option<EnvelopeHandler>,
-    message_handler: Option<MessageHandler>,
-) {
-    let mut buffer = vec![0u8; GOSSIP_MAX_MESSAGE_SIZE];
-    while shared.running.load(Ordering::SeqCst) {
-        let (bytes, source) = match socket.recv_from(&mut buffer) {
-            Ok(v) => v,
-            Err(_) => {
-                if !shared.running.load(Ordering::SeqCst) {
-                    break;
-                }
-                continue;
-            }
-        };
-        if bytes == 0 {
-            continue;
-        }
-        // The one-byte wakeup datagram from stop() lands here;
-        // it decodes as neither type and the loop condition
-        // then exits, exactly as in C.
-        dispatch_datagram(
-            &buffer[..bytes],
-            source,
-            envelope_handler.as_ref(),
-            message_handler.as_ref(),
-        );
-    }
-}
 
 // ---------------------------------------------------------------------------
-// Ingest pipeline (`src/main.c` receive handlers)
+// Ingest pipeline
 // ---------------------------------------------------------------------------
 
-/// The `main.c` ingest pipeline: the behaviour of
-/// `gossip_receive_envelope_handler`,
-/// `gossip_receive_message_handler`,
-/// `discover_peer_from_source` and `handle_node_announcement`
-/// as one reusable unit bound to a service's shared transport
-/// state, a store and a validation config. Install it on a
-/// service with [`GossipService::with_ingest`] or
-/// [`GossipService::attach_ingest`], or drive it directly via
-/// [`IngestPipeline::ingest_envelope`] /
-/// [`IngestPipeline::ingest_message`].
+/// The ingest pipeline for records arriving from another box,
+/// bound to a store and a validation config. Drive it via
+/// [`IngestPipeline::ingest_envelope`].
 pub struct IngestPipeline {
-    shared: Arc<Shared>,
     store: Arc<Mutex<Store>>,
     config: GossipValidationConfig,
     dispatcher: Arc<EnvelopeDispatcher>,
-    decryptor: Option<EnvelopeDecryptor>,
-    /// Box auto-scanner (Brief S3), attached at startup when the
-    /// node has a signing key; `None` disables scanning.
-    scanner: Mutex<Option<Arc<crate::scanner::BoxScanner>>>,
     /// Validator opt-out for this pipeline's dataset: ingest
     /// refuses before validation or storage while true.
     validator_off: Mutex<bool>,
 }
 
 impl IngestPipeline {
-    fn new(
-        shared: Arc<Shared>,
+    /// A pipeline over `store` (trust, dedup, persistence),
+    /// `config` (validation limits) and the optional payload
+    /// decryption hook.
+    pub fn new(
         store: Arc<Mutex<Store>>,
         config: GossipValidationConfig,
         decryptor: Option<EnvelopeDecryptor>,
-    ) -> Self {
-        let dispatcher = Arc::new(EnvelopeDispatcher::new(
-            Some(store.clone()),
-            decryptor.clone(),
-        ));
-        IngestPipeline {
-            shared,
+    ) -> Arc<Self> {
+        let dispatcher = Arc::new(EnvelopeDispatcher::new(decryptor));
+        Arc::new(IngestPipeline {
             store,
             config,
             dispatcher,
-            decryptor,
-            scanner: Mutex::new(None),
             validator_off: Mutex::new(false),
-        }
+        })
     }
 
     /// Set the validator opt-out for this pipeline's dataset.
@@ -972,32 +346,10 @@ impl IngestPipeline {
         *self.validator_off.lock().unwrap()
     }
 
-    /// Attach the box auto-scanner (Brief S3): freshly stored
-    /// messages are scanned for monitored kids, and flag
-    /// envelopes are verified at ingest.
-    pub fn set_scanner(&self, scanner: Arc<crate::scanner::BoxScanner>) {
-        *self.scanner.lock().unwrap() = Some(scanner);
-    }
-
-    fn scanner_snapshot(&self) -> Option<Arc<crate::scanner::BoxScanner>> {
-        self.scanner.lock().unwrap().clone()
-    }
-
     /// The dispatcher this pipeline routes stored envelopes to.
+    #[cfg(test)]
     pub fn dispatcher(&self) -> &Arc<EnvelopeDispatcher> {
         &self.dispatcher
-    }
-
-    /// This pipeline as an [`EnvelopeHandler`] closure.
-    pub fn envelope_handler(self: &Arc<Self>) -> EnvelopeHandler {
-        let pipeline = self.clone();
-        Arc::new(move |envelope, source| pipeline.ingest_envelope(envelope, Some(source)))
-    }
-
-    /// This pipeline as a [`MessageHandler`] closure.
-    pub fn message_handler(self: &Arc<Self>) -> MessageHandler {
-        let pipeline = self.clone();
-        Arc::new(move |message, source| pipeline.ingest_message(message, Some(source)))
     }
 
     /// Sender authorization shared by both ingest handlers: the
@@ -1017,42 +369,27 @@ impl IngestPipeline {
         }
     }
 
-    /// C `gossip_receive_envelope_handler`, in its exact order:
-    /// validate, trust, dedup (seen digest of the serialized
-    /// envelope), store envelope + recipients into
-    /// `gossip_envelopes` (DESIGN.md 4.2: never
-    /// `gossip_messages`), mark seen, discover peer from source,
-    /// node-registration handling, content dispatch (failure is
-    /// logged and ignored in C), rebroadcast excluding source.
-    /// A duplicate returns `Ok` without re-storing or
-    /// re-forwarding, as in C. Every rejection — and every
-    /// duplicate drop — is logged with its reason
+    /// Ingest one envelope, in order: validate, trust, dedup
+    /// (seen digest of the serialized envelope), store envelope +
+    /// recipients into `gossip_envelopes`, mark seen, fold into read tables,
+    /// content dispatch (failure is logged, not fatal). A
+    /// duplicate returns `Ok` without re-storing. Every rejection
+    /// — and every duplicate drop — is logged with its reason
     /// (DESIGN.md §10); nothing is dropped silently.
-    pub fn ingest_envelope(
-        &self,
-        envelope: &Envelope,
-        source: Option<SocketAddr>,
-    ) -> Result<()> {
-        let result = self.ingest_envelope_inner(envelope, source);
+    pub fn ingest_envelope(&self, envelope: &Envelope) -> Result<()> {
+        let result = self.ingest_envelope_inner(envelope);
         if let Err(e) = &result {
             let sender = envelope
                 .header
                 .as_ref()
                 .map(|h| hex(&h.sender_pubkey))
                 .unwrap_or_else(|| "none".to_string());
-            eprintln!(
-                "gossip ingest: rejected envelope from {} sender={sender}: {e}",
-                source_label(source)
-            );
+            eprintln!("gossip ingest: rejected envelope sender={sender}: {e}");
         }
         result
     }
 
-    fn ingest_envelope_inner(
-        &self,
-        envelope: &Envelope,
-        source: Option<SocketAddr>,
-    ) -> Result<()> {
+    fn ingest_envelope_inner(&self, envelope: &Envelope) -> Result<()> {
         // 0. Validator opt-out: refuse before any validation,
         // storage, or forwarding for this dataset.
         if self.validator_off() {
@@ -1096,8 +433,7 @@ impl IngestPipeline {
             let store = crate::store::lock_store(&self.store);
             if store.gossip_store_has_seen(&digest)? {
                 eprintln!(
-                    "gossip ingest: dropped duplicate envelope from {} sender={} (already seen)",
-                    source_label(source),
+                    "gossip ingest: dropped duplicate envelope sender={} (already seen)",
                     hex(&header.sender_pubkey)
                 );
                 return Ok(());
@@ -1107,8 +443,7 @@ impl IngestPipeline {
             // marked seen for the usual time so repeats stay quiet.
             if expires_at <= now_epoch() {
                 eprintln!(
-                    "gossip ingest: dropped expired envelope from {} sender={} content_type={} (kept until {expires_at})",
-                    source_label(source),
+                    "gossip ingest: dropped expired envelope sender={} content_type={} (kept until {expires_at})",
                     hex(&header.sender_pubkey),
                     header.content_type
                 );
@@ -1120,17 +455,7 @@ impl IngestPipeline {
             store.gossip_store_mark_seen(&digest, expires_at)?;
         }
 
-        // 5. Dynamic peer discovery from the source address.
-        if let Some(source) = source {
-            self.discover_peer_from_source(source);
-        }
-
-        // 6. Node announcements register the announcer as a peer.
-        if header.content_type == CONTENT_NODE_REGISTRATION {
-            self.handle_node_announcement(envelope, source);
-        }
-
-        // 7. Fold into read-table projections (the API submit
+        // 5. Fold into read-table projections (the API submit
         // path does the same after storage) and run the C
         // content dispatcher; failures are logged, never silent.
         let was_folded = {
@@ -1161,179 +486,7 @@ impl IngestPipeline {
                 gossip_ingest_record_id_hint(envelope),
             );
         }
-
-        // 8. Rebroadcast to other peers; failure is non-fatal.
-        let _ = shared_send_envelope(&self.shared, envelope, source);
         Ok(())
-    }
-
-    /// C `gossip_receive_message_handler`, in its exact order:
-    /// validate, trust, dedup, store, discover peer from
-    /// source, rebroadcast. Storage goes through the store's
-    /// message save (`user_messages`, as in C
-    /// `message_store_save`); the retired `gossip_messages`
-    /// table is never written (DESIGN.md 4.2). Rejections and
-    /// duplicate drops are logged, as in
-    /// [`IngestPipeline::ingest_envelope`].
-    pub fn ingest_message(
-        &self,
-        message: &Message,
-        source: Option<SocketAddr>,
-    ) -> Result<()> {
-        let result = self.ingest_message_inner(message, source);
-        if let Err(e) = &result {
-            let sender = message
-                .header
-                .as_ref()
-                .map(|h| hex(&h.sender_pubkey))
-                .unwrap_or_else(|| "none".to_string());
-            eprintln!(
-                "gossip ingest: rejected message from {} sender={sender}: {e}",
-                source_label(source)
-            );
-        }
-        result
-    }
-
-    fn ingest_message_inner(
-        &self,
-        message: &Message,
-        source: Option<SocketAddr>,
-    ) -> Result<()> {
-        // 0. Validator opt-out: refuse before any validation,
-        // storage, or forwarding for this dataset.
-        if self.validator_off() {
-            return Err(Error::Validation(
-                "validator opted out for this dataset on this box".to_string(),
-            ));
-        }
-        // 1. Validate message (signature, timestamp, size).
-        validation::message_validate(message)?;
-
-        // 2. Authorization (trust).
-        let header = message
-            .header
-            .as_ref()
-            .ok_or_else(|| Error::Unauthorized)?;
-        self.check_whitelisted(&header.sender_pubkey)?;
-
-        // 3. Deduplication.
-        let digest = crate::messages::tables::message_store_compute_digest(message);
-        let expires_at = validation::message_validation_get_expiration(message);
-        {
-            let mut store = crate::store::lock_store(&self.store);
-            if store.message_store_has_seen(&digest)? {
-                eprintln!(
-                    "gossip ingest: dropped duplicate message from {} sender={} (already seen)",
-                    source_label(source),
-                    hex(&header.sender_pubkey)
-                );
-                return Ok(());
-            }
-            // 4. Store, then mark seen.
-            store.message_store_save(message, expires_at)?;
-            store.message_store_mark_seen(&digest, expires_at)?;
-        }
-
-        // 4b. Box auto-scan (Brief S3): scan the just-stored
-        // message for monitored kids and gossip any flags it
-        // mints. Scan failures are logged (ids only, never
-        // content) and never fail ingest.
-        if let Some(scanner) = self.scanner_snapshot() {
-            let store = crate::store::lock_store(&self.store);
-            match scanner.scan_message(&store, message, now_epoch()) {
-                Ok(created) => {
-                    for (_, flag_envelope) in &created {
-                        let _ = shared_send_envelope(&self.shared, flag_envelope, source);
-                    }
-                }
-                Err(e) => {
-                    eprintln!(
-                        "gossip ingest: box scan failed for message sender={}: {e}",
-                        hex(&header.sender_pubkey)
-                    );
-                }
-            }
-        }
-
-        // 5. Dynamic peer discovery.
-        if let Some(source) = source {
-            self.discover_peer_from_source(source);
-        }
-
-        // 6. Rebroadcast to other peers.
-        let _ = shared_send_message(&self.shared, message, source);
-        Ok(())
-    }
-
-    /// C `discover_peer_from_source`: if no known peer resolves
-    /// to the source address+port, add the source as a new peer
-    /// at the fixed gossip port 9000 and persist it in
-    /// `gossip_peers`. (Reverse-DNS is unavailable in std, so
-    /// the IP literal is used, C's own fallback.)
-    pub fn discover_peer_from_source(&self, source: SocketAddr) {
-        {
-            let peers = self.shared.peers.lock().unwrap();
-            for peer in peers.iter() {
-                if let Ok(addrs) = (peer.address.as_str(), peer.port).to_socket_addrs() {
-                    for addr in addrs {
-                        if addr.ip() == source.ip() && peer.port == source.port() {
-                            return; // Peer already known.
-                        }
-                    }
-                }
-                // Direct literal match (loopback / IP peers).
-                if peer.address == source.ip().to_string() && peer.port == source.port() {
-                    return;
-                }
-            }
-        }
-        let hostname = source.ip().to_string();
-        if shared_add_peer(&self.shared, &hostname, GOSSIP_PORT).is_ok() {
-            let store = crate::store::lock_store(&self.store);
-            let _ = store.gossip_peers_add_or_update(&hostname, GOSSIP_PORT, 0, None);
-        }
-    }
-
-    /// C `handle_node_announcement`: decrypt the payload, parse
-    /// `NodeRegistration`, and register the announcer as a peer
-    /// plus its `gossip_peers` record. (C registered it at the
-    /// fixed gossip port 9000 and no API port, whatever the
-    /// announcement carried; this port uses the carried ports,
-    /// because box sync needs the real API port to reach a
-    /// peer.) Without a decryptor the payload
-    /// cannot be read, which C treats as non-fatal ("may not be
-    /// a recipient"), so this returns silently.
-    pub fn handle_node_announcement(
-        &self,
-        envelope: &Envelope,
-        _source: Option<SocketAddr>,
-    ) {
-        let Some(decryptor) = &self.decryptor else {
-            return;
-        };
-        let Some(decrypted) = decryptor(envelope) else {
-            return;
-        };
-        let Ok(node_reg) = NodeRegistration::decode(decrypted.as_slice()) else {
-            return;
-        };
-        if node_reg.node_address.is_empty() || node_reg.node_port == 0 {
-            return;
-        }
-        let hostname = node_reg.node_address.as_str();
-        // The announcement carries the announcer's real ports;
-        // register those. Note the payload is encrypted to the
-        // announcer's own key, so a foreign box's announcement
-        // usually cannot be read here at all — in practice a
-        // peer's ports are recorded by pairing (sync step 4),
-        // and this path covers the announcements we can read.
-        let gossip_port = u16::try_from(node_reg.node_port).unwrap_or(GOSSIP_PORT);
-        let api_port = u16::try_from(node_reg.api_port).unwrap_or(0);
-        if shared_add_peer(&self.shared, hostname, gossip_port).is_ok() {
-            let store = crate::store::lock_store(&self.store);
-            let _ = store.gossip_peers_add_or_update(hostname, gossip_port, api_port, None);
-        }
     }
 }
 
@@ -1342,7 +495,6 @@ mod tests {
     use super::*;
     use crate::proto::{EnvelopeHeader, RecipientKeyWrap};
     use ed25519_dalek::{Signer, SigningKey};
-    use std::time::Duration;
 
     fn test_config() -> GossipValidationConfig {
         GossipValidationConfig {
@@ -1490,50 +642,10 @@ mod tests {
     }
 
     #[test]
-    fn peer_add_dedup_and_health_defaults() {
-        let service = GossipService::new(0, None, None);
-        assert_eq!(service.peer_count(), 0);
-        service.add_peer("node-a", 9000).unwrap();
-        service.add_peer("node-b", 9001).unwrap();
-        assert_eq!(service.peer_count(), 2);
-        // Same address+port is a duplicate: success, no growth.
-        service.add_peer("node-a", 9000).unwrap();
-        assert_eq!(service.peer_count(), 2);
-        // Same address, different port is a distinct peer.
-        service.add_peer("node-a", 9002).unwrap();
-        assert_eq!(service.peer_count(), 3);
-        let peers = service.peers();
-        assert_eq!(peers[0].address, "node-a");
-        assert_eq!(peers[0].port, 9000);
-        assert!(peers[0].is_healthy);
-        assert_eq!(peers[0].last_success, 0);
-        assert_eq!(peers[0].last_failure, 0);
-        assert_eq!(peers[0].consecutive_failures, 0);
-        assert_eq!(peers[0].last_health_check, 0);
-    }
-
-    #[test]
-    fn peer_list_caps_at_max_peers() {
-        let service = GossipService::new(0, None, None);
-        for i in 0..GOSSIP_MAX_PEERS {
-            service
-                .add_peer(&format!("node-{i}"), 9000)
-                .unwrap_or_else(|e| panic!("peer {i} should fit: {e}"));
-        }
-        assert_eq!(service.peer_count(), GOSSIP_MAX_PEERS);
-        // The 33rd distinct peer is rejected...
-        assert!(service.add_peer("one-too-many", 9000).is_err());
-        // ...and so is a duplicate, because C checks capacity first.
-        assert!(service.add_peer("node-0", 9000).is_err());
-        assert_eq!(service.peer_count(), GOSSIP_MAX_PEERS);
-    }
-
-    #[test]
     fn envelope_encode_decode_round_trip() {
-        let (envelope, _) = signed_envelope(42, CONTENT_LOCATION_UPDATE);
+        let (envelope, _) = signed_envelope(42, 999);
         let bytes = envelope.encode_to_vec();
         assert!(!bytes.is_empty());
-        assert!(bytes.len() <= GOSSIP_MAX_MESSAGE_SIZE);
         let decoded = Envelope::decode(bytes.as_slice()).unwrap();
         assert_eq!(decoded, envelope);
         // Re-encoding the decoded value is byte-identical, which
@@ -1548,7 +660,7 @@ mod tests {
         assert_eq!(envelope_content_type_name(40), "NodeRegistration");
         assert_eq!(envelope_content_type_name(9999), "Unknown");
 
-        let dispatcher = EnvelopeDispatcher::empty();
+        let dispatcher = EnvelopeDispatcher::new(None);
         let (envelope, _) = signed_envelope(7, 1234);
         assert!(matches!(
             dispatcher.dispatch(&envelope),
@@ -1570,8 +682,6 @@ mod tests {
             .unwrap();
         dispatcher.dispatch(&envelope).unwrap();
         assert_eq!(*seen.lock().unwrap(), vec![(1234, true)]);
-        dispatcher.unregister_handler(1234);
-        assert_eq!(dispatcher.handler_count(), 0);
     }
 
     #[test]
@@ -1611,10 +721,8 @@ mod tests {
         );
         assert_eq!(crate::locations::CONTENT_MEMBER_LOCATION, 164);
 
-        let mut service = GossipService::new(0, None, None);
-        let pipeline = service.attach_ingest(store.clone(), test_config(), None);
-        let source: SocketAddr = "127.0.0.1:59985".parse().unwrap();
-        pipeline.ingest_envelope(&envelope, Some(source)).unwrap();
+        let pipeline = IngestPipeline::new(store.clone(), test_config(), None);
+        pipeline.ingest_envelope(&envelope).unwrap();
 
         // Stored.
         assert_eq!(stored_envelope_count(&store), 1);
@@ -1632,7 +740,7 @@ mod tests {
         drop(guard);
 
         // The legacy dispatcher indeed has no handler for 164, but
-        // step 7 must not log it as a failure for this folded type.
+        // step 5 must not log it as a failure for this folded type.
         assert!(matches!(
             pipeline.dispatcher().dispatch(&envelope),
             Err(Error::NoHandler(164))
@@ -1646,23 +754,16 @@ mod tests {
     fn validator_off_pipeline_refuses_ingest_then_resumes() {
         let store = test_store();
         let (envelope, _member_pk) = member_location_envelope(&store, "Alice");
-        let mut service = GossipService::new(0, None, None);
-        let pipeline = service.attach_ingest(store.clone(), test_config(), None);
-        let source: SocketAddr = "127.0.0.1:59986".parse().unwrap();
+        let pipeline = IngestPipeline::new(store.clone(), test_config(), None);
         // OFF: refused before validation or storage.
         pipeline.set_validator_off(true);
         assert!(pipeline.validator_off());
-        let err = pipeline.ingest_envelope(&envelope, Some(source)).unwrap_err();
+        let err = pipeline.ingest_envelope(&envelope).unwrap_err();
         assert!(format!("{err}").contains("validator opted out"), "err: {err}");
         assert_eq!(stored_envelope_count(&store), 0);
-        // Messages are refused on the same gate, before validation.
-        let msg_err = pipeline
-            .ingest_message(&Message::default(), Some(source))
-            .unwrap_err();
-        assert!(format!("{msg_err}").contains("validator opted out"), "err: {msg_err}");
         // Back ON: the same envelope ingests and stores.
         pipeline.set_validator_off(false);
-        pipeline.ingest_envelope(&envelope, Some(source)).unwrap();
+        pipeline.ingest_envelope(&envelope).unwrap();
         assert_eq!(stored_envelope_count(&store), 1);
     }
 
@@ -1675,8 +776,7 @@ mod tests {
         let (envelope, pubkey) = signed_envelope(31, 999);
         trust_sender(&store, &pubkey);
 
-        let mut service = GossipService::new(0, None, None);
-        let pipeline = service.attach_ingest(store.clone(), test_config(), None);
+        let pipeline = IngestPipeline::new(store.clone(), test_config(), None);
 
         let calls = Arc::new(Mutex::new(0usize));
         let calls2 = calls.clone();
@@ -1690,12 +790,10 @@ mod tests {
                 }),
             )
             .unwrap();
-
-        let source: SocketAddr = "127.0.0.1:59984".parse().unwrap();
-        pipeline.ingest_envelope(&envelope, Some(source)).unwrap();
+        pipeline.ingest_envelope(&envelope).unwrap();
         assert_eq!(stored_envelope_count(&store), 1);
         assert_eq!(*calls.lock().unwrap(), 1);
-        // The error the handler produced is exactly the kind step 7
+        // The error the handler produced is exactly the kind step 5
         // keeps for its "handler dispatch failed" log line.
         assert!(matches!(
             legacy_dispatch_error_to_log(Err(Error::Handler("boom".into())), false),
@@ -1713,74 +811,19 @@ mod tests {
     }
 
     #[test]
-    fn second_ingest_does_not_restore_or_reforward() {
+    fn second_ingest_does_not_restore() {
         let store = test_store();
         let (envelope, pubkey) = signed_envelope(9, 999);
         trust_sender(&store, &pubkey);
 
-        // Capture socket standing in as the one known peer.
-        let capture = UdpSocket::bind(("127.0.0.1", 0)).unwrap();
-        capture
-            .set_read_timeout(Some(Duration::from_millis(500)))
-            .unwrap();
-        let capture_addr = capture.local_addr().unwrap();
-
-        let mut service = GossipService::new(0, None, None);
-        let pipeline = service.attach_ingest(store.clone(), test_config(), None);
-        service.add_peer("127.0.0.1", capture_addr.port()).unwrap();
-        service.start().unwrap();
-
-        let source: SocketAddr = "127.0.0.1:59999".parse().unwrap();
-        pipeline.ingest_envelope(&envelope, Some(source)).unwrap();
+        let pipeline = IngestPipeline::new(store.clone(), test_config(), None);
+        pipeline.ingest_envelope(&envelope).unwrap();
         assert_eq!(stored_envelope_count(&store), 1);
-        let mut buf = [0u8; 2048];
-        let (n, _) = capture
-            .recv_from(&mut buf)
-            .expect("first ingest should rebroadcast to the peer");
-        assert_eq!(&buf[..n], envelope.encode_to_vec().as_slice());
 
         // Second ingest of the same envelope: accepted (Ok) but
-        // neither re-stored nor re-forwarded.
-        pipeline.ingest_envelope(&envelope, Some(source)).unwrap();
+        // not re-stored.
+        pipeline.ingest_envelope(&envelope).unwrap();
         assert_eq!(stored_envelope_count(&store), 1);
-        assert!(
-            capture.recv_from(&mut buf).is_err(),
-            "duplicate ingest must not rebroadcast"
-        );
-        service.stop();
-    }
-
-    #[test]
-    fn udp_loopback_broadcast_is_received_and_stored() {
-        let receiver_store = test_store();
-        let (envelope, pubkey) = signed_envelope(11, 999);
-        trust_sender(&receiver_store, &pubkey);
-
-        let mut receiver =
-            GossipService::with_ingest(0, receiver_store.clone(), test_config(), None);
-        receiver.start().unwrap();
-        let receiver_port = receiver.local_port().unwrap();
-
-        let mut sender = GossipService::new(0, None, None);
-        sender.start().unwrap();
-        sender.add_peer("127.0.0.1", receiver_port).unwrap();
-        sender.broadcast_envelope(&envelope).unwrap();
-
-        // The receiver's ingest pipeline validates, trust-checks,
-        // dedups and stores asynchronously on its receive thread.
-        let deadline = std::time::Instant::now() + Duration::from_secs(5);
-        let mut count = 0;
-        while std::time::Instant::now() < deadline {
-            count = stored_envelope_count(&receiver_store);
-            if count == 1 {
-                break;
-            }
-            std::thread::sleep(Duration::from_millis(25));
-        }
-        assert_eq!(count, 1, "receiver should store the broadcast envelope");
-
-        sender.stop();
-        receiver.stop();
     }
 
     /// DESIGN.md §10: an envelope whose sender is not trusted
@@ -1791,11 +834,9 @@ mod tests {
         let store = test_store();
         let (envelope, _pubkey) = signed_envelope(21, 999);
         // No trust granted for the sender.
-        let mut service = GossipService::new(0, None, None);
-        let pipeline = service.attach_ingest(store.clone(), test_config(), None);
-        let source: SocketAddr = "127.0.0.1:59998".parse().unwrap();
+        let pipeline = IngestPipeline::new(store.clone(), test_config(), None);
         let err = pipeline
-            .ingest_envelope(&envelope, Some(source))
+            .ingest_envelope(&envelope)
             .unwrap_err();
         assert!(
             matches!(err, Error::Unauthorized),
@@ -1824,11 +865,9 @@ mod tests {
             assert!(guard.node_trust_is_trusted(&pubkey).unwrap());
             assert!(!guard.gossip_ingest_sender_is_authorized(&pubkey).unwrap());
         }
-        let mut service = GossipService::new(0, None, None);
-        let pipeline = service.attach_ingest(store.clone(), test_config(), None);
-        let source: SocketAddr = "127.0.0.1:59990".parse().unwrap();
+        let pipeline = IngestPipeline::new(store.clone(), test_config(), None);
         let err = pipeline
-            .ingest_envelope(&envelope, Some(source))
+            .ingest_envelope(&envelope)
             .unwrap_err();
         assert!(matches!(err, Error::Unauthorized));
         assert_eq!(stored_envelope_count(&store), 0);
@@ -1859,10 +898,8 @@ mod tests {
             );
             assert!(guard.gossip_ingest_sender_is_authorized(&pubkey).unwrap());
         }
-        let mut service = GossipService::new(0, None, None);
-        let pipeline = service.attach_ingest(store.clone(), test_config(), None);
-        let source: SocketAddr = "127.0.0.1:59987".parse().unwrap();
-        pipeline.ingest_envelope(&envelope, Some(source)).unwrap();
+        let pipeline = IngestPipeline::new(store.clone(), test_config(), None);
+        pipeline.ingest_envelope(&envelope).unwrap();
         assert_eq!(stored_envelope_count(&store), 1);
     }
 
@@ -1870,10 +907,8 @@ mod tests {
     fn ingest_accepts_enrolled_household_device_without_explicit_trust_row() {
         let store = test_store();
         let envelope = enrolled_member_envelope(&store, "Alice", 999);
-        let mut service = GossipService::new(0, None, None);
-        let pipeline = service.attach_ingest(store.clone(), test_config(), None);
-        let source: SocketAddr = "127.0.0.1:59989".parse().unwrap();
-        pipeline.ingest_envelope(&envelope, Some(source)).unwrap();
+        let pipeline = IngestPipeline::new(store.clone(), test_config(), None);
+        pipeline.ingest_envelope(&envelope).unwrap();
         assert_eq!(stored_envelope_count(&store), 1);
     }
 
@@ -1882,10 +917,8 @@ mod tests {
         let store = test_store();
         let (envelope, node_pk) = signed_envelope(0x72, 999);
         trust_sender(&store, &node_pk);
-        let mut service = GossipService::new(0, None, None);
-        let pipeline = service.attach_ingest(store.clone(), test_config(), None);
-        let source: SocketAddr = "127.0.0.1:59988".parse().unwrap();
-        pipeline.ingest_envelope(&envelope, Some(source)).unwrap();
+        let pipeline = IngestPipeline::new(store.clone(), test_config(), None);
+        pipeline.ingest_envelope(&envelope).unwrap();
         assert_eq!(stored_envelope_count(&store), 1);
     }
 
@@ -1901,39 +934,15 @@ mod tests {
         // Tamper with the ciphertext: the signing digest covers
         // its hash, so the signature no longer verifies.
         envelope.payload_ciphertext.push(0xFF);
-        let mut service = GossipService::new(0, None, None);
-        let pipeline = service.attach_ingest(store.clone(), test_config(), None);
-        let source: SocketAddr = "127.0.0.1:59997".parse().unwrap();
+        let pipeline = IngestPipeline::new(store.clone(), test_config(), None);
         let err = pipeline
-            .ingest_envelope(&envelope, Some(source))
+            .ingest_envelope(&envelope)
             .unwrap_err();
         assert!(
             matches!(err, Error::Validation(_)),
             "expected Validation, got {err}"
         );
         assert_eq!(stored_envelope_count(&store), 0);
-    }
-
-    /// The pipeline-level form of the DESIGN.md §10 regression:
-    /// trust is granted, then discovery/bootstrap persists the
-    /// sender's address through the peer sink (the exact write
-    /// startup performs) — ingest from that sender must still
-    /// be accepted.
-    #[test]
-    fn trust_survives_discovery_sink_registration() {
-        let store = test_store();
-        let (envelope, pubkey) = signed_envelope(23, 999);
-        trust_sender(&store, &pubkey);
-
-        let mut service = GossipService::new(0, None, None);
-        let mut sink = service.peer_sink(Some(store.clone()));
-        sink.add_peer(&Peer::new("sender-node", 9000)).unwrap();
-        drop(sink);
-
-        let pipeline = service.attach_ingest(store.clone(), test_config(), None);
-        let source: SocketAddr = "127.0.0.1:59996".parse().unwrap();
-        pipeline.ingest_envelope(&envelope, Some(source)).unwrap();
-        assert_eq!(stored_envelope_count(&store), 1);
     }
 
     /// Phase B4 (DESIGN.md §9): a valid group key share from
@@ -1989,11 +998,9 @@ mod tests {
         // The gossip trust check keys on the envelope sender —
         // the sender device.
         trust_sender(&store, &a_device);
-        let mut service = GossipService::new(0, None, None);
-        let pipeline = service.attach_ingest(store.clone(), test_config(), None);
-        let source: SocketAddr = "127.0.0.1:59995".parse().unwrap();
+        let pipeline = IngestPipeline::new(store.clone(), test_config(), None);
 
-        pipeline.ingest_envelope(&share_envelope, Some(source)).unwrap();
+        pipeline.ingest_envelope(&share_envelope).unwrap();
         assert_eq!(stored_envelope_count(&store), 1);
 
         // Strip the share signature and re-sign the envelope
@@ -2014,7 +1021,7 @@ mod tests {
         tampered.signature = signing.sign(&digest).to_bytes().to_vec();
 
         let err = pipeline
-            .ingest_envelope(&tampered, Some(source))
+            .ingest_envelope(&tampered)
             .unwrap_err();
         assert!(
             matches!(err, Error::Validation(_)),
@@ -2087,9 +1094,8 @@ mod tests {
         let store = test_store();
         let created_at = now_epoch().saturating_sub(60);
         let env = passed_on_call_signal(&store, created_at);
-        let mut service = GossipService::new(0, None, None);
-        let pipeline = service.attach_ingest(store.clone(), test_config(), None);
-        pipeline.ingest_envelope(&env, None).unwrap();
+        let pipeline = IngestPipeline::new(store.clone(), test_config(), None);
+        pipeline.ingest_envelope(&env).unwrap();
         assert_eq!(
             stored_expiry(&store, crate::calls::CONTENT_CALL_SIGNAL),
             vec![created_at + crate::calls::CALL_SIGNAL_RETENTION_SECONDS]
@@ -2103,16 +1109,15 @@ mod tests {
         let store = test_store();
         let created_at = now_epoch().saturating_sub(2 * 3_600);
         let env = passed_on_call_signal(&store, created_at);
-        let mut service = GossipService::new(0, None, None);
-        let pipeline = service.attach_ingest(store.clone(), test_config(), None);
-        pipeline.ingest_envelope(&env, None).unwrap();
+        let pipeline = IngestPipeline::new(store.clone(), test_config(), None);
+        pipeline.ingest_envelope(&env).unwrap();
         assert!(stored_expiry(&store, crate::calls::CONTENT_CALL_SIGNAL).is_empty());
         assert!(store
             .lock()
             .unwrap()
             .gossip_store_has_seen(&store::location_store_compute_digest_envelope(&env))
             .unwrap());
-        pipeline.ingest_envelope(&env, None).unwrap();
+        pipeline.ingest_envelope(&env).unwrap();
         assert!(stored_expiry(&store, crate::calls::CONTENT_CALL_SIGNAL).is_empty());
     }
 
@@ -2144,9 +1149,8 @@ mod tests {
             signature: Vec::new(),
         };
         let env = build_event_envelope(&alice, "phone", &event).unwrap();
-        let mut service = GossipService::new(0, None, None);
-        let pipeline = service.attach_ingest(store.clone(), test_config(), None);
-        pipeline.ingest_envelope(&env, None).unwrap();
+        let pipeline = IngestPipeline::new(store.clone(), test_config(), None);
+        pipeline.ingest_envelope(&env).unwrap();
         let kept = stored_expiry(&store, crate::events::CONTENT_CALENDAR_EVENT);
         assert_eq!(kept.len(), 1);
         let usual = now + test_config().message_ttl_seconds;
@@ -2159,9 +1163,8 @@ mod tests {
         let store = test_store();
         let (env, sender) = signed_envelope(0x73, 999);
         trust_sender(&store, &sender);
-        let mut service = GossipService::new(0, None, None);
-        let pipeline = service.attach_ingest(store.clone(), test_config(), None);
-        pipeline.ingest_envelope(&env, None).unwrap();
+        let pipeline = IngestPipeline::new(store.clone(), test_config(), None);
+        pipeline.ingest_envelope(&env).unwrap();
         let ts = env.header.as_ref().unwrap().timestamp;
         assert_eq!(
             stored_expiry(&store, 999),
@@ -2257,12 +1260,11 @@ mod tests {
         };
         let chat_env = build_game_chat_envelope(&alice, "phone", &chat).unwrap();
 
-        let mut service = GossipService::new(0, None, None);
-        let pipeline = service.attach_ingest(store.clone(), test_config(), None);
+        let pipeline = IngestPipeline::new(store.clone(), test_config(), None);
 
-        pipeline.ingest_envelope(&event_env, None).unwrap();
-        pipeline.ingest_envelope(&game_env, None).unwrap();
-        pipeline.ingest_envelope(&chat_env, None).unwrap();
+        pipeline.ingest_envelope(&event_env).unwrap();
+        pipeline.ingest_envelope(&game_env).unwrap();
+        pipeline.ingest_envelope(&chat_env).unwrap();
 
         let guard = store.lock().unwrap();
         let from = now as i64;
@@ -2277,50 +1279,4 @@ mod tests {
         assert_eq!(chats[0].text, "synced line");
     }
 
-    /// Scanner-absent ingest (TINYWEB_CLASSIFIER=off path): with
-    /// NO scanner set on the pipeline, a valid message that would
-    /// otherwise be scanned is stored without panicking and
-    /// produces no monitoring flag.
-    #[test]
-    fn ingest_message_without_scanner_stores_without_flag() {
-        use crate::proto::MessageHeader;
-
-        let store = test_store();
-        let signing = SigningKey::from_bytes(&[0x51; 32]);
-        let pubkey = signing.verifying_key().to_bytes();
-        trust_sender(&store, &pubkey);
-
-        let mut message = Message {
-            header: Some(MessageHeader {
-                version: 1,
-                timestamp: now_epoch(),
-                sender_pubkey: pubkey.to_vec(),
-                recipients_pubkey: vec![pubkey.to_vec()],
-                group_id: Vec::new(),
-            }),
-            payload_nonce: vec![7u8; 24],
-            ephemeral_pubkey: pubkey.to_vec(),
-            payload_ciphertext: vec![0xAB; 16],
-            ..Default::default()
-        };
-        let digest = validation::compute_message_signing_digest(&message).unwrap();
-        message.signature = signing.sign(&digest).to_bytes().to_vec();
-
-        // No set_scanner call: the pipeline has no scanner.
-        let mut service = GossipService::new(0, None, None);
-        let pipeline = service.attach_ingest(store.clone(), test_config(), None);
-        let source: SocketAddr = "127.0.0.1:59984".parse().unwrap();
-        pipeline.ingest_message(&message, Some(source)).unwrap();
-
-        let guard = store.lock().unwrap();
-        assert_eq!(
-            guard.message_store_fetch_recent(&pubkey, 10).unwrap().len(),
-            1,
-            "message should be stored even with no scanner"
-        );
-        assert!(
-            guard.monitoring_flags_list(None, 10).unwrap().is_empty(),
-            "no scanner must produce no monitoring flag"
-        );
-    }
 }

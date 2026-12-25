@@ -12,13 +12,18 @@ pub(crate) mod tables;
 
 use std::fmt;
 
+#[cfg(test)]
 use ed25519_dalek::{Signer, SigningKey};
 use serde_json::{json, Value};
 
 use crate::events::EVENT_ID_SIZE;
 use crate::content::{ContentKind, ReadTable, Rejection, Rules, Sound};
-use crate::keystore::{self, MemberKeystore};
-use crate::proto::{Envelope, EnvelopeHeader};
+use crate::keystore;
+#[cfg(test)]
+use crate::keystore::MemberKeystore;
+use crate::proto::Envelope;
+#[cfg(test)]
+use crate::proto::EnvelopeHeader;
 use crate::store::{DatasetKind, Store, PUBKEY_SIZE};
 use crate::validation;
 
@@ -135,6 +140,7 @@ pub fn parse_event_rsvp_payload(payload: &[u8]) -> Result<([u8; EVENT_ID_SIZE], 
     Ok((decode_event_id(event_hex)?, status.to_string()))
 }
 
+#[cfg(test)]
 fn device_signing(actor: &MemberKeystore, label: &str) -> Result<SigningKey> {
     let ks = actor
         .device_keystore(label)
@@ -144,10 +150,12 @@ fn device_signing(actor: &MemberKeystore, label: &str) -> Result<SigningKey> {
         .map_err(|e| malformed(&format!("device secret invalid: {e}")))
 }
 
+#[cfg(test)]
 fn sign_digest_with(signing: &SigningKey, digest: &[u8; 32]) -> [u8; 64] {
     signing.sign(digest).to_bytes()
 }
 
+#[cfg(test)]
 /// Build one signed event-RSVP envelope.
 pub fn build_event_rsvp_envelope(
     actor: &MemberKeystore,
@@ -167,6 +175,7 @@ pub fn build_event_rsvp_envelope(
     )
 }
 
+#[cfg(test)]
 pub fn build_event_rsvp_envelope_with_keys(
     _actor_member_pubkey: &[u8; PUBKEY_SIZE],
     device_signing: &SigningKey,

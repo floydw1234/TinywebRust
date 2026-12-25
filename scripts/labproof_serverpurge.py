@@ -8,7 +8,8 @@ included), started by scripts/run_serverpurge_scratch.sh:
   Box B (family B box)  PURGE_B_BASE  default https://10.99.43.2:18032
 
 Modes:
-  main           found on A, admit/accept family B on A, confirm roster
+  main           found on A, admit family B on A and invite it; B
+                 accepts from its inbox, which pairs the boxes; confirm roster
                  + event sync to B, founder-remove B on A, then verify
                  on B: /d/hood/* 404, hood absent from GET /datasets,
                  retired files under state/datasets/hood.retired-<ts>,
@@ -21,7 +22,6 @@ Modes:
                  must not come back.
 """
 import glob, hashlib, json, os, struct, sys, time
-from urllib.parse import urlparse
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import labproof_p2p3 as h
 
@@ -29,13 +29,7 @@ A = os.environ.get("PURGE_A_BASE", "https://10.99.42.2:18031")
 B = os.environ.get("PURGE_B_BASE", "https://10.99.43.2:18032")
 A_STATE = os.environ.get("PURGE_A_STATE", "/tmp/serverpurge-a")
 B_STATE = os.environ.get("PURGE_B_STATE", "/tmp/serverpurge-b")
-A_NODE_KEY = f"{A_STATE}/state/keys/node_private.key"
-B_NODE_KEY = f"{B_STATE}/state/keys/node_private.key"
 
-def _host(base): return urlparse(base).hostname or "127.0.0.1"
-A_HOST, B_HOST = _host(A), _host(B)
-A_PORT = int(A.rsplit(":", 1)[1]); B_PORT = int(B.rsplit(":", 1)[1])
-A_GOSSIP, B_GOSSIP = A_PORT + 1000, B_PORT + 1000
 
 RESULTS = []
 def report(name, ok, detail=""):
@@ -89,32 +83,29 @@ def wait_clan_b(timeout=240):
 def retired_dirs():
     return sorted(glob.glob(os.path.join(B_STATE, "state", "datasets", "hood.retired-*")))
 
-def pair_hood():
-    _, ha = h.jhttp("GET", A, "/health"); _, hb = h.jhttp("GET", B, "/health")
-    from nacl.signing import SigningKey
-    a_pk = bytes(SigningKey(open(A_NODE_KEY, 'rb').read()[:32]).verify_key).hex()
-    b_pk = bytes(SigningKey(open(B_NODE_KEY, 'rb').read()[:32]).verify_key).hex()
-    s, v = h.node_req(A_NODE_KEY, "POST", B, "/d/hood/sync/pair/request",
-                      {"node_pubkey": a_pk, "address": A_HOST, "api_port": A_PORT,
-                       "gossip_port": A_GOSSIP, "tls_cert_sha256": ha.get("tls_cert_sha256")})
-    report("pair: A->B hood pair request", s == 200, f"{s} {v}")
-    rid = v.get("request_id")
-    if rid:
-        s2, v2 = h.req(FA, "POST", B, "/d/hood/sync/pair/approve", {"request_id": rid})
-        report("pair: B approves A (hood)", s2 == 200, f"{s2} {v2}")
-    else:
-        report("pair: B approves A (hood)", False, "no request_id")
-    s, v = h.node_req(B_NODE_KEY, "POST", A, "/d/hood/sync/pair/request",
-                      {"node_pubkey": b_pk, "address": B_HOST, "api_port": B_PORT,
-                       "gossip_port": B_GOSSIP, "tls_cert_sha256": hb.get("tls_cert_sha256")})
-    report("pair: B->A hood pair request", s == 200, f"{s} {v}")
-    rid = v.get("request_id")
-    if rid:
-        s2, v2 = h.req(FA, "POST", A, "/d/hood/sync/pair/approve", {"request_id": rid})
-        report("pair: A approves B (hood)", s2 == 200, f"{s2} {v2}")
-    else:
-        report("pair: A approves B (hood)", False, "no request_id")
-    return hb
+def make_invite(expires):
+    """A box-URL invite for family B (same shape as labproof_founding)."""
+    id_bytes = hashlib.sha256(b"serverpurge-invite").digest()[:16]
+    word_key = sha(b"TWREMOTEWORDS1\0" + id_bytes + b"maple river stone")
+    verifier = sha(b"TWREMOTEVERIFIER\0" + word_key)
+    sig = FA.member.sign(sha(b"TWREMOTEINVITE2\0" + id_bytes + bytes([0]) + FA.member_pk + bytes([0])
+                             + sha(HOUSEHOLD_ID.encode()) + le64(expires) + verifier)).signature.hex()
+    return {
+        "invite_id": id_bytes.hex(),
+        "neighborhood_name": CLAN,
+        "neighborhood_dataset": "hood",
+        "neighborhood_founder_pubkey": HOUSEHOLD_ID,
+        "neighborhood_household_id": HOUSEHOLD_ID,
+        "founding_box_url": A,
+        "target_box_url": B,
+        "invited_household_founder_pubkey": FB.member_pk.hex(),
+        "invited_household_name": "Household B",
+        "member_families": [{"household_founder_pubkey": HOUSEHOLD_ID, "household_name": "Founding Household"}],
+        "expires_at": expires,
+        "verifier_hash": verifier.hex(),
+        "sealed_payload": "c2VhbGVkLXNlcnZlcnB1cmdlLWludml0ZQ",
+        "signature": sig,
+    }
 
 def main_mode():
     s, v = h.setup_founder(A, "", FA, "Founder A")
@@ -126,9 +117,6 @@ def main_mode():
     s, v = h.setup_founder(B, "/d/hood", FA, "Founder A")
     report("setup: hood replica seeded on B", s in (200, 409), f"-> {s}")
 
-    hb_health = pair_hood()
-    time.sleep(8)
-
     at = h.now()
     found, admit, accept = clan_sigs(CLAN, "Founding Household", at)
     s, v = h.req(FA, "POST", A, "/d/hood/neighborhood/found",
@@ -138,7 +126,8 @@ def main_mode():
     ok = s == 200 and v.get("clan_config", {}).get("neighborhood_name") == CLAN and v.get("member", {}).get("status") == "active"
     report("found: clan founded on A (config + founding household active)", ok, f"-> {s} {v}")
 
-    # Admit + accept family B directly on A (signed, no TWREQUEST envelope).
+    # Admit family B on A, invite it by box URL, and B accepts from its
+    # Front Door inbox. Accepting pairs the two boxes for the hood.
     at = h.now()
     sig = h.neighborhood_sig(b"TWNBHADMIT\0", FA, FA.member_pk, FB.member_pk, at)
     s, v = h.jhttp("POST", A, "/d/hood/neighborhood/admit",
@@ -147,14 +136,18 @@ def main_mode():
                     "household_name": "Household B", "admitted_at": at, "admit_signature": sig})
     report("admit: family B admitted (pending) on A", s == 200 and v.get("status") == "pending", f"-> {s} {v}")
 
+    inv = make_invite(h.now() + 24 * 3600)
+    s, v = h.req(FA, "POST", A, "/neighborhood/invite", inv)
+    report("invite: delivered box-to-box into B's inbox", s == 200 and v.get("delivered") is True, f"-> {s} {v}")
+
     at = h.now()
     sig = h.neighborhood_sig(b"TWNBHACCEPT\0", FB, FA.member_pk, FB.member_pk, at)
-    s, v = h.jhttp("POST", A, "/d/hood/neighborhood/accept",
-                   {"neighborhood_founder_pubkey": HOUSEHOLD_ID,
-                    "household_founder_pubkey": FB.member_pk.hex(),
-                    "household_name": "Household B", "accepted_at": at, "accept_signature": sig,
-                    "family_roster": roster_body(FB, [FB.member_pk, MB.member_pk], at)})
-    report("accept: family B accepts (active) on A", s == 200 and v.get("status") == "active", f"-> {s} {v}")
+    s, v = h.req(FB, "POST", B, "/frontdoor/inbox/accept",
+                 {"invite_id": inv["invite_id"], "accepted_at": at, "accept_signature": sig,
+                  "family_roster": roster_body(FB, [FB.member_pk, MB.member_pk], at)})
+    ok = s == 200 and v.get("status") == "accepted" and v.get("member", {}).get("status") == "active"
+    report("accept: family B accepts from its inbox (active, boxes paired)", ok, f"-> {s} {v}")
+    _, hb_health = h.jhttp("GET", B, "/health")
 
     # Confirm sync: clan + active B membership replicate to B's hood.
     ok, last = wait_clan_b()

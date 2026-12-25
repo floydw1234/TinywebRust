@@ -10,12 +10,17 @@ pub(crate) mod tables;
 
 use std::fmt;
 
+#[cfg(test)]
 use ed25519_dalek::{Signer, SigningKey};
-use serde_json::{json, Value};
+use serde_json::Value;
+#[cfg(test)]
+use serde_json::json;
 
 use crate::policy::family;
 use crate::content::{ContentKind, Length, ReadTable, Rejection, Rules, Sound, TextLimit, TooLong};
-use crate::keystore::{self, MemberKeystore};
+use crate::keystore;
+#[cfg(test)]
+use crate::keystore::MemberKeystore;
 use crate::proto::{Envelope, EnvelopeHeader};
 use crate::store::{Store, PUBKEY_SIZE};
 use crate::validation;
@@ -120,7 +125,6 @@ pub enum Error {
     TooLong(TooLong),
     BadSignature,
     ActorNotEnrolled(String),
-    NotAuthorized(String),
     /// A permission rule said no.
     Refused(crate::policy::Refusal),
 }
@@ -134,7 +138,6 @@ impl fmt::Display for Error {
             Error::TooLong(e) => e.fmt(f),
             Error::BadSignature => write!(f, "signature does not verify"),
             Error::ActorNotEnrolled(m) => write!(f, "acting device not enrolled/trusted: {m}"),
-            Error::NotAuthorized(m) => write!(f, "not authorized: {m}"),
             Error::Refused(r) => write!(f, "{}", r.message),
         }
     }
@@ -192,6 +195,7 @@ fn decode_hex32(field: &str, name: &str) -> Result<[u8; PUBKEY_SIZE]> {
     Ok(out)
 }
 
+#[cfg(test)]
 fn device_signing(actor: &MemberKeystore, label: &str) -> Result<SigningKey> {
     let ks = actor
         .device_keystore(label)
@@ -201,10 +205,12 @@ fn device_signing(actor: &MemberKeystore, label: &str) -> Result<SigningKey> {
         .map_err(|e| malformed(&format!("device secret invalid: {e}")))
 }
 
+#[cfg(test)]
 fn sign_digest_with(signing: &SigningKey, digest: &[u8; 32]) -> [u8; 64] {
     signing.sign(digest).to_bytes()
 }
 
+#[cfg(test)]
 pub fn chore_definition_payload_json(
     title: &str,
     kid: &[u8; PUBKEY_SIZE],
@@ -243,6 +249,7 @@ pub fn parse_chore_definition_payload(payload: &[u8]) -> Result<(String, [u8; PU
     Ok((title.to_string(), kid, repeat))
 }
 
+#[cfg(test)]
 pub fn chore_update_payload_json(chore_id: i64, action: ChoreAction) -> Vec<u8> {
     json!({
         "chore": chore_id.to_string(),
@@ -273,6 +280,7 @@ pub fn parse_chore_update_payload(payload: &[u8]) -> Result<(i64, ChoreAction)> 
     Err(malformed("chore update missing action field"))
 }
 
+#[cfg(test)]
 pub fn build_chore_definition_envelope(
     actor: &MemberKeystore,
     device_label: &str,
@@ -291,6 +299,7 @@ pub fn build_chore_definition_envelope(
     )
 }
 
+#[cfg(test)]
 pub fn build_chore_definition_envelope_with_keys(
     title: &str,
     kid: &[u8; PUBKEY_SIZE],
@@ -326,6 +335,7 @@ pub fn build_chore_definition_envelope_with_keys(
     Ok(envelope)
 }
 
+#[cfg(test)]
 pub fn build_chore_update_envelope(
     actor: &MemberKeystore,
     device_label: &str,
@@ -337,6 +347,7 @@ pub fn build_chore_update_envelope(
     build_chore_update_envelope_with_keys(chore_id, action, created_at, &device_signing)
 }
 
+#[cfg(test)]
 pub fn build_chore_update_envelope_with_keys(
     chore_id: i64,
     action: ChoreAction,

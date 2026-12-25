@@ -18,7 +18,6 @@ default = ["onnx"]
 onnx = ["dep:ort", "dep:tokenizers"]
 
 [dependencies]
-argon2 = "0.5"
 crypto_secretbox = "0.1"
 crypto_box = { version = "0.9", features = ["salsa20"] }
 curve25519-dalek = "4"

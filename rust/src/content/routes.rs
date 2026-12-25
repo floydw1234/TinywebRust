@@ -243,12 +243,6 @@ pub(crate) fn submit_envelope(
         Some(Then::LogShare(_)) | None => {}
     }
     notify_content_event(state, envelope, &record.owner);
-    // Rebroadcast to peer nodes, as the message path does; the
-    // outcome is identical from the client's view.
-    if let Some(gossip) = &state.gossip {
-        let service = gossip.lock().unwrap();
-        let _ = service.broadcast_envelope(envelope);
-    }
     Ok(Submitted::Accepted)
 }
 

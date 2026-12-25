@@ -29,13 +29,19 @@ pub(crate) mod tables;
 
 use std::fmt;
 
-use ed25519_dalek::{Signature, Signer, SigningKey, Verifier, VerifyingKey};
+use ed25519_dalek::{Signature, Verifier, VerifyingKey};
+#[cfg(test)]
+use ed25519_dalek::{Signer, SigningKey};
 use prost::Message as _;
 use sha2::{Digest, Sha256};
 
 use crate::content::{ContentKind, Keep, ReadTable, Rejection, Rules, Sound, Then};
-use crate::keystore::{self, MemberKeystore};
-use crate::proto::{CallSignal, Envelope, EnvelopeHeader};
+use crate::keystore;
+#[cfg(test)]
+use crate::keystore::MemberKeystore;
+use crate::proto::{CallSignal, Envelope};
+#[cfg(test)]
+use crate::proto::EnvelopeHeader;
 use crate::store::{Store, PUBKEY_SIZE};
 use crate::validation;
 
@@ -128,6 +134,7 @@ fn key_arg<'a>(field: &'a [u8], name: &str) -> Result<&'a [u8; PUBKEY_SIZE]> {
         .map_err(|_| malformed(&format!("{name} is not {PUBKEY_SIZE} bytes")))
 }
 
+#[cfg(test)]
 fn sign_digest_with(signing: &SigningKey, digest: &[u8; 32]) -> Vec<u8> {
     signing.sign(digest).to_bytes().to_vec()
 }
@@ -178,6 +185,7 @@ pub fn call_signal_digest(signal: &CallSignal) -> [u8; 32] {
     h.finalize().into()
 }
 
+#[cfg(test)]
 fn build_envelope(
     created_at: u64,
     device_pk: [u8; 32],
@@ -206,6 +214,7 @@ fn build_envelope(
     Ok(envelope)
 }
 
+#[cfg(test)]
 fn device_signing(actor: &MemberKeystore, label: &str) -> Result<SigningKey> {
     let ks = actor
         .device_keystore(label)
@@ -215,6 +224,7 @@ fn device_signing(actor: &MemberKeystore, label: &str) -> Result<SigningKey> {
         .map_err(|e| malformed(&format!("device secret invalid: {e}")))
 }
 
+#[cfg(test)]
 /// Build one signed call-signal envelope sending `signal`
 /// from the device key `device_label` of member `actor`. The
 /// record's `from_member_pubkey` and `from_device_pubkey`
@@ -235,6 +245,7 @@ pub fn build_call_signal_envelope(
     build_call_signal_envelope_with_keys(&actor_member_pubkey, &device_signing, signal)
 }
 
+#[cfg(test)]
 /// [`build_call_signal_envelope`] with the sending member's
 /// pubkey and device signing key given directly.
 pub fn build_call_signal_envelope_with_keys(
