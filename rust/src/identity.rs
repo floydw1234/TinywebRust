@@ -568,6 +568,14 @@ pub fn family_id_digest(
     hasher.finalize().into()
 }
 
+/// Sign a family id with the founder's member key (`member`), as the
+/// founder's phone does: for a family founded where its key was made.
+pub fn sign_family_id(member: &Keystore, family_id: &[u8; FAMILY_ID_SIZE], created_at: u64) -> Result<Vec<u8>> {
+    let founder: [u8; SIGN_PUBKEY_SIZE] = member.get_public_key()?;
+    let digest = family_id_digest(&founder, family_id, created_at);
+    Ok(signing_key_of(member)?.sign(&digest).to_bytes().to_vec())
+}
+
 /// Verify a family id record (household founder).
 pub fn verify_family_id(
     household_founder: &[u8; SIGN_PUBKEY_SIZE],

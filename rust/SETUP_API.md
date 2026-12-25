@@ -48,6 +48,16 @@ Five fields are required; `recovery_pubkey` is optional.
 | `device_pubkey` | string | Hex, 32 bytes. The first device's Ed25519 public key. |
 | `device_cert` | string | Hex of the serialized `DeviceCertificate` protobuf (see "Device certificates" below). Must bind exactly `member_pubkey` + `device_pubkey`. |
 | `recovery_pubkey` | string | Optional. Hex, 32 bytes. Absent → setup succeeds, no `recovery_approvers` row; valid → recorded; malformed → 400. |
+| `family_id` | string | Optional, with the next two: all three or none. Hex, 32 random bytes the phone picks: the family's id (`GET`/`POST /family/id`). |
+| `family_id_created_at` | number | Unix seconds the id was made. |
+| `family_id_signature` | string | Hex. The founding member key's signature over the family id digest (`TWFAMILYID`), as `POST /family/id` takes it. Not by `member_pubkey`, or only some of the three → 400, and nothing is founded. |
+
+A family founded with `family_id` has its id from the start, so it can
+found or join a neighborhood at once. Without it (phones from before
+family ids) the founder's phone gives the family its id with
+`POST /family/id` when it next connects. The `bootstrap-founder` CLI
+makes the founder's key itself, so it always founds the family with an
+id.
 
 Example:
 

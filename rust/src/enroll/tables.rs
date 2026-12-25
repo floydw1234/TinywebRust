@@ -550,6 +550,7 @@ impl Store {
         cert_bytes: &[u8],
         cert_hash: &[u8; 32],
         recovery_pubkey: Option<&[u8; PUBKEY_SIZE]>,
+        family_id: Option<&crate::family::tables::FamilyId>,
         now: u64,
     ) -> Result<()> {
         if cert.member_pubkey != member_pubkey[..] {
@@ -559,6 +560,11 @@ impl Store {
         }
         crate::identity::verify_device_certificate(cert, now)
             .map_err(|e| invalid(&format!("device certificate rejected: {e}")))?;
+        if let Some(record) = family_id {
+            if record.household_founder_pubkey != *member_pubkey || !record.signature_valid() {
+                return Err(invalid("the family id is not signed by the founder"));
+            }
+        }
         let tx = self.conn.unchecked_transaction()?;
         let existing: i64 = tx.query_row("SELECT COUNT(*) FROM users", [], |row| row.get(0))?;
         if existing > 0 {
@@ -579,6 +585,13 @@ impl Store {
             tx.execute(
                 "INSERT INTO recovery_approvers (recovery_pubkey, label, created_at) VALUES (?, ?, ?)",
                 params![&recovery_pubkey[..], "backup card", now as i64],
+            )?;
+        }
+        // A family is founded with its id, so it never has to be given one.
+        if let Some(record) = family_id {
+            tx.execute(
+                "INSERT INTO household_config (key, value, updated_by, updated_at) VALUES ('family_id', ?, ?, ?)",
+                params![record.to_json().to_string(), &member_pubkey[..], record.created_at as i64],
             )?;
         }
         let device_pubkey: [u8; PUBKEY_SIZE] = cert

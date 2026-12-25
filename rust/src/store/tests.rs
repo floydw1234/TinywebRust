@@ -2343,6 +2343,7 @@ fn founder_setup_refuses_nonempty_household_and_writes_nothing() {
             &cert_bytes,
             &cert_hash,
             Some(&recovery_pk),
+            None,
             NOW,
         )
         .unwrap_err();
@@ -2384,6 +2385,7 @@ fn founder_setup_rolls_back_when_recovery_insert_conflicts() {
             &cert_bytes,
             &cert_hash,
             Some(&recovery_pk),
+            None,
             NOW,
         )
         .is_err());
@@ -2415,6 +2417,7 @@ fn founder_setup_refuses_cert_for_another_member() {
             &cert,
             &cert_bytes,
             &cert_hash,
+            None,
             None,
             NOW,
         )

@@ -881,6 +881,16 @@ pub fn bootstrap_founder_in_store(
 
     let cert_bytes = cert.encode_to_vec();
     let cert_hash: [u8; 32] = Sha256::digest(&cert_bytes).into();
+    // The founder's key is made here, so the family's id is signed here
+    // too: a family is founded with its id.
+    let mut id = [0u8; identity::FAMILY_ID_SIZE];
+    getrandom::getrandom(&mut id).map_err(|e| format!("could not pick the family's id: {e}"))?;
+    let family_id = family::tables::FamilyId {
+        id,
+        household_founder_pubkey: member_pubkey,
+        created_at: now,
+        signature: identity::sign_family_id(member.member_keystore(), &id, now).map_err(|e| e.to_string())?,
+    };
     store
         .founder_setup(
             &member_pubkey,
@@ -889,6 +899,7 @@ pub fn bootstrap_founder_in_store(
             &cert_bytes,
             &cert_hash,
             Some(&recovery_pubkey),
+            Some(&family_id),
             now,
         )
         .map_err(|e| match e {
@@ -2749,6 +2760,10 @@ mod tests {
         assert_eq!(&boot.member_secret[32..], &boot.member_pubkey[..]);
         assert_eq!(&boot.device_secret[32..], &boot.device_pubkey[..]);
         assert_eq!(&boot.recovery_secret[32..], &boot.recovery_pubkey[..]);
+        // The family is founded with its id, signed by the founder.
+        let family_id = store.family_id().unwrap().expect("the family has its id");
+        assert_eq!(family_id.household_founder_pubkey, boot.member_pubkey);
+        assert!(family_id.signature_valid());
         // A second bootstrap is refused and changes nothing.
         let again = bootstrap_founder_in_store(&store, "Second", "phone", now);
         assert!(again.is_err());

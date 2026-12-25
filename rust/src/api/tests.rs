@@ -9884,6 +9884,61 @@ fn setup_created_founder_device_can_approve_a_subsequent_enrollment() {
     );
 }
 
+/// A founding body as a phone sends it now: with the family's id.
+fn setup_founder_body_with_family_id(founder: &TestIdentity, record: &crate::family::tables::FamilyId) -> Vec<u8> {
+    json!({
+        "display_name": "Founder",
+        "device_label": "phone",
+        "member_pubkey": hex_encode(&founder.member_pk),
+        "device_pubkey": hex_encode(&founder.device_pk),
+        "device_cert": hex_encode(&founder.cert.encode_to_vec()),
+        "family_id": hex_encode(&record.id),
+        "family_id_created_at": record.created_at,
+        "family_id_signature": hex_encode(&record.signature),
+    })
+    .to_string()
+    .into_bytes()
+}
+
+#[test]
+fn setup_founder_with_family_id_founds_the_family_with_its_id() {
+    let state = empty_state();
+    let now = now_epoch();
+    let founder = make_identity(11, 12, "phone", now);
+    let record = family_id_record(&founder, now);
+    let mut req = bare_request("POST", "/setup/founder");
+    req.body = setup_founder_body_with_family_id(&founder, &record);
+    let resp = handle_request(&state, &req);
+    assert_eq!(resp.status, 200, "{}", String::from_utf8_lossy(&resp.body));
+    assert_eq!(state.store.lock().unwrap().family_id().unwrap(), Some(record.clone()));
+    // GET /family/id reads it back to everyone in the family.
+    let resp = handle_request(&state, &signed_request(&founder.member, &founder.member_pk, "GET", "/family/id", "", now_epoch()));
+    assert_eq!(resp.status, 200);
+    let body: serde_json::Value = serde_json::from_slice(&resp.body).unwrap();
+    assert_eq!(body["family_id"], hex_encode(&record.id));
+}
+
+#[test]
+fn setup_founder_refuses_a_family_id_someone_else_signed_and_founds_nothing() {
+    let state = empty_state();
+    let now = now_epoch();
+    let founder = make_identity(11, 12, "phone", now);
+    let stranger = make_identity(21, 22, "phone", now);
+    let mut record = family_id_record(&stranger, now);
+    let mut req = bare_request("POST", "/setup/founder");
+    req.body = setup_founder_body_with_family_id(&founder, &record);
+    assert_eq!(handle_request(&state, &req).status, 400);
+    // Half a record is refused too.
+    record.signature = Vec::new();
+    let mut body: serde_json::Value = serde_json::from_slice(&setup_founder_body_with_family_id(&founder, &record)).unwrap();
+    body.as_object_mut().unwrap().remove("family_id_signature");
+    req.body = body.to_string().into_bytes();
+    assert_eq!(handle_request(&state, &req).status, 400);
+    let store = state.store.lock().unwrap();
+    assert_eq!(store.user_count().unwrap(), 0);
+    assert_eq!(store.family_id().unwrap(), None);
+}
+
 #[test]
 fn setup_founder_without_recovery_pubkey_creates_no_recovery_approver() {
     let state = empty_state();

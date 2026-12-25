@@ -15,6 +15,31 @@ fn setup_reject(reason: &str) {
     eprintln!("api setup: rejected founder: {reason}");
 }
 
+/// The family id a founding phone sent with the founder, if it sent
+/// one: all three fields or none, signed by the founder's member key.
+fn founding_family_id(
+    body: &serde_json::Value,
+    member_pubkey: &[u8; 32],
+) -> Result<Option<crate::family::tables::FamilyId>, &'static str> {
+    let fields = ["family_id", "family_id_created_at", "family_id_signature"];
+    let sent = fields.iter().filter(|f| body.get(**f).is_some_and(|v| !v.is_null())).count();
+    if sent == 0 {
+        return Ok(None);
+    }
+    if sent != fields.len() {
+        return Err("family id sent without all of family_id, family_id_created_at and family_id_signature");
+    }
+    let record = json!({
+        "family_id": body["family_id"],
+        "household_founder_pubkey": hex_encode(member_pubkey),
+        "created_at": body["family_id_created_at"],
+        "signature": body["family_id_signature"],
+    });
+    crate::family::tables::FamilyId::from_json(&record)
+        .map(Some)
+        .ok_or("family id is malformed or not signed by the founder's member key")
+}
+
 /// `GET /setup/status` — unauthenticated first-run probe.
 /// Replies `{"fresh": bool, "member_count": number}`; `fresh`
 /// is true iff the household has zero members.
@@ -51,7 +76,14 @@ pub(crate) fn handle_setup_status(state: &ApiState) -> Response {
 /// `recovery_pubkey` is supplied, that key recorded as a `backup card`
 /// record, and a
 /// `founder` enrollment audit record with an empty approval
-/// signature. Replies `{"member_pubkey": hex, "device_pubkey": hex}`.
+/// signature. A phone also sends the family's id, made and signed
+/// by the new founder's member key as `POST /family/id` takes it:
+/// `family_id` (hex), `family_id_created_at` and
+/// `family_id_signature` (hex). It is written with the founder, so
+/// the family has its id from the start. They are optional, for
+/// phones from before family ids: such a family is given its id by
+/// the founder's phone when it next connects.
+/// Replies `{"member_pubkey": hex, "device_pubkey": hex}`.
 pub(crate) fn handle_setup_founder(state: &ApiState, request: &Request) -> Response {
     if state.is_neighborhood {
         setup_reject("founder setup refused on a neighborhood dataset");
@@ -147,6 +179,13 @@ pub(crate) fn handle_setup_founder(state: &ApiState, request: &Request) -> Respo
         setup_reject(&format!("{context}: device certificate rejected: {e}"));
         return Response::json_error(400, "Device certificate rejected");
     }
+    let family_id = match founding_family_id(&body, &member_pubkey) {
+        Ok(record) => record,
+        Err(reason) => {
+            setup_reject(&format!("{context}: {reason}"));
+            return Response::json_error(400, "Missing or invalid family_id, family_id_created_at or family_id_signature");
+        }
+    };
     // All validation is done before any write; the four bootstrap
     // records commit in one store transaction (Store::founder_setup
     // owns the empty-household guard, mapped to 409 here).
@@ -158,6 +197,7 @@ pub(crate) fn handle_setup_founder(state: &ApiState, request: &Request) -> Respo
         &cert_bytes,
         &cert_hash,
         recovery_pubkey.as_ref(),
+        family_id.as_ref(),
         now,
     ) {
         if matches!(e, crate::store::Error::FounderHouseholdNotEmpty { .. }) {
