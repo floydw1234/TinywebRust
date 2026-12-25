@@ -751,10 +751,9 @@ pub(crate) fn handle_frontdoor_accept(
             return Response::json_error(403, "This invitation names a different household");
         }
     }
-    if invite.invited_household_name.is_empty() {
-        founding_reject("accept by a household with no name");
-        return Response::json_error(400, "Give your family a name first, then accept");
-    }
+    // A family's name is an introduction, not a requirement: an unnamed
+    // family joins by its founder key and family id like any other, and
+    // the founding box shows it by its founder until it names itself.
     let Some(node) = state.node_key() else {
         founding_reject("accept: this box has no node key to pair with");
         return Response::json_error(500, "Node key unavailable");

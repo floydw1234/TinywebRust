@@ -3519,21 +3519,18 @@ fn nameless_phone_invite_resolves_to_own_household_and_accepts() {
     assert_eq!(resp.status, 403, "founder-mismatch accept: {}", String::from_utf8_lossy(&resp.body));
     assert!(String::from_utf8_lossy(&resp.body).contains("names a different household"));
 
-    // Unresolvable: no household name on this box's record, so the
-    // invite stays nameless and accept refuses it honestly.
+    // Unnamed: no household name on this box's record, so the invite
+    // stays nameless, and a name is not required to accept it. The
+    // accept goes on to the founding box exactly as a named one does
+    // (502 here only because this test has no founding box to reach).
     let (invite_u, payload_u) = make_invite(0xA5, None, &unnamed.member_pk);
     let resp = deliver(&state_u, &payload_u);
-    assert_eq!(resp.status, 200, "deliver unresolvable: {}", String::from_utf8_lossy(&resp.body));
+    assert_eq!(resp.status, 200, "deliver unnamed: {}", String::from_utf8_lossy(&resp.body));
     let v: serde_json::Value = serde_json::from_slice(&resp.body).unwrap();
     assert_eq!(v["invited_household_name"], "");
     let resp = accept(&state_u, &unnamed, &invite_u, now + 34);
-    assert_eq!(resp.status, 400, "unresolvable accept: {}", String::from_utf8_lossy(&resp.body));
-    assert!(String::from_utf8_lossy(&resp.body).contains("Give your family a name first"));
-    // Naming the family afterwards is enough; the invite is not stuck.
-    state_u.store.lock().unwrap().household_set_name("Household U", &unnamed.member_pk, now).unwrap();
-    assert!(inbox_names(&state_u, &unnamed).contains(&(invite_u.clone(), "Household U".to_string())));
-    let resp = accept(&state_u, &unnamed, &invite_u, now + 34);
-    assert_eq!(resp.status, 502, "named accept: {}", String::from_utf8_lossy(&resp.body));
+    assert_eq!(resp.status, 502, "unnamed accept: {}", String::from_utf8_lossy(&resp.body));
+    assert!(!String::from_utf8_lossy(&resp.body).contains("name first"));
 }
 
 /// Hood founder admission, phone-shaped end to end (briefs
