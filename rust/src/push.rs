@@ -101,7 +101,6 @@ pub enum Category {
     GroupMention,
     Announcement,
     FrontdoorJoinRequest,
-    FrontdoorUpdate,
     NeighborhoodInvite,
     NeighborhoodKnock,
     WatchInvite,
@@ -112,30 +111,7 @@ pub enum Category {
     CalendarAdded,
     PhotoWall,
     Bulletin,
-    Membership,
 }
-
-/// Every category, in control-table order.
-pub const CATEGORIES: &[Category] = &[
-    Category::Call,
-    Category::DirectMessage,
-    Category::GroupMessage,
-    Category::GroupMention,
-    Category::Announcement,
-    Category::FrontdoorJoinRequest,
-    Category::FrontdoorUpdate,
-    Category::NeighborhoodInvite,
-    Category::NeighborhoodKnock,
-    Category::WatchInvite,
-    Category::GameInvite,
-    Category::YourTurn,
-    Category::GameEnded,
-    Category::CalendarReminder,
-    Category::CalendarAdded,
-    Category::PhotoWall,
-    Category::Bulletin,
-    Category::Membership,
-];
 
 impl Category {
     pub fn as_str(self) -> &'static str {
@@ -146,7 +122,6 @@ impl Category {
             Category::GroupMention => "group_mention",
             Category::Announcement => "announcement",
             Category::FrontdoorJoinRequest => "frontdoor_join_request",
-            Category::FrontdoorUpdate => "frontdoor_update",
             Category::NeighborhoodInvite => "neighborhood_invite",
             Category::NeighborhoodKnock => "neighborhood_knock",
             Category::WatchInvite => "watch_invite",
@@ -157,12 +132,7 @@ impl Category {
             Category::CalendarAdded => "calendar_added",
             Category::PhotoWall => "photo_wall",
             Category::Bulletin => "bulletin",
-            Category::Membership => "membership",
         }
-    }
-
-    pub fn from_str(text: &str) -> Option<Category> {
-        CATEGORIES.iter().copied().find(|c| c.as_str() == text)
     }
 
     /// Message categories a per-person mute applies to.
@@ -226,7 +196,6 @@ pub fn default_decision(
         (Category::Announcement, false) => Instant,
         (Category::Announcement, true) => Digest,
         (Category::FrontdoorJoinRequest, _) => Instant,
-        (Category::FrontdoorUpdate, _) => Digest,
         // Founder-aimed neighborhood invites buzz like a knock (Dec 21 #2).
         (Category::NeighborhoodInvite, _) => Instant,
         (Category::NeighborhoodKnock, _) => Instant,
@@ -239,7 +208,6 @@ pub fn default_decision(
         (Category::CalendarAdded, _) => Off,
         (Category::PhotoWall, _) => Off,
         (Category::Bulletin, _) => Digest,
-        (Category::Membership, _) => Digest,
     };
     if is_kid_role(role) && adult == Instant && category != Category::Call {
         Digest

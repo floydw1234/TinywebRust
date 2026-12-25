@@ -526,19 +526,6 @@ impl Store {
         Ok(n > 0)
     }
 
-    /// Remove one parent–child link. Missing rows are not an error.
-    pub fn parent_link_remove(
-        &self,
-        parent_member_pubkey: &[u8; PUBKEY_SIZE],
-        child_member_pubkey: &[u8; PUBKEY_SIZE],
-    ) -> Result<()> {
-        self.conn.execute(
-            "DELETE FROM parent_links WHERE parent_member_pubkey = ? AND child_member_pubkey = ?",
-            params![&parent_member_pubkey[..], &child_member_pubkey[..]],
-        )?;
-        Ok(())
-    }
-
     /// All recorded parents of a child member.
     pub fn parents_of(
         &self,

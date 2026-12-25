@@ -3,13 +3,10 @@ import {
   getLocation,
   getLocationHistory,
   getUsers,
-  submitLocation,
   type NodeUser,
 } from '../api'
-import { fromHex, shortHex } from '../utils/hex'
-import keyStore from '../utils/keystore'
-import { createSignedLocationEnvelope } from '../utils/envelope'
-import { serializeEnvelope, type LocationUpdateData } from '../utils/protobuf'
+import { shortHex } from '../utils/hex'
+import { type LocationUpdateData } from '../utils/protobuf'
 
 interface Props {
   identity: string | null
@@ -69,14 +66,6 @@ export default function Location({ identity }: Props) {
   const [limit, setLimit] = useState(50)
   const [offset, setOffset] = useState(0)
 
-  const [lat, setLat] = useState('')
-  const [lon, setLon] = useState('')
-  const [accuracy, setAccuracy] = useState('10')
-  const [placeName, setPlaceName] = useState('')
-  const [extraRecipients, setExtraRecipients] = useState('')
-  const [postStatus, setPostStatus] = useState('')
-  const [busy, setBusy] = useState(false)
-
   const myHex = identity || ''
 
   useEffect(() => {
@@ -112,58 +101,6 @@ export default function Location({ identity }: Props) {
     } catch (e) {
       setHistory([])
       setHistoryErr(e instanceof Error ? e.message : String(e))
-    }
-  }
-
-  const useMyLocation = () => {
-    if (!navigator.geolocation) {
-      setPostStatus('Geolocation is not available in this browser/context.')
-      return
-    }
-    navigator.geolocation.getCurrentPosition(
-      (pos) => {
-        setLat(pos.coords.latitude.toFixed(6))
-        setLon(pos.coords.longitude.toFixed(6))
-        setAccuracy(String(Math.round(pos.coords.accuracy)))
-      },
-      (err) => setPostStatus(`Geolocation failed: ${err.message} (note: browsers may block it over plain HTTP)`),
-    )
-  }
-
-  const doPost = async () => {
-    const latNum = parseFloat(lat)
-    const lonNum = parseFloat(lon)
-    if (Number.isNaN(latNum) || Number.isNaN(lonNum)) {
-      setPostStatus('Enter numeric latitude and longitude.')
-      return
-    }
-    setBusy(true)
-    setPostStatus('Encrypting, signing, submitting…')
-    try {
-      // Recipients: ourselves (as in the C web-ui) plus any extra pubkeys.
-      const recipientHexes = [myHex]
-      for (const h of extraRecipients.split(/[\s,]+/).filter(Boolean)) recipientHexes.push(h)
-      const recipients = recipientHexes.map((h) => fromHex(h))
-      const req = await createSignedLocationEnvelope(
-        {
-          lat: latNum,
-          lon: lonNum,
-          accuracy_m: parseInt(accuracy || '0', 10) || 0,
-          timestamp: Math.floor(Date.now() / 1000),
-          location_name: placeName,
-        },
-        recipients,
-      )
-      const res = await submitLocation(serializeEnvelope(req))
-      setPostStatus(`Posted: ${JSON.stringify(res)}`)
-      if (target === myHex) {
-        void doLatest()
-        void doHistory()
-      }
-    } catch (e) {
-      setPostStatus(`Post failed: ${e instanceof Error ? e.message : String(e)}`)
-    } finally {
-      setBusy(false)
     }
   }
 
@@ -274,50 +211,6 @@ export default function Location({ identity }: Props) {
         {history.length === 0 && !historyErr && <p className="status-line">No history loaded.</p>}
       </div>
 
-      <div className="card">
-        <h2>Post a location update (POST /location/update)</h2>
-        <div className="row">
-          <label>
-            lat{' '}
-            <input type="text" value={lat} onChange={(e) => setLat(e.target.value)} placeholder="40.7608" style={{ width: 110 }} />
-          </label>
-          <label>
-            lon{' '}
-            <input type="text" value={lon} onChange={(e) => setLon(e.target.value)} placeholder="-111.8910" style={{ width: 110 }} />
-          </label>
-          <label>
-            accuracy m{' '}
-            <input type="text" value={accuracy} onChange={(e) => setAccuracy(e.target.value)} style={{ width: 60 }} />
-          </label>
-          <label>
-            name{' '}
-            <input type="text" value={placeName} onChange={(e) => setPlaceName(e.target.value)} placeholder="Salt Lake City" />
-          </label>
-          <button className="secondary" onClick={useMyLocation}>
-            Use my current location
-          </button>
-        </div>
-        <label className="field">
-          Extra recipient pubkeys (comma/space separated hex). You are always a recipient, as in the
-          C web-ui, so you can read your own updates back.
-        </label>
-        <input
-          type="text"
-          value={extraRecipients}
-          onChange={(e) => setExtraRecipients(e.target.value)}
-          style={{ width: '100%', boxSizing: 'border-box' }}
-          placeholder="optional…"
-        />
-        <div className="row" style={{ marginTop: 10 }}>
-          <button onClick={doPost} disabled={busy}>
-            Post update
-          </button>
-          <span className="status-line">
-            Signed as {shortHex(keyStore.getPublicKeyHex())}
-          </span>
-        </div>
-        {postStatus && <p className="status-line">{postStatus}</p>}
-      </div>
     </div>
   )
 }

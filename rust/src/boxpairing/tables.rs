@@ -115,18 +115,6 @@ impl Store {
         }
     }
 
-    pub fn box_pair_list_pending(&self) -> Result<Vec<BoxPairRequest>> {
-        let mut stmt = self.conn.prepare(
-            "SELECT id, node_pubkey, address, gossip_port, api_port, tls_cert_sha256, status, requested_at, resolved_at FROM box_pair_requests WHERE status = 'pending' ORDER BY requested_at ASC, id ASC",
-        )?;
-        let rows = stmt.query_map([], box_pair_from_row)?;
-        let mut out = Vec::new();
-        for row in rows {
-            out.push(row?);
-        }
-        Ok(out)
-    }
-
     /// Mark a pending request approved and enroll the peer in
     /// `node_trust` and `gossip_peers`. Returns `false` when no
     /// matching pending row exists.

@@ -87,14 +87,6 @@ message ConversationMetadata {
 }
 
 // --- Safety & Control ---
-message LocationUpdate {
-  double lat = 1;
-  double lon = 2;
-  uint32 accuracy_m = 3;
-  uint64 timestamp = 4;
-  string location_name = 5;        // Optional: "Home", "School", etc.
-}
-
 message EmergencyAlert {
   uint32 alert_type = 1;           // 1=medical, 2=safety, 3=fire, 4=other
   string message = 2;

@@ -1,46 +1,15 @@
-import sodium from 'libsodium-wrappers'
 // SHA-256 comes from @noble/hashes: the standard libsodium-wrappers build
 // does not export crypto_hash_sha256 (it exists only in the -sumo build).
 import { sha256 } from '@noble/hashes/sha2.js'
-import keyStore from './keystore'
-import { encryptPayloadMulti } from './encryption'
-import {
-  CONTENT_LOCATION_UPDATE,
-  encodeLocationUpdate,
-  type ClientRequestHeaderData,
-  type LocationUpdateData,
-  type TinyClientRequest,
-} from './protobuf'
+import { type ClientRequestHeaderData } from './protobuf'
 
 /**
- * Location submission construction + signing.
- *
- * A location submission is an **Envelope** on the wire: the node
- * validates it with the gossip envelope validation, stores it as an
- * envelope, and gossips it to peers as an envelope — and every
- * envelope in the system is verified over the envelope signing
- * digest:
+ * The envelope signing digest every bench envelope builder signs:
  *
  * Digest = SHA256( "TWENVELOPE\0" || header fields (little-endian) ||
  *                  SHA256(ciphertext) )
  *
  * (matching rust/src/validation.rs `compute_envelope_signing_digest`).
- *
- * The C web-ui this page was ported from instead built a
- * ClientRequest and signed the client-request digest (same field
- * layout, but the "TWCLIENTREQ\0" domain). The C node accepted that
- * because it unpacked ClientRequests and converted them; the Rust
- * node treats the submission as the envelope it is, so a
- * TWCLIENTREQ-signed submission is rejected with "invalid
- * signature". ClientRequest and Envelope share an identical wire
- * layout, so the encoded bytes are the same either way — only the
- * signing domain differs.
- *
- * The content type is 33 (CONTENT_LOCATION_UPDATE in
- * envelope.proto), which is what the node's envelope dispatcher
- * routes to the location handler. The old C web-ui used 1 here,
- * which is CONTENT_USER_REGISTRATION — that looks like a bug in the
- * old UI.
  */
 
 function u32le(v: number): Uint8Array {
@@ -87,42 +56,4 @@ export function computeEnvelopeDigest(
     offset += p.length
   }
   return sha256(combined)
-}
-
-/**
- * Build a signed Envelope carrying a LocationUpdate, encrypted to
- * the given Ed25519 recipient pubkeys. (The returned object uses the
- * shared ClientRequest/Envelope layout type; serialize it with
- * `serializeEnvelope`.)
- */
-export async function createSignedLocationEnvelope(
-  location: LocationUpdateData,
-  recipientPubkeys: Uint8Array[],
-): Promise<TinyClientRequest> {
-  await sodium.ready
-  await keyStore.init()
-  if (!keyStore.isKeypairLoaded()) {
-    throw new Error('No keypair loaded. Generate or import an identity first.')
-  }
-
-  const locationBytes = encodeLocationUpdate(location)
-  const encryptionPubkeys = recipientPubkeys.map((pk) =>
-    sodium.crypto_sign_ed25519_pk_to_curve25519(pk),
-  )
-  const encryptedPayload = await encryptPayloadMulti(locationBytes, encryptionPubkeys)
-
-  const header: ClientRequestHeaderData = {
-    version: 1,
-    contentType: CONTENT_LOCATION_UPDATE,
-    schemaVersion: 1,
-    timestamp: Math.floor(Date.now() / 1000),
-    senderPubkey: keyStore.getPublicKey(),
-    recipientsPubkey: recipientPubkeys,
-    groupId: null,
-  }
-
-  const digest = computeEnvelopeDigest(header, encryptedPayload.ciphertext)
-  const signature = sodium.crypto_sign_detached(digest, keyStore._getPrivateKey())
-
-  return { header, encryptedPayload, signature }
 }

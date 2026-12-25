@@ -16,11 +16,6 @@ pub fn post_announcement(role: Option<HouseholdMemberRole>) -> Verdict {
     family_founder_only(role, "Only a family's founder can post announcements in the neighborhood")
 }
 
-/// Let another box sync with the neighborhood's, or turn it away.
-pub fn decide_box_pairing(role: Option<HouseholdMemberRole>) -> Verdict {
-    family_founder_only(role, "Only a family's founder may approve or deny box pairing here")
-}
-
 /// Start letting someone's phone in.
 pub fn approve_newcomer(role: Option<HouseholdMemberRole>) -> Verdict {
     family_founder_only(role, "Only household admins may let someone join")
@@ -79,14 +74,14 @@ pub fn act_as_family(actor: &MemberKey, family_founder: &MemberKey) -> Verdict {
 
 // -- Guest visits -----------------------------------------------------
 
-/// Let a guest in, turn them away, or end the visit early. `host_role`
-/// is the person's role in the family being visited.
+/// Let a guest in or turn them away. `host_role` is the person's role
+/// in the family being visited.
 pub fn decide_visit(host_role: Option<HouseholdMemberRole>) -> Verdict {
     match host_role {
         Some(HouseholdMemberRole::Founder | HouseholdMemberRole::SuperUser) => Ok(()),
         _ => Err(Refusal::forbidden(
             "host_parent_only",
-            "Only the host founder or a host super user may admit, deny, or revoke a guest visit",
+            "Only the host founder or a host super user may admit or deny a guest visit",
         )),
     }
 }
@@ -99,18 +94,6 @@ pub fn ask_to_visit(in_visitors_family: bool) -> Verdict {
         Err(Refusal::forbidden(
             "visitor_family_only",
             "Only the visitor or someone in their family can ask to visit",
-        ))
-    }
-}
-
-/// Go home: the guest, or someone in their family for them.
-pub fn end_visit(actor: &MemberKey, visitor: &MemberKey, in_visitors_family: bool) -> Verdict {
-    if actor == visitor || in_visitors_family {
-        Ok(())
-    } else {
-        Err(Refusal::forbidden(
-            "visitor_family_only",
-            "Only the guest or someone in their family may end this visit",
         ))
     }
 }

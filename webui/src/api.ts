@@ -304,16 +304,6 @@ export async function getConversation(
   return deserializeMessageList(r.bytes)
 }
 
-export async function submitLocation(requestBytes: Uint8Array): Promise<unknown> {
-  const r = await rawFetch('POST', '/location/update', {
-    signed: true,
-    headers: { 'Content-Type': 'application/x-protobuf' },
-    body: requestBytes as BodyInit,
-  })
-  throwIfError(r, 'Failed to submit location')
-  return r.json ?? r.text
-}
-
 /** Decode + decrypt one stored location record (Envelope or ClientRequest bytes, hex). */
 export async function decryptLocationRecord(
   dataHex: string,
@@ -1528,10 +1518,6 @@ export async function getMonitoringMessagesRaw(memberHex: string, limit?: number
 
 export async function getMonitoringFlagsRaw(memberHex: string): Promise<ApiResult> {
   return rawFetch('GET', `/monitoring/flags?member=${encodeURIComponent(memberHex)}`, { signed: true })
-}
-
-export async function getBoxCapabilitiesRaw(): Promise<ApiResult> {
-  return rawFetch('GET', '/family/box-capabilities', { signed: true })
 }
 
 export async function getFamilyMonitoringRaw(): Promise<ApiResult> {

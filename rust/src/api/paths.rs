@@ -22,8 +22,7 @@ pub(crate) fn guest_shared_route(r: &Route, method: &str) -> bool {
         | Route::EventRsvps
         | Route::Announcements
         | Route::Reactions
-        | Route::NeighborhoodVisits
-        | Route::NeighborhoodVisitLeave => true,
+        | Route::NeighborhoodVisits => true,
         Route::Event { .. } => method == "GET" || method == "POST",
         Route::Blob { .. } => method == "GET" || method == "PUT" || method == "HEAD",
         _ => false,
@@ -61,8 +60,6 @@ pub enum Route {
     Conversations,
     /// `GET /users` (userMessagesApi.c)
     Users,
-    /// `POST /location/update` (locationApi.c)
-    LocationUpdate,
     /// `GET /location/:user_id` (locationApi.c)
     Location { user_id: String },
     /// `GET /location/history/:user_id` (locationApi.c)
@@ -128,8 +125,6 @@ pub enum Route {
     Blob { blob_id: String },
     /// `GET|POST /household/config` — enabled Apps (Phase D1).
     HouseholdConfig,
-    /// `GET|POST|DELETE /family/parent-links` — parent–child links.
-    FamilyParentLinks,
     /// `GET|POST /family/roles` — flat household member roles.
     FamilyRoles,
     /// `GET|PUT /family/visibility` — parental visibility per child.
@@ -144,8 +139,6 @@ pub enum Route {
     MonitoringFlags,
     /// `GET|PUT /family/monitoring` — founder-only monitoring switch.
     FamilyMonitoring,
-    /// `GET|PUT /family/box-capabilities` — per-box key-holder flags.
-    FamilyBoxCapabilities,
     /// `POST /family/remove` — remove a household member.
     FamilyRemove,
     /// `GET /watch/items` — Watch library listing.
@@ -167,8 +160,6 @@ pub enum Route {
     PushRegister,
     /// `POST /push/unregister` — delete the caller's push token.
     PushUnregister,
-    /// `GET|PUT /push/controls` — the caller's notification controls in this dataset.
-    PushControls,
     /// `GET /watch/tv` — current living-room TV state.
     WatchTv,
     /// `GET /watch/couch` — currently seated members for the TV session.
@@ -197,8 +188,6 @@ pub enum Route {
     Chores,
     /// `GET /sync/fingerprint` — this box's household sync fingerprint.
     SyncFingerprint,
-    /// `POST /sync/checkin` — compare a peer's fingerprint against ours.
-    SyncCheckin,
     /// `GET /sync/digests` — every record digest this box holds.
     SyncDigests,
     /// `POST /sync/pull` — serve the records a peer lacks, by digest.
@@ -211,18 +200,10 @@ pub enum Route {
     SyncBlob,
     /// `GET /sync/status` — per-peer sync state for the app.
     SyncStatus,
-    /// `GET /sync/peers` — gossip address book (enrolled devices).
-    SyncPeers,
     /// `GET /sync/roster` — node-signed household roster snapshot.
     SyncRoster,
     /// `POST /sync/pair/request` — a new box introduces itself.
     SyncPairRequest,
-    /// `GET /sync/pair/pending` — pending box-pair requests.
-    SyncPairPending,
-    /// `POST /sync/pair/approve` — parent approves a box pair.
-    SyncPairApprove,
-    /// `POST /sync/pair/deny` — parent denies a box pair.
-    SyncPairDeny,
     /// `GET /sync/pair/status` — requesting box polls approval.
     SyncPairStatus,
     /// `GET /sync/message-digests` — every chat message digest held.
@@ -255,10 +236,6 @@ pub enum Route {
     NeighborhoodVisitAdmit,
     /// `POST /neighborhood/visit/deny` — host founder denies a knock.
     NeighborhoodVisitDeny,
-    /// `POST /neighborhood/visit/leave` — guest leaves a visit.
-    NeighborhoodVisitLeave,
-    /// `POST /neighborhood/visit/revoke` — host founder revokes a visit.
-    NeighborhoodVisitRevoke,
     /// `GET /neighborhood/visits` — visits by host family or by visitor.
     NeighborhoodVisits,
     /// `POST /frontdoor/inbox/deliver` — box-to-box invitation delivery.
@@ -291,7 +268,6 @@ pub fn route(path: &str) -> Route {
         "/messages/conversation" => Route::Conversation,
         "/messages/conversations" => Route::Conversations,
         "/users" => Route::Users,
-        "/location/update" => Route::LocationUpdate,
         "/auth/login" => Route::Login,
         "/enroll/begin" => Route::EnrollBegin,
         "/enroll/approve" => Route::EnrollApprove,
@@ -316,7 +292,6 @@ pub fn route(path: &str) -> Route {
         "/reactions" => Route::Reactions,
         "/locations" => Route::Locations,
         "/household/config" => Route::HouseholdConfig,
-        "/family/parent-links" => Route::FamilyParentLinks,
         "/family/roles" => Route::FamilyRoles,
         "/family/visibility" => Route::FamilyVisibility,
         "/monitoring/conversations" => Route::MonitoringConversations,
@@ -324,7 +299,6 @@ pub fn route(path: &str) -> Route {
         "/monitoring/messages" => Route::MonitoringMessages,
         "/monitoring/flags" => Route::MonitoringFlags,
         "/family/monitoring" => Route::FamilyMonitoring,
-        "/family/box-capabilities" => Route::FamilyBoxCapabilities,
         "/family/remove" => Route::FamilyRemove,
         "/watch/items" => Route::WatchItems,
         "/watch/progress" => Route::WatchProgress,
@@ -334,7 +308,6 @@ pub fn route(path: &str) -> Route {
         "/calls/stats" => Route::CallStats,
         "/push/register" => Route::PushRegister,
         "/push/unregister" => Route::PushUnregister,
-        "/push/controls" => Route::PushControls,
         "/watch/tv" => Route::WatchTv,
         "/watch/couch" => Route::WatchCouch,
         "/watch/chat" => Route::WatchChat,
@@ -349,19 +322,14 @@ pub fn route(path: &str) -> Route {
         "/announcements" => Route::Announcements,
         "/chores" => Route::Chores,
         "/sync/fingerprint" => Route::SyncFingerprint,
-        "/sync/checkin" => Route::SyncCheckin,
         "/sync/digests" => Route::SyncDigests,
         "/sync/pull" => Route::SyncPull,
         "/sync/blob-fingerprint" => Route::SyncBlobFingerprint,
         "/sync/blob-ids" => Route::SyncBlobIds,
         "/sync/blob" => Route::SyncBlob,
         "/sync/status" => Route::SyncStatus,
-        "/sync/peers" => Route::SyncPeers,
         "/sync/roster" => Route::SyncRoster,
         "/sync/pair/request" => Route::SyncPairRequest,
-        "/sync/pair/pending" => Route::SyncPairPending,
-        "/sync/pair/approve" => Route::SyncPairApprove,
-        "/sync/pair/deny" => Route::SyncPairDeny,
         "/sync/pair/status" => Route::SyncPairStatus,
         "/sync/message-digests" => Route::SyncMessageDigests,
         "/sync/message-pull" => Route::SyncMessagePull,
@@ -378,8 +346,6 @@ pub fn route(path: &str) -> Route {
         "/neighborhood/visit/knock" => Route::NeighborhoodVisitKnock,
         "/neighborhood/visit/admit" => Route::NeighborhoodVisitAdmit,
         "/neighborhood/visit/deny" => Route::NeighborhoodVisitDeny,
-        "/neighborhood/visit/leave" => Route::NeighborhoodVisitLeave,
-        "/neighborhood/visit/revoke" => Route::NeighborhoodVisitRevoke,
         "/neighborhood/visits" => Route::NeighborhoodVisits,
         "/frontdoor/inbox/deliver" => Route::FrontdoorDeliver,
         "/frontdoor/inbox/redeem" => Route::FrontdoorRedeem,
@@ -455,20 +421,18 @@ pub fn route(path: &str) -> Route {
 pub(crate) fn allowed_methods_for(path: &str) -> &'static str {
     match path {
         "/members/backup-key" => "GET, POST, DELETE, OPTIONS",
-        "/messages/submit" | "/gossip/message" | "/location/update" | "/enroll/begin"
+        "/messages/submit" | "/gossip/message" | "/enroll/begin"
         | "/enroll/approve" | "/enroll/presence-challenge" | "/enroll/backup-approve"
         | "/setup/founder" | "/devices/revoke"
         | "/content/submit" | "/push/register" | "/push/unregister" => {
             "POST, OPTIONS"
         }
-        "/push/controls" => "GET, PUT, OPTIONS",
         "/groups" => "GET, POST, OPTIONS",
         _ if path.starts_with("/groups/") => "GET, POST, DELETE, OPTIONS",
         "/events" => "GET, POST, OPTIONS",
         "/reactions" => "GET, OPTIONS",
         "/locations" => "GET, OPTIONS",
         "/household/config" => "GET, POST, OPTIONS",
-        "/family/parent-links" => "GET, POST, DELETE, OPTIONS",
         "/family/roles" => "GET, POST, OPTIONS",
         "/family/visibility" => "GET, PUT, OPTIONS",
         "/monitoring/conversations" | "/monitoring/thread" | "/monitoring/messages"
@@ -478,7 +442,6 @@ pub(crate) fn allowed_methods_for(path: &str) -> &'static str {
         "/enroll/remote-invite" => "GET, POST, OPTIONS",
         "/enroll/remote-invite/cancel" => "POST, OPTIONS",
         "/enroll/remote-redeem" => "POST, OPTIONS",
-        "/family/box-capabilities" => "GET, PUT, OPTIONS",
         "/family/remove" => "POST, OPTIONS",
         "/watch/items" | "/watch/progress" => "GET, OPTIONS",
         _ if path.starts_with("/watch/items/") => "DELETE, OPTIONS",
@@ -493,14 +456,13 @@ pub(crate) fn allowed_methods_for(path: &str) -> &'static str {
             "GET, OPTIONS"
         }
         "/sync/fingerprint" => "GET, OPTIONS",
-        "/sync/checkin" => "POST, OPTIONS",
         "/sync/digests" => "GET, OPTIONS",
         "/sync/pull" => "POST, OPTIONS",
         "/sync/blob-fingerprint" | "/sync/blob-ids" | "/sync/blob" => "GET, OPTIONS",
-        "/sync/status" | "/sync/peers" => "GET, OPTIONS",
+        "/sync/status" => "GET, OPTIONS",
         "/sync/roster" => "GET, OPTIONS",
-        "/sync/pair/request" | "/sync/pair/approve" | "/sync/pair/deny" => "POST, OPTIONS",
-        "/sync/pair/pending" | "/sync/pair/status" => "GET, OPTIONS",
+        "/sync/pair/request" => "POST, OPTIONS",
+        "/sync/pair/status" => "GET, OPTIONS",
         "/sync/message-digests" => "GET, OPTIONS",
         "/sync/message-pull" => "POST, OPTIONS",
         "/neighborhood/members" => "GET, OPTIONS",
@@ -508,8 +470,9 @@ pub(crate) fn allowed_methods_for(path: &str) -> &'static str {
         "/neighborhood/found" | "/neighborhood/remove" | "/neighborhood/withdraw"
         | "/neighborhood/decline" | "/neighborhood/invite" | "/neighborhood/roster" => "POST, OPTIONS",
         "/neighborhood/clan" => "GET, OPTIONS",
-        "/neighborhood/visit/knock" | "/neighborhood/visit/admit" | "/neighborhood/visit/deny"
-        | "/neighborhood/visit/leave" | "/neighborhood/visit/revoke" => "POST, OPTIONS",
+        "/neighborhood/visit/knock" | "/neighborhood/visit/admit" | "/neighborhood/visit/deny" => {
+            "POST, OPTIONS"
+        }
         "/neighborhood/visits" => "GET, OPTIONS",
         "/frontdoor/inbox" => "GET, OPTIONS",
         "/frontdoor/inbox/deliver" | "/frontdoor/inbox/redeem" | "/frontdoor/inbox/accept"
@@ -551,7 +514,6 @@ pub(crate) fn relay_allows_route(route: &Route, method: &str) -> bool {
         | Route::Blob { .. }
         | Route::CallSignals
         | Route::SyncFingerprint
-        | Route::SyncCheckin
         | Route::SyncDigests
         | Route::SyncPull
         | Route::SyncBlobFingerprint
@@ -559,9 +521,7 @@ pub(crate) fn relay_allows_route(route: &Route, method: &str) -> bool {
         | Route::SyncBlob
         | Route::SyncRoster
         | Route::SyncStatus
-        | Route::SyncPeers
         | Route::SyncPairRequest
-        | Route::SyncPairPending
         | Route::SyncPairStatus
         | Route::SyncMessageDigests
         | Route::SyncMessagePull => true,
@@ -582,7 +542,6 @@ pub(crate) fn neighborhood_refuses_route(r: &Route) -> bool {
         r,
         Route::Chores
             | Route::Locations
-            | Route::LocationUpdate
             | Route::Location { .. }
             | Route::LocationHistory { .. }
             | Route::HouseholdDevices

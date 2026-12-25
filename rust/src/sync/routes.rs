@@ -43,15 +43,6 @@ pub(crate) fn handle_get_peers(state: &ApiState) -> Response {
     gossip_peers_json_response(state)
 }
 
-/// `GET /sync/peers` — gossip peer address book for the app;
-/// enrolled devices only (same gate as `GET /sync/status`).
-pub(crate) fn handle_sync_peers(state: &ApiState, request: &Request) -> Response {
-    if let Err(r) = authenticate_enrolled(state, request, "sync peers") {
-        return r;
-    }
-    gossip_peers_json_response(state)
-}
-
 fn sync_reject(context: &str, reason: &str) {
     eprintln!("api sync: rejected {context}: {reason}");
 }
@@ -174,47 +165,6 @@ pub(crate) fn handle_sync_fingerprint(state: &ApiState, request: &Request) -> Re
             200,
             crate::sync::fingerprint_response_json(&types).to_string(),
         ),
-        Err(_) => Response::json_error(500, "Store error"),
-    }
-}
-
-/// `POST /sync/checkin` — the body is a peer box's
-/// fingerprint (the shape `GET /sync/fingerprint` returns);
-/// the reply says, per content type, whether the two boxes
-/// agree and which side is ahead when they don't. No records
-/// move; this is the cheap drift check before any catch-up.
-pub(crate) fn handle_sync_checkin(state: &ApiState, request: &Request) -> Response {
-    if let Err(r) = authenticate_sync(state, request) {
-        return r;
-    }
-    let Some(remote) = parse_sync_fingerprint(&request.body) else {
-        sync_reject("checkin", "body is not a valid fingerprint");
-        return Response::json_error(400, "Invalid fingerprint");
-    };
-    let local = {
-        let store = crate::store::lock_store(&state.store);
-        crate::sync::household_fingerprint(&store)
-    };
-    match local {
-        Ok(local) => {
-            let comparison = crate::sync::compare(&local, &remote);
-            let types: Vec<serde_json::Value> = comparison
-                .iter()
-                .map(|c| {
-                    json!({
-                        "content_type": c.content_type,
-                        "local_count": c.local_count,
-                        "remote_count": c.remote_count,
-                        "state": c.state.as_str(),
-                    })
-                })
-                .collect();
-            Response::json(
-                200,
-                json!({ "in_sync": crate::sync::all_in_sync(&comparison), "types": types })
-                    .to_string(),
-            )
-        }
         Err(_) => Response::json_error(500, "Store error"),
     }
 }
@@ -473,11 +423,4 @@ fn parse_sync_pull_body(body: &[u8]) -> Option<Vec<[u8; 32]>> {
         out.push(entry.as_str().and_then(hex_decode_32)?);
     }
     Some(out)
-}
-
-/// Parse a fingerprint body of the shape
-/// `{"types":[{"content_type":162,"count":3,"hash":"<64 hex>"}]}`.
-fn parse_sync_fingerprint(body: &[u8]) -> Option<Vec<crate::sync::TypeFingerprint>> {
-    let value: serde_json::Value = serde_json::from_slice(body).ok()?;
-    crate::sync::parse_fingerprint_response(&value)
 }

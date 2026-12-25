@@ -23,7 +23,6 @@ fn neighborhood_guest_visit_json(
     Ok(json!({
         "capabilities": {
             "can_decide": allowed(neighborhood::decide_visit(host_role)),
-            "can_end": allowed(may_end_visit(store, v, viewer)?),
         },
         "visit_id": v.visit_id,
         "visitor_member_pubkey": hex_encode(&v.visitor_member_pubkey),
@@ -81,16 +80,6 @@ fn host_family_role(
         }
         None => Ok(here),
     }
-}
-
-fn may_end_visit(
-    store: &Store,
-    visit: &crate::visits::tables::NeighborhoodGuestVisit,
-    key: &[u8; PUBKEY_SIZE],
-) -> crate::store::Result<crate::policy::Verdict> {
-    let in_family = hood_family_key(store, &visit.visitor_household_founder_pubkey, key)?
-        && store.membership().is_member(key)?;
-    Ok(crate::policy::neighborhood::end_visit(key, &visit.visitor_member_pubkey, in_family))
 }
 
 fn require_host_approver(
@@ -450,61 +439,6 @@ fn handle_neighborhood_visit_close_as(
 /// founder or any host super user) denies a knock, remotely.
 pub(crate) fn handle_neighborhood_visit_deny(state: &ApiState, request: &Request) -> Response {
     handle_neighborhood_visit_close_as(state, request, "denied")
-}
-
-/// `POST /neighborhood/visit/revoke` — a host approver revokes
-/// a visit; the next guest request fails at once.
-pub(crate) fn handle_neighborhood_visit_revoke(state: &ApiState, request: &Request) -> Response {
-    handle_neighborhood_visit_close_as(state, request, "revoked")
-}
-
-/// `POST /neighborhood/visit/leave` — the guest (or their
-/// sponsoring parent in the visitor family's roster) leaves.
-pub(crate) fn handle_neighborhood_visit_leave(state: &ApiState, request: &Request) -> Response {
-    if !state.is_neighborhood {
-        return Response::json_error(404, "Not Found in the neighborhood");
-    }
-    let requester = match authenticate(state, request) {
-        Ok(k) => k,
-        Err(r) => return r,
-    };
-    let Some(body) = json_body(request) else {
-        return Response::json_error(400, "Invalid JSON body");
-    };
-    let Some(visit_id) = body.get("visit_id").and_then(|v| v.as_str()) else {
-        return Response::json_error(400, "Missing or invalid visit_id");
-    };
-    let closed_at = body
-        .get("closed_at")
-        .and_then(|v| v.as_u64())
-        .unwrap_or_else(now_epoch);
-    let store = crate::store::lock_store(&state.store);
-    let visit = match store.neighborhood_guest_visit_get(visit_id) {
-        Ok(Some(v)) => v,
-        Ok(None) => return Response::json_error(404, "No guest visit with that id"),
-        Err(_) => return Response::json_error(500, "Internal error"),
-    };
-    let verdict = match may_end_visit(&store, &visit, &requester) {
-        Ok(v) => v,
-        Err(e) => {
-            neighborhood_reject(&format!("visit leave: store error reading family: {e}"));
-            return Response::json_error(500, "Internal error");
-        }
-    };
-    if let Err(r) = enforce("visit leave", &requester, verdict) {
-        return r;
-    }
-    match store.neighborhood_guest_visit_close(
-        &visit.visit_id,
-        "ended",
-        closed_at,
-        Some(&requester),
-        Some("guest_left"),
-    ) {
-        Ok(true) => visit_row_response(state, &store, &visit.visit_id, &requester),
-        Ok(false) => Response::json_error(409, "Guest visit is not live"),
-        Err(_) => Response::json_error(500, "Internal error"),
-    }
 }
 
 /// `GET /neighborhood/visits` — visits for one host family

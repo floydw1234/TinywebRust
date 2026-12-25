@@ -14,13 +14,9 @@
 //! the port dependency-light; no HTTP crate is used.
 //!
 //! DESIGN.md 2.1: `ClientRequest` disappears as a wire format.
-//! `POST /location/update` therefore takes a signed `Envelope`
-//! (the shape [`client_request_to_envelope`] — the port of
-//! `client_request_converter.c` — would have produced from a C
-//! client request), stores it through the envelope location
-//! store and broadcasts the envelope itself. Nothing here writes
-//! the legacy `gossip_messages` table (DESIGN.md 4.2); messages
-//! go to the `user_messages` projection via the store module.
+//! Nothing here writes the legacy `gossip_messages` table
+//! (DESIGN.md 4.2); messages go to the `user_messages`
+//! projection via the store module.
 
 pub(crate) mod bench;
 pub(crate) mod datasets;
@@ -59,15 +55,14 @@ use crate::events::routes::{
 use crate::reactions::routes::handle_list_reactions;
 use crate::locations::routes::{
     handle_get_location, handle_get_location_history, handle_list_locations,
-    handle_submit_location_update,
-};
+    };
 use crate::blobs::routes::{handle_blob_get, handle_blob_put};
 use crate::watch::routes::{
     handle_watch_item_delete, handle_watch_items, handle_watch_progress, handle_watch_stream_token,
 };
 use crate::calls::routes::{handle_call_signals, handle_call_stats, handle_turn_credentials};
 use crate::push::routes::{
-    handle_push_controls_get, handle_push_controls_put, handle_push_register,
+    handle_push_register,
     handle_push_unregister,
 };
 use crate::tv::routes::{handle_watch_chat, handle_watch_couch, handle_watch_tv};
@@ -104,12 +99,10 @@ use crate::groups::routes::{
 use crate::devices::routes::{handle_household_devices, handle_list_devices, handle_revoke_device};
 use crate::content::routes::{handle_content_recent, handle_content_submit};
 use crate::household::routes::{
-    handle_family_box_capabilities_get, handle_family_box_capabilities_put,
     handle_household_config_get, handle_household_config_set,
 };
 use crate::family::routes::{
-    handle_family_parent_links_add, handle_family_parent_links_get,
-    handle_family_parent_links_remove, handle_family_remove, handle_family_roles_get,
+    handle_family_remove, handle_family_roles_get,
     handle_family_roles_set,
 };
 use crate::visibility::routes::{handle_family_visibility_get, handle_family_visibility_put};
@@ -119,12 +112,11 @@ use crate::monitoring::routes::{
 };
 use crate::sync::routes::{
     handle_get_peers, handle_sync_blob, handle_sync_blob_fingerprint, handle_sync_blob_ids,
-    handle_sync_checkin, handle_sync_digests, handle_sync_fingerprint, handle_sync_message_digests,
-    handle_sync_message_pull, handle_sync_peers, handle_sync_pull, handle_sync_roster,
+    handle_sync_digests, handle_sync_fingerprint, handle_sync_message_digests,
+    handle_sync_message_pull, handle_sync_pull, handle_sync_roster,
     handle_sync_status,
 };
 use crate::boxpairing::routes::{
-    handle_sync_pair_approve, handle_sync_pair_deny, handle_sync_pair_pending,
     handle_sync_pair_request, handle_sync_pair_status,
 };
 use crate::neighborhood::routes::{
@@ -139,8 +131,7 @@ use crate::frontdoor::routes::{
 };
 use crate::visits::routes::{
     handle_neighborhood_visit_admit, handle_neighborhood_visit_deny,
-    handle_neighborhood_visit_knock, handle_neighborhood_visit_leave,
-    handle_neighborhood_visit_revoke, handle_neighborhood_visits,
+    handle_neighborhood_visit_knock, handle_neighborhood_visits,
 };
 
 pub(crate) fn now_epoch() -> u64 {
@@ -629,10 +620,6 @@ fn handle_box_request(
                 Response::json_error(404, "Not Found")
             }
         }
-        Route::LocationUpdate => match request.method.as_str() {
-            "POST" => handle_submit_location_update(state, request),
-            _ => Response::plain(405, "Method Not Allowed"),
-        },
         Route::Location { .. } => match request.method.as_str() {
             "GET" => handle_get_location(state, request),
             _ => Response::plain(405, "Method Not Allowed"),
@@ -775,12 +762,6 @@ fn handle_box_request(
             "POST" => handle_household_config_set(state, request),
             _ => Response::json_error(405, "Method Not Allowed"),
         },
-        Route::FamilyParentLinks => match request.method.as_str() {
-            "GET" => handle_family_parent_links_get(state, request),
-            "POST" => handle_family_parent_links_add(state, request),
-            "DELETE" => handle_family_parent_links_remove(state, request),
-            _ => Response::json_error(405, "Method Not Allowed"),
-        },
         Route::FamilyRoles => match request.method.as_str() {
             "GET" => handle_family_roles_get(state, request),
             "POST" => handle_family_roles_set(state, request),
@@ -810,11 +791,6 @@ fn handle_box_request(
         Route::FamilyMonitoring => match request.method.as_str() {
             "GET" => handle_family_monitoring_get(state, request),
             "PUT" => handle_family_monitoring_put(state, request),
-            _ => Response::json_error(405, "Method Not Allowed"),
-        },
-        Route::FamilyBoxCapabilities => match request.method.as_str() {
-            "GET" => handle_family_box_capabilities_get(state, request),
-            "PUT" => handle_family_box_capabilities_put(state, request),
             _ => Response::json_error(405, "Method Not Allowed"),
         },
         Route::FamilyRemove => match request.method.as_str() {
@@ -855,11 +831,6 @@ fn handle_box_request(
         },
         Route::PushUnregister => match request.method.as_str() {
             "POST" => handle_push_unregister(state, request),
-            _ => Response::json_error(405, "Method Not Allowed"),
-        },
-        Route::PushControls => match request.method.as_str() {
-            "GET" => handle_push_controls_get(state, request),
-            "PUT" => handle_push_controls_put(state, request),
             _ => Response::json_error(405, "Method Not Allowed"),
         },
         Route::WatchTv => match request.method.as_str() {
@@ -918,10 +889,6 @@ fn handle_box_request(
             "GET" => handle_sync_fingerprint(state, request),
             _ => Response::json_error(405, "Method Not Allowed"),
         },
-        Route::SyncCheckin => match request.method.as_str() {
-            "POST" => handle_sync_checkin(state, request),
-            _ => Response::json_error(405, "Method Not Allowed"),
-        },
         Route::SyncDigests => match request.method.as_str() {
             "GET" => handle_sync_digests(state, request),
             _ => Response::json_error(405, "Method Not Allowed"),
@@ -946,28 +913,12 @@ fn handle_box_request(
             "GET" => handle_sync_status(state, request),
             _ => Response::json_error(405, "Method Not Allowed"),
         },
-        Route::SyncPeers => match request.method.as_str() {
-            "GET" => handle_sync_peers(state, request),
-            _ => Response::json_error(405, "Method Not Allowed"),
-        },
         Route::SyncRoster => match request.method.as_str() {
             "GET" => handle_sync_roster(state, request),
             _ => Response::json_error(405, "Method Not Allowed"),
         },
         Route::SyncPairRequest => match request.method.as_str() {
             "POST" => handle_sync_pair_request(state, request),
-            _ => Response::json_error(405, "Method Not Allowed"),
-        },
-        Route::SyncPairPending => match request.method.as_str() {
-            "GET" => handle_sync_pair_pending(state, request),
-            _ => Response::json_error(405, "Method Not Allowed"),
-        },
-        Route::SyncPairApprove => match request.method.as_str() {
-            "POST" => handle_sync_pair_approve(state, request),
-            _ => Response::json_error(405, "Method Not Allowed"),
-        },
-        Route::SyncPairDeny => match request.method.as_str() {
-            "POST" => handle_sync_pair_deny(state, request),
             _ => Response::json_error(405, "Method Not Allowed"),
         },
         Route::SyncPairStatus => match request.method.as_str() {
@@ -1032,14 +983,6 @@ fn handle_box_request(
         },
         Route::NeighborhoodVisitDeny => match request.method.as_str() {
             "POST" => handle_neighborhood_visit_deny(state, request),
-            _ => Response::json_error(405, "Method Not Allowed"),
-        },
-        Route::NeighborhoodVisitLeave => match request.method.as_str() {
-            "POST" => handle_neighborhood_visit_leave(state, request),
-            _ => Response::json_error(405, "Method Not Allowed"),
-        },
-        Route::NeighborhoodVisitRevoke => match request.method.as_str() {
-            "POST" => handle_neighborhood_visit_revoke(state, request),
             _ => Response::json_error(405, "Method Not Allowed"),
         },
         Route::NeighborhoodVisits => match request.method.as_str() {

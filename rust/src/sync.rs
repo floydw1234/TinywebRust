@@ -123,19 +123,6 @@ pub enum TypeSyncState {
     RemoteOnly,
 }
 
-impl TypeSyncState {
-    pub fn as_str(&self) -> &'static str {
-        match self {
-            TypeSyncState::InSync => "in_sync",
-            TypeSyncState::LocalAhead => "local_ahead",
-            TypeSyncState::LocalBehind => "local_behind",
-            TypeSyncState::Diverged => "diverged",
-            TypeSyncState::LocalOnly => "local_only",
-            TypeSyncState::RemoteOnly => "remote_only",
-        }
-    }
-}
-
 /// The comparison of one content type between two boxes.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TypeComparison {

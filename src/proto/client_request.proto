@@ -25,7 +25,7 @@ message ClientRequestKeyWrap {
 // ClientRequest is the complete client request structure
 // Supports multi-recipient encryption via keywraps array
 // Structure is compatible with Envelope format for conversion
-// The encrypted payload contains a serialized content message (e.g., LocationUpdate)
+// The encrypted payload contains a serialized content message
 message ClientRequest {
   ClientRequestHeader header = 1;           // Request metadata
   bytes payload_nonce = 2;                  // 24 bytes nonce for payload encryption

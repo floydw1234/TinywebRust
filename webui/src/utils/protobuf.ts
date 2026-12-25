@@ -58,9 +58,6 @@ export interface LocationUpdateData {
   location_name: string
 }
 
-/** CONTENT_LOCATION_UPDATE in envelope.proto. */
-export const CONTENT_LOCATION_UPDATE = 33
-
 const PROTO_DEFINITION = `
   syntax = "proto3";
   package tinyweb;
@@ -644,20 +641,6 @@ export function deserializeEnvelope(bytes: Uint8Array): TinyClientRequest {
 }
 
 // ---- LocationUpdate ----
-
-export function encodeLocationUpdate(loc: LocationUpdateData): Uint8Array {
-  const t = types()
-  const proto = {
-    lat: loc.lat,
-    lon: loc.lon,
-    accuracy_m: loc.accuracy_m || 0,
-    timestamp: loc.timestamp,
-    location_name: loc.location_name || '',
-  }
-  const err = t.LocationUpdate.verify(proto)
-  if (err) throw new Error(`Invalid LocationUpdate: ${err}`)
-  return new Uint8Array(t.LocationUpdate.encode(t.LocationUpdate.create(proto)).finish())
-}
 
 export function decodeLocationUpdate(bytes: Uint8Array): LocationUpdateData {
   const t = types()

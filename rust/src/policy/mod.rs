@@ -47,10 +47,6 @@ impl Store {
         self.by_kind(key, family::post_announcement, neighborhood::post_announcement)
     }
 
-    pub fn may_decide_box_pairing(&self, key: &MemberKey) -> Result<Verdict> {
-        self.by_kind(key, family::decide_box_pairing, neighborhood::decide_box_pairing)
-    }
-
     pub fn may_approve_newcomer(&self, key: &MemberKey) -> Result<Verdict> {
         self.by_kind(key, family::approve_newcomer, neighborhood::approve_newcomer)
     }

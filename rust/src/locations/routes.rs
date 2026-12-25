@@ -1,15 +1,13 @@
-//! `/locations`, and the older `/location/*`.
+//! `/locations` and `/location/*`.
 
 use serde_json::json;
-use prost::Message as _;
 
 use crate::locations::tables::LocationRecord;
 use crate::api::{ApiState, query_limit, Request, Response};
 use crate::api::auth::{authenticate, authenticate_enrolled};
-use crate::{hex_encode, validation};
+use crate::hex_encode;
 use crate::proto::{ClientRequest, Envelope};
-use crate::api::http::MAX_BODY_BYTES;
-use crate::store::{now_epoch, PUBKEY_SIZE, Store};
+use crate::store::{PUBKEY_SIZE, Store};
 use crate::store::permissions::PermissionScope;
 use crate::store::permissions::PERMISSION_VIEW_LOCATION;
 use crate::sync::hex_decode_32;
@@ -146,119 +144,6 @@ pub fn client_request_to_envelope(request: &ClientRequest) -> Option<Envelope> {
         keywraps,
         signature: request.signature.clone(),
     })
-}
-
-/// Every header recipient must have exactly one matching keywrap
-/// (the envelope analogue of C `client_request_validate_recipients`,
-/// applied to a converted submission).
-pub(crate) fn envelope_recipients_have_keywraps(envelope: &Envelope) -> bool {
-    let Some(header) = envelope.header.as_ref() else {
-        return false;
-    };
-    if header.recipients_pubkey.is_empty()
-        || envelope.keywraps.len() != header.recipients_pubkey.len()
-    {
-        return false;
-    }
-    header.recipients_pubkey.iter().all(|recipient| {
-        envelope
-            .keywraps
-            .iter()
-            .any(|w| w.recipient_pubkey.len() == 32 && &w.recipient_pubkey == recipient)
-    })
-}
-
-/// `POST /location/update`. DESIGN.md 2.1: the submission is a
-/// signed `Envelope` (what [`client_request_to_envelope`] would
-/// have produced from a C `ClientRequest`); it is validated as an
-/// envelope, stored via the envelope location store and the
-/// envelope itself is broadcast — no `ClientRequest` on the wire
-/// and no legacy `gossip_messages` write.
-pub(crate) fn handle_submit_location_update(state: &ApiState, request: &Request) -> Response {
-    let requester = match authenticate(state, request) {
-        Ok(k) => k,
-        Err(r) => return r,
-    };
-    if request.body.is_empty() {
-        return Response::json_error(400, "Empty body");
-    }
-    if request.body.len() > MAX_BODY_BYTES {
-        return Response::json_error(413, "Payload too large");
-    }
-    let envelope = match Envelope::decode(request.body.as_slice()) {
-        Ok(e) => e,
-        Err(_) => return Response::json_error(400, "Invalid protobuf"),
-    };
-    if let Err(e) = validation::gossip_validate_envelope(
-        &envelope,
-        &state.validation_config,
-        now_epoch(),
-    ) {
-        let result = Err(e);
-        return Response::json_error(
-            400,
-            validation::gossip_validation_error_string(&result),
-        );
-    }
-    if !envelope_recipients_have_keywraps(&envelope) {
-        return Response::json_error(400, "Invalid recipients (missing keywraps)");
-    }
-    let header = envelope.header.as_ref().expect("validated envelope has header");
-    let sender: [u8; PUBKEY_SIZE] =
-        match header.sender_pubkey.as_slice().try_into() {
-            Ok(k) => k,
-            Err(_) => return Response::json_error(400, "Invalid message format"),
-        };
-    if requester != sender {
-        return Response::json_error(403, "Requester must match request sender");
-    }
-    {
-        let store = crate::store::lock_store(&state.store);
-        // C `location_permissions_check_submit`: a registered user
-        // may submit their own location updates.
-        match store.user_exists(&sender) {
-            Ok(true) => {}
-            Ok(false) => return Response::json_error(403, "Sender not registered"),
-            Err(_) => return Response::json_error(500, "Store error"),
-        }
-        for recipient in &header.recipients_pubkey {
-            let Ok(recipient_key) =
-                <[u8; PUBKEY_SIZE]>::try_from(recipient.as_slice())
-            else {
-                return Response::json_error(403, "Recipient not registered");
-            };
-            match store.user_exists(&recipient_key) {
-                Ok(true) => {}
-                Ok(false) => return Response::json_error(403, "Recipient not registered"),
-                Err(_) => return Response::json_error(500, "Store error"),
-            }
-        }
-    }
-    let digest = crate::store::location_store_compute_digest_envelope(&envelope);
-    // C `client_request_get_expiration`: header timestamp + 7 days.
-    let expires_at = header
-        .timestamp
-        .wrapping_add(validation::CLIENT_REQUEST_TTL_SECONDS);
-    {
-        let mut store = crate::store::lock_store(&state.store);
-        match store.location_store_has_seen(&digest) {
-            Ok(true) => return Response::json(202, "{\"status\":\"duplicate\"}"),
-            Ok(false) => {}
-            Err(_) => return Response::json_error(500, "Internal error"),
-        }
-        if store
-            .location_store_save_envelope(&envelope, expires_at)
-            .is_err()
-        {
-            return Response::json_error(500, "Storage failed");
-        }
-        let _ = store.location_store_mark_seen(&digest, expires_at);
-    }
-    if let Some(gossip) = &state.gossip {
-        let service = gossip.lock().unwrap();
-        let _ = service.broadcast_envelope(&envelope);
-    }
-    Response::json(202, "{\"status\":\"accepted\"}")
 }
 
 /// C `location_permissions_check_view`: self always, otherwise a
