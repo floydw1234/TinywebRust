@@ -7377,6 +7377,7 @@ fn runtime_created_hood_honors_validator_off_and_light_posture() {
     assert!(!joined.validator_off);
 }
 
+#[test]
 fn router_datasets_listing_null_founder_and_light_posture() {
     let extra = empty_state().with_dataset_light(true);
     let router = DatasetRouter::new(empty_state()).with_dataset("b", extra);
