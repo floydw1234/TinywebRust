@@ -9312,7 +9312,6 @@ use crate::groups::routes::{
 };
 use crate::messages::routes::carry_neighborhood_message_to_home;
 use crate::devices::tables::DeviceStatus;
-use crate::store::permissions::{PERMISSION_VIEW_LOCATION, PermissionScope};
 use crate::validation;
 
 /// A group-capable test member: a `MemberKeystore` (member
@@ -16048,8 +16047,7 @@ fn location_submit_fetch_supersede_stale_and_tombstone_via_api() {
     );
     assert_eq!(unauthenticated.status, 401);
 
-    // Submit + fetch: A publishes and reads its own location;
-    // B without view permission does not see A's location.
+    // Submit + fetch: A publishes; A and B both see it.
     let resp = send_location(
         &state,
         &a,
@@ -16058,7 +16056,7 @@ fn location_submit_fetch_supersede_stale_and_tombstone_via_api() {
     assert_eq!(resp.status, 202, "submit: {}", String::from_utf8_lossy(&resp.body));
     let (status, list) = list_locations(&state, &b);
     assert_eq!(status, 200);
-    assert_eq!(list["count"], 0, "B must not see A without permission: {list}");
+    assert_eq!(list["count"], 1, "B sees A's shared location: {list}");
     let (status, list) = list_locations(&state, &a);
     assert_eq!(status, 200);
     assert_eq!(list["count"], 1, "list: {list}");
@@ -16100,12 +16098,10 @@ fn location_submit_fetch_supersede_stale_and_tombstone_via_api() {
         &build_location_for(&b, &sample_location(40.0, -105.0, 20.0, false, now + 20)),
     );
     assert_eq!(resp.status, 202);
-    let (_, list) = list_locations(&state, &a);
-    assert_eq!(list["count"], 1, "A sees only self without permission: {list}");
-    assert_eq!(list["locations"][0]["member_pubkey"], hex_encode(&a.member_pk));
-    let (_, list) = list_locations(&state, &b);
-    assert_eq!(list["count"], 1, "B sees only self: {list}");
-    assert_eq!(list["locations"][0]["member_pubkey"], hex_encode(&b.member_pk));
+    for viewer in [&a, &b] {
+        let (_, list) = list_locations(&state, viewer);
+        assert_eq!(list["count"], 2, "both members see both: {list}");
+    }
 
     // Tombstone: A's newer sharing_off version removes A
     // from GET /locations; B's entry is untouched.
@@ -16115,16 +16111,51 @@ fn location_submit_fetch_supersede_stale_and_tombstone_via_api() {
         &build_location_for(&a, &sample_location(0.0, 0.0, 0.0, true, now + 30)),
     );
     assert_eq!(resp.status, 202, "tombstone: {}", String::from_utf8_lossy(&resp.body));
-    let (_, list) = list_locations(&state, &b);
-    assert_eq!(list["count"], 1, "list: {list}");
-    assert_eq!(
-        list["locations"][0]["member_pubkey"],
-        hex_encode(&b.member_pk)
-    );
+    for viewer in [&a, &b] {
+        let (_, list) = list_locations(&state, viewer);
+        assert_eq!(list["count"], 1, "list: {list}");
+        assert_eq!(
+            list["locations"][0]["member_pubkey"],
+            hex_encode(&b.member_pk)
+        );
+    }
 }
 
 #[test]
-fn locations_list_filters_by_view_permission_and_enrolled_gate() {
+fn locations_list_hides_helpers_but_helpers_see_residents() {
+    let state = empty_state();
+    let resident = group_test_member(&state, "Resident");
+    let helper = group_test_member(&state, "Helper");
+    let now = now_epoch();
+    {
+        let store = state.store.lock().unwrap();
+        store
+            .member_membership_kind_set(
+                &helper.member_pk,
+                crate::family::tables::MembershipKind::Helper,
+                now,
+            )
+            .unwrap();
+    }
+    for member in [&resident, &helper] {
+        let resp = send_location(
+            &state,
+            member,
+            &build_location_for(member, &sample_location(39.0, -104.0, 10.0, false, now)),
+        );
+        assert_eq!(resp.status, 202);
+    }
+    // Helpers do not live in the house: only the resident shows,
+    // to the resident and to the helper alike.
+    for viewer in [&resident, &helper] {
+        let (_, list) = list_locations(&state, viewer);
+        assert_eq!(list["count"], 1, "list: {list}");
+        assert_eq!(list["locations"][0]["member_pubkey"], hex_encode(&resident.member_pk));
+    }
+}
+
+#[test]
+fn locations_list_shows_every_sharing_member_and_enrolled_gate() {
     let state = empty_state();
     let a = group_test_member(&state, "A");
     let b = group_test_member(&state, "B");
@@ -16135,45 +16166,20 @@ fn locations_list_filters_by_view_permission_and_enrolled_gate() {
         &build_location_for(&a, &sample_location(39.0, -104.0, 10.0, false, now)),
     );
     assert_eq!(resp.status, 202);
-    // Self sees it, other enrolled member without permission does not.
+    // Every enrolled member sees every member who is sharing.
     assert_eq!(list_locations(&state, &a).1["count"], 1);
+    let (_, list) = list_locations(&state, &b);
+    assert_eq!(list["count"], 1, "list: {list}");
+    assert_eq!(list["locations"][0]["member_pubkey"], hex_encode(&a.member_pk));
+    // Turning sharing off hides A from everyone, A included.
+    let resp = send_location(
+        &state,
+        &a,
+        &build_location_for(&a, &sample_location(39.0, -104.0, 10.0, true, now + 1)),
+    );
+    assert_eq!(resp.status, 202);
+    assert_eq!(list_locations(&state, &a).1["count"], 0);
     assert_eq!(list_locations(&state, &b).1["count"], 0);
-    // Grant B VIEW_LOCATION (Global scope) via legacy RBAC tables.
-    {
-        let store = state.store.lock().unwrap();
-        let conn = store.connection();
-        conn.execute("INSERT INTO roles (name) VALUES ('viewer')", []).unwrap();
-        let role_id = conn.last_insert_rowid();
-        conn.execute(
-            "INSERT INTO permissions (name, permission_flags, scope_flags, condition_flags, category) VALUES ('view_location', ?1, 0, 0, 0)",
-            rusqlite::params![PERMISSION_VIEW_LOCATION as i64],
-        )
-        .unwrap();
-        let perm_id = conn.last_insert_rowid();
-        let user_id: i64 = conn
-            .query_row(
-                "SELECT id FROM users WHERE pubkey = ?1",
-                rusqlite::params![hex_encode(&b.member_pk)],
-                |r| r.get(0),
-            )
-            .unwrap();
-        conn.execute(
-            "INSERT INTO user_roles (user_id, role_id) VALUES (?1, ?2)",
-            rusqlite::params![user_id, role_id],
-        )
-        .unwrap();
-        conn.execute(
-            "INSERT INTO role_permissions (role_id, permission_id, scope_flags, condition_flags) VALUES (?1, ?2, ?3, ?4)",
-            rusqlite::params![
-                role_id,
-                perm_id,
-                PermissionScope::Global.bit() as i64,
-                crate::store::permissions::CONDITION_ALWAYS as i64
-            ],
-        )
-        .unwrap();
-    }
-    assert_eq!(list_locations(&state, &b).1["count"], 1);
     // Registered-but-not-enrolled member gets 403 on aligned read endpoints.
     let stranger = SigningKey::from_bytes(&[77u8; 32]);
     let stranger_pk = stranger.verifying_key().to_bytes();

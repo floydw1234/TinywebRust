@@ -5,7 +5,10 @@ use rusqlite::{OptionalExtension, params};
 use crate::store::{
     hex_encode_pubkey, hex_text_to_pubkey, invalid, now_epoch, PUBKEY_SIZE, Result, Store,
 };
-use crate::store::permissions::SQL_SELECT_USER_BY_PUBKEY;
+
+/// One user row by pubkey (`schema.c`).
+const SQL_SELECT_USER_BY_PUBKEY: &str =
+    "SELECT id, pubkey, username, age, created_at, updated_at, is_active FROM users WHERE pubkey = ?;";
 
 /// One active member row for directory listings
 /// (`GET /users`, `GET /household/devices`): pubkey decoded
@@ -598,16 +601,6 @@ impl Store {
             .conn
             .query_row("SELECT COUNT(*) FROM users", [], |row| row.get(0))?;
         Ok(count as u64)
-    }
-
-    pub(crate) fn user_id_by_pubkey(&self, user_pubkey: &[u8; PUBKEY_SIZE]) -> Result<Option<i64>> {
-        let hex = hex_encode_pubkey(user_pubkey);
-        let mut stmt = self.conn.prepare(SQL_SELECT_USER_BY_PUBKEY)?;
-        let mut rows = stmt.query(params![hex])?;
-        match rows.next()? {
-            Some(row) => Ok(Some(row.get::<_, i64>(0)?)),
-            None => Ok(None),
-        }
     }
 
     /// `user_exists`: registered and `is_active = 1`. `Ok(false)`

@@ -14,10 +14,6 @@ use crate::enroll::tables::{EnrollMemberRole, PairingApproval, PairingCompleteOu
 use crate::monitoring::tables::MonitoringSetting;
 use crate::neighborhood::tables::{ClanConfig, NeighborhoodFamilyRoster};
 use crate::store::peers::NodeTrustEntry;
-use crate::store::permissions::{
-    CONDITION_ALWAYS, CONDITION_TIME_RESTRICTED, PERMISSION_FORWARD_MESSAGE,
-    PERMISSION_READ_MESSAGE, PERMISSION_SEND_MESSAGE, PermissionScope,
-};
 use crate::sync::tables::RosterUserRow;
 
 fn test_store() -> Store {
@@ -2002,113 +1998,6 @@ fn devices_survive_reopen() {
     let _ = std::fs::remove_file(&path);
     let _ = std::fs::remove_file(format!("{}-wal", path.display()));
     let _ = std::fs::remove_file(format!("{}-shm", path.display()));
-}
-
-#[test]
-fn permission_checks() {
-    let store = test_store();
-    let alice = [0xABu8; 32];
-    let alice_hex = hex_encode_pubkey(&alice);
-    let conn = store.connection();
-    conn.execute(
-        "INSERT INTO users (pubkey, username, is_active) VALUES (?1, 'alice', 1)",
-        params![alice_hex],
-    )
-    .unwrap();
-    let user_id = conn.last_insert_rowid();
-    conn.execute("INSERT INTO roles (name) VALUES ('member')", params![])
-        .unwrap();
-    let role_id = conn.last_insert_rowid();
-    // Two permission rows sharing one scope/conditions group are
-    // OR-ed into a single set by load_role_permission_sets.
-    conn.execute(
-        "INSERT INTO permissions (name, permission_flags, scope_flags, condition_flags, category) VALUES ('send', ?1, 0, 0, 0)",
-        params![PERMISSION_SEND_MESSAGE as i64],
-    )
-    .unwrap();
-    let send_id = conn.last_insert_rowid();
-    conn.execute(
-        "INSERT INTO permissions (name, permission_flags, scope_flags, condition_flags, category) VALUES ('fwd', ?1, 0, 0, 0)",
-        params![PERMISSION_FORWARD_MESSAGE as i64],
-    )
-    .unwrap();
-    let fwd_id = conn.last_insert_rowid();
-    conn.execute(
-        "INSERT INTO user_roles (user_id, role_id) VALUES (?1, ?2)",
-        params![user_id, role_id],
-    )
-    .unwrap();
-    let direct = PermissionScope::Direct.bit() as i64;
-    conn.execute(
-        "INSERT INTO role_permissions (role_id, permission_id, scope_flags, condition_flags) VALUES (?1, ?2, ?3, ?4)",
-        params![role_id, send_id, direct, CONDITION_ALWAYS as i64],
-    )
-    .unwrap();
-    conn.execute(
-        "INSERT INTO role_permissions (role_id, permission_id, scope_flags, condition_flags) VALUES (?1, ?2, ?3, ?4)",
-        params![role_id, fwd_id, direct, CONDITION_ALWAYS as i64],
-    )
-    .unwrap();
-    // An expired time-restricted grant must not take effect.
-    conn.execute(
-        "INSERT INTO permissions (name, permission_flags, scope_flags, condition_flags, category) VALUES ('read', ?1, 0, 0, 0)",
-        params![PERMISSION_READ_MESSAGE as i64],
-    )
-    .unwrap();
-    let read_id = conn.last_insert_rowid();
-    conn.execute(
-        "INSERT INTO role_permissions (role_id, permission_id, scope_flags, condition_flags, time_start, time_end) VALUES (?1, ?2, ?3, ?4, 0, 1)",
-        params![role_id, read_id, direct, CONDITION_TIME_RESTRICTED as i64],
-    )
-    .unwrap();
-
-    assert!(store.user_exists(&alice).unwrap());
-    assert!(!store.user_exists(&[0xCDu8; 32]).unwrap());
-
-    let roles = store.load_user_roles(&alice).unwrap();
-    assert_eq!(roles.len(), 1);
-    assert_eq!(roles[0].role_name, "member");
-    assert_eq!(roles[0].permission_sets.len(), 2);
-    let grouped = roles[0]
-        .permission_sets
-        .iter()
-        .find(|s| s.conditions == CONDITION_ALWAYS)
-        .unwrap();
-    assert_eq!(
-        grouped.permissions,
-        PERMISSION_SEND_MESSAGE | PERMISSION_FORWARD_MESSAGE
-    );
-    assert!(store.load_user_roles(&[0xCDu8; 32]).unwrap().is_empty());
-
-    assert!(store.check_user_permission(
-        &alice,
-        PERMISSION_SEND_MESSAGE,
-        PermissionScope::Direct
-    ));
-    assert!(!store.check_user_permission(
-        &alice,
-        PERMISSION_SEND_MESSAGE,
-        PermissionScope::Community
-    ));
-    assert!(!store.check_user_permission(
-        &alice,
-        PERMISSION_READ_MESSAGE,
-        PermissionScope::Direct
-    ));
-    assert!(!store.check_user_permission(
-        &[0xCDu8; 32],
-        PERMISSION_SEND_MESSAGE,
-        PermissionScope::Direct
-    ));
-
-    // Inactive users do not exist, as in C.
-    let mallory = [0xEFu8; 32];
-    conn.execute(
-        "INSERT INTO users (pubkey, username, is_active) VALUES (?1, 'mallory', 0)",
-        params![hex_encode_pubkey(&mallory)],
-    )
-    .unwrap();
-    assert!(!store.user_exists(&mallory).unwrap());
 }
 
 #[test]

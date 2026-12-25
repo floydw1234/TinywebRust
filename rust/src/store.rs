@@ -18,7 +18,6 @@
 //! sources so a database file created by either build is readable
 //! by the other.
 
-pub mod permissions;
 pub(crate) mod peers;
 pub(crate) mod envelopes;
 mod schema;

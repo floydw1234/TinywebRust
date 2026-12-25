@@ -6,9 +6,6 @@ use crate::locations::tables::LocationRecord;
 use crate::api::{ApiState, Request, Response};
 use crate::api::auth::authenticate_enrolled;
 use crate::hex_encode;
-use crate::store::{PUBKEY_SIZE, Store};
-use crate::store::permissions::PermissionScope;
-use crate::store::permissions::PERMISSION_VIEW_LOCATION;
 
 fn locations_reject(context: &str, reason: &str) {
     eprintln!("api locations: rejected {context}: {reason}");
@@ -35,13 +32,13 @@ fn location_json(location: &LocationRecord) -> serde_json::Value {
 /// sender/recipient and location envelopes are addressed to
 /// no key (like events/reactions), so it cannot serve every
 /// member's current location; this projection-backed
-/// endpoint can. Only enrolled members may read it, and only
-/// locations they may view (self + permitted members) are returned.
+/// endpoint can. Only enrolled members may read it, and every
+/// enrolled member sees every member who is sharing; a phone's
+/// sharing switch (the `sharing_off` tombstone) is the only control.
 pub(crate) fn handle_list_locations(state: &ApiState, request: &Request) -> Response {
-    let requester = match authenticate_enrolled(state, request, "locations") {
-        Ok(k) => k,
-        Err(r) => return r,
-    };
+    if let Err(r) = authenticate_enrolled(state, request, "locations") {
+        return r;
+    }
     let records = {
         let store = crate::store::lock_store(&state.store);
         match store.locations_list() {
@@ -53,11 +50,7 @@ pub(crate) fn handle_list_locations(state: &ApiState, request: &Request) -> Resp
                     // location is never a resident location.
                     match store.member_is_helper(&record.actor_member_pubkey) {
                         Ok(true) => continue,
-                        Ok(false) => {
-                            if location_can_view(&store, &requester, &record.actor_member_pubkey) {
-                                kept.push(record);
-                            }
-                        }
+                        Ok(false) => kept.push(record),
                         Err(e) => {
                             failure = Some(e);
                             break;
@@ -87,29 +80,4 @@ pub(crate) fn handle_list_locations(state: &ApiState, request: &Request) -> Resp
             Response::json_error(500, "Store error")
         }
     }
-}
-
-/// C `location_permissions_check_view`: self always, otherwise a
-/// VIEW_LOCATION grant in a supervised/global/direct scope.
-pub(crate) fn location_can_view(
-    store: &Store,
-    requester: &[u8; PUBKEY_SIZE],
-    user: &[u8; PUBKEY_SIZE],
-) -> bool {
-    if requester == user {
-        return true;
-    }
-    store.check_user_permission(
-        requester,
-        PERMISSION_VIEW_LOCATION,
-        PermissionScope::SupervisedUsers,
-    ) || store.check_user_permission(
-        requester,
-        PERMISSION_VIEW_LOCATION,
-        PermissionScope::Global,
-    ) || store.check_user_permission(
-        requester,
-        PERMISSION_VIEW_LOCATION,
-        PermissionScope::Direct,
-    )
 }
