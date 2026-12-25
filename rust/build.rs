@@ -1,5 +1,5 @@
-//! Compiles the existing TinyWeb protobuf schemas from `../src/proto`
-//! (shared with the C build) into Rust types via prost.
+//! Compiles the TinyWeb protobuf schemas from `../src/proto` into
+//! Rust types via prost.
 //!
 //! The generated code lands in `$OUT_DIR/tinyweb.rs` (one file per
 //! protobuf package) and is included by `src/proto.rs`.
@@ -12,7 +12,6 @@ fn main() {
         .canonicalize()
         .expect("failed to resolve ../src/proto relative to rust/");
 
-    // Mirrors PROTO_FILES in the top-level CMakeLists.txt.
     let protos = [
         "envelope.proto",
         "content.proto",
