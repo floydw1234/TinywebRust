@@ -1,7 +1,7 @@
 // SHA-256 comes from @noble/hashes: the standard libsodium-wrappers build
 // does not export crypto_hash_sha256 (it exists only in the -sumo build).
 import { sha256 } from '@noble/hashes/sha2.js'
-import { type ClientRequestHeaderData } from './protobuf'
+import { type EnvelopeHeaderData } from './protobuf'
 
 /**
  * The envelope signing digest every bench envelope builder signs:
@@ -27,7 +27,7 @@ function u64le(v: number): Uint8Array {
 }
 
 export function computeEnvelopeDigest(
-  header: ClientRequestHeaderData,
+  header: EnvelopeHeaderData,
   ciphertext: Uint8Array,
 ): Uint8Array {
   const domain = new Uint8Array([84, 87, 69, 78, 86, 69, 76, 79, 80, 69, 0]) // "TWENVELOPE\0"

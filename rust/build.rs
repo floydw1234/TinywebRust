@@ -17,7 +17,6 @@ fn main() {
         "content.proto",
         "api.proto",
         "message.proto",
-        "client_request.proto",
     ];
     let proto_files: Vec<PathBuf> = protos.iter().map(|f| proto_dir.join(f)).collect();
 

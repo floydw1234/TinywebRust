@@ -11,7 +11,6 @@
 //! `std::net::TcpListener` (one thread per connection) to keep
 //! the port dependency-light; no HTTP crate is used.
 //!
-//! DESIGN.md 2.1: `ClientRequest` disappears as a wire format.
 //! Messages go to the `user_messages` projection via the store
 //! module.
 

@@ -6,7 +6,6 @@ use crate::locations::tables::LocationRecord;
 use crate::api::{ApiState, Request, Response};
 use crate::api::auth::authenticate_enrolled;
 use crate::hex_encode;
-use crate::proto::{ClientRequest, Envelope};
 use crate::store::{PUBKEY_SIZE, Store};
 use crate::store::permissions::PermissionScope;
 use crate::store::permissions::PERMISSION_VIEW_LOCATION;
@@ -88,61 +87,6 @@ pub(crate) fn handle_list_locations(state: &ApiState, request: &Request) -> Resp
             Response::json_error(500, "Store error")
         }
     }
-}
-
-/// Port of `client_request_to_envelope`: field-for-field mapping
-/// of a C client request onto an envelope (header fields,
-/// payload nonce/ciphertext, ephemeral key, keywraps and the
-/// signature are copied verbatim). Returns `None` exactly where
-/// the C function returns NULL (missing header, a key field of
-/// the wrong length, or an empty ciphertext/wrapped key).
-pub fn client_request_to_envelope(request: &ClientRequest) -> Option<Envelope> {
-    let req_hdr = request.header.as_ref()?;
-    if req_hdr.sender_pubkey.len() != 32 {
-        return None;
-    }
-    for recipient in &req_hdr.recipients_pubkey {
-        if recipient.len() != 32 {
-            return None;
-        }
-    }
-    if request.payload_nonce.len() != 24
-        || request.ephemeral_pubkey.len() != 32
-        || request.payload_ciphertext.is_empty()
-        || request.signature.len() != 64
-    {
-        return None;
-    }
-    let mut keywraps = Vec::with_capacity(request.keywraps.len());
-    for wrap in &request.keywraps {
-        if wrap.recipient_pubkey.len() != 32
-            || wrap.key_nonce.len() != 24
-            || wrap.wrapped_key.is_empty()
-        {
-            return None;
-        }
-        keywraps.push(crate::proto::RecipientKeyWrap {
-            recipient_pubkey: wrap.recipient_pubkey.clone(),
-            key_nonce: wrap.key_nonce.clone(),
-            wrapped_key: wrap.wrapped_key.clone(),
-        });
-    }
-    Some(Envelope {
-        header: Some(crate::proto::EnvelopeHeader {
-            version: req_hdr.version,
-            content_type: req_hdr.content_type,
-            schema_version: req_hdr.schema_version,
-            timestamp: req_hdr.timestamp,
-            sender_pubkey: req_hdr.sender_pubkey.clone(),
-            recipients_pubkey: req_hdr.recipients_pubkey.clone(),
-            group_id: req_hdr.group_id.clone(),
-        }),
-        payload_nonce: request.payload_nonce.clone(),
-        ephemeral_pubkey: request.ephemeral_pubkey.clone(),
-        payload_ciphertext: request.payload_ciphertext.clone(),
-        keywraps,
-        signature: request.signature.clone(),
-    })
 }
 
 /// C `location_permissions_check_view`: self always, otherwise a

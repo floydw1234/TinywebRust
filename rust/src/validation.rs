@@ -2,10 +2,9 @@
 //!
 //! Rust counterpart of the C validation package
 //! `src/packages/validation/` (`gossip_validation.c`,
-//! `message_validation.c`, `client_request_validation.c`):
-//! cryptographic signature verification, timestamp/expiry checks,
-//! and structural validation of envelopes, messages, and client
-//! requests before they are stored or rebroadcast.
+//! `message_validation.c`): cryptographic signature verification,
+//! timestamp/expiry checks, and structural validation of envelopes
+//! and messages before they are stored.
 //!
 //! Behaviour is a faithful port of the C code: the same
 //! accept/reject conditions, the same timestamp/expiry windows,
@@ -35,28 +34,25 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use ed25519_dalek::{Signature, Verifier, VerifyingKey};
 use sha2::{Digest, Sha256};
 
-use crate::proto::{ClientRequest, Envelope, Message};
+use crate::proto::{Envelope, Message};
 
 // ---------------------------------------------------------------------------
-// Shared constants (C: message_validation.c / client_request_validation.c)
+// Shared constants (C: message_validation.c)
 // ---------------------------------------------------------------------------
 
-/// Maximum payload ciphertext size for messages and client
-/// requests: 1 MiB (`MAX_MESSAGE_SIZE` / `MAX_CLIENT_REQUEST_SIZE`).
+/// Maximum payload ciphertext size for messages: 1 MiB
+/// (`MAX_MESSAGE_SIZE`).
 pub const MAX_PAYLOAD_BYTES: usize = 1024 * 1024;
 
-/// Replay-protection clock-skew window for messages and client
-/// requests: 60 seconds (`CLOCK_SKEW_WINDOW`).
+/// Replay-protection clock-skew window for messages: 60 seconds
+/// (`CLOCK_SKEW_WINDOW`).
 pub const CLOCK_SKEW_WINDOW_SECONDS: u64 = 60;
 
 /// Default message TTL: 7 days (`MESSAGE_TTL`).
 pub const MESSAGE_TTL_SECONDS: u64 = 7 * 24 * 60 * 60;
 
-/// Default client-request TTL: 7 days (`CLIENT_REQUEST_TTL`).
-pub const CLIENT_REQUEST_TTL_SECONDS: u64 = 7 * 24 * 60 * 60;
-
-/// Maximum `group_id` length accepted by the message and
-/// client-request signing digests (C sanity check; the envelope
+/// Maximum `group_id` length accepted by the message signing
+/// digest (C sanity check; the envelope
 /// digest has no such cap).
 pub const MAX_GROUP_ID_BYTES: usize = 64;
 
@@ -96,20 +92,18 @@ pub(crate) fn sha256(data: &[u8]) -> [u8; 32] {
 // ---------------------------------------------------------------------------
 // Signing digests
 //
-// All three digests share the C shape
+// Both digests share the C shape
 //   SHA256(domain || raw header fields || SHA256(ciphertext))
 // with a NUL-terminated domain separator and little-endian
 // integers, exactly as in `compute_envelope_digest`
-// (transactions/envelope.c), `compute_message_signing_digest`
-// (validation/message_validation.c), and
-// `compute_client_request_signing_digest`
-// (validation/client_request_validation.c). Each returns `None`
+// (transactions/envelope.c) and `compute_message_signing_digest`
+// (validation/message_validation.c). Each returns `None`
 // where the C helper returns -1.
 // ---------------------------------------------------------------------------
 
 /// Signing digest for an [`Envelope`] (C `compute_envelope_digest`).
 ///
-/// Unlike the message/client-request digests, the envelope
+/// Unlike the message digest, the envelope
 /// digest imposes no length cap on `group_id`, matching the C
 /// code. An empty `payload_ciphertext` is hashed as empty input;
 /// the C helper rejects a NULL ciphertext pointer, which has no
@@ -152,40 +146,6 @@ pub fn compute_message_signing_digest(message: &Message) -> Option<[u8; 32]> {
     let mut hasher = Sha256::new();
     hasher.update(b"TWMESSAGE\0");
     hasher.update(header.version.to_le_bytes());
-    hasher.update(header.timestamp.to_le_bytes());
-    if header.sender_pubkey.len() != 32 {
-        return None;
-    }
-    hasher.update(&header.sender_pubkey);
-    hasher.update((header.recipients_pubkey.len() as u32).to_le_bytes());
-    for recipient in &header.recipients_pubkey {
-        if recipient.len() != 32 {
-            return None;
-        }
-        hasher.update(recipient);
-    }
-    if header.group_id.len() > MAX_GROUP_ID_BYTES {
-        return None;
-    }
-    hasher.update((header.group_id.len() as u32).to_le_bytes());
-    hasher.update(&header.group_id);
-    hasher.update(payload_hash);
-    Some(hasher.finalize().into())
-}
-
-/// Signing digest for a [`ClientRequest`] (C
-/// `compute_client_request_signing_digest`). Returns `None`
-/// under the same conditions as
-/// [`compute_message_signing_digest`].
-pub fn compute_client_request_signing_digest(request: &ClientRequest) -> Option<[u8; 32]> {
-    let header = request.header.as_ref()?;
-    let payload_hash = sha256(&request.payload_ciphertext);
-
-    let mut hasher = Sha256::new();
-    hasher.update(b"TWCLIENTREQ\0");
-    hasher.update(header.version.to_le_bytes());
-    hasher.update(header.content_type.to_le_bytes());
-    hasher.update(header.schema_version.to_le_bytes());
     hasher.update(header.timestamp.to_le_bytes());
     if header.sender_pubkey.len() != 32 {
         return None;
@@ -483,168 +443,10 @@ pub fn message_validation_result_to_string(result: &MessageValidationResult) -> 
     }
 }
 
-// ---------------------------------------------------------------------------
-// Client-request validation (C: client_request_validation.c/.h)
-// ---------------------------------------------------------------------------
-
-/// Client-request validation failures (C
-/// `ClientRequestValidationResult` without the `OK` case, which
-/// is `Ok(())` here).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ClientRequestValidationError {
-    /// Signature malformed or does not verify (C
-    /// `CLIENT_REQUEST_VALIDATION_INVALID_SIGNATURE`).
-    InvalidSignature,
-    /// Timestamp older than the 60 s window (C
-    /// `CLIENT_REQUEST_VALIDATION_EXPIRED`).
-    Expired,
-    /// Timestamp more than 60 s in the future (C
-    /// `CLIENT_REQUEST_VALIDATION_FUTURE_TIMESTAMP`).
-    FutureTimestamp,
-    /// Payload ciphertext over 1 MiB (C
-    /// `CLIENT_REQUEST_VALIDATION_TOO_LARGE`).
-    TooLarge,
-    /// Request or header missing (C
-    /// `CLIENT_REQUEST_VALIDATION_INVALID_FORMAT`).
-    InvalidFormat,
-    /// Header recipients lack matching keywraps (C
-    /// `CLIENT_REQUEST_VALIDATION_INVALID_RECIPIENTS`).
-    InvalidRecipients,
-    /// Signing digest could not be computed (C
-    /// `CLIENT_REQUEST_VALIDATION_ERROR`).
-    Error,
-}
-
-/// Result of [`client_request_validate`]: `Ok(())` is C
-/// `CLIENT_REQUEST_VALIDATION_OK`.
-pub type ClientRequestValidationResult = Result<(), ClientRequestValidationError>;
-
-impl fmt::Display for ClientRequestValidationError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(client_request_validation_result_to_string(&Err(*self)))
-    }
-}
-
-impl std::error::Error for ClientRequestValidationError {}
-
-/// Validate a client request at the current wall-clock time (C
-/// `client_request_validate`, which reads `time(NULL)`
-/// internally).
-pub fn client_request_validate(request: &ClientRequest) -> ClientRequestValidationResult {
-    client_request_validate_at(request, now_epoch_seconds())
-}
-
-/// Validate a client request as of `now_epoch` seconds; the
-/// deterministic core of [`client_request_validate`]. Check
-/// order matches the C code, as documented for
-/// [`message_validate_at`].
-pub fn client_request_validate_at(
-    request: &ClientRequest,
-    now_epoch: u64,
-) -> ClientRequestValidationResult {
-    let Some(header) = request.header.as_ref() else {
-        return Err(ClientRequestValidationError::InvalidFormat);
-    };
-
-    let req_ts = header.timestamp;
-    if req_ts > now_epoch.saturating_add(CLOCK_SKEW_WINDOW_SECONDS) {
-        return Err(ClientRequestValidationError::FutureTimestamp);
-    }
-    if req_ts.saturating_add(CLOCK_SKEW_WINDOW_SECONDS) < now_epoch {
-        return Err(ClientRequestValidationError::Expired);
-    }
-
-    if request.payload_ciphertext.len() > MAX_PAYLOAD_BYTES {
-        return Err(ClientRequestValidationError::TooLarge);
-    }
-
-    let Some(digest) = compute_client_request_signing_digest(request) else {
-        return Err(ClientRequestValidationError::Error);
-    };
-
-    if request.signature.len() != 64 {
-        return Err(ClientRequestValidationError::InvalidSignature);
-    }
-
-    if !verify_signature(&request.signature, &digest, &header.sender_pubkey) {
-        return Err(ClientRequestValidationError::InvalidSignature);
-    }
-
-    Ok(())
-}
-
-/// Validate that every header recipient has a matching keywrap
-/// (C `client_request_validate_recipients`): at least one
-/// recipient, exactly one keywrap slot per recipient, and each
-/// recipient public key present among the keywraps (keywrap keys
-/// must be 32 bytes; a header key of any other length can never
-/// match, as in the C `memcmp` over 32 bytes).
-pub fn client_request_validate_recipients(
-    request: &ClientRequest,
-) -> ClientRequestValidationResult {
-    let Some(header) = request.header.as_ref() else {
-        return Err(ClientRequestValidationError::InvalidFormat);
-    };
-
-    if header.recipients_pubkey.is_empty() {
-        return Err(ClientRequestValidationError::InvalidRecipients);
-    }
-
-    if request.keywraps.len() != header.recipients_pubkey.len() {
-        return Err(ClientRequestValidationError::InvalidRecipients);
-    }
-
-    for recipient in &header.recipients_pubkey {
-        let found = request
-            .keywraps
-            .iter()
-            .any(|wrap| wrap.recipient_pubkey.len() == 32 && wrap.recipient_pubkey == *recipient);
-        if !found {
-            return Err(ClientRequestValidationError::InvalidRecipients);
-        }
-    }
-
-    Ok(())
-}
-
-/// Expiration epoch for storage/deduplication (C
-/// `client_request_get_expiration`): header timestamp plus the
-/// 7-day TTL, or 0 when the request has no header. The addition
-/// wraps on overflow, as in C.
-pub fn client_request_get_expiration(request: &ClientRequest) -> u64 {
-    let Some(header) = request.header.as_ref() else {
-        return 0;
-    };
-    header.timestamp.wrapping_add(CLIENT_REQUEST_TTL_SECONDS)
-}
-
-/// Human-readable string for a client-request validation result
-/// (C `client_request_validation_result_to_string`); `Ok(())`
-/// maps to `"OK"`, and the generic `Error` falls through to the
-/// C default arm.
-pub fn client_request_validation_result_to_string(
-    result: &ClientRequestValidationResult,
-) -> &'static str {
-    match result {
-        Ok(()) => "OK",
-        Err(ClientRequestValidationError::InvalidSignature) => "Invalid signature",
-        Err(ClientRequestValidationError::Expired) => "Request expired (outside 60s window)",
-        Err(ClientRequestValidationError::FutureTimestamp) => "Request from the future",
-        Err(ClientRequestValidationError::TooLarge) => "Request too large",
-        Err(ClientRequestValidationError::InvalidFormat) => "Invalid request format",
-        Err(ClientRequestValidationError::InvalidRecipients) => {
-            "Invalid recipients (missing keywraps)"
-        }
-        Err(ClientRequestValidationError::Error) => "Unknown validation error",
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::proto::{
-        ClientRequestHeader, ClientRequestKeyWrap, EnvelopeHeader, MessageHeader,
-    };
+    use crate::proto::{EnvelopeHeader, MessageHeader};
     use ed25519_dalek::{Signer, SigningKey};
 
     const NOW: u64 = 1_700_000_000;
@@ -677,26 +479,6 @@ mod tests {
         let digest = compute_message_signing_digest(&message).expect("digest");
         message.signature = sign_digest(&digest);
         message
-    }
-
-    fn signed_client_request(timestamp: u64) -> ClientRequest {
-        let pubkey = test_pubkey();
-        let mut request = ClientRequest {
-            header: Some(ClientRequestHeader {
-                version: 1,
-                content_type: 33,
-                schema_version: 1,
-                timestamp,
-                sender_pubkey: pubkey.clone(),
-                recipients_pubkey: vec![pubkey],
-                group_id: Vec::new(),
-            }),
-            payload_ciphertext: vec![0xCD; 16],
-            ..Default::default()
-        };
-        let digest = compute_client_request_signing_digest(&request).expect("digest");
-        request.signature = sign_digest(&digest);
-        request
     }
 
     fn signed_envelope(timestamp: u64, payload_len: usize) -> Envelope {
@@ -968,115 +750,6 @@ mod tests {
 
     // -- Client requests ----------------------------------------------------
 
-    #[test]
-    fn client_request_valid_signature_accepted_and_tamper_rejected() {
-        let request = signed_client_request(NOW);
-        assert_eq!(client_request_validate_at(&request, NOW), Ok(()));
-
-        let mut tampered = request.clone();
-        tampered.signature[0] ^= 0xFF;
-        assert_eq!(
-            client_request_validate_at(&tampered, NOW),
-            Err(ClientRequestValidationError::InvalidSignature)
-        );
-
-        let fresh = signed_client_request(now_epoch_seconds());
-        assert_eq!(client_request_validate(&fresh), Ok(()));
-    }
-
-    #[test]
-    fn client_request_timestamp_and_structural_boundaries() {
-        assert_eq!(
-            client_request_validate_at(&signed_client_request(NOW + 60), NOW),
-            Ok(())
-        );
-        assert_eq!(
-            client_request_validate_at(&signed_client_request(NOW - 60), NOW),
-            Ok(())
-        );
-        assert_eq!(
-            client_request_validate_at(&signed_client_request(NOW + 61), NOW),
-            Err(ClientRequestValidationError::FutureTimestamp)
-        );
-        assert_eq!(
-            client_request_validate_at(&signed_client_request(NOW - 61), NOW),
-            Err(ClientRequestValidationError::Expired)
-        );
-        assert_eq!(
-            client_request_validate_at(&ClientRequest::default(), NOW),
-            Err(ClientRequestValidationError::InvalidFormat)
-        );
-
-        let mut big = signed_client_request(NOW);
-        big.payload_ciphertext = vec![0; MAX_PAYLOAD_BYTES + 1];
-        assert_eq!(
-            client_request_validate_at(&big, NOW),
-            Err(ClientRequestValidationError::TooLarge)
-        );
-
-        let mut bad_group = signed_client_request(NOW);
-        bad_group.header.as_mut().expect("header").group_id = vec![0; 65];
-        assert_eq!(
-            client_request_validate_at(&bad_group, NOW),
-            Err(ClientRequestValidationError::Error)
-        );
-
-        assert_eq!(client_request_get_expiration(&ClientRequest::default()), 0);
-        assert_eq!(
-            client_request_get_expiration(&signed_client_request(NOW)),
-            NOW + CLIENT_REQUEST_TTL_SECONDS
-        );
-    }
-
-    #[test]
-    fn client_request_recipient_keywrap_checks() {
-        let pubkey = test_pubkey();
-        let other = vec![9u8; 32];
-        let wrap = |key: &Vec<u8>| ClientRequestKeyWrap {
-            recipient_pubkey: key.clone(),
-            ..Default::default()
-        };
-
-        // Missing header.
-        assert_eq!(
-            client_request_validate_recipients(&ClientRequest::default()),
-            Err(ClientRequestValidationError::InvalidFormat)
-        );
-
-        // No recipients.
-        let mut request = signed_client_request(NOW);
-        request.header.as_mut().expect("header").recipients_pubkey = Vec::new();
-        assert_eq!(
-            client_request_validate_recipients(&request),
-            Err(ClientRequestValidationError::InvalidRecipients)
-        );
-
-        // Keywrap count mismatch.
-        let mut request = signed_client_request(NOW);
-        request.keywraps = Vec::new();
-        assert_eq!(
-            client_request_validate_recipients(&request),
-            Err(ClientRequestValidationError::InvalidRecipients)
-        );
-
-        // Matching keywrap accepted; wrong or short keys rejected.
-        let mut request = signed_client_request(NOW);
-        request.keywraps = vec![wrap(&pubkey)];
-        assert_eq!(client_request_validate_recipients(&request), Ok(()));
-
-        request.keywraps = vec![wrap(&other)];
-        assert_eq!(
-            client_request_validate_recipients(&request),
-            Err(ClientRequestValidationError::InvalidRecipients)
-        );
-
-        request.keywraps = vec![wrap(&vec![1u8; 31])];
-        assert_eq!(
-            client_request_validate_recipients(&request),
-            Err(ClientRequestValidationError::InvalidRecipients)
-        );
-    }
-
     // -- Gossip envelopes ---------------------------------------------------
 
     #[test]
@@ -1160,13 +833,9 @@ mod tests {
         // differently, as the C domain separators require.
         let message_digest =
             compute_message_signing_digest(&signed_message(NOW)).expect("message digest");
-        let request_digest = compute_client_request_signing_digest(&signed_client_request(NOW))
-            .expect("request digest");
         let envelope_digest =
             compute_envelope_signing_digest(&signed_envelope(NOW, 16)).expect("envelope digest");
-        assert_ne!(message_digest, request_digest);
         assert_ne!(message_digest, envelope_digest);
-        assert_ne!(request_digest, envelope_digest);
     }
 }
 

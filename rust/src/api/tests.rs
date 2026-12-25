@@ -5,7 +5,7 @@ mod watch_routes;
 
 use super::*;
 use crate::proto::{
-    BlobAnnouncement, CalendarEvent, ClientRequest, DeviceCertificate, Envelope, MemberLocation,
+    BlobAnnouncement, CalendarEvent, DeviceCertificate, Envelope, MemberLocation,
     Message, MessageList, MessageReaction,
 };
 use ed25519_dalek::{Signer, SigningKey};
@@ -794,38 +794,6 @@ fn signed_requests_still_served_after_a_panic_poisoned_the_store() {
     let req = signed_request(&signing, &pubkey, "POST", "/auth/login", "", now);
     assert_eq!(handle_request(&state, &req).status, 200);
     assert!(!state.store.is_poisoned(), "recovery cleared the poison");
-}
-
-#[test]
-fn client_request_conversion_copies_fields() {
-    let req = ClientRequest {
-        header: Some(crate::proto::ClientRequestHeader {
-            version: 1,
-            content_type: 33,
-            schema_version: 1,
-            timestamp: 42,
-            sender_pubkey: vec![1u8; 32],
-            recipients_pubkey: vec![vec![2u8; 32]],
-            group_id: Vec::new(),
-        }),
-        payload_nonce: vec![3u8; 24],
-        ephemeral_pubkey: vec![4u8; 32],
-        payload_ciphertext: b"cipher".to_vec(),
-        keywraps: vec![crate::proto::ClientRequestKeyWrap {
-            recipient_pubkey: vec![2u8; 32],
-            key_nonce: vec![5u8; 24],
-            wrapped_key: vec![6u8; 48],
-        }],
-        signature: vec![7u8; 64],
-    };
-    let env = client_request_to_envelope(&req).unwrap();
-    assert_eq!(env.header.as_ref().unwrap().content_type, 33);
-    assert_eq!(env.payload_ciphertext, b"cipher".to_vec());
-    assert_eq!(env.keywraps.len(), 1);
-    // A bad nonce length is rejected, as in C.
-    let mut bad = req.clone();
-    bad.payload_nonce = vec![0u8; 3];
-    assert!(client_request_to_envelope(&bad).is_none());
 }
 
 // -- enrollment (Phase B3) -----------------------------------
@@ -9334,7 +9302,6 @@ use crate::api::bench::{
 use crate::api::paths::allowed_methods_for;
 use crate::api::datasets::primary_family_member_pubkeys;
 use crate::api::http::{find_subslice, read_request, ReadRequestResult, write_response};
-use crate::locations::routes::client_request_to_envelope;
 use crate::remoteinvites::routes::{REMOTE_INVITE_MAX_FAILED_ATTEMPTS, REMOTE_INVITE_TTL_SECONDS};
 use crate::enroll::routes::{
     enroll_kind_byte, enroll_role_byte, pairing_code_hash, parse_membership_kind,

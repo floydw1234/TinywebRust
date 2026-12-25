@@ -4,7 +4,7 @@ import { toHex } from './hex'
 
 /**
  * Protobuf wire types — schemas and (de)serializers ported from the C
- * web-ui helpers (messageHelper.js, clientRequestHelper.js,
+ * web-ui helpers (messageHelper.js,
  * envelopeHelper.js, protobufDecode.js), matching src/proto/*.proto.
  */
 
@@ -26,7 +26,7 @@ export interface TinyMessage {
   messageIndex: number
 }
 
-export interface ClientRequestHeaderData {
+export interface EnvelopeHeaderData {
   version: number
   contentType: number
   schemaVersion: number
@@ -36,8 +36,8 @@ export interface ClientRequestHeaderData {
   groupId: Uint8Array | null
 }
 
-export interface TinyClientRequest {
-  header: ClientRequestHeaderData
+export interface TinyEnvelope {
+  header: EnvelopeHeaderData
   encryptedPayload: EncryptedPayload
   signature: Uint8Array
 }
@@ -122,31 +122,6 @@ const PROTO_DEFINITION = `
   message ConversationList {
     repeated ConversationSummary conversations = 1;
     uint32 total_count = 2;
-  }
-
-  message ClientRequestHeader {
-    uint32 version = 1;
-    uint32 content_type = 2;
-    uint32 schema_version = 3;
-    uint64 timestamp = 4;
-    bytes sender_pubkey = 5;
-    repeated bytes recipients_pubkey = 6;
-    bytes group_id = 7;
-  }
-
-  message ClientRequestKeyWrap {
-    bytes recipient_pubkey = 1;
-    bytes key_nonce = 2;
-    bytes wrapped_key = 3;
-  }
-
-  message ClientRequest {
-    ClientRequestHeader header = 1;
-    bytes payload_nonce = 2;
-    bytes ephemeral_pubkey = 3;
-    bytes payload_ciphertext = 4;
-    repeated ClientRequestKeyWrap keywraps = 5;
-    bytes signature = 6;
   }
 
   message EnvelopeHeader {
@@ -359,7 +334,6 @@ interface Types {
   Message: protobuf.Type
   MessageList: protobuf.Type
   ConversationList: protobuf.Type
-  ClientRequest: protobuf.Type
   Envelope: protobuf.Type
   DeviceCertificate: protobuf.Type
   GroupMessage: protobuf.Type
@@ -388,7 +362,6 @@ function types(): Types {
     Message: root.lookupType('tinyweb.Message'),
     MessageList: root.lookupType('tinyweb.MessageList'),
     ConversationList: root.lookupType('tinyweb.ConversationList'),
-    ClientRequest: root.lookupType('tinyweb.ClientRequest'),
     Envelope: root.lookupType('tinyweb.Envelope'),
     DeviceCertificate: root.lookupType('tinyweb.DeviceCertificate'),
     GroupMessage: root.lookupType('tinyweb.GroupMessage'),
@@ -552,48 +525,12 @@ export function decodeConversationList(bytes: Uint8Array): ConversationSummary[]
   })
 }
 
-// ---- ClientRequest (legacy decode only: stored pre-envelope ----
-// location records may still be ClientRequest bytes; new
-// submissions are Envelopes, so there is no serializeClientRequest.)
-
-// eslint-disable-next-line @typescript-eslint/no-explicit-any
-function clientRequestFromDecoded(r: any): TinyClientRequest {
-  const recipients = (r.header.recipients_pubkey || []).map((pk: unknown) => asBytes(pk))
-  return {
-    header: {
-      version: r.header.version,
-      contentType: r.header.content_type,
-      schemaVersion: r.header.schema_version,
-      timestamp: Number(r.header.timestamp),
-      senderPubkey: asBytes(r.header.sender_pubkey),
-      recipientsPubkey: recipients,
-      groupId:
-        r.header.group_id && r.header.group_id.length > 0 ? asBytes(r.header.group_id) : null,
-    },
-    encryptedPayload: payloadFromParts(
-      r.payload_ciphertext,
-      r.payload_nonce,
-      r.ephemeral_pubkey,
-      r.keywraps,
-      recipients,
-    ),
-    signature: asBytes(r.signature),
-  }
-}
-
-export function deserializeClientRequest(bytes: Uint8Array): TinyClientRequest {
-  const t = types()
-  return clientRequestFromDecoded(t.ClientRequest.decode(bytes))
-}
-
-// ---- Envelope (same field layout as ClientRequest) ----
+// ---- Envelope ----
 
 /**
- * Serialize a submission as an Envelope. The encoding is
- * byte-identical to the ClientRequest layout, only the protobuf
- * type — and the signing domain — differ.
+ * Serialize a submission as an Envelope.
  */
-export function serializeEnvelope(req: TinyClientRequest): Uint8Array {
+export function serializeEnvelope(req: TinyEnvelope): Uint8Array {
   const t = types()
   const proto = {
     header: {
@@ -614,11 +551,6 @@ export function serializeEnvelope(req: TinyClientRequest): Uint8Array {
   const err = t.Envelope.verify(proto)
   if (err) throw new Error(`Invalid Envelope: ${err}`)
   return new Uint8Array(t.Envelope.encode(t.Envelope.create(proto)).finish())
-}
-
-export function deserializeEnvelope(bytes: Uint8Array): TinyClientRequest {
-  const t = types()
-  return clientRequestFromDecoded(t.Envelope.decode(bytes))
 }
 
 // ---- DeviceCertificate (content.proto; enrollment, Phase B3) ----
@@ -767,14 +699,14 @@ export function serializeConversationMetadata(meta: ConversationMetadataData): U
 
 /**
  * An Envelope whose payload fields are carried verbatim — unlike
- * TinyClientRequest, whose payload is an EncryptedPayload (the
+ * TinyEnvelope, whose payload is an EncryptedPayload (the
  * location shape). Group key shares ride an envelope whose
  * payload_ciphertext is the serialized GroupKeyShare in the
  * clear and whose single key wrap carries the session root key,
  * so the share path needs the raw field layout.
  */
 export interface RawEnvelope {
-  header: ClientRequestHeaderData
+  header: EnvelopeHeaderData
   payloadNonce: Uint8Array
   ephemeralPubkey: Uint8Array
   payloadCiphertext: Uint8Array

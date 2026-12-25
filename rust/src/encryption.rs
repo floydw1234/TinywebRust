@@ -14,26 +14,6 @@
 //! Wire behaviour is identical to the C build (see the
 //! known-answer tests at the bottom of this module).
 //!
-//! Location payloads need no location-specific code in this
-//! package: in the C build a location update travels as a
-//! `ClientRequest` (`content.proto` `LocationUpdate`, content type
-//! `CONTENT_LOCATION_UPDATE`) whose payload fields
-//! (`payload_nonce`, `ephemeral_pubkey`, `payload_ciphertext`,
-//! `keywraps`) have exactly the `Envelope` layout, and
-//! `client_request_to_envelope`
-//! (`src/packages/comm/client_request_converter.c`) copies those
-//! fields verbatim into an `Envelope`. The store layer persists
-//! them in `location_updates` and the per-location wraps in the
-//! `location_keywraps` table (`src/packages/sql/location_store.c`,
-//! already ported in `store.rs`), the API layer returns the bytes
-//! still encrypted (`src/packages/comm/locationApi.c`), and actual
-//! decryption is the envelope decryption below
-//! (`envelope_dispatcher.c` calls `decrypt_envelope_payload` for
-//! every content type, location included). So location code simply
-//! reuses [`encrypt_envelope_payload`]/[`decrypt_envelope_payload`]
-//! (via the `ClientRequest` -> `Envelope` conversion), and there is
-//! deliberately no `encrypt_location_*` function here or in C.
-//!
 //! One C defect is deliberately not reproduced: the C decryptors
 //! fetch the caller's key with `keystore_get_encryption_public_key`,
 //! which returns the *X25519-converted* public key, and compare it
