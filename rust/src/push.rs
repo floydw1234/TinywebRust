@@ -752,10 +752,28 @@ impl WakeSender for UreqWakeSender {
             .map_err(|e| format!("wake response is not JSON: {e}"))?;
         let dead = value.get("dead").and_then(|v| v.as_bool()).unwrap_or(false);
         match refused {
-            // Not sent, and the token may be fine: it is tried again.
-            Some(code) if !dead => Err(format!("the wake service answered {code}")),
+            // Not sent, and the token may be fine: it is tried again. The
+            // service's own reason goes in the log, so a refusal says why
+            // (for example a wake service that does not know a platform).
+            Some(code) if !dead => Err(refusal_text(code, &value)),
             _ => Ok(dead),
         }
+    }
+}
+
+/// What the log says of a wake the service turned down: its status, and
+/// its `error`/`detail` words when it gave any. Never the token.
+fn refusal_text(code: u16, reply: &serde_json::Value) -> String {
+    let said: Vec<&str> = ["error", "detail"]
+        .iter()
+        .filter_map(|field| reply.get(*field).and_then(|v| v.as_str()))
+        .map(str::trim)
+        .filter(|words| !words.is_empty())
+        .collect();
+    if said.is_empty() {
+        format!("the wake service answered {code}")
+    } else {
+        format!("the wake service answered {code}: {}", said.join(": "))
     }
 }
 

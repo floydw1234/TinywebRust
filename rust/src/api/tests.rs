@@ -14243,7 +14243,14 @@ fn a_refused_wake_was_not_sent() {
     };
     for (status, reply, sent) in [
         ("200 OK", "{\"dead\":false}", Ok(false)),
-        ("400 Bad Request", "{\"detail\":\"no such platform\"}", Err(())),
+        // What the hosted service said on Dec 25 to an iPhone's alert token:
+        // the refusal keeps its words, so the log says why.
+        (
+            "400 Bad Request",
+            "{\"error\":\"invalid_body\",\"detail\":\"platform must be apns or fcm.\"}",
+            Err("the wake service answered 400: invalid_body: platform must be apns or fcm.".to_string()),
+        ),
+        ("400 Bad Request", "{}", Err("the wake service answered 400".to_string())),
         ("410 Gone", "{\"dead\":true}", Ok(true)),
     ] {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -14254,7 +14261,7 @@ fn a_refused_wake_was_not_sent() {
             let head = format!("HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n", reply.len());
             stream.write_all(format!("{head}Connection: close\r\n\r\n{reply}").as_bytes()).unwrap();
         });
-        assert_eq!(UreqWakeSender.send_wake(&url, "secret", WakeKind::Notice, &to).map_err(|_| ()), sent, "{status}");
+        assert_eq!(UreqWakeSender.send_wake(&url, "secret", WakeKind::Notice, &to), sent, "{status}");
         answering.join().unwrap();
     }
 }
