@@ -604,12 +604,6 @@ pub fn private_key_path() -> PathBuf {
     PathBuf::from("state/keys/node_private.key")
 }
 
-/// `state/keys/reader_private.key` — the reader (encryption)
-/// keypair file, a SEPARATE keypair from the node signing key.
-pub fn reader_key_path() -> PathBuf {
-    PathBuf::from("state/keys").join(keystore::READER_KEY_FILENAME)
-}
-
 /// `state/blobs/` — blob ciphertext files, named by blob id
 /// (Phase D1; the node's data dir for out-of-band bytes).
 pub fn blob_dir() -> PathBuf {

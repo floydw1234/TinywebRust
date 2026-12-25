@@ -6,7 +6,7 @@
 use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::Path;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 
 use rcgen::{CertificateParams, DistinguishedName, DnType, KeyPair};
 use rustls::pki_types::CertificateDer;
@@ -196,61 +196,6 @@ impl rustls::client::danger::ServerCertVerifier for PinnedServerCertVerifier {
     }
 }
 
-/// First-contact bootstrap only: records the presented certificate pin
-/// and accepts the handshake. The caller must compare the observed pin
-/// to an out-of-band value (e.g. `GET /node/info` `tls_cert_sha256`).
-#[derive(Debug)]
-pub struct ObservedServerCertVerifier {
-    observed: Arc<Mutex<Option<String>>>,
-}
-
-impl ObservedServerCertVerifier {
-    pub fn new(observed: Arc<Mutex<Option<String>>>) -> Self {
-        Self { observed }
-    }
-}
-
-impl rustls::client::danger::ServerCertVerifier for ObservedServerCertVerifier {
-    fn verify_server_cert(
-        &self,
-        end_entity: &CertificateDer<'_>,
-        _intermediates: &[CertificateDer<'_>],
-        _server_name: &rustls::pki_types::ServerName<'_>,
-        _ocsp_response: &[u8],
-        _now: rustls::pki_types::UnixTime,
-    ) -> Result<rustls::client::danger::ServerCertVerified, rustls::Error> {
-        let hash = hex_lower(&Sha256::digest(end_entity.as_ref()));
-        if let Ok(mut slot) = self.observed.lock() {
-            *slot = Some(hash);
-        }
-        Ok(rustls::client::danger::ServerCertVerified::assertion())
-    }
-
-    fn verify_tls12_signature(
-        &self,
-        _message: &[u8],
-        _cert: &CertificateDer<'_>,
-        _dss: &rustls::DigitallySignedStruct,
-    ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
-        Ok(rustls::client::danger::HandshakeSignatureValid::assertion())
-    }
-
-    fn verify_tls13_signature(
-        &self,
-        _message: &[u8],
-        _cert: &CertificateDer<'_>,
-        _dss: &rustls::DigitallySignedStruct,
-    ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
-        Ok(rustls::client::danger::HandshakeSignatureValid::assertion())
-    }
-
-    fn supported_verify_schemes(&self) -> Vec<rustls::SignatureScheme> {
-        rustls::crypto::ring::default_provider()
-            .signature_verification_algorithms
-            .supported_schemes()
-    }
-}
-
 fn client_config_with_verifier(
     verifier: Arc<dyn rustls::client::danger::ServerCertVerifier>,
 ) -> Arc<rustls::ClientConfig> {
@@ -268,11 +213,6 @@ pub fn pinned_client_config(expected_sha256: &str) -> Arc<rustls::ClientConfig> 
     client_config_with_verifier(Arc::new(PinnedServerCertVerifier {
         expected: expected_sha256.to_string(),
     }))
-}
-
-/// TLS client for bootstrap `/node/info` fetch; stores the cert pin in `observed`.
-pub fn observed_client_config(observed: Arc<Mutex<Option<String>>>) -> Arc<rustls::ClientConfig> {
-    client_config_with_verifier(Arc::new(ObservedServerCertVerifier::new(observed)))
 }
 
 fn build_server_config(cert_pem: &[u8], key_pem: &[u8]) -> std::io::Result<Arc<ServerConfig>> {

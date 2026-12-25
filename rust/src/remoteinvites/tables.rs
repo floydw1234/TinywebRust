@@ -2,7 +2,7 @@
 
 use rusqlite::params;
 
-use crate::store::{hex_encode_pubkey, PUBKEY_SIZE, Result, Store};
+use crate::store::{PUBKEY_SIZE, Result, Store};
 use crate::family::tables::{HouseholdMemberRole, MembershipKind};
 use crate::monitoring::tables::MonitoringSetting;
 
@@ -161,21 +161,6 @@ impl Store {
 
     pub fn remote_add_enabled(&self) -> Result<bool> {
         Ok(self.remote_add_get()?.enabled)
-    }
-
-    pub fn member_remote_status(&self, member: &[u8; PUBKEY_SIZE]) -> Result<(bool, Option<u64>)> {
-        let hex = hex_encode_pubkey(member);
-        let mut stmt = self
-            .conn
-            .prepare("SELECT remote_added, remote_cleared_at FROM users WHERE pubkey = ?")?;
-        let mut rows = stmt.query(params![hex])?;
-        match rows.next()? {
-            Some(row) => Ok((
-                row.get::<_, i64>(0)? != 0,
-                row.get::<_, Option<i64>>(1)?.map(|v| v as u64),
-            )),
-            None => Ok((false, None)),
-        }
     }
 }
 

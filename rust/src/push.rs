@@ -756,20 +756,6 @@ pub struct WakeConfig {
 }
 
 impl WakeConfig {
-    /// `TINYWEB_WAKE_URL` (default [`DEFAULT_WAKE_URL`]) and
-    /// `TINYWEB_WAKE_SECRET` (no default; unset/empty disables
-    /// wake-ups).
-    pub fn from_env() -> Self {
-        let url = std::env::var("TINYWEB_WAKE_URL")
-            .ok()
-            .filter(|v| !v.is_empty())
-            .unwrap_or_else(|| DEFAULT_WAKE_URL.to_string());
-        let secret = std::env::var("TINYWEB_WAKE_SECRET")
-            .ok()
-            .filter(|v| !v.is_empty());
-        WakeConfig { url, secret }
-    }
-
     /// Build the wake service, or `None` when no secret is
     /// configured (wake-ups disabled; registration still works).
     pub fn service(&self) -> Option<Arc<WakeService>> {

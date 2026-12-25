@@ -32,12 +32,12 @@ pub(crate) mod http;
 pub use self::auth::{
     compute_request_digest, compute_request_digest_legacy, compute_request_digest_with_nonce,
     parse_nonce, REQUEST_FUTURE_SKEW, REQUEST_TIMESTAMP_WINDOW, RequestAuthResult,
-    RequestReplayCache, validate_request_auth, validate_request_auth_at,
+    RequestReplayCache, validate_request_auth_at,
 };
-pub use self::bench::{BenchConfig, validate_dev_bench_dir};
+pub use self::bench::validate_dev_bench_dir;
 pub use self::datasets::{
     BoxIdentity, dataset_founder_id, dataset_posture, DatasetBuildPolicy, DatasetPosture,
-    DatasetRouter, extra_dataset_posture, NeighborhoodStorage, validator_enabled_for_dataset,
+    DatasetRouter, extra_dataset_posture, validator_enabled_for_dataset,
 };
 pub use self::http::{inbound_body_byte_limit, MAX_BODY_BYTES, Request, Response};
 pub use self::paths::{route, Route};

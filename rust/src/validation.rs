@@ -245,12 +245,6 @@ pub enum GossipValidationError {
     /// rather than pointers, so this covers only a missing
     /// header; a missing envelope/config is unrepresentable.
     Null,
-    /// Unsupported content type (C
-    /// `GOSSIP_VALIDATION_ERROR_TYPE`). Defined by the C header
-    /// but never returned by the C implementation, which performs
-    /// no content-type check; kept for parity and likewise never
-    /// produced here.
-    Type,
     /// Signature verification failed (C
     /// `GOSSIP_VALIDATION_ERROR_SIGNATURE`), including signing
     /// digests that cannot be computed, which C funnels through
@@ -339,7 +333,6 @@ pub fn gossip_validation_error_string(result: &GossipValidationResult) -> &'stat
     match result {
         Ok(()) => "ok",
         Err(GossipValidationError::Null) => "null envelope or config",
-        Err(GossipValidationError::Type) => "unsupported content type",
         Err(GossipValidationError::Signature) => "invalid signature",
         Err(GossipValidationError::Timestamp) => "timestamp outside allowed range",
         Err(GossipValidationError::Payload) => "payload exceeds limit",

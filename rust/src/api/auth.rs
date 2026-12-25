@@ -186,18 +186,6 @@ impl RequestReplayCache {
         }
     }
 
-    /// Record a successful auth and return `true` when this triple
-    /// was already seen inside the replay window.
-    pub fn note_success(
-        &self,
-        device: &[u8; 32],
-        timestamp: u64,
-        signature: &[u8; 64],
-        now: u64,
-    ) -> bool {
-        self.note_success_with_nonce(device, timestamp, signature, None, now)
-    }
-
     /// Like [`Self::note_success`], but when `nonce` is present the
     /// replay key is `(device, nonce)` instead of the signature triple.
     pub fn note_success_with_nonce(
@@ -242,17 +230,6 @@ fn parse_timestamp_header(value: &str) -> Result<u64, RequestAuthResult> {
     trimmed
         .parse::<u64>()
         .map_err(|_| RequestAuthResult::InvalidTimestamp)
-}
-
-/// Validate a signed request at wall-clock time (C
-/// `validate_request_auth`). On success returns the requester's
-/// 32-byte public key.
-pub fn validate_request_auth(
-    request: &Request,
-    store: &Store,
-    replay: &RequestReplayCache,
-) -> Result<[u8; PUBKEY_SIZE], RequestAuthResult> {
-    validate_request_auth_at(request, store, replay, now_epoch())
 }
 
 /// Whether a hood store is still empty for the pair-decision bootstrap:

@@ -1283,29 +1283,9 @@ pub fn keystore_init() -> Result<()> {
     Ok(())
 }
 
-/// C `keystore_generate_keypair`, on the module-level keystore.
-pub fn keystore_generate_keypair() -> Result<()> {
-    global_keystore_lock().generate_keypair()
-}
-
-/// C `keystore_save_private_key`, on the module-level keystore.
-pub fn keystore_save_private_key(filename: impl AsRef<Path>, passphrase: &str) -> Result<()> {
-    global_keystore_lock().save_private_key(filename, passphrase)
-}
-
-/// C `keystore_load_private_key`, on the module-level keystore.
-pub fn keystore_load_private_key(filename: impl AsRef<Path>, passphrase: &str) -> Result<()> {
-    global_keystore_lock().load_private_key(filename, passphrase)
-}
-
 /// C `keystore_load_raw_ed25519_keypair`, on the module-level keystore.
 pub fn keystore_load_raw_ed25519_keypair(private_key: &[u8; SIGN_SECRET_SIZE]) -> Result<()> {
     global_keystore_lock().load_raw_ed25519_keypair(private_key)
-}
-
-/// C `keystore_load_user_key`, on the module-level keystore.
-pub fn keystore_load_user_key(base_keys_path: impl AsRef<Path>, user_id: &str) -> Result<()> {
-    global_keystore_lock().load_user_key(base_keys_path, user_id)
 }
 
 /// Load this box's own signing identity into the process keystore,
@@ -1320,11 +1300,6 @@ pub fn ensure_node_keypair(key_path: &Path) -> Result<bool> {
 /// C `keystore_get_public_key`, on the module-level keystore.
 pub fn keystore_get_public_key() -> Result<[u8; SIGN_PUBKEY_SIZE]> {
     global_keystore_lock().get_public_key()
-}
-
-/// C `keystore_get_encryption_public_key`, on the module-level keystore.
-pub fn keystore_get_encryption_public_key() -> Result<[u8; PUBKEY_SIZE]> {
-    global_keystore_lock().get_encryption_public_key()
 }
 
 /// C `_keystore_get_private_key`, on the module-level keystore.

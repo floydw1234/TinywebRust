@@ -148,7 +148,6 @@ impl Drop for ApiServer {
 /// The cloud relay HTTP server: one TLS listener serving many
 /// household datasets, routed by `/d/<dataset-id>/` prefix.
 pub struct RelayServer {
-    port: u16,
     running: Arc<AtomicBool>,
     thread: Option<JoinHandle<()>>,
 }
@@ -263,20 +262,9 @@ impl RelayServer {
         });
         println!("Relay HTTPS API listening on https://0.0.0.0:{port}");
         Ok(RelayServer {
-            port,
             running,
             thread: Some(thread),
         })
-    }
-
-    /// The port the server was started on.
-    pub fn port(&self) -> u16 {
-        self.port
-    }
-
-    /// Whether the accept loop is running.
-    pub fn is_running(&self) -> bool {
-        self.running.load(Ordering::SeqCst)
     }
 
     /// Stop accepting and join the accept thread.

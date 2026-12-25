@@ -120,7 +120,6 @@ pub enum Error {
     TooLong(TooLong),
     BadSignature,
     ActorNotEnrolled(String),
-    NotAuthorized(String),
     /// A permission rule said no.
     Refused(crate::policy::Refusal),
 }
@@ -134,7 +133,6 @@ impl fmt::Display for Error {
             Error::TooLong(e) => e.fmt(f),
             Error::BadSignature => write!(f, "signature does not verify"),
             Error::ActorNotEnrolled(m) => write!(f, "acting device not enrolled/trusted: {m}"),
-            Error::NotAuthorized(m) => write!(f, "not authorized: {m}"),
             Error::Refused(r) => write!(f, "{}", r.message),
         }
     }

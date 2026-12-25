@@ -258,29 +258,6 @@ impl Store {
         })();
         run
     }
-
-    /// The active visit that authorizes `pubkey` as a guest, if any.
-    pub fn hood_guest_visit_for(
-        &self,
-        pubkey: &[u8; PUBKEY_SIZE],
-        now: u64,
-    ) -> Result<Option<NeighborhoodGuestVisit>> {
-        let members = self.neighborhood_members_list()?;
-        let active_family = |founder: &[u8; PUBKEY_SIZE]| {
-            members
-                .iter()
-                .any(|m| m.status == "active" && m.household_founder_pubkey == *founder)
-        };
-        Ok(self
-            .neighborhood_guest_visits_list()?
-            .into_iter()
-            .find(|v| {
-                v.visitor_member_pubkey == *pubkey
-                    && v.is_active_at(now)
-                    && active_family(&v.host_household_founder_pubkey)
-                    && active_family(&v.visitor_household_founder_pubkey)
-            }))
-    }
 }
 
 fn neighborhood_guest_visit_from_row(
