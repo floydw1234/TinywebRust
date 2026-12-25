@@ -385,7 +385,7 @@ fn mark_invites_joined(
         let id = &clan.neighborhood_id;
         for invite in home.founding_invites_answered(founder, id, household_founder, answered, joined_at)? {
             if home.founding_invite_set_status(&invite, "accepted", Some(joined_at))? {
-                // A link did not say who was invited.
+                // The invited box may not have said who it was.
                 home.founding_invite_record_household(&invite, None, Some(household_founder), None)?;
             }
         }
@@ -416,9 +416,7 @@ fn invite_for_acceptance(
 
 /// Tell the neighborhood's founder that a family accepted and waits for
 /// them, and put the family that answered on the invite. The founder's
-/// app admits a family whose own box took delivery (`direct`), as it does
-/// when the invite is sent. A link may have reached anyone, so there the
-/// founder is shown the name and decides.
+/// app admits it, as it does when the invite is sent.
 fn ask_founder_to_admit(
     state: &ApiState,
     invite: &crate::frontdoor::tables::FoundingInvite,
@@ -827,8 +825,8 @@ fn tell_removed_family(
         }
     };
     let url = format!(
-        "https://{}:{}{dataset}/neighborhood/remove",
-        paired.address, paired.api_port
+        "{}{dataset}/neighborhood/remove",
+        crate::tls_ureq::box_base_url(&paired.address, paired.api_port)
     );
     std::thread::spawn(move || {
         match founding_post_json(&url, &removal, paired.tls_cert_sha256.as_deref()) {

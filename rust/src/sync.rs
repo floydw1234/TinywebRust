@@ -1903,7 +1903,7 @@ pub fn bootstrap_peer_tls_pin(
         .timeout(std::time::Duration::from_secs(30))
         .tls_config(crate::tls_ureq::observed_client_config(Arc::clone(&observed)))
         .build();
-    let url = format!("https://{hostname}:{api_port}/node/info");
+    let url = format!("{}/node/info", crate::tls_ureq::box_base_url(hostname, api_port));
     eprintln!(
         "sync: TLS BOOTSTRAP PIN — no stored certificate fingerprint for peer {hostname}; \
          fetching GET /node/info over HTTPS to learn and persist the pin"
@@ -2086,7 +2086,7 @@ impl HttpSyncTransport {
         node_pubkey: [u8; 32],
         signing_key: SigningKey,
     ) -> std::result::Result<Self, String> {
-        let base_url = format!("https://{}:{}", peer.hostname, peer.api_port);
+        let base_url = crate::tls_ureq::box_base_url(&peer.hostname, peer.api_port);
         // A pin is resolved (stored, or the pairing-grade
         // bootstrap) only for direct-route peers; a public
         // hostname is dialed under web trust and needs none.
@@ -2403,7 +2403,7 @@ pub fn run_dataset_sync_rounds_with_home_validator(
         // For a public-hostname peer no pin is resolved,
         // bootstrapped, or required — the dial goes under web
         // trust via the shared decision in `crate::tls_ureq`.
-        let base_url = format!("https://{}:{}", peer.hostname, peer.api_port);
+        let base_url = crate::tls_ureq::box_base_url(&peer.hostname, peer.api_port);
         let transport = {
             let mut store_guard = lock_store(store);
             let pin = if crate::tls_ureq::is_public_hostname(&base_url) {

@@ -4,11 +4,9 @@ use rusqlite::params;
 
 use crate::store::{blob_to_array, PUBKEY_SIZE, Result, Store};
 
-/// One durable Front Door founding invitation (founding flow):
-/// a row on the issuing founder's box (`outgoing`) or on the
-/// invited founder's box (`incoming`). Reuses the remote-intro
-/// word-key machinery: only `verifier_hash` of the word key is
-/// stored, never the words.
+/// One durable Front Door invitation into a neighborhood: a row on the
+/// issuing founder's box (`outgoing`) or on the invited founder's box
+/// (`incoming`). It only ever goes from one box to the other.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FoundingInvite {
     pub invite_id: String,
@@ -34,17 +32,13 @@ pub struct FoundingInvite {
     /// "household_name": str}]`.
     pub member_families_json: String,
     pub target_box_url: String,
-    /// `direct` (box-to-box delivered) or `words` (link + 3 words).
-    pub transport: String,
-    /// `pending`, `delivered`, `awaiting_founder`, `accepted`,
-    /// `declined`, `burned`, `expired`, or `cancelled`.
+    /// `delivered`, `awaiting_founder`, `accepted`, `declined`,
+    /// `expired`, or `cancelled`.
     /// `awaiting_founder`: the family accepted and the neighborhood's
     /// founder has not approved them yet. It does not expire.
     pub status: String,
-    pub verifier_hash: [u8; 32],
-    pub sealed_payload: String,
-    pub failed_attempts: u32,
-    /// Issuer member signature over `identity::remote_invite_digest`.
+    /// The neighborhood founder's signature over
+    /// `identity::neighborhood_invite_digest`.
     pub signature: Vec<u8>,
     pub created_at: u64,
     pub expires_at: u64,
@@ -60,7 +54,7 @@ impl FoundingInvite {
 
     /// Sent, and neither side is done with it.
     pub fn is_unresolved(&self) -> bool {
-        matches!(self.status.as_str(), "pending" | "delivered" | "awaiting_founder")
+        matches!(self.status.as_str(), "delivered" | "awaiting_founder")
     }
 }
 
@@ -70,8 +64,8 @@ impl Store {
     /// reader sees it ([`Self::founding_invite_to_us`]).
     pub fn founding_invite_create(&self, invite: &mut FoundingInvite) -> Result<()> {
         self.conn.execute(
-            "INSERT INTO frontdoor_invites (invite_id, direction, neighborhood_name, neighborhood_dataset, neighborhood_founder_pubkey, neighborhood_id, founding_box_url, founding_tls_cert_sha256, invited_household_founder_pubkey, invited_family_id, invited_household_name, member_families_json, target_box_url, transport, status, verifier_hash, sealed_payload, failed_attempts, signature, created_at, expires_at, resolved_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-            params![invite.invite_id, invite.direction, invite.neighborhood_name, invite.neighborhood_dataset, &invite.neighborhood_founder_pubkey[..], &invite.neighborhood_id[..], invite.founding_box_url, invite.founding_tls_cert_sha256, invite.invited_household_founder_pubkey.map(|k| k.to_vec()), invite.invited_family_id.map(|k| k.to_vec()), invite.invited_household_name, invite.member_families_json, invite.target_box_url, invite.transport, invite.status, &invite.verifier_hash[..], invite.sealed_payload, invite.failed_attempts as i64, &invite.signature[..], invite.created_at as i64, invite.expires_at as i64, invite.resolved_at.map(|v| v as i64)],
+            "INSERT INTO frontdoor_invites (invite_id, direction, neighborhood_name, neighborhood_dataset, neighborhood_founder_pubkey, neighborhood_id, founding_box_url, founding_tls_cert_sha256, invited_household_founder_pubkey, invited_family_id, invited_household_name, member_families_json, target_box_url, status, signature, created_at, expires_at, resolved_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            params![invite.invite_id, invite.direction, invite.neighborhood_name, invite.neighborhood_dataset, &invite.neighborhood_founder_pubkey[..], &invite.neighborhood_id[..], invite.founding_box_url, invite.founding_tls_cert_sha256, invite.invited_household_founder_pubkey.map(|k| k.to_vec()), invite.invited_family_id.map(|k| k.to_vec()), invite.invited_household_name, invite.member_families_json, invite.target_box_url, invite.status, &invite.signature[..], invite.created_at as i64, invite.expires_at as i64, invite.resolved_at.map(|v| v as i64)],
         )?;
         self.founding_invite_to_us(invite)
     }
@@ -138,7 +132,7 @@ impl Store {
         resolved_at: Option<u64>,
     ) -> Result<bool> {
         let changed = self.conn.execute(
-            "UPDATE frontdoor_invites SET status=?, resolved_at=? WHERE invite_id=? AND status IN ('pending','delivered','awaiting_founder')",
+            "UPDATE frontdoor_invites SET status=?, resolved_at=? WHERE invite_id=? AND status IN ('delivered','awaiting_founder')",
             params![status, resolved_at.map(|v| v as i64), invite_id],
         )?;
         Ok(changed > 0)
@@ -208,50 +202,11 @@ impl Store {
             .map(|i| i.invite_id.clone())
             .collect())
     }
-
-    /// Record successful box-to-box delivery of an outgoing invite.
-    pub fn founding_invite_mark_delivered(&self, invite_id: &str) -> Result<bool> {
-        let changed = self.conn.execute(
-            "UPDATE frontdoor_invites SET transport='direct', status='delivered' WHERE invite_id=? AND status='pending'",
-            params![invite_id],
-        )?;
-        Ok(changed > 0)
-    }
-
-    /// Count one wrong-words redemption attempt; burns the
-    /// invite (status `burned`) at `max_failures`, mirroring
-    /// [`Store::remote_invite_record_failed_attempt`].
-    /// Returns `(failed_attempts, burned)`.
-    pub fn founding_invite_record_failed_attempt(
-        &self,
-        invite_id: &str,
-        max_failures: u32,
-    ) -> Result<(u32, bool)> {
-        self.conn.execute(
-            "UPDATE frontdoor_invites SET failed_attempts = failed_attempts + 1 WHERE invite_id = ? AND status IN ('pending','delivered')",
-            params![invite_id],
-        )?;
-        let count: i64 = self.conn.query_row(
-            "SELECT failed_attempts FROM frontdoor_invites WHERE invite_id = ?",
-            params![invite_id],
-            |row| row.get(0),
-        )?;
-        let count = count.max(0) as u32;
-        let burned = count >= max_failures;
-        if burned {
-            self.conn.execute(
-                "UPDATE frontdoor_invites SET status='burned' WHERE invite_id = ? AND status IN ('pending','delivered')",
-                params![invite_id],
-            )?;
-        }
-        Ok((count, burned))
-    }
 }
 
 fn founding_invite_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<FoundingInvite> {
     let founder_blob: Vec<u8> = row.get("neighborhood_founder_pubkey")?;
     let invited_blob: Option<Vec<u8>> = row.get("invited_household_founder_pubkey")?;
-    let verifier_blob: Vec<u8> = row.get("verifier_hash")?;
     let resolved: Option<i64> = row.get("resolved_at")?;
     Ok(FoundingInvite {
         invite_id: row.get("invite_id")?,
@@ -270,11 +225,7 @@ fn founding_invite_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Foundin
         invited_household_name: row.get("invited_household_name")?,
         member_families_json: row.get("member_families_json")?,
         target_box_url: row.get("target_box_url")?,
-        transport: row.get("transport")?,
         status: row.get("status")?,
-        verifier_hash: <[u8; 32]>::try_from(verifier_blob.as_slice()).unwrap_or([0u8; 32]),
-        sealed_payload: row.get("sealed_payload")?,
-        failed_attempts: row.get::<_, i64>("failed_attempts")?.max(0) as u32,
         signature: row.get("signature")?,
         created_at: row.get::<_, i64>("created_at")? as u64,
         expires_at: row.get::<_, i64>("expires_at")? as u64,

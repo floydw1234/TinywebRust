@@ -1,7 +1,6 @@
 //! The schema a database ends up with, whatever it started as.
 
 use super::*;
-use crate::neighborhood::tables::nid;
 use std::fmt::Write as _;
 use sha2::{Digest, Sha256};
 
@@ -226,7 +225,7 @@ fn copies_of_real_databases() {
 #[test]
 fn admissions_signed_before_families_had_ids_are_dropped_after_reopen() {
     use crate::neighborhood::tables::JoinProgress;
-    use ed25519_dalek::{Signer as _, SigningKey};
+    use ed25519_dalek::SigningKey;
 
     let path = std::env::temp_dir().join(format!(
         "tinyweb_hood_join_v3_{}_{}.db",
@@ -289,7 +288,7 @@ fn invites_without_a_neighborhood_id_are_dropped_after_reopen() {
             .execute_batch(
                 "ALTER TABLE frontdoor_invites DROP COLUMN neighborhood_id;
                  ALTER TABLE frontdoor_invites ADD COLUMN neighborhood_household_id TEXT NOT NULL DEFAULT '';
-                 INSERT INTO frontdoor_invites (invite_id, neighborhood_name, neighborhood_founder_pubkey, neighborhood_household_id, verifier_hash, expires_at) VALUES ('a1', 'Maple', zeroblob(32), 'h', zeroblob(32), 4000000000);",
+                 INSERT INTO frontdoor_invites (invite_id, neighborhood_name, neighborhood_founder_pubkey, neighborhood_household_id, expires_at) VALUES ('a1', 'Maple', zeroblob(32), 'h', 4000000000);",
             )
             .unwrap();
         store.conn.pragma_update(None, "user_version", 7).unwrap();

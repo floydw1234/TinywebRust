@@ -343,7 +343,7 @@ pub(crate) fn tell_neighbors(state: &ApiState) {
         if told[&name].as_u64() == Some(own.updated_at) {
             continue;
         }
-        let url = format!("https://{}:{}{prefix}/neighborhood/box", other.address, other.api_port);
+        let url = format!("{}{prefix}/neighborhood/box", crate::tls_ureq::box_base_url(&other.address, other.api_port));
         match founding_post_signed(&url, "/neighborhood/box", &body, pin.as_deref(), &node) {
             Ok((200, _)) => {
                 told[&name] = json!(own.updated_at);
@@ -534,7 +534,7 @@ pub(crate) fn ask_family(
     let nonce = fresh_nonce()?;
     let transport = crate::sync::HttpSyncTransport::new_https_within(
         ANSWER_WITHIN,
-        format!("https://{}:{}", at.address, at.api_port),
+        crate::tls_ureq::box_base_url(&at.address, at.api_port),
         pin.as_deref(),
         *own,
         key.clone(),

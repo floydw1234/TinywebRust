@@ -73,7 +73,7 @@ pub(crate) fn family_box_from_json(v: &serde_json::Value) -> Option<FamilyBox> {
         address: v
             .get("address")
             .and_then(|a| a.as_str())
-            .filter(|a| !a.is_empty() && !a.contains(['/', '@', ' ']))?
+            .filter(|a| crate::tls_ureq::box_address_valid(a))?
             .to_string(),
         api_port: port("api_port").filter(|p| *p != 0)?,
         tls_cert_sha256,

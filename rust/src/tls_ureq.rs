@@ -89,6 +89,24 @@ fn dial_host(address: &str) -> Option<String> {
 /// pairing-style address, local name — is a direct route. An
 /// unparseable address is never public (fail closed: callers
 /// then need a pin, and the dial fails).
+/// The base URL of a box at `address` and `port`. An address may carry the
+/// path the box is served under (`example.com/tinyweb`): a box behind a
+/// proxy that serves it below the root.
+pub fn box_base_url(address: &str, port: u16) -> String {
+    let (host, path) = address.find('/').map_or((address, ""), |at| address.split_at(at));
+    format!("https://{host}:{port}{path}")
+}
+
+/// Whether `address` is a host, maybe followed by the path a box is
+/// served under, that [`box_base_url`] can make a URL of.
+pub fn box_address_valid(address: &str) -> bool {
+    let (host, path) = address.find('/').map_or((address, ""), |at| address.split_at(at));
+    !host.is_empty()
+        && !address.contains(['@', ' ', '?', '#', '\\'])
+        && !host.contains('/')
+        && path.split('/').skip(1).all(|segment| !segment.is_empty() && segment != "." && segment != ".." && !segment.contains(':'))
+}
+
 pub fn is_public_hostname(address: &str) -> bool {
     let Some(host) = dial_host(address) else {
         return false;

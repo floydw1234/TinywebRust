@@ -124,7 +124,7 @@ fn tell_box(
         "personal": notice.personal,
         "people": people.iter().map(|p| hex_encode(p)).collect::<Vec<_>>(),
     });
-    let url = format!("https://{}:{}{}/neighborhood/notice", to.at.address, to.at.api_port, to.prefix);
+    let url = format!("{}{}/neighborhood/notice", crate::tls_ureq::box_base_url(&to.at.address, to.at.api_port), to.prefix);
     match founding_post_signed(&url, "/neighborhood/notice", &body, to.pin.as_deref(), node)? {
         (200, _) => Ok(()),
         (code, reply) => Err(format!("its box answered {code}: {reply}")),

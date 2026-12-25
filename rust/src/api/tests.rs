@@ -1233,6 +1233,17 @@ fn family_id_record(founder: &TestIdentity, at: u64) -> crate::family::tables::F
     }
 }
 
+/// The neighborhood founder's signature on an invite, hex.
+fn hood_invite_signature(founder: &TestIdentity, neighborhood_id: &[u8; 32], invite_id: &[u8; 16], expires_at: u64) -> String {
+    use ed25519_dalek::Signer as _;
+    hex_encode(
+        &founder
+            .member
+            .sign(&crate::identity::neighborhood_invite_digest(&founder.member_pk, neighborhood_id, invite_id, expires_at))
+            .to_bytes(),
+    )
+}
+
 fn give_family_id(store: &Store, founder: &TestIdentity) {
     assert!(store.family_id_set(&family_id_record(founder, 1)).unwrap());
 }
@@ -2907,11 +2918,8 @@ fn only_the_neighborhoods_founder_sends_its_invites() {
         seed += 1;
         let id = [seed; 16];
         let expires = now_epoch() + REMOTE_INVITE_TTL_SECONDS;
-        let verifier = [7u8; 32];
-        let sig = who.signing.sign(&crate::identity::remote_invite_digest(
-            &id, enroll_role_byte(Role::User), &who.member_pk,
-            enroll_kind_byte(crate::family::tables::MembershipKind::Resident),
-            &hex_encode(neighborhood), expires, &verifier,
+        let sig = who.signing.sign(&crate::identity::neighborhood_invite_digest(
+            &who.member_pk, neighborhood, &id, expires,
         ));
         let body = json!({
             "invite_id": hex_encode(&id), "neighborhood_name": "Maple",
@@ -2919,17 +2927,15 @@ fn only_the_neighborhoods_founder_sends_its_invites() {
             "neighborhood_founder_pubkey": hex_encode(&who.member_pk),
             "neighborhood_id": hex_encode(neighborhood),
             "invited_household_name": "New family", "expires_at": expires,
-            "verifier_hash": hex_encode(&verifier), "sealed_payload": "c2VhbGVk",
             "signature": hex_encode(&sig.to_bytes()),
         });
         let resp = router.handle(&signed_json(who, "POST", "/neighborhood/invite", body));
         let text = String::from_utf8_lossy(&resp.body).to_string();
+        // There is no box to send it to here; only who may send it is
+        // told the invite needs one.
         let kept = router.primary().store.lock().unwrap()
             .founding_invite_get(&hex_encode(&id)).unwrap();
-        assert_eq!(kept.is_some(), resp.status == 200, "{dataset}: {text}");
-        if let Some(kept) = kept {
-            assert_eq!(kept.neighborhood_founder_pubkey, who.member_pk);
-        }
+        assert!(kept.is_none(), "{dataset}: {text}");
         (resp.status, text)
     };
 
@@ -2940,7 +2946,7 @@ fn only_the_neighborhoods_founder_sends_its_invites() {
                 serde_json::from_slice(&router.handle(&read).body).unwrap();
             let told = listed["capabilities"]["can_approve_families"].as_bool().unwrap();
             let (status, text) = invite(who, dataset, &nid(dataset));
-            assert_eq!(told, status == 200, "{name} {dataset}: {text}");
+            assert_eq!(told, status == 400 && text.contains("target_box_url"), "{name} {dataset}: {text}");
             assert_eq!(told, *name == "founder" && dataset == "started", "{name} {dataset}");
             if *name == "founder" && !told {
                 assert_eq!(status, 403);
@@ -2955,7 +2961,9 @@ fn only_the_neighborhoods_founder_sends_its_invites() {
         assert!(text.contains("neighborhood_founder_only"), "{text}");
     }
     // Theirs to invite to, but labelled as another neighborhood.
-    assert_eq!(invite(&family[0].1, "started", &nid("joined")).0, 400);
+    let (status, text) = invite(&family[0].1, "started", &nid("joined"));
+    assert_eq!(status, 400);
+    assert!(text.contains("neighborhood_id"), "{text}");
 }
 
 #[test]
@@ -3110,21 +3118,10 @@ fn founding_flow_found_invite_inbox_decline_burn_remove_withdraw() {
     ));
     assert_eq!(resp.status, 404);
 
-    // -- Invite issue (words transport) + hood admit. -------
+    // -- Invite issue + hood admit. ---------------------------
     let make_invite = |seed: u8, expires: u64| {
         let id_bytes = [seed; 16];
         let invite_id = hex_encode(&id_bytes);
-        let word_key = crate::identity::remote_invite_word_key(&id_bytes, "maple river stone");
-        let verifier = crate::identity::remote_invite_verifier_hash(&word_key);
-        let sig = fa.member.sign(&crate::identity::remote_invite_digest(
-            &id_bytes,
-            enroll_role_byte(crate::family::tables::HouseholdMemberRole::User),
-            &fa.member_pk,
-            enroll_kind_byte(crate::family::tables::MembershipKind::Resident),
-            &hex_encode(&nid("Maple Clan")),
-            expires,
-            &verifier,
-        )).to_bytes();
         let payload = json!({
             "invite_id": invite_id,
             "neighborhood_name": "Maple Clan",
@@ -3136,11 +3133,9 @@ fn founding_flow_found_invite_inbox_decline_burn_remove_withdraw() {
             "invited_household_name": "Household B",
             "member_families": [{ "household_founder_pubkey": household_id, "household_name": "Founding Household" }],
             "expires_at": expires,
-            "verifier_hash": hex_encode(&verifier),
-            "sealed_payload": "c2VhbGVkLWZvdW5kaW5nLWludml0ZQ",
-            "signature": hex_encode(&sig),
+            "signature": hood_invite_signature(&fa, &nid("Maple Clan"), &id_bytes, expires),
         });
-        (invite_id, word_key, payload)
+        (invite_id, payload)
     };
     let admit_hb = |router: &DatasetRouter, at: u64| {
         let sig = fa.member.sign(&crate::identity::neighborhood_admit_digest(&fa.member_pk, &nid("Maple Clan"), &hb.member_pk, &crate::neighborhood::tables::test_family_id(&hb.member_pk), at)).to_bytes();
@@ -3154,18 +3149,42 @@ fn founding_flow_found_invite_inbox_decline_burn_remove_withdraw() {
         router.handle(&prefixed(req, "/d/hood"))
     };
     let expires = now + REMOTE_INVITE_TTL_SECONDS;
-    let (invite1, _wk1, payload1) = make_invite(0xF1, expires);
+    let (invite1, payload1) = make_invite(0xF1, expires);
     let resp = admit_hb(&router, now);
     assert_eq!(resp.status, 200, "admit B: {}", String::from_utf8_lossy(&resp.body));
     let resp = router.handle(&signed_request_with_body(
         &fa.member, &fa.member_pk, "POST", "/neighborhood/invite", "", now_epoch(),
         &payload1.to_string().into_bytes(),
     ));
-    assert_eq!(resp.status, 200, "issue invite: {}", String::from_utf8_lossy(&resp.body));
-    let v: serde_json::Value = serde_json::from_slice(&resp.body).unwrap();
-    assert_eq!(v["transport"], "words");
-    assert_eq!(v["delivered"], false);
-    assert_eq!(v["status"], "pending");
+    // An invite goes to the other family's box, or not at all.
+    assert_eq!(resp.status, 400, "invite with no box: {}", String::from_utf8_lossy(&resp.body));
+    assert!(router.primary().store.lock().unwrap().founding_invite_get(&invite1).unwrap().is_none());
+    // What the founding box keeps once it has delivered one (there is
+    // no second box here to deliver to).
+    {
+        let store = router.primary().store.lock().unwrap();
+        let mut sent = crate::frontdoor::tables::FoundingInvite {
+            invite_id: invite1.clone(),
+            direction: "outgoing".to_string(),
+            neighborhood_name: "Maple Clan".to_string(),
+            neighborhood_dataset: "hood".to_string(),
+            neighborhood_founder_pubkey: fa.member_pk,
+            neighborhood_id: nid("Maple Clan"),
+            founding_box_url: String::new(),
+            founding_tls_cert_sha256: None,
+            invited_household_founder_pubkey: Some(hb.member_pk),
+            invited_family_id: Some(crate::neighborhood::tables::test_family_id(&hb.member_pk)),
+            invited_household_name: "Household B".to_string(),
+            member_families_json: "[]".to_string(),
+            target_box_url: "https://box-b".to_string(),
+            status: "delivered".to_string(),
+            signature: hex_decode(payload1["signature"].as_str().unwrap()).unwrap(),
+            created_at: now,
+            expires_at: expires,
+            resolved_at: None,
+        };
+        store.founding_invite_create(&mut sent).unwrap();
+    }
     // Non-founder may not issue.
     let resp = handle_request(&state_b, &signed_request_with_body(
         &ub.member, &ub.member_pk, "POST", "/neighborhood/invite", "", now_epoch(),
@@ -3254,43 +3273,21 @@ fn founding_flow_found_invite_inbox_decline_burn_remove_withdraw() {
         .filter_map(|m| m["household_founder_pubkey"].as_str()).collect();
     assert_eq!(names, vec![household_id.as_str()]);
 
-    // -- Words redeem: wrong words burn after 5. ------------
-    let (invite2, word_key2, payload2) = make_invite(0xF2, expires);
-    let wrong_key = crate::identity::remote_invite_word_key(&[0xF2; 16], "wrong words here");
-    for attempt in 1..=5u32 {
-        let mut redeem = payload2.clone();
-        redeem["word_key"] = json!(hex_encode(&wrong_key));
-        let mut req = bare_request("POST", "/frontdoor/inbox/redeem");
-        req.body = redeem.to_string().into_bytes();
-        let resp = handle_request(&state_b, &req);
-        assert_eq!(resp.status, 401, "wrong words attempt {attempt}");
-        if attempt == 5 {
-            assert!(String::from_utf8_lossy(&resp.body).contains("burned"));
-        }
-    }
-    // Even the right words cannot redeem a burned invite.
-    let mut redeem = payload2.clone();
-    redeem["word_key"] = json!(hex_encode(&word_key2));
-    let mut req = bare_request("POST", "/frontdoor/inbox/redeem");
-    req.body = redeem.to_string().into_bytes();
-    let resp = handle_request(&state_b, &req);
-    assert_eq!(resp.status, 400, "burned redeem: {}", String::from_utf8_lossy(&resp.body));
-    let _ = invite2;
+    // -- There are no words to open an invite with. ---------
+    let resp = handle_request(&state_b, &bare_request("POST", "/frontdoor/inbox/redeem"));
+    assert_eq!(resp.status, 404);
 
-    // -- Re-invite (words) lands in the inbox; buy-in needs
-    //    the founding box, so a URL-less accept is 502. -----
-    let (invite3, word_key3, payload3) = make_invite(0xF3, expires);
+    // -- Re-invite lands in the inbox; buy-in needs the
+    //    founding box, so a URL-less accept is 502. ----------
+    let (invite3, payload3) = make_invite(0xF3, expires);
     let resp = admit_hb(&router, now + 20);
     assert_eq!(resp.status, 200);
-    let mut redeem = payload3.clone();
-    redeem["word_key"] = json!(hex_encode(&word_key3));
-    let mut req = bare_request("POST", "/frontdoor/inbox/redeem");
-    req.body = redeem.to_string().into_bytes();
+    let mut req = bare_request("POST", "/frontdoor/inbox/deliver");
+    req.body = payload3.to_string().into_bytes();
     let resp = handle_request(&state_b, &req);
-    assert_eq!(resp.status, 200, "redeem: {}", String::from_utf8_lossy(&resp.body));
+    assert_eq!(resp.status, 200, "deliver: {}", String::from_utf8_lossy(&resp.body));
     let v: serde_json::Value = serde_json::from_slice(&resp.body).unwrap();
-    assert_eq!(v["in_inbox"], true);
-    assert_eq!(v["transport"], "words");
+    assert_eq!(v["status"], "delivered");
     let accepted_at = now + 30;
     let accept_sig = hb.member.sign(&crate::identity::neighborhood_accept_digest(
             &fa.member_pk, &nid("Maple Clan"), &hb.member_pk, &crate::neighborhood::tables::test_family_id(&hb.member_pk), &test_box(), accepted_at)).to_bytes();
@@ -3398,17 +3395,7 @@ fn nameless_phone_invite_resolves_to_own_household_and_accepts() {
     let make_invite = |seed: u8, invited_name: Option<&str>, invited_pk: &[u8; 32]| {
         let id_bytes = [seed; 16];
         let invite_id = hex_encode(&id_bytes);
-        let word_key = crate::identity::remote_invite_word_key(&id_bytes, "maple river stone");
-        let verifier = crate::identity::remote_invite_verifier_hash(&word_key);
-        let sig = fa.member.sign(&crate::identity::remote_invite_digest(
-            &id_bytes,
-            enroll_role_byte(crate::family::tables::HouseholdMemberRole::User),
-            &fa.member_pk,
-            enroll_kind_byte(crate::family::tables::MembershipKind::Resident),
-            &hex_encode(&nid("Maple Clan")),
-            expires,
-            &verifier,
-        )).to_bytes();
+        let sig = hood_invite_signature(&fa, &nid("Maple Clan"), &id_bytes, expires);
         let mut payload = json!({
             "invite_id": invite_id,
             "neighborhood_name": "Maple Clan",
@@ -3418,16 +3405,14 @@ fn nameless_phone_invite_resolves_to_own_household_and_accepts() {
             "founding_box_url": "",
             "member_families": [{ "household_founder_pubkey": household_id, "household_name": "Founding Household" }],
             "expires_at": expires,
-            "verifier_hash": hex_encode(&verifier),
-            "sealed_payload": "c2VhbGVkLWZvdW5kaW5nLWludml0ZQ",
-            "signature": hex_encode(&sig),
+            "signature": sig,
         });
         // A phone invite omits the name entirely; `None` keeps it absent.
         if let Some(name) = invited_name {
             payload["invited_household_name"] = json!(name);
         }
         payload["invited_household_founder_pubkey"] = json!(hex_encode(invited_pk));
-        (invite_id, word_key, payload)
+        (invite_id, payload)
     };
     let deliver = |state: &ApiState, payload: &serde_json::Value| {
         let mut req = bare_request("POST", "/frontdoor/inbox/deliver");
@@ -3458,7 +3443,7 @@ fn nameless_phone_invite_resolves_to_own_household_and_accepts() {
     };
 
     // (a) Nameless invite: stored and served with this box's name.
-    let (invite_a, _wk_a, payload_a) = make_invite(0xA1, None, &hb.member_pk);
+    let (invite_a, payload_a) = make_invite(0xA1, None, &hb.member_pk);
     let resp = deliver(&state_b, &payload_a);
     assert_eq!(resp.status, 200, "deliver nameless: {}", String::from_utf8_lossy(&resp.body));
     let v: serde_json::Value = serde_json::from_slice(&resp.body).unwrap();
@@ -3500,20 +3485,8 @@ fn nameless_phone_invite_resolves_to_own_household_and_accepts() {
     let v: serde_json::Value = serde_json::from_slice(&resp.body).unwrap();
     assert_eq!(v["status"], "active");
 
-    // (a, words transport) Redeem resolves through the same owner.
-    let (invite_w, word_key_w, payload_w) = make_invite(0xA6, None, &hb.member_pk);
-    let mut redeem = payload_w.clone();
-    redeem["word_key"] = json!(hex_encode(&word_key_w));
-    let mut req = bare_request("POST", "/frontdoor/inbox/redeem");
-    req.body = redeem.to_string().into_bytes();
-    let resp = handle_request(&state_b, &req);
-    assert_eq!(resp.status, 200, "redeem nameless: {}", String::from_utf8_lossy(&resp.body));
-    let v: serde_json::Value = serde_json::from_slice(&resp.body).unwrap();
-    assert_eq!(v["invited_household_name"], "Household B");
-    assert!(inbox_names(&state_b, &hb).contains(&(invite_w, "Household B".to_string())));
-
     // (b) An explicit name behaves exactly as before: kept as-is.
-    let (invite_b, _wk_b, payload_b) = make_invite(0xA2, Some("Household B"), &hb.member_pk);
+    let (invite_b, payload_b) = make_invite(0xA2, Some("Household B"), &hb.member_pk);
     let resp = deliver(&state_b, &payload_b);
     assert_eq!(resp.status, 200, "deliver explicit: {}", String::from_utf8_lossy(&resp.body));
     let v: serde_json::Value = serde_json::from_slice(&resp.body).unwrap();
@@ -3523,7 +3496,7 @@ fn nameless_phone_invite_resolves_to_own_household_and_accepts() {
 
     // (c) What the sender calls this family does not matter: the
     // family says its own name, and its founder key says who it is.
-    let (invite_c, _wk_c, payload_c) = make_invite(0xA3, Some("Household C"), &hb.member_pk);
+    let (invite_c, payload_c) = make_invite(0xA3, Some("Household C"), &hb.member_pk);
     let resp = deliver(&state_b, &payload_c);
     assert_eq!(resp.status, 200, "deliver different: {}", String::from_utf8_lossy(&resp.body));
     let v: serde_json::Value = serde_json::from_slice(&resp.body).unwrap();
@@ -3537,7 +3510,7 @@ fn nameless_phone_invite_resolves_to_own_household_and_accepts() {
 
     // (d) Founder-key mismatch is still refused, even though the
     // nameless invite resolved to this box's household name.
-    let (invite_d, _wk_d, payload_d) = make_invite(0xA4, None, &other.member_pk);
+    let (invite_d, payload_d) = make_invite(0xA4, None, &other.member_pk);
     let resp = deliver(&state_b, &payload_d);
     assert_eq!(resp.status, 200, "deliver mismatched: {}", String::from_utf8_lossy(&resp.body));
     let v: serde_json::Value = serde_json::from_slice(&resp.body).unwrap();
@@ -3548,7 +3521,7 @@ fn nameless_phone_invite_resolves_to_own_household_and_accepts() {
 
     // Unresolvable: no household name on this box's record, so the
     // invite stays nameless and accept refuses it honestly.
-    let (invite_u, _wk_u, payload_u) = make_invite(0xA5, None, &unnamed.member_pk);
+    let (invite_u, payload_u) = make_invite(0xA5, None, &unnamed.member_pk);
     let resp = deliver(&state_u, &payload_u);
     assert_eq!(resp.status, 200, "deliver unresolvable: {}", String::from_utf8_lossy(&resp.body));
     let v: serde_json::Value = serde_json::from_slice(&resp.body).unwrap();
@@ -3578,13 +3551,19 @@ fn nameless_phone_invite_resolves_to_own_household_and_accepts() {
 #[test]
 fn phone_invite_names_household_admits_and_accepts_end_to_end() {
     // One after the other: both use the process's node key.
-    phone_invite_end_to_end(false);
-    phone_invite_end_to_end(true);
+    phone_invite_end_to_end(false, "");
+    phone_invite_end_to_end(true, "");
+    // Any address of a family's box will do, including one naming the
+    // family's dataset on it. The boxes still pair at the box's own
+    // address.
+    phone_invite_end_to_end(false, "/d/parents");
+    phone_invite_end_to_end(true, "/d/parents/");
 }
 
 /// `accept_first`: the invited founder answers before the neighborhood's
-/// founder has admitted them.
-fn phone_invite_end_to_end(accept_first: bool) {
+/// founder has admitted them. `target_path` follows the invited box's
+/// address on the invite.
+fn phone_invite_end_to_end(accept_first: bool, target_path: &str) {
     use ed25519_dalek::Signer as _;
     let now = now_epoch();
     let fa = make_identity(31, 32, "phone", now);
@@ -3684,17 +3663,7 @@ fn phone_invite_end_to_end(accept_first: bool) {
     let expires = now_epoch() + REMOTE_INVITE_TTL_SECONDS;
     let id_bytes = [0xC1u8; 16];
     let invite_id = hex_encode(&id_bytes);
-    let word_key = crate::identity::remote_invite_word_key(&id_bytes, "maple river stone");
-    let verifier = crate::identity::remote_invite_verifier_hash(&word_key);
-    let sig = fa.member.sign(&crate::identity::remote_invite_digest(
-        &id_bytes,
-        enroll_role_byte(crate::family::tables::HouseholdMemberRole::User),
-        &fa.member_pk,
-        enroll_kind_byte(crate::family::tables::MembershipKind::Resident),
-        &hex_encode(&nid("Maple Clan")),
-        expires,
-        &verifier,
-    )).to_bytes();
+    let sig = hood_invite_signature(&fa, &nid("Maple Clan"), &id_bytes, expires);
     let invite_body = json!({
         "invite_id": invite_id,
         "neighborhood_name": "Maple Clan",
@@ -3702,12 +3671,10 @@ fn phone_invite_end_to_end(accept_first: bool) {
         "neighborhood_founder_pubkey": household_id,
         "neighborhood_id": hex_encode(&nid("Maple Clan")),
         "founding_box_url": base_a,
-        "target_box_url": base_b,
+        "target_box_url": format!("{base_b}{target_path}"),
         "member_families": [{ "household_founder_pubkey": household_id, "household_name": "Founding Household" }],
         "expires_at": expires,
-        "verifier_hash": hex_encode(&verifier),
-        "sealed_payload": "c2VhbGVkLWZvdW5kaW5nLWludml0ZQ",
-        "signature": hex_encode(&sig),
+        "signature": sig,
     }).to_string().into_bytes();
     let resp = router_a.handle(&signed_request_with_body(
         &fa.member, &fa.member_pk, "POST", "/neighborhood/invite", "", now_epoch(), &invite_body,
@@ -3715,7 +3682,7 @@ fn phone_invite_end_to_end(accept_first: bool) {
     assert_eq!(resp.status, 200, "invite: {}", String::from_utf8_lossy(&resp.body));
     let v: serde_json::Value = serde_json::from_slice(&resp.body).unwrap();
     assert_eq!(v["delivered"], true, "invite reply: {v}");
-    assert_eq!(v["transport"], "direct");
+    assert_eq!(v["status"], "delivered");
     // The reply now names the household and its founder, both
     // learned by the founding box only from the delivery response.
     // The admit step below takes the pubkey from this reply / the
@@ -3867,6 +3834,8 @@ fn phone_invite_end_to_end(accept_first: bool) {
         let paired = store.box_pair_of_family(&learned_pubkey).unwrap().unwrap();
         assert_eq!(paired.node_pubkey, node_b_pk);
         assert_eq!(paired.status, "approved");
+        // At the box itself, whichever dataset the address named.
+        assert_eq!((paired.address.as_str(), paired.api_port), ("127.0.0.1", port_b));
     }
     // Invited box: it now holds the hood, paired with the
     // founding box.
@@ -3876,6 +3845,7 @@ fn phone_invite_end_to_end(accept_first: bool) {
         let paired = store.box_pair_of_family(&fa.member_pk).unwrap().unwrap();
         assert_eq!(paired.node_pubkey, node_a_pk);
         assert_eq!(paired.status, "approved");
+        assert_eq!((paired.address.as_str(), paired.api_port), ("127.0.0.1", port_a));
     }
 
     if accept_first {
@@ -3928,17 +3898,7 @@ fn frontdoor_delivery_routes_to_sub_dataset_family_inbox() {
     let make_invite = |seed: u8, invited: &TestIdentity, invited_name: &str| {
         let id_bytes = [seed; 16];
         let invite_id = hex_encode(&id_bytes);
-        let word_key = crate::identity::remote_invite_word_key(&id_bytes, "maple river stone");
-        let verifier = crate::identity::remote_invite_verifier_hash(&word_key);
-        let sig = issuer.member.sign(&crate::identity::remote_invite_digest(
-            &id_bytes,
-            enroll_role_byte(crate::family::tables::HouseholdMemberRole::User),
-            &issuer.member_pk,
-            enroll_kind_byte(crate::family::tables::MembershipKind::Resident),
-            &hex_encode(&nid("Maple Clan")),
-            expires,
-            &verifier,
-        )).to_bytes();
+        let sig = hood_invite_signature(&issuer, &nid("Maple Clan"), &id_bytes, expires);
         let payload = json!({
             "invite_id": invite_id,
             "neighborhood_name": "Maple Clan",
@@ -3950,11 +3910,9 @@ fn frontdoor_delivery_routes_to_sub_dataset_family_inbox() {
             "invited_household_name": invited_name,
             "member_families": [{ "household_founder_pubkey": household_id, "household_name": "Founding Household" }],
             "expires_at": expires,
-            "verifier_hash": hex_encode(&verifier),
-            "sealed_payload": "c2VhbGVkLWZvdW5kaW5nLWludml0ZQ",
-            "signature": hex_encode(&sig),
+            "signature": sig,
         });
-        (invite_id, word_key, payload)
+        (invite_id, payload)
     };
     let deliver_root = |payload: &serde_json::Value| {
         let mut req = bare_request("POST", "/frontdoor/inbox/deliver");
@@ -3977,7 +3935,7 @@ fn frontdoor_delivery_routes_to_sub_dataset_family_inbox() {
 
     // Delivery naming the sub-dataset founder lands in that
     // family's store, not the primary's.
-    let (invite_sub, _wk, payload_sub) = make_invite(0xB1, &sub_founder, "Sub Household");
+    let (invite_sub, payload_sub) = make_invite(0xB1, &sub_founder, "Sub Household");
     let resp = deliver_root(&payload_sub);
     assert_eq!(resp.status, 200, "deliver sub: {}", String::from_utf8_lossy(&resp.body));
     assert!(primary_store.lock().unwrap().founding_invite_get(&invite_sub).unwrap().is_none(),
@@ -4034,23 +3992,21 @@ fn frontdoor_delivery_routes_to_sub_dataset_family_inbox() {
         "declined",
     );
 
-    // Redeem (words) through the root lands in the same family's
-    // inbox through the same routing.
-    let (invite_words, word_key, payload_words) = make_invite(0xB2, &sub_founder, "Sub Household");
-    let mut redeem = payload_words.clone();
-    redeem["word_key"] = json!(hex_encode(&word_key));
-    let mut req = bare_request("POST", "/frontdoor/inbox/redeem");
-    req.body = redeem.to_string().into_bytes();
-    let resp = router.handle(&req);
-    assert_eq!(resp.status, 200, "redeem sub: {}", String::from_utf8_lossy(&resp.body));
-    assert!(primary_store.lock().unwrap().founding_invite_get(&invite_words).unwrap().is_none());
-    assert!(sub_store.lock().unwrap().founding_invite_get(&invite_words).unwrap().is_some());
-    assert!(inbox_ids("/d/parents", &sub_founder).1.contains(&invite_words));
+    // Delivered to the family's own address on the box, it lands in
+    // the same inbox without being worked out.
+    let (invite_addressed, payload_addressed) = make_invite(0xB2, &sub_founder, "Sub Household");
+    let mut req = bare_request("POST", "/frontdoor/inbox/deliver");
+    req.body = payload_addressed.to_string().into_bytes();
+    let resp = router.handle(&prefixed(req, "/d/parents"));
+    assert_eq!(resp.status, 200, "deliver to /d/parents: {}", String::from_utf8_lossy(&resp.body));
+    assert!(primary_store.lock().unwrap().founding_invite_get(&invite_addressed).unwrap().is_none());
+    assert!(sub_store.lock().unwrap().founding_invite_get(&invite_addressed).unwrap().is_some());
+    assert!(inbox_ids("/d/parents", &sub_founder).1.contains(&invite_addressed));
 
     // Primary-dataset delivery is unchanged: it lands in the
     // primary store, is absent from the sub store, and reads at
     // root exactly as today.
-    let (invite_primary, _wk2, payload_primary) = make_invite(0xB3, &primary_founder, "Primary Household");
+    let (invite_primary, payload_primary) = make_invite(0xB3, &primary_founder, "Primary Household");
     let resp = deliver_root(&payload_primary);
     assert_eq!(resp.status, 200, "deliver primary: {}", String::from_utf8_lossy(&resp.body));
     assert!(primary_store.lock().unwrap().founding_invite_get(&invite_primary).unwrap().is_some());
@@ -5656,11 +5612,7 @@ fn sent_invite(router: &DatasetRouter, fa: &TestIdentity, seed: u8, invited: Opt
         invited_household_name: String::new(),
         member_families_json: "[]".to_string(),
         target_box_url: String::new(),
-        transport: if invited.is_some() { "direct" } else { "words" }.to_string(),
-        status: if invited.is_some() { "delivered" } else { "pending" }.to_string(),
-        verifier_hash: [0u8; 32],
-        sealed_payload: String::new(),
-        failed_attempts: 0,
+        status: "delivered".to_string(),
         signature: Vec::new(),
         created_at: 1,
         expires_at,
@@ -5711,6 +5663,38 @@ fn hood_store_of(router: &DatasetRouter) -> Arc<Mutex<Store>> {
     router.dataset_state("hood").unwrap().store.clone()
 }
 
+/// An invite only ever goes from box to box: one the other family's box
+/// does not take is not sent, and nothing is kept of it.
+#[test]
+fn an_invite_that_cannot_be_delivered_is_not_sent() {
+    let now = now_epoch();
+    let (router, fa, _hb, _mb) = founded_router(now);
+    let closed = {
+        let probe = TcpListener::bind("127.0.0.1:0").unwrap();
+        probe.local_addr().unwrap().port()
+    };
+    let id = [0x5Au8; 16];
+    let expires = now + REMOTE_INVITE_TTL_SECONDS;
+    let body = json!({
+        "invite_id": hex_encode(&id),
+        "neighborhood_name": "Maple Clan",
+        "neighborhood_dataset": "hood",
+        "neighborhood_founder_pubkey": hex_encode(&fa.member_pk),
+        "neighborhood_id": hex_encode(&nid("Maple Clan")),
+        "founding_box_url": "https://127.0.0.1:1",
+        "target_box_url": format!("https://127.0.0.1:{closed}/d/parents"),
+        "expires_at": expires,
+        "signature": hood_invite_signature(&fa, &nid("Maple Clan"), &id, expires),
+    })
+    .to_string()
+    .into_bytes();
+    let resp = router.handle(&signed_request_with_body(
+        &fa.member, &fa.member_pk, "POST", "/neighborhood/invite", "", now_epoch(), &body,
+    ));
+    assert_eq!(resp.status, 502, "{}", String::from_utf8_lossy(&resp.body));
+    assert!(router.primary().store.lock().unwrap().founding_invite_get(&hex_encode(&id)).unwrap().is_none());
+}
+
 #[test]
 fn an_early_acceptance_waits_only_for_an_invite_that_stands() {
     let now = now_epoch();
@@ -5746,13 +5730,12 @@ fn what_came_with_an_early_acceptance_counts_once_the_founder_admits_them() {
     let invite = sent_invite(&router, &fa, 1, None, now + 100);
     assert_eq!(accept_invite(&router, &fa, &hb, now, Some(&invite)).0, 200);
     {
-        // A link names nobody; now the founder can see who answered.
+        // The invited box named nobody; now the founder can see who answered.
         let store = router.primary().store.lock().unwrap();
         let sent = store.founding_invite_get(&invite).unwrap().unwrap();
         assert_eq!(sent.status, "awaiting_founder");
         assert_eq!(sent.invited_household_name, "Household B");
         assert_eq!(sent.invited_household_founder_pubkey, Some(hb.member_pk));
-        assert_eq!(sent.transport, "words");
         assert!(!sent.is_expired(now + 10_000), "it stands while it waits");
     }
     admit_family_b(&router, &fa, &hb, now);
@@ -5769,7 +5752,7 @@ fn joining_settles_only_the_invites_sent_to_that_family() {
     let now = now_epoch();
     let (router, fa, hb, mb) = founded_router(now);
     let theirs = sent_invite(&router, &fa, 1, Some(&hb), now + 100);
-    let link = sent_invite(&router, &fa, 2, None, now + 100);
+    let unnamed = sent_invite(&router, &fa, 2, None, now + 100);
     let another = sent_invite(&router, &fa, 3, Some(&mb), now + 100);
     admit_family_b(&router, &fa, &hb, now);
     // An older box forwards no invite id; only one was sent to the family.
@@ -5777,7 +5760,7 @@ fn joining_settles_only_the_invites_sent_to_that_family() {
     let store = router.primary().store.lock().unwrap();
     let status = |id: &str| store.founding_invite_get(id).unwrap().unwrap().status;
     assert_eq!(status(&theirs), "accepted");
-    assert_eq!(status(&link), "pending");
+    assert_eq!(status(&unnamed), "delivered");
     assert_eq!(status(&another), "delivered");
 }
 
@@ -9981,7 +9964,7 @@ use crate::api::paths::allowed_methods_for;
 use crate::api::http::{find_subslice, read_request, ReadRequestResult, write_response};
 use crate::remoteinvites::routes::{REMOTE_INVITE_MAX_FAILED_ATTEMPTS, REMOTE_INVITE_TTL_SECONDS};
 use crate::enroll::routes::{
-    enroll_kind_byte, enroll_role_byte, pairing_code_hash, parse_membership_kind,
+    pairing_code_hash, parse_membership_kind,
     PRESENCE_CHALLENGE_TTL_SECONDS,
 };
 use crate::groups::routes::{
@@ -14804,18 +14787,8 @@ fn push_frontdoor_end_to_end_wakes_founder_and_super() {
     let fa = make_identity(0xD1, 0xD2, "phone", now);
     let household_id = hex_encode(&fa.member_pk);
     let invite_id = [0xF9u8; 16];
-    let word_key = crate::identity::remote_invite_word_key(&invite_id, "maple river stone");
-    let verifier = crate::identity::remote_invite_verifier_hash(&word_key);
     let expires = now + crate::remoteinvites::routes::REMOTE_INVITE_TTL_SECONDS;
-    let sig = fa.member.sign(&crate::identity::remote_invite_digest(
-        &invite_id,
-        enroll_role_byte(HouseholdMemberRole::User),
-        &fa.member_pk,
-        enroll_kind_byte(crate::family::tables::MembershipKind::Resident),
-        &hex_encode(&nid("Maple Clan")),
-        expires,
-        &verifier,
-    )).to_bytes();
+    let sig = hood_invite_signature(&fa, &nid("Maple Clan"), &invite_id, expires);
     let payload = json!({
         "invite_id": hex_encode(&invite_id),
         "neighborhood_name": "Maple Clan",
@@ -14827,9 +14800,7 @@ fn push_frontdoor_end_to_end_wakes_founder_and_super() {
         "invited_household_name": "Door Household",
         "member_families": [{ "household_founder_pubkey": household_id, "household_name": "Founding Household" }],
         "expires_at": expires,
-        "verifier_hash": hex_encode(&verifier),
-        "sealed_payload": "c2VhbGVkLWZvdW5kaW5nLWludml0ZQ",
-        "signature": hex_encode(&sig),
+        "signature": sig,
     });
     let mut req = bare_request("POST", "/frontdoor/inbox/deliver");
     req.body = payload.to_string().into_bytes();

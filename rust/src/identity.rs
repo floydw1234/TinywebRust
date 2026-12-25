@@ -842,6 +842,48 @@ pub fn verify_neighborhood_decline(
     }
 }
 
+/// Domain separator for the neighborhood-invite signing digest.
+pub const NEIGHBORHOOD_INVITE_DOMAIN: &[u8] = b"TWNBHINVITE\0";
+
+/// Signing digest for inviting a family into a neighborhood:
+/// `SHA256("TWNBHINVITE\0" || neighborhood_founder (32) ||
+/// neighborhood_id (32) || invite_id (16 raw bytes) || expires_at (u64
+/// LE))`. Signed by the neighborhood founder. The invite goes from the
+/// founding family's box to the invited family's, so nothing else is
+/// needed to open it.
+pub fn neighborhood_invite_digest(
+    neighborhood_founder: &[u8; SIGN_PUBKEY_SIZE],
+    neighborhood_id: &[u8; NEIGHBORHOOD_ID_SIZE],
+    invite_id: &[u8; 16],
+    expires_at: u64,
+) -> [u8; 32] {
+    let mut hasher = Sha256::new();
+    hasher.update(NEIGHBORHOOD_INVITE_DOMAIN);
+    hasher.update(neighborhood_founder);
+    hasher.update(neighborhood_id);
+    hasher.update(invite_id);
+    hasher.update(expires_at.to_le_bytes());
+    hasher.finalize().into()
+}
+
+/// Verify a neighborhood invite (neighborhood founder).
+pub fn verify_neighborhood_invite(
+    neighborhood_founder: &[u8; SIGN_PUBKEY_SIZE],
+    neighborhood_id: &[u8; NEIGHBORHOOD_ID_SIZE],
+    invite_id: &[u8; 16],
+    expires_at: u64,
+    signature: &[u8],
+) -> Result<()> {
+    let digest = neighborhood_invite_digest(neighborhood_founder, neighborhood_id, invite_id, expires_at);
+    match verify_signature(neighborhood_founder, &digest, signature) {
+        Ok(()) => Ok(()),
+        Err(e) => {
+            eprintln!("identity: rejected neighborhood invite founder={}: {e}", hex(neighborhood_founder));
+            Err(e)
+        }
+    }
+}
+
 /// Domain separator for a guest-visit knock digest.
 pub const NEIGHBORHOOD_VISIT_KNOCK_DOMAIN: &[u8] = b"TWVISITKNOCK\0";
 /// Domain separator for a guest-visit admit digest.
@@ -1640,5 +1682,6 @@ mod tests {
         assert_eq!(hex(&neighborhood_accept_digest(&founder, &id, &household, &family, &[0x33; 32], at)), "ba60a4cf508d5f24b0e5a9cd1a40bc9f2aa564137d7115b6a5926b101d10ea3a");
         assert_eq!(hex(&neighborhood_remove_digest(&founder, &id, &household, at)), "68df8271c8a47753a43d5447e75fcff0340f69e7a4ad9bf8dd56d8364231cab4");
         assert_eq!(hex(&neighborhood_withdraw_digest(&founder, &id, &household, at)), "e6bedaff6d5bb4897bc6f7069e0a14f9f5c2674d40469f5ab5fb0be2f99d1854");
+        assert_eq!(hex(&neighborhood_invite_digest(&founder, &id, &[0x66; 16], at)), "c9f23d4cb47a72fb105dcede2f9b693ff45fb343babbec84441bf51ea3110881");
     }
 }

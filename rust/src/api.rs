@@ -120,7 +120,7 @@ use crate::neighborhood::routes::{
 };
 use crate::frontdoor::routes::{
     handle_frontdoor_accept, handle_frontdoor_decline, handle_frontdoor_declined,
-    handle_frontdoor_deliver, handle_frontdoor_inbox, handle_frontdoor_redeem,
+    handle_frontdoor_deliver, handle_frontdoor_inbox,
     handle_neighborhood_invite,
 };
 use crate::visits::routes::{
@@ -1008,10 +1008,6 @@ fn handle_box_request(
         },
         Route::FrontdoorDeliver => match request.method.as_str() {
             "POST" => handle_frontdoor_deliver(state, request, on_box),
-            _ => Response::json_error(405, "Method Not Allowed"),
-        },
-        Route::FrontdoorRedeem => match request.method.as_str() {
-            "POST" => handle_frontdoor_redeem(state, request, on_box),
             _ => Response::json_error(405, "Method Not Allowed"),
         },
         Route::FrontdoorInbox => match request.method.as_str() {

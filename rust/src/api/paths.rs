@@ -240,8 +240,6 @@ pub enum Route {
     NeighborhoodVisits,
     /// `POST /frontdoor/inbox/deliver` — box-to-box invitation delivery.
     FrontdoorDeliver,
-    /// `POST /frontdoor/inbox/redeem` — words fallback delivers into the inbox.
-    FrontdoorRedeem,
     /// `GET /frontdoor/inbox` — founder-only Front Door inbox.
     FrontdoorInbox,
     /// `POST /frontdoor/inbox/accept` — founder buy-in from the inbox.
@@ -349,7 +347,6 @@ pub fn route(path: &str) -> Route {
         "/neighborhood/visit/deny" => Route::NeighborhoodVisitDeny,
         "/neighborhood/visits" => Route::NeighborhoodVisits,
         "/frontdoor/inbox/deliver" => Route::FrontdoorDeliver,
-        "/frontdoor/inbox/redeem" => Route::FrontdoorRedeem,
         "/frontdoor/inbox" => Route::FrontdoorInbox,
         "/frontdoor/inbox/accept" => Route::FrontdoorAccept,
         "/frontdoor/inbox/decline" => Route::FrontdoorDecline,
@@ -465,7 +462,7 @@ pub(crate) fn allowed_methods_for(path: &str) -> &'static str {
         }
         "/neighborhood/visits" => "GET, OPTIONS",
         "/frontdoor/inbox" => "GET, OPTIONS",
-        "/frontdoor/inbox/deliver" | "/frontdoor/inbox/redeem" | "/frontdoor/inbox/accept"
+        "/frontdoor/inbox/deliver" | "/frontdoor/inbox/accept"
         | "/frontdoor/inbox/decline" | "/frontdoor/inbox/declined" => "POST, OPTIONS",
         _ if path.starts_with("/blobs/") => "GET, HEAD, PUT, OPTIONS",
         _ if path.starts_with("/events/") => "GET, POST, PUT, DELETE, OPTIONS",

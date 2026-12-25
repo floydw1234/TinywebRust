@@ -22,6 +22,7 @@ static STEPS: &[Step] = &[
     notice_neighborhood_column,
     invite_neighborhood_id,
     family_ids,
+    invites_box_to_box,
 ];
 
 /// Step 2: the push module's notification tables (Wave 6):
@@ -103,6 +104,20 @@ fn family_ids(conn: &Connection) -> Result<()> {
     )?;
     drop_column(conn, "neighborhood_boxes", "gossip_port")?;
     add_column(conn, "frontdoor_invites", "invited_family_id", "BLOB")
+}
+
+/// Step 10: an invitation into a neighborhood only goes from box to box:
+/// no link, no words. One still open was signed the old way and can no
+/// longer be answered, so it goes.
+fn invites_box_to_box(conn: &Connection) -> Result<()> {
+    conn.execute(
+        "DELETE FROM frontdoor_invites WHERE status IN ('pending', 'delivered', 'awaiting_founder', 'burned')",
+        [],
+    )?;
+    for column in ["transport", "verifier_hash", "sealed_payload", "failed_attempts"] {
+        drop_column(conn, "frontdoor_invites", column)?;
+    }
+    Ok(())
 }
 
 /// Take the steps this database has not taken. Each is all or nothing.
