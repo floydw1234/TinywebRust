@@ -514,7 +514,7 @@ mod tests {
     #[test]
     fn envelope_digest_matches_bench_js_vector() {
         // Cross-implementation vector: the bench JS
-        // `envelopeDigest` (client/web-ui/src/utils/chatMedia.js)
+        // `envelopeDigest` (the old JS bench, since removed)
         // produced bb5aa2… for this header + payload "hello".
         let envelope = Envelope {
             header: Some(EnvelopeHeader {

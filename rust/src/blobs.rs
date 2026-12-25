@@ -958,7 +958,7 @@ mod tests {
     #[test]
     fn blob_digest_matches_bench_js_vector() {
         // Cross-implementation vector: the bench JS
-        // `blobDigest` (client/web-ui/src/utils/chatMedia.js)
+        // `blobDigest` (the old JS bench, since removed)
         // produced e1aead… for this exact record; the box and
         // the bench must agree byte-for-byte or announces fail.
         let record = BlobAnnouncement {
