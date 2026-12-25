@@ -165,7 +165,6 @@ fn shipped_version_2_database_without_household_founder_pubkey_pairs_after_reope
     let joining = FamilyBox {
         node_pubkey: [0xB2u8; PUBKEY_SIZE],
         address: "lab-box.local".to_string(),
-        gossip_port: 9001,
         api_port: 9002,
         tls_cert_sha256: Some("ab".repeat(32)),
     };
@@ -220,13 +219,13 @@ fn copies_of_real_databases() {
     }
 }
 
-/// A join in flight across the upgrade: the previous build's admit
-/// statement wrote a `pending` row into a version 3 database. The new
-/// build must read it as waiting for the family, and finish it on the
-/// family's acceptance.
+/// A join in flight across the upgrade: an earlier build's admit
+/// statement wrote a `pending` row into a version 3 database, signed
+/// before families had ids. No approval signed that way can be proven
+/// now, so the row is gone and the family is not joining.
 #[test]
-fn pending_admission_written_by_the_previous_build_completes_after_reopen() {
-    use crate::neighborhood::tables::{JoinProgress, MissingApproval, NeighborhoodAcceptance};
+fn admissions_signed_before_families_had_ids_are_dropped_after_reopen() {
+    use crate::neighborhood::tables::JoinProgress;
     use ed25519_dalek::{Signer as _, SigningKey};
 
     let path = std::env::temp_dir().join(format!(
@@ -237,11 +236,8 @@ fn pending_admission_written_by_the_previous_build_completes_after_reopen() {
     let _ = std::fs::remove_file(&path);
     let neighborhood = SigningKey::from_bytes(&[0x31; 32]);
     let nf = neighborhood.verifying_key().to_bytes();
-    let household = SigningKey::from_bytes(&[0x32; 32]);
-    let hf = household.verifying_key().to_bytes();
-    let admit = neighborhood
-        .sign(&crate::identity::neighborhood_admit_digest(&nf, &nid("Maple Clan"), &hf, 100))
-        .to_bytes();
+    let hf = SigningKey::from_bytes(&[0x32; 32]).verifying_key().to_bytes();
+    let admit = [0x5Au8; 64];
     {
         let store = Store::open(&path).unwrap();
         store.init_schema().unwrap();
@@ -265,15 +261,8 @@ fn pending_admission_written_by_the_previous_build_completes_after_reopen() {
     let store = Store::open(&path).unwrap();
     store.init_schema().unwrap();
     store.seed_neighborhood(&nf, "Maple Clan");
-    assert_eq!(
-        store.neighborhood_member_try_complete(&hf).unwrap(),
-        JoinProgress::Waiting(MissingApproval::Acceptance)
-    );
-    let accept = household
-        .sign(&crate::identity::neighborhood_accept_digest(&nf, &nid("Maple Clan"), &hf, &[0xB0; 32], 101))
-        .to_bytes();
-    store.neighborhood_member_accept(&NeighborhoodAcceptance::new(&hf, &nf, &[0xB0; 32], 101, &accept)).unwrap();
-    assert_eq!(store.neighborhood_member_try_complete(&hf).unwrap(), JoinProgress::Completed);
+    assert_eq!(store.neighborhood_member_get(&hf).unwrap(), None);
+    assert_eq!(store.neighborhood_member_try_complete(&hf).unwrap(), JoinProgress::NotJoining);
     drop(store);
     let _ = std::fs::remove_file(&path);
 }

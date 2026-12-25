@@ -28,6 +28,7 @@ fn founding_invite_json(invite: &crate::frontdoor::tables::FoundingInvite) -> se
         "founding_box_url": invite.founding_box_url,
         "founding_tls_cert_sha256": invite.founding_tls_cert_sha256,
         "invited_household_founder_pubkey": invite.invited_household_founder_pubkey.map(|k| hex_encode(&k)),
+        "invited_family_id": invite.invited_family_id.map(|k| hex_encode(&k)),
         "invited_household_name": invite.invited_household_name,
         "member_families": serde_json::from_str::<serde_json::Value>(&invite.member_families_json).unwrap_or(json!([])),
         "target_box_url": invite.target_box_url,
@@ -123,6 +124,8 @@ fn parse_founding_payload(
             None | Some(serde_json::Value::Null) => None,
             Some(_) => Some(json_hex_32(body, "invited_household_founder_pubkey")?),
         },
+        // The invited family's box says its own id.
+        invited_family_id: None,
         invited_household_name: body
             .get("invited_household_name")
             .and_then(|v| v.as_str())
@@ -425,13 +428,21 @@ pub(crate) fn handle_neighborhood_invite(
                     .get("invited_household_founder_pubkey")
                     .and_then(|v| v.as_str())
                     .and_then(hex_decode_32);
-                if handed_name.is_some() || handed_pubkey.is_some() {
+                let handed_family = resp
+                    .get("invited_family_id")
+                    .and_then(|v| v.as_str())
+                    .and_then(hex_decode_32);
+                if handed_name.is_some() || handed_pubkey.is_some() || handed_family.is_some() {
                     let store = crate::store::lock_store(&state.store);
-                    let _ = store.founding_invite_record_household_name(
+                    let _ = store.founding_invite_record_household(
                         &invite.invite_id,
                         handed_name.as_deref(),
                         handed_pubkey.as_ref(),
+                        handed_family.as_ref(),
                     );
+                    if let Some(family) = handed_family {
+                        invite.invited_family_id = Some(family);
+                    }
                     if let Some(name) = handed_name {
                         invite.invited_household_name = name;
                     }
@@ -909,10 +920,16 @@ pub(crate) fn handle_frontdoor_accept(
         founding_reject("accept: this box has no node key to pair with");
         return Response::json_error(500, "Node key unavailable");
     };
+    // The family joins by its own id, which its store holds.
+    let family_id = match crate::family::routes::joining_family_id(&crate::store::lock_store(&state.store), &requester) {
+        Ok(id) => id,
+        Err(r) => return r,
+    };
     if crate::identity::verify_neighborhood_accept(
         &invite.neighborhood_founder_pubkey,
         &invite.neighborhood_id,
         &requester,
+        &family_id,
         &node.0,
         accepted_at,
         &accept_signature)
@@ -937,6 +954,7 @@ pub(crate) fn handle_frontdoor_accept(
         "invite_id": invite_id,
         "neighborhood_founder_pubkey": hex_encode(&invite.neighborhood_founder_pubkey),
         "household_founder_pubkey": hex_encode(&requester),
+        "family_id": hex_encode(&family_id),
         "household_name": invite.invited_household_name,
         "accepted_at": accepted_at,
         "accept_signature": hex_encode(&accept_signature),

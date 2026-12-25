@@ -28,9 +28,13 @@ pub struct FamilyBox {
     pub node_pubkey: [u8; PUBKEY_SIZE],
     pub address: String,
     pub api_port: u16,
-    pub gossip_port: u16,
     pub tls_cert_sha256: Option<String>,
 }
+
+/// What a box paired for a family has in the old `gossip_port` column:
+/// boxes stopped listening for gossip when UDP gossip was removed, so
+/// a family's box says no such port.
+const NO_GOSSIP_PORT: u16 = 0;
 
 impl Store {
     /// Open or refresh a pending box-pair request for `node_pubkey`.
@@ -185,7 +189,7 @@ impl Store {
         let id = self.box_pair_upsert_request(
             &joining.node_pubkey,
             &joining.address,
-            joining.gossip_port,
+            NO_GOSSIP_PORT,
             joining.api_port,
             joining.tls_cert_sha256.as_deref(),
             now,
@@ -220,7 +224,7 @@ impl Store {
         // A box that gives no certificate for the place it is paired at is
         // behind a proxy there; the one it was paired with still holds.
         let same_pin = moved.tls_cert_sha256.is_none() || moved.tls_cert_sha256 == paired.tls_cert_sha256;
-        if same_place && same_pin && paired.gossip_port == moved.gossip_port {
+        if same_place && same_pin {
             return Ok(false);
         }
         let taken = self

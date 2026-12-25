@@ -31,19 +31,6 @@ fn founder_only(actor: &MemberKey, founder: Option<&MemberKey>, message: &'stati
     }
 }
 
-/// Start the neighborhood. Once it has a founder only they may repeat
-/// the request; before that, whoever leads a family on this box.
-pub fn found(actor: &MemberKey, founder: Option<&MemberKey>, leads_family_here: bool) -> Verdict {
-    match founder {
-        None if leads_family_here => Ok(()),
-        None => Err(Refusal::forbidden(
-            "family_founder_only",
-            "Only a family's founder can start a neighborhood",
-        )),
-        Some(_) => founder_only(actor, founder, "This neighborhood already has a founder"),
-    }
-}
-
 /// Let a new family in (William, Dec 18, 2026: nobody but the founder).
 pub fn approve_family(actor: &MemberKey, founder: Option<&MemberKey>) -> Verdict {
     founder_only(actor, founder, "Only the neighborhood founder may approve a new family")

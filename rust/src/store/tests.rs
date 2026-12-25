@@ -3190,7 +3190,7 @@ fn neighborhood_household_remove_safe_refuses_stale_tombstone_after_readmission(
         .member_tombstoned);
     // Re-admission: a fresh pending row (admitted_at reset).
     store
-        .neighborhood_member_admit(&founder, &founder, 300, &[])
+        .neighborhood_member_admit(&founder, &crate::neighborhood::tables::test_family_id(&founder), &founder, 300, &[])
         .unwrap();
     // The pre-readmission tombstone (removed_at 200 < 300) is
     // stale: typed refusal, and nothing written or cleaned.
@@ -3290,10 +3290,10 @@ fn neighborhood_rollback_unfounded_clears_clan_and_member() {
         })
         .unwrap();
     store
-        .neighborhood_member_admit(&founder, &founder, 100, &[])
+        .neighborhood_member_admit(&founder, &crate::neighborhood::tables::test_family_id(&founder), &founder, 100, &[])
         .unwrap();
     store
-        .neighborhood_member_admit(&other, &founder, 100, &[])
+        .neighborhood_member_admit(&other, &crate::neighborhood::tables::test_family_id(&other), &founder, 100, &[])
         .unwrap();
     assert!(store.clan_config_get().is_some());
 
@@ -3388,19 +3388,18 @@ impl Join {
     }
     fn admit(&self, store: &Store, at: u64) {
         use ed25519_dalek::Signer as _;
-        let digest = crate::identity::neighborhood_admit_digest(&self.nf(), &nid("Maple Clan"), &self.hf(), at);
+        let digest = crate::identity::neighborhood_admit_digest(&self.nf(), &nid("Maple Clan"), &self.hf(), &crate::neighborhood::tables::test_family_id(&self.hf()), at);
         let signature = self.neighborhood.sign(&digest).to_bytes();
-        store.neighborhood_member_admit(&self.hf(), &self.nf(), at, &signature).unwrap();
+        store.neighborhood_member_admit(&self.hf(), &crate::neighborhood::tables::test_family_id(&self.hf()), &self.nf(), at, &signature).unwrap();
     }
     fn accept(&self, store: &Store, at: u64) {
         use ed25519_dalek::Signer as _;
-        let digest = crate::identity::neighborhood_accept_digest(&self.nf(), &nid("Maple Clan"), &self.hf(), &[0xB0; 32], at);
+        let digest = crate::identity::neighborhood_accept_digest(&self.nf(), &nid("Maple Clan"), &self.hf(), &crate::neighborhood::tables::test_family_id(&self.hf()), &[0xB0; 32], at);
         self.accept_signed(store, at, &self.household.sign(&digest).to_bytes());
     }
     fn accept_signed(&self, store: &Store, at: u64, signature: &[u8]) {
         let acceptance = crate::neighborhood::tables::NeighborhoodAcceptance::new(
-            &self.hf(), &self.nf(), &[0xB0; 32], at, signature,
-        );
+            &self.hf(), &crate::neighborhood::tables::test_family_id(&self.hf()), &self.nf(), &[0xB0; 32], at, signature,);
         store.neighborhood_member_accept(&acceptance).unwrap();
     }
     fn progress(&self, store: &Store) -> crate::neighborhood::tables::JoinProgress {
@@ -3441,7 +3440,7 @@ fn a_join_waits_for_approvals_that_verify_and_agree() {
     let join = Join::new();
     let store = join.store();
 
-    store.neighborhood_member_admit(&join.hf(), &join.nf(), 100, &[7; 64]).unwrap();
+    store.neighborhood_member_admit(&join.hf(), &crate::neighborhood::tables::test_family_id(&join.hf()), &join.nf(), 100, &[7; 64]).unwrap();
     join.accept(&store, 101);
     assert_eq!(join.progress(&store), JoinProgress::Waiting(MissingApproval::Admission));
 

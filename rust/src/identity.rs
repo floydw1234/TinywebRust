@@ -545,6 +545,45 @@ pub fn verify_backup_blessing(
 
 /// A neighborhood's id: random, picked when it is founded.
 pub const NEIGHBORHOOD_ID_SIZE: usize = 32;
+/// A family's id: random, picked once by its founder's phone.
+pub const FAMILY_ID_SIZE: usize = 32;
+
+/// Domain separator for a family's id record.
+pub const FAMILY_ID_DOMAIN: &[u8] = b"TWFAMILYID\0";
+
+/// Signing digest for a family's id:
+/// `SHA256("TWFAMILYID\0" || household_founder (32) || family_id (32) ||
+/// created_at (u64 LE))`. The family's founder signs it once; every
+/// neighborhood approval for the family then names this id.
+pub fn family_id_digest(
+    household_founder: &[u8; SIGN_PUBKEY_SIZE],
+    family_id: &[u8; FAMILY_ID_SIZE],
+    created_at: u64,
+) -> [u8; 32] {
+    let mut hasher = Sha256::new();
+    hasher.update(FAMILY_ID_DOMAIN);
+    hasher.update(household_founder);
+    hasher.update(family_id);
+    hasher.update(created_at.to_le_bytes());
+    hasher.finalize().into()
+}
+
+/// Verify a family id record (household founder).
+pub fn verify_family_id(
+    household_founder: &[u8; SIGN_PUBKEY_SIZE],
+    family_id: &[u8; FAMILY_ID_SIZE],
+    created_at: u64,
+    signature: &[u8],
+) -> Result<()> {
+    let digest = family_id_digest(household_founder, family_id, created_at);
+    match verify_signature(household_founder, &digest, signature) {
+        Ok(()) => Ok(()),
+        Err(e) => {
+            eprintln!("identity: rejected family id household={}: {e}", hex(household_founder));
+            Err(e)
+        }
+    }
+}
 
 /// Domain separator for the neighborhood-admit signing digest.
 pub const NEIGHBORHOOD_ADMIT_DOMAIN: &[u8] = b"TWNBHADMIT\0";
@@ -553,16 +592,16 @@ pub const NEIGHBORHOOD_ACCEPT_DOMAIN: &[u8] = b"TWNBHACCEPT\0";
 
 /// Signing digest for a neighborhood admission:
 /// `SHA256("TWNBHADMIT\0" || neighborhood_founder (32) ||
-/// neighborhood_id (32) || household_founder (32) ||
-/// admitted_at (u64 LE))`. It names the neighborhood, as every
-/// approval does, so it is good for no other one of this founder's.
-/// What the household is called is not signed: a family is its
-/// founder's key, and its name may change. Signed by the neighborhood
-/// founder's member key.
+/// neighborhood_id (32) || household_founder (32) || family_id (32) ||
+/// admitted_at (u64 LE))`. It names the neighborhood and the family by
+/// their ids, as every approval does, so it is good for no other one.
+/// What either is called is not signed: names are labels and may
+/// change. Signed by the neighborhood founder's member key.
 pub fn neighborhood_admit_digest(
     neighborhood_founder: &[u8; SIGN_PUBKEY_SIZE],
     neighborhood_id: &[u8; NEIGHBORHOOD_ID_SIZE],
     household_founder: &[u8; SIGN_PUBKEY_SIZE],
+    family_id: &[u8; FAMILY_ID_SIZE],
     admitted_at: u64,
 ) -> [u8; 32] {
     let mut hasher = Sha256::new();
@@ -570,23 +609,24 @@ pub fn neighborhood_admit_digest(
     hasher.update(neighborhood_founder);
     hasher.update(neighborhood_id);
     hasher.update(household_founder);
+    hasher.update(family_id);
     hasher.update(admitted_at.to_le_bytes());
     hasher.finalize().into()
 }
 
 /// Signing digest for a household's neighborhood acceptance:
 /// `SHA256("TWNBHACCEPT\0" || neighborhood_founder (32) ||
-/// neighborhood_id (32) || household_founder (32) ||
+/// neighborhood_id (32) || household_founder (32) || family_id (32) ||
 /// box_node_pubkey (32) || accepted_at (u64 LE))`.
 /// It names the box the family lives on, so every box of the
 /// neighborhood can check for itself which box speaks for the family.
-/// What the household is called is not signed: a family is its
-/// founder's key, and its name may change. Signed by the household founder's
-/// member key.
+/// What the household is called is not signed: names are labels and
+/// may change. Signed by the household founder's member key.
 pub fn neighborhood_accept_digest(
     neighborhood_founder: &[u8; SIGN_PUBKEY_SIZE],
     neighborhood_id: &[u8; NEIGHBORHOOD_ID_SIZE],
     household_founder: &[u8; SIGN_PUBKEY_SIZE],
+    family_id: &[u8; FAMILY_ID_SIZE],
     box_node_pubkey: &[u8; SIGN_PUBKEY_SIZE],
     accepted_at: u64,
 ) -> [u8; 32] {
@@ -595,6 +635,7 @@ pub fn neighborhood_accept_digest(
     hasher.update(neighborhood_founder);
     hasher.update(neighborhood_id);
     hasher.update(household_founder);
+    hasher.update(family_id);
     hasher.update(box_node_pubkey);
     hasher.update(accepted_at.to_le_bytes());
     hasher.finalize().into()
@@ -605,10 +646,11 @@ pub fn verify_neighborhood_admit(
     neighborhood_founder: &[u8; SIGN_PUBKEY_SIZE],
     neighborhood_id: &[u8; NEIGHBORHOOD_ID_SIZE],
     household_founder: &[u8; SIGN_PUBKEY_SIZE],
+    family_id: &[u8; FAMILY_ID_SIZE],
     admitted_at: u64,
     signature: &[u8],
 ) -> Result<()> {
-    let digest = neighborhood_admit_digest(neighborhood_founder, neighborhood_id, household_founder, admitted_at);
+    let digest = neighborhood_admit_digest(neighborhood_founder, neighborhood_id, household_founder, family_id, admitted_at);
     match verify_signature(neighborhood_founder, &digest, signature) {
         Ok(()) => Ok(()),
         Err(e) => {
@@ -623,6 +665,7 @@ pub fn verify_neighborhood_accept(
     neighborhood_founder: &[u8; SIGN_PUBKEY_SIZE],
     neighborhood_id: &[u8; NEIGHBORHOOD_ID_SIZE],
     household_founder: &[u8; SIGN_PUBKEY_SIZE],
+    family_id: &[u8; FAMILY_ID_SIZE],
     box_node_pubkey: &[u8; SIGN_PUBKEY_SIZE],
     accepted_at: u64,
     signature: &[u8],
@@ -631,6 +674,7 @@ pub fn verify_neighborhood_accept(
         neighborhood_founder,
         neighborhood_id,
         household_founder,
+        family_id,
         box_node_pubkey,
         accepted_at,
     );
@@ -654,21 +698,18 @@ pub const NEIGHBORHOOD_DECLINE_DOMAIN: &[u8] = b"TWNBHDECLIN\0";
 
 /// Signing digest for founding a neighborhood (clan-config):
 /// `SHA256("TWCLANFOUND\0" || neighborhood_founder (32) ||
-/// neighborhood_id (32) || SHA256(neighborhood_name) ||
-/// founded_at (u64 LE))`. The founder's phone picks the id at random,
-/// and it stays whatever the neighborhood is called. Signed by the neighborhood
-/// founder's member key.
+/// neighborhood_id (32) || founded_at (u64 LE))`. The founder's phone
+/// picks the id at random. The name is not signed: it is only what the
+/// neighborhood is called. Signed by the neighborhood founder's member key.
 pub fn clan_founding_digest(
     neighborhood_founder: &[u8; SIGN_PUBKEY_SIZE],
     neighborhood_id: &[u8; NEIGHBORHOOD_ID_SIZE],
-    neighborhood_name: &str,
     founded_at: u64,
 ) -> [u8; 32] {
     let mut hasher = Sha256::new();
     hasher.update(CLAN_FOUNDING_DOMAIN);
     hasher.update(neighborhood_founder);
     hasher.update(neighborhood_id);
-    hasher.update(sha256(neighborhood_name.as_bytes()));
     hasher.update(founded_at.to_le_bytes());
     hasher.finalize().into()
 }
@@ -677,11 +718,10 @@ pub fn clan_founding_digest(
 pub fn verify_clan_founding(
     neighborhood_founder: &[u8; SIGN_PUBKEY_SIZE],
     neighborhood_id: &[u8; NEIGHBORHOOD_ID_SIZE],
-    neighborhood_name: &str,
     founded_at: u64,
     signature: &[u8],
 ) -> Result<()> {
-    let digest = clan_founding_digest(neighborhood_founder, neighborhood_id, neighborhood_name, founded_at);
+    let digest = clan_founding_digest(neighborhood_founder, neighborhood_id, founded_at);
     match verify_signature(neighborhood_founder, &digest, signature) {
         Ok(()) => Ok(()),
         Err(e) => {
@@ -1592,11 +1632,12 @@ mod tests {
     /// The phone apps pin these same values.
     #[test]
     fn neighborhood_approval_digests_known_answers() {
-        let (founder, household, id) = ([0x11u8; 32], [0x22u8; 32], [0x44u8; 32]);
+        let (founder, household, id, family) = ([0x11u8; 32], [0x22u8; 32], [0x44u8; 32], [0x55u8; 32]);
         let at = 1_800_000_000;
-        assert_eq!(hex(&clan_founding_digest(&founder, &id, "Maple Clan", at)), "f86e7ae566c3dd3060d1397a5950925709ad29aef92ffeb802d2df421dbbc40d");
-        assert_eq!(hex(&neighborhood_admit_digest(&founder, &id, &household, at)), "1f2b06545a51bc7c9604f57185c87a5121deb7ccbff9a2462506485ef8491dfb");
-        assert_eq!(hex(&neighborhood_accept_digest(&founder, &id, &household, &[0x33; 32], at)), "a9c105ecd92243f5589945cc56be709059d8f942bd48c1e35ab7a18fd48aed9e");
+        assert_eq!(hex(&family_id_digest(&household, &family, at)), "e00d8936e5788a97d7d549fcf27cb52c4ac50bec4abadc8fcad05f79e308c6fc");
+        assert_eq!(hex(&clan_founding_digest(&founder, &id, at)), "ee7803254ae72280126dc33d67f311623f263b61376c639e7db2df997a562af5");
+        assert_eq!(hex(&neighborhood_admit_digest(&founder, &id, &household, &family, at)), "952add2b44d739762d753c2151fe0022f4d1e87ce9ee2a760fdd3ca1a236c4a2");
+        assert_eq!(hex(&neighborhood_accept_digest(&founder, &id, &household, &family, &[0x33; 32], at)), "ba60a4cf508d5f24b0e5a9cd1a40bc9f2aa564137d7115b6a5926b101d10ea3a");
         assert_eq!(hex(&neighborhood_remove_digest(&founder, &id, &household, at)), "68df8271c8a47753a43d5447e75fcff0340f69e7a4ad9bf8dd56d8364231cab4");
         assert_eq!(hex(&neighborhood_withdraw_digest(&founder, &id, &household, at)), "e6bedaff6d5bb4897bc6f7069e0a14f9f5c2674d40469f5ab5fb0be2f99d1854");
     }

@@ -34,11 +34,10 @@ pub struct BoxRecord {
 fn box_message(at: &FamilyBox, updated_at: u64) -> Vec<u8> {
     let address: [u8; 32] = Sha256::digest(at.address.as_bytes()).into();
     format!(
-        "TWBOXADDR1\n{}\n{}\n{}\n{}\n{}\n{updated_at}",
+        "TWBOXADDR2\n{}\n{}\n{}\n{}\n{updated_at}",
         hex_encode(&at.node_pubkey),
         hex_encode(&address),
         at.api_port,
-        at.gossip_port,
         at.tls_cert_sha256.as_deref().unwrap_or(""),
     )
     .into_bytes()
@@ -66,7 +65,6 @@ impl BoxRecord {
             "node_pubkey": hex_encode(&self.at.node_pubkey),
             "address": self.at.address,
             "api_port": self.at.api_port,
-            "gossip_port": self.at.gossip_port,
             "tls_cert_sha256": self.at.tls_cert_sha256,
             "updated_at": self.updated_at,
             "signature": hex_encode(&self.signature),
@@ -95,6 +93,7 @@ impl Store {
             &a.neighborhood_founder_pubkey,
             &held.id,
             &a.household_founder_pubkey,
+            &a.family_id,
             &a.box_node_pubkey,
             a.accepted_at,
             &a.accept_signature,
@@ -121,7 +120,7 @@ impl Store {
 
     pub fn neighborhood_boxes_list(&self) -> Result<Vec<BoxRecord>> {
         let mut stmt = self.conn.prepare(
-            "SELECT node_pubkey, address, api_port, gossip_port, tls_cert_sha256, updated_at, signature FROM neighborhood_boxes ORDER BY node_pubkey",
+            "SELECT node_pubkey, address, api_port, tls_cert_sha256, updated_at, signature FROM neighborhood_boxes ORDER BY node_pubkey",
         )?;
         let rows = stmt.query_map([], |row| {
             let node: Vec<u8> = row.get(0)?;
@@ -130,11 +129,10 @@ impl Store {
                     node_pubkey: blob_to_array(&node),
                     address: row.get(1)?,
                     api_port: row.get::<_, i64>(2)? as u16,
-                    gossip_port: row.get::<_, i64>(3)? as u16,
-                    tls_cert_sha256: row.get(4)?,
+                    tls_cert_sha256: row.get(3)?,
                 },
-                updated_at: row.get::<_, i64>(5)? as u64,
-                signature: row.get(6)?,
+                updated_at: row.get::<_, i64>(4)? as u64,
+                signature: row.get(5)?,
             })
         })?;
         Ok(rows.collect::<rusqlite::Result<_>>()?)
@@ -142,12 +140,11 @@ impl Store {
 
     fn neighborhood_box_put(&self, record: &BoxRecord) -> Result<bool> {
         let changed = self.conn.execute(
-            "INSERT INTO neighborhood_boxes (node_pubkey, address, api_port, gossip_port, tls_cert_sha256, updated_at, signature) VALUES (?, ?, ?, ?, ?, ?, ?) ON CONFLICT(node_pubkey) DO UPDATE SET address=excluded.address, api_port=excluded.api_port, gossip_port=excluded.gossip_port, tls_cert_sha256=excluded.tls_cert_sha256, updated_at=excluded.updated_at, signature=excluded.signature WHERE excluded.updated_at > neighborhood_boxes.updated_at",
+            "INSERT INTO neighborhood_boxes (node_pubkey, address, api_port, tls_cert_sha256, updated_at, signature) VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT(node_pubkey) DO UPDATE SET address=excluded.address, api_port=excluded.api_port, tls_cert_sha256=excluded.tls_cert_sha256, updated_at=excluded.updated_at, signature=excluded.signature WHERE excluded.updated_at > neighborhood_boxes.updated_at",
             params![
                 &record.at.node_pubkey[..],
                 record.at.address,
                 record.at.api_port as i64,
-                record.at.gossip_port as i64,
                 record.at.tls_cert_sha256,
                 i64::try_from(record.updated_at).unwrap_or(i64::MAX),
                 &record.signature[..],
@@ -209,6 +206,7 @@ pub(crate) fn membership_proven(m: &NeighborhoodMember, held: &NeighborhoodIdent
             &held.founder_pubkey,
             &held.id,
             &m.household_founder_pubkey,
+            &m.family_id,
             m.admitted_at,
             &m.admit_signature,
         )
@@ -217,6 +215,7 @@ pub(crate) fn membership_proven(m: &NeighborhoodMember, held: &NeighborhoodIdent
             &held.founder_pubkey,
             &held.id,
             &m.household_founder_pubkey,
+            &m.family_id,
             &node,
             accepted_at,
             &m.accept_signature,
@@ -236,7 +235,6 @@ fn own_box(state: &ApiState, node: [u8; PUBKEY_SIZE], address: &str, api_port: u
         node_pubkey: node,
         address: address.to_string(),
         api_port,
-        gossip_port: state.node_gossip_port,
         // The certificate belongs to this box's own port; a proxy in
         // front of it has another.
         tls_cert_sha256: (api_port == state.node_api_port).then(|| state.tls_cert_sha256.clone()).flatten(),

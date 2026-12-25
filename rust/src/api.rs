@@ -96,7 +96,7 @@ use crate::household::routes::{
     handle_household_config_get, handle_household_config_set,
 };
 use crate::family::routes::{
-    handle_family_neighborhoods, handle_family_remove, handle_family_roles_get,
+    handle_family_id_get, handle_family_id_set, handle_family_neighborhoods, handle_family_remove, handle_family_roles_get,
     handle_family_roles_set,
 };
 use crate::visibility::routes::{handle_family_visibility_get, handle_family_visibility_put};
@@ -115,7 +115,7 @@ use crate::boxpairing::routes::{
 };
 use crate::neighborhood::routes::{
     handle_neighborhood_accept, handle_neighborhood_admit, handle_neighborhood_clan,
-    handle_neighborhood_decline, handle_neighborhood_found, handle_neighborhood_members,
+    handle_neighborhood_decline, handle_neighborhood_members,
     handle_neighborhood_remove, handle_neighborhood_family, handle_neighborhood_withdraw,
 };
 use crate::frontdoor::routes::{
@@ -797,6 +797,11 @@ fn handle_box_request(
             "POST" => handle_family_remove(state, request),
             _ => Response::json_error(405, "Method Not Allowed"),
         },
+        Route::FamilyId => match request.method.as_str() {
+            "GET" => handle_family_id_get(state, request),
+            "POST" => handle_family_id_set(state, request),
+            _ => Response::json_error(405, "Method Not Allowed"),
+        },
         Route::FamilyNeighborhoods => match request.method.as_str() {
             "GET" => handle_family_neighborhoods(state, request, on_box),
             _ => Response::json_error(405, "Method Not Allowed"),
@@ -951,10 +956,6 @@ fn handle_box_request(
         },
         Route::NeighborhoodAccept => match request.method.as_str() {
             "POST" => handle_neighborhood_accept(state, request),
-            _ => Response::json_error(405, "Method Not Allowed"),
-        },
-        Route::NeighborhoodFound => match request.method.as_str() {
-            "POST" => handle_neighborhood_found(state, request),
             _ => Response::json_error(405, "Method Not Allowed"),
         },
         Route::NeighborhoodClan => match request.method.as_str() {

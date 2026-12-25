@@ -25,6 +25,9 @@ pub struct FoundingInvite {
     /// it from its own records; the founding box learns it from the
     /// delivery response, or from the acceptance).
     pub invited_household_founder_pubkey: Option<[u8; PUBKEY_SIZE]>,
+    /// The invited family's own id, when known, learned the same ways:
+    /// what the founder's admission names.
+    pub invited_family_id: Option<[u8; crate::identity::FAMILY_ID_SIZE]>,
     pub invited_household_name: String,
     /// JSON array snapshot of member families shown in the
     /// pending-join view: `[{"household_founder_pubkey": hex,
@@ -67,8 +70,8 @@ impl Store {
     /// reader sees it ([`Self::founding_invite_to_us`]).
     pub fn founding_invite_create(&self, invite: &mut FoundingInvite) -> Result<()> {
         self.conn.execute(
-            "INSERT INTO frontdoor_invites (invite_id, direction, neighborhood_name, neighborhood_dataset, neighborhood_founder_pubkey, neighborhood_id, founding_box_url, founding_tls_cert_sha256, invited_household_founder_pubkey, invited_household_name, member_families_json, target_box_url, transport, status, verifier_hash, sealed_payload, failed_attempts, signature, created_at, expires_at, resolved_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-            params![invite.invite_id, invite.direction, invite.neighborhood_name, invite.neighborhood_dataset, &invite.neighborhood_founder_pubkey[..], &invite.neighborhood_id[..], invite.founding_box_url, invite.founding_tls_cert_sha256, invite.invited_household_founder_pubkey.map(|k| k.to_vec()), invite.invited_household_name, invite.member_families_json, invite.target_box_url, invite.transport, invite.status, &invite.verifier_hash[..], invite.sealed_payload, invite.failed_attempts as i64, &invite.signature[..], invite.created_at as i64, invite.expires_at as i64, invite.resolved_at.map(|v| v as i64)],
+            "INSERT INTO frontdoor_invites (invite_id, direction, neighborhood_name, neighborhood_dataset, neighborhood_founder_pubkey, neighborhood_id, founding_box_url, founding_tls_cert_sha256, invited_household_founder_pubkey, invited_family_id, invited_household_name, member_families_json, target_box_url, transport, status, verifier_hash, sealed_payload, failed_attempts, signature, created_at, expires_at, resolved_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            params![invite.invite_id, invite.direction, invite.neighborhood_name, invite.neighborhood_dataset, &invite.neighborhood_founder_pubkey[..], &invite.neighborhood_id[..], invite.founding_box_url, invite.founding_tls_cert_sha256, invite.invited_household_founder_pubkey.map(|k| k.to_vec()), invite.invited_family_id.map(|k| k.to_vec()), invite.invited_household_name, invite.member_families_json, invite.target_box_url, invite.transport, invite.status, &invite.verifier_hash[..], invite.sealed_payload, invite.failed_attempts as i64, &invite.signature[..], invite.created_at as i64, invite.expires_at as i64, invite.resolved_at.map(|v| v as i64)],
         )?;
         self.founding_invite_to_us(invite)
     }
@@ -88,6 +91,11 @@ impl Store {
             if invite.invited_household_founder_pubkey.is_none() {
                 invite.invited_household_founder_pubkey = self.member_role_founders_pubkey()?;
             }
+            // The family's own id, once its founder has given it one.
+            invite.invited_family_id = self
+                .family_id()?
+                .filter(|own| Some(own.household_founder_pubkey) == invite.invited_household_founder_pubkey)
+                .map(|own| own.id);
         }
         Ok(())
     }
@@ -144,15 +152,16 @@ impl Store {
     /// back (`None`) leaves the stored value untouched. Sibling of
     /// [`Self::founding_invite_mark_delivered`]; the invite record
     /// keeps this one writer module.
-    pub fn founding_invite_record_household_name(
+    pub fn founding_invite_record_household(
         &self,
         invite_id: &str,
         household_name: Option<&str>,
         founder_pubkey: Option<&[u8; PUBKEY_SIZE]>,
+        family_id: Option<&[u8; crate::identity::FAMILY_ID_SIZE]>,
     ) -> Result<bool> {
         let changed = self.conn.execute(
-            "UPDATE frontdoor_invites SET invited_household_name=COALESCE(?, invited_household_name), invited_household_founder_pubkey=COALESCE(?, invited_household_founder_pubkey) WHERE invite_id=?",
-            params![household_name, founder_pubkey.map(|k| k.to_vec()), invite_id],
+            "UPDATE frontdoor_invites SET invited_household_name=COALESCE(?, invited_household_name), invited_household_founder_pubkey=COALESCE(?, invited_household_founder_pubkey), invited_family_id=COALESCE(?, invited_family_id) WHERE invite_id=?",
+            params![household_name, founder_pubkey.map(|k| k.to_vec()), family_id.map(|k| k.to_vec()), invite_id],
         )?;
         Ok(changed > 0)
     }
@@ -255,6 +264,9 @@ fn founding_invite_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Foundin
         founding_tls_cert_sha256: row.get("founding_tls_cert_sha256")?,
         invited_household_founder_pubkey: invited_blob
             .and_then(|b| <[u8; PUBKEY_SIZE]>::try_from(b.as_slice()).ok()),
+        invited_family_id: row
+            .get::<_, Option<Vec<u8>>>("invited_family_id")?
+            .and_then(|b| <[u8; crate::identity::FAMILY_ID_SIZE]>::try_from(b.as_slice()).ok()),
         invited_household_name: row.get("invited_household_name")?,
         member_families_json: row.get("member_families_json")?,
         target_box_url: row.get("target_box_url")?,

@@ -135,6 +135,8 @@ pub enum Route {
     FamilyRemove,
     /// `GET /family/neighborhoods` — the neighborhoods this family is in.
     FamilyNeighborhoods,
+    /// `GET|POST /family/id` — the family's own id, given once by its founder.
+    FamilyId,
     /// `GET /watch/items` — Watch library listing.
     WatchItems,
     /// `DELETE /watch/items/:id` — remove one library item.
@@ -212,8 +214,6 @@ pub enum Route {
     NeighborhoodAdmit,
     /// `POST /neighborhood/accept` — household founder accepts admission.
     NeighborhoodAccept,
-    /// `POST /neighborhood/found` — neighborhood founder founds the clan.
-    NeighborhoodFound,
     /// `GET /neighborhood/clan` — clan-config + member households.
     NeighborhoodClan,
     /// `POST /neighborhood/remove` — neighborhood founder removes a household.
@@ -298,6 +298,7 @@ pub fn route(path: &str) -> Route {
         "/family/monitoring" => Route::FamilyMonitoring,
         "/family/remove" => Route::FamilyRemove,
         "/family/neighborhoods" => Route::FamilyNeighborhoods,
+        "/family/id" => Route::FamilyId,
         "/watch/items" => Route::WatchItems,
         "/watch/progress" => Route::WatchProgress,
         "/watch/stream-token" => Route::WatchStreamToken,
@@ -335,7 +336,6 @@ pub fn route(path: &str) -> Route {
         "/neighborhood/members" => Route::NeighborhoodMembers,
         "/neighborhood/admit" => Route::NeighborhoodAdmit,
         "/neighborhood/accept" => Route::NeighborhoodAccept,
-        "/neighborhood/found" => Route::NeighborhoodFound,
         "/neighborhood/clan" => Route::NeighborhoodClan,
         "/neighborhood/remove" => Route::NeighborhoodRemove,
         "/neighborhood/withdraw" => Route::NeighborhoodWithdraw,
@@ -430,6 +430,7 @@ pub(crate) fn allowed_methods_for(path: &str) -> &'static str {
         "/enroll/remote-invite/cancel" => "POST, OPTIONS",
         "/enroll/remote-redeem" => "POST, OPTIONS",
         "/family/neighborhoods" => "GET, OPTIONS",
+        "/family/id" => "GET, POST, OPTIONS",
         "/family/remove" => "POST, OPTIONS",
         "/watch/items" | "/watch/progress" => "GET, OPTIONS",
         _ if path.starts_with("/watch/items/") => "DELETE, OPTIONS",
@@ -455,7 +456,7 @@ pub(crate) fn allowed_methods_for(path: &str) -> &'static str {
         "/sync/message-pull" => "POST, OPTIONS",
         "/neighborhood/members" | "/neighborhood/family" => "GET, OPTIONS",
         "/neighborhood/admit" | "/neighborhood/accept" => "POST, OPTIONS",
-        "/neighborhood/found" | "/neighborhood/remove" | "/neighborhood/withdraw"
+        "/neighborhood/remove" | "/neighborhood/withdraw"
         | "/neighborhood/decline" | "/neighborhood/invite"
         | "/neighborhood/box" | "/neighborhood/notice" => "POST, OPTIONS",
         "/neighborhood/clan" => "GET, OPTIONS",
@@ -565,6 +566,7 @@ pub(crate) fn neighborhood_refuses_route(r: &Route) -> bool {
             | Route::FamilyMonitoring
             | Route::FamilyVisibility
             | Route::FamilyNeighborhoods
+            | Route::FamilyId
             | Route::PushRegister
             | Route::PushUnregister
             | Route::PushNotices

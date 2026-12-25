@@ -855,6 +855,7 @@ pub fn roster_body_json(
         .map(|m| {
             serde_json::json!({
                 "household_founder_pubkey": hex_encode(&m.household_founder_pubkey),
+                "family_id": hex_encode(&m.family_id),
                 "neighborhood_founder_pubkey": hex_encode(&m.neighborhood_founder_pubkey),
                 "status": m.status,
                 "admitted_at": m.admitted_at,
@@ -1156,9 +1157,13 @@ fn parse_roster_neighborhood_members(
             eprintln!("sync roster: refused neighborhood member {}: admitted by someone else", hex_encode(&household));
             continue;
         }
+        let Some(family_id) = e.get("family_id").and_then(|v| v.as_str()).and_then(hex_decode_32) else {
+            eprintln!("sync roster: refused neighborhood member {}: no family id", hex_encode(&household));
+            continue;
+        };
         let admitted_at = e.get("admitted_at").and_then(|v| v.as_u64()).unwrap_or(0);
         let admit_sig = e.get("admit_signature").and_then(|v| v.as_str()).and_then(hex_decode).unwrap_or_default();
-        if crate::identity::verify_neighborhood_admit(&neighborhood, &held.id, &household, admitted_at, &admit_sig).is_err() {
+        if crate::identity::verify_neighborhood_admit(&neighborhood, &held.id, &household, &family_id, admitted_at, &admit_sig).is_err() {
             eprintln!("sync roster: refused neighborhood member {}: admit signature invalid", hex_encode(&household));
             continue;
         }
@@ -1168,7 +1173,7 @@ fn parse_roster_neighborhood_members(
         let box_node_pubkey = e.get("box_node_pubkey").and_then(|v| v.as_str()).and_then(hex_decode_32);
         if status == "active" {
             let (Some(at), Some(node)) = (accepted_at, box_node_pubkey) else { continue };
-            if crate::identity::verify_neighborhood_accept(&neighborhood, &held.id, &household, &node, at, &accept_sig).is_err() {
+            if crate::identity::verify_neighborhood_accept(&neighborhood, &held.id, &household, &family_id, &node, at, &accept_sig).is_err() {
                 eprintln!("sync roster: refused neighborhood member {}: accept signature invalid", hex_encode(&household));
                 continue;
             }
@@ -1191,6 +1196,7 @@ fn parse_roster_neighborhood_members(
         }
         out.push(crate::neighborhood::tables::NeighborhoodMember {
             household_founder_pubkey: household,
+            family_id,
             neighborhood_founder_pubkey: neighborhood,
             status,
             admitted_at,
@@ -3652,10 +3658,10 @@ mod tests {
         let source = test_store();
         source.seed_neighborhood(&nf_pk, "Maple Clan");
         let now = now_unix();
-        let admit_sig = nf.sign(&crate::identity::neighborhood_admit_digest(&nf_pk, &nid("Maple Clan"), &hf_pk, now)).to_bytes().to_vec();
-        let accept_sig = hf.sign(&crate::identity::neighborhood_accept_digest(&nf_pk, &nid("Maple Clan"), &hf_pk, &[0xB0; 32], now + 1)).to_bytes().to_vec();
-        source.neighborhood_member_admit(&hf_pk, &nf_pk, now, &admit_sig).unwrap();
-        source.neighborhood_member_accept(&crate::neighborhood::tables::NeighborhoodAcceptance::new(&hf_pk, &nf_pk, &[0xB0; 32], now + 1, &accept_sig)).unwrap();
+        let admit_sig = nf.sign(&crate::identity::neighborhood_admit_digest(&nf_pk, &nid("Maple Clan"), &hf_pk, &crate::neighborhood::tables::test_family_id(&hf_pk), now)).to_bytes().to_vec();
+        let accept_sig = hf.sign(&crate::identity::neighborhood_accept_digest(&nf_pk, &nid("Maple Clan"), &hf_pk, &crate::neighborhood::tables::test_family_id(&hf_pk), &[0xB0; 32], now + 1)).to_bytes().to_vec();
+        source.neighborhood_member_admit(&hf_pk, &crate::neighborhood::tables::test_family_id(&hf_pk), &nf_pk, now, &admit_sig).unwrap();
+        source.neighborhood_member_accept(&crate::neighborhood::tables::NeighborhoodAcceptance::new(&hf_pk, &crate::neighborhood::tables::test_family_id(&hf_pk), &nf_pk, &[0xB0; 32], now + 1, &accept_sig)).unwrap();
         assert_eq!(source.neighborhood_member_try_complete(&hf_pk).unwrap(), crate::neighborhood::tables::JoinProgress::Completed);
         let snapshot = roster_snapshot_response_json(&source, &node_pk, &node, now).unwrap();
         let peer = test_store();
@@ -3747,17 +3753,17 @@ mod tests {
         source.seed_neighborhood(&nf_pk, "Maple Clan");
         let admit_sig = nf
             .sign(&crate::identity::neighborhood_admit_digest(
-                &nf_pk, &nid("Maple Clan"), &hf_pk, now))
+                &nf_pk, &nid("Maple Clan"), &hf_pk, &crate::neighborhood::tables::test_family_id(&hf_pk), now))
             .to_bytes()
             .to_vec();
         let accept_sig = hf
-            .sign(&crate::identity::neighborhood_accept_digest(&nf_pk, &nid("Maple Clan"), &hf_pk, &[0xB0; 32], now + 1))
+            .sign(&crate::identity::neighborhood_accept_digest(&nf_pk, &nid("Maple Clan"), &hf_pk, &crate::neighborhood::tables::test_family_id(&hf_pk), &[0xB0; 32], now + 1))
             .to_bytes()
             .to_vec();
         source
-            .neighborhood_member_admit(&hf_pk, &nf_pk, now, &admit_sig)
+            .neighborhood_member_admit(&hf_pk, &crate::neighborhood::tables::test_family_id(&hf_pk), &nf_pk, now, &admit_sig)
             .unwrap();
-        source.neighborhood_member_accept(&crate::neighborhood::tables::NeighborhoodAcceptance::new(&hf_pk, &nf_pk, &[0xB0; 32], now + 1, &accept_sig)).unwrap();
+        source.neighborhood_member_accept(&crate::neighborhood::tables::NeighborhoodAcceptance::new(&hf_pk, &crate::neighborhood::tables::test_family_id(&hf_pk), &nf_pk, &[0xB0; 32], now + 1, &accept_sig)).unwrap();
         assert_eq!(source.neighborhood_member_try_complete(&hf_pk).unwrap(), crate::neighborhood::tables::JoinProgress::Completed);
         let withdraw_sig = hf
             .sign(&crate::identity::neighborhood_withdraw_digest(&nf_pk, &nid("Maple Clan"), &hf_pk, now + 10))
@@ -3819,7 +3825,7 @@ mod tests {
         let now = now_unix();
         // Clan-config signed by the neighborhood founder.
         let found_sig = nf
-            .sign(&crate::identity::clan_founding_digest(&nf_pk, &nid("Maple Clan"), "Maple Clan", now))
+            .sign(&crate::identity::clan_founding_digest(&nf_pk, &nid("Maple Clan"), now))
             .to_bytes()
             .to_vec();
         let clan = crate::neighborhood::tables::ClanConfig {
@@ -3830,10 +3836,10 @@ mod tests {
             signature: found_sig.clone(),
         };
         source.clan_config_set(&clan).unwrap();
-        let admit_sig = nf.sign(&crate::identity::neighborhood_admit_digest(&nf_pk, &nid("Maple Clan"), &hf_pk, now)).to_bytes().to_vec();
-        let accept_sig = hf.sign(&crate::identity::neighborhood_accept_digest(&nf_pk, &nid("Maple Clan"), &hf_pk, &[0xB0; 32], now + 1)).to_bytes().to_vec();
-        source.neighborhood_member_admit(&hf_pk, &nf_pk, now, &admit_sig).unwrap();
-        source.neighborhood_member_accept(&crate::neighborhood::tables::NeighborhoodAcceptance::new(&hf_pk, &nf_pk, &[0xB0; 32], now + 1, &accept_sig)).unwrap();
+        let admit_sig = nf.sign(&crate::identity::neighborhood_admit_digest(&nf_pk, &nid("Maple Clan"), &hf_pk, &crate::neighborhood::tables::test_family_id(&hf_pk), now)).to_bytes().to_vec();
+        let accept_sig = hf.sign(&crate::identity::neighborhood_accept_digest(&nf_pk, &nid("Maple Clan"), &hf_pk, &crate::neighborhood::tables::test_family_id(&hf_pk), &[0xB0; 32], now + 1)).to_bytes().to_vec();
+        source.neighborhood_member_admit(&hf_pk, &crate::neighborhood::tables::test_family_id(&hf_pk), &nf_pk, now, &admit_sig).unwrap();
+        source.neighborhood_member_accept(&crate::neighborhood::tables::NeighborhoodAcceptance::new(&hf_pk, &crate::neighborhood::tables::test_family_id(&hf_pk), &nf_pk, &[0xB0; 32], now + 1, &accept_sig)).unwrap();
         assert_eq!(source.neighborhood_member_try_complete(&hf_pk).unwrap(), crate::neighborhood::tables::JoinProgress::Completed);
         let snapshot = roster_snapshot_response_json(&source, &node_pk, &node, now).unwrap();
         assert_eq!(snapshot["clan_config"]["neighborhood_name"], "Maple Clan");
@@ -3932,10 +3938,10 @@ mod tests {
         // Source: admitted, accepted, then removed at base+10.
         let source = test_store();
         source.seed_neighborhood(&nf_pk, "Maple Clan");
-        let admit_sig = nf.sign(&crate::identity::neighborhood_admit_digest(&nf_pk, &nid("Maple Clan"), &hf_pk, base)).to_bytes().to_vec();
-        let accept_sig = hf.sign(&crate::identity::neighborhood_accept_digest(&nf_pk, &nid("Maple Clan"), &hf_pk, &[0xB0; 32], base + 1)).to_bytes().to_vec();
-        source.neighborhood_member_admit(&hf_pk, &nf_pk, base, &admit_sig).unwrap();
-        source.neighborhood_member_accept(&crate::neighborhood::tables::NeighborhoodAcceptance::new(&hf_pk, &nf_pk, &[0xB0; 32], base + 1, &accept_sig)).unwrap();
+        let admit_sig = nf.sign(&crate::identity::neighborhood_admit_digest(&nf_pk, &nid("Maple Clan"), &hf_pk, &crate::neighborhood::tables::test_family_id(&hf_pk), base)).to_bytes().to_vec();
+        let accept_sig = hf.sign(&crate::identity::neighborhood_accept_digest(&nf_pk, &nid("Maple Clan"), &hf_pk, &crate::neighborhood::tables::test_family_id(&hf_pk), &[0xB0; 32], base + 1)).to_bytes().to_vec();
+        source.neighborhood_member_admit(&hf_pk, &crate::neighborhood::tables::test_family_id(&hf_pk), &nf_pk, base, &admit_sig).unwrap();
+        source.neighborhood_member_accept(&crate::neighborhood::tables::NeighborhoodAcceptance::new(&hf_pk, &crate::neighborhood::tables::test_family_id(&hf_pk), &nf_pk, &[0xB0; 32], base + 1, &accept_sig)).unwrap();
         assert_eq!(source.neighborhood_member_try_complete(&hf_pk).unwrap(), crate::neighborhood::tables::JoinProgress::Completed);
         let remove_sig = nf
             .sign(&crate::identity::neighborhood_remove_digest(&nf_pk, &nid("Maple Clan"), &hf_pk, base + 10))
@@ -3955,8 +3961,8 @@ mod tests {
         let peer = test_store();
         peer.seed_neighborhood(&nf_pk, "Maple Clan");
         wire_paired_peer(&peer, "box-a", &node_pk);
-        let admit_sig2 = nf.sign(&crate::identity::neighborhood_admit_digest(&nf_pk, &nid("Maple Clan"), &hf_pk, base + 20)).to_bytes().to_vec();
-        peer.neighborhood_member_admit(&hf_pk, &nf_pk, base + 20, &admit_sig2).unwrap();
+        let admit_sig2 = nf.sign(&crate::identity::neighborhood_admit_digest(&nf_pk, &nid("Maple Clan"), &hf_pk, &crate::neighborhood::tables::test_family_id(&hf_pk), base + 20)).to_bytes().to_vec();
+        peer.neighborhood_member_admit(&hf_pk, &crate::neighborhood::tables::test_family_id(&hf_pk), &nf_pk, base + 20, &admit_sig2).unwrap();
         // The stale snapshot tombstone (base+10 < base+20) must
         // not kill the re-admitted household, and the apply
         // itself succeeds (precedence refusal, not a failure).

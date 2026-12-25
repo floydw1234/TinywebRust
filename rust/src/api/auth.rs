@@ -313,11 +313,10 @@ pub fn validate_request_auth_at(
     // 6. Membership must hold before a replay slot is recorded
     // (unregistered keys cannot grow the cache). Replay state
     // remains process-local — a restart clears it while timestamps
-    // may still be inside the window. Founding bootstrap:
-    // `NeighborhoodFound` and `NeighborhoodAccept` are exempt
-    // from this step only — the hood dataset is empty on a fresh
-    // box, and both handlers carry their own signed authorization,
-    // so no caller could ever be a member first. Signature/digest/
+    // may still be inside the window. Joining bootstrap:
+    // `NeighborhoodAccept` is exempt from this step only — a family
+    // that accepts is not a member yet, and the handler carries its
+    // own signed authorization. Signature/digest/
     // replay checks above stay intact for them; every other route
     // stays member-gated. A withdrawn household founder keeps step 6 for the two
     // neighborhood-record reads only (`withdrawn_readable_route`:
@@ -329,7 +328,7 @@ pub fn validate_request_auth_at(
     // (`Store::membership`).
     let bootstrap_route = matches!(
         route(&request.path),
-        Route::NeighborhoodFound | Route::NeighborhoodAccept
+        Route::NeighborhoodAccept
     );
     // Storage failure is its own outcome (CS-4 taxonomy): never
     // collapsed to `UserNotRegistered`.

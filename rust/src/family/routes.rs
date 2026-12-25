@@ -1,4 +1,4 @@
-//! `/family/roles`, `/family/remove` and `/family/neighborhoods`.
+//! `/family/roles`, `/family/remove`, `/family/id` and `/family/neighborhoods`.
 
 use serde_json::json;
 
@@ -397,6 +397,85 @@ pub(crate) fn handle_family_neighborhoods(
         neighborhoods.push(json!({ "dataset": dataset, "name": held.name, "status": status }));
     }
     Response::json(200, json!({ "neighborhoods": neighborhoods }).to_string())
+}
+
+/// `GET /family/id` — this family's id record, or `{"family_id": null}`
+/// until its founder has given it one. For everyone in the family: a
+/// founder's phone gives it one when it sees none (`POST`).
+pub(crate) fn handle_family_id_get(state: &ApiState, request: &Request) -> Response {
+    if let Err(r) = authenticate_enrolled(state, request, "family id") {
+        return r;
+    }
+    match crate::store::lock_store(&state.store).family_id() {
+        Ok(Some(record)) => Response::json(200, record.to_json().to_string()),
+        Ok(None) => Response::json(200, json!({ "family_id": null }).to_string()),
+        Err(e) => {
+            eprintln!("api family-id: {e}");
+            Response::json_error(500, "Store error")
+        }
+    }
+}
+
+/// `POST /family/id` — the family's founder gives the family its id,
+/// once. Body: `family_id` (32 random bytes, hex), `created_at`,
+/// `signature` (the founder's member key over
+/// `identity::family_id_digest`). The same record again answers 200; a
+/// different one, once there is an id, is 409.
+pub(crate) fn handle_family_id_set(state: &ApiState, request: &Request) -> Response {
+    let requester = match authenticate_enrolled(state, request, "family id") {
+        Ok(k) => k,
+        Err(r) => return r,
+    };
+    let Some(body) = json_body(request) else {
+        return Response::json_error(400, "Invalid JSON body");
+    };
+    let store = crate::store::lock_store(&state.store);
+    let founder = match store.member_role_founders_pubkey() {
+        Ok(founder) => founder,
+        Err(e) => {
+            eprintln!("api family-id: {e}");
+            return Response::json_error(500, "Store error");
+        }
+    };
+    if founder != Some(requester) {
+        family_roles_reject("family id", "only the family's founder gives it its id");
+        return Response::json_error(403, "Only the family's founder gives it its id");
+    }
+    let mut record = body.clone();
+    record["household_founder_pubkey"] = json!(hex_encode(&requester));
+    let Some(record) = crate::family::tables::FamilyId::from_json(&record) else {
+        family_roles_reject("family id", "missing fields or a signature that does not verify");
+        return Response::json_error(400, "Missing or invalid family_id, created_at or signature");
+    };
+    match store.family_id_set(&record) {
+        Ok(true) => Response::json(200, record.to_json().to_string()),
+        Ok(false) => Response::json_error(409, "This family already has an id"),
+        Err(e) => {
+            eprintln!("api family-id: {e}");
+            Response::json_error(500, "Store error")
+        }
+    }
+}
+
+/// The id of the family whose store this is, given by `founder`, for
+/// joining a neighborhood. A family whose founder has not given it one
+/// yet cannot join: the founder's phone gives it one when it next connects.
+pub(crate) fn joining_family_id(
+    store: &crate::store::Store,
+    founder: &[u8; PUBKEY_SIZE],
+) -> Result<[u8; crate::identity::FAMILY_ID_SIZE], Response> {
+    let record = store.family_id().map_err(|e| {
+        eprintln!("api family-id: {e}");
+        Response::json_error(500, "Store error")
+    })?;
+    match record {
+        Some(record) if record.household_founder_pubkey == *founder => Ok(record.id),
+        Some(_) => Err(Response::json_error(409, "The family's id was given by someone else")),
+        None => Err(Response::json_error(
+            409,
+            "Your family has no id yet. Open the app on the founder's phone and try again.",
+        )),
+    }
 }
 
 /// Never answered as an empty list: a phone would forget them all.

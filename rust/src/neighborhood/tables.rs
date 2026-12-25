@@ -7,7 +7,7 @@ use crate::store::{
     hex_text_to_pubkey, invalid, now_epoch, PUBKEY_SIZE, Result, Store,
 };
 use crate::family::tables::HouseholdMemberRole;
-use crate::identity::NEIGHBORHOOD_ID_SIZE;
+use crate::identity::{FAMILY_ID_SIZE, NEIGHBORHOOD_ID_SIZE};
 
 /// One member household of a neighborhood dataset (P2): a
 /// reference to the family by its founder's member pubkey (what it is
@@ -21,6 +21,9 @@ use crate::identity::NEIGHBORHOOD_ID_SIZE;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct NeighborhoodMember {
     pub household_founder_pubkey: [u8; PUBKEY_SIZE],
+    /// The family's own id ([`crate::family::tables::FamilyId`]), which
+    /// both approvals name.
+    pub family_id: [u8; FAMILY_ID_SIZE],
     pub neighborhood_founder_pubkey: [u8; PUBKEY_SIZE],
     /// `pending`, `active`, `removed` (by the neighborhood
     /// founder), or `withdrawn` (by the household founder).
@@ -45,6 +48,8 @@ pub struct NeighborhoodMember {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct NeighborhoodAcceptance {
     pub household_founder_pubkey: [u8; PUBKEY_SIZE],
+    /// The family's own id; the signature covers it.
+    pub family_id: [u8; FAMILY_ID_SIZE],
     pub neighborhood_founder_pubkey: [u8; PUBKEY_SIZE],
     pub accepted_at: u64,
     pub accept_signature: Vec<u8>,
@@ -59,6 +64,7 @@ impl NeighborhoodAcceptance {
     /// An acceptance that brings nothing else with it.
     pub fn new(
         household_founder: &[u8; PUBKEY_SIZE],
+        family_id: &[u8; FAMILY_ID_SIZE],
         neighborhood_founder: &[u8; PUBKEY_SIZE],
         box_node_pubkey: &[u8; PUBKEY_SIZE],
         accepted_at: u64,
@@ -66,6 +72,7 @@ impl NeighborhoodAcceptance {
     ) -> Self {
         NeighborhoodAcceptance {
             household_founder_pubkey: *household_founder,
+            family_id: *family_id,
             neighborhood_founder_pubkey: *neighborhood_founder,
             accepted_at,
             accept_signature: accept_signature.to_vec(),
@@ -111,7 +118,7 @@ pub struct NeighborhoodHouseholdRemovalReport {
 
 /// Signed clan-config of a founded neighborhood (founding flow):
 /// written once by the neighborhood founder at
-/// `POST /neighborhood/found`, carried by roster sync. Persisted
+/// `POST /neighborhoods/create`, carried by roster sync. Persisted
 /// as JSON under `household_config` key `clan_config`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ClanConfig {
@@ -133,6 +140,13 @@ pub struct NeighborhoodIdentity {
     pub founder_pubkey: [u8; PUBKEY_SIZE],
     pub id: [u8; NEIGHBORHOOD_ID_SIZE],
     pub name: String,
+}
+
+/// The id a test's family has: any will do that differs.
+#[cfg(test)]
+pub(crate) fn test_family_id(household_founder: &[u8; PUBKEY_SIZE]) -> [u8; FAMILY_ID_SIZE] {
+    use sha2::Digest as _;
+    sha2::Sha256::digest([b"family".as_slice(), household_founder].concat()).into()
 }
 
 /// The id a test's neighborhood has: any will do that differs.
@@ -242,7 +256,6 @@ impl ClanConfig {
         crate::identity::verify_clan_founding(
             &self.neighborhood_founder_pubkey,
             &self.neighborhood_id,
-            &self.neighborhood_name,
             self.founded_at,
             &self.signature,
         )
@@ -258,15 +271,29 @@ impl Store {
     pub fn neighborhood_member_admit(
         &self,
         household_founder: &[u8; PUBKEY_SIZE],
+        family_id: &[u8; FAMILY_ID_SIZE],
         neighborhood_founder: &[u8; PUBKEY_SIZE],
         admitted_at: u64,
         admit_signature: &[u8],
     ) -> Result<()> {
         self.conn.execute(
-            "INSERT INTO neighborhood_members (household_founder_pubkey, neighborhood_founder_pubkey, status, admitted_at, admit_signature) VALUES (?, ?, 'pending', ?, ?) ON CONFLICT(household_founder_pubkey) DO UPDATE SET neighborhood_founder_pubkey=excluded.neighborhood_founder_pubkey, status='pending', admitted_at=excluded.admitted_at, admit_signature=excluded.admit_signature, accepted_at=NULL, accept_signature=X'', box_node_pubkey=NULL, removed_at=NULL, removed_signature=X'' WHERE neighborhood_members.status != 'active'",
-            params![&household_founder[..], &neighborhood_founder[..], admitted_at as i64, admit_signature],
+            "INSERT INTO neighborhood_members (household_founder_pubkey, family_id, neighborhood_founder_pubkey, status, admitted_at, admit_signature) VALUES (?, ?, ?, 'pending', ?, ?) ON CONFLICT(household_founder_pubkey) DO UPDATE SET family_id=excluded.family_id, neighborhood_founder_pubkey=excluded.neighborhood_founder_pubkey, status='pending', admitted_at=excluded.admitted_at, admit_signature=excluded.admit_signature, accepted_at=NULL, accept_signature=X'', box_node_pubkey=NULL, removed_at=NULL, removed_signature=X'' WHERE neighborhood_members.status != 'active'",
+            params![&household_founder[..], &family_id[..], &neighborhood_founder[..], admitted_at as i64, admit_signature],
         )?;
         Ok(())
+    }
+
+    /// The family other than `household_founder`'s that already holds
+    /// `family_id` here, live or ended. One id is one family.
+    pub fn neighborhood_family_id_taken(
+        &self,
+        family_id: &[u8; FAMILY_ID_SIZE],
+        household_founder: &[u8; PUBKEY_SIZE],
+    ) -> Result<bool> {
+        Ok(self
+            .neighborhood_members_list()?
+            .iter()
+            .any(|m| m.family_id == *family_id && m.household_founder_pubkey != *household_founder))
     }
 
     /// Record a household founder's acceptance, before or after the
@@ -275,8 +302,8 @@ impl Store {
     pub fn neighborhood_member_accept(&self, acceptance: &NeighborhoodAcceptance) -> Result<()> {
         let a = acceptance;
         self.conn.execute(
-            "INSERT INTO neighborhood_acceptances (household_founder_pubkey, neighborhood_founder_pubkey, accepted_at, accept_signature, details, box_node_pubkey) VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT(household_founder_pubkey) DO UPDATE SET neighborhood_founder_pubkey=excluded.neighborhood_founder_pubkey, accepted_at=excluded.accepted_at, accept_signature=excluded.accept_signature, details=excluded.details, box_node_pubkey=excluded.box_node_pubkey WHERE excluded.accepted_at >= neighborhood_acceptances.accepted_at",
-            params![&a.household_founder_pubkey[..], &a.neighborhood_founder_pubkey[..], a.accepted_at as i64, &a.accept_signature[..], a.details, &a.box_node_pubkey[..]],
+            "INSERT INTO neighborhood_acceptances (household_founder_pubkey, family_id, neighborhood_founder_pubkey, accepted_at, accept_signature, details, box_node_pubkey) VALUES (?, ?, ?, ?, ?, ?, ?) ON CONFLICT(household_founder_pubkey) DO UPDATE SET family_id=excluded.family_id, neighborhood_founder_pubkey=excluded.neighborhood_founder_pubkey, accepted_at=excluded.accepted_at, accept_signature=excluded.accept_signature, details=excluded.details, box_node_pubkey=excluded.box_node_pubkey WHERE excluded.accepted_at >= neighborhood_acceptances.accepted_at",
+            params![&a.household_founder_pubkey[..], &a.family_id[..], &a.neighborhood_founder_pubkey[..], a.accepted_at as i64, &a.accept_signature[..], a.details, &a.box_node_pubkey[..]],
         )?;
         Ok(())
     }
@@ -296,7 +323,7 @@ impl Store {
     /// was cut short.
     pub fn neighborhood_acceptances_list(&self) -> Result<Vec<NeighborhoodAcceptance>> {
         let mut stmt = self.conn.prepare(
-            "SELECT household_founder_pubkey, neighborhood_founder_pubkey, accepted_at, accept_signature, details, box_node_pubkey FROM neighborhood_acceptances ORDER BY accepted_at",
+            "SELECT household_founder_pubkey, neighborhood_founder_pubkey, accepted_at, accept_signature, details, box_node_pubkey, family_id FROM neighborhood_acceptances ORDER BY accepted_at",
         )?;
         let rows = stmt.query_map([], |row| {
             let household: Vec<u8> = row.get(0)?;
@@ -304,6 +331,7 @@ impl Store {
             let node: Option<Vec<u8>> = row.get(5)?;
             Ok(NeighborhoodAcceptance {
                 household_founder_pubkey: blob_to_array(&household),
+                family_id: blob_to_array(&row.get::<_, Vec<u8>>(6)?),
                 neighborhood_founder_pubkey: blob_to_array(&neighborhood),
                 accepted_at: row.get::<_, i64>(2)? as u64,
                 accept_signature: row.get(3)?,
@@ -350,6 +378,7 @@ impl Store {
             if let Some(a) = acceptance.filter(|a| {
                 accepted
                     && a.neighborhood_founder_pubkey == row.neighborhood_founder_pubkey
+                    && a.family_id == row.family_id
                     && row.accepted_at.is_none_or(|before| a.accepted_at > before)
             }) {
                 self.conn.execute(
@@ -370,8 +399,12 @@ impl Store {
         let Some(held) = self.neighborhood_identity()?.filter(|_| accepted) else {
             return Ok(JoinProgress::Waiting(MissingApproval::Acceptance));
         };
+        // Both approvals name the same family.
+        if row.family_id != acceptance.family_id {
+            return Ok(JoinProgress::Waiting(MissingApproval::Acceptance));
+        }
         if row.neighborhood_founder_pubkey != *neighborhood
-            || crate::identity::verify_neighborhood_admit(neighborhood, &held.id, household_founder, row.admitted_at, &row.admit_signature).is_err()
+            || crate::identity::verify_neighborhood_admit(neighborhood, &held.id, household_founder, &row.family_id, row.admitted_at, &row.admit_signature).is_err()
         {
             return Ok(JoinProgress::Waiting(MissingApproval::Admission));
         }
@@ -401,6 +434,7 @@ impl Store {
     ) {
         self.neighborhood_member_merge(&NeighborhoodMember {
             household_founder_pubkey: *household_founder,
+            family_id: test_family_id(household_founder),
             neighborhood_founder_pubkey: *neighborhood_founder,
             status: "active".to_string(),
             admitted_at: at,
@@ -457,8 +491,8 @@ impl Store {
             }
         }
         self.conn.execute(
-            "INSERT OR REPLACE INTO neighborhood_members (household_founder_pubkey, neighborhood_founder_pubkey, status, admitted_at, admit_signature, accepted_at, accept_signature, removed_at, removed_signature, box_node_pubkey) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-            params![&m.household_founder_pubkey[..], &m.neighborhood_founder_pubkey[..], m.status, m.admitted_at as i64, &m.admit_signature[..], m.accepted_at.map(|v| v as i64), &m.accept_signature[..], m.removed_at.map(|v| v as i64), &m.removed_signature[..], m.box_node_pubkey.map(|k| k.to_vec())],
+            "INSERT OR REPLACE INTO neighborhood_members (household_founder_pubkey, neighborhood_founder_pubkey, status, admitted_at, admit_signature, accepted_at, accept_signature, removed_at, removed_signature, box_node_pubkey, family_id) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            params![&m.household_founder_pubkey[..], &m.neighborhood_founder_pubkey[..], m.status, m.admitted_at as i64, &m.admit_signature[..], m.accepted_at.map(|v| v as i64), &m.accept_signature[..], m.removed_at.map(|v| v as i64), &m.removed_signature[..], m.box_node_pubkey.map(|k| k.to_vec()), &m.family_id[..]],
         )?;
         Ok(())
     }
@@ -504,8 +538,8 @@ impl Store {
         let mut report = NeighborhoodHouseholdRemovalReport::default();
         let write_tombstone = |store: &Self| -> Result<()> {
             store.conn.execute(
-                "INSERT OR REPLACE INTO neighborhood_members (household_founder_pubkey, neighborhood_founder_pubkey, status, admitted_at, admit_signature, accepted_at, accept_signature, removed_at, removed_signature, box_node_pubkey) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-                params![&member.household_founder_pubkey[..], &member.neighborhood_founder_pubkey[..], member.status, member.admitted_at as i64, &member.admit_signature[..], member.accepted_at.map(|v| v as i64), &member.accept_signature[..], member.removed_at.map(|v| v as i64), &member.removed_signature[..], member.box_node_pubkey.map(|k| k.to_vec())],
+                "INSERT OR REPLACE INTO neighborhood_members (household_founder_pubkey, neighborhood_founder_pubkey, status, admitted_at, admit_signature, accepted_at, accept_signature, removed_at, removed_signature, box_node_pubkey, family_id) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                params![&member.household_founder_pubkey[..], &member.neighborhood_founder_pubkey[..], member.status, member.admitted_at as i64, &member.admit_signature[..], member.accepted_at.map(|v| v as i64), &member.accept_signature[..], member.removed_at.map(|v| v as i64), &member.removed_signature[..], member.box_node_pubkey.map(|k| k.to_vec()), &member.family_id[..]],
             )?;
             Ok(())
         };
@@ -617,7 +651,7 @@ impl Store {
         household_founder: &[u8; PUBKEY_SIZE],
     ) -> Result<Option<NeighborhoodMember>> {
         let mut stmt = self.conn.prepare(
-            "SELECT household_founder_pubkey, neighborhood_founder_pubkey, status, admitted_at, admit_signature, accepted_at, accept_signature, removed_at, removed_signature, box_node_pubkey FROM neighborhood_members WHERE household_founder_pubkey = ?",
+            "SELECT household_founder_pubkey, neighborhood_founder_pubkey, status, admitted_at, admit_signature, accepted_at, accept_signature, removed_at, removed_signature, box_node_pubkey, family_id FROM neighborhood_members WHERE household_founder_pubkey = ?",
         )?;
         let mut rows = stmt.query(params![&household_founder[..]])?;
         match rows.next()? {
@@ -628,7 +662,7 @@ impl Store {
 
     pub fn neighborhood_members_list(&self) -> Result<Vec<NeighborhoodMember>> {
         let mut stmt = self.conn.prepare(
-            "SELECT household_founder_pubkey, neighborhood_founder_pubkey, status, admitted_at, admit_signature, accepted_at, accept_signature, removed_at, removed_signature, box_node_pubkey FROM neighborhood_members ORDER BY household_founder_pubkey ASC",
+            "SELECT household_founder_pubkey, neighborhood_founder_pubkey, status, admitted_at, admit_signature, accepted_at, accept_signature, removed_at, removed_signature, box_node_pubkey, family_id FROM neighborhood_members ORDER BY household_founder_pubkey ASC",
         )?;
         let rows = stmt.query_map([], neighborhood_member_from_row)?;
         let mut out = Vec::new();
@@ -1014,6 +1048,7 @@ fn neighborhood_member_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Nei
     let node: Option<Vec<u8>> = row.get(9)?;
     Ok(NeighborhoodMember {
         household_founder_pubkey: blob_to_array(&household_blob),
+        family_id: blob_to_array(&row.get::<_, Vec<u8>>(10)?),
         neighborhood_founder_pubkey: blob_to_array(&neighborhood_blob),
         status: row.get(2)?,
         admitted_at: row.get::<_, i64>(3)? as u64,

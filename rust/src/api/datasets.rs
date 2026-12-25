@@ -32,42 +32,6 @@ pub(crate) fn dataset_founder_pubkey(state: &ApiState) -> Option<String> {
         .map(|pk| hex_encode(&pk))
 }
 
-/// May `requester` found this neighborhood? Reads who leads it, or on
-/// an empty store who leads a family on this box. A hood state with no
-/// home stores falls back to the handler's signed founding proofs.
-pub(crate) fn may_found_neighborhood(
-    state: &ApiState,
-    requester: &[u8; PUBKEY_SIZE],
-) -> crate::store::Result<crate::policy::Verdict> {
-    let founder = crate::store::lock_store(&state.store).membership().founder()?;
-    let leads_family = state.hood_homes.local_household_founders().is_empty()
-        || hood_home_founder_authorized(state, requester)?;
-    Ok(crate::policy::neighborhood::found(requester, founder.as_ref(), leads_family))
-}
-
-/// Whether `requester` is a founder in any box-local home store this
-/// hood state carries (`member_role_is_founder` in the home store that
-/// hosts the household; founders resolve live — see
-/// `HoodHomeStores`). Strict: no fallback for an absent carry.
-/// Callers with their own signed proofs (founding) decide what an
-/// absent carry means; pair-approval bootstrap has no such proof and
-/// requires this check outright.
-pub(crate) fn hood_home_founder_authorized(
-    state: &ApiState,
-    requester: &[u8; PUBKEY_SIZE],
-) -> crate::store::Result<bool> {
-    for founder in state.hood_homes.local_household_founders() {
-        let Some((home_store, _)) = state.hood_homes.get(&founder) else {
-            continue;
-        };
-        let home = crate::store::lock_store(&home_store);
-        if home.member_role_is_founder(requester)? {
-            return Ok(true);
-        }
-    }
-    Ok(false)
-}
-
 /// Routes requests across every dataset this box serves: the
 /// primary dataset at the root paths (exactly as a single-dataset
 /// box behaves), plus each additional dataset under `/d/<name>/`.
@@ -610,15 +574,6 @@ impl DatasetRouter {
         self.neighborhoods()
             .into_iter()
             .find(|(_, state)| dataset_identity(state).as_ref() == Some(wanted))
-    }
-
-    /// The dataset here of the neighborhood `wanted` would found again.
-    fn founded_as(&self, wanted: &NeighborhoodIdentity) -> Option<(String, ApiState)> {
-        self.neighborhoods().into_iter().find(|(_, state)| {
-            dataset_identity(state).is_some_and(|held| {
-                held == *wanted || (held.founder_pubkey == wanted.founder_pubkey && held.name == wanted.name)
-            })
-        })
     }
 
     fn neighborhoods(&self) -> Vec<(String, ApiState)> {
@@ -1290,10 +1245,19 @@ impl DatasetRouter {
         if !config.signature_valid() {
             return Response::json_error(401, "Invalid founding signature");
         }
+        // The founding family joins by its own id, which its box holds.
+        let family_id = match crate::family::routes::joining_family_id(
+            &crate::store::lock_store(&self.primary.store),
+            requester,
+        ) {
+            Ok(id) => id,
+            Err(r) => return r,
+        };
         if crate::identity::verify_neighborhood_admit(
             requester,
             &neighborhood_id,
             requester,
+            &family_id,
             founded_at,
             &admit_signature)
         .is_err()
@@ -1307,6 +1271,7 @@ impl DatasetRouter {
             requester,
             &neighborhood_id,
             requester,
+            &family_id,
             &own,
             founded_at,
             &accept_signature)
@@ -1315,9 +1280,9 @@ impl DatasetRouter {
             return Response::json_error(401, "Invalid accept signature");
         }
         // Founding one again, as after a reply that got lost, answers
-        // with it. The phone may have picked another id by then, so the
-        // founder's own name for it will do as well.
-        if let Some((name, state)) = self.founded_as(&config.identity()) {
+        // with it. Only the same id is the same neighborhood: one founded
+        // under a name already used here is another one.
+        if let Some((name, state)) = self.held_neighborhood(&config.identity()) {
             state.ask_families();
             let store = crate::store::lock_store(&state.store);
             let config = store.clan_config_get();
@@ -1418,6 +1383,7 @@ impl DatasetRouter {
                 store
                     .neighborhood_member_admit(
                         requester,
+                        &family_id,
                         requester,
                         founded_at,
                         &admit_signature,
@@ -1426,6 +1392,7 @@ impl DatasetRouter {
                 let progress = store
                     .neighborhood_member_accept(&crate::neighborhood::tables::NeighborhoodAcceptance::new(
                         requester,
+                        &family_id,
                         requester,
                         &own,
                         founded_at,

@@ -9,7 +9,7 @@ use crate::api::auth::{authenticate, enforce, has_auth_headers};
 use crate::sync::{hex_decode, hex_decode_32};
 use crate::sync::routes::authenticate_member_box;
 use crate::api::datasets::{
-    may_found_neighborhood, DatasetRouter,
+    DatasetRouter,
 };
 use crate::boxpairing::routes::introduced_box;
 use crate::neighborhood::boxes::{keep_own_box, signed_answer, BoxRecord};
@@ -62,6 +62,7 @@ pub(crate) fn neighborhood_member_json(
             "can_withdraw": allowed(neighborhood::act_as_family(viewer, &m.household_founder_pubkey)),
         },
         "household_founder_pubkey": hex_encode(&m.household_founder_pubkey),
+        "family_id": hex_encode(&m.family_id),
         "household_name": store.family_name(&m.household_founder_pubkey).unwrap_or_default(),
         "neighborhood_founder_pubkey": hex_encode(&m.neighborhood_founder_pubkey),
         "status": m.status,
@@ -211,7 +212,7 @@ pub(crate) fn handle_neighborhood_family(
 
 /// `POST /neighborhood/admit` — the neighborhood founder admits
 /// a household. Body: `neighborhood_founder_pubkey`,
-/// `household_founder_pubkey`, `admitted_at`,
+/// `household_founder_pubkey`, `family_id`, `admitted_at`,
 /// `admit_signature` (all pubkeys/signatures hex). The signature
 /// is the neighborhood founder member key over
 /// `identity::neighborhood_admit_digest`; the signer must be
@@ -230,6 +231,10 @@ pub(crate) fn handle_neighborhood_admit(state: &ApiState, request: &Request) -> 
     let Some(household_founder) = json_hex_32(&body, "household_founder_pubkey") else {
         neighborhood_reject("admit missing household_founder_pubkey");
         return Response::json_error(400, "Missing or invalid household_founder_pubkey");
+    };
+    let Some(family_id) = json_hex_32(&body, "family_id") else {
+        neighborhood_reject("admit missing family_id");
+        return Response::json_error(400, "Missing or invalid family_id");
     };
     let Some(admitted_at) = body.get("admitted_at").and_then(|v| v.as_u64()) else {
         neighborhood_reject("admit missing admitted_at");
@@ -266,11 +271,22 @@ pub(crate) fn handle_neighborhood_admit(state: &ApiState, request: &Request) -> 
             return Response::json_error(500, "Internal error");
         }
     };
-    if let Err(e) = crate::identity::verify_neighborhood_admit(&neighborhood_founder, &held.id, &household_founder, admitted_at, &admit_signature) {
+    if let Err(e) = crate::identity::verify_neighborhood_admit(&neighborhood_founder, &held.id, &household_founder, &family_id, admitted_at, &admit_signature) {
         neighborhood_reject(&format!("admit signature rejected: {e}"));
         return Response::json_error(401, "Invalid admit signature");
     }
-    match store.neighborhood_member_admit(&household_founder, &neighborhood_founder, admitted_at, &admit_signature) {
+    match store.neighborhood_family_id_taken(&family_id, &household_founder) {
+        Ok(false) => {}
+        Ok(true) => {
+            neighborhood_reject("admit: another family here has this id");
+            return Response::json_error(409, "Another family here has this family_id");
+        }
+        Err(e) => {
+            neighborhood_reject(&format!("admit store error: {e}"));
+            return Response::json_error(500, "Internal error");
+        }
+    }
+    match store.neighborhood_member_admit(&household_founder, &family_id, &neighborhood_founder, admitted_at, &admit_signature) {
         Ok(()) => {}
         Err(e) => {
             neighborhood_reject(&format!("admit store error: {e}"));
@@ -370,7 +386,7 @@ fn mark_invites_joined(
         for invite in home.founding_invites_answered(founder, id, household_founder, answered, joined_at)? {
             if home.founding_invite_set_status(&invite, "accepted", Some(joined_at))? {
                 // A link did not say who was invited.
-                home.founding_invite_record_household_name(&invite, None, Some(household_founder))?;
+                home.founding_invite_record_household(&invite, None, Some(household_founder), None)?;
             }
         }
     }
@@ -415,10 +431,11 @@ fn ask_founder_to_admit(
     };
     {
         let store = crate::store::lock_store(&home);
-        let named = store.founding_invite_record_household_name(
+        let named = store.founding_invite_record_household(
             &invite.invite_id,
             introduced_as,
             Some(&acceptance.household_founder_pubkey),
+            Some(&acceptance.family_id),
         );
         let marked = store.founding_invite_set_status(&invite.invite_id, "awaiting_founder", None);
         if let Err(e) = named.and(marked) {
@@ -435,7 +452,7 @@ fn ask_founder_to_admit(
 /// `POST /neighborhood/accept` — the household founder accepts
 /// an admission, or an invite whose admission has not come yet.
 /// Body: `neighborhood_founder_pubkey`,
-/// `household_founder_pubkey`, `accepted_at`,
+/// `household_founder_pubkey`, `family_id`, `accepted_at`,
 /// `accept_signature` (hex), and optionally `invite_id`, `box` and
 /// `household_name`. The name is an introduction, for a founder who
 /// must decide about a family that is not in yet: it goes on their
@@ -457,6 +474,10 @@ pub(crate) fn handle_neighborhood_accept(state: &ApiState, request: &Request) ->
     let Some(household_founder) = json_hex_32(&body, "household_founder_pubkey") else {
         neighborhood_reject("accept missing household_founder_pubkey");
         return Response::json_error(400, "Missing or invalid household_founder_pubkey");
+    };
+    let Some(family_id) = json_hex_32(&body, "family_id") else {
+        neighborhood_reject("accept missing family_id");
+        return Response::json_error(400, "Missing or invalid family_id");
     };
     let Some(accepted_at) = body.get("accepted_at").and_then(|v| v.as_u64()) else {
         neighborhood_reject("accept missing accepted_at");
@@ -505,6 +526,7 @@ pub(crate) fn handle_neighborhood_accept(state: &ApiState, request: &Request) ->
     let store = crate::store::lock_store(&state.store);
     let acceptance = NeighborhoodAcceptance {
         household_founder_pubkey: household_founder,
+        family_id,
         neighborhood_founder_pubkey: neighborhood_founder,
         accepted_at,
         accept_signature,
@@ -633,171 +655,6 @@ pub(crate) fn handle_neighborhood_accept(state: &ApiState, request: &Request) ->
         response.body = body.to_string().into_bytes();
     }
     response
-}
-
-/// `POST /neighborhood/found` — an authenticated household
-/// founder founds the neighborhood on this (neighborhood)
-/// dataset: writes the signed clan-config and the founding
-/// household's own active member row. Body:
-/// `neighborhood_name`, `neighborhood_id` (32 random bytes, hex),
-/// `founded_at`, `signature` (over
-/// `identity::clan_founding_digest`), `admit_signature`,
-/// `accept_signature` (the P2 self-admission pair at
-/// `founded_at`). Founding bootstrap: TWREQUEST signature only
-/// (no `user_exists`/enrollment gate — the hood store starts
-/// empty); the requester must be the hood dataset's founder, or
-/// the primary dataset's founder on a fresh hood store.
-pub(crate) fn handle_neighborhood_found(state: &ApiState, request: &Request) -> Response {
-    if !state.is_neighborhood {
-        return Response::json_error(404, "Not Found in the neighborhood");
-    }
-    // Bootstrap auth: TWREQUEST signature/digest/replay only (the
-    // `user_exists` step is exempt for this route — the hood store
-    // is empty on a fresh box). No enrolled-device gate here: the
-    // caller's devices live in the primary dataset, and the handler
-    // proofs below are the authorization.
-    let requester = match authenticate(state, request) {
-        Ok(k) => k,
-        Err(r) => return r,
-    };
-    let Some(body) = json_body(request) else {
-        founding_reject("found body is not valid JSON");
-        return Response::json_error(400, "Invalid JSON body");
-    };
-    let Some(neighborhood_name) = body
-        .get("neighborhood_name")
-        .and_then(|v| v.as_str())
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty() && s.len() <= 80)
-    else {
-        founding_reject("found missing neighborhood_name");
-        return Response::json_error(400, "Missing or invalid neighborhood_name");
-    };
-    let Some(neighborhood_id) = json_hex_32(&body, "neighborhood_id") else {
-        founding_reject("found missing neighborhood_id");
-        return Response::json_error(400, "Missing or invalid neighborhood_id");
-    };
-    let founded_at = body
-        .get("founded_at")
-        .and_then(|v| v.as_u64())
-        .unwrap_or_else(now_epoch);
-    let Some(signature) = body
-        .get("signature")
-        .and_then(|v| v.as_str())
-        .and_then(hex_decode)
-        .filter(|b| b.len() == 64)
-    else {
-        founding_reject("found missing signature");
-        return Response::json_error(400, "Missing or invalid signature");
-    };
-    let Some(admit_signature) = body
-        .get("admit_signature")
-        .and_then(|v| v.as_str())
-        .and_then(hex_decode)
-        .filter(|b| b.len() == 64)
-    else {
-        founding_reject("found missing admit_signature");
-        return Response::json_error(400, "Missing or invalid admit_signature");
-    };
-    let Some(accept_signature) = body
-        .get("accept_signature")
-        .and_then(|v| v.as_str())
-        .and_then(hex_decode)
-        .filter(|b| b.len() == 64)
-    else {
-        founding_reject("found missing accept_signature");
-        return Response::json_error(400, "Missing or invalid accept_signature");
-    };
-    let verdict = match may_found_neighborhood(state, &requester) {
-        Ok(v) => v,
-        Err(e) => {
-            founding_reject(&format!("found founder authorization store error: {e}"));
-            return Response::json_error(500, "Store error");
-        }
-    };
-    if let Err(r) = enforce("neighborhood found", &requester, verdict) {
-        return r;
-    }
-    // The typed founding record; verified through the one
-    // Store-owned signature mapping.
-    let config = crate::neighborhood::tables::ClanConfig {
-        neighborhood_name: neighborhood_name.clone(),
-        neighborhood_founder_pubkey: requester,
-        neighborhood_id,
-        founded_at,
-        signature,
-    };
-    if !config.signature_valid() {
-        founding_reject("founding signature rejected");
-        return Response::json_error(401, "Invalid founding signature");
-    }
-    if crate::identity::verify_neighborhood_admit(&requester, &neighborhood_id, &requester, founded_at, &admit_signature).is_err() {
-        founding_reject("found admit signature rejected");
-        return Response::json_error(401, "Invalid admit signature");
-    }
-    let Some((own, _)) = state.node_key() else {
-        founding_reject("found: this box has no node key");
-        return Response::json_error(500, "Node key unavailable");
-    };
-    if crate::identity::verify_neighborhood_accept(&requester, &neighborhood_id, &requester, &own, founded_at, &accept_signature).is_err() {
-        founding_reject("found accept signature rejected");
-        return Response::json_error(401, "Invalid accept signature");
-    }
-    let mut store = crate::store::lock_store(&state.store);
-    match store.neighborhood_join_get() {
-        Ok(None) => {}
-        Ok(Some(_)) => {
-            founding_reject("found in a dataset that holds a joined neighborhood");
-            return Response::json_error(409, "Neighborhood is already founded");
-        }
-        Err(_) => return Response::json_error(500, "Store error"),
-    }
-    if let Some(existing) = store.clan_config_get() {
-        if existing.neighborhood_founder_pubkey == requester
-            && existing.neighborhood_name == neighborhood_name
-        {
-            if state.hood_homes.record_founded(&requester, &store).is_err() {
-                return Response::json_error(500, "Store error");
-            }
-            return match store.neighborhood_member_get(&requester) {
-                Ok(Some(row)) => Response::json(
-                    200,
-                    json!({ "clan_config": existing.to_json_value(), "member": neighborhood_member_json(&store, &row, &requester, Some(&requester)) }).to_string(),
-                ),
-                _ => Response::json_error(500, "Internal error"),
-            };
-        }
-        founding_reject("found on an already-founded neighborhood");
-        return Response::json_error(409, "Neighborhood is already founded");
-    }
-    if store.clan_config_set(&config).is_err() {
-        return Response::json_error(500, "Store error");
-    }
-    if store
-        .neighborhood_member_admit(&requester, &requester, founded_at, &admit_signature)
-        .is_err()
-        || store
-            .neighborhood_member_accept(&NeighborhoodAcceptance::new(&requester, &requester, &own, founded_at, &accept_signature))
-            .is_err()
-        || !matches!(store.neighborhood_member_try_complete(&requester), Ok(JoinProgress::Completed))
-        || store.neighborhood_acceptance_delete(&requester, founded_at).is_err()
-        || keep_own_box(state, &store, None).is_err()
-    {
-        return Response::json_error(500, "Store error");
-    }
-    if state.hood_homes.record_founded(&requester, &store).is_err() {
-        return Response::json_error(500, "Store error");
-    }
-    drop(store);
-    state.ask_families();
-    store = crate::store::lock_store(&state.store);
-    match store.neighborhood_member_get(&requester) {
-        Ok(Some(row)) => Response::json(
-            200,
-            json!({ "clan_config": config.to_json_value(), "member": neighborhood_member_json(&store, &row, &requester, Some(&requester)) }).to_string(),
-        ),
-        _ => Response::json_error(500, "Internal error"),
-    }
 }
 
 /// `GET /neighborhood/clan` — clan-config + member households

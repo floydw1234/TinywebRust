@@ -137,6 +137,77 @@ impl Store {
     }
 }
 
+/// A family's own id: 32 random bytes its founder's phone picks once
+/// and signs ([`crate::identity::family_id_digest`]). Every neighborhood
+/// approval for the family names it; what the family is called does not
+/// matter there. Kept by the family's box under `household_config` key
+/// `family_id`, written once.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FamilyId {
+    pub id: [u8; crate::identity::FAMILY_ID_SIZE],
+    pub household_founder_pubkey: [u8; PUBKEY_SIZE],
+    pub created_at: u64,
+    pub signature: Vec<u8>,
+}
+
+impl FamilyId {
+    pub fn signature_valid(&self) -> bool {
+        crate::identity::verify_family_id(&self.household_founder_pubkey, &self.id, self.created_at, &self.signature)
+            .is_ok()
+    }
+
+    pub fn to_json(&self) -> serde_json::Value {
+        serde_json::json!({
+            "family_id": crate::hex_encode(&self.id),
+            "household_founder_pubkey": hex_encode_pubkey(&self.household_founder_pubkey),
+            "created_at": self.created_at,
+            "signature": crate::hex_encode(&self.signature),
+        })
+    }
+
+    /// Read what [`Self::to_json`] wrote, if its founder signed it.
+    pub fn from_json(v: &serde_json::Value) -> Option<Self> {
+        let record = FamilyId {
+            id: hex_text_to_pubkey(v.get("family_id")?.as_str()?)?,
+            household_founder_pubkey: hex_text_to_pubkey(v.get("household_founder_pubkey")?.as_str()?)?,
+            created_at: v.get("created_at")?.as_u64()?,
+            signature: crate::sync::hex_decode(v.get("signature")?.as_str()?)?,
+        };
+        record.signature_valid().then_some(record)
+    }
+}
+
+impl Store {
+    /// This family's id, once its founder has given it one.
+    pub fn family_id(&self) -> Result<Option<FamilyId>> {
+        let raw: Option<String> = self
+            .conn
+            .query_row("SELECT value FROM household_config WHERE key = 'family_id'", [], |row| row.get(0))
+            .optional()?;
+        let Some(raw) = raw else {
+            return Ok(None);
+        };
+        let parsed = serde_json::from_str(&raw).ok().as_ref().and_then(FamilyId::from_json);
+        match parsed {
+            Some(record) => Ok(Some(record)),
+            None => Err(invalid("the stored family id does not verify")),
+        }
+    }
+
+    /// Give this family its id. Only ever once: an id already here stays,
+    /// and this answers whether `record` is the one here now.
+    pub fn family_id_set(&self, record: &FamilyId) -> Result<bool> {
+        if !record.signature_valid() {
+            return Err(invalid("family id signature does not verify"));
+        }
+        self.conn.execute(
+            "INSERT INTO household_config (key, value, updated_by, updated_at) VALUES ('family_id', ?, ?, ?) ON CONFLICT(key) DO NOTHING",
+            params![record.to_json().to_string(), &record.household_founder_pubkey[..], record.created_at as i64],
+        )?;
+        Ok(self.family_id()?.as_ref() == Some(record))
+    }
+}
+
 /// Someone who lives in a family, as its box tells its neighborhoods.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FamilyPerson {

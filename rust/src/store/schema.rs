@@ -21,6 +21,7 @@ static STEPS: &[Step] = &[
     neighborhood_boxes,
     notice_neighborhood_column,
     invite_neighborhood_id,
+    family_ids,
 ];
 
 /// Step 2: the push module's notification tables (Wave 6):
@@ -86,6 +87,22 @@ fn invite_neighborhood_id(conn: &Connection) -> Result<()> {
     drop_column(conn, "frontdoor_invites", "neighborhood_household_id")?;
     conn.execute("DELETE FROM frontdoor_invites WHERE length(neighborhood_id) != 32", [])?;
     Ok(())
+}
+
+/// Step 9: every approval names the family by its own id, and a box
+/// says where it is without a gossip port. Rows signed the old way can
+/// never be proven again, so they go; invites remember the id of the
+/// family they reached.
+fn family_ids(conn: &Connection) -> Result<()> {
+    add_column(conn, "neighborhood_members", "family_id", "BLOB NOT NULL DEFAULT X''")?;
+    add_column(conn, "neighborhood_acceptances", "family_id", "BLOB NOT NULL DEFAULT X''")?;
+    conn.execute_batch(
+        "DELETE FROM neighborhood_members WHERE length(family_id) != 32;
+         DELETE FROM neighborhood_acceptances WHERE length(family_id) != 32;
+         DELETE FROM neighborhood_boxes;",
+    )?;
+    drop_column(conn, "neighborhood_boxes", "gossip_port")?;
+    add_column(conn, "frontdoor_invites", "invited_family_id", "BLOB")
 }
 
 /// Take the steps this database has not taken. Each is all or nothing.

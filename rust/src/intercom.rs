@@ -509,6 +509,7 @@ mod tests {
         // record is refused.
         let tomb = crate::neighborhood::tables::NeighborhoodMember {
             household_founder_pubkey: alice_pk,
+            family_id: crate::neighborhood::tables::test_family_id(&alice_pk),
             neighborhood_founder_pubkey: [0x1Fu8; PUBKEY_SIZE],
             status: "removed".to_string(),
             admitted_at: 100,

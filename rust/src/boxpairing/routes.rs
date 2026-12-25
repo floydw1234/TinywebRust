@@ -76,7 +76,6 @@ pub(crate) fn family_box_from_json(v: &serde_json::Value) -> Option<FamilyBox> {
             .filter(|a| !a.is_empty() && !a.contains(['/', '@', ' ']))?
             .to_string(),
         api_port: port("api_port").filter(|p| *p != 0)?,
-        gossip_port: port("gossip_port")?,
         tls_cert_sha256,
     })
 }

@@ -2307,12 +2307,9 @@ mod tests {
         assert!(hood_store.neighborhood_members_list().unwrap().is_empty());
 
         let router = built_router(&cfg);
-        // Founding is auth-gated (401), NOT a router 404.
-        let resp = router.handle(&bare_api_request(
-            "POST",
-            "/d/hood/neighborhood/found",
-        ));
-        assert_eq!(resp.status, 401, "found: {}", String::from_utf8_lossy(&resp.body));
+        // Its routes are auth-gated (401), NOT a router 404.
+        let resp = router.handle(&bare_api_request("GET", "/d/hood/neighborhood/clan"));
+        assert_eq!(resp.status, 401, "clan: {}", String::from_utf8_lossy(&resp.body));
         // The listing names hood as a neighborhood dataset.
         let listing = datasets_listing(&router);
         let hood = listing
@@ -2339,11 +2336,8 @@ mod tests {
         );
 
         let router = built_router(&cfg);
-        let resp = router.handle(&bare_api_request(
-            "POST",
-            "/d/hood/neighborhood/found",
-        ));
-        assert_eq!(resp.status, 401, "hood found: {}", String::from_utf8_lossy(&resp.body));
+        let resp = router.handle(&bare_api_request("GET", "/d/hood/neighborhood/clan"));
+        assert_eq!(resp.status, 401, "hood clan: {}", String::from_utf8_lossy(&resp.body));
         // foo dispatches to its own dataset: a protected route is
         // auth-gated there (401), not a router 404.
         let resp = router.handle(&bare_api_request("GET", "/d/foo/users"));
