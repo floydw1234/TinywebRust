@@ -2,8 +2,9 @@
 """Live lab proof for Neighborhood P2 + P3 (BRIEF-p2p3-live-lab-proof).
 
 Drives the two lab boxes over HTTPS from the host:
-  Box A = twlab  10.99.1.2:8001  (~/tinyweb-node-lab)
-  Box B = twlab2 10.99.2.2:8002  (~/tinyweb-node-lab2)
+  Box A = twlab  10.99.1.2:8001  (~/tinyweb-node-lab)   P2P3_A_BASE / P2P3_A_STATE
+  Box B = twlab2 10.99.2.2:8002  (~/tinyweb-node-lab2)  P2P3_B_BASE / P2P3_B_STATE
+Box A needs housea in TINYWEB_DATASETS.
 Identities are deterministic (seed = sha256(label)) so re-runs are stable.
 Phases: setup | records | light | afterkill | p3 | verify  (see main)
 Each phase prints PASS/FAIL lines and exits non-zero on any FAIL.
@@ -14,13 +15,21 @@ import sqlite3
 from nacl.signing import SigningKey
 
 HOME = os.path.expanduser("~")
-A_BASE = "https://10.99.1.2:8001"
-B_BASE = "https://10.99.2.2:8002"
-A_NODE_KEY = f"{HOME}/tinyweb-node-lab/state/keys/node_private.key"
-B_NODE_KEY = f"{HOME}/tinyweb-node-lab2/state/keys/node_private.key"
-A_HOOD_DB = f"{HOME}/tinyweb-node-lab/state/datasets/hood/storage/tinyweb.db"
-A_LOG = f"{HOME}/tinyweb-node-lab/node.log"
-B_LOG = f"{HOME}/tinyweb-node-lab2/node.log"
+A_BASE = os.environ.get("P2P3_A_BASE", "https://10.99.1.2:8001")
+B_BASE = os.environ.get("P2P3_B_BASE", "https://10.99.2.2:8002")
+A_STATE = os.environ.get("P2P3_A_STATE", f"{HOME}/tinyweb-node-lab")
+B_STATE = os.environ.get("P2P3_B_STATE", f"{HOME}/tinyweb-node-lab2")
+A_NODE_KEY = f"{A_STATE}/state/keys/node_private.key"
+B_NODE_KEY = f"{B_STATE}/state/keys/node_private.key"
+A_LOG = f"{A_STATE}/node.log"
+B_LOG = f"{B_STATE}/node.log"
+# Each box's own name for the neighborhood, written by the setup phase.
+MEMO = os.environ.get("P2P3_MEMO", f"{A_STATE}/labproof-p2p3-hood.json")
+
+def hood(base):
+    """/d/<name> of the neighborhood on this box (the setup phase learned it)."""
+    memo = json.load(open(MEMO))
+    return memo["a" if base == A_BASE else "b"]
 CTX = ssl._create_unverified_context()
 RESULTS = []
 
@@ -143,10 +152,6 @@ def setup_founder(base, prefix, ident, name):
             "recovery_pubkey": bytes(RECOVERY.verify_key).hex()}
     return jhttp("POST", base, f"{prefix}/setup/founder", body)
 
-def neighborhood_sig(domain, signer, nf_pk, hf_pk, ts):
-    digest = hashlib.sha256(domain + nf_pk + hf_pk + struct.pack("<Q", ts)).digest()
-    return signer.member.sign(digest).signature.hex()
-
 def enroll(base, prefix, target, name, approver, role="user", kind="resident", version=3):
     cert_bytes = target.cert(now())
     s, begin = jhttp("POST", base, f"{prefix}/enroll/begin",
@@ -232,39 +237,43 @@ def wait_event(base, prefix, actor, title, timeout=180):
     return False, last
 
 def phase_setup():
+    # Signed as the phones sign today (labproof_hood): NF's family lives
+    # on B and creates the neighborhood there; household A's family lives
+    # at /d/housea on A. NF invites A's box at that path, box to box,
+    # admits the family the reply names, and A's founder accepts from
+    # its Front Door, which pairs the boxes.
+    import labproof_hood as hp
     print(f"NF={NF.member_pk.hex()}\nHF={HF.member_pk.hex()}", flush=True)
-    s, v = setup_founder(B_BASE, "/d/hood", NF, "Neighborhood Founder")
-    report("P2 setup: hood founded on B", s in (200, 409), f"POST B /d/hood/setup/founder -> {s} {v}")
-    s, v = setup_founder(A_BASE, "/d/hood", NF, "Neighborhood Founder")
-    report("P2 setup: hood replica seeded on A (same NF)", s in (200, 409), f"POST A /d/hood/setup/founder -> {s} {v}")
+    s, v = setup_founder(B_BASE, "", NF, "Neighborhood Founder")
+    report("P2 setup: NF's family founded on B", s in (200, 409), f"POST B /setup/founder -> {s} {v}")
     s, v = setup_founder(A_BASE, "/d/housea", HF, "Household A Founder")
     report("P3/P2 setup: household A founded on A", s in (200, 409), f"POST A /d/housea/setup/founder -> {s} {v}")
-    # Manual box pairing (/sync/pair/approve) is gone: boxes pair when a
-    # family accepts an invite (see labproof_founding.py). This phase
-    # still seeds the retired two-replica model and no longer syncs.
-    # Join: admit + accept on B.
-    name, ts = "Household A", now()
-    admit_sig = neighborhood_sig(b"TWNBHADMIT\0", NF, NF.member_pk, HF.member_pk, ts)
-    s, admit = jhttp("POST", B_BASE, "/d/hood/neighborhood/admit",
-                     {"neighborhood_founder_pubkey": NF.member_pk.hex(),
-                      "household_founder_pubkey": HF.member_pk.hex(), "household_name": name,
-                      "admitted_at": ts, "admit_signature": admit_sig})
+    s, v = req(HF, "POST", A_BASE, "/d/housea/household/config", {"household_name": "Household A"})
+    report("P2 setup: household A named", s == 200, f"{s} {v}")
+    # The founder's phone gives its family its id the next time it connects.
+    report("P2 setup: household A has its family id", len(hp.family_id(A_BASE, "/d/housea", HF)) == 32)
+    s, v, nid = hp.create_neighborhood(B_BASE, NF, "P2 Hood")
+    report("P2 setup: neighborhood created on B", s == 200 and (v.get("member") or {}).get("status") == "active", f"{s} {v}")
+    hood_b = "/d/" + str(v.get("neighborhood_dataset"))
+    s, v, body = hp.invite(B_BASE, NF, "P2 Hood", nid, hood_b[3:], A_BASE + "/d/housea",
+                           [(NF.member_pk, "Neighborhood Founder")])
+    report("P2-1 invite delivered to A's box at /d/housea", s == 200 and v.get("delivered") is True
+           and v.get("invited_household_founder_pubkey") == HF.member_pk.hex(), f"{s} {v}")
+    s, admit = hp.admit_from_reply(B_BASE, hood_b, NF, nid, v)
     report("P2-1 admit on B", s == 200 and admit.get("status") == "pending", f"{s} {admit}")
-    ts2 = now()
-    accept_sig = neighborhood_sig(b"TWNBHACCEPT\0", HF, NF.member_pk, HF.member_pk, ts2)
-    s, accept = jhttp("POST", B_BASE, "/d/hood/neighborhood/accept",
-                      {"neighborhood_founder_pubkey": NF.member_pk.hex(),
-                       "household_founder_pubkey": HF.member_pk.hex(), "household_name": name,
-                       "accepted_at": ts2, "accept_signature": accept_sig})
-    ok = s == 200 and accept.get("status") == "active" and bool(accept.get("admit_signature")) and bool(accept.get("accept_signature"))
-    report("P2-1 household A (on A) joins hood founded on B, both approvals on B", ok, f"{s} {accept}")
+    s, rows = hp.incoming(A_BASE, "/d/housea", HF, body["invite_id"])
+    s, accept = hp.accept(A_BASE, "/d/housea", HF, rows[0]) if rows else (s, {"error": "no invite in A's inbox"})
+    member = accept.get("member") or {}
+    ok = s == 200 and accept.get("status") == "accepted" and bool(member.get("admit_signature")) and bool(member.get("accept_signature"))
+    report("P2-1 household A (on A) joins the neighborhood founded on B, both approvals", ok, f"{s} {accept}")
+    json.dump({"a": "/d/" + str(accept.get("neighborhood_dataset")), "b": hood_b}, open(MEMO, "w"))
 
 def phase_records():
     # Wait for roster replication to A, then bidirectional event replication.
     deadline = time.time() + 240
     member_ok, last = False, None
     while time.time() < deadline:
-        s, v = req(NF, "GET", A_BASE, "/d/hood/neighborhood/members")
+        s, v = req(NF, "GET", A_BASE, f"{hood(A_BASE)}/neighborhood/members")
         last = (s, v)
         ms = v.get("members", []) if isinstance(v, dict) else []
         if any(m.get("household_founder_pubkey") == HF.member_pk.hex() and m.get("status") == "active"
@@ -272,30 +281,34 @@ def phase_records():
             member_ok = True; break
         time.sleep(5)
     report("P2-1 roster replicated to A (both signatures)", member_ok, f"last={last}")
-    s, v = create_event(B_BASE, "/d/hood", NF, "hood-event-from-b", "from-b")
+    s, v = create_event(B_BASE, hood(B_BASE), NF, "hood-event-from-b", "from-b")
     report("P2-2 create hood event on B", s in (200, 202), f"{s} {v}")
-    ok, last = wait_event(A_BASE, "/d/hood", NF, "hood-event-from-b")
+    ok, last = wait_event(A_BASE, hood(A_BASE), NF, "hood-event-from-b")
     report("P2-2 hood event B->A replicates", ok, f"wait A: {last}")
-    s, v = create_event(A_BASE, "/d/hood", NF, "hood-event-from-a", "from-a")
+    s, v = create_event(A_BASE, hood(A_BASE), NF, "hood-event-from-a", "from-a")
     report("P2-2 create hood event on A", s in (200, 202), f"{s} {v}")
-    ok, last = wait_event(B_BASE, "/d/hood", NF, "hood-event-from-a")
+    ok, last = wait_event(B_BASE, hood(B_BASE), NF, "hood-event-from-a")
     report("P2-2 hood event A->B replicates", ok, f"wait B: {last}")
     # Home-household record stays home.
     s, v = create_event(A_BASE, "/d/housea", HF, "housea-home-only", "home-only")
     report("P2-3 create home event on A housea", s in (200, 202), f"{s} {v}")
     time.sleep(70)  # at least one sync round
-    _, ta, _ = list_event_titles(A_BASE, "/d/hood", NF)
-    _, tb, _ = list_event_titles(B_BASE, "/d/hood", NF)
+    _, ta, _ = list_event_titles(A_BASE, hood(A_BASE), NF)
+    _, tb, _ = list_event_titles(B_BASE, hood(B_BASE), NF)
     s_b_housea, vb = jhttp("GET", B_BASE, "/d/housea/setup/status")
     report("P2-3 home event never on other box / hood", "housea-home-only" not in ta and "housea-home-only" not in tb and s_b_housea == 404,
            f"Ahood={ta} Bhood={tb} B /d/housea -> {s_b_housea} {vb}")
     # Cross-dataset isolation.
-    s1, v1 = req(HF, "GET", A_BASE, "/d/hood/users")
+    # A member family's people are let into the neighborhood on either
+    # box; the neighborhood's founder is not let into household A's home.
+    s1, v1 = req(HF, "GET", A_BASE, f"{hood(A_BASE)}/users")
     s2, v2 = req(NF, "GET", A_BASE, "/d/housea/users")
     s3, v3 = req(NF, "GET", A_BASE, "/users")
-    s4, v4 = req(HF, "GET", B_BASE, "/d/hood/users")
-    report("P2-6 cross-dataset signed reads refused", all(x == 401 for x in (s1, s2, s3, s4)),
-           f"HF->Ahood {s1} {v1}; NF->Ahousea {s2} {v2}; NF->Aprimary {s3} {v3}; HF->Bhood {s4} {v4}")
+    s4, v4 = req(HF, "GET", B_BASE, f"{hood(B_BASE)}/users")
+    report("P2-6 a member family's founder is let into the neighborhood on both boxes", (s1, s4) == (200, 200),
+           f"HF->Ahood {s1} {v1}; HF->Bhood {s4} {v4}")
+    report("P2-6 the neighborhood's founder is refused in A's home datasets", (s2, s3) == (401, 401),
+           f"NF->Ahousea {s2} {v2}; NF->Aprimary {s3} {v3}")
 
 def box_share_envelope(actor, reader_pk):
     ts = now()
@@ -317,16 +330,17 @@ def box_share_envelope(actor, reader_pk):
 
 def phase_light():
     s, ds = jhttp("GET", A_BASE, "/datasets")
-    hood = next((d for d in ds if d.get("id") == "hood"), {}) if isinstance(ds, list) else {}
-    report("P2-4 A hood posture LIGHT after restart", hood.get("posture") == "light", f"GET A /datasets -> {s} {ds}")
+    name = hood(A_BASE)[3:]
+    hood_row = next((d for d in ds if d.get("id") == name), {}) if isinstance(ds, list) else {}
+    report("P2-4 A hood posture LIGHT after restart", hood_row.get("posture") == "light", f"GET A /datasets -> {s} {ds}")
     _, ha = jhttp("GET", A_BASE, "/health")
     reader = bytes.fromhex(ha["reader_pubkey"])
     env = box_share_envelope(NF, reader)
-    s, v = req(NF, "POST", A_BASE, "/d/hood/content/submit", raw=env)
+    s, v = req(NF, "POST", A_BASE, f"{hood(A_BASE)}/content/submit", raw=env)
     report("P2-4 LIGHT member box refuses neighborhood box share (403)", s == 403 and "light" in str(v).lower(), f"POST A /d/hood/content/submit box-share -> {s} {v}")
     counts = {}
     try:
-        con = sqlite3.connect(f"file:{A_HOOD_DB}?mode=ro", uri=True)
+        con = sqlite3.connect(f"file:{A_STATE}/state/datasets/{name}/storage/tinyweb.db?mode=ro", uri=True)
         for t in ("sessions", "monitoring_flags"):
             try: counts[t] = con.execute(f"select count(*) from {t}").fetchone()[0]
             except Exception as e: counts[t] = f"err:{e}"
@@ -339,12 +353,12 @@ def phase_light():
            f"hood DB sessions/monitoring_flags={counts} light_log_seen={light_log}")
 
 def phase_afterkill():
-    s, v = req(NF, "GET", A_BASE, "/d/hood/neighborhood/members")
+    s, v = req(NF, "GET", A_BASE, f"{hood(A_BASE)}/neighborhood/members")
     ms = v.get("members", []) if isinstance(v, dict) else []
     report("P2-5 (B killed) hood members readable on A", s == 200 and len(ms) >= 1, f"{s} {v}")
-    s, v = create_event(A_BASE, "/d/hood", NF, "hood-event-after-b-kill", "after-kill")
+    s, v = create_event(A_BASE, hood(A_BASE), NF, "hood-event-after-b-kill", "after-kill")
     report("P2-5 (B killed) new hood event created on A", s in (200, 202), f"{s} {v}")
-    s, titles, v = list_event_titles(A_BASE, "/d/hood", NF)
+    s, titles, v = list_event_titles(A_BASE, hood(A_BASE), NF)
     report("P2-5 (B killed) hood usable on A (event listed)", "hood-event-after-b-kill" in titles, f"{s} {titles}")
 
 def phase_p3():

@@ -1,13 +1,18 @@
 #!/usr/bin/env python3
 """Live lab proof for the remote-introduction UX revision 2.
 
-Drives the lab two-family fixture over HTTPS (bench-equivalent signing):
-  Box A = twlab 10.99.1.2:8001, datasets /d/rem2a (family A),
-  /d/rem2b (family B) and /d/rem2hood (neighborhood) for this proof.
+Drives one box over HTTPS (bench-equivalent signing):
+  Box A = REMOTE_A_BASE (default the lab's twlab 10.99.1.2:8001), with
+  datasets rem2a (family A) and rem2b (family B) in TINYWEB_DATASETS;
+  REMOTE_A_LOG is its node.log (default ~/tinyweb-node-lab/node.log),
+  REMOTE_A_STATE its state root (default ~/tinyweb-node-lab).
 The invite is a link plus 3 words: the payload in the link is
 AES-GCM-sealed with the word key, the box stores only the verifier
 hash, redemption enrolls automatically (no approval step), wrong
 words are counted and burn the invite after 5 failures.
+This is the invite of a person into a family, which stays as it is.
+A neighborhood takes no such invite: families are invited to one box
+to box (labproof_founding.py), and the last checks here say so.
 Identities are deterministic. Each check prints PASS/FAIL.
 Lab only; never the dev household or prod.
 """
@@ -17,7 +22,7 @@ import labproof_p2p3 as h
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 from nacl.signing import SigningKey
 
-A = h.A_BASE
+A = os.environ.get("REMOTE_A_BASE", h.A_BASE)
 RESULTS = []
 def report(name, ok, detail=""):
     RESULTS.append((name, ok))
@@ -25,9 +30,6 @@ def report(name, ok, detail=""):
 
 FA = h.Ident("remote-family-a-founder")
 FB = h.Ident("remote-family-b-founder")
-NF = h.Ident("remote-hood-founder")
-HF = h.Ident("remote-household-founder")
-THIRD = h.Ident("remote-third-party")
 J1 = h.Ident("remote-joiner-1")
 J2 = h.Ident("remote-joiner-2")
 J3 = h.Ident("remote-joiner-3")
@@ -143,15 +145,13 @@ def roles(ident, prefix):
     return h.req(ident, "GET", A, f"{prefix}/family/roles")
 
 def main():
-    log_path = os.path.expanduser("~/tinyweb-node-lab/node.log")
+    log_path = os.environ.get("REMOTE_A_LOG", os.path.expanduser("~/tinyweb-node-lab/node.log"))
     log_start = os.path.getsize(log_path) if os.path.exists(log_path) else 0
 
     s, v = h.setup_founder(A, "/d/rem2a", FA, "Remote Founder A")
     report("setup family A founded at /d/rem2a", s in (200, 409), f"-> {s}")
     s, v = h.setup_founder(A, "/d/rem2b", FB, "Remote Founder B")
     report("setup family B founded at /d/rem2b", s in (200, 409), f"-> {s}")
-    s, v = h.setup_founder(A, "/d/rem2hood", NF, "Remote Hood Founder")
-    report("setup neighborhood founded at /d/rem2hood", s in (200, 409), f"-> {s}")
 
     # Switch: default OFF, issue refused while OFF.
     s, v = get_switch(FA, "/d/rem2a")
@@ -180,8 +180,9 @@ def main():
     report("5th wrong attempt burns the invite", s == 401 and "burned" in str(v), f"-> {s} {v}")
     s, v = redeem(JW, "/d/rem2a", "Wrong Words", burn_id, burn_wk)
     report("burned invite refuses even the correct words", s == 400 and "burned" in str(v), f"-> {s} {v}")
-    db = os.path.expanduser("~/tinyweb-node-lab/state/datasets/rem2a/storage/tinyweb.db")
-    con = sqlite3.connect(db)
+    db = os.path.join(os.environ.get("REMOTE_A_STATE", os.path.expanduser("~/tinyweb-node-lab")),
+                      "state/datasets/rem2a/storage/tinyweb.db")
+    con = sqlite3.connect(f"file:{db}?mode=ro", uri=True)
     row = con.execute("SELECT verifier_hash, sealed_payload, status FROM remote_invites WHERE invite_id = ?",
                       (burn_id,)).fetchone()
     con.close()
@@ -260,35 +261,14 @@ def main():
     report("presence handshake clears remote-added mark", row.get("remote_added") is False and row.get("remote_cleared_at"),
            f"roles row={row}")
 
-    # Neighborhood remote pairing: organizer must be an approver.
-    def hood_sig(domain, signer, ts):
-        digest = hashlib.sha256(domain + NF.member_pk + HF.member_pk + struct.pack("<Q", ts)).digest()
-        return signer.member.sign(digest).signature.hex()
-    def admit(organizer, remote=True):
-        ts = h.now()
-        body = {"neighborhood_founder_pubkey": NF.member_pk.hex(), "household_founder_pubkey": HF.member_pk.hex(),
-                "household_name": "Remote House", "admitted_at": ts,
-                "admit_signature": hood_sig(b"TWNBHADMIT\0", NF, ts), "remote": remote}
-        if organizer:
-            body["organizer_pubkey"] = organizer.member_pk.hex()
-        return h.jhttp("POST", A, "/d/rem2hood/neighborhood/admit", body)
-    def accept(remote=True):
-        ts = h.now()
-        body = {"neighborhood_founder_pubkey": NF.member_pk.hex(), "household_founder_pubkey": HF.member_pk.hex(),
-                "household_name": "Remote House", "accepted_at": ts,
-                "accept_signature": hood_sig(b"TWNBHACCEPT\0", HF, ts), "remote": remote}
-        return h.jhttp("POST", A, "/d/rem2hood/neighborhood/accept", body)
-    s, v = admit(THIRD)
-    report("remote neighborhood admit refused when organizer is not an approver", s == 403, f"admit -> {s} {v}")
-    s, v = admit(NF)
-    report("remote neighborhood admit accepted when organizer is an approver", s == 200 and v.get("status") == "pending", f"admit -> {s} {v}")
-    s, v = h.req(NF, "PUT", A, "/d/rem2hood/neighborhood/organizer", {"organizer_pubkey": THIRD.member_pk.hex()})
-    report("founder designates a third-party organizer", s == 200, f"PUT organizer -> {s} {v}")
-    s, v = accept(True)
-    report("remote neighborhood accept refused when organizer is not an approver", s == 403, f"accept -> {s} {v}")
-    s, v = h.req(NF, "PUT", A, "/d/rem2hood/neighborhood/organizer", {"organizer_pubkey": HF.member_pk.hex()})
-    s, v = accept(True)
-    report("remote neighborhood accept accepted when organizer is an approver", s == 200 and v.get("status") == "active", f"accept -> {s} {v}")
+    # A neighborhood takes no person's invite, and lets in no family by
+    # an approval that does not name it by its id.
+    s, v, _, _, _ = issue(FA, "/d/hood", "hood")
+    report("a neighborhood takes no remote invite", s == 404, f"POST /d/hood/enroll/remote-invite -> {s} {v}")
+    s, v = h.jhttp("POST", A, "/d/hood/neighborhood/admit",
+                   {"neighborhood_founder_pubkey": FA.member_pk.hex(), "household_founder_pubkey": FB.member_pk.hex(),
+                    "household_name": "Remote House", "admitted_at": h.now(), "admit_signature": "00" * 64})
+    report("an admission naming no family id is refused", s == 400, f"admit -> {s} {v}")
 
     # Node log visibility for the refusals above.
     with open(log_path, errors="replace") as f:
@@ -300,7 +280,6 @@ def main():
         ("remote invite expired", "expired-invite refusal in node log"),
         ("remote invite cancelled", "cancelled-invite refusal in node log"),
         ("invite burned after 5 failed attempts", "burned-invite refusal in node log"),
-        ("organizer is not one of the two approving founders", "organizer refusal in node log"),
     ]:
         report(label, needle in tail, f"searched node.log tail for {needle!r}")
 

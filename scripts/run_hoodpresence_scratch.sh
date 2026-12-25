@@ -1,12 +1,12 @@
 #!/bin/bash
 # Start two isolated scratch tinyweb boxes (separate netns, own STUN
-# UDP port) and run scripts/labproof_hoodpresence.py (replicated-
-# founder hood presence-challenge mint check, BRIEF-hood-presence-
-# replicated addendum). Pattern: scripts/run_founding_scratch.sh.
+# UDP port) and run scripts/labproof_hoodpresence.py (no enrollment
+# in a neighborhood on either box; it replaced the replicated-founder
+# presence-mint check). Pattern: scripts/run_founding_scratch.sh.
 # Does not touch standing scratch pairs (twfounda/b, twpurga/b,
 # twhoodpuba/b) or prod. Fresh fixtures: API 18131/18132 (founding
 # 18021/18022, purge 18031/18032 untouched); gossip 19021/19022
-# inherited from labproof_founding.pair_hood(), isolated per netns.
+# isolated per netns. Accepting the invite pairs the boxes.
 set -euo pipefail
 export PATH="$HOME/.cargo/bin:$PATH"
 
