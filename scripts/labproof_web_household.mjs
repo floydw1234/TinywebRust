@@ -10,6 +10,8 @@ const { chromium } = require('playwright')
 
 const PAGE = process.env.PAGE
 const MOVIE = process.env.MOVIE
+const MOVIE_NOW = process.env.MOVIE_NOW
+const MOVIE_LATER = process.env.MOVIE_LATER
 const KID = process.env.KID_NAME || 'Kid'
 const PHOTO = process.env.PHOTO
 
@@ -86,6 +88,17 @@ async function signOut() {
   await page.getByAltText('Sign-in code for your phone').waitFor({ timeout: 15000 })
   await page.waitForTimeout(500)
 }
+async function deleteMovie(title) {
+  await page.getByRole('button', { name: `Delete ${title}` }).first().click()
+  const ask = page.getByRole('dialog', { name: `Delete “${title}”?` })
+  await ask.getByRole('button', { name: 'Delete', exact: true }).click()
+  await page.locator('.tile', { hasText: title }).first().waitFor({ state: 'detached', timeout: 15000 })
+  // Still gone once the page asks the box again.
+  await page.reload()
+  await page.getByRole('button', { name: 'Play Web movie' }).first().waitFor({ timeout: 20000 })
+  if (await page.locator('.tile', { hasText: title }).count()) throw new Error(`${title} is back after reloading`)
+}
+
 const room = (name) => page.getByRole('navigation', { name: 'Rooms' }).getByRole('link', { name })
 
 try {
@@ -207,6 +220,24 @@ try {
     await page.keyboard.press('Escape')
     await player.waitFor({ state: 'detached', timeout: 5000 })
   })
+  // Deleting: one movie in this sign-in, another after signing in again
+  // with a new browser key (another device of the same parent).
+  const addMovie = async (file, title) => {
+    await page.getByRole('button', { name: 'Add a video' }).first().click()
+    const dialog = page.getByRole('dialog', { name: 'Add a video' })
+    await dialog.locator('input[type=file][accept="video/mp4,.mp4"]').setInputFiles(file)
+    await dialog.getByLabel('Title', { exact: true }).fill(title)
+    await dialog.getByRole('button', { name: 'Add to the library' }).click()
+    await page.getByText(`Added “${title}”`).waitFor({ timeout: 30000 })
+    await page.locator('.tile', { hasText: title }).first().waitFor({ timeout: 10000 })
+  }
+  await attempt('Living Room: adds two movies to delete', async () => {
+    await addMovie(MOVIE_NOW, 'Delete me now')
+    await addMovie(MOVIE_LATER, 'Delete me later')
+  })
+  await attempt('Living Room: deletes a movie from this computer', async () => {
+    await deleteMovie('Delete me now')
+  })
   await attempt('Living Room: turns the TV on', async () => {
     await page.getByRole('button', { name: 'Turn TV on' }).click()
     await page.getByText('Living Room TV · Playing').waitFor({ timeout: 10000 })
@@ -267,6 +298,10 @@ try {
     if (await page.getByRole('button', { name: 'New chore' }).count()) throw new Error('a child is offered New chore')
     if (await page.getByPlaceholder('Tell the whole house').count()) throw new Error('a child is offered announcements')
     await shoot('kitchen-kid')
+    await room('Living Room').click()
+    await page.getByRole('button', { name: 'Play Web movie' }).first().waitFor({ timeout: 10000 })
+    if (await page.getByRole('button', { name: 'Delete Web movie' }).count()) throw new Error('a child is offered Delete on the parent’s movie')
+    await room('Kitchen').click()
     await chore.getByRole('button', { name: 'Mark done' }).click()
     await chore.getByText('Waiting to be confirmed').waitFor({ timeout: 10000 })
   })
@@ -284,6 +319,10 @@ try {
     const chore = page.locator('.chore', { hasText: 'Web chore' })
     await chore.getByRole('button', { name: 'Confirm' }).click()
     await chore.getByText('Done').waitFor({ timeout: 10000 })
+  })
+  await attempt('the parent deletes a movie added from the earlier sign-in', async () => {
+    await room('Living Room').click()
+    await deleteMovie('Delete me later')
   })
   await attempt('the parent signs out', signOut)
 } finally {

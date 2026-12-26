@@ -28,6 +28,7 @@ import {
 import {
   buildLibraryBlobEnvelope,
   buildWatchItemEnvelope,
+  buildWatchItemTombstone,
   buildWatchProgressEnvelope,
   capturePosterFrame,
   probeRuntimeSeconds,
@@ -334,7 +335,7 @@ export default function Watch({ identity, dev = false, active = true }: Props) {
     setDeleteErr('')
     setDeletingId(item.item_id)
     try {
-      await deleteWatchItem(item.item_id)
+      await deleteWatchItem(item.item_id, await buildWatchItemTombstone(item))
       setItems((rows) => rows.filter((i) => i.item_id !== item.item_id))
       setProgress((rows) => rows.filter((p) => p.item_id !== item.item_id))
       if (playing?.item_id === item.item_id) closePlayer()

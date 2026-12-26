@@ -2,6 +2,7 @@ import { sha256 } from '@noble/hashes/sha2.js'
 import { currentSigner, signerReady, type RecordSigner } from './signer'
 import { computeEnvelopeDigest } from './envelope'
 import { readSlice } from './pieceUpload'
+import { fromHex } from './hex'
 import {
   CONTENT_BLOB_ANNOUNCEMENT,
   CONTENT_WATCH_LIBRARY_ITEM,
@@ -241,6 +242,69 @@ export async function buildWatchItemEnvelope(args: {
     keys,
     new Uint8Array(0),
     payload,
+  )
+}
+
+/** The library item as the box lists it (GET /watch/items). */
+export interface ListedWatchItem {
+  item_id: string
+  title: string
+  kind: string
+  show_title: string
+  season: number
+  episode: number
+  runtime_seconds: number
+  media_blob_id: string
+  poster_blob_id: string
+  format: string
+  added_by_member_pubkey: string
+  added_by_device_pubkey: string
+  created_at: number
+  updated_at: number
+}
+
+/**
+ * Signed envelope removing one library item: the listed item issued
+ * again with deleted = true, a newer updated_at and this device as the
+ * actor (rust/src/watch.rs verify_item_inner; Android
+ * Watch.buildWatchItemTombstone). The box takes it from the person who
+ * added the item, on any of their devices, if they are a parent.
+ */
+export async function buildWatchItemTombstone(
+  item: ListedWatchItem,
+  signer?: RecordSigner,
+  nowSeconds: number = Math.floor(Date.now() / 1000),
+): Promise<Uint8Array> {
+  const keys = signer ?? (await currentSigner())
+  // A version at the held updated_at with other bytes is refused, so step past it.
+  const updatedAt = Math.max(nowSeconds, item.updated_at + 1, item.created_at)
+  const record: WatchLibraryItemData = {
+    itemId: fromHex(item.item_id),
+    title: item.title,
+    kind: item.kind,
+    showTitle: item.show_title || '',
+    season: item.season || 0,
+    episode: item.episode || 0,
+    runtimeSeconds: item.runtime_seconds || 0,
+    mediaBlobId: fromHex(item.media_blob_id),
+    posterBlobId: item.poster_blob_id ? fromHex(item.poster_blob_id) : new Uint8Array(0),
+    format: item.format || '',
+    addedByMemberPubkey: fromHex(item.added_by_member_pubkey),
+    addedByDevicePubkey: fromHex(item.added_by_device_pubkey),
+    createdAt: item.created_at,
+    updatedAt,
+    deleted: true,
+    signature: new Uint8Array(0),
+    actorMemberPubkey: keys.memberPubkey,
+    actorDevicePubkey: keys.devicePubkey,
+  }
+  record.signature = await keys.sign(watchItemDigest(record))
+  return envelopeBytes(
+    CONTENT_WATCH_LIBRARY_ITEM,
+    record.updatedAt,
+    keys,
+    new Uint8Array(0),
+    serializeWatchLibraryItem(record),
   )
 }
 

@@ -73,8 +73,8 @@ def approve(begin, scope="household", who=PARENT):
     return h.req(who, "POST", BASE, "/web/signin/approve", body)
 
 
-def make_movie(path):
-    subprocess.run(["ffmpeg", "-loglevel", "error", "-y", "-f", "lavfi", "-i", "testsrc=duration=2:size=160x120:rate=10",
+def make_movie(path, pattern="testsrc"):
+    subprocess.run(["ffmpeg", "-loglevel", "error", "-y", "-f", "lavfi", "-i", f"{pattern}=duration=2:size=160x120:rate=10",
                     "-f", "lavfi", "-i", "sine=duration=2", "-c:v", "libx264", "-pix_fmt", "yuv420p", "-c:a", "aac",
                     "-shortest", "-movflags", "+faststart", path], check=True)
 
@@ -95,11 +95,15 @@ def main():
 
         movie = f"{ROOT}/movie.mp4"
         make_movie(movie)
+        # Two more, each its own file, for the browser to delete.
+        movie_now, movie_later = f"{ROOT}/movie-now.mp4", f"{ROOT}/movie-later.mp4"
+        make_movie(movie_now, "testsrc2")
+        make_movie(movie_later, "smptebars")
         photo = f"{ROOT}/photo.jpg"
         subprocess.run(["ffmpeg", "-loglevel", "error", "-y", "-f", "lavfi", "-i", "testsrc=size=320x240", "-frames:v", "1", photo], check=True)
         driver = subprocess.Popen(
             ["node", os.path.join(os.path.dirname(os.path.abspath(__file__)), "labproof_web_household.mjs")],
-            env=dict(os.environ, PAGE=f"{BASE}/", MOVIE=movie, PHOTO=photo, KID_NAME="Kid", PARENT_NAME="Parent"),
+            env=dict(os.environ, PAGE=f"{BASE}/", MOVIE=movie, MOVIE_NOW=movie_now, MOVIE_LATER=movie_later, PHOTO=photo, KID_NAME="Kid", PARENT_NAME="Parent"),
             stdout=subprocess.PIPE, text=True)
         begins = []
         for line in driver.stdout:
@@ -152,6 +156,9 @@ def main():
               PARENT.member_pk.hex() in json.dumps(gm) and KID.member_pk.hex() in json.dumps(gm), f"{s} {str(gm)[:300]}")
         s, wi = h.req(KID, "GET", BASE, "/watch/items")
         check("the kid's phone sees the movie added from the browser", "Web movie" in json.dumps(wi), f"{s} {str(wi)[:300]}")
+        titles = [i.get("title") for i in wi.get("items", [])]
+        check("the movies the browser deleted are gone for the phones, the other stays",
+              s == 200 and "Delete me now" not in titles and "Delete me later" not in titles and "Web movie" in titles, f"{s} {titles}")
 
         s, pp = h.req(KID, "GET", BASE, "/photo-posts")
         post = next((p for p in pp.get("posts", []) if p.get("caption") == "Web photo"), None)

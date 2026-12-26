@@ -1220,9 +1220,17 @@ export async function getWatchItems(): Promise<WatchItem[]> {
   return (r.json?.items || []) as WatchItem[]
 }
 
-/** DELETE /watch/items/:id — remove a library item (parents only; id is item or media blob hex). */
-export async function deleteWatchItem(idHex: string): Promise<void> {
-  const r = await rawFetch('DELETE', `/watch/items/${encodeURIComponent(idHex)}`, { signed: true })
+/**
+ * DELETE /watch/items/:id — remove a library item. The body carries the
+ * signed tombstone envelope (utils/watch.ts buildWatchItemTombstone);
+ * the box takes it from the parent who added the item.
+ */
+export async function deleteWatchItem(idHex: string, envelopeBytes: Uint8Array): Promise<void> {
+  const r = await rawFetch('DELETE', `/watch/items/${encodeURIComponent(idHex)}`, {
+    signed: true,
+    headers: { 'Content-Type': 'application/x-protobuf' },
+    body: envelopeBytes as BodyInit,
+  })
   throwIfError(r, 'Failed to remove library item')
 }
 
