@@ -70,6 +70,13 @@ export default defineConfig(({ mode }) => {
   }
   return {
     plugins: [react(), apiKeyGate(devKey)],
+    // Two pages: the developer page, and the phone sign-in Living Room
+    // upload page (upload.html), which a box can serve from its bench dir.
+    build: {
+      rollupOptions: {
+        input: { main: 'index.html', upload: 'upload.html' },
+      },
+    },
     test: {
       environment: 'node',
       include: ['src/**/*.test.ts'],

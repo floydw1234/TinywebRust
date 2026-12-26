@@ -18931,3 +18931,20 @@ fn web_sign_in_routes_are_the_familys_alone() {
         assert!(!crate::api::paths::relay_allows_route(&route(path), "GET"), "{path}");
     }
 }
+
+/// The same vectors the page's tests pin (webui/src/utils/webSignin.test.ts),
+/// so the browser, the phones and the box sign the same bytes.
+#[test]
+fn web_sign_in_digests_match_the_pages() {
+    let browser = [1u8; 32];
+    let request = [2u8; 16];
+    let member = [3u8; 32];
+    assert_eq!(
+        hex_encode(&crate::identity::web_signin_digest(&browser, &request, 1_800_000_000, "Firefox on Linux")),
+        "3b868f4a9406a4f23d63b679f35c52f5e6016f757165b71cedeb07ed149d95b4"
+    );
+    assert_eq!(
+        hex_encode(&crate::identity::web_pass_digest(&member, &browser, "living-room-uploads", "Firefox on Linux", 1_800_000_000, 1_802_592_000)),
+        "68ff548c0681cb8d2194c90d120bf47a849abd21a87a8c8193a8cc2f57716d7d"
+    );
+}

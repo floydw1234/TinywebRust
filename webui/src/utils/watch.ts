@@ -57,6 +57,29 @@ async function enrolledKeys(): Promise<{
   }
 }
 
+/**
+ * Who signs a record: the acting member, the acting key, and the
+ * signature over a digest. The full page signs with this browser's
+ * enrolled device key; the phone sign-in page signs with a browser key
+ * the member's phone let in (utils/webSignin.ts), whose private half
+ * never leaves the browser's key store.
+ */
+export interface RecordSigner {
+  memberPubkey: Uint8Array
+  devicePubkey: Uint8Array
+  sign(digest: Uint8Array): Promise<Uint8Array>
+}
+
+async function enrolledSigner(): Promise<RecordSigner> {
+  await sodium.ready
+  const keys = await enrolledKeys()
+  return {
+    memberPubkey: keys.memberPubkey,
+    devicePubkey: keys.devicePubkey,
+    sign: async (digest) => sodium.crypto_sign_detached(digest, keys.deviceSecret),
+  }
+}
+
 export async function watchIdentityReady(): Promise<boolean> {
   try {
     await enrolledKeys()
@@ -164,14 +187,14 @@ export function watchProgressDigest(p: WatchProgressData): Uint8Array {
   return digestOf(parts)
 }
 
-function envelopeBytes(
+async function envelopeBytes(
   contentType: number,
   updatedAt: number,
-  devicePubkey: Uint8Array,
-  deviceSecret: Uint8Array,
+  signer: RecordSigner,
   groupId: Uint8Array,
   payload: Uint8Array,
-): Uint8Array {
+): Promise<Uint8Array> {
+  const devicePubkey = signer.devicePubkey
   const header = {
     version: 1,
     contentType,
@@ -182,7 +205,7 @@ function envelopeBytes(
     groupId: groupId.length > 0 ? groupId : null,
   }
   const envelopeDigest = computeEnvelopeDigest(header, payload)
-  const envelopeSignature = sodium.crypto_sign_detached(envelopeDigest, deviceSecret)
+  const envelopeSignature = await signer.sign(envelopeDigest)
   return serializeRawEnvelope({
     header,
     payloadNonce: new Uint8Array(24),
@@ -199,9 +222,8 @@ export async function buildLibraryBlobEnvelope(args: {
   size: number
   filename: string
   kind?: string
-}): Promise<Uint8Array> {
-  await sodium.ready
-  const keys = await enrolledKeys()
+}, signer?: RecordSigner): Promise<Uint8Array> {
+  const keys = signer ?? (await enrolledSigner())
   const now = Math.floor(Date.now() / 1000)
   const record: BlobAnnouncementData = {
     blobId: args.blobId,
@@ -221,13 +243,12 @@ export async function buildLibraryBlobEnvelope(args: {
     actorDevicePubkey: keys.devicePubkey,
     library: true,
   }
-  record.signature = sodium.crypto_sign_detached(blobDigest(record), keys.deviceSecret)
+  record.signature = await keys.sign(blobDigest(record))
   const payload = serializeBlobAnnouncement(record)
   return envelopeBytes(
     CONTENT_BLOB_ANNOUNCEMENT,
     record.updatedAt,
-    keys.devicePubkey,
-    keys.deviceSecret,
+    keys,
     record.groupId,
     payload,
   )
@@ -244,9 +265,8 @@ export async function buildWatchItemEnvelope(args: {
   runtimeSeconds: number
   mediaBlobId: Uint8Array
   posterBlobId?: Uint8Array
-}): Promise<Uint8Array> {
-  await sodium.ready
-  const keys = await enrolledKeys()
+}, signer?: RecordSigner): Promise<Uint8Array> {
+  const keys = signer ?? (await enrolledSigner())
   const now = Math.floor(Date.now() / 1000)
   const record: WatchLibraryItemData = {
     itemId: args.itemId,
@@ -268,13 +288,12 @@ export async function buildWatchItemEnvelope(args: {
     actorMemberPubkey: keys.memberPubkey,
     actorDevicePubkey: keys.devicePubkey,
   }
-  record.signature = sodium.crypto_sign_detached(watchItemDigest(record), keys.deviceSecret)
+  record.signature = await keys.sign(watchItemDigest(record))
   const payload = serializeWatchLibraryItem(record)
   return envelopeBytes(
     CONTENT_WATCH_LIBRARY_ITEM,
     record.updatedAt,
-    keys.devicePubkey,
-    keys.deviceSecret,
+    keys,
     new Uint8Array(0),
     payload,
   )
@@ -286,8 +305,7 @@ export async function buildWatchProgressEnvelope(args: {
   positionSeconds: number
   watched: boolean
 }): Promise<Uint8Array> {
-  await sodium.ready
-  const keys = await enrolledKeys()
+  const keys = await enrolledSigner()
   const now = Math.floor(Date.now() / 1000)
   const record: WatchProgressData = {
     itemId: args.itemId,
@@ -298,13 +316,12 @@ export async function buildWatchProgressEnvelope(args: {
     actorDevicePubkey: keys.devicePubkey,
     signature: new Uint8Array(0),
   }
-  record.signature = sodium.crypto_sign_detached(watchProgressDigest(record), keys.deviceSecret)
+  record.signature = await keys.sign(watchProgressDigest(record))
   const payload = serializeWatchProgress(record)
   return envelopeBytes(
     CONTENT_WATCH_PROGRESS,
     record.updatedAt,
-    keys.devicePubkey,
-    keys.deviceSecret,
+    keys,
     new Uint8Array(0),
     payload,
   )
