@@ -337,14 +337,16 @@ impl Store {
 
     /// `message_store_fetch_conversations`: conversation partners
     /// with last-message timestamps (`unread_count` always 0, as
-    /// in C: "Future use").
+    /// in C: "Future use"). Private chats only: a group post (one
+    /// with a group id, such as the Bulletin Board's) is no chat
+    /// with its sender, nor with the poster's own key.
     pub fn message_store_fetch_conversations(
         &self,
         user_pubkey: &[u8; PUBKEY_SIZE],
         limit: u32,
     ) -> Result<ConversationList> {
         let mut stmt = self.conn.prepare(
-            "SELECT partner, MAX(timestamp) as last_ts FROM (  SELECT * FROM (SELECT recipient_pubkey as partner, timestamp FROM user_messages WHERE sender_pubkey = ? ORDER BY timestamp DESC LIMIT 1000)  UNION ALL  SELECT * FROM (SELECT sender_pubkey as partner, timestamp FROM user_messages WHERE recipient_pubkey = ? ORDER BY timestamp DESC LIMIT 1000)  UNION ALL  SELECT * FROM (SELECT sender_pubkey as partner, timestamp FROM user_messages WHERE id IN (SELECT message_id FROM message_recipients WHERE recipient_pubkey = ?) ORDER BY timestamp DESC LIMIT 1000)  UNION ALL  SELECT * FROM (SELECT sender_pubkey as partner, timestamp FROM user_messages WHERE id IN (SELECT message_id FROM message_session_recipients WHERE recipient_pubkey = ?) ORDER BY timestamp DESC LIMIT 1000)) GROUP BY partner ORDER BY last_ts DESC LIMIT ?;",
+            "SELECT partner, MAX(timestamp) as last_ts FROM (  SELECT * FROM (SELECT recipient_pubkey as partner, timestamp FROM user_messages WHERE sender_pubkey = ? AND group_id IS NULL ORDER BY timestamp DESC LIMIT 1000)  UNION ALL  SELECT * FROM (SELECT sender_pubkey as partner, timestamp FROM user_messages WHERE recipient_pubkey = ? AND group_id IS NULL ORDER BY timestamp DESC LIMIT 1000)  UNION ALL  SELECT * FROM (SELECT sender_pubkey as partner, timestamp FROM user_messages WHERE id IN (SELECT message_id FROM message_recipients WHERE recipient_pubkey = ?) AND group_id IS NULL ORDER BY timestamp DESC LIMIT 1000)  UNION ALL  SELECT * FROM (SELECT sender_pubkey as partner, timestamp FROM user_messages WHERE id IN (SELECT message_id FROM message_session_recipients WHERE recipient_pubkey = ?) AND group_id IS NULL ORDER BY timestamp DESC LIMIT 1000)) GROUP BY partner ORDER BY last_ts DESC LIMIT ?;",
         )?;
         let rows = stmt.query_map(
             params![

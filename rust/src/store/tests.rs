@@ -823,6 +823,27 @@ fn message_insert_recent_and_conversation() {
     assert_eq!(store.message_store_fetch_recent(&bob, 10).unwrap().len(), 2);
 }
 
+/// Will, Dec 25: the Bulletin Board showed a "Direct" list with a row for
+/// every board member, the viewer included. Group posts are no private chats.
+#[test]
+fn group_posts_are_not_private_conversations() {
+    let mut store = test_store();
+    let (alice, bob, carol) = ([0xA1u8; 32], [0xB2u8; 32], [0xC3u8; 32]);
+    store.message_store_save(&make_message(&alice, &bob, 100), 9_999_999_999).unwrap();
+    for (sender, recipient, at) in [(alice, carol, 200), (carol, alice, 300), (bob, alice, 400)] {
+        let mut post = make_message(&sender, &recipient, at);
+        post.header.as_mut().unwrap().group_id = vec![0x6b; 16];
+        store.message_store_save(&post, 9_999_999_999).unwrap();
+    }
+    let store = store;
+    let partners = |who: &[u8; 32]| -> Vec<Vec<u8>> {
+        store.message_store_fetch_conversations(who, 10).unwrap().conversations.into_iter().map(|c| c.partner_pubkey).collect()
+    };
+    assert_eq!(partners(&alice), vec![bob.to_vec()], "only the private chat with bob");
+    assert_eq!(partners(&bob), vec![alice.to_vec()]);
+    assert!(partners(&carol).is_empty(), "carol only ever posted to the group");
+}
+
 fn signed_multi_recipient_message(recipients: &[[u8; 32]]) -> Message {
     use ed25519_dalek::{Signer, SigningKey};
     let key = SigningKey::from_bytes(&[7u8; 32]);
