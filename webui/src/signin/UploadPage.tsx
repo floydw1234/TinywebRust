@@ -2,7 +2,9 @@ import { useCallback, useEffect, useRef, useState } from 'react'
 import QRCode from 'qrcode'
 import { getBaseUrl } from '../api'
 import { toHex } from '../utils/hex'
-import HouseApp from './HouseApp'
+import HouseApp, { TopBar } from './HouseApp'
+import { AppFrame, Bones, Btn, RoomHead } from '../ui'
+import { UploadCard, VideoForm, sizeText, type VideoChoice } from '../ui/video'
 import { setWebSession } from '../utils/webSession'
 import {
   HOUSEHOLD_SCOPE,
@@ -46,10 +48,6 @@ type Phase =
   | { kind: 'in'; me: Me; key: BrowserKey }
 
 const POLL_MS = 2000
-
-function untilText(epoch: number): string {
-  return new Date(epoch * 1000).toLocaleDateString(undefined, { month: 'long', day: 'numeric' })
-}
 
 /** PUT the file in pieces with progress, signed with this browser's key. */
 async function uploadBytes(base: string, key: BrowserKey, blobIdHex: string, bytes: Uint8Array, onProgress: (pct: number) => void): Promise<void> {
@@ -157,31 +155,65 @@ export default function UploadPage() {
     }
   }
 
+  let body
   if (phase.kind === 'in' && phase.me.scope === HOUSEHOLD_SCOPE) {
-    return <HouseApp keyPair={phase.key} me={phase.me} onSignOut={() => void signOut()} onEnded={() => void startScan()} />
+    body = <HouseApp keyPair={phase.key} me={phase.me} onSignOut={() => void signOut()} onEnded={() => void startScan()} />
+  } else if (phase.kind === 'in') {
+    body = (
+      <div className="shell">
+        <TopBar
+          family=""
+          me={phase.me}
+          onSignOut={() => void signOut()}
+          rooms={false}
+          note="This computer can only add movies and shows to the Living Room."
+        />
+        <main className="view" tabIndex={-1}>
+          <div className="wrap">
+            <SignedIn base={base} keyPair={phase.key} me={phase.me} onSignOut={signOut} onEnded={startScan} />
+          </div>
+        </main>
+      </div>
+    )
+  } else {
+    body = (
+      <div className="shell">
+        <main className="signin">
+          <div className="card">
+            <div className="qr">
+              {phase.kind === 'scan' ? (
+                <img src={phase.qr} alt="Sign-in code for your phone" width={300} height={300} />
+              ) : phase.kind === 'loading' ? (
+                <Bones n={1} />
+              ) : (
+                <p>No code yet</p>
+              )}
+            </div>
+            <div>
+              <h1>Sign in with your phone</h1>
+              {phase.kind === 'cannot' ? (
+                <>
+                  <p role="alert">This page couldn’t reach the box, so there’s no code yet. ({phase.message})</p>
+                  <Btn onClick={() => window.location.reload()}>Try again</Btn>
+                </>
+              ) : (
+                <>
+                  <ol>
+                    <li>Open TinyWeb on your phone.</li>
+                    <li>Go to Settings and tap Scan the computer’s code.</li>
+                    <li>Point it at this code, check what it asks for, and confirm.</li>
+                  </ol>
+                  <p className="fine">The code works for five minutes, then a new one appears.</p>
+                  {scanError && <p role="alert">{scanError}</p>}
+                </>
+              )}
+            </div>
+          </div>
+        </main>
+      </div>
+    )
   }
-
-  return (
-    <main style={{ maxWidth: 640, margin: '40px auto', padding: '0 20px', fontFamily: 'system-ui, sans-serif' }}>
-      <h1>TinyWeb</h1>
-      {phase.kind === 'loading' && <p>One moment…</p>}
-      {phase.kind === 'cannot' && <p role="alert">{phase.message}</p>}
-      {phase.kind === 'scan' && (
-        <section>
-          <p>
-            Open TinyWeb on your phone, go to Settings, tap “Scan the computer's code”, and point it at this code. Your phone
-            will show what this computer can do and ask you to confirm.
-          </p>
-          <img src={phase.qr} alt="Sign-in code for your phone" style={{ width: 320, height: 320, imageRendering: 'pixelated' }} />
-          <p style={{ color: '#666' }}>This code works for five minutes, then a new one appears.</p>
-          {scanError && <p role="alert">{scanError}</p>}
-        </section>
-      )}
-      {phase.kind === 'in' && (
-        <SignedIn base={base} keyPair={phase.key} me={phase.me} onSignOut={signOut} onEnded={startScan} />
-      )}
-    </main>
-  )
+  return <AppFrame>{body}</AppFrame>
 }
 
 interface LibraryRow {
@@ -196,32 +228,21 @@ interface LibraryRow {
 function SignedIn(props: { base: string; keyPair: BrowserKey; me: Me; onSignOut: () => void; onEnded: () => void }) {
   const { base, keyPair, me, onSignOut, onEnded } = props
   const [items, setItems] = useState<LibraryRow[]>([])
-  const [file, setFile] = useState<File | null>(null)
-  const [title, setTitle] = useState('')
-  const [kind, setKind] = useState<'movie' | 'episode'>('movie')
-  const [showTitle, setShowTitle] = useState('')
-  const [season, setSeason] = useState(1)
-  const [episode, setEpisode] = useState(1)
-  const [status, setStatus] = useState('')
   const [pct, setPct] = useState<number | null>(null)
   const [busy, setBusy] = useState(false)
-
-  const ended = useCallback(
-    (e: unknown) => {
-      if ((e as { status?: number }).status === 401) onEnded()
-      else setStatus((e as Error).message)
-    },
-    [onEnded],
-  )
+  const [loadErr, setLoadErr] = useState('')
+  const [formKey, setFormKey] = useState(0)
 
   const load = useCallback(async () => {
     try {
       const { body } = await webFetch(base, keyPair, 'GET', '/watch/items')
       setItems((body.items as LibraryRow[]) ?? [])
+      setLoadErr('')
     } catch (e) {
-      ended(e)
+      if ((e as { status?: number }).status === 401) onEnded()
+      else setLoadErr((e as Error).message)
     }
-  }, [base, keyPair, ended])
+  }, [base, keyPair, onEnded])
 
   useEffect(() => {
     void load()
@@ -231,19 +252,14 @@ function SignedIn(props: { base: string; keyPair: BrowserKey; me: Me; onSignOut:
     await webFetch(base, keyPair, 'POST', '/content/submit', envelope, { 'Content-Type': 'application/octet-stream' })
   }
 
-  const add = async () => {
-    setStatus('')
-    if (!file) return setStatus('Choose an MP4 file first.')
-    if (!title.trim()) return setStatus('Enter a title.')
-    if (kind === 'episode' && !showTitle.trim()) return setStatus('Enter the show’s name.')
-    if (!(file.type === 'video/mp4' || /\.mp4$/i.test(file.name))) {
-      return setStatus('That file is not an MP4. Convert it to MP4 (H.264 and AAC) first, then add it.')
-    }
+  /** Put the video, its picture and its library entry on the box, saying how it goes. */
+  const add = async (v: VideoChoice, say: (line: string, state?: 'done' | 'failed') => void) => {
+    const { file } = v
     const signer = webRecordSigner(keyPair, me.memberPubkey)
     setBusy(true)
+    setPct(null)
     let posterNote = ''
     try {
-      setStatus('Reading the file…')
       const { hash, bytes } = await sha256File(file)
       const runtime = await probeRuntimeSeconds(file)
       let poster: PosterFrame | null = null
@@ -252,9 +268,13 @@ function SignedIn(props: { base: string; keyPair: BrowserKey; me: Me; onSignOut:
       } catch {
         posterNote = ' It has no picture yet.'
       }
-      setStatus('Uploading…')
+      say(`Uploading ${sizeText(bytes.length)}…`)
+      setPct(0)
       await submit(await buildLibraryBlobEnvelope({ blobId: hash, size: bytes.length, filename: file.name }, signer))
-      await uploadBytes(base, keyPair, toHex(hash), bytes, setPct)
+      await uploadBytes(base, keyPair, toHex(hash), bytes, (p) => {
+        setPct(p)
+        say(`${Math.floor(p)}% · ${sizeText((bytes.length * p) / 100)} of ${sizeText(bytes.length)}`)
+      })
       let posterBlobId: Uint8Array | undefined
       if (poster) {
         const posterHash = sha256Bytes(poster.bytes)
@@ -271,15 +291,16 @@ function SignedIn(props: { base: string; keyPair: BrowserKey; me: Me; onSignOut:
           posterNote = ' It has no picture yet.'
         }
       }
+      say('Adding it to the library…')
       await submit(
         await buildWatchItemEnvelope(
           {
             itemId: crypto.getRandomValues(new Uint8Array(16)),
-            title: title.trim(),
-            kind,
-            showTitle: showTitle.trim(),
-            season,
-            episode,
+            title: v.title,
+            kind: v.kind,
+            showTitle: v.showTitle,
+            season: v.season,
+            episode: v.episode,
             runtimeSeconds: runtime,
             mediaBlobId: hash,
             posterBlobId,
@@ -287,73 +308,64 @@ function SignedIn(props: { base: string; keyPair: BrowserKey; me: Me; onSignOut:
           signer,
         ),
       )
-      setStatus(`Added “${title.trim()}” to the Living Room.${posterNote}`)
-      setFile(null)
-      setTitle('')
-      setShowTitle('')
+      say(`It’s in the Living Room.${posterNote}`, 'done')
+      setFormKey((k) => k + 1)
       await load()
     } catch (e) {
-      ended(e)
+      if ((e as { status?: number }).status === 401) onEnded()
+      else say(`${(e as Error).message}. Nothing was added; try again.`, 'failed')
     } finally {
       setPct(null)
       setBusy(false)
     }
   }
 
+  const [job, setJob] = useState<{ title: string; line: string; done: boolean; failed: boolean } | null>(null)
   return (
-    <section>
-      <p>
-        Signed in as <strong>{me.username || 'you'}</strong> until {untilText(me.expiresAt)}.{' '}
-        <button onClick={onSignOut}>Sign out</button>
-      </p>
-      <div role="note" style={{ border: '2px solid #c58b00', background: '#fff6dd', borderRadius: 8, padding: '12px 16px', margin: '16px 0' }}>
-        <strong>This computer can only add movies and shows.</strong>
-        <p style={{ margin: '8px 0' }}>
-          Your phone let it in for Living Room uploads only. To use the Kitchen, the Game Room, the Living Room and the
-          photo wall here, sign in again and scan the new code. If your phone still offers uploads only, update the
-          TinyWeb app on that phone first.
-        </p>
-        <button onClick={onSignOut}>Sign in for the whole house</button>
-      </div>
-      <h2>Add a movie or show</h2>
-      <div style={{ display: 'grid', gap: 8 }}>
-        <input type="file" accept="video/mp4,.mp4" onChange={(e) => setFile(e.target.files?.[0] ?? null)} disabled={busy} />
-        <input placeholder="Title" value={title} onChange={(e) => setTitle(e.target.value)} disabled={busy} />
-        <label>
-          <input type="radio" checked={kind === 'movie'} onChange={() => setKind('movie')} disabled={busy} /> Movie
-        </label>
-        <label>
-          <input type="radio" checked={kind === 'episode'} onChange={() => setKind('episode')} disabled={busy} /> Episode of a show
-        </label>
-        {kind === 'episode' && (
-          <>
-            <input placeholder="Show" value={showTitle} onChange={(e) => setShowTitle(e.target.value)} disabled={busy} />
-            <label>
-              Season <input type="number" min={1} value={season} onChange={(e) => setSeason(Number(e.target.value))} disabled={busy} />
-            </label>
-            <label>
-              Episode <input type="number" min={1} value={episode} onChange={(e) => setEpisode(Number(e.target.value))} disabled={busy} />
-            </label>
-          </>
+    <>
+      <RoomHead title="Living Room uploads" />
+      <section className="card notice" role="note">
+        <div>
+          <b>This computer can only add movies and shows.</b>
+          <p>
+            Your phone let it in for Living Room uploads only. To use the Kitchen, the Game Room, the Living Room and the photo
+            wall here, sign in again and scan the new code. If your phone still offers uploads only, update the TinyWeb app on
+            that phone first.
+          </p>
+        </div>
+        <Btn onClick={onSignOut}>Sign in for the whole house</Btn>
+      </section>
+      {job && <UploadCard title={job.title} line={job.line} pct={pct} done={job.done} failed={job.failed} onDismiss={() => setJob(null)} />}
+      <section className="card">
+        <h2>Add a movie or show</h2>
+        <VideoForm
+          key={formKey}
+          busy={busy}
+          submitLabel={busy ? 'Adding…' : 'Add to the Living Room'}
+          titlePlaceholder="Title"
+          onSubmit={(v) => {
+            setJob({ title: v.title, line: 'Reading the file…', done: false, failed: false })
+            void add(v, (line, state) => setJob({ title: v.title, line, done: state === 'done', failed: state === 'failed' }))
+          }}
+        />
+      </section>
+      <section className="card">
+        <h2>In the Living Room</h2>
+        {loadErr && (
+          <p className="errline" role="alert">
+            The library couldn’t load just now. ({loadErr})
+          </p>
         )}
-        <button onClick={add} disabled={busy}>
-          {busy ? 'Adding…' : 'Add to the Living Room'}
-        </button>
-        {pct !== null && <progress max={100} value={pct} />}
-        {status && <p role="status">{status}</p>}
-      </div>
-      <h2>In the Living Room</h2>
-      {items.length === 0 ? (
-        <p>Nothing yet.</p>
-      ) : (
-        <ul>
-          {items.map((i) => (
-            <li key={i.item_id}>
-              {i.kind === 'episode' ? `${i.show_title} · S${i.season} E${i.episode} · ${i.title}` : i.title}
-            </li>
-          ))}
-        </ul>
-      )}
-    </section>
+        {items.length === 0 ? (
+          <p className="none">Nothing yet.</p>
+        ) : (
+          <ul className="rows plain">
+            {items.map((i) => (
+              <li key={i.item_id}>{i.kind === 'episode' ? `${i.show_title} · S${i.season} E${i.episode} · ${i.title}` : i.title}</li>
+            ))}
+          </ul>
+        )}
+      </section>
+    </>
   )
 }

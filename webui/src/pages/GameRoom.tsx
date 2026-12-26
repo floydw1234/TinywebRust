@@ -17,6 +17,7 @@ import {
   type NodeUser,
 } from '../api'
 import { shortHex, toHex } from '../utils/hex'
+import { Avatar, Bones, Btn, Empty, ErrLine, IconBtn, Pick, RoomHead, Sheet, Talk, Who, names, type Person } from '../ui'
 import {
   CONNECT_FOUR_GAME_KIND,
   YAHTZEE_CATEGORY_NAMES,
@@ -51,6 +52,8 @@ import {
 
 interface Props {
   identity: string | null
+  /** Show what only a developer wants: game ids, the box's raw answers. */
+  dev?: boolean
   /**
    * Whether to show the voice lobby. A tab signed in with a phone has no
    * device for calls, and the box refuses it the lobby, so it shows the
@@ -80,7 +83,7 @@ function randomGameIdHex(): string {
  * record chain and match chat under the board. Every server
  * answer, refusal included, is shown verbatim.
  */
-export default function GameRoom({ identity, voice = true }: Props) {
+export default function GameRoom({ identity, voice = true, dev = false }: Props) {
   const [users, setUsers] = useState<NodeUser[]>([])
   const [household, setHousehold] = useState<HouseholdMember[]>([])
   const [enrolled, setEnrolled] = useState<boolean | null>(null)
@@ -112,8 +115,8 @@ export default function GameRoom({ identity, voice = true }: Props) {
   const [moveStatus, setMoveStatus] = useState('')
   const [chat, setChat] = useState<GameChatLine[]>([])
   const [chatErr, setChatErr] = useState('')
-  const [chatDraft, setChatDraft] = useState('')
-  const [chatStatus, setChatStatus] = useState('')
+  const [composing, setComposing] = useState(false)
+  const [gamesLoaded, setGamesLoaded] = useState(false)
 
   const nameOf = useCallback(
     (pubkeyHex: string): string => {
@@ -152,6 +155,8 @@ export default function GameRoom({ identity, voice = true }: Props) {
       setGamesErr('')
     } catch (e) {
       setGamesErr(errText(e))
+    } finally {
+      setGamesLoaded(true)
     }
   }, [identity])
 
@@ -311,8 +316,9 @@ export default function GameRoom({ identity, voice = true }: Props) {
         gameKind: isYahtzee ? YAHTZEE_GAME_KIND : CONNECT_FOUR_GAME_KIND,
         playersHex,
       })
-      setCreateStatus(`Created: ${JSON.stringify(res)}`)
+      setCreateStatus(dev ? `Created: ${JSON.stringify(res)}` : '')
       setSelectedGameId(gameId)
+      setComposing(false)
     } catch (e) {
       setCreateStatus(`Create failed: ${errText(e)}`)
     } finally {
@@ -384,34 +390,24 @@ export default function GameRoom({ identity, voice = true }: Props) {
     }
   }
 
-  const doChat = async () => {
-    const chatGameId = selectedGame?.gameId || selectedYahtzee?.gameId || ''
-    if (!chatGameId) return
-    const text = chatDraft.trim()
-    if (!text) {
-      setChatStatus('Enter a chat line first.')
-      return
-    }
-    setChatStatus('Posting…')
+  const sayInGame = async (gameId: string, text: string): Promise<boolean> => {
+    setChatErr('')
     try {
-      const res = await submitGameChat(chatGameId, text)
-      setChatStatus(`Posted: ${JSON.stringify(res)}`)
-      setChatDraft('')
+      await submitGameChat(gameId, text)
+      await loadChat(gameId)
+      return true
     } catch (e) {
-      setChatStatus(`Post failed: ${errText(e)}`)
-    } finally {
-      await loadChat(chatGameId)
+      setChatErr(`Your message didn’t go through: ${errText(e)}`)
+      return false
     }
   }
 
   if (!identity) {
     return (
-      <div className="card">
+      <section className="card">
         <h2>Game Room</h2>
-        <p className="status-line status-bad">
-          No identity loaded. Generate or import one on the Dashboard tab first.
-        </p>
-      </div>
+        <p className="bad">No identity loaded. Generate or import one on the Dashboard tab first.</p>
+      </section>
     )
   }
 
@@ -426,11 +422,54 @@ export default function GameRoom({ identity, voice = true }: Props) {
     setHolds([false, false, false, false, false])
   }
   const myYahtzeeTurn = selectedYahtzee ? isYahtzeePlayersTurn(selectedYahtzee, identity) : false
-  const diceFaces = ['⚀', '⚁', '⚂', '⚃', '⚄', '⚅']
   const chatGameId = selectedGame?.gameId || selectedYahtzee?.gameId || ''
 
-  return (
-    <div>
+  const person = (pubkeyHex: string): Person => ({ pubkey: pubkeyHex, name: nameOf(pubkeyHex) })
+  const label = (pubkeyHex: string) => (sameHex(pubkeyHex, identity) ? 'You' : nameOf(pubkeyHex))
+  const others = (players: string[]) => names(players.filter((p) => !sameHex(p, identity)).map(nameOf))
+  /** A move's result, for people: only a failure is worth a line. */
+  const said = (status: string) => (dev ? status : status.includes(' failed: ') ? `That didn’t go through: ${status.split(' failed: ')[1]}` : '')
+
+  const c4Line = (g: ConnectFourState) =>
+    g.status === 'won' && g.winnerPlayer
+      ? sameHex(g.winnerPlayer, identity)
+        ? 'You won'
+        : `${nameOf(g.winnerPlayer)} won`
+      : g.status === 'draw'
+        ? 'A draw'
+        : g.status === 'resigned'
+          ? `${g.resignedBy ? label(g.resignedBy) : 'Someone'} resigned`
+          : g.status === 'playing' && g.nextPlayer
+            ? sameHex(g.nextPlayer, identity)
+              ? 'Your turn'
+              : `${nameOf(g.nextPlayer)}’s turn`
+            : 'Over'
+  const yzLine = (g: YahtzeeState) =>
+    g.status === 'finished'
+      ? g.winnerPlayers.length > 1
+        ? `${names(g.winnerPlayers.map(label))} tied`
+        : g.winnerPlayers[0]
+          ? `${label(g.winnerPlayers[0])} won`
+          : 'Over'
+      : g.status === 'resigned'
+        ? `${g.resignedBy ? label(g.resignedBy) : 'Someone'} resigned`
+        : g.currentPlayer
+          ? sameHex(g.currentPlayer, identity)
+            ? 'Your turn'
+            : `${nameOf(g.currentPlayer)}’s turn`
+          : 'Waiting'
+  const openGame = (id: string) => {
+    setSelectedGameId(id)
+    setMoveStatus('')
+    setChatErr('')
+  }
+  const back = () => {
+    setSelectedGameId('')
+    setMoveStatus('')
+  }
+
+  const lobbyCard = (
+    <>
       {voice && (
       <div className="card">
         <h2>Voice lobby — presence + signals — no audio in the bench</h2>
@@ -533,315 +572,480 @@ export default function GameRoom({ identity, voice = true }: Props) {
         ))}
       </div>
       )}
+    </>
+  )
 
-      <div className="card">
-        <h2>Games — Connect Four + Yahtzee (types 174/175)</h2>
-        <label className="field">Game</label>
-        <select value={gameKindChoice} onChange={(e) => setGameKindChoice(e.target.value)}>
-          <option value={CONNECT_FOUR_GAME_KIND}>Connect Four (2 players)</option>
-          <option value={YAHTZEE_GAME_KIND}>Yahtzee (2–6 players)</option>
-        </select>
+  const sheet = composing && (
+    <Sheet title="New game" onClose={() => setComposing(false)}>
+      <form
+        className="form"
+        onSubmit={(ev) => {
+          ev.preventDefault()
+          void doCreateGame()
+        }}
+      >
+        <Pick
+          label="Game"
+          value={gameKindChoice}
+          on={(v) => {
+            setGameKindChoice(v)
+            setCreateStatus('')
+          }}
+          opts={[
+            [CONNECT_FOUR_GAME_KIND, 'Connect Four, 2 players'],
+            [YAHTZEE_GAME_KIND, 'Yahtzee, 2 to 6 players'],
+          ]}
+        />
         {gameKindChoice === YAHTZEE_GAME_KIND ? (
-          <div>
-            <label className="field">Seat other members (you are seat 0; tick 1–5)</label>
-            {opponents.length === 0 && <p className="status-line">No other members known yet.</p>}
-            {opponents.map((u) => (
-              <label key={u.pubkey} className="row" style={{ display: 'flex', gap: 6, alignItems: 'center' }}>
-                <input
-                  type="checkbox"
-                  checked={yahtzeeOpponents.includes(u.pubkey)}
-                  onChange={(e) =>
-                    setYahtzeeOpponents((prev) =>
-                      e.target.checked ? [...prev, u.pubkey] : prev.filter((p) => p !== u.pubkey),
-                    )
-                  }
-                />
-                {u.username} ({shortHex(u.pubkey)})
-              </label>
-            ))}
-          </div>
+          <Who
+            label="Who else is playing?"
+            people={opponents.map((u) => ({ pubkey: u.pubkey, name: u.username }))}
+            value={yahtzeeOpponents}
+            on={(pk) =>
+              setYahtzeeOpponents((prev) => (prev.includes(pk) ? prev.filter((p) => p !== pk) : prev.length >= 5 ? prev : [...prev, pk]))
+            }
+          />
         ) : (
-          <div>
-            <label className="field">Opponent</label>
-            <select value={opponent} onChange={(e) => setOpponent(e.target.value)}>
-              <option value="">(first other member)</option>
-              {opponents.map((u) => (
-                <option key={u.pubkey} value={u.pubkey}>
-                  {u.username} ({shortHex(u.pubkey)})
-                </option>
-              ))}
-            </select>
-          </div>
+          <Who
+            label="Who are you playing?"
+            people={opponents.map((u) => ({ pubkey: u.pubkey, name: u.username }))}
+            value={opponent ? [opponent] : []}
+            on={setOpponent}
+          />
         )}
-        <div className="row" style={{ marginTop: 8 }}>
-          <button onClick={() => void doCreateGame()}>
-            Create {gameKindChoice === YAHTZEE_GAME_KIND ? 'Yahtzee' : 'Connect Four'} game
-          </button>
-          <button className="secondary" onClick={() => void loadGames()}>
-            Refresh games
-          </button>
+        {createStatus && <p className={createStatus.startsWith('Created') ? 'devline' : 'bad'}>{createStatus}</p>}
+        <div className="end">
+          <Btn onClick={() => setComposing(false)}>Cancel</Btn>
+          <Btn
+            kind="pri"
+            type="submit"
+            disabled={gameKindChoice === YAHTZEE_GAME_KIND ? yahtzeeOpponents.length === 0 : !opponent}
+          >
+            Start game
+          </Btn>
         </div>
-        {createStatus && <p className="status-line">{createStatus}</p>}
-        <h3>Your games ({games.length + yahtzeeGames.length})</h3>
-        {gamesErr && <p className="status-line status-bad">{gamesErr}</p>}
-        {games.length + yahtzeeGames.length === 0 && !gamesErr && (
-          <p className="status-line">No games yet.</p>
-        )}
-        {games.map((g) => (
-          <div
-            className={`list-item${sameHex(g.gameId, selectedGameId) ? ' selected' : ''}`}
-            key={g.gameId}
-            onClick={() => setSelectedGameId(g.gameId)}
-          >
-            <div>
-              <span className="mono">{shortHex(g.gameId)}</span> · {g.gameKind || 'game'} ·{' '}
-              {g.status} · {g.moveCount} move{g.moveCount === 1 ? '' : 's'}
-            </div>
-            <div className="meta" style={{ color: '#71717a', fontSize: 12 }}>
-              {g.players.map((p) => nameOf(p)).join(' vs ')}
-              {g.winnerPlayer ? ` · winner ${nameOf(g.winnerPlayer)}` : ''}
-              {g.nextPlayer && g.status === 'playing' ? ` · next ${nameOf(g.nextPlayer)}` : ''}
-            </div>
-          </div>
-        ))}
-        {yahtzeeGames.map((g) => (
-          <div
-            className={`list-item${sameHex(g.gameId, selectedGameId) ? ' selected' : ''}`}
-            key={g.gameId}
-            onClick={() => setSelectedGameId(g.gameId)}
-          >
-            <div>
-              <span className="mono">{shortHex(g.gameId)}</span> · yahtzee · {g.status} ·{' '}
-              {g.scoresCompleted}/13 rounds scored
-            </div>
-            <div className="meta" style={{ color: '#71717a', fontSize: 12 }}>
-              {g.players.map((p) => nameOf(p)).join(' vs ')}
-              {g.winnerPlayers.length > 0
-                ? ` · winner ${g.winnerPlayers.map((p) => nameOf(p)).join(', ')}`
-                : ''}
-              {g.currentPlayer && g.status === 'playing' ? ` · next ${nameOf(g.currentPlayer)}` : ''}
-            </div>
-          </div>
-        ))}
+      </form>
+    </Sheet>
+  )
 
-        {selectedGame && (
-          <div>
-            <h3>
-              Board — {selectedGame.gameKind} · {selectedGame.status}
-              {selectedGame.winnerPlayer
-                ? ` · winner ${nameOf(selectedGame.winnerPlayer)}`
-                : selectedGame.nextPlayer
-                  ? ` · next ${nameOf(selectedGame.nextPlayer)}${myTurn ? ' (you)' : ''}`
-                  : ''}
-            </h3>
-            <p className="status-line">
-              ● seat 0 {nameOf(selectedGame.players[0] || '')} · ● seat 1{' '}
-              {nameOf(selectedGame.players[1] || '')}
-              {myTurn ? ' · your turn — click a column' : ''}
-            </p>
-            <div style={{ display: 'grid', gridTemplateColumns: 'repeat(7, 40px)', gap: 4 }}>
-              {Array.from({ length: 7 }, (_, col) => (
-                <button
-                  key={`drop-${col}`}
-                  className="secondary"
-                  disabled={!myTurn || selectedGame.status !== 'playing' || !legal.includes(col)}
-                  onClick={() => void doMove(col)}
-                >
-                  ↓
-                </button>
-              ))}
-              {Array.from({ length: 6 }, (_, displayRow) => {
-                const row = 5 - displayRow
-                return Array.from({ length: 7 }, (_, col) => {
-                  const piece = selectedGame.board[row * 7 + col]
-                  return (
-                    <div
-                      key={`${row}-${col}`}
-                      style={{
-                        width: 40,
-                        height: 40,
-                        borderRadius: '50%',
-                        border: '1px solid #a1a1aa',
-                        background: piece === 1 ? '#dc2626' : piece === 2 ? '#f59e0b' : '#fff',
-                        display: 'flex',
-                        alignItems: 'center',
-                        justifyContent: 'center',
-                        fontSize: 12,
-                      }}
-                    >
-                      {piece === 0 ? '' : piece - 1}
-                    </div>
-                  )
-                })
-              })}
-            </div>
-            {moveStatus && <p className="status-line">{moveStatus}</p>}
-          </div>
-        )}
+  const players = (seats: string[], on: number | null, score?: (seat: number) => number, discs = false) => (
+    <section className="card">
+      <h2>Players</h2>
+      <ul className="seats">
+        {seats.map((p, seat) => (
+          <li key={p} className={seat === on ? 'on' : ''}>
+            <Avatar who={person(p)} />
+            <b>{label(p)}</b>
+            {discs ? <i className={`disc d${seat + 1}`} aria-label={seat === 0 ? 'red' : 'yellow'} /> : <span>{score ? score(seat) : ''}</span>}
+          </li>
+        ))}
+      </ul>
+    </section>
+  )
 
-        {selectedYahtzee && (
-          <div>
-            <h3>
-              Yahtzee — {selectedYahtzee.status}
-              {selectedYahtzee.currentPlayer
-                ? ` · turn: ${nameOf(selectedYahtzee.currentPlayer)}${myYahtzeeTurn ? ' (you)' : ''}`
-                : ''}
-              {selectedYahtzee.status === 'finished' && selectedYahtzee.winnerPlayers.length > 0
-                ? ` · winner: ${selectedYahtzee.winnerPlayers.map((p) => nameOf(p)).join(', ')}`
-                : ''}
-            </h3>
-            <p className="status-line">
-              Round {Math.min(13, Math.floor(selectedYahtzee.scoresCompleted / Math.max(1, selectedYahtzee.players.length)) + 1)}/13
-              · rolls used {selectedYahtzee.rollsUsed}/3 · rolls remaining{' '}
-              {3 - selectedYahtzee.rollsUsed}
-              {myYahtzeeTurn ? ' · your turn — roll, tap dice to hold, then tap a score cell' : ''}
+  const chatCard = chatGameId && (
+    <section className="card">
+      <h2>Game chat</h2>
+      <Talk
+        key={chatGameId}
+        id={`game-${chatGameId.slice(0, 8)}`}
+        hint="Message"
+        none="Nothing yet. Say good game."
+        error={chatErr}
+        lines={chat.map((line) => ({
+          key: line.chat_id,
+          who: person(line.member_pubkey),
+          mine: sameHex(line.member_pubkey, identity),
+          at: line.created_at,
+          text: line.text,
+        }))}
+        onSay={(t) => sayInGame(chatGameId, t)}
+      />
+    </section>
+  )
+
+  const devLine = (id: string, extra: string) =>
+    dev && (
+      <p className="devline">
+        game {shortHex(id)} · {extra}
+      </p>
+    )
+
+  if (selectedGame) {
+    const g = selectedGame
+    const live = myTurn && g.status === 'playing'
+    return (
+      <>
+        <header className="head">
+          <IconBtn icon="back" label="Back to the Game Room" onClick={back} />
+          <h1>Connect Four</h1>
+          <p className={live ? 'badge' : 'state'} role="status">
+            {c4Line(g)}
+          </p>
+        </header>
+        <div className="match">
+          <section className="card play">
+            <Board4 board={g.board} turnSeat={g.nextSeat ?? 0} live={live} legal={legal} winnerSeat={g.winnerSeat} seatName={(seat) => label(g.players[seat] || '')} onDrop={(c) => void doMove(c)} />
+            <p className="hintline">
+              {g.status !== 'playing' ? (
+                <Btn kind="pri" onClick={() => setComposing(true)}>
+                  New game
+                </Btn>
+              ) : live ? (
+                'Pick a column to drop your disc.'
+              ) : (
+                `Waiting for ${g.nextPlayer ? nameOf(g.nextPlayer) : 'the other player'}.`
+              )}
             </p>
-            <div className="row" style={{ gap: 6, alignItems: 'center' }}>
-              {(selectedYahtzee.currentDice ?? [0, 0, 0, 0, 0]).map((d, i) => (
-                <button
+            {said(moveStatus) && <p className={dev ? 'devline' : 'bad'}>{said(moveStatus)}</p>}
+            {devLine(g.gameId, `${g.status} · ${g.moveCount} moves`)}
+          </section>
+          <aside className="stack">
+            {players(g.players, g.status === 'playing' ? g.nextSeat : null, undefined, true)}
+            {chatCard}
+          </aside>
+        </div>
+        {sheet}
+      </>
+    )
+  }
+
+  if (selectedYahtzee) {
+    const g = selectedYahtzee
+    const mySeat = g.players.findIndex((p) => sameHex(p, identity))
+    const myCard = mySeat >= 0 ? g.scorecards[mySeat] : null
+    const live = myYahtzeeTurn && g.status === 'playing'
+    const dice = g.currentDice
+    const canHold = live && g.rollsUsed > 0 && g.rollsUsed < 3 && !!dice
+    const options = live && dice && myCard
+      ? YAHTZEE_CATEGORY_NAMES.map((_, cat) => (myCard[cat] === null && !violatesJokerRule(dice, cat, myCard) ? scoreCategory(dice, cat, myCard) : null))
+      : []
+    const best = Math.max(0, ...options.map((o) => o ?? 0))
+    return (
+      <>
+        <header className="head">
+          <IconBtn icon="back" label="Back to the Game Room" onClick={back} />
+          <h1>Yahtzee</h1>
+          <p className={live ? 'badge' : 'state'} role="status">
+            {yzLine(g)}
+          </p>
+        </header>
+        <div className="match">
+          <section className="card play">
+            <div className="cup">
+              {(dice ?? [0, 0, 0, 0, 0]).map((d, i) => (
+                <Die
                   key={i}
-                  className={holds[i] ? '' : 'secondary'}
-                  disabled={
-                    !myYahtzeeTurn ||
-                    selectedYahtzee.rollsUsed === 0 ||
-                    selectedYahtzee.rollsUsed >= 3 ||
-                    d === 0
-                  }
-                  onClick={() =>
-                    setHolds((prev) => prev.map((h, j) => (j === i ? !h : h)))
-                  }
-                  style={{ fontSize: 28, width: 48, height: 48, lineHeight: 1 }}
-                  title={d === 0 ? 'not rolled yet' : holds[i] ? `holding ${d}` : `tap to hold ${d}`}
-                >
-                  {d === 0 ? '·' : diceFaces[d - 1]}
-                </button>
+                  value={g.rollsUsed > 0 ? d : 0}
+                  held={g.rollsUsed > 0 && holds[i]}
+                  disabled={!canHold || d === 0}
+                  onClick={() => setHolds((prev) => prev.map((h, j) => (j === i ? !h : h)))}
+                />
               ))}
-              <button
-                onClick={() => void doYahtzeeRoll()}
-                disabled={!myYahtzeeTurn || selectedYahtzee.status !== 'playing' || selectedYahtzee.rollsUsed >= 3}
-              >
-                Roll ({3 - selectedYahtzee.rollsUsed} left)
-              </button>
             </div>
-            <p className="status-line">
-              Held: {holds.map((h, i) => (h ? (selectedYahtzee.currentDice?.[i] ?? '·') : '–')).join(' ')}
-              {' '}· held dice stay, the rest re-roll
-            </p>
-            <table style={{ borderCollapse: 'collapse', fontSize: 13 }}>
+            <div className="rollrow">
+              {g.status !== 'playing' ? (
+                <p>
+                  {g.status === 'finished'
+                    ? `${yzLine(g)} with ${Math.max(...g.totals.map((t) => t.grand))}.`
+                    : yzLine(g)}
+                </p>
+              ) : live ? (
+                <>
+                  <Btn kind="pri" disabled={g.rollsUsed >= 3} onClick={() => void doYahtzeeRoll()}>
+                    {g.rollsUsed === 0 ? 'Roll the dice' : g.rollsUsed < 3 ? 'Roll the rest' : 'No rolls left'}
+                  </Btn>
+                  <p>
+                    {g.rollsUsed === 0
+                      ? 'Three rolls this turn.'
+                      : g.rollsUsed < 3
+                        ? `${3 - g.rollsUsed} roll${g.rollsUsed === 2 ? '' : 's'} left. Pick a die to keep it.`
+                        : 'Pick a row to score.'}
+                  </p>
+                </>
+              ) : (
+                <p>{g.currentPlayer ? `${nameOf(g.currentPlayer)} is rolling.` : ''}</p>
+              )}
+            </div>
+            <table className="card13">
               <thead>
                 <tr>
-                  <th style={{ textAlign: 'left', padding: '2px 6px' }}>Category</th>
-                  {selectedYahtzee.players.map((p, seat) => (
-                    <th key={p} style={{ padding: '2px 6px' }}>
-                      {nameOf(p)}{sameHex(p, identity) ? ' (you)' : ''} · seat {seat}
+                  <th scope="col">Score</th>
+                  {g.players.map((p) => (
+                    <th scope="col" key={p}>
+                      <Avatar who={person(p)} />
+                      <span>{label(p)}</span>
                     </th>
                   ))}
                 </tr>
               </thead>
               <tbody>
                 {YAHTZEE_CATEGORY_NAMES.map((name, cat) => (
-                  <tr key={name}>
-                    <td style={{ padding: '2px 6px' }}>{name}</td>
-                    {selectedYahtzee.players.map((p, seat) => {
-                      const card = selectedYahtzee.scorecards[seat]
-                      const scored = card[cat]
-                      const isMine = sameHex(p, identity)
-                      const open = scored === null
-                      const blocked =
-                        !selectedYahtzee.currentDice ||
-                        violatesJokerRule(selectedYahtzee.currentDice, cat, card)
-                      const preview =
-                        isMine && myYahtzeeTurn && open && selectedYahtzee.currentDice && !blocked
-                          ? scoreCategory(selectedYahtzee.currentDice, cat, card)
-                          : null
+                  <tr key={name} className={cat === 6 ? 'half' : ''}>
+                    <th scope="row">
+                      {name}
+                      <small>{HOW[cat]}</small>
+                    </th>
+                    {g.players.map((p, seat) => {
+                      const scored = g.scorecards[seat][cat]
+                      const option = seat === mySeat ? options[cat] : null
                       return (
-                        <td key={p} style={{ padding: '2px 6px', textAlign: 'center' }}>
+                        <td key={p}>
                           {scored !== null ? (
                             scored
-                          ) : preview !== null ? (
-                            <button className="secondary" onClick={() => void doYahtzeeScore(cat)}>
-                              {preview}
+                          ) : option !== null && option !== undefined ? (
+                            <button
+                              type="button"
+                              className={option === best && best > 0 ? 'best' : option ? '' : 'zero'}
+                              aria-label={`Score ${option} in ${name}`}
+                              onClick={() => void doYahtzeeScore(cat)}
+                            >
+                              {option}
                             </button>
                           ) : (
-                            <span style={{ color: '#71717a' }}>{open && blocked && isMine && myYahtzeeTurn && selectedYahtzee.currentDice ? 'joker ✕' : '—'}</span>
+                            <span className="blank" title={seat === mySeat && live && dice ? 'Not allowed with this Yahtzee' : undefined} />
                           )}
                         </td>
                       )
                     })}
                   </tr>
                 ))}
-                {(
-                  [
-                    ['Upper subtotal', (t: YahtzeeState['totals'][number]) => t.upper],
-                    ['Upper bonus (+35 at 63)', (t: YahtzeeState['totals'][number]) => t.upperBonus],
-                    ['Lower subtotal', (t: YahtzeeState['totals'][number]) => t.lower],
-                    ['Yahtzee bonus chips', (t: YahtzeeState['totals'][number]) => `${t.bonusChips} × 100`],
-                    ['Grand total', (t: YahtzeeState['totals'][number]) => t.grand],
-                  ] as const
-                ).map(([label, get]) => (
-                  <tr key={label} style={{ fontWeight: label === 'Grand total' ? 700 : 400 }}>
-                    <td style={{ padding: '2px 6px' }}>{label}</td>
-                    {selectedYahtzee.totals.map((t, seat) => (
-                      <td key={seat} style={{ padding: '2px 6px', textAlign: 'center' }}>
-                        {get(t)}
-                      </td>
+                <tr className="sum">
+                  <th scope="row">
+                    Top bonus<small>35 when the top six reach 63</small>
+                  </th>
+                  {g.totals.map((t, seat) => (
+                    <td key={seat}>{t.upperBonus ? t.upperBonus : <small>{t.upper} of 63</small>}</td>
+                  ))}
+                </tr>
+                {g.totals.some((t) => t.bonusChips > 0) && (
+                  <tr className="sum">
+                    <th scope="row">
+                      Yahtzee bonus<small>100 for each extra Yahtzee</small>
+                    </th>
+                    {g.totals.map((t, seat) => (
+                      <td key={seat}>{t.bonusPoints}</td>
                     ))}
                   </tr>
-                ))}
+                )}
+                <tr className="sum tot">
+                  <th scope="row">Total</th>
+                  {g.totals.map((t, seat) => (
+                    <td key={seat}>{t.grand}</td>
+                  ))}
+                </tr>
               </tbody>
             </table>
-            {selectedYahtzee.status === 'finished' && (
-              <p className="status-line">
-                Final standings:{' '}
-                {selectedYahtzee.players
-                  .map((p, seat) => ({ p, seat, grand: selectedYahtzee.totals[seat].grand }))
-                  .sort((a, b) => b.grand - a.grand)
-                  .map(({ p, seat, grand }) => `${nameOf(p)} (seat ${seat}) ${grand}`)
-                  .join(' · ')}
-                {selectedYahtzee.winnerSeats.length > 1 ? ' · tied win' : ''}
-              </p>
-            )}
-            {selectedYahtzee.invalidReasons.length > 0 && (
-              <p className="status-line status-bad">
-                Rejected actions: {selectedYahtzee.invalidReasons.join('; ')}
-              </p>
-            )}
-            {moveStatus && <p className="status-line">{moveStatus}</p>}
-          </div>
-        )}
+            {said(moveStatus) && <p className={dev ? 'devline' : 'bad'}>{said(moveStatus)}</p>}
+            {dev && g.invalidReasons.length > 0 && <p className="bad">Rejected actions: {g.invalidReasons.join('; ')}</p>}
+            {devLine(g.gameId, `${g.status} · ${g.scoresCompleted}/${13 * g.players.length} scored · rolls ${g.rollsUsed}/3`)}
+          </section>
+          <aside className="stack">
+            {players(g.players, g.status === 'playing' ? g.currentSeat : null, (seat) => g.totals[seat].grand)}
+            {chatCard}
+          </aside>
+        </div>
+        {sheet}
+      </>
+    )
+  }
 
-        {chatGameId && (
-          <div>
-            <h3>Game chat</h3>
-            {chatErr && <p className="status-line status-bad">{chatErr}</p>}
-            {chat.length === 0 && !chatErr && <p className="status-line">No chat yet.</p>}
-            {chat.map((line) => (
-              <div className="msg" key={line.chat_id}>
-                <div>{line.text}</div>
-                <div className="meta">
-                  by {nameOf(line.member_pubkey)} ·{' '}
-                  {new Date(line.created_at * 1000).toLocaleString()}
+  const all = [
+    ...games.map((g) => ({ id: g.gameId, kind: 'four' as const, c4: g, yz: null, mine: isPlayersTurn(g, identity) && g.status === 'playing' })),
+    ...yahtzeeGames.map((g) => ({ id: g.gameId, kind: 'yahtzee' as const, c4: null, yz: g, mine: isYahtzeePlayersTurn(g, identity) && g.status === 'playing' })),
+  ]
+  // Games waiting on you first, then the rest as they were.
+  all.sort((a, b) => Number(b.mine) - Number(a.mine))
+
+  return (
+    <>
+      {voice && lobbyCard}
+      <RoomHead title="Game Room" onRefresh={() => void loadGames()}>
+        <Btn kind="pri" icon="plus" onClick={() => setComposing(true)}>
+          New game
+        </Btn>
+      </RoomHead>
+      <ErrLine what="Games" error={gamesErr} onRetry={() => void loadGames()} dev={dev} />
+      {!gamesLoaded ? (
+        <Bones n={2} tall />
+      ) : all.length ? (
+        <ul className="tables">
+          {all.map((x) => (
+            <li key={x.id}>
+              <button type="button" className="card" onClick={() => openGame(x.id)}>
+                <div className="felt">
+                  {x.c4 ? (
+                    <Board4 board={x.c4.board} small />
+                  ) : (
+                    <div className="tray">
+                      {(x.yz?.currentDice ?? [1, 2, 3, 4, 5]).map((v, i) => (
+                        <span className="die flat" key={i}>
+                          <Pips value={v || 1} />
+                        </span>
+                      ))}
+                    </div>
+                  )}
                 </div>
-              </div>
-            ))}
-            <label className="field">Say something</label>
-            <input
-              type="text"
-              value={chatDraft}
-              onChange={(e) => setChatDraft(e.target.value)}
-              style={{ width: '100%', boxSizing: 'border-box' }}
-              placeholder="bench chat…"
-            />
-            <div className="row" style={{ marginTop: 8 }}>
-              <button onClick={() => void doChat()}>Send chat</button>
-              <button className="secondary" onClick={() => void loadChat(chatGameId)}>
-                Refresh chat
+                <h2>{x.c4 ? 'Connect Four' : 'Yahtzee'}</h2>
+                <p>With {others((x.c4 || x.yz)!.players) || 'nobody yet'}</p>
+                <p className={x.mine ? 'badge' : ''}>{x.c4 ? c4Line(x.c4) : yzLine(x.yz!)}</p>
+                {dev && <p className="devline">game {shortHex(x.id)}</p>}
               </button>
-            </div>
-            {chatStatus && <p className="status-line">{chatStatus}</p>}
-          </div>
-        )}
+            </li>
+          ))}
+        </ul>
+      ) : (
+        !gamesErr && (
+          <section className="card">
+            <Empty title="No games yet" text="Start one and it waits here for each turn.">
+              <Btn onClick={() => setComposing(true)}>New game</Btn>
+            </Empty>
+          </section>
+        )
+      )}
+      {dev && createStatus && <p className="devline">{createStatus}</p>}
+      {sheet}
+    </>
+  )
+}
+
+const HOW = [
+  'Add the ones',
+  'Add the twos',
+  'Add the threes',
+  'Add the fours',
+  'Add the fives',
+  'Add the sixes',
+  'Three the same, add all',
+  'Four the same, add all',
+  'Three and two, 25',
+  'Four in a row, 30',
+  'Five in a row, 40',
+  'Five the same, 50',
+  'Add everything',
+]
+
+const PIPS: Record<number, [number, number][]> = {
+  1: [[30, 30]],
+  2: [[17, 17], [43, 43]],
+  3: [[16, 16], [30, 30], [44, 44]],
+  4: [[17, 17], [43, 17], [17, 43], [43, 43]],
+  5: [[16, 16], [44, 16], [30, 30], [16, 44], [44, 44]],
+  6: [[17, 15], [43, 15], [17, 30], [43, 30], [17, 45], [43, 45]],
+}
+
+function Pips({ value }: { value: number }) {
+  return (
+    <svg viewBox="0 0 60 60" aria-hidden="true">
+      {(PIPS[value] || []).map(([x, y], i) => (
+        <circle key={i} cx={x} cy={y} r={5.6} fill="#1B1A17" />
+      ))}
+    </svg>
+  )
+}
+
+function Die({ value, held, ...rest }: { value: number; held: boolean } & React.ButtonHTMLAttributes<HTMLButtonElement>) {
+  return (
+    <button type="button" className={`die ${held ? 'held' : ''}`} aria-pressed={held} aria-label={value ? `${value}${held ? ', kept' : ''}` : 'Not rolled yet'} {...rest}>
+      {value ? <Pips value={value} /> : null}
+    </button>
+  )
+}
+
+/** The four in a row that won, for drawing it; the winner itself comes from utils/games.ts. */
+function winningCells(board: number[], piece: number): number[] {
+  const at = (r: number, c: number) => (r >= 0 && r < 6 && c >= 0 && c < 7 ? board[r * 7 + c] : -1)
+  for (let r = 0; r < 6; r++)
+    for (let c = 0; c < 7; c++)
+      for (const [dr, dc] of [
+        [0, 1],
+        [1, 0],
+        [1, 1],
+        [1, -1],
+      ]) {
+        const cells = [0, 1, 2, 3].map((k) => [r + dr * k, c + dc * k])
+        if (cells.every(([a, b]) => at(a, b) === piece)) return cells.map(([a, b]) => a * 7 + b)
+      }
+  return []
+}
+
+/**
+ * The Connect Four board. Each column is a button (arrow keys move between
+ * them); yellow discs carry a dot so the two colours differ without colour.
+ */
+function Board4(props: {
+  board: number[]
+  small?: boolean
+  live?: boolean
+  legal?: number[]
+  turnSeat?: number
+  winnerSeat?: number | null
+  seatName?: (seat: number) => string
+  onDrop?: (column: number) => void
+}) {
+  const { board, small = false, live = false, legal = [], turnSeat = 0, winnerSeat = null, seatName = () => '', onDrop } = props
+  const [hover, setHover] = useState(-1)
+  const [fresh, setFresh] = useState(-1)
+  const [seen, setSeen] = useState(board)
+  if (seen !== board) {
+    // The cell that just filled falls in.
+    const k = board.findIndex((v, i) => v !== 0 && seen[i] === 0)
+    setSeen(board)
+    setFresh(seen.length === board.length && board.filter(Boolean).length === seen.filter(Boolean).length + 1 ? k : -1)
+  }
+  const win = winnerSeat !== null ? winningCells(board, winnerSeat + 1) : []
+  const count = (c: number) => [0, 1, 2, 3, 4, 5].filter((r) => board[r * 7 + c]).length
+  return (
+    <div className={`b4 ${small ? 'small' : ''}`} onMouseLeave={() => setHover(-1)}>
+      {!small && (
+        <div className="hover" aria-hidden="true">
+          {live && hover >= 0 && legal.includes(hover) && <i className={`disc d${turnSeat + 1}`} style={{ ['--c' as string]: hover }} />}
+        </div>
+      )}
+      <div className="grid" aria-hidden="true">
+        {Array.from({ length: 42 }, (_, i) => {
+          const k = (5 - Math.floor(i / 7)) * 7 + (i % 7)
+          const v = board[k]
+          return (
+            <span key={k} className={win.includes(k) ? 'win' : ''}>
+              {v ? <i className={`disc d${v} ${k === fresh ? 'fall' : ''}`} style={{ ['--r' as string]: 6 - Math.floor(k / 7) }} /> : null}
+            </span>
+          )
+        })}
       </div>
+      {!small && (
+        <div className="shoots">
+          {Array.from({ length: 7 }, (_, c) => {
+            const n = count(c)
+            const top = n ? board[(n - 1) * 7 + c] : 0
+            return (
+              <button
+                type="button"
+                key={c}
+                disabled={!live || !legal.includes(c)}
+                aria-label={`Column ${c + 1}, ${n ? `${n} disc${n > 1 ? 's' : ''}, top one ${seatName(top - 1)}’s` : 'empty'}`}
+                onMouseEnter={() => setHover(c)}
+                onFocus={() => setHover(c)}
+                onKeyDown={(ev) => {
+                  const d = ev.key === 'ArrowRight' ? 1 : ev.key === 'ArrowLeft' ? -1 : 0
+                  if (!d) return
+                  ev.preventDefault()
+                  const row = ev.currentTarget.parentElement?.children
+                  if (!row) return
+                  for (let step = 1; step <= 7; step++) {
+                    const next = row[(c + d * step + 7) % 7] as HTMLButtonElement
+                    if (!next.disabled) {
+                      next.focus()
+                      break
+                    }
+                  }
+                }}
+                onClick={() => onDrop?.(c)}
+              />
+            )
+          })}
+        </div>
+      )}
     </div>
   )
 }

@@ -14,6 +14,7 @@ import {
 } from '../api'
 import { fromHex, shortHex, toHex } from '../utils/hex'
 import { PLAYBACK_RATES } from '../utils/player'
+import { Avatars, Btn, Talk, names, sameHex, type Person } from '../ui'
 import {
   buildCouchChatEnvelope,
   buildCouchSeatEnvelope,
@@ -27,6 +28,12 @@ import {
 interface Props {
   identity: string | null
   items: WatchItem[]
+  /** Poster pictures by item id, as the library loaded them. */
+  posters?: Record<string, string>
+  /** False while the Living Room isn't showing: stop asking the box. */
+  active?: boolean
+  /** Show the box's raw answers. */
+  dev?: boolean
 }
 
 function fail(context: string, e: unknown): string {
@@ -45,7 +52,7 @@ function clock(totalSeconds: number): string {
     : `${m}:${String(ss).padStart(2, '0')}`
 }
 
-export default function TvPanel({ identity, items }: Props) {
+export default function TvPanel({ identity, items, posters = {}, active = true, dev = false }: Props) {
   const [tv, setTv] = useState<TvStateRow | null>(null)
   const [seats, setSeats] = useState<CouchSeatRow[]>([])
   const [lines, setLines] = useState<CouchChatLine[]>([])
@@ -55,7 +62,6 @@ export default function TvPanel({ identity, items }: Props) {
   const [status, setStatus] = useState('')
   const [busy, setBusy] = useState(false)
   const [pick, setPick] = useState('')
-  const [chatText, setChatText] = useState('')
   const [now, setNow] = useState(() => Math.floor(Date.now() / 1000))
   const tvRef = useRef<TvStateRow | null>(null)
   tvRef.current = tv
@@ -67,9 +73,9 @@ export default function TvPanel({ identity, items }: Props) {
         const mine = members.find((m) => m.member === pubkey)
         return mine?.username || 'You'
       }
-      return members.find((m) => m.member === pubkey)?.username || shortHex(pubkey)
+      return members.find((m) => m.member === pubkey)?.username || (dev ? shortHex(pubkey) : 'Someone')
     },
-    [identity, members],
+    [identity, members, dev],
   )
 
   const refresh = useCallback(async () => {
@@ -95,16 +101,17 @@ export default function TvPanel({ identity, items }: Props) {
   }, [])
 
   useEffect(() => {
-    if (!identity) return
+    if (!identity || !active) return
     void refresh()
     const timer = window.setInterval(() => void refresh(), 5000)
     return () => window.clearInterval(timer)
-  }, [identity, refresh])
+  }, [identity, active, refresh])
 
   useEffect(() => {
+    if (!active) return
     const timer = window.setInterval(() => setNow(Math.floor(Date.now() / 1000)), 1000)
     return () => window.clearInterval(timer)
-  }, [])
+  }, [active])
 
   useEffect(() => {
     if (!identity) return
@@ -136,16 +143,18 @@ export default function TvPanel({ identity, items }: Props) {
     !!tv && tv.remote_member_pubkey === identity && (!ownDevice || tv.remote_device_pubkey === ownDevice)
   const seatedMe = seats.some((s) => s.member_pubkey === identity)
 
-  const act = async (label: string, fn: () => Promise<Uint8Array>) => {
+  const act = async (label: string, fn: () => Promise<Uint8Array>): Promise<boolean> => {
     setBusy(true)
     setStatus('')
     setErr('')
     try {
       await submitContent(await fn())
-      setStatus(`${label} — accepted.`)
+      if (dev) setStatus(`${label} — accepted.`)
       await refresh()
+      return true
     } catch (e) {
       setErr(fail(label, e))
+      return false
     } finally {
       setBusy(false)
     }
@@ -215,72 +224,118 @@ export default function TvPanel({ identity, items }: Props) {
     )
   }
 
-  const postChat = (kind: 'text' | 'remote_request') => {
+  const postChat = async (kind: 'text' | 'remote_request', text = ''): Promise<boolean> => {
     const cur = tvRef.current
-    if (!cur?.session_id) return
-    const text = kind === 'remote_request' ? 'Can I have the remote?' : chatText.trim()
-    if (kind === 'text' && !text) return setErr('Type a chat line first.')
-    void (async () => {
-      await act(kind === 'remote_request' ? 'Ask for remote' : 'Post chat', () =>
-        buildCouchChatEnvelope({ sessionId: fromHex(cur.session_id), kind, text }),
-      )
-      if (kind === 'text') setChatText('')
-    })()
+    if (!cur?.session_id) return false
+    const line = kind === 'remote_request' ? 'Can I have the remote?' : text.trim()
+    if (!line) return false
+    return act(kind === 'remote_request' ? 'Ask for remote' : 'Post chat', () =>
+      buildCouchChatEnvelope({ sessionId: fromHex(cur.session_id), kind, text: line }),
+    )
   }
 
-  return (
-    <div className="card">
-      <h2>TV</h2>
-      {err && <p className="status-line status-bad">{err}</p>}
-      {!tv && !err && <p className="status-line">Loading TV…</p>}
-      {tv && off && (
-        <>
-          <p className="status-line">TV is off.</p>
-          <div className="row">
-            <select value={pick} onChange={(e) => setPick(e.target.value)}>
-              {items.length === 0 && <option value="">No library items</option>}
+  const person = (pubkey: string): Person => ({ pubkey, name: nameOf(pubkey) || 'Someone' })
+  const errLine = err && (
+    <p className="errline" role="alert">
+      {dev ? err : `${err.split(':')[0]} didn’t go through. Try again in a moment.`}
+    </p>
+  )
+
+  if (!tv) {
+    return (
+      <section className="card tvoff">
+        <div>
+          <h2>Living Room TV</h2>
+          <p>{err ? 'The TV couldn’t load just now.' : 'Checking the TV…'}</p>
+        </div>
+        {dev && errLine}
+      </section>
+    )
+  }
+
+  if (off) {
+    return (
+      <section className="card tvoff">
+        <div>
+          <h2>Living Room TV</h2>
+          <p>The TV is off.</p>
+        </div>
+        {items.length > 0 && (
+          <form
+            className="inline"
+            onSubmit={(ev) => {
+              ev.preventDefault()
+              turnOn()
+            }}
+          >
+            <select aria-label="What to put on" value={pick} onChange={(e) => setPick(e.target.value)}>
               {items.map((i) => (
                 <option key={i.item_id} value={i.item_id}>
                   {i.title}
                 </option>
               ))}
             </select>
-            <button disabled={busy || !pick} onClick={turnOn}>
+            <Btn kind="pri" type="submit" disabled={busy || !pick}>
               Turn TV on
-            </button>
-          </div>
-        </>
-      )}
-      {tv && !off && (
-        <>
-          <p className="status-line">
-            <strong>{item?.title || shortHex(tv.item_id)}</strong> · {tv.status} · {clock(live)}
-            {tv.status === 'playing' ? ` (live, ${currentRate}×)` : ''}
+            </Btn>
+          </form>
+        )}
+        {errLine}
+        {status && <p className="devline">{status}</p>}
+      </section>
+    )
+  }
+
+  const length = item?.runtime_seconds || 0
+  const pos = length ? Math.min(live, length) : live
+  const seated = seats.map((s) => person(s.member_pubkey))
+  const label = (p: Person) => (sameHex(p.pubkey, identity) ? 'you' : p.name)
+  const couchText = seated.length ? `${names(seated.map(label)).replace(/^you/, 'You')} on the couch` : 'Nobody on the couch'
+  const remoteText = isHolder ? 'you have the remote' : `${nameOf(tv.remote_member_pubkey) || 'someone'} has the remote`
+
+  return (
+    <section className="card telly">
+      <div>
+        <div className="thumb">
+          {item && posters[item.item_id] ? <img className="pic" src={posters[item.item_id]} alt="" /> : <span className="noposter">{item?.title || 'Something from the library'}</span>}
+          {tv.status === 'paused' && <span className="paused">Paused</span>}
+          {length > 0 && (
+            <span className="bar">
+              <i style={{ width: `${(pos / length) * 100}%` }} />
+            </span>
+          )}
+        </div>
+      </div>
+      <div className="side">
+        <div>
+          <p className="on">
+            Living Room TV · {tv.status === 'playing' ? 'Playing' : 'Paused'}
+            {tv.status === 'playing' && currentRate !== 1 ? ` at ${currentRate}×` : ''}
           </p>
-          <p className="status-line">
-            Remote: {nameOf(tv.remote_member_pubkey)}
-            {isHolder ? ' (you)' : ''}
+          <h2>{item?.title || (dev ? shortHex(tv.item_id) : 'Something from the library')}</h2>
+          <p className="num">
+            {clock(pos)}
+            {length ? ` of ${clock(length)}` : ''}
           </p>
-          <p className="status-line">
-            Couch:{' '}
-            {seats.length === 0
-              ? 'nobody seated'
-              : seats.map((s) => nameOf(s.member_pubkey)).join(', ')}
+          <p className="going">
+            <Avatars people={seated} />
+            {couchText} · {remoteText}
           </p>
-          <div className="row">
-            {isHolder && (
-              <button disabled={busy} onClick={togglePlay}>
-                {tv.status === 'playing' ? 'Pause' : 'Play'}
-              </button>
-            )}
-            {isHolder && (
-              <label className="row" style={{ gap: 4, alignItems: 'center' }}>
+        </div>
+        <div className="acts">
+          {isHolder && (
+            <Btn kind="pri" icon={tv.status === 'playing' ? 'pause' : 'play'} disabled={busy} onClick={togglePlay}>
+              {tv.status === 'playing' ? 'Pause' : 'Play'}
+            </Btn>
+          )}
+          <Btn kind={isHolder || seatedMe ? '' : 'pri'} disabled={busy} onClick={toggleSeat}>
+            {seatedMe ? 'Leave seat' : 'Take a seat'}
+          </Btn>
+          {isHolder ? (
+            <>
+              <label className="speed">
                 Speed
-                <select
-                  value={currentRate}
-                  disabled={busy}
-                  onChange={(e) => setPlaybackRate(Number(e.target.value))}
-                >
+                <select value={currentRate} disabled={busy} onChange={(e) => setPlaybackRate(Number(e.target.value))}>
                   {PLAYBACK_RATES.map((rate) => (
                     <option key={rate} value={rate}>
                       {rate}×
@@ -288,51 +343,36 @@ export default function TvPanel({ identity, items }: Props) {
                   ))}
                 </select>
               </label>
-            )}
-            {isHolder && (
-              <button className="secondary" disabled={busy} onClick={turnOff}>
+              <Btn disabled={busy} onClick={turnOff}>
                 Turn off
-              </button>
-            )}
-            <button className="secondary" disabled={busy} onClick={toggleSeat}>
-              {seatedMe ? 'Leave seat' : 'Take a seat'}
-            </button>
-            <button className="secondary" disabled={busy} onClick={() => postChat('remote_request')}>
+              </Btn>
+            </>
+          ) : (
+            <Btn disabled={busy} onClick={() => void postChat('remote_request')}>
               Ask for the remote
-            </button>
-          </div>
-          <div style={{ marginTop: 8 }}>
-            {lines.length === 0 && <p className="status-line">No couch chat yet.</p>}
-            {lines.map((l) => (
-              <div key={l.message_id} className="msg">
-                <span className="meta">
-                  {nameOf(l.member_pubkey)} · {new Date(l.created_at * 1000).toLocaleTimeString()}
-                  {l.kind === 'remote_request' ? ' · remote request' : ''}
-                </span>
-                <br />
-                {l.text}
-              </div>
-            ))}
-            <div className="row" style={{ marginTop: 8 }}>
-              <input
-                type="text"
-                value={chatText}
-                maxLength={500}
-                placeholder="Couch chat…"
-                style={{ flex: 1, minWidth: 180 }}
-                onChange={(e) => setChatText(e.target.value)}
-                onKeyDown={(e) => {
-                  if (e.key === 'Enter') postChat('text')
-                }}
-              />
-              <button disabled={busy || !chatText.trim()} onClick={() => postChat('text')}>
-                Post
-              </button>
-            </div>
-          </div>
-        </>
-      )}
-      {status && <p className="status-line status-ok">{status}</p>}
-    </div>
+            </Btn>
+          )}
+        </div>
+        {errLine}
+        {status && <p className="devline">{status}</p>}
+      </div>
+      <div className="couch">
+        <h3>Couch chat</h3>
+        <Talk
+          id="couch"
+          hint="Couch chat"
+          none="No couch chat yet."
+          lines={lines.map((l) => ({
+            key: l.message_id,
+            who: person(l.member_pubkey),
+            mine: sameHex(l.member_pubkey, identity),
+            at: l.created_at,
+            text: l.text,
+            note: l.kind === 'remote_request' ? 'asked for the remote' : undefined,
+          }))}
+          onSay={(t) => postChat('text', t)}
+        />
+      </div>
+    </section>
   )
 }

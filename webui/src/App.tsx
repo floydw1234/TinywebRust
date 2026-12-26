@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from 'react'
+import { useCallback, useEffect, useState, type ReactNode } from 'react'
 import keyStore from './utils/keystore'
 import { checkEnrollment, getEnrollmentMeta } from './utils/enrollment'
 import { getRawCalls, subscribeRawCalls, type RawCall } from './api'
@@ -20,6 +20,26 @@ import GameRoom from './pages/GameRoom'
 import Bulletin from './pages/Bulletin'
 import { getHouseholdConfig } from './api'
 import { isNeighborhoodKind } from './utils/bulletin'
+import { AppFrame, RoomHead } from './ui'
+
+/**
+ * A room the family's web app shares with this page, drawn in its own
+ * look (house.css) with the developer details showing. Rooms that have
+ * no heading of their own get one here, with the refresh button.
+ */
+function SharedRoom({ title, children }: { title?: string; children: (tick: number) => ReactNode }) {
+  const [tick, setTick] = useState(0)
+  return (
+    <AppFrame embedded>
+      <div className="shell">
+        <div className="wrap">
+          {title && <RoomHead title={title} onRefresh={() => setTick((t) => t + 1)} />}
+          {children(tick)}
+        </div>
+      </div>
+    </AppFrame>
+  )
+}
 
 type Tab =
   | 'dashboard'
@@ -206,17 +226,17 @@ export default function App() {
           <Dashboard identity={identity} onIdentityChanged={refreshIdentity} rawCalls={rawCalls} />
         )}
         {tab === 'messages' && <Messages identity={identity} />}
-        {tab === 'events' && <Events identity={identity} />}
-        {tab === 'watch' && <Watch identity={identity} />}
+        {tab === 'events' && <SharedRoom title="Events">{(tick) => <Events identity={identity} dev tick={tick} />}</SharedRoom>}
+        {tab === 'watch' && <SharedRoom>{() => <Watch identity={identity} dev />}</SharedRoom>}
         {tab === 'calls' && <Calls identity={identity} />}
         {tab === 'enroll' && <Enroll onIdentityChanged={refreshIdentity} />}
         {tab === 'setup' && <Setup />}
         {tab === 'backup' && <Backup identity={identity} />}
         {tab === 'monitoring' && <Monitoring identity={identity} />}
-        {tab === 'house' && !isHelper && !isNeighborhood && <House identity={identity} />}
+        {tab === 'house' && !isHelper && !isNeighborhood && <SharedRoom title="House">{(tick) => <House identity={identity} dev tick={tick} />}</SharedRoom>}
         {tab === 'bulletin' && <Bulletin identity={identity} />}
-        {tab === 'photos' && <Photos identity={identity} />}
-        {tab === 'gameroom' && <GameRoom identity={identity} />}
+        {tab === 'photos' && <SharedRoom>{() => <Photos identity={identity} dev />}</SharedRoom>}
+        {tab === 'gameroom' && <SharedRoom>{() => <GameRoom identity={identity} dev />}</SharedRoom>}
       </main>
 
       <footer className="last-call">

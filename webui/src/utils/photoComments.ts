@@ -1,11 +1,5 @@
 import sodium from 'libsodium-wrappers'
 import { sha256 } from '@noble/hashes/sha2.js'
-import {
-  getDeviceStore,
-  getEnrollmentMeta,
-  getMemberStore,
-  initEnrollmentStores,
-} from './enrollment'
 import { computeEnvelopeDigest } from './envelope'
 import { fromHex, toHex } from './hex'
 import { serializeRawEnvelope } from './protobuf'

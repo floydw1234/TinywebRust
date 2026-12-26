@@ -1,26 +1,18 @@
-import { useEffect, useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import { fetchBlobBytes, getUsers, type NodeUser, type PhotoPost } from '../api'
-import { shortHex } from '../utils/hex'
 import { nextWallIndex, prevWallIndex, WALL_ADVANCE_MS } from '../utils/photoWall'
+import { IconBtn, Layer, errText, sameHex, useFullLayer } from '../ui'
 
 interface Props {
   posts: PhotoPost[]
   onClose: () => void
 }
 
-function sameHex(a: string, b: string): boolean {
-  return !!a && !!b && a.toLowerCase() === b.toLowerCase()
-}
-
-function errText(e: unknown): string {
-  return e instanceof Error ? e.message : String(e)
-}
-
 /**
- * Photo Wall: auto-advancing slideshow over the same PhotoPost[]
- * the Photos page loads via getPhotoPosts(). One photo at a time,
- * large; click the photo to pause/resume, Prev/Next reset the
- * timer, X closes.
+ * Photo Wall: an auto-advancing slideshow over the same PhotoPost[] the
+ * Photos page loads. One photo at a time, as large as it goes; click the
+ * photo (or the pause button) to pause, arrows and Previous/Next step and
+ * reset the timer, Escape or the cross closes.
  */
 export default function PhotoWall({ posts, onClose }: Props) {
   const [index, setIndex] = useState(0)
@@ -28,26 +20,23 @@ export default function PhotoWall({ posts, onClose }: Props) {
   const [users, setUsers] = useState<NodeUser[]>([])
   const [imageUrl, setImageUrl] = useState('')
   const [imageErr, setImageErr] = useState('')
+  const box = useRef<HTMLDivElement | null>(null)
+  useFullLayer(box, onClose)
 
   const count = posts.length
   const safeIndex = count > 0 ? Math.min(Math.max(index, 0), count - 1) : 0
   const current = count > 0 ? posts[safeIndex] : undefined
   const blobId = current?.blob_id
 
-  // Poster names, resolved exactly as Photos.tsx resolves them for
-  // the feed: getUsers() username by member pubkey, short hex fallback.
   useEffect(() => {
     getUsers()
       .then(setUsers)
       .catch(() => {
-        // names are decoration; short pubkeys still show
+        // names are decoration
       })
   }, [])
 
-  const nameOf = (pubkeyHex: string): string => {
-    const user = users.find((u) => sameHex(u.pubkey, pubkeyHex))
-    return user ? user.username : shortHex(pubkeyHex)
-  }
+  const nameOf = (pubkeyHex: string): string => users.find((u) => sameHex(u.pubkey, pubkeyHex))?.username || 'Someone'
 
   // Photo object URL, revoked when the photo changes or on unmount.
   useEffect(() => {
@@ -58,7 +47,6 @@ export default function PhotoWall({ posts, onClose }: Props) {
     }
     let cancelled = false
     let url = ''
-    setImageUrl('')
     setImageErr('')
     void (async () => {
       try {
@@ -84,62 +72,51 @@ export default function PhotoWall({ posts, onClose }: Props) {
   // advance and on manual Prev/Next navigation.
   useEffect(() => {
     if (paused || count <= 1) return
-    const id = window.setInterval(() => {
-      setIndex((cur) => nextWallIndex(cur, count))
-    }, WALL_ADVANCE_MS)
+    const id = window.setInterval(() => setIndex((cur) => nextWallIndex(cur, count)), WALL_ADVANCE_MS)
     return () => window.clearInterval(id)
   }, [paused, count, safeIndex])
 
-  if (count === 0) {
-    return (
-      <div className="photo-wall">
-        <p className="photo-wall-empty">No photos on the wall yet</p>
-        <button onClick={onClose}>Close</button>
-      </div>
-    )
-  }
-
   const goPrev = () => setIndex(prevWallIndex(safeIndex, count))
   const goNext = () => setIndex(nextWallIndex(safeIndex, count))
-  const togglePaused = () => setPaused((p) => !p)
+
+  useEffect(() => {
+    const key = (ev: KeyboardEvent) => {
+      if (ev.key === 'ArrowLeft') setIndex((cur) => prevWallIndex(cur, count))
+      if (ev.key === 'ArrowRight') setIndex((cur) => nextWallIndex(cur, count))
+    }
+    window.addEventListener('keydown', key)
+    return () => window.removeEventListener('keydown', key)
+  }, [count])
 
   return (
-    <div className="photo-wall">
-      <button
-        className="photo-wall-close"
-        aria-label="Close photo wall"
-        onClick={onClose}
-      >
-        ×
-      </button>
-      {imageUrl ? (
-        <img
-          className="photo-wall-img"
-          src={imageUrl}
-          alt={current?.filename || current?.blob_id || 'photo'}
-          onClick={togglePaused}
-        />
-      ) : (
-        <div className="photo-wall-img photo-wall-placeholder" onClick={togglePaused}>
-          {imageErr || current?.filename || 'photo'}
+    <Layer>
+      <div className="wallshow" role="dialog" aria-modal="true" aria-label="Photo Wall" tabIndex={-1} ref={box}>
+        <div className="hang" key={blobId || 'none'} onClick={() => setPaused((p) => !p)}>
+          {count === 0 ? (
+            <p>No photos on the wall yet</p>
+          ) : imageUrl ? (
+            <img src={imageUrl} alt={current?.caption || 'Photo'} />
+          ) : (
+            <p>{imageErr ? 'This photo couldn’t load.' : ''}</p>
+          )}
         </div>
-      )}
-      <div className="photo-wall-overlay">
-        <div className="photo-wall-poster">{current ? nameOf(current.poster_member_pubkey) : ''}</div>
-        {current?.caption ? <div className="photo-wall-caption">{current.caption}</div> : null}
-        <div className="photo-wall-meta">
-          {safeIndex + 1} / {count}
-          {paused ? ' · Paused' : ''}
-        </div>
+        <footer>
+          <p>
+            <b>{current?.caption || 'No caption'}</b>
+            <span>
+              {current ? nameOf(current.poster_member_pubkey) : ''}
+              {count ? ` · ${safeIndex + 1} of ${count}` : ''}
+              {paused ? ' · Paused' : ''}
+            </span>
+          </p>
+          <div>
+            <IconBtn icon="back" label="Previous" onClick={goPrev} disabled={count <= 1} />
+            <IconBtn icon={paused ? 'play' : 'pause'} label={paused ? 'Resume' : 'Pause'} onClick={() => setPaused((p) => !p)} />
+            <IconBtn icon="next" label="Next" onClick={goNext} disabled={count <= 1} />
+            <IconBtn icon="x" label="Close" onClick={onClose} />
+          </div>
+        </footer>
       </div>
-      <div className="photo-wall-controls">
-        <button className="secondary" onClick={goPrev}>
-          Prev
-        </button>
-        <button className="secondary" onClick={goNext}>
-          Next
-        </button>
-      </div>
-    </div>
+    </Layer>
   )
 }

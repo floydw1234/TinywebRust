@@ -38,7 +38,9 @@ def check(name, ok, detail=""):
 def start():
     home = f"{ROOT}/box"
     os.makedirs(home, exist_ok=True)
-    env = {k: v for k, v in os.environ.items() if k != "TINYWEB_DEV_KEY"}
+    # A developer key is set, as on the real boxes: the family's page and
+    # everything it names have to open without it.
+    env = dict(os.environ, TINYWEB_DEV_KEY=os.urandom(16).hex())
     env.update(TINYWEB_CLASSIFIER="off", TINYWEB_API_PORT="19371", TINYWEB_GOSSIP_PORT="19372",
                TINYWEB_BENCH_DIR=DIST)
     return subprocess.Popen([BIN], cwd=home, env=env, stdout=open(f"{home}/node.log", "a"), stderr=subprocess.STDOUT)
@@ -56,19 +58,19 @@ def until(what, seconds, step=0.2):
     return False
 
 
-def approve(begin, scope="household"):
+def approve(begin, scope="household", who=PARENT):
     """What the parent's phone sends once the person says yes."""
     issued = h.now()
     expires = issued + 30 * 24 * 60 * 60
     browser = bytes.fromhex(begin["browser_pubkey"])
     label = begin["label"]
-    digest = hashlib.sha256(b"TWWEBPASS\0" + PARENT.member_pk + browser + struct.pack("<Q", issued)
+    digest = hashlib.sha256(b"TWWEBPASS\0" + who.member_pk + browser + struct.pack("<Q", issued)
                             + struct.pack("<Q", expires) + hashlib.sha256(scope.encode()).digest()
                             + hashlib.sha256(label.encode()).digest()).digest()
     body = {"request_id": begin["request_id"], "browser_pubkey": begin["browser_pubkey"], "scope": scope,
             "label": label, "issued_at": issued, "expires_at": expires,
-            "signature": PARENT.member.sign(digest).signature.hex()}
-    return h.req(PARENT, "POST", BASE, "/web/signin/approve", body)
+            "signature": who.member.sign(digest).signature.hex()}
+    return h.req(who, "POST", BASE, "/web/signin/approve", body)
 
 
 def make_movie(path):
@@ -97,7 +99,7 @@ def main():
         subprocess.run(["ffmpeg", "-loglevel", "error", "-y", "-f", "lavfi", "-i", "testsrc=size=320x240", "-frames:v", "1", photo], check=True)
         driver = subprocess.Popen(
             ["node", os.path.join(os.path.dirname(os.path.abspath(__file__)), "labproof_web_household.mjs")],
-            env=dict(os.environ, PAGE=f"{BASE}/", MOVIE=movie, PHOTO=photo, KID_NAME="Kid"),
+            env=dict(os.environ, PAGE=f"{BASE}/", MOVIE=movie, PHOTO=photo, KID_NAME="Kid", PARENT_NAME="Parent"),
             stdout=subprocess.PIPE, text=True)
         begins = []
         for line in driver.stdout:
@@ -112,6 +114,12 @@ def main():
                     # A phone that grants uploads only, as the first apps did.
                     s, v = approve(begin, "living-room-uploads")
                     check("a phone may still let it in for uploads only", s == 200, f"-> {s} {v}")
+                elif len(begins) == 3:
+                    s, v = approve(begin, "household", KID)
+                    check("the kid's phone lets the browser in for the house", s == 200, f"-> {s} {v}")
+                elif len(begins) == 4:
+                    s, v = approve(begin)
+                    check("the parent's phone lets it in again", s == 200, f"-> {s} {v}")
             elif line.startswith("PAGE "):
                 name, _, detail = line[5:].partition("\t")
                 ok, _, words = detail.partition(" ")
@@ -136,6 +144,7 @@ def main():
         check("the phone sees the browser's chore for the kid, made by the parent",
               chore is not None and chore.get("creator_pubkey") == PARENT.member_pk.hex()
               and chore.get("kid_pubkey") == KID.member_pk.hex(), f"{s} {ch}")
+        check("the kid marked it done from the browser and the parent confirmed it", chore is not None and chore.get("state") == "done", f"{chore}")
         s, an = h.req(KID, "GET", BASE, "/announcements")
         check("the kid's phone sees the parent's announcement", "Web dinner" in json.dumps(an), f"{s} {an}")
         s, gm = h.req(KID, "GET", BASE, "/games")
@@ -157,7 +166,9 @@ def main():
 
         # Signed out: the pass is gone and the next code names a new key.
         s, ps = h.req(PARENT, "GET", BASE, "/web/passes")
-        check("after signing out twice the phone lists no computer", s == 200 and ps.get("passes") == [], f"{s} {ps}")
+        check("after signing out each time the parent's phone lists no computer", s == 200 and ps.get("passes") == [], f"{s} {ps}")
+        s, ps = h.req(KID, "GET", BASE, "/web/passes")
+        check("nor does the kid's", s == 200 and ps.get("passes") == [], f"{s} {ps}")
         check("the next sign-in code names a new browser key",
               len(begins) >= 2 and begins[0]["browser_pubkey"] != begins[1]["browser_pubkey"], str(begins))
 

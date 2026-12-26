@@ -2,41 +2,99 @@ import { useCallback, useEffect, useState } from 'react'
 import {
   confirmChore,
   createChore,
-  getAnnouncements,
-  getChores,
-  getHouseholdDevices,
+  getAnnouncementsBoard,
+  getChoresBoard,
   getUsers,
   markChoreDone,
   sendBackChore,
   submitAnnouncement,
   type Announcement,
   type Chore,
-  type HouseholdMember,
   type NodeUser,
 } from '../api'
 import { shortHex } from '../utils/hex'
-import { houseIdentityReady } from '../utils/chores'
+import { houseIdentityReady, type ChoreRepeat } from '../utils/chores'
+import { Avatar, Bones, Btn, ErrLine, Field, Pick, Sheet, Who, errText, sameHex, since, type Person } from '../ui'
 
 interface Props {
   identity: string | null
+  /** Show what only a developer wants: ids, the box's raw answers. */
+  dev?: boolean
+  /** Bump to load again (the room's refresh button). */
+  tick?: number
 }
 
-function sameHex(a: string, b: string): boolean {
-  return !!a && !!b && a.toLowerCase() === b.toLowerCase()
+const STATE: Record<string, string> = {
+  open: 'To do',
+  awaiting_confirmation: 'Waiting to be confirmed',
+  done: 'Done',
+}
+
+/** Awaiting confirmation first, then to do, then done. */
+const RANK: Record<string, number> = { awaiting_confirmation: 0, open: 1, done: 2 }
+
+const REPEAT_WORD: Record<string, string> = { daily: 'every day', weekly: 'every week' }
+
+function ChoreSheet(props: { people: Person[]; onClose: () => void; onCreate: (title: string, kid: string, repeat: ChoreRepeat) => Promise<string> }) {
+  const [title, setTitle] = useState('')
+  const [kid, setKid] = useState('')
+  const [repeat, setRepeat] = useState<ChoreRepeat>('none')
+  const [busy, setBusy] = useState(false)
+  const [err, setErr] = useState('')
+  return (
+    <Sheet title="New chore" onClose={props.onClose}>
+      <form
+        className="form"
+        onSubmit={async (ev) => {
+          ev.preventDefault()
+          if (!title.trim() || !kid || busy) return
+          setBusy(true)
+          setErr('')
+          const why = await props.onCreate(title.trim(), kid, repeat)
+          setBusy(false)
+          if (why) setErr(why)
+          else props.onClose()
+        }}
+      >
+        <Field label="Title">
+          <input data-first value={title} onChange={(e) => setTitle(e.target.value)} placeholder="Take out the trash" autoComplete="off" />
+        </Field>
+        <Who label="Who’s it for?" people={props.people} value={kid ? [kid] : []} on={setKid} />
+        <Pick
+          label="Repeats"
+          value={repeat}
+          on={setRepeat}
+          opts={[
+            ['none', 'Never'],
+            ['daily', 'Daily'],
+            ['weekly', 'Weekly'],
+          ]}
+        />
+        {err && (
+          <p className="bad" role="alert">
+            {err}
+          </p>
+        )}
+        <div className="end">
+          <Btn onClick={props.onClose}>Cancel</Btn>
+          <Btn kind="pri" type="submit" disabled={!title.trim() || !kid || busy}>
+            {busy ? 'Creating…' : 'Create chore'}
+          </Btn>
+        </div>
+      </form>
+    </Sheet>
+  )
 }
 
 /**
- * House tab (W1): parent announcements (type 179, GET
- * /announcements) and the chore fridge (types 181/182, GET
- * /chores). Posting an announcement, creating a chore, and
- * confirming / sending back are parents-only server-side, and
- * marking done belongs to the assigned kid — the controls below
- * follow that state machine, but every server answer, refusal
- * included, is shown verbatim and nothing is hidden pre-emptively
- * beyond the role/state gating the brief specifies.
+ * House announcements (type 179, GET /announcements) and the chore
+ * fridge (types 181/182, GET /chores). Who may post, create, confirm,
+ * send back and mark done is the box's answer (`capabilities` in each
+ * list); the box has the final say either way, and a refusal is shown.
  */
-export default function House({ identity }: Props) {
+export default function House({ identity, dev = false, tick = 0 }: Props) {
   const [announcements, setAnnouncements] = useState<Announcement[]>([])
+  const [canPost, setCanPost] = useState(false)
   const [annLoaded, setAnnLoaded] = useState(false)
   const [annErr, setAnnErr] = useState('')
   const [postText, setPostText] = useState('')
@@ -44,26 +102,24 @@ export default function House({ identity }: Props) {
   const [posting, setPosting] = useState(false)
 
   const [chores, setChores] = useState<Chore[]>([])
+  const [canManage, setCanManage] = useState(false)
   const [choresLoaded, setChoresLoaded] = useState(false)
   const [choresErr, setChoresErr] = useState('')
   const [users, setUsers] = useState<NodeUser[]>([])
-  const [household, setHousehold] = useState<HouseholdMember[]>([])
   const [enrolled, setEnrolled] = useState<boolean | null>(null)
   const [busyId, setBusyId] = useState('')
   const [rowStatus, setRowStatus] = useState<Record<string, string>>({})
-
-  const [choreTitle, setChoreTitle] = useState('')
-  const [assignee, setAssignee] = useState('')
-  const [createStatus, setCreateStatus] = useState('')
-  const [creating, setCreating] = useState(false)
+  const [rowErr, setRowErr] = useState<Record<string, string>>({})
+  const [composing, setComposing] = useState(false)
 
   const loadAnnouncements = useCallback(async () => {
     setAnnErr('')
     try {
-      setAnnouncements(await getAnnouncements())
+      const board = await getAnnouncementsBoard()
+      setAnnouncements(board.announcements)
+      setCanPost(board.canPost)
     } catch (e) {
-      setAnnouncements([])
-      setAnnErr(e instanceof Error ? e.message : String(e))
+      setAnnErr(errText(e))
     } finally {
       setAnnLoaded(true)
     }
@@ -72,10 +128,11 @@ export default function House({ identity }: Props) {
   const loadChores = useCallback(async () => {
     setChoresErr('')
     try {
-      setChores(await getChores())
+      const board = await getChoresBoard()
+      setChores(board.chores)
+      setCanManage(board.canManage)
     } catch (e) {
-      setChores([])
-      setChoresErr(e instanceof Error ? e.message : String(e))
+      setChoresErr(errText(e))
     } finally {
       setChoresLoaded(true)
     }
@@ -86,89 +143,59 @@ export default function House({ identity }: Props) {
       void loadAnnouncements()
       void loadChores()
     }
-  }, [identity, loadAnnouncements, loadChores])
+  }, [identity, loadAnnouncements, loadChores, tick])
 
   useEffect(() => {
-    void houseIdentityReady().then(setEnrolled)
+    if (dev) void houseIdentityReady().then(setEnrolled)
     getUsers()
       .then(setUsers)
       .catch(() => {
-        // names are decoration; short pubkeys still show
+        // names are decoration
       })
-    getHouseholdDevices()
-      .then(setHousehold)
-      .catch(() => {
-        // parent detection falls back to "I created this chore"
-      })
-  }, [])
+  }, [dev, tick])
 
-  const nameOf = (pubkeyHex: string): string => {
+  const person = (pubkeyHex: string): Person => {
     const user = users.find((u) => sameHex(u.pubkey, pubkeyHex))
-    return user ? user.username : shortHex(pubkeyHex)
+    return { pubkey: pubkeyHex, name: user ? user.username : dev ? shortHex(pubkeyHex) : 'Someone' }
   }
 
   const doPost = async () => {
-    if (!postText.trim()) {
-      setPostStatus('Enter an announcement.')
-      return
-    }
+    const text = postText.trim()
+    if (!text) return
     setPosting(true)
-    setPostStatus('Signing and posting…')
+    setPostStatus('')
     try {
-      const res = await submitAnnouncement(postText.trim())
-      setPostStatus(`Posted: ${JSON.stringify(res)}`)
+      const res = await submitAnnouncement(text)
+      setPostStatus(dev ? `Posted: ${JSON.stringify(res)}` : '')
       setPostText('')
     } catch (e) {
-      setPostStatus(`Post failed: ${e instanceof Error ? e.message : String(e)}`)
+      setPostStatus(`It wasn’t posted: ${errText(e)}`)
     } finally {
       setPosting(false)
       await loadAnnouncements()
     }
   }
 
-  const doCreateChore = async () => {
-    if (!choreTitle.trim()) {
-      setCreateStatus('Enter a title.')
-      return
-    }
-    if (!assignee) {
-      setCreateStatus('Pick an assignee.')
-      return
-    }
-    setCreating(true)
-    setCreateStatus('Signing and creating…')
+  const doCreateChore = async (title: string, kid: string, repeat: ChoreRepeat): Promise<string> => {
     try {
-      const res = await createChore(choreTitle.trim(), assignee)
-      setCreateStatus(`Created: ${JSON.stringify(res)}`)
-      setChoreTitle('')
-    } catch (e) {
-      setCreateStatus(`Create failed: ${e instanceof Error ? e.message : String(e)}`)
-    } finally {
-      setCreating(false)
+      const res = await createChore(title, kid, repeat)
+      if (dev) setRowStatus((s) => ({ ...s, _create: `Created: ${JSON.stringify(res)}` }))
       await loadChores()
+      return ''
+    } catch (e) {
+      return `The chore wasn’t made: ${errText(e)}`
     }
   }
 
-  const doChoreAction = async (
-    chore: Chore,
-    action: 'mark_done' | 'confirm' | 'send_back',
-  ) => {
+  const doChoreAction = async (chore: Chore, action: 'mark_done' | 'confirm' | 'send_back') => {
     const id = chore.chore_id
     setBusyId(id)
-    setRowStatus((s) => ({ ...s, [id]: 'Signing and submitting…' }))
+    setRowErr((s) => ({ ...s, [id]: '' }))
     try {
-      const res =
-        action === 'mark_done'
-          ? await markChoreDone(id)
-          : action === 'confirm'
-            ? await confirmChore(id)
-            : await sendBackChore(id)
-      setRowStatus((s) => ({ ...s, [id]: `OK: ${JSON.stringify(res)}` }))
+      const res = action === 'mark_done' ? await markChoreDone(id) : action === 'confirm' ? await confirmChore(id) : await sendBackChore(id)
+      if (dev) setRowStatus((s) => ({ ...s, [id]: `OK: ${JSON.stringify(res)}` }))
     } catch (e) {
-      setRowStatus((s) => ({
-        ...s,
-        [id]: `Failed: ${e instanceof Error ? e.message : String(e)}`,
-      }))
+      setRowErr((s) => ({ ...s, [id]: `That didn’t go through: ${errText(e)}` }))
     } finally {
       setBusyId('')
       await loadChores()
@@ -177,174 +204,136 @@ export default function House({ identity }: Props) {
 
   if (!identity) {
     return (
-      <div className="card">
+      <section className="card">
         <h2>House</h2>
-        <p className="status-line status-bad">
-          No identity loaded. Generate or import one on the Dashboard tab first.
-        </p>
-      </div>
+        <p className="bad">No identity loaded. Generate or import one on the Dashboard tab first.</p>
+      </section>
     )
   }
 
   const me = identity
-  // A caller may confirm / send back when they stand in the
-  // parent relation the node enforces: they created the chore
-  // (creation is parents-only) or are a recorded parent of the
-  // assignee. The node has the final say either way.
-  const canConfirm = (chore: Chore): boolean => {
-    if (sameHex(chore.creator_pubkey, me)) return true
-    const assigneeRow = household.find((m) => sameHex(m.member, chore.kid_pubkey))
-    return !!assigneeRow && assigneeRow.parents.some((p) => sameHex(p, me))
-  }
+  const sorted = chores.slice().sort((a, b) => (RANK[a.state] ?? 3) - (RANK[b.state] ?? 3))
 
   return (
-    <div>
-      <div className="card">
-        <h2>House announcements (GET /announcements)</h2>
-        <div className="row">
-          <button onClick={() => void loadAnnouncements()}>Refresh</button>
-          <span className="status-line">
-            {!annLoaded ? 'Loading…' : `${announcements.length} announcement${announcements.length === 1 ? '' : 's'}`}
-          </span>
-        </div>
-        {enrolled === false && (
-          <p className="status-line status-bad">
-            Listing works with the active identity, but posting needs the enrolled member + device
-            keys from the Enroll tab.
-          </p>
+    <div className="stack">
+      <section className="card">
+        <h2>House announcements</h2>
+        {dev && enrolled === false && <p className="bad">Posting needs the enrolled member and device keys from the Enroll tab.</p>}
+        <ErrLine what="Announcements" error={annErr} onRetry={() => void loadAnnouncements()} dev={dev} />
+        {!annLoaded ? (
+          <Bones n={2} />
+        ) : announcements.length ? (
+          <ul className="notes">
+            {announcements.map((a, i) => {
+              const by = person(a.member_pubkey)
+              return (
+                <li key={`${a.created_at}-${i}`}>
+                  <Avatar who={by} />
+                  <div>
+                    <p>{a.text}</p>
+                    <small>
+                      {sameHex(a.member_pubkey, me) ? 'You' : by.name} · {since(a.created_at)}
+                    </small>
+                  </div>
+                </li>
+              )
+            })}
+          </ul>
+        ) : (
+          !annErr && <p className="none">No announcements yet.</p>
         )}
-        {annErr && <p className="status-line status-bad">{annErr}</p>}
-        {!annLoaded && !annErr && <p className="status-line">Loading…</p>}
-        {announcements.map((a, i) => (
-          <div className="msg" key={`${a.created_at}-${i}`}>
-            <div>{a.text}</div>
-            <div className="meta">
-              by {nameOf(a.member_pubkey)} · {new Date(a.created_at * 1000).toLocaleString()}
-            </div>
-          </div>
-        ))}
-        {annLoaded && announcements.length === 0 && !annErr && (
-          <p className="status-line">No announcements yet.</p>
+        {(canPost || dev) && (
+          <form
+            className="inline"
+            onSubmit={(ev) => {
+              ev.preventDefault()
+              void doPost()
+            }}
+          >
+            <input
+              value={postText}
+              onChange={(e) => setPostText(e.target.value)}
+              placeholder="Tell the whole house"
+              aria-label="New announcement"
+              autoComplete="off"
+              disabled={posting}
+            />
+            <Btn type="submit" disabled={!postText.trim() || posting}>
+              Announce
+            </Btn>
+          </form>
         )}
-        <label className="field">New announcement (posting is parents-only on the node)</label>
-        <textarea
-          value={postText}
-          onChange={(e) => setPostText(e.target.value)}
-          style={{ width: '100%', boxSizing: 'border-box' }}
-          rows={3}
-          placeholder="Dinner at six…"
-        />
-        <div className="row">
-          <button onClick={() => void doPost()} disabled={posting}>
-            Post
-          </button>
-          {postStatus && <span className="status-line">{postStatus}</span>}
-        </div>
-      </div>
+        {postStatus && <p className={dev && postStatus.startsWith('Posted') ? 'devline' : 'bad'}>{postStatus}</p>}
+      </section>
 
-      <div className="card">
-        <h2>Chores — fridge (GET /chores)</h2>
-        <div className="row">
-          <button onClick={() => void loadChores()}>Refresh</button>
-          <span className="status-line">
-            {!choresLoaded ? 'Loading…' : `${chores.length} chore${chores.length === 1 ? '' : 's'}`}
-          </span>
+      <section className="card">
+        <div className="cardhead">
+          <h2>Chores</h2>
+          {(canManage || dev) && (
+            <Btn icon="plus" onClick={() => setComposing(true)}>
+              New chore
+            </Btn>
+          )}
         </div>
-        {enrolled === false && (
-          <p className="status-line status-bad">
-            Listing works with the active identity, but creating or updating chores needs the
-            enrolled member + device keys from the Enroll tab.
-          </p>
-        )}
-        {choresErr && <p className="status-line status-bad">{choresErr}</p>}
-        {!choresLoaded && !choresErr && <p className="status-line">Loading…</p>}
-        {chores.map((chore) => {
-          const isAssignee = sameHex(chore.kid_pubkey, me)
-          const showMarkDone = chore.state === 'open' && isAssignee
-          const showConfirm = chore.state === 'awaiting_confirmation' && canConfirm(chore)
-          return (
-            <div className="msg" key={chore.chore_id}>
-              <div>
-                <strong>{chore.title}</strong> · {chore.state}
-                {chore.repeat && chore.repeat !== 'none' ? ` · repeats ${chore.repeat}` : ''}
-              </div>
-              <div className="meta">
-                assigned to {nameOf(chore.kid_pubkey)} · created by {nameOf(chore.creator_pubkey)}{' '}
-                · {new Date(chore.created_at * 1000).toLocaleString()} · id {chore.chore_id}
-              </div>
-              {(showMarkDone || showConfirm) && (
-                <div className="row">
+        {dev && enrolled === false && <p className="bad">Creating or updating chores needs the enrolled member and device keys from the Enroll tab.</p>}
+        {dev && rowStatus._create && <p className="devline">{rowStatus._create}</p>}
+        <ErrLine what="Chores" error={choresErr} onRetry={() => void loadChores()} dev={dev} />
+        {!choresLoaded ? (
+          <Bones n={3} />
+        ) : sorted.length ? (
+          <ul className="rows">
+            {sorted.map((chore) => {
+              const kid = person(chore.kid_pubkey)
+              const mine = sameHex(chore.kid_pubkey, me)
+              const canMark = chore.capabilities?.can_mark_done ?? mine
+              const showMarkDone = chore.state === 'open' && canMark
+              const showConfirm = chore.state === 'awaiting_confirmation' && canManage
+              const busy = busyId === chore.chore_id
+              return (
+                <li className={`chore ${chore.state}`} key={chore.chore_id}>
+                  <Avatar who={kid} />
+                  <div>
+                    <b>{chore.title}</b>
+                    <p>
+                      {mine ? 'You' : kid.name} · {STATE[chore.state] || chore.state}
+                      {chore.repeat && chore.repeat !== 'none' ? ` · ${REPEAT_WORD[chore.repeat] || chore.repeat}` : ''}
+                    </p>
+                    {rowErr[chore.chore_id] && (
+                      <p className="bad" role="alert">
+                        {rowErr[chore.chore_id]}
+                      </p>
+                    )}
+                    {dev && (
+                      <p className="devline">
+                        created by {person(chore.creator_pubkey).name} · {new Date(chore.created_at * 1000).toLocaleString()} · id {chore.chore_id}
+                        {rowStatus[chore.chore_id] ? ` · ${rowStatus[chore.chore_id]}` : ''}
+                      </p>
+                    )}
+                  </div>
                   {showMarkDone && (
-                    <button
-                      className="secondary"
-                      onClick={() => void doChoreAction(chore, 'mark_done')}
-                      disabled={busyId === chore.chore_id}
-                    >
+                    <Btn kind="pri" disabled={busy} onClick={() => void doChoreAction(chore, 'mark_done')}>
                       Mark done
-                    </button>
+                    </Btn>
                   )}
                   {showConfirm && (
-                    <>
-                      <button
-                        className="secondary"
-                        onClick={() => void doChoreAction(chore, 'confirm')}
-                        disabled={busyId === chore.chore_id}
-                      >
+                    <div className="acts">
+                      <Btn kind="pri" disabled={busy} onClick={() => void doChoreAction(chore, 'confirm')}>
                         Confirm
-                      </button>
-                      <button
-                        className="secondary"
-                        onClick={() => void doChoreAction(chore, 'send_back')}
-                        disabled={busyId === chore.chore_id}
-                      >
+                      </Btn>
+                      <Btn disabled={busy} onClick={() => void doChoreAction(chore, 'send_back')}>
                         Send back
-                      </button>
-                    </>
+                      </Btn>
+                    </div>
                   )}
-                  {rowStatus[chore.chore_id] && (
-                    <span className="status-line">{rowStatus[chore.chore_id]}</span>
-                  )}
-                </div>
-              )}
-              {!showMarkDone && !showConfirm && rowStatus[chore.chore_id] && (
-                <div className="row">
-                  <span className="status-line">{rowStatus[chore.chore_id]}</span>
-                </div>
-              )}
-            </div>
-          )
-        })}
-        {choresLoaded && chores.length === 0 && !choresErr && (
-          <p className="status-line">No chores yet.</p>
+                </li>
+              )
+            })}
+          </ul>
+        ) : (
+          !choresErr && <p className="none">No chores yet.</p>
         )}
-        <label className="field">New chore (creating is parents-only on the node)</label>
-        <input
-          type="text"
-          value={choreTitle}
-          onChange={(e) => setChoreTitle(e.target.value)}
-          style={{ width: '100%', boxSizing: 'border-box' }}
-          placeholder="Take out the trash"
-        />
-        <label className="field">Assignee</label>
-        <select
-          value={assignee}
-          onChange={(e) => setAssignee(e.target.value)}
-          style={{ minWidth: 320 }}
-        >
-          <option value="">— select member —</option>
-          {users.map((u) => (
-            <option key={u.pubkey} value={u.pubkey}>
-              {u.username} ({shortHex(u.pubkey)})
-            </option>
-          ))}
-        </select>
-        <div className="row">
-          <button onClick={() => void doCreateChore()} disabled={creating}>
-            Create chore
-          </button>
-          {createStatus && <span className="status-line">{createStatus}</span>}
-        </div>
-      </div>
+      </section>
+      {composing && <ChoreSheet people={users.map((u) => ({ pubkey: u.pubkey, name: u.username }))} onClose={() => setComposing(false)} onCreate={doCreateChore} />}
     </div>
   )
 }

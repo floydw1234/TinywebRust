@@ -1201,6 +1201,8 @@ export interface WatchItem {
   added_by_device_pubkey: string
   created_at: number
   updated_at: number
+  /** The box's answer for the caller: may they delete it (parents, their own items). */
+  capabilities?: { can_delete?: boolean }
 }
 
 export interface WatchProgressRow {
@@ -1245,6 +1247,8 @@ export interface TvStateRow {
   updated_at: number
   actor_member_pubkey: string
   actor_device_pubkey: string
+  /** The box's answer for the caller: may they take the remote from whoever holds it. */
+  capabilities?: { can_take_remote?: boolean }
 }
 
 /** GET /watch/tv — the held TV state (documented off shape when never published). */
@@ -1490,6 +1494,16 @@ export async function getAnnouncements(): Promise<Announcement[]> {
   return (r.json?.announcements || []) as Announcement[]
 }
 
+/** GET /announcements with the box's answer to whether the caller may post one. */
+export async function getAnnouncementsBoard(): Promise<{ announcements: Announcement[]; canPost: boolean }> {
+  const r = await getAnnouncementsRaw()
+  throwIfError(r, 'Failed to list announcements')
+  return {
+    announcements: (r.json?.announcements || []) as Announcement[],
+    canPost: r.json?.capabilities?.can_post === true,
+  }
+}
+
 /**
  * Raw announcement post: build the type-179 envelope (payload
  * exactly `{"text": text}`, see utils/chores.ts) and POST it via
@@ -1517,6 +1531,8 @@ export interface Chore {
   state: string // 'open' | 'awaiting_confirmation' | 'done'
   created_at: number // unix seconds
   creator_pubkey: string // hex member pubkey of the creator
+  /** The box's answer for the caller: may they mark this one done (the person it is for). */
+  capabilities?: { can_mark_done?: boolean }
 }
 
 /** Raw GET /chores — status + body, never throws on HTTP errors. */
@@ -1529,6 +1545,16 @@ export async function getChores(): Promise<Chore[]> {
   const r = await getChoresRaw()
   throwIfError(r, 'Failed to list chores')
   return (r.json?.chores || []) as Chore[]
+}
+
+/** GET /chores with the box's answer to whether the caller may create, confirm and send back chores. */
+export async function getChoresBoard(): Promise<{ chores: Chore[]; canManage: boolean }> {
+  const r = await getChoresRaw()
+  throwIfError(r, 'Failed to list chores')
+  return {
+    chores: (r.json?.chores || []) as Chore[],
+    canManage: r.json?.capabilities?.can_manage === true,
+  }
 }
 
 /** Raw chore-definition create (type 181 via /content/submit; parents only server-side). */
