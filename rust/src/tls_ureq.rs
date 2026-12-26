@@ -166,6 +166,27 @@ pub fn agent_for_address(
         .build())
 }
 
+/// [`agent_for_address`] for transfers that may take hours (a movie of
+/// many gigabytes between boxes): no limit on the whole request, only on
+/// silence. It gives up when connecting, or any one read or write, takes
+/// longer than `stall`.
+pub fn stall_agent_for_address(
+    address: &str,
+    pin: Option<&str>,
+    stall: std::time::Duration,
+) -> std::result::Result<ureq::Agent, String> {
+    Ok(stall_limits(ureq::AgentBuilder::new(), stall)
+        .tls_config(client_config_for_address(address, pin)?)
+        .build())
+}
+
+fn stall_limits(builder: ureq::AgentBuilder, stall: std::time::Duration) -> ureq::AgentBuilder {
+    builder
+        .timeout_connect(stall)
+        .timeout_read(stall)
+        .timeout_write(stall)
+}
+
 /// Test-only agent: the shared decision with a test CA root
 /// standing in for public trust and a resolver that sends the
 /// dialed hostname to `resolve_to` (the port comes from the
@@ -180,8 +201,42 @@ pub(crate) fn agent_for_address_with_test_trust(
     test_ca_der: &[u8],
     resolve_to: std::net::SocketAddr,
 ) -> std::result::Result<ureq::Agent, String> {
-    Ok(ureq::AgentBuilder::new()
-        .timeout(timeout)
+    test_trust_agent(
+        ureq::AgentBuilder::new().timeout(timeout),
+        address,
+        pin,
+        test_ca_der,
+        resolve_to,
+    )
+}
+
+/// [`stall_agent_for_address`] under test trust.
+#[cfg(test)]
+pub(crate) fn stall_agent_for_address_with_test_trust(
+    address: &str,
+    pin: Option<&str>,
+    stall: std::time::Duration,
+    test_ca_der: &[u8],
+    resolve_to: std::net::SocketAddr,
+) -> std::result::Result<ureq::Agent, String> {
+    test_trust_agent(
+        stall_limits(ureq::AgentBuilder::new(), stall),
+        address,
+        pin,
+        test_ca_der,
+        resolve_to,
+    )
+}
+
+#[cfg(test)]
+fn test_trust_agent(
+    builder: ureq::AgentBuilder,
+    address: &str,
+    pin: Option<&str>,
+    test_ca_der: &[u8],
+    resolve_to: std::net::SocketAddr,
+) -> std::result::Result<ureq::Agent, String> {
+    Ok(builder
         .tls_config(client_config_for_address_inner(
             address,
             pin,

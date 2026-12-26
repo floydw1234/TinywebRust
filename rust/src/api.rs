@@ -32,7 +32,7 @@ pub use self::datasets::{
     BoxIdentity, dataset_founder_id, dataset_posture, DatasetBuildPolicy, DatasetPosture,
     DatasetRouter, extra_dataset_posture, validator_enabled_for_dataset,
 };
-pub use self::http::{inbound_body_byte_limit, MAX_BODY_BYTES, Request, Response};
+pub use self::http::{inbound_body_byte_limit, FileBody, MAX_BODY_BYTES, Request, Response};
 pub use self::paths::{route, Route};
 pub use self::server::{ApiServer, RelayServer};
 

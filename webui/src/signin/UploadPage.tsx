@@ -30,7 +30,7 @@ import {
   sha256File,
   type PosterFrame,
 } from '../utils/watch'
-import { uploadInPieces, xhrPieceSender } from '../utils/pieceUpload'
+import { uploadInPieces, xhrPieceSender, type UploadSource } from '../utils/pieceUpload'
 
 /**
  * The family's house on a computer, signed in with your phone. Every visit
@@ -50,10 +50,10 @@ type Phase =
 const POLL_MS = 2000
 
 /** PUT the file in pieces with progress, signed with this browser's key. */
-async function uploadBytes(base: string, key: BrowserKey, blobIdHex: string, bytes: Uint8Array, onProgress: (pct: number) => void): Promise<void> {
+async function uploadBytes(base: string, key: BrowserKey, blobIdHex: string, source: UploadSource, onProgress: (pct: number) => void): Promise<void> {
   const path = `/blobs/${blobIdHex}`
   const send = xhrPieceSender(`${base}${path}`, (query, piece) => webPassHeaders(key, 'PUT', path, query, piece))
-  await uploadInPieces(bytes, send, onProgress)
+  await uploadInPieces(source, send, onProgress)
 }
 
 /**
@@ -260,7 +260,7 @@ function SignedIn(props: { base: string; keyPair: BrowserKey; me: Me; onSignOut:
     setPct(null)
     let posterNote = ''
     try {
-      const { hash, bytes } = await sha256File(file)
+      const { hash, size } = await sha256File(file, (p) => say(`Checking the file… ${p}%`))
       const runtime = await probeRuntimeSeconds(file)
       let poster: PosterFrame | null = null
       try {
@@ -268,12 +268,12 @@ function SignedIn(props: { base: string; keyPair: BrowserKey; me: Me; onSignOut:
       } catch {
         posterNote = ' It has no picture yet.'
       }
-      say(`Uploading ${sizeText(bytes.length)}…`)
+      say(`Uploading ${sizeText(size)}…`)
       setPct(0)
-      await submit(await buildLibraryBlobEnvelope({ blobId: hash, size: bytes.length, filename: file.name }, signer))
-      await uploadBytes(base, keyPair, toHex(hash), bytes, (p) => {
+      await submit(await buildLibraryBlobEnvelope({ blobId: hash, size, filename: file.name }, signer))
+      await uploadBytes(base, keyPair, toHex(hash), file, (p) => {
         setPct(p)
-        say(`${Math.floor(p)}% · ${sizeText((bytes.length * p) / 100)} of ${sizeText(bytes.length)}`)
+        say(`${Math.floor(p)}% · ${sizeText((size * p) / 100)} of ${sizeText(size)}`)
       })
       let posterBlobId: Uint8Array | undefined
       if (poster) {

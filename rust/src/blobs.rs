@@ -93,12 +93,17 @@ pub const BLOB_DOMAIN: &[u8] = b"TWBLOB\0";
 /// Blob id size in bytes (a SHA-256 digest).
 pub const BLOB_ID_SIZE: usize = 32;
 
-/// Hard cap on one blob's ciphertext size (2 GiB).
-pub const MAX_BLOB_BYTES: u64 = 2 * 1024 * 1024 * 1024;
+/// Hard cap on one blob's ciphertext size (10 GiB): a whole movie.
+pub const MAX_BLOB_BYTES: u64 = 10 * 1024 * 1024 * 1024;
+
+/// The most one upload request may carry. A blob sent in one request is
+/// held in memory while it is checked, so anything bigger goes up in
+/// pieces (`PUT /blobs/:id?offset=N`), which are written straight to disk.
+pub const MAX_ONE_REQUEST_BLOB_BYTES: u64 = 2 * 1024 * 1024 * 1024;
 
 /// Chat-media ciphertext cap for `photo` announcements that name
 /// a conversation (`docs/chat-media-design.md` §5): 10 MiB.
-/// `MAX_BLOB_BYTES` stays 2 GiB for library/file blobs.
+/// `MAX_BLOB_BYTES` (10 GiB) is for library/file blobs.
 pub const MAX_CHAT_PHOTO_BYTES: u64 = 10 * 1024 * 1024;
 
 /// Chat-media ciphertext cap for `video` announcements that name
@@ -106,7 +111,7 @@ pub const MAX_CHAT_PHOTO_BYTES: u64 = 10 * 1024 * 1024;
 pub const MAX_CHAT_VIDEO_BYTES: u64 = 50 * 1024 * 1024;
 
 /// The chat-media announce cap for `kind`, or `None` when the
-/// kind carries no chat cap (the 2 GiB layer cap still applies).
+/// kind carries no chat cap (the 10 GiB layer cap still applies).
 /// Only announcements whose `group_id` names a conversation are
 /// chat-referenced; the photo wall and direct sends with an empty
 /// `group_id` keep the layer cap (design §5).
@@ -399,7 +404,7 @@ fn verify_blob_envelope_inner(
         return Err(malformed("blob_id is not 32 bytes"));
     }
     if record.size > MAX_BLOB_BYTES {
-        return Err(malformed("announced size exceeds the 2 GiB blob cap"));
+        return Err(malformed("announced size exceeds the 10 GiB blob cap"));
     }
     // Chat-media cap (design §5): a live, non-library photo/video
     // announcement naming a conversation is chat-referenced and
@@ -608,7 +613,7 @@ pub fn blob_path(dir: &Path, blob_id: &[u8]) -> PathBuf {
 
 /// Check a received body length against the blob cap.
 /// Split out so the oversize rule is testable without
-/// allocating a 2 GiB body.
+/// allocating a body that big.
 pub fn check_blob_len(len: u64, cap: u64) -> Result<()> {
     if len > cap {
         return Err(Error::Malformed(format!(
@@ -629,15 +634,20 @@ pub fn blob_store_bytes(dir: &Path, blob_id: &[u8; BLOB_ID_SIZE], bytes: &[u8]) 
         .map_err(|e| Error::Io(format!("cannot create blob dir {}: {e}", dir.display())))?;
     let path = blob_path(dir, blob_id);
     if path.exists() {
-        let existing = std::fs::read(&path)
-            .map_err(|e| Error::Io(format!("cannot read existing blob {}: {e}", hex(blob_id))))?;
-        if existing == bytes {
+        // Compare by length and hash, read in pieces: the held file may be
+        // a movie far bigger than anything worth loading to compare.
+        let held_len = std::fs::metadata(&path)
+            .map_err(|e| Error::Io(format!("cannot read existing blob {}: {e}", hex(blob_id))))?
+            .len();
+        let same = held_len == bytes.len() as u64
+            && hash_file(&path)? == <[u8; BLOB_ID_SIZE]>::from(Sha256::digest(bytes));
+        if same {
             return Ok(());
         }
         return Err(Error::Malformed(format!(
             "blob id {} collides with different existing bytes ({} stored, {} received)",
             hex(blob_id),
-            existing.len(),
+            held_len,
             bytes.len()
         )));
     }
@@ -750,12 +760,75 @@ pub fn blob_append_piece(
     Ok(PieceOutcome::Stored)
 }
 
+/// Store a blob read from `source` as it arrives (a box fetching it from
+/// another box): written under `.partial/` while it is hashed, then moved
+/// into place only if it hashes to `blob_id`. More than `cap` bytes, or
+/// bytes that hash to anything else, store nothing.
+pub fn blob_store_from_reader(
+    dir: &Path,
+    blob_id: &[u8; BLOB_ID_SIZE],
+    source: &mut dyn std::io::Read,
+    cap: u64,
+) -> Result<()> {
+    use std::io::Write as _;
+    static FETCHES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let partial_dir = dir.join(PARTIAL_DIR);
+    std::fs::create_dir_all(&partial_dir)
+        .map_err(|e| Error::Io(format!("cannot create {}: {e}", partial_dir.display())))?;
+    let n = FETCHES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let tmp = partial_dir.join(format!("{}.fetch-{}-{n}", hex(blob_id), std::process::id()));
+    let outcome = (|| {
+        let mut file = std::fs::File::create(&tmp)
+            .map_err(|e| Error::Io(format!("cannot create {}: {e}", tmp.display())))?;
+        let mut hasher = Sha256::new();
+        let mut total = 0u64;
+        let mut buf = vec![0u8; 1 << 20];
+        loop {
+            let got = source
+                .read(&mut buf)
+                .map_err(|e| Error::Io(format!("blob {} transfer: {e}", hex(blob_id))))?;
+            if got == 0 {
+                break;
+            }
+            total += got as u64;
+            if total > cap {
+                return Err(Error::Malformed(format!(
+                    "blob {} runs past the {cap}-byte cap",
+                    hex(blob_id)
+                )));
+            }
+            hasher.update(&buf[..got]);
+            file.write_all(&buf[..got])
+                .map_err(|e| Error::Io(format!("cannot write {}: {e}", tmp.display())))?;
+        }
+        let digest: [u8; BLOB_ID_SIZE] = hasher.finalize().into();
+        if digest != *blob_id {
+            return Err(Error::Malformed(format!(
+                "blob bytes hash to {}, not the requested id {}",
+                hex(&digest),
+                hex(blob_id)
+            )));
+        }
+        file.sync_data()
+            .map_err(|e| Error::Io(format!("cannot flush {}: {e}", tmp.display())))?;
+        let dest = blob_path(dir, blob_id);
+        if dest.exists() {
+            // Same id, same hash: the bytes are the same; keep the one held.
+            return Ok(());
+        }
+        std::fs::rename(&tmp, &dest)
+            .map_err(|e| Error::Io(format!("cannot commit blob {}: {e}", hex(blob_id))))
+    })();
+    let _ = std::fs::remove_file(&tmp);
+    outcome
+}
+
 /// Drop the unfinished upload of `blob_id`, if any.
 pub fn blob_drop_partial(dir: &Path, blob_id: &[u8]) {
     let _ = std::fs::remove_file(partial_path(dir, blob_id));
 }
 
-/// SHA-256 of a file, read in pieces (a movie may be 2 GiB).
+/// SHA-256 of a file, read in pieces (a movie may be up to 10 GiB).
 fn hash_file(path: &Path) -> Result<[u8; BLOB_ID_SIZE]> {
     use std::io::Read as _;
     let mut file = std::fs::File::open(path)
@@ -814,19 +887,24 @@ pub fn blob_read_bytes(dir: &Path, blob_id: &[u8]) -> Result<Option<Vec<u8>>> {
     }
 }
 
-/// Read one blob's ciphertext bytes, returning at most `max_bytes`.
-/// Extra bytes on disk (corruption or partial write) are dropped.
-pub fn blob_read_bytes_capped(
+/// Where one blob's ciphertext is held and how many of its bytes may be
+/// served: at most `max_bytes` (extra bytes on disk, from corruption or a
+/// partial write, are never served). `Ok(None)` when no file is held. The
+/// bytes are not read: a movie may be many gigabytes, so it is served
+/// straight from the file.
+pub fn blob_file_capped(
     dir: &Path,
     blob_id: &[u8],
     max_bytes: u64,
-) -> Result<Option<Vec<u8>>> {
-    match blob_read_bytes(dir, blob_id)? {
-        Some(bytes) => {
-            let cap = max_bytes.min(bytes.len() as u64) as usize;
-            Ok(Some(bytes[..cap].to_vec()))
-        }
-        None => Ok(None),
+) -> Result<Option<(PathBuf, u64)>> {
+    let path = blob_path(dir, blob_id);
+    match std::fs::metadata(&path) {
+        Ok(meta) => Ok(Some((path, max_bytes.min(meta.len())))),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(Error::Io(format!(
+            "cannot read blob {}: {e}",
+            hex(blob_id)
+        ))),
     }
 }
 
@@ -1162,6 +1240,64 @@ mod tests {
             hex(&blob_digest(&record)),
             "e1aead740a627906e91111ca0f148a576e0272599e4a4e8970b3173ab433990e"
         );
+    }
+
+    #[test]
+    fn a_movie_of_up_to_ten_gib_may_be_announced() {
+        // Will, Dec 25: a 2.2 GB movie would not go up; the cap is now 10 GiB.
+        let store = test_store();
+        let alice = make_member(&store, "Alice");
+        for (size, ok) in [
+            (2 * 1024 * 1024 * 1024 + 1, true),
+            (MAX_BLOB_BYTES, true),
+            (MAX_BLOB_BYTES + 1, false),
+        ] {
+            let mut record = base_announcement(&alice, b"stand-in", 1_700_000_100);
+            record.size = size;
+            record.kind = "video".to_string();
+            record.library = true;
+            record.key_wraps.clear();
+            let envelope = build_blob_envelope(&alice, "phone", &record).unwrap();
+            let got = verify_blob_envelope(&store, &envelope, 1_700_000_200);
+            assert_eq!(got.is_ok(), ok, "size {size}: {got:?}");
+        }
+        assert_eq!(MAX_BLOB_BYTES, 10 * 1024 * 1024 * 1024);
+        assert_eq!(MAX_ONE_REQUEST_BLOB_BYTES, 2 * 1024 * 1024 * 1024);
+        // The chat caps are unchanged.
+        assert_eq!(MAX_CHAT_PHOTO_BYTES, 10 * 1024 * 1024);
+        assert_eq!(MAX_CHAT_VIDEO_BYTES, 50 * 1024 * 1024);
+    }
+
+    #[test]
+    fn a_fetched_blob_is_stored_only_if_it_hashes_to_its_id() {
+        let dir = scratch_dir("fetch");
+        let bytes: Vec<u8> = (0..3_000_000u32).map(|i| (i % 253) as u8).collect();
+        let id: [u8; 32] = Sha256::digest(&bytes).into();
+        let leftovers = || {
+            std::fs::read_dir(dir.join(PARTIAL_DIR))
+                .map(|d| d.count())
+                .unwrap_or(0)
+        };
+        // Wrong bytes: nothing stored, nothing left behind.
+        let mut wrong = bytes.clone();
+        wrong[1_500_000] ^= 1;
+        let err = blob_store_from_reader(&dir, &id, &mut wrong.as_slice(), MAX_BLOB_BYTES).unwrap_err();
+        assert!(err.to_string().contains("hash to"), "{err}");
+        assert!(!blob_has_bytes(&dir, &id));
+        // More than the cap: refused while it arrives.
+        let err = blob_store_from_reader(&dir, &id, &mut bytes.as_slice(), 1_000_000).unwrap_err();
+        assert!(err.to_string().contains("cap"), "{err}");
+        assert!(!blob_has_bytes(&dir, &id));
+        assert_eq!(leftovers(), 0);
+        // The right bytes: stored whole, and again is fine.
+        blob_store_from_reader(&dir, &id, &mut bytes.as_slice(), MAX_BLOB_BYTES).unwrap();
+        blob_store_from_reader(&dir, &id, &mut bytes.as_slice(), MAX_BLOB_BYTES).unwrap();
+        assert_eq!(std::fs::read(blob_path(&dir, &id)).unwrap(), bytes);
+        assert_eq!(leftovers(), 0);
+        // A different file under the same id is a collision, found by hash.
+        assert!(blob_store_bytes(&dir, &id, &wrong).is_err());
+        blob_store_bytes(&dir, &id, &bytes).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

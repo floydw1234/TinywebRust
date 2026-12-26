@@ -103,3 +103,57 @@ describe('uploading in pieces', () => {
     await uploadInPieces(data, send, () => {}, noWait)
   })
 })
+
+describe('uploading a picked file', () => {
+  it('reads the file one piece at a time, never whole', async () => {
+    const data = bytesOf(3500)
+    const reads: Array<[number, number | undefined]> = []
+    // A File whose whole-read fails the way a browser's does for 2 GB+.
+    class OnlySlices extends Blob {
+      override arrayBuffer(): Promise<ArrayBuffer> {
+        return Promise.reject(new DOMException('too big to read whole', 'NotReadableError'))
+      }
+      override slice(start?: number, end?: number): Blob {
+        reads.push([start ?? 0, end])
+        return new Blob([data.slice(start, end)])
+      }
+    }
+    const file = new OnlySlices([data])
+    const box = fakeBox(data.length)
+    await uploadInPieces(file, async (offset, piece) => box.take(offset, piece), () => {}, noWait)
+    expect(box.isStored()).toBe(true)
+    expect(Uint8Array.from(box.held)).toEqual(data)
+    expect(reads).toEqual([[0, 1000], [1000, 2000], [2000, 3000], [3000, 3500]])
+  })
+
+  it('says plainly when the file cannot be read, without retrying', async () => {
+    class Unreadable extends Blob {
+      override slice(): Blob {
+        const b = new Blob(['x'])
+        b.arrayBuffer = () => Promise.reject(new DOMException('gone', 'NotReadableError'))
+        return b
+      }
+    }
+    let sends = 0
+    await expect(
+      uploadInPieces(new Unreadable(['abc']), async () => { sends += 1; return { status: 200, json: { status: 'stored' }, text: '' } }, () => {}, noWait),
+    ).rejects.toThrow(/could not be read at 0 bytes \(NotReadableError\).*pick it again/)
+    expect(sends).toBe(0)
+  })
+})
+
+describe('hashing a picked file', () => {
+  it('hashes in slices to the same id as hashing the bytes whole', async () => {
+    const { sha256File, sha256Bytes, HASH_SLICE_BYTES } = await import('./watch')
+    // Just over two slices, so the slice edges are exercised.
+    const n = HASH_SLICE_BYTES * 2 + 12345
+    const data = new Uint8Array(n)
+    for (let i = 0; i < n; i += 4096) data[i] = (i / 4096) & 0xff
+    const seen: number[] = []
+    const { hash, size } = await sha256File(new Blob([data]), (p) => seen.push(p))
+    expect(size).toBe(n)
+    expect(Buffer.from(hash).toString('hex')).toBe(Buffer.from(sha256Bytes(data)).toString('hex'))
+    expect(seen.at(-1)).toBe(100)
+    expect(seen.length).toBe(3)
+  })
+})

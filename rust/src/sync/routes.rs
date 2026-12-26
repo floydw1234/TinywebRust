@@ -5,7 +5,7 @@ use crate::api::ApiState;
 use crate::api::http::{MAX_BODY_BYTES, Request, Response};
 use crate::api::auth::authenticate_enrolled;
 use crate::sync::{hex_decode, hex_decode_32};
-use crate::blobs::routes::blob_bytes_response;
+use crate::blobs::routes::blob_file_response;
 
 fn sync_reject(context: &str, reason: &str) {
     eprintln!("api sync: rejected {context}: {reason}");
@@ -219,8 +219,8 @@ pub(crate) fn handle_sync_blob(state: &ApiState, request: &Request) -> Response 
             Err(_) => return Response::json_error(500, "Store error"),
         }
     };
-    match crate::blobs::blob_read_bytes_capped(&state.blob_dir, &blob_id, announced_size) {
-        Ok(Some(bytes)) => blob_bytes_response(bytes, "application/octet-stream", None),
+    match crate::blobs::blob_file_capped(&state.blob_dir, &blob_id, announced_size) {
+        Ok(Some((path, len))) => blob_file_response(path, len, "application/octet-stream", None),
         Ok(None) => Response::json_error(404, "Blob not found"),
         Err(_) => Response::json_error(500, "Blob storage failed"),
     }

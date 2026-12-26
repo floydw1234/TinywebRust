@@ -1,6 +1,7 @@
 import { sha256 } from '@noble/hashes/sha2.js'
 import { currentSigner, signerReady, type RecordSigner } from './signer'
 import { computeEnvelopeDigest } from './envelope'
+import { readSlice } from './pieceUpload'
 import {
   CONTENT_BLOB_ANNOUNCEMENT,
   CONTENT_WATCH_LIBRARY_ITEM,
@@ -271,10 +272,26 @@ export async function buildWatchProgressEnvelope(args: {
   )
 }
 
-/** SHA-256 of file bytes (noble, not WebCrypto: the page may run on plain HTTP). */
-export async function sha256File(file: File): Promise<{ hash: Uint8Array; bytes: Uint8Array }> {
-  const bytes = new Uint8Array(await file.arrayBuffer())
-  return { hash: sha256(bytes), bytes }
+/** Bytes read and hashed at a time by `sha256File`. */
+export const HASH_SLICE_BYTES = 16 * 1024 * 1024
+
+/**
+ * SHA-256 of a file, read 16 MiB at a time (noble, not WebCrypto: the page
+ * may run on plain HTTP, and WebCrypto cannot hash in parts). The file is
+ * never read whole: a browser cannot read 2 GB or more in one go, and a
+ * movie may be 10 GB. `onProgress` gets the percent hashed.
+ */
+export async function sha256File(
+  file: Blob,
+  onProgress: (percent: number) => void = () => {},
+): Promise<{ hash: Uint8Array; size: number }> {
+  const hasher = sha256.create()
+  const size = file.size
+  for (let at = 0; at < size; at += HASH_SLICE_BYTES) {
+    hasher.update(await readSlice(file, at, Math.min(size, at + HASH_SLICE_BYTES)))
+    onProgress(Math.floor((Math.min(size, at + HASH_SLICE_BYTES) / size) * 100))
+  }
+  return { hash: hasher.digest(), size }
 }
 
 /** SHA-256 of raw bytes (a blob's id is the hash of its bytes). */

@@ -168,7 +168,7 @@ pub(crate) fn opens_without_dev_key(bench_dir: &std::path::Path, method: &str, p
 pub(crate) fn see_other(location: &str, extra: Vec<(String, String)>) -> Response {
     let mut extra_headers = vec![("Location".to_string(), location.to_string())];
     extra_headers.extend(extra);
-    Response { status: 302, content_type: None, body: Vec::new(), extra_headers, suppress_body: false }
+    Response { status: 302, content_type: None, body: Vec::new(), extra_headers, suppress_body: false, file_body: None }
 }
 
 /// Whether the request is signed, by a member key/// Whether the request is signed, by a member key (`X-User-Pubkey`) or by
@@ -199,6 +199,7 @@ pub(crate) fn dev_gate_unauthorized() -> Response {
         body: b"Unauthorized: a valid API key is required.".to_vec(),
         extra_headers: Vec::new(),
         suppress_body: false,
+            file_body: None,
     }
 }
 
@@ -354,6 +355,7 @@ pub(crate) fn bench_serve_file(
                 ("Cache-Control".to_string(), cache.to_string()),
             ],
             suppress_body: true,
+            file_body: None,
         });
     }
     BenchServe::Served(Response {
@@ -366,6 +368,7 @@ pub(crate) fn bench_serve_file(
             ("Last-Modified".to_string(), format_http_date(mtime)),
         ],
         suppress_body: request.method == "HEAD",
+        file_body: None,
     })
 }
 

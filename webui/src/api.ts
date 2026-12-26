@@ -1,5 +1,5 @@
 import sodium from 'libsodium-wrappers'
-import { uploadInPieces, xhrPieceSender, type SendPiece } from './utils/pieceUpload'
+import { sourceSize, uploadInPieces, xhrPieceSender, type SendPiece, type UploadSource } from './utils/pieceUpload'
 import { signRequest } from './utils/requestAuth'
 import { buildDeviceRevocationAuth, type DeviceRevocationAuth } from './utils/deviceCert'
 import { decryptPayload } from './utils/encryption'
@@ -1339,7 +1339,7 @@ export async function fetchBlobBytes(blobIdHex: string): Promise<Uint8Array> {
  */
 export async function uploadBlob(
   blobIdHex: string,
-  bytes: Uint8Array,
+  source: UploadSource,
   onProgress: (percent: number) => void,
 ): Promise<unknown> {
   const path = `/blobs/${blobIdHex}`
@@ -1357,11 +1357,11 @@ export async function uploadBlob(
         }
       : xhrPieceSender(`${getBaseUrl()}${path}`, (query, piece) => signRequest('PUT', path, query, piece))
   try {
-    await uploadInPieces(bytes, send, onProgress)
+    await uploadInPieces(source, send, onProgress)
   } catch (e) {
     throw new Error(`Blob upload failed: ${(e as Error).message}`)
   }
-  return { status: 'stored', blob_id: blobIdHex, size: bytes.length }
+  return { status: 'stored', blob_id: blobIdHex, size: sourceSize(source) }
 }
 
 // ---- Backup keys (BK1) ----

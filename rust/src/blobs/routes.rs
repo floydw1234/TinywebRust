@@ -52,22 +52,32 @@ pub(crate) fn handle_blob_put(state: &ApiState, request: &Request, blob_id_hex: 
     if let Some(offset) = request.query_var("offset") {
         return put_piece(state, request, &blob_id, blob_id_hex, &offset);
     }
-    // Oversize: the declared length (when sent) and the
-    // received length are both checked against the 2 GiB cap.
+    // Oversize: the declared length (when sent) and the received length
+    // are both checked against the one-request cap. A bigger blob (up to
+    // MAX_BLOB_BYTES) goes up in pieces instead.
+    let too_big = || {
+        Response::json_error(
+            413,
+            "Blob too large for one request; send it in pieces (PUT ?offset=N)",
+        )
+    };
     if let Some(declared) = request
         .header("Content-Length")
         .and_then(|v| v.parse::<u64>().ok())
     {
-        if let Err(e) = crate::blobs::check_blob_len(declared, crate::blobs::MAX_BLOB_BYTES) {
+        if let Err(e) =
+            crate::blobs::check_blob_len(declared, crate::blobs::MAX_ONE_REQUEST_BLOB_BYTES)
+        {
             blobs_reject("put", &format!("blob {}: {e}", blob_id_hex));
-            return Response::json_error(413, "Blob too large");
+            return too_big();
         }
     }
-    if let Err(e) =
-        crate::blobs::check_blob_len(request.body.len() as u64, crate::blobs::MAX_BLOB_BYTES)
-    {
+    if let Err(e) = crate::blobs::check_blob_len(
+        request.body.len() as u64,
+        crate::blobs::MAX_ONE_REQUEST_BLOB_BYTES,
+    ) {
         blobs_reject("put", &format!("blob {}: {e}", blob_id_hex));
-        return Response::json_error(413, "Blob too large");
+        return too_big();
     }
     let announced = {
         let store = crate::store::lock_store(&state.store);
@@ -304,8 +314,10 @@ pub(crate) fn handle_blob_get(state: &ApiState, request: &Request, blob_id_hex: 
             _ => "application/octet-stream".to_string(),
         }
     };
-    match crate::blobs::blob_read_bytes_capped(&state.blob_dir, &blob_id, announced_size) {
-        Ok(Some(bytes)) => blob_bytes_response(bytes, &content_type, request.header("Range")),
+    match crate::blobs::blob_file_capped(&state.blob_dir, &blob_id, announced_size) {
+        Ok(Some((path, len))) => {
+            blob_file_response(path, len, &content_type, request.header("Range"))
+        }
         Ok(None) => {
             blobs_reject(
                 "get",
@@ -350,18 +362,27 @@ fn parse_range(header: Option<&str>, len: u64) -> RangeOutcome {
     RangeOutcome::Partial(start, end.min(len - 1))
 }
 
-pub(crate) fn blob_bytes_response(bytes: Vec<u8>, content_type: &str, range: Option<&str>) -> Response {
-    let len = bytes.len() as u64;
+/// A blob's answer, read from its file as it goes out: `len` is how many of
+/// the file's bytes count (the announced size). A Range asks for a slice,
+/// which is all a player seeking into a long movie fetches.
+pub(crate) fn blob_file_response(
+    path: std::path::PathBuf,
+    len: u64,
+    content_type: &str,
+    range: Option<&str>,
+) -> Response {
+    let file = |offset: u64, n: u64| Some(crate::api::FileBody { path: path.clone(), offset, len: n });
     match parse_range(range, len) {
         RangeOutcome::Partial(s, e) => Response {
             status: 206,
             content_type: Some(content_type.to_string()),
-            body: bytes[s as usize..=e as usize].to_vec(),
+            body: Vec::new(),
             extra_headers: vec![
                 ("Accept-Ranges".to_string(), "bytes".to_string()),
                 ("Content-Range".to_string(), format!("bytes {s}-{e}/{len}")),
             ],
             suppress_body: false,
+            file_body: file(s, e - s + 1),
         },
         RangeOutcome::Unsatisfiable => Response {
             status: 416,
@@ -372,13 +393,15 @@ pub(crate) fn blob_bytes_response(bytes: Vec<u8>, content_type: &str, range: Opt
                 ("Content-Range".to_string(), format!("bytes */{len}")),
             ],
             suppress_body: false,
+            file_body: None,
         },
         RangeOutcome::Full => Response {
             status: 200,
             content_type: Some(content_type.to_string()),
-            body: bytes,
+            body: Vec::new(),
             extra_headers: vec![("Accept-Ranges".to_string(), "bytes".to_string())],
             suppress_body: false,
+            file_body: file(0, len),
         },
     }
 }

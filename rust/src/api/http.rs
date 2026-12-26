@@ -14,7 +14,7 @@ pub const MAX_BODY_BYTES: usize = 1024 * 1024;
 /// this method and path (streaming cap; matches handler limits).
 pub fn inbound_body_byte_limit(method: &str, path: &str) -> usize {
     if is_blob_put(method, path) {
-        crate::blobs::MAX_BLOB_BYTES as usize
+        crate::blobs::MAX_ONE_REQUEST_BLOB_BYTES as usize
     } else {
         MAX_BODY_BYTES
     }
@@ -34,7 +34,7 @@ fn is_blob_put(method: &str, path: &str) -> bool {
 
 fn payload_too_large_response(method: &str, path: &str) -> Response {
     let msg = if is_blob_put(method, path) {
-        "Blob too large"
+        "Blob too large for one request; send it in pieces (PUT ?offset=N)"
     } else if method.eq_ignore_ascii_case("POST") && path == "/sync/pull" {
         "Body too large"
     } else {
@@ -127,6 +127,39 @@ pub struct Response {
     /// HEAD answer: headers (incl. Content-Length) describe
     /// the body a GET would return, but no body goes on the wire.
     pub suppress_body: bool,
+    /// A body read from disk as it is written, instead of `body`: a
+    /// movie may be many gigabytes and must never be held in memory.
+    pub file_body: Option<FileBody>,
+}
+
+/// `len` bytes of the file at `path`, starting at `offset`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FileBody {
+    pub path: std::path::PathBuf,
+    pub offset: u64,
+    pub len: u64,
+}
+
+impl Response {
+    /// How many body bytes this answer carries (what Content-Length says).
+    pub fn body_len(&self) -> u64 {
+        match &self.file_body {
+            Some(file) => file.len,
+            None => self.body.len() as u64,
+        }
+    }
+
+    /// The body bytes as they go on the wire, read from the file when the
+    /// answer has a file body (tests compare what a client would receive).
+    #[cfg(test)]
+    pub(crate) fn wire_body(&self) -> Vec<u8> {
+        let mut out = Vec::new();
+        match &self.file_body {
+            Some(file) => write_file_body(&mut out, file).expect("file body readable"),
+            None => out.extend_from_slice(&self.body),
+        }
+        out
+    }
 }
 
 impl Response {
@@ -137,6 +170,7 @@ impl Response {
             body: body.into().into_bytes(),
             extra_headers: Vec::new(),
             suppress_body: false,
+            file_body: None,
         }
     }
     pub(crate) fn json_error(status: u16, error: &str) -> Self {
@@ -167,6 +201,7 @@ impl Response {
             body: body.as_bytes().to_vec(),
             extra_headers: Vec::new(),
             suppress_body: false,
+            file_body: None,
         }
     }
     pub(crate) fn protobuf(status: u16, body: Vec<u8>) -> Self {
@@ -176,6 +211,7 @@ impl Response {
             body,
             extra_headers: Vec::new(),
             suppress_body: false,
+            file_body: None,
         }
     }
     pub(crate) fn empty(status: u16) -> Self {
@@ -185,6 +221,7 @@ impl Response {
             body: Vec::new(),
             extra_headers: Vec::new(),
             suppress_body: false,
+            file_body: None,
         }
     }
 }
@@ -219,7 +256,7 @@ pub(crate) fn write_response(
         "HTTP/1.1 {} {}\r\nAccess-Control-Allow-Origin: *\r\nContent-Length: {}\r\nConnection: {}\r\n",
         response.status,
         reason_phrase(response.status),
-        response.body.len(),
+        response.body_len(),
         connection
     );
     if let Some(content_type) = &response.content_type {
@@ -231,9 +268,36 @@ pub(crate) fn write_response(
     head.push_str("\r\n");
     stream.write_all(head.as_bytes())?;
     if !response.suppress_body {
-        stream.write_all(&response.body)?;
+        match &response.file_body {
+            Some(file) => write_file_body(stream, file)?,
+            None => stream.write_all(&response.body)?,
+        }
     }
     stream.flush()
+}
+
+/// Copy a file body onto the wire in 1 MiB pieces. Content-Length is
+/// already sent, so a file that is shorter than promised (cut while
+/// being served) is an error: the connection must not be reused.
+fn write_file_body(stream: &mut impl Write, file: &FileBody) -> std::io::Result<()> {
+    use std::io::Seek as _;
+    let mut source = std::fs::File::open(&file.path)?;
+    source.seek(std::io::SeekFrom::Start(file.offset))?;
+    let mut left = file.len;
+    let mut buf = vec![0u8; 1 << 20];
+    while left > 0 {
+        let want = left.min(buf.len() as u64) as usize;
+        let n = source.read(&mut buf[..want])?;
+        if n == 0 {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::UnexpectedEof,
+                format!("{} ended {left} bytes early", file.path.display()),
+            ));
+        }
+        stream.write_all(&buf[..n])?;
+        left -= n as u64;
+    }
+    Ok(())
 }
 
 /// Outcome of reading one HTTP request from the wire.

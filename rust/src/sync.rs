@@ -1553,6 +1553,22 @@ pub trait SyncBlobStore {
     /// the ciphertext, so a corrupt or forged transfer fails
     /// here and stores nothing.
     fn put(&self, id: &[u8; 32], bytes: &[u8]) -> std::result::Result<(), String>;
+    /// Store a blob read from `source` as it arrives (a movie may be many
+    /// gigabytes). The same check as [`Self::put`]: the bytes must hash to
+    /// the id, and nothing is stored when they do not. This default holds
+    /// the bytes in memory; the node's directory store writes them to disk.
+    fn put_from(&self, id: &[u8; 32], source: &mut dyn std::io::Read) -> std::result::Result<(), String> {
+        use std::io::Read as _;
+        let mut bytes = Vec::new();
+        source
+            .take(crate::blobs::MAX_BLOB_BYTES + 1)
+            .read_to_end(&mut bytes)
+            .map_err(|e| format!("blob read: {e}"))?;
+        if bytes.len() as u64 > crate::blobs::MAX_BLOB_BYTES {
+            return Err("blob runs past the blob cap".to_string());
+        }
+        self.put(id, &bytes)
+    }
 }
 
 /// The node's blob directory, as a [`SyncBlobStore`].
@@ -1600,6 +1616,11 @@ impl SyncBlobStore for DirBlobStore {
     fn put(&self, id: &[u8; 32], bytes: &[u8]) -> std::result::Result<(), String> {
         DirBlobStore::put(self, id, bytes)
     }
+
+    fn put_from(&self, id: &[u8; 32], source: &mut dyn std::io::Read) -> std::result::Result<(), String> {
+        crate::blobs::blob_store_from_reader(&self.dir, id, source, crate::blobs::MAX_BLOB_BYTES)
+            .map_err(|e| format!("{e}"))
+    }
 }
 
 /// The HTTP half of a sync round, abstracted so the round
@@ -1617,6 +1638,12 @@ pub trait SyncTransport {
     /// query string; node auth signs the bare path, which
     /// matches how the server parses requests.
     fn get_bytes(&self, path: &str) -> std::result::Result<Vec<u8>, String>;
+    /// [`Self::get_bytes`] as a stream, for blobs: a movie may be many
+    /// gigabytes, so it goes to disk as it arrives and is never held whole.
+    fn get_stream(&self, path: &str) -> std::result::Result<Box<dyn std::io::Read + '_>, String> {
+        let bytes = self.get_bytes(path)?;
+        Ok(Box::new(std::io::Cursor::new(bytes)))
+    }
 }
 
 /// What one sync round with one peer did.
@@ -1799,8 +1826,8 @@ pub fn sync_with_peer_and_home_validator<T: SyncTransport, I: FnMut(&Envelope) -
         want_blobs.dedup();
         for id in &want_blobs {
             let path = format!("/sync/blob?id={}", hex_encode(id));
-            match transport.get_bytes(&path) {
-                Ok(bytes) => match blobs.put(id, &bytes) {
+            match transport.get_stream(&path) {
+                Ok(mut source) => match blobs.put_from(id, &mut source) {
                     Ok(()) => blobs_pulled += 1,
                     Err(_) => blobs_failed += 1,
                 },
@@ -2007,6 +2034,8 @@ pub struct HttpSyncTransport {
     node_pubkey: [u8; 32],
     signing_key: SigningKey,
     agent: ureq::Agent,
+    /// For blob transfers, which may take hours: limited on silence only.
+    blob_agent: ureq::Agent,
 }
 
 impl HttpSyncTransport {
@@ -2034,12 +2063,15 @@ impl HttpSyncTransport {
         signing_key: SigningKey,
     ) -> std::result::Result<Self, String> {
         let agent = crate::tls_ureq::agent_for_address(&base_url, tls_cert_sha256, patience)?;
+        let blob_agent =
+            crate::tls_ureq::stall_agent_for_address(&base_url, tls_cert_sha256, patience)?;
         Ok(Self {
             base_url,
             path_prefix: String::new(),
             node_pubkey,
             signing_key,
             agent,
+            blob_agent,
         })
     }
 
@@ -2063,12 +2095,20 @@ impl HttpSyncTransport {
             test_ca_der,
             resolve_to,
         )?;
+        let blob_agent = crate::tls_ureq::stall_agent_for_address_with_test_trust(
+            &base_url,
+            tls_cert_sha256,
+            std::time::Duration::from_secs(30),
+            test_ca_der,
+            resolve_to,
+        )?;
         Ok(Self {
             base_url,
             path_prefix: String::new(),
             node_pubkey,
             signing_key,
             agent,
+            blob_agent,
         })
     }
 
@@ -2203,6 +2243,20 @@ impl SyncTransport for HttpSyncTransport {
         std::io::Read::read_to_end(&mut reader, &mut buf)
             .map_err(|e| format!("sync GET {path}: read: {e}"))?;
         Ok(buf)
+    }
+
+    fn get_stream(&self, path: &str) -> std::result::Result<Box<dyn std::io::Read + '_>, String> {
+        let (pk, sig, ts) = self.auth_headers("GET", path, &[]);
+        let reader = self
+            .blob_agent
+            .get(&format!("{}{}{}", self.base_url, self.path_prefix, path))
+            .set("X-Node-Pubkey", &pk)
+            .set("X-Node-Signature", &sig)
+            .set("X-Node-Timestamp", &ts)
+            .call()
+            .map_err(|e| format!("sync GET {path}: {e}"))?
+            .into_reader();
+        Ok(reader)
     }
 }
 
@@ -4549,6 +4603,21 @@ mod tests {
         u16,
         std::sync::Arc<Mutex<Store>>,
     ) {
+        public_peer_fixture_in(node_key, records, None)
+    }
+
+    /// [`public_peer_fixture`] whose box keeps its blobs in `blob_dir`.
+    fn public_peer_fixture_in(
+        node_key: SigningKey,
+        records: &[Envelope],
+        blob_dir: Option<std::path::PathBuf>,
+    ) -> (
+        crate::api::ApiServer,
+        Vec<u8>,
+        String,
+        u16,
+        std::sync::Arc<Mutex<Store>>,
+    ) {
         use std::net::TcpListener;
         const PUBLIC_HOST: &str = "sync-peer.example.org";
         let ca_key = rcgen::KeyPair::generate().unwrap();
@@ -4595,7 +4664,7 @@ mod tests {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let port = listener.local_addr().unwrap().port();
         drop(listener);
-        let state = crate::api::ApiState::new(
+        let mut state = crate::api::ApiState::new(
             store.clone(),
             crate::validation::GossipValidationConfig {
                 max_clock_skew_seconds: 300,
@@ -4605,6 +4674,9 @@ mod tests {
         )
         .with_tls_cert_sha256(Some(leaf_pin.clone()))
         .with_node_identity(PUBLIC_HOST.to_string(), port, 9000, Some(node_pk));
+        if let Some(dir) = blob_dir {
+            state.blob_dir = dir;
+        }
         let server =
             crate::api::ApiServer::start(port, state, server_config).expect("https server");
         (server, ca_cert.der().to_vec(), leaf_pin, port, store)
@@ -4679,6 +4751,52 @@ mod tests {
                 .as_deref(),
             Some(stored_pin.as_str())
         );
+    }
+
+    /// Will, Dec 25: movies of more than 2 GB. Over real HTTPS, a box pulls
+    /// a movie from its peer as a stream written to disk (DirBlobStore),
+    /// in many reads, and keeps it only because it hashes to its id.
+    #[test]
+    fn https_sync_streams_a_big_blob_to_disk() {
+        const PUBLIC_HOST: &str = "sync-peer.example.org";
+        let node_b = SigningKey::from_bytes(&[0xB9; 32]);
+        let node_b_pk = node_b.verifying_key().to_bytes();
+        let node_a = SigningKey::from_bytes(&[0xA9; 32]);
+        let node_a_pk = node_a.verifying_key().to_bytes();
+        let scratch = std::env::temp_dir().join(format!("tinyweb-bigsync-{}", std::process::id()));
+        let (peer_dir, local_dir) = (scratch.join("peer"), scratch.join("local"));
+        std::fs::create_dir_all(&peer_dir).unwrap();
+        std::fs::create_dir_all(&local_dir).unwrap();
+        // 24 MiB of varied bytes: many 1 MiB reads on both ends.
+        let movie: Vec<u8> = (0..24u32 * 1024 * 1024).map(|i| (i.wrapping_mul(2_654_435_761) >> 13) as u8).collect();
+        let movie_id: [u8; 32] = Sha256::digest(&movie).into();
+        std::fs::write(crate::blobs::blob_path(&peer_dir, &movie_id), &movie).unwrap();
+        let (_server, test_ca_der, leaf_pin, port, peer_store) =
+            public_peer_fixture_in(node_b, &[], Some(peer_dir));
+        {
+            let peer = peer_store.lock().unwrap();
+            peer.node_trust_add(&node_a_pk, Some("client"), "seed").unwrap();
+            announce_blob_on_disk(&peer, &movie_id, movie.len() as u64);
+        }
+        let local = std::sync::Arc::new(Mutex::new(test_store()));
+        wire_paired_peer_with_pin(&local.lock().unwrap(), PUBLIC_HOST, &node_b_pk, port, &leaf_pin);
+        let mut ingest = |_: &Envelope| Ok(());
+        let transport = HttpSyncTransport::new_https_with_test_trust(
+            format!("https://{PUBLIC_HOST}:{port}"),
+            Some(&leaf_pin),
+            node_a_pk,
+            node_a,
+            &test_ca_der,
+            std::net::SocketAddr::from(([127, 0, 0, 1], port)),
+        )
+        .expect("transport");
+        let local_blobs = DirBlobStore { dir: local_dir.clone() };
+        let report = sync_with_peer(&local, &transport, &mut ingest, &local_blobs).expect("sync");
+        assert_eq!((report.blobs_pulled, report.blobs_failed), (1, 0));
+        assert_eq!(std::fs::read(crate::blobs::blob_path(&local_dir, &movie_id)).unwrap(), movie);
+        let partial = local_dir.join(crate::blobs::PARTIAL_DIR);
+        assert_eq!(std::fs::read_dir(&partial).map(|d| d.count()).unwrap_or(0), 0);
+        let _ = std::fs::remove_dir_all(&scratch);
     }
 
     /// A public-hostname peer needs no pin at all: `for_peer`

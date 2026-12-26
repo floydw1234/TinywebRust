@@ -355,8 +355,8 @@ export default function Watch({ identity, dev = false, active = true }: Props) {
     let posterNote = ''
     try {
       await sodium.ready
-      say('Reading the file…')
-      const { hash, bytes } = await sha256File(file)
+      say('Checking the file…')
+      const { hash, size } = await sha256File(file, (p) => say(`Checking the file… ${p}%`))
       const blobIdHex = toHex(hash)
       const runtime = await probeRuntimeSeconds(file)
       const itemId = sodium.randombytes_buf(16)
@@ -371,12 +371,12 @@ export default function Watch({ identity, dev = false, active = true }: Props) {
         posterNote = ' It has no picture yet.'
       }
 
-      say(`Uploading ${sizeText(bytes.length)}…`)
+      say(`Uploading ${sizeText(size)}…`)
       setUploadPct(0)
-      await submitContent(await buildLibraryBlobEnvelope({ blobId: hash, size: bytes.length, filename: file.name }))
-      await uploadBlob(blobIdHex, bytes, (p) => {
+      await submitContent(await buildLibraryBlobEnvelope({ blobId: hash, size, filename: file.name }))
+      await uploadBlob(blobIdHex, file, (p) => {
         setUploadPct(p)
-        say(`${Math.floor(p)}% · ${sizeText((bytes.length * p) / 100)} of ${sizeText(bytes.length)}`)
+        say(`${Math.floor(p)}% · ${sizeText((size * p) / 100)} of ${sizeText(size)}`)
       })
 
       let posterBlobId: Uint8Array | undefined

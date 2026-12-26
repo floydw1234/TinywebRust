@@ -33,6 +33,9 @@ export function FilePick(props: { accept: string; onFile: (f: File) => void; hav
   )
 }
 
+/** The biggest movie the box takes (its MAX_BLOB_BYTES, 10 GiB). */
+export const MAX_MOVIE_BYTES = 10 * 1024 * 1024 * 1024
+
 export function sizeText(n: number): string {
   return n >= 1e9 ? `${(n / 1e9).toFixed(1)} GB` : `${Math.max(1, Math.round(n / 1e6))} MB`
 }
@@ -81,6 +84,10 @@ export function VideoForm(props: {
   const take = (f: File) => {
     if (!isMp4(f)) {
       setBad('That file is not an MP4. Convert it to MP4 (H.264 and AAC) first, then add it.')
+      return
+    }
+    if (f.size > MAX_MOVIE_BYTES) {
+      setBad(`That file is ${sizeText(f.size)}; the most a movie can be is 10 GB. Make a smaller copy first, then add it.`)
       return
     }
     setBad('')

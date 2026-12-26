@@ -11,6 +11,32 @@
 /** Bytes per piece: well under Cloudflare's 100 MB request cap. */
 export const PIECE_BYTES = 48 * 1024 * 1024
 
+/**
+ * What can be uploaded: bytes already in memory (a poster picture), or a
+ * file the person picked. A file is read one piece at a time and never as
+ * a whole: a browser cannot read a movie of 2 GB or more in one go (it
+ * fails with NotReadableError), and a 10 GB movie must not sit in memory.
+ */
+export type UploadSource = Uint8Array | Blob
+
+/** How many bytes `source` holds. */
+export function sourceSize(source: UploadSource): number {
+  return source instanceof Uint8Array ? source.length : source.size
+}
+
+/** Bytes `start` to `end` of `source`. */
+export async function readSlice(source: UploadSource, start: number, end: number): Promise<Uint8Array> {
+  if (source instanceof Uint8Array) return source.subarray(start, end)
+  try {
+    return new Uint8Array(await source.slice(start, end).arrayBuffer())
+  } catch (e) {
+    throw new Error(
+      `the file could not be read at ${start} bytes (${(e as Error).name || 'error'}); ` +
+        'if it was moved, renamed or is still downloading, pick it again',
+    )
+  }
+}
+
 /** What the box said about one piece. `status` 0 means it never got there. */
 export interface PieceAnswer {
   status: number
@@ -33,12 +59,12 @@ export interface PieceOptions {
 const defaultSleep = (ms: number) => new Promise<void>((r) => setTimeout(r, ms))
 
 /**
- * Upload `bytes` in pieces through `send`. Resolves once the box answers
+ * Upload `source` in pieces through `send`. Resolves once the box answers
  * `stored`; rejects with the box's reason on a refusal, or after `attempts`
  * failed tries in a row at one place.
  */
 export async function uploadInPieces(
-  bytes: Uint8Array,
+  source: UploadSource,
   send: SendPiece,
   onProgress: (percent: number) => void,
   opts: PieceOptions = {},
@@ -47,13 +73,14 @@ export async function uploadInPieces(
   const attempts = opts.attempts ?? 6
   const backoffMs = opts.backoffMs ?? ((n: number) => Math.min(30_000, 1000 * 2 ** (n - 1)))
   const sleep = opts.sleep ?? defaultSleep
-  const size = bytes.length
+  const size = sourceSize(source)
   const report = (done: number) => onProgress(size === 0 ? 100 : Math.min(100, Math.floor((done / size) * 100)))
   let offset = 0
   let failures = 0
   let lastProblem = ''
   for (;;) {
-    const piece = bytes.subarray(offset, Math.min(size, offset + pieceBytes))
+    // A file that cannot be read is not a network problem: no retry.
+    const piece = await readSlice(source, offset, Math.min(size, offset + pieceBytes))
     let answer: PieceAnswer
     try {
       answer = await send(offset, piece, (sent) => report(offset + sent))
@@ -120,8 +147,9 @@ export function xhrPieceSender(
       }
       xhr.onerror = () => resolve({ status: 0, json: null, text: 'network error' })
       xhr.ontimeout = () => resolve({ status: 0, json: null, text: 'timed out' })
-      // A copy: the piece is a view into the whole file.
-      xhr.send(piece.slice().buffer as ArrayBuffer)
+      // A copy when the piece is a view into bigger bytes.
+      const whole = piece.byteOffset === 0 && piece.byteLength === piece.buffer.byteLength
+      xhr.send((whole ? piece : piece.slice()).buffer as ArrayBuffer)
     })
   }
 }

@@ -949,7 +949,7 @@ fn bench_gate_matrix() {
     // Header and cookie each pass; the developer page served no-cache.
     let resp = router.handle(&req_with("GET", "/dev.html", "", &[("x-api-key", "test-dev-key")]));
     assert_eq!(resp.status, 200);
-    assert_eq!(resp.body, b"<html>bench</html>");
+    assert_eq!(resp.wire_body(), b"<html>bench</html>");
     assert!(resp
         .extra_headers
         .iter()
@@ -1096,7 +1096,7 @@ fn bench_static_serving_and_guards() {
     // Hashed asset: immutable caching + JS content type.
     let resp = router.handle(&req_with("GET", "/assets/app-a1b2c3d4.js", "", &auth));
     assert_eq!(resp.status, 200);
-    assert_eq!(resp.body, b"console.log(1)");
+    assert_eq!(resp.wire_body(), b"console.log(1)");
     assert_eq!(
         resp.content_type.as_deref(),
         Some("text/javascript; charset=utf-8")
@@ -1106,7 +1106,7 @@ fn bench_static_serving_and_guards() {
     // Client-route fallback serves the developer page (behind the key).
     let resp = router.handle(&req_with("GET", "/some/spa/route", "", &auth));
     assert_eq!(resp.status, 200);
-    assert_eq!(resp.body, b"<html>bench</html>");
+    assert_eq!(resp.wire_body(), b"<html>bench</html>");
     // Traversal, encoded traversal and dotfiles: JSON 404, no bytes.
     for path in ["/../.secret", "/%2e%2e/.secret", "/.secret", "/assets/../.secret"] {
         let resp = router.handle(&req_with("GET", path, "", &auth));
@@ -1159,7 +1159,7 @@ fn bench_api_compat_and_disabled_default() {
     let via_api = router.handle(&req_with("GET", "/api/health", "", &auth));
     let direct = router.handle(&bare_request("GET", "/health"));
     assert_eq!(via_api.status, 200);
-    assert_eq!(via_api.body, direct.body);
+    assert_eq!(via_api.wire_body(), direct.body);
     // Unknown /api path: JSON 404, never HTML.
     let resp = router.handle(&req_with("GET", "/api/definitely-not-a-route", "", &auth));
     assert_eq!(resp.status, 404);
@@ -1195,7 +1195,7 @@ fn bench_blob_exemption_through_router() {
         &[],
     ));
     assert_eq!(got.status, 200, "{}", String::from_utf8_lossy(&got.body));
-    assert_eq!(got.body, file);
+    assert_eq!(got.wire_body(), file);
     // Range through the exemption.
     let mut range_req = req_with(
         "GET",
@@ -1206,7 +1206,7 @@ fn bench_blob_exemption_through_router() {
     range_req.headers.insert("range".to_string(), "bytes=0-9".to_string());
     let ranged = router.handle(&range_req);
     assert_eq!(ranged.status, 206);
-    assert_eq!(ranged.body, file[0..10].to_vec());
+    assert_eq!(ranged.wire_body(), file[0..10].to_vec());
     assert!(ranged
         .extra_headers
         .iter()
@@ -1228,7 +1228,7 @@ fn bench_blob_exemption_through_router() {
         &[],
     ));
     assert_eq!(root.status, 200);
-    assert_eq!(root.body, file);
+    assert_eq!(root.wire_body(), file);
     // Token minted for one blob does not authorize another.
     let wrong = router.handle(&req_with(
         "GET",
@@ -12866,7 +12866,7 @@ fn blob_upload_download_round_trip_byte_exact() {
 
     let got = get_blob(&state, &parent, &blob_id_hex);
     assert_eq!(got.status, 200);
-    assert_eq!(got.body, ciphertext);
+    assert_eq!(got.wire_body(), ciphertext);
     assert_eq!(
         got.content_type.as_deref(),
         Some("application/octet-stream")
@@ -12889,7 +12889,7 @@ fn blob_wrong_hash_and_size_and_oversize_refused() {
     // Shorter body: size mismatch.
     let resp = put_blob(&state, &parent, &blob_id_hex, b"short");
     assert_eq!(resp.status, 400);
-    // Declared oversize (2 GiB cap) with a small body: 413.
+    // Declared oversize (past the one-request cap) with a small body: 413.
     let path = format!("/blobs/{blob_id_hex}");
     let mut req = signed_request_with_body(
         &parent.signing,
@@ -12902,7 +12902,7 @@ fn blob_wrong_hash_and_size_and_oversize_refused() {
     );
     req.headers.insert(
         "content-length".to_string(),
-        (crate::blobs::MAX_BLOB_BYTES + 1).to_string(),
+        (crate::blobs::MAX_ONE_REQUEST_BLOB_BYTES + 1).to_string(),
     );
     assert_eq!(handle_request(&state, &req).status, 413);
     // Nothing was stored by any refusal.
@@ -12915,7 +12915,7 @@ fn inbound_body_byte_limit_pins() {
     let blob_path = format!("/blobs/{}", "ab".repeat(32));
     assert_eq!(
         inbound_body_byte_limit("PUT", &blob_path),
-        crate::blobs::MAX_BLOB_BYTES as usize
+        crate::blobs::MAX_ONE_REQUEST_BLOB_BYTES as usize
     );
     assert_eq!(inbound_body_byte_limit("POST", "/content/submit"), MAX_BODY_BYTES);
     assert_eq!(inbound_body_byte_limit("POST", "/sync/pull"), MAX_BODY_BYTES);
@@ -12935,7 +12935,7 @@ fn a_blob_through_the_test_ui_gets_the_blob_limit() {
     ] {
         assert_eq!(
             inbound_body_byte_limit("PUT", &path),
-            crate::blobs::MAX_BLOB_BYTES as usize,
+            crate::blobs::MAX_ONE_REQUEST_BLOB_BYTES as usize,
             "{path}"
         );
     }
@@ -13037,7 +13037,7 @@ fn a_big_blob_goes_up_in_pieces_and_counts_only_when_whole() {
 
     let got = get_blob(&state, &parent, &id);
     assert_eq!(got.status, 200);
-    assert_eq!(got.body, ciphertext);
+    assert_eq!(got.wire_body(), ciphertext);
     assert!(!crate::blobs::partial_path(&state.blob_dir, &record.blob_id).exists());
     // The last piece again (its answer lost): still stored.
     let (status, body) = put_piece(&state, &parent, &id, 8000, &ciphertext[8000..]);
@@ -13398,7 +13398,7 @@ fn oversized_blob_put_rejected_during_read_without_handler() {
         "PUT",
         &format!("/blobs/{blob_id_hex}"),
         &headers,
-        crate::blobs::MAX_BLOB_BYTES as usize + 1,
+        crate::blobs::MAX_ONE_REQUEST_BLOB_BYTES as usize + 1,
     );
     assert_eq!(get_blob(&state, &parent, &blob_id_hex).status, 404);
     let _ = std::fs::remove_dir_all(&state.blob_dir);
@@ -13420,7 +13420,7 @@ fn blob_get_served_bytes_capped_at_announced_size() {
     std::fs::write(&path, &poisoned).unwrap();
     let got = get_blob(&state, &parent, &blob_id_hex);
     assert_eq!(got.status, 200);
-    assert_eq!(got.body, ciphertext);
+    assert_eq!(got.wire_body(), ciphertext);
     let _ = std::fs::remove_dir_all(&state.blob_dir);
 }
 
@@ -14079,31 +14079,31 @@ fn watch_item_create_list_tombstone_and_range_forms() {
     // Full GET: correct Content-Type + Accept-Ranges, byte-exact.
     let full = get_range(&state, &child, &blob_hex, None);
     assert_eq!(full.status, 200);
-    assert_eq!(full.body, file);
+    assert_eq!(full.wire_body(), file);
     assert_eq!(full.content_type.as_deref(), Some("video/mp4"));
     assert_eq!(header_of(&full, "Accept-Ranges"), "bytes");
 
     // Prefix range bytes=0-9
     let r = get_range(&state, &child, &blob_hex, Some("bytes=0-9"));
-    assert_eq!(r.status, 206); assert_eq!(r.body, file[0..10].to_vec());
+    assert_eq!(r.status, 206); assert_eq!(r.wire_body(), file[0..10].to_vec());
     assert_eq!(header_of(&r, "Content-Range"), "bytes 0-9/100");
     assert_eq!(header_of(&r, "Accept-Ranges"), "bytes");
     assert_eq!(r.content_type.as_deref(), Some("video/mp4"));
     // Open-ended bytes=90-
     let r = get_range(&state, &child, &blob_hex, Some("bytes=90-"));
-    assert_eq!(r.status, 206); assert_eq!(r.body, file[90..].to_vec());
+    assert_eq!(r.status, 206); assert_eq!(r.wire_body(), file[90..].to_vec());
     assert_eq!(header_of(&r, "Content-Range"), "bytes 90-99/100");
     // Suffix bytes=-10
     let r = get_range(&state, &child, &blob_hex, Some("bytes=-10"));
-    assert_eq!(r.status, 206); assert_eq!(r.body, file[90..].to_vec());
+    assert_eq!(r.status, 206); assert_eq!(r.wire_body(), file[90..].to_vec());
     assert_eq!(header_of(&r, "Content-Range"), "bytes 90-99/100");
     // Suffix larger than file clamps to whole file.
     let r = get_range(&state, &child, &blob_hex, Some("bytes=-1000"));
-    assert_eq!(r.status, 206); assert_eq!(r.body, file);
+    assert_eq!(r.status, 206); assert_eq!(r.wire_body(), file);
     assert_eq!(header_of(&r, "Content-Range"), "bytes 0-99/100");
     // End beyond EOF clamps.
     let r = get_range(&state, &child, &blob_hex, Some("bytes=95-999"));
-    assert_eq!(r.status, 206); assert_eq!(r.body, file[95..].to_vec());
+    assert_eq!(r.status, 206); assert_eq!(r.wire_body(), file[95..].to_vec());
     assert_eq!(header_of(&r, "Content-Range"), "bytes 95-99/100");
     // Unsatisfiable: start at EOF and zero suffix -> 416.
     let r = get_range(&state, &child, &blob_hex, Some("bytes=100-"));
@@ -14114,7 +14114,7 @@ fn watch_item_create_list_tombstone_and_range_forms() {
     for bad in ["bytes=abc", "items=0-9", "bytes=50-10", "bytes=0-1,5-6", "bytes="] {
         let r = get_range(&state, &child, &blob_hex, Some(bad));
         assert_eq!(r.status, 200, "range {bad}");
-        assert_eq!(r.body, file, "range {bad}");
+        assert_eq!(r.wire_body(), file, "range {bad}");
     }
 
     // Tombstone leaves the listing.
@@ -15428,17 +15428,17 @@ fn stream_token_issue_use_round_trip_with_range() {
     // Full GET with only the token.
     let got = handle_request(&state, &get_blob_with_token(&blob_hex, &token, None));
     assert_eq!(got.status, 200, "get: {}", String::from_utf8_lossy(&got.body));
-    assert_eq!(got.body, file);
+    assert_eq!(got.wire_body(), file);
     assert_eq!(got.content_type.as_deref(), Some("video/mp4"));
     // Ranged GET with only the token.
     let r = handle_request(&state, &get_blob_with_token(&blob_hex, &token, Some("bytes=10-19")));
     assert_eq!(r.status, 206);
-    assert_eq!(r.body, file[10..20].to_vec());
+    assert_eq!(r.wire_body(), file[10..20].to_vec());
     assert_eq!(header_of(&r, "Content-Range"), "bytes 10-19/100");
     // Normal header auth is unaffected.
     let signed = get_blob(&state, &parent, &blob_hex);
     assert_eq!(signed.status, 200);
-    assert_eq!(signed.body, file);
+    assert_eq!(signed.wire_body(), file);
     let _ = std::fs::remove_dir_all(&state.blob_dir);
 }
 
@@ -15516,7 +15516,7 @@ fn stream_token_refused_for_other_blob() {
     let token_b = v["stream_token"].as_str().unwrap().to_string();
     let got = handle_request(&state, &get_blob_with_token(&blob_b, &token_b, None));
     assert_eq!(got.status, 200);
-    assert_eq!(got.body, file_b);
+    assert_eq!(got.wire_body(), file_b);
     let _ = std::fs::remove_dir_all(&state.blob_dir);
 }
 
@@ -19466,7 +19466,7 @@ fn a_household_browser_puts_photos_on_the_wall_as_its_member() {
     assert_eq!(posts["posts"][0]["caption"], "From the laptop", "{posts}");
     assert!(posts.to_string().contains(&hex_encode(&parent.member_pk)), "{posts}");
     let got = get_blob(&state, &child, &hex_encode(&blob_id));
-    assert_eq!((got.status, got.body.clone()), (200, jpeg.clone()));
+    assert_eq!((got.status, got.wire_body()), (200, jpeg.clone()));
     let comments = handle_request(&state, &signed_get(&child, "/photo-comments", &format!("photo={}", hex_encode(&blob_id))));
     let comments: serde_json::Value = serde_json::from_slice(&comments.body).unwrap();
     assert!(comments.to_string().contains("Nice one") && comments.to_string().contains(&hex_encode(&parent.member_pk)), "{comments}");
@@ -19476,7 +19476,7 @@ fn a_household_browser_puts_photos_on_the_wall_as_its_member() {
         assert_eq!(resp.status, 200, "GET {path}: {}", String::from_utf8_lossy(&resp.body));
     }
     let resp = handle_request(&state, &web_signed(&browser, "GET", &format!("/blobs/{}", hex_encode(&blob_id)), "", b""));
-    assert_eq!((resp.status, resp.body), (200, jpeg));
+    assert_eq!((resp.status, resp.wire_body()), (200, jpeg));
 
     // Never a photo for a chat or a group, and never as someone else.
     let mut chat = browser_photo(&parent, &browser, b"for a group", now);
@@ -19589,4 +19589,51 @@ fn web_sign_in_digests_match_the_pages() {
         hex_encode(&crate::identity::web_pass_digest(&member, &browser, "household", "Firefox on Linux", 1_800_000_000, 1_802_592_000)),
         "8680ad89f89ffa16f8f5c96997f2268575551847c27e6cb686f15e85a265ca31"
     );
+}
+
+#[test]
+fn a_blob_is_served_from_its_file_even_past_four_gib() {
+    // Will, Dec 25: movies of more than 2 GB. The answer is read from the
+    // file as it goes out (never loaded whole), and offsets past 4 GiB
+    // stay exact. A sparse file stands in for a 5 GiB movie.
+    let dir = std::env::temp_dir().join(format!("tinyweb-bigserve-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("movie");
+    let len: u64 = 5 * 1024 * 1024 * 1024;
+    let marker_at: u64 = 4 * 1024 * 1024 * 1024 + 123_456;
+    {
+        use std::io::{Seek, SeekFrom};
+        let mut f = std::fs::File::create(&path).unwrap();
+        f.set_len(len).unwrap();
+        f.seek(SeekFrom::Start(marker_at)).unwrap();
+        f.write_all(b"past four gib").unwrap();
+    }
+    let range = format!("bytes={}-{}", marker_at, marker_at + 12);
+    let resp = crate::blobs::routes::blob_file_response(path.clone(), len, "video/mp4", Some(&range));
+    assert_eq!(resp.status, 206);
+    assert!(resp.body.is_empty(), "the movie is not loaded into the answer");
+    assert_eq!(resp.body_len(), 13);
+    assert!(resp.extra_headers.iter().any(|(k, v)| k == "Content-Range"
+        && *v == format!("bytes {}-{}/{len}", marker_at, marker_at + 12)));
+    let mut wire = Vec::new();
+    write_response(&mut wire, &resp, true).unwrap();
+    let text = String::from_utf8_lossy(&wire);
+    assert!(text.contains("Content-Length: 13\r\n"), "{text}");
+    assert!(wire.ends_with(b"\r\n\r\npast four gib"), "{text}");
+    // The whole movie: Content-Length says all 5 GiB (HEAD, no body sent).
+    let mut full = crate::blobs::routes::blob_file_response(path.clone(), len, "video/mp4", None);
+    assert_eq!(full.status, 200);
+    full.suppress_body = true;
+    let mut wire = Vec::new();
+    write_response(&mut wire, &full, true).unwrap();
+    let text = String::from_utf8_lossy(&wire);
+    assert!(text.contains(&format!("Content-Length: {len}\r\n")), "{text}");
+    assert!(text.ends_with("\r\n\r\n"), "HEAD sends no body");
+    // Only the announced size is ever served, whatever the file holds.
+    let id = [0x5au8; 32];
+    std::fs::write(crate::blobs::blob_path(&dir, &id), vec![1u8; 500]).unwrap();
+    let (_, served) = crate::blobs::blob_file_capped(&dir, &id, 100).unwrap().unwrap();
+    assert_eq!(served, 100);
+    assert!(crate::blobs::blob_file_capped(&dir, &[0x5bu8; 32], 100).unwrap().is_none());
+    let _ = std::fs::remove_dir_all(&dir);
 }
