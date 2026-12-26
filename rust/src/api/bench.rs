@@ -111,7 +111,47 @@ pub(crate) fn is_static_candidate(path: &str) -> bool {
         && matches!(route(path), Route::NotFound)
 }
 
-/// Whether the request is signed, by a member key (`X-User-Pubkey`) or by
+/// The page a family member opens on a computer to add movies to the
+/// Living Room, signed in with their phone (Will, Dec 25: "open it"). It and
+/// the files it loads open without the dev key; every other bench page stays
+/// behind it.
+pub(crate) const UPLOAD_PAGE: &str = "/upload.html";
+
+/// The files `upload.html` itself names (`src`/`href` under `/assets/`), as
+/// built: exactly what the page loads, read from the page rather than
+/// guessed from a pattern.
+pub(crate) fn upload_page_files(bench_dir: &std::path::Path) -> Vec<String> {
+    let Ok(page) = std::fs::read_to_string(bench_dir.join(UPLOAD_PAGE.trim_start_matches('/'))) else {
+        return Vec::new();
+    };
+    let mut files = Vec::new();
+    for attribute in ["src=\"", "href=\""] {
+        for (at, _) in page.match_indices(attribute) {
+            let rest = &page[at + attribute.len()..];
+            if let Some(end) = rest.find('"') {
+                let path = &rest[..end];
+                if path.starts_with("/assets/") && !path.contains("..") {
+                    files.push(path.to_string());
+                }
+            }
+        }
+    }
+    files
+}
+
+/// Whether the dev gate lets this through without the key: the upload page,
+/// the files it loads, and the two unsigned steps of signing in with a phone
+/// (everything after that is signed with the browser's web pass, which the
+/// API checks itself). `path` has `/api` already taken off.
+pub(crate) fn opens_without_dev_key(bench_dir: &std::path::Path, method: &str, path: &str, is_api: bool) -> bool {
+    if is_api {
+        return matches!((method, path), ("POST", "/web/signin/begin") | ("GET", "/web/signin/status"));
+    }
+    matches!(method, "GET" | "HEAD")
+        && (path == UPLOAD_PAGE || upload_page_files(bench_dir).iter().any(|file| file == path))
+}
+
+/// Whether the request is signed, by a member key/// Whether the request is signed, by a member key (`X-User-Pubkey`) or by
 /// a browser holding a web pass (`X-Web-Pass`): the API itself checks
 /// either signature, so the dev gate lets both through.
 pub(crate) fn has_twrequest_headers(request: &Request) -> bool {

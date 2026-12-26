@@ -995,6 +995,37 @@ fn bench_gate_matrix() {
     );
 }
 
+/// Will, Dec 25: open the Living Room upload page without the dev key; only
+/// that page, the other dev pages stay locked.
+#[test]
+fn the_upload_page_opens_without_the_dev_key_and_nothing_else_does() {
+    for key in [Some("test-dev-key"), None] {
+        let (router, dir) = bench_router(key);
+        std::fs::write(dir.join("upload.html"), br#"<script type="module" src="/assets/upload-x1.js"></script><link rel="modulepreload" href="/assets/shared-y2.js"><link rel="stylesheet" href="/assets/shared-z3.css"><a href="https://elsewhere/assets/x.js">"#).unwrap();
+        for (name, body) in [("upload-x1.js", "u"), ("shared-y2.js", "s"), ("shared-z3.css", "c"), ("other-q9.js", "o")] {
+            std::fs::write(dir.join("assets").join(name), body).unwrap();
+        }
+        let status = |method: &str, path: &str| router.handle(&bare_request(method, path)).status;
+        assert_eq!(status("GET", "/upload.html"), 200, "{key:?}");
+        assert_eq!(router.handle(&bare_request("GET", "/upload.html")).body.starts_with(b"<script"), true);
+        for file in ["/assets/upload-x1.js", "/assets/shared-y2.js", "/assets/shared-z3.css"] {
+            assert_eq!(status("GET", file), 200, "{file}");
+        }
+        // Everything else stays behind the key.
+        for path in ["/", "/index.html", "/assets/app-a1b2c3d4.js", "/assets/other-q9.js", "/style.css"] {
+            assert_eq!(status("GET", path), 401, "{path}");
+        }
+        assert_ne!(status("POST", "/upload.html"), 200, "only reading it");
+        // The two unsigned sign-in steps pass the gate (the box answers them
+        // itself); no other unsigned API call does.
+        assert_ne!(status("POST", "/api/web/signin/begin"), 401);
+        assert_ne!(status("GET", "/api/web/signin/status"), 401);
+        for (method, path) in [("POST", "/api/web/signin/approve"), ("GET", "/api/web/passes"), ("GET", "/api/health"), ("GET", "/api/web/signin/begin")] {
+            assert_eq!(status(method, path), 401, "{method} {path}");
+        }
+    }
+}
+
 #[test]
 fn bench_gate_fail_closed_without_key() {
     let (router, _dir) = bench_router(None);

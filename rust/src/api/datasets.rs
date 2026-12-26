@@ -915,7 +915,8 @@ impl DatasetRouter {
                 && effective
                     .query_var("stream_token")
                     .is_some_and(|v| !v.is_empty());
-            if !blob_exempt {
+            let open_page = crate::api::bench::opens_without_dev_key(&bench.dir, &request.method, &effective.path, is_api);
+            if !blob_exempt && !open_page {
                 // First-visit bootstrap: GET /?key=<key> (bench root only).
                 if !is_api && request.method == "GET" && effective.path == "/" {
                     if let (Some(key), Some(given)) =
