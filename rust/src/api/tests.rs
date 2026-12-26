@@ -15165,6 +15165,57 @@ fn push_announcement_end_to_end_digests_for_kid() {
 }
 
 #[test]
+fn a_photo_on_the_wall_notifies_only_who_turned_photo_notices_on() {
+    let (url, rx) = wake_listener("{\"dead\":false}");
+    let state = wake_state(url);
+    let poster = group_test_member(&state, "Poster");
+    let keen = group_test_member(&state, "Keen");
+    let quiet = group_test_member(&state, "Quiet");
+    // Keen turned photo notices on (digest, so nothing rings in this test).
+    state.store.lock().unwrap().notification_control_put(&crate::push::tables::NotificationControlRecord {
+        member_pubkey: keen.member_pk,
+        categories: std::collections::BTreeMap::from([("photo_wall".to_string(), "digest".to_string())]),
+        muted_senders: Vec::new(), quiet_start: None, quiet_end: None, content_preview: false,
+        updated_at: 1, updated_by: None,
+    }).unwrap();
+    let ciphertext = b"wall-photo-bytes";
+    let blob_id: [u8; 32] = {
+        use sha2::Digest as _;
+        sha2::Sha256::digest(ciphertext).into()
+    };
+    let blob_env = {
+        let rec = crate::proto::BlobAnnouncement {
+            blob_id: blob_id.to_vec(), size: ciphertext.len() as u64, kind: "photo".to_string(),
+            filename: "wall.jpg".to_string(), sender_member_pubkey: poster.member_pk.to_vec(),
+            sender_device_pubkey: poster.device_pk.to_vec(), created_at: now_epoch(), updated_at: now_epoch(),
+            deleted: false, group_id: Vec::new(), session_id: Vec::new(),
+            key_wraps: vec![crate::proto::BlobKeyWrap { recipient_member_pubkey: poster.member_pk.to_vec(), recipient_device_pubkey: poster.device_pk.to_vec(), ephemeral_pubkey: poster.device_pk.to_vec(), key_nonce: vec![7u8; 24], wrapped_key: vec![6u8; 48] }],
+            signature: Vec::new(), actor_member_pubkey: Vec::new(), actor_device_pubkey: Vec::new(), library: false,
+        };
+        crate::blobs::build_blob_envelope(&poster.ks, "phone", &rec).unwrap()
+    };
+    assert_eq!(submit_content(&state, &poster, &blob_env).status, 202);
+    let post = crate::photoposts::build_photo_post_envelope(&poster.ks, "phone", blob_id, "a private caption", now_epoch()).unwrap();
+    let resp = submit_content(&state, &poster, &post);
+    assert_eq!(resp.status, 202, "{}", String::from_utf8_lossy(&resp.body));
+    // Keen hears of it; Quiet (default Off) and the poster do not.
+    let store = state.store.lock().unwrap();
+    let pending = store.notification_digest_pending(&keen.member_pk).unwrap();
+    assert_eq!(pending.len(), 1);
+    assert_eq!(pending[0].category, "photo_wall");
+    assert!(store.notification_digest_pending(&quiet.member_pk).unwrap().is_empty());
+    assert!(store.notification_digest_pending(&poster.member_pk).unwrap().is_empty());
+    drop(store);
+    // What Keen's phone is told is the fixed line, never the caption.
+    let resp = push_call(&state, &keen, "/push/notices", json!({}));
+    assert_eq!(resp.status, 200);
+    let body = String::from_utf8_lossy(&resp.body).to_string();
+    assert!(body.contains("added a photo to the wall"), "{body}");
+    assert!(!body.contains("private caption"));
+    assert!(rx.recv_timeout(std::time::Duration::from_millis(500)).is_err());
+}
+
+#[test]
 fn push_game_invite_end_to_end_wakes_invited_player() {
     let (url, rx) = wake_listener("{\"dead\":false}");
     let state = wake_state(url);

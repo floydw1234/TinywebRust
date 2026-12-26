@@ -280,7 +280,8 @@ pub(crate) fn submit_envelope(
 
 /// Notify one just-accepted content record through the push
 /// module's one decision point. Only member-visible happenings
-/// notify: an announcement reaches the dataset, a game setout
+/// notify: an announcement reaches the dataset, a photo on the wall
+/// reaches it too (photo_wall, Off by default), a game setout
 /// invites its other players, a move tells the game's other
 /// players it may be their turn, resign/finish ends the game
 /// for them, and a TV starting to play invites the household
@@ -307,6 +308,19 @@ fn notify_content_event(state: &ApiState, envelope: &Envelope, owner: &[u8]) {
                     .unwrap_or_default()
             };
             notify(crate::push::Category::Announcement, targets, false);
+        }
+        // A new photo on the wall: the photo_wall category, which stays
+        // Off unless a person turns it on (notifications design), so by
+        // default nothing is queued or sent; with it on, the phone hears of
+        // the photo like any other notice. The notice text is the fixed
+        // category line, never the caption.
+        crate::photoposts::CONTENT_PHOTO_POST => {
+            let targets = {
+                let store = crate::store::lock_store(&state.store);
+                crate::push::dataset_member_pubkeys(&store, state.is_neighborhood)
+                    .unwrap_or_default()
+            };
+            notify(crate::push::Category::PhotoWall, targets, false);
         }
         crate::games::CONTENT_GAME_RECORD => {
             let Ok(record) =
