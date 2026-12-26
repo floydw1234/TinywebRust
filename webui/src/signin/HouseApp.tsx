@@ -4,25 +4,28 @@ import Events from '../pages/Events'
 import House from '../pages/House'
 import GameRoom from '../pages/GameRoom'
 import Watch from '../pages/Watch'
+import Photos from '../pages/Photos'
 import { getBaseUrl } from '../api'
 import { whoAmI, type BrowserKey, type Me } from '../utils/webSignin'
 
 /**
  * The family's house on a computer, signed in with a phone: the test
- * UI's Kitchen, Game Room and Living Room pages, signing every request
- * and record with this browser's own key (utils/webSession.ts, set by the
- * sign-in page before this one appears). The box
- * holds it to the household pass: nothing encrypted (messages, group
- * chats, photos, calls) and nothing that lets anyone in. Those stay on
- * the phones, and so does the neighborhood.
+ * UI's Kitchen, Game Room, Living Room and Photos pages, signing every
+ * request and record with this browser's own key (utils/webSession.ts, set
+ * by the sign-in page before this one appears). The box holds it to the
+ * household pass: nothing encrypted (messages, group chats, calls) and
+ * nothing that lets anyone in. Those stay on the phones, and so does the
+ * neighborhood. Photos and their comments travel in the clear, so they are
+ * here.
  */
 
-type Room = 'kitchen' | 'gameroom' | 'livingroom'
+type Room = 'kitchen' | 'gameroom' | 'livingroom' | 'photos'
 
 const ROOMS: { id: Room; name: string }[] = [
   { id: 'kitchen', name: 'Kitchen' },
   { id: 'gameroom', name: 'Game Room' },
   { id: 'livingroom', name: 'Living Room' },
+  { id: 'photos', name: 'Photos' },
 ]
 
 /** How often the page asks whether the phone's pass still holds. */
@@ -78,7 +81,7 @@ export default function HouseApp(props: { keyPair: BrowserKey; me: Me; onSignOut
       </header>
       <main>
         <p className="status-line">
-          Messages, group chats, photos and calls stay on your phone. So does letting anyone into the family.
+          Messages, group chats and calls stay on your phone. So does letting anyone into the family.
         </p>
         {room === 'kitchen' && (
           <>
@@ -88,6 +91,7 @@ export default function HouseApp(props: { keyPair: BrowserKey; me: Me; onSignOut
         )}
         {room === 'gameroom' && <GameRoom identity={identity} voice={false} />}
         {room === 'livingroom' && <Watch identity={identity} />}
+        {room === 'photos' && <Photos identity={identity} />}
       </main>
     </div>
   )

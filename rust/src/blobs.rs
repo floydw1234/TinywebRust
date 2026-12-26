@@ -508,15 +508,26 @@ fn verify_blob_envelope_inner(
     store
         .check_actor_member(sender_member)
         .map_err(|e| Error::ActorNotEnrolled(crate::store::actor_gate_message(e)))?;
-    // A browser the member let in from their phone may announce only
-    // library files (Living Room uploads); everything else needs one of
-    // the member's devices.
+    // A browser the member let in from their phone may announce library
+    // files (Living Room uploads) and, let in for the whole house, a photo
+    // for the wall (its bytes are plain, as the phones send them). Anything
+    // for a chat, a group or a session needs one of the member's devices.
     let actor = store
         .check_actor_for(actor_member, actor_device, CONTENT_BLOB_ANNOUNCEMENT, crate::webpass::signed_at(envelope), now)
         .map_err(|e| Error::ActorNotEnrolled(crate::store::actor_gate_message(e)))?;
-    if matches!(actor, crate::webpass::tables::Actor::WebPass(_)) && !record.library {
+    let wall_photo = record.kind == "photo"
+        && record.group_id.is_empty()
+        && record.session_id.is_empty();
+    let browser_may = match actor {
+        crate::webpass::tables::Actor::Device => true,
+        crate::webpass::tables::Actor::WebPass(crate::webpass::Scope::Household) => record.library || wall_photo,
+        // Uploads only: Living Room files, never a photo (the wall lists
+        // photo blobs even with no post).
+        crate::webpass::tables::Actor::WebPass(_) => record.library && record.kind != "photo",
+    };
+    if !browser_may {
         return Err(Error::NotAuthorized(
-            "a browser signed in from a phone may only add Living Room files".into(),
+            "a browser signed in from a phone may only add Living Room files and wall photos".into(),
         ));
     }
 

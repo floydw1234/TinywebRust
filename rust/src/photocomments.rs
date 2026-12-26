@@ -386,9 +386,11 @@ fn verify_photo_comment_envelope_inner(
         &record.signature,
     )?;
     store
-        .check_actor(
+        .check_actor_for(
             &record.actor_member_pubkey,
             &record.actor_device_pubkey,
+            CONTENT_PHOTO_COMMENT,
+            crate::webpass::signed_at(envelope),
             now,
         )
         .map_err(|e| Error::ActorNotEnrolled(crate::store::actor_gate_message(e)))?;

@@ -90,9 +90,11 @@ def main():
 
         movie = f"{ROOT}/movie.mp4"
         make_movie(movie)
+        photo = f"{ROOT}/photo.jpg"
+        subprocess.run(["ffmpeg", "-loglevel", "error", "-y", "-f", "lavfi", "-i", "testsrc=size=320x240", "-frames:v", "1", photo], check=True)
         driver = subprocess.Popen(
             ["node", os.path.join(os.path.dirname(os.path.abspath(__file__)), "labproof_web_household.mjs")],
-            env=dict(os.environ, PAGE=f"{BASE}/upload.html", MOVIE=movie, KID_NAME="Kid"),
+            env=dict(os.environ, PAGE=f"{BASE}/upload.html", MOVIE=movie, PHOTO=photo, KID_NAME="Kid"),
             stdout=subprocess.PIPE, text=True)
         begins = []
         for line in driver.stdout:
@@ -139,6 +141,17 @@ def main():
         s, wi = h.req(KID, "GET", BASE, "/watch/items")
         check("the kid's phone sees the movie added from the browser", "Web movie" in json.dumps(wi), f"{s} {str(wi)[:300]}")
 
+        s, pp = h.req(KID, "GET", BASE, "/photo-posts")
+        post = next((p for p in pp.get("posts", []) if p.get("caption") == "Web photo"), None)
+        check("the kid's phone sees the browser's photo, posted by the parent",
+              post is not None and post.get("poster_member_pubkey") == PARENT.member_pk.hex(), f"{s} {str(pp)[:300]}")
+        if post:
+            s, pc = h.req(KID, "GET", BASE, "/photo-comments", query=f"photo={post['blob_id']}")
+            check("and the parent's comment on it", any(c.get("text") == "Web comment" and c.get("member_pubkey") == PARENT.member_pk.hex()
+                                                      for c in pc.get("comments", [])), f"{s} {pc}")
+            got = h.http("GET", BASE, f"/blobs/{post['blob_id']}", headers=signed_get_headers(KID, f"/blobs/{post['blob_id']}"))
+            check("and the photo itself, byte for byte", got[0] == 200 and got[1] == open(photo, "rb").read(), f"-> {got[0]}")
+
         # Signed out: the pass is gone and the next code names a new key.
         s, ps = h.req(PARENT, "GET", BASE, "/web/passes")
         check("after signing out twice the phone lists no computer", s == 200 and ps.get("passes") == [], f"{s} {ps}")
@@ -157,6 +170,15 @@ def main():
             box.kill()
     print(f"WEB HOUSEHOLD LIVE: {sum(RESULTS)}/{len(RESULTS)} passed")
     sys.exit(0 if all(RESULTS) else 1)
+
+
+def signed_get_headers(ident, path):
+    ts = str(h.now())
+    nonce = os.urandom(16)
+    d = hashlib.sha256(b"TWREQUEST\0GET" + path.encode() + ts.encode() + ident.member_pk + nonce
+                       + hashlib.sha256(b"").digest()).digest()
+    return {"X-User-Pubkey": ident.member_pk.hex(), "X-Signature": ident.member.sign(d).signature.hex(),
+            "X-Timestamp": ts, "X-Nonce": nonce.hex()}
 
 
 if __name__ == "__main__":

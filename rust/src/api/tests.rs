@@ -19269,7 +19269,6 @@ const NO_BROWSER_ROUTES: &[(&str, &str)] = &[
     ("GET", "/messages/recent"),
     ("POST", "/messages/submit"),
     ("GET", "/messages/conversations"),
-    ("GET", "/photo-posts"),
     ("GET", "/locations"),
     ("GET", "/calls/signals"),
     ("GET", "/monitoring/conversations"),
@@ -19295,8 +19294,6 @@ fn no_pass_covers_letting_anyone_in() {
         crate::reactions::CONTENT_MESSAGE_REACTION,
         crate::locations::CONTENT_MEMBER_LOCATION,
         crate::calls::CONTENT_CALL_SIGNAL,
-        crate::photoposts::CONTENT_PHOTO_POST,
-        crate::photocomments::CONTENT_PHOTO_COMMENT,
         crate::lobby::CONTENT_LOBBY_SIGNAL,
         crate::scanner::CONTENT_MONITORING_FLAG,
     ] {
@@ -19312,10 +19309,13 @@ fn a_household_browser_lets_no_one_in() {
         let resp = handle_request(&state, &web_signed(&browser, method, path, "", b"{}"));
         assert_eq!(resp.status, 403, "{method} {path}: {}", String::from_utf8_lossy(&resp.body));
     }
-    // A record outside the house, signed by the browser itself.
+    // An encrypted file outside the Living Room and the wall (a chat
+    // attachment), signed by the browser itself.
     let now = now_epoch();
-    let mut photo = library_announcement(&parent, b"a family photo", now);
+    let mut photo = library_announcement(&parent, b"a chat attachment", now);
     photo.library = false;
+    photo.kind = "file".to_string();
+    photo.key_wraps = browser_photo(&parent, &browser, b"x", now).key_wraps;
     photo.sender_device_pubkey = browser.pk.to_vec();
     let env = crate::blobs::build_blob_envelope_with_keys(&parent.member_pk, &browser.key, &photo).unwrap();
     assert_ne!(handle_request(&state, &web_signed(&browser, "POST", "/content/submit", "", &env.encode_to_vec())).status, 202);
@@ -19397,6 +19397,101 @@ fn a_household_browser_does_the_house_as_its_member() {
     let _ = std::fs::remove_dir_all(&state.blob_dir);
 }
 
+/// A wall photo as a browser announces it: plain bytes, kind "photo", a
+/// key wrapped to the browser itself (the box wants one wrap, as for the
+/// phones), the member as sender.
+fn browser_photo(member: &GroupTestMember, browser: &TestBrowser, bytes: &[u8], now: u64) -> BlobAnnouncement {
+    let blob_id: [u8; 32] = Sha256::digest(bytes).into();
+    BlobAnnouncement {
+        blob_id: blob_id.to_vec(),
+        size: bytes.len() as u64,
+        kind: "photo".to_string(),
+        filename: String::new(),
+        sender_member_pubkey: member.member_pk.to_vec(),
+        sender_device_pubkey: browser.pk.to_vec(),
+        created_at: now,
+        updated_at: now,
+        key_wraps: vec![crate::proto::BlobKeyWrap {
+            recipient_member_pubkey: member.member_pk.to_vec(),
+            recipient_device_pubkey: browser.pk.to_vec(),
+            ephemeral_pubkey: browser.pk.to_vec(),
+            key_nonce: vec![7u8; 24],
+            wrapped_key: vec![6u8; 48],
+        }],
+        ..Default::default()
+    }
+}
+
+#[test]
+fn a_household_browser_puts_photos_on_the_wall_as_its_member() {
+    let (state, parent, child) = blob_state("web-household-photos");
+    let browser = household_browser(&state, &parent, 0x56);
+    let now = now_epoch();
+    let submit = |b: &TestBrowser, env: Envelope| handle_request(&state, &web_signed(b, "POST", "/content/submit", "", &env.encode_to_vec()));
+
+    // The photo, its bytes, the post and a comment, all from the browser.
+    let jpeg = b"\xff\xd8\xff\xe0 not really a jpeg, but plain bytes all the same".to_vec();
+    let record = browser_photo(&parent, &browser, &jpeg, now);
+    let blob_id: [u8; 32] = record.blob_id.clone().try_into().unwrap();
+    let resp = submit(&browser, crate::blobs::build_blob_envelope_with_keys(&parent.member_pk, &browser.key, &record).unwrap());
+    assert_eq!(resp.status, 202, "photo: {}", String::from_utf8_lossy(&resp.body));
+    let put = handle_request(&state, &web_signed(&browser, "PUT", &format!("/blobs/{}", hex_encode(&blob_id)), "", &jpeg));
+    assert_eq!(put.status, 200, "put: {}", String::from_utf8_lossy(&put.body));
+    let post = crate::photoposts::build_photo_post_envelope_with_keys(&parent.member_pk, &browser.key, blob_id, "From the laptop", now).unwrap();
+    let resp = submit(&browser, post);
+    assert_eq!(resp.status, 202, "post: {}", String::from_utf8_lossy(&resp.body));
+    let comment = crate::photocomments::build_photo_comment_envelope_with_keys(&parent.member_pk, &browser.key, blob_id, [0xC0; 16], "Nice one", now).unwrap();
+    let resp = submit(&browser, comment);
+    assert_eq!(resp.status, 202, "comment: {}", String::from_utf8_lossy(&resp.body));
+
+    // The child's phone sees the parent's photo, post and comment.
+    let posts = handle_request(&state, &signed_get(&child, "/photo-posts", ""));
+    let posts: serde_json::Value = serde_json::from_slice(&posts.body).unwrap();
+    assert_eq!(posts["posts"][0]["caption"], "From the laptop", "{posts}");
+    assert!(posts.to_string().contains(&hex_encode(&parent.member_pk)), "{posts}");
+    let got = get_blob(&state, &child, &hex_encode(&blob_id));
+    assert_eq!((got.status, got.body.clone()), (200, jpeg.clone()));
+    let comments = handle_request(&state, &signed_get(&child, "/photo-comments", &format!("photo={}", hex_encode(&blob_id))));
+    let comments: serde_json::Value = serde_json::from_slice(&comments.body).unwrap();
+    assert!(comments.to_string().contains("Nice one") && comments.to_string().contains(&hex_encode(&parent.member_pk)), "{comments}");
+    // And the browser reads the wall.
+    for (path, query) in [("/photo-posts", String::new()), ("/photo-comments", format!("photo={}", hex_encode(&blob_id)))] {
+        let resp = handle_request(&state, &web_signed(&browser, "GET", path, &query, b""));
+        assert_eq!(resp.status, 200, "GET {path}: {}", String::from_utf8_lossy(&resp.body));
+    }
+    let resp = handle_request(&state, &web_signed(&browser, "GET", &format!("/blobs/{}", hex_encode(&blob_id)), "", b""));
+    assert_eq!((resp.status, resp.body), (200, jpeg));
+
+    // Never a photo for a chat or a group, and never as someone else.
+    let mut chat = browser_photo(&parent, &browser, b"for a group", now);
+    chat.group_id = vec![0x11; 16];
+    chat.session_id = vec![0x22; 16];
+    assert_ne!(submit(&browser, crate::blobs::build_blob_envelope_with_keys(&parent.member_pk, &browser.key, &chat).unwrap()).status, 202);
+    let as_child = browser_photo(&child, &browser, b"the child's?", now);
+    assert_ne!(submit(&browser, crate::blobs::build_blob_envelope_with_keys(&child.member_pk, &browser.key, &as_child).unwrap()).status, 202);
+
+    // A browser let in for uploads only adds no photo, post or comment.
+    let uploads = signed_in_browser(&state, &parent, 0x57);
+    let photo = browser_photo(&parent, &uploads, b"uploads only", now);
+    assert_ne!(submit(&uploads, crate::blobs::build_blob_envelope_with_keys(&parent.member_pk, &uploads.key, &photo).unwrap()).status, 202);
+    // Not as a library file either: the wall would list it.
+    let mut as_library = library_announcement(&parent, b"a photo dressed as a library file", now);
+    as_library.kind = "photo".to_string();
+    as_library.sender_device_pubkey = uploads.pk.to_vec();
+    let resp = submit(&uploads, crate::blobs::build_blob_envelope_with_keys(&parent.member_pk, &uploads.key, &as_library).unwrap());
+    assert_ne!(resp.status, 202, "{}", String::from_utf8_lossy(&resp.body));
+    // A household browser may add it the way the test UI does.
+    let mut library_photo = library_announcement(&parent, b"a library photo", now);
+    library_photo.kind = "photo".to_string();
+    library_photo.sender_device_pubkey = browser.pk.to_vec();
+    let resp = submit(&browser, crate::blobs::build_blob_envelope_with_keys(&parent.member_pk, &browser.key, &library_photo).unwrap());
+    assert_eq!(resp.status, 202, "{}", String::from_utf8_lossy(&resp.body));
+    let comment = crate::photocomments::build_photo_comment_envelope_with_keys(&parent.member_pk, &uploads.key, blob_id, [0xC1; 16], "no", now).unwrap();
+    assert_ne!(submit(&uploads, comment).status, 202);
+    assert_eq!(handle_request(&state, &web_signed(&uploads, "GET", "/photo-posts", "", b"")).status, 403);
+    let _ = std::fs::remove_dir_all(&state.blob_dir);
+}
+
 #[test]
 fn a_browser_key_stays_with_the_member_who_let_it_in() {
     let (state, parent, child) = blob_state("web-household-owner");
@@ -19439,7 +19534,7 @@ fn a_browser_record_is_judged_by_when_it_was_signed() {
     assert_eq!(gate(now + 3600, far), None);
     assert_eq!(gate(now + 60, now), None);
     // Not for a record outside the house, nor as someone else.
-    assert!(state.store.lock().unwrap().check_actor_for(&parent.member_pk, &browser.pk, crate::photoposts::CONTENT_PHOTO_POST, now, far).is_err());
+    assert!(state.store.lock().unwrap().check_actor_for(&parent.member_pk, &browser.pk, crate::sessions::CONTENT_GROUP_KEY_SHARE, now, far).is_err());
     assert!(state.store.lock().unwrap().check_actor_for(&child.member_pk, &browser.pk, chore, now, far).is_err());
     // Signing out stops new records, and keeps the ones made before.
     std::thread::sleep(std::time::Duration::from_millis(1100));

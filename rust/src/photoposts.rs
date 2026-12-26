@@ -397,9 +397,11 @@ fn verify_photo_post_envelope_inner(
         &record.signature,
     )?;
     store
-        .check_actor(
+        .check_actor_for(
             &record.poster_member_pubkey,
             &record.poster_device_pubkey,
+            CONTENT_PHOTO_POST,
+            crate::webpass::signed_at(envelope),
             now,
         )
         .map_err(|e| Error::ActorNotEnrolled(crate::store::actor_gate_message(e)))?;

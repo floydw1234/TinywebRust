@@ -4,6 +4,7 @@ import { sha256 } from '@noble/hashes/sha2.js'
 import { computeEnvelopeDigest } from './envelope'
 import { fromHex, toHex } from './hex'
 import { deserializeRawEnvelope } from './protobuf'
+import { secretSigner } from './signer'
 import {
   buildPhotoPostEnvelopeWithKeys,
   derivePostId,
@@ -157,11 +158,7 @@ describe('photo post record (rust/src/photoposts.rs)', () => {
     await sodium.ready
     const deviceKp = sodium.crypto_sign_seed_keypair(seq(7))
     const memberKp = sodium.crypto_sign_seed_keypair(seq(77))
-    const keys = {
-      memberPubkey: memberKp.publicKey,
-      devicePubkey: deviceKp.publicKey,
-      deviceSecret: deviceKp.privateKey,
-    }
+    const keys = secretSigner(memberKp.publicKey, deviceKp.publicKey, deviceKp.privateKey)
     const blobId = seq(0)
     const bytes = await buildPhotoPostEnvelopeWithKeys(
       blobId,
@@ -215,11 +212,7 @@ describe('photo post record (rust/src/photoposts.rs)', () => {
     await sodium.ready
     const deviceKp = sodium.crypto_sign_seed_keypair(seq(7))
     const memberKp = sodium.crypto_sign_seed_keypair(seq(77))
-    const keys = {
-      memberPubkey: memberKp.publicKey,
-      devicePubkey: deviceKp.publicKey,
-      deviceSecret: deviceKp.privateKey,
-    }
+    const keys = secretSigner(memberKp.publicKey, deviceKp.publicKey, deviceKp.privateKey)
     const bytes = await buildPhotoPostEnvelopeWithKeys(seq(0), '', keys, createdAt)
     const env = deserializeRawEnvelope(bytes)
     expect(env.header.contentType).toBe(184)
@@ -230,11 +223,7 @@ describe('photo post record (rust/src/photoposts.rs)', () => {
     await sodium.ready
     const deviceKp = sodium.crypto_sign_seed_keypair(seq(7))
     const memberKp = sodium.crypto_sign_seed_keypair(seq(77))
-    const keys = {
-      memberPubkey: memberKp.publicKey,
-      devicePubkey: deviceKp.publicKey,
-      deviceSecret: deviceKp.privateKey,
-    }
+    const keys = secretSigner(memberKp.publicKey, deviceKp.publicKey, deviceKp.privateKey)
     await expect(
       buildPhotoPostEnvelopeWithKeys(seq(0), 'a'.repeat(2001), keys, createdAt),
     ).rejects.toThrow()

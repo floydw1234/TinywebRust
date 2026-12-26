@@ -4,6 +4,7 @@ import { sha256 } from '@noble/hashes/sha2.js'
 import { computeEnvelopeDigest } from './envelope'
 import { toHex } from './hex'
 import { deserializeRawEnvelope } from './protobuf'
+import { secretSigner } from './signer'
 import {
   buildPhotoCommentEnvelopeWithKeys,
   photoCommentDigest,
@@ -121,11 +122,7 @@ describe('photo comment record (rust/src/photocomments.rs)', () => {
     await sodium.ready
     const deviceKp = sodium.crypto_sign_seed_keypair(seq(7))
     const memberKp = sodium.crypto_sign_seed_keypair(seq(77))
-    const keys = {
-      memberPubkey: memberKp.publicKey,
-      devicePubkey: deviceKp.publicKey,
-      deviceSecret: deviceKp.privateKey,
-    }
+    const keys = secretSigner(memberKp.publicKey, deviceKp.publicKey, deviceKp.privateKey)
     const commentId = seq(64, 16)
     const bytes = await buildPhotoCommentEnvelopeWithKeys(
       seq(0),

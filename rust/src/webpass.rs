@@ -52,7 +52,7 @@ pub enum Scope {
 /// The records a household pass may sign: every record the apps make
 /// in the clear, none that is encrypted or that only a phone can mean
 /// (where it is, a call it is in).
-pub const HOUSEHOLD_CONTENT_TYPES: [u32; 13] = [
+pub const HOUSEHOLD_CONTENT_TYPES: [u32; 15] = [
     crate::events::CONTENT_CALENDAR_EVENT,
     crate::rsvp::CONTENT_EVENT_RSVP,
     crate::chores::CONTENT_CHORE_DEFINITION,
@@ -66,6 +66,10 @@ pub const HOUSEHOLD_CONTENT_TYPES: [u32; 13] = [
     crate::tv::CONTENT_TV_STATE,
     crate::tv::CONTENT_COUCH_SEAT,
     crate::tv::CONTENT_COUCH_CHAT,
+    // Photo wall: posts and comments travel in the clear, and so do the
+    // photos themselves (the phones' key wrap is to their own device only).
+    crate::photoposts::CONTENT_PHOTO_POST,
+    crate::photocomments::CONTENT_PHOTO_COMMENT,
 ];
 
 impl Scope {
@@ -137,6 +141,8 @@ impl Scope {
             R::WatchItem { .. } => method == "DELETE",
             R::WatchProgress | R::WatchTv | R::WatchCouch | R::WatchChat => method == "GET",
             R::WatchStreamToken => method == "POST",
+            // Photo wall.
+            R::PhotoPosts | R::PhotoComments => method == "GET",
             _ => false,
         }
     }

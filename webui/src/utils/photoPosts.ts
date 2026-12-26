@@ -9,6 +9,7 @@ import {
 import { computeEnvelopeDigest } from './envelope'
 import { fromHex, toHex } from './hex'
 import { serializeRawEnvelope } from './protobuf'
+import { currentSigner, signerReady, type RecordSigner } from './signer'
 
 /**
  * Photo-wall posts (184) — the client half of
@@ -145,11 +146,8 @@ export function photoPostPayloadJson(record: PhotoPostRecordData): Uint8Array {
 
 // ---- Envelope construction (mirrors build_photo_post_envelope_with_keys) ----
 
-export interface PhotoPostKeys {
-  memberPubkey: Uint8Array
-  devicePubkey: Uint8Array
-  deviceSecret: Uint8Array
-}
+/** Who signs: the enrolled device, or this tab's phone sign-in (utils/signer.ts). */
+export type PhotoPostKeys = RecordSigner
 
 /** Build one signed type-184 photo-post envelope with explicit keys. */
 export async function buildPhotoPostEnvelopeWithKeys(
@@ -172,10 +170,7 @@ export async function buildPhotoPostEnvelopeWithKeys(
     createdAt,
     signature: new Uint8Array(64),
   }
-  record.signature = sodium.crypto_sign_detached(
-    photoPostDigest(record),
-    keys.deviceSecret,
-  )
+  record.signature = await keys.sign(photoPostDigest(record))
   const payload = photoPostPayloadJson(record)
   const header = {
     version: 1,
@@ -187,7 +182,7 @@ export async function buildPhotoPostEnvelopeWithKeys(
     groupId: null,
   }
   const envelopeDigest = computeEnvelopeDigest(header, payload)
-  const signature = sodium.crypto_sign_detached(envelopeDigest, keys.deviceSecret)
+  const signature = await keys.sign(envelopeDigest)
   return serializeRawEnvelope({
     header,
     payloadNonce: new Uint8Array(24),
@@ -198,38 +193,11 @@ export async function buildPhotoPostEnvelopeWithKeys(
   })
 }
 
-// ---- Enrolled-identity wrappers (photoComments.ts enrolledKeys pattern) ----
-
-async function enrolledKeys(): Promise<PhotoPostKeys> {
-  await initEnrollmentStores()
-  const meta = getEnrollmentMeta()
-  if (!meta) {
-    throw new Error(
-      'Photo posts need the enrolled identity from the Enroll tab (member + device keys).',
-    )
-  }
-  const memberStore = getMemberStore()
-  const deviceStore = getDeviceStore()
-  if (!memberStore.isKeypairLoaded() || !deviceStore.isKeypairLoaded()) {
-    throw new Error(
-      'Enrollment keys are not loaded in this browser (storage was cleared?). Reset and re-enroll from the Enroll tab.',
-    )
-  }
-  return {
-    memberPubkey: memberStore.getPublicKey(),
-    devicePubkey: deviceStore.getPublicKey(),
-    deviceSecret: deviceStore._getPrivateKey(),
-  }
-}
+// ---- This tab's signer (utils/signer.ts) ----
 
 /** Whether the enrolled member + device keys are available. */
 export async function photoPostsIdentityReady(): Promise<boolean> {
-  try {
-    await enrolledKeys()
-    return true
-  } catch {
-    return false
-  }
+  return signerReady()
 }
 
 function nowSeconds(): number {
@@ -250,6 +218,6 @@ export async function buildPhotoPostEnvelope(
     throw new Error('blob_id is not 32 bytes of hex')
   }
   if (blobId.length !== 32) throw new Error('blob_id is not 32 bytes of hex')
-  const keys = await enrolledKeys()
+  const keys = await currentSigner()
   return buildPhotoPostEnvelopeWithKeys(blobId, caption, keys, createdAt)
 }

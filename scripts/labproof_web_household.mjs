@@ -11,6 +11,7 @@ const { chromium } = require('playwright')
 const PAGE = process.env.PAGE
 const MOVIE = process.env.MOVIE
 const KID = process.env.KID_NAME || 'Kid'
+const PHOTO = process.env.PHOTO
 
 let failed = false
 function step(name, ok, detail = '') {
@@ -54,7 +55,7 @@ try {
     page.getByRole('button', { name: 'Kitchen' }).waitFor({ timeout: 20000 }),
   )
   await attempt('says what stays on the phone', () =>
-    page.getByText('Messages, group chats, photos and calls stay on your phone').waitFor({ timeout: 5000 }),
+    page.getByText('Messages, group chats and calls stay on your phone').waitFor({ timeout: 5000 }),
   )
 
   // Kitchen: an event, an answer to it, an announcement and a chore.
@@ -118,6 +119,24 @@ try {
     await page.getByText('Added “Web movie”').waitFor({ timeout: 30000 })
     const library = page.locator('.card', { has: page.getByRole('heading', { name: 'Library' }) })
     await library.getByText('Web movie').first().waitFor({ timeout: 10000 })
+  })
+
+  // Photos: post a photo with a caption and comment on it.
+  await page.getByRole('button', { name: 'Photos' }).click()
+  await attempt('Photos: posts a photo', async () => {
+    await page.getByRole('heading', { name: 'Post a photo' }).waitFor({ timeout: 10000 })
+    await page.locator('input[type=file][accept="image/*"]').setInputFiles(PHOTO)
+    await page.getByPlaceholder('Add a caption…').fill('Web photo')
+    await page.getByRole('button', { name: 'Post photo' }).click()
+    await page.getByText('posted — refreshing the wall').waitFor({ timeout: 30000 })
+    await page.getByText(': Web photo').first().waitFor({ timeout: 10000 })
+    // The picture itself loads, signed with the browser's key.
+    await page.locator('img.watch-poster').first().waitFor({ timeout: 10000 })
+  })
+  await attempt('Photos: comments on it', async () => {
+    await page.getByPlaceholder('Say something…').first().fill('Web comment')
+    await page.getByRole('button', { name: 'Comment', exact: true }).first().click()
+    await page.locator('.msg', { hasText: 'Web comment' }).first().waitFor({ timeout: 10000 })
   })
 
   // Sign out: the code comes back, for a new key.
