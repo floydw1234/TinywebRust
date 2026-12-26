@@ -4422,9 +4422,9 @@ mod tests {
         }
         let store = std::sync::Arc::new(Mutex::new(store));
         let node_pk = node_key.verifying_key().to_bytes();
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        // Held from the start: no other socket can take the port first.
+        let listener = TcpListener::bind("0.0.0.0:0").unwrap();
         let port = listener.local_addr().unwrap().port();
-        drop(listener);
         let state = crate::api::ApiState::new(
             store.clone(),
             crate::validation::GossipValidationConfig {
@@ -4436,7 +4436,8 @@ mod tests {
         .with_tls_cert_sha256(Some(pin.clone()))
         .with_node_identity("127.0.0.1".to_string(), port, 9000, Some(node_pk));
         let server =
-            crate::api::ApiServer::start(port, state, tls.server_config()).expect("https server");
+            crate::api::ApiServer::start_on_listener(listener, crate::api::DatasetRouter::new(state), tls.server_config())
+                .expect("https server");
         (server, pin, port, store, node_key)
     }
 
@@ -4661,9 +4662,9 @@ mod tests {
         }
         let store = std::sync::Arc::new(Mutex::new(store));
         let node_pk = node_key.verifying_key().to_bytes();
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        // Held from the start: no other socket can take the port first.
+        let listener = TcpListener::bind("0.0.0.0:0").unwrap();
         let port = listener.local_addr().unwrap().port();
-        drop(listener);
         let mut state = crate::api::ApiState::new(
             store.clone(),
             crate::validation::GossipValidationConfig {
@@ -4678,7 +4679,8 @@ mod tests {
             state.blob_dir = dir;
         }
         let server =
-            crate::api::ApiServer::start(port, state, server_config).expect("https server");
+            crate::api::ApiServer::start_on_listener(listener, crate::api::DatasetRouter::new(state), server_config)
+                .expect("https server");
         (server, ca_cert.der().to_vec(), leaf_pin, port, store)
     }
 

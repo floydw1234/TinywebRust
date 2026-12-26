@@ -92,6 +92,18 @@ impl ApiServer {
         tls_config: std::sync::Arc<rustls::ServerConfig>,
     ) -> std::io::Result<Self> {
         let listener = TcpListener::bind(("0.0.0.0", port))?;
+        Self::start_on_listener(listener, router, tls_config)
+    }
+
+    /// [`ApiServer::start_with_router`] on a listener that is already
+    /// bound. Tests bind port 0 and keep the listener: finding a free port
+    /// and then binding it again lets another socket take it in between.
+    pub(crate) fn start_on_listener(
+        listener: TcpListener,
+        router: DatasetRouter,
+        tls_config: std::sync::Arc<rustls::ServerConfig>,
+    ) -> std::io::Result<Self> {
+        let port = listener.local_addr()?.port();
         listener.set_nonblocking(true)?;
         let running = Arc::new(AtomicBool::new(true));
         let thread_running = running.clone();

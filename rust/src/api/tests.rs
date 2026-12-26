@@ -3625,15 +3625,12 @@ fn phone_invite_end_to_end(accept_first: bool, target_path: &str) {
     let node_b = SigningKey::from_bytes(&[0xB1u8; 32]);
     let node_b_pk = node_b.verifying_key().to_bytes();
 
-    // Two free localhost ports, one per box.
-    let free_port = || {
-        let probe = TcpListener::bind("127.0.0.1:0").unwrap();
-        let port = probe.local_addr().unwrap().port();
-        drop(probe);
-        port
-    };
-    let port_a = free_port();
-    let port_b = free_port();
+    // Two localhost ports, one per box, held from the start so no other
+    // socket can take one before its server starts.
+    let listener_a = TcpListener::bind("0.0.0.0:0").unwrap();
+    let listener_b = TcpListener::bind("0.0.0.0:0").unwrap();
+    let port_a = listener_a.local_addr().unwrap().port();
+    let port_b = listener_b.local_addr().unwrap().port();
     let tls_dir = |tag: &str| {
         let dir = std::env::temp_dir().join(format!(
             "tinyweb-hoodadmission-{tag}-{}",
@@ -3704,9 +3701,9 @@ fn phone_invite_end_to_end(accept_first: bool, target_path: &str) {
     );
 
     // Both boxes really served over localhost HTTPS.
-    let mut server_a = ApiServer::start_with_router(port_a, router_a.clone(), tls_a.server_config())
+    let mut server_a = ApiServer::start_on_listener(listener_a, router_a.clone(), tls_a.server_config())
         .expect("founding https server");
-    let mut server_b = ApiServer::start_with_router(port_b, router_b.clone(), tls_b.server_config())
+    let mut server_b = ApiServer::start_on_listener(listener_b, router_b.clone(), tls_b.server_config())
         .expect("invited https server");
 
     // App-shaped invite: box URL only — no invited founder pubkey,
@@ -6429,14 +6426,18 @@ struct StreetBox {
 impl StreetBox {
     /// `n` tells the boxes of one test apart. Not yet in a neighborhood.
     fn open(tag: &str, n: u8, now: u64, wake_url: Option<&str>) -> Self {
-        let port = {
-            let probe = TcpListener::bind("127.0.0.1:0").unwrap();
-            probe.local_addr().unwrap().port()
-        };
+        // Held from the start: no other socket can take the port first.
+        let listener = TcpListener::bind("0.0.0.0:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
         let dir = std::env::temp_dir().join(format!("tinyweb-street-{tag}-{n}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let tls = crate::tls::ensure_node_tls_identity(&dir).unwrap();
-        let key = SigningKey::from_bytes(&[0xC0 + n; 32]);
+        // A box key of this test's own. Boxes talk to each other in the
+        // background (asking families, passing on news), and a box of a test
+        // that has finished can still be sending to a port that a later
+        // test's box now holds. With the same key in every test that box
+        // would take it as one of its own neighbors.
+        let key = SigningKey::from_bytes(&Sha256::digest(format!("street-box {tag} {n}")).into());
         let founder = make_identity(100 + n, 150 + n, "phone", now);
         let address = format!("127.0.0.{}", 10 + n);
         let state = || {
@@ -6450,7 +6451,7 @@ impl StreetBox {
         seed_founder(&home, &founder, &[99u8; 32], now);
         let hood = state().with_neighborhood(true).with_home_carry(Some(home.store.clone()), None);
         let router = DatasetRouter::new(home).with_dataset("hood", hood);
-        let server = ApiServer::start_with_router(port, router.clone(), tls.server_config()).unwrap();
+        let server = ApiServer::start_on_listener(listener, router.clone(), tls.server_config()).unwrap();
         StreetBox { address, port, key, founder, router, pin: tls.cert_sha256.clone(), dir, _server: server }
     }
 
@@ -17833,11 +17834,10 @@ fn api_https_server_serves_node_info_and_health_with_fingerprint() {
     let tls = crate::tls::ensure_node_tls_identity(&dir).unwrap();
     let pin = tls.cert_sha256.clone();
     let state = empty_state().with_tls_cert_sha256(Some(pin.clone()));
-    let probe = TcpListener::bind("127.0.0.1:0").unwrap();
-    let port = probe.local_addr().unwrap().port();
-    drop(probe);
-    let mut server =
-        ApiServer::start(port, state, tls.server_config()).expect("tls api server");
+    let listener = TcpListener::bind("0.0.0.0:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let mut server = ApiServer::start_on_listener(listener, DatasetRouter::new(state), tls.server_config())
+        .expect("tls api server");
     let addr = std::net::SocketAddr::from(([127, 0, 0, 1], port));
     for path in ["/health", "/node/info"] {
         let (status, body) = crate::tls::tests::https_get_path(addr, path, &pin);
