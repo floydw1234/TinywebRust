@@ -108,3 +108,5 @@ CREATE TABLE watch_items ( item_id BLOB PRIMARY KEY, title TEXT NOT NULL DEFAULT
 CREATE TABLE watch_items_meta ( key TEXT PRIMARY KEY, value INTEGER NOT NULL);
 CREATE TABLE watch_progress ( actor_member_pubkey BLOB NOT NULL, item_id BLOB NOT NULL, position_seconds INTEGER NOT NULL DEFAULT 0, watched INTEGER NOT NULL DEFAULT 0, updated_at INTEGER NOT NULL DEFAULT 0, actor_device_pubkey BLOB NOT NULL, envelope_digest BLOB NOT NULL, payload BLOB NOT NULL, PRIMARY KEY (actor_member_pubkey, item_id));
 CREATE TABLE watch_progress_meta ( key TEXT PRIMARY KEY, value INTEGER NOT NULL);
+CREATE TABLE web_passes ( browser_pubkey BLOB PRIMARY KEY, member_pubkey BLOB NOT NULL, scope TEXT NOT NULL, label TEXT NOT NULL, issued_at INTEGER NOT NULL, expires_at INTEGER NOT NULL, signature BLOB NOT NULL, revoked_at INTEGER);
+CREATE TABLE web_signin_requests ( request_id BLOB PRIMARY KEY, browser_pubkey BLOB NOT NULL, label TEXT NOT NULL, created_at INTEGER NOT NULL, expires_at INTEGER NOT NULL, approved_at INTEGER);

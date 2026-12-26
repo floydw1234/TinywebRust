@@ -543,7 +543,7 @@ fn handle_box_request(
             ),
             (
                 "Access-Control-Allow-Headers".to_string(),
-                "Content-Type, X-User-Pubkey, X-Signature, X-Timestamp".to_string(),
+                "Content-Type, X-User-Pubkey, X-Signature, X-Timestamp, X-Nonce, X-Web-Pass".to_string(),
             ),
             ("Access-Control-Max-Age".to_string(), "86400".to_string()),
         ];
@@ -707,6 +707,34 @@ fn handle_box_request(
         },
         Route::RevokeDevice => match request.method.as_str() {
             "POST" => handle_revoke_device(state, request),
+            _ => Response::json_error(405, "Method Not Allowed"),
+        },
+        Route::WebSigninBegin => match request.method.as_str() {
+            "POST" => crate::webpass::routes::handle_signin_begin(state, request),
+            _ => Response::json_error(405, "Method Not Allowed"),
+        },
+        Route::WebSigninStatus => match request.method.as_str() {
+            "GET" => crate::webpass::routes::handle_signin_status(state, request),
+            _ => Response::json_error(405, "Method Not Allowed"),
+        },
+        Route::WebSigninApprove => match request.method.as_str() {
+            "POST" => crate::webpass::routes::handle_signin_approve(state, request),
+            _ => Response::json_error(405, "Method Not Allowed"),
+        },
+        Route::WebPasses => match request.method.as_str() {
+            "GET" => crate::webpass::routes::handle_list_passes(state, request),
+            _ => Response::json_error(405, "Method Not Allowed"),
+        },
+        Route::WebPassRevoke => match request.method.as_str() {
+            "POST" => crate::webpass::routes::handle_revoke_pass(state, request),
+            _ => Response::json_error(405, "Method Not Allowed"),
+        },
+        Route::WebMe => match request.method.as_str() {
+            "GET" => crate::webpass::routes::handle_web_me(state, request),
+            _ => Response::json_error(405, "Method Not Allowed"),
+        },
+        Route::WebSignout => match request.method.as_str() {
+            "POST" => crate::webpass::routes::handle_web_signout(state, request),
             _ => Response::json_error(405, "Method Not Allowed"),
         },
         Route::HouseholdDevices => match request.method.as_str() {

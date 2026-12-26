@@ -111,10 +111,12 @@ pub(crate) fn is_static_candidate(path: &str) -> bool {
         && matches!(route(path), Route::NotFound)
 }
 
+/// Whether the request is signed, by a member key (`X-User-Pubkey`) or by
+/// a browser holding a web pass (`X-Web-Pass`): the API itself checks
+/// either signature, so the dev gate lets both through.
 pub(crate) fn has_twrequest_headers(request: &Request) -> bool {
-    ["x-user-pubkey", "x-signature", "x-timestamp"]
-        .iter()
-        .all(|name| request.header(name).is_some_and(|v| !v.is_empty()))
+    let present = |name: &str| request.header(name).is_some_and(|v| !v.is_empty());
+    (present("x-user-pubkey") || present("x-web-pass")) && present("x-signature") && present("x-timestamp")
 }
 
 pub(crate) fn cookie_value(request: &Request, name: &str) -> Option<String> {

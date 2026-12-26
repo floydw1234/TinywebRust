@@ -259,6 +259,89 @@ fn verify_device_certificate_inner(cert: &DeviceCertificate, now: u64) -> Result
 }
 
 // ---------------------------------------------------------------------------
+// Web passes
+// ---------------------------------------------------------------------------
+
+/// Domain separator for the web-pass signing digest. A web pass is
+/// its own statement, never a device certificate: a browser holding
+/// one is not a device of the member (it receives no message keys and
+/// counts for nothing a device counts for), only a key the member let
+/// do the few things the pass's scope names.
+pub const WEB_PASS_DOMAIN: &[u8] = b"TWWEBPASS\0";
+/// Domain separator for a browser's proof that it holds the key it
+/// asks a phone to vouch for.
+pub const WEB_SIGNIN_DOMAIN: &[u8] = b"TWWEBSIGNIN\0";
+
+/// Signing digest for a web pass, signed by the member key on the
+/// member's phone:
+/// `SHA256("TWWEBPASS\0" || member_pubkey || browser_pubkey ||
+/// issued_at (LE u64) || expires_at (LE u64) || SHA256(scope) ||
+/// SHA256(label))`.
+pub fn web_pass_digest(
+    member_pubkey: &[u8; SIGN_PUBKEY_SIZE],
+    browser_pubkey: &[u8; SIGN_PUBKEY_SIZE],
+    scope: &str,
+    label: &str,
+    issued_at: u64,
+    expires_at: u64,
+) -> [u8; 32] {
+    let mut hasher = Sha256::new();
+    hasher.update(WEB_PASS_DOMAIN);
+    hasher.update(member_pubkey);
+    hasher.update(browser_pubkey);
+    hasher.update(issued_at.to_le_bytes());
+    hasher.update(expires_at.to_le_bytes());
+    hasher.update(sha256(scope.as_bytes()));
+    hasher.update(sha256(label.as_bytes()));
+    hasher.finalize().into()
+}
+
+/// Verify a web pass's member signature (shapes and expiry are the
+/// caller's rules, in the webpass module).
+pub fn verify_web_pass_signature(
+    member_pubkey: &[u8; SIGN_PUBKEY_SIZE],
+    browser_pubkey: &[u8; SIGN_PUBKEY_SIZE],
+    scope: &str,
+    label: &str,
+    issued_at: u64,
+    expires_at: u64,
+    signature: &[u8],
+) -> Result<()> {
+    let digest = web_pass_digest(member_pubkey, browser_pubkey, scope, label, issued_at, expires_at);
+    verify_signature(member_pubkey, &digest, signature)
+}
+
+/// The browser's proof of its key when it asks to be let in:
+/// `SHA256("TWWEBSIGNIN\0" || browser_pubkey || request_id ||
+/// timestamp (LE u64) || SHA256(label))`, signed by the browser key.
+pub fn web_signin_digest(
+    browser_pubkey: &[u8; SIGN_PUBKEY_SIZE],
+    request_id: &[u8; 16],
+    timestamp: u64,
+    label: &str,
+) -> [u8; 32] {
+    let mut hasher = Sha256::new();
+    hasher.update(WEB_SIGNIN_DOMAIN);
+    hasher.update(browser_pubkey);
+    hasher.update(request_id);
+    hasher.update(timestamp.to_le_bytes());
+    hasher.update(sha256(label.as_bytes()));
+    hasher.finalize().into()
+}
+
+/// Verify a browser's sign-in proof.
+pub fn verify_web_signin(
+    browser_pubkey: &[u8; SIGN_PUBKEY_SIZE],
+    request_id: &[u8; 16],
+    timestamp: u64,
+    label: &str,
+    signature: &[u8],
+) -> Result<()> {
+    let digest = web_signin_digest(browser_pubkey, request_id, timestamp, label);
+    verify_signature(browser_pubkey, &digest, signature)
+}
+
+// ---------------------------------------------------------------------------
 // Device revocations
 // ---------------------------------------------------------------------------
 

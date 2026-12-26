@@ -240,21 +240,26 @@ fn parse_timestamp_header(value: &str) -> Result<u64, RequestAuthResult> {
         .map_err(|_| RequestAuthResult::InvalidTimestamp)
 }
 
-/// [`validate_request_auth`] as of `now` (deterministic core for
-/// tests; the C function reads `time(NULL)` internally).
-///
-/// Check order matches C: pubkey header, timestamp window,
-/// signature header, Ed25519 verification over
-/// [`compute_request_digest`], then membership of the store's
-/// dataset ([`Store::membership`]).
-pub fn validate_request_auth_at(
+/// What a correctly signed request carried.
+struct SignedHeaders {
+    pubkey: [u8; PUBKEY_SIZE],
+    timestamp: u64,
+    signature: [u8; 64],
+    nonce: Option<[u8; 16]>,
+}
+
+/// Steps 1-5 of request auth, for the key named in `key_header`: the key,
+/// the timestamp window (300s past, 60s future), the signature header, the
+/// optional nonce, and the Ed25519 signature over
+/// [`compute_request_digest_with_nonce`]. Who the key belongs to, and the
+/// replay slot, are the caller's.
+fn verify_signed_headers(
     request: &Request,
-    store: &Store,
-    replay: &RequestReplayCache,
+    key_header: &str,
     now: u64,
-) -> Result<[u8; PUBKEY_SIZE], RequestAuthResult> {
+) -> Result<SignedHeaders, RequestAuthResult> {
     // 1. Public key header.
-    let pubkey_hex = match request.header("X-User-Pubkey") {
+    let pubkey_hex = match request.header(key_header) {
         Some(v) if !v.is_empty() => v,
         _ => return Err(RequestAuthResult::MissingPubkey),
     };
@@ -309,6 +314,25 @@ pub fn validate_request_auth_at(
     if !validation::verify_signature(&signature, &digest, &pubkey) {
         return Err(RequestAuthResult::InvalidSignature);
     }
+
+    Ok(SignedHeaders { pubkey, timestamp, signature, nonce })
+}
+
+/// [`validate_request_auth`] as of `now` (deterministic core for
+/// tests; the C function reads `time(NULL)` internally).
+///
+/// Check order matches C: pubkey header, timestamp window,
+/// signature header, Ed25519 verification over
+/// [`compute_request_digest`], then membership of the store's
+/// dataset ([`Store::membership`]).
+pub fn validate_request_auth_at(
+    request: &Request,
+    store: &Store,
+    replay: &RequestReplayCache,
+    now: u64,
+) -> Result<[u8; PUBKEY_SIZE], RequestAuthResult> {
+    let SignedHeaders { pubkey, timestamp, signature, nonce } =
+        verify_signed_headers(request, "X-User-Pubkey", now)?;
 
     // 6. Membership must hold before a replay slot is recorded
     // (unregistered keys cannot grow the cache). Replay state
@@ -420,6 +444,86 @@ pub(crate) fn authenticate_enrolled(
         return Err(Response::json_error(403, "Not enrolled"));
     }
     Ok(requester)
+}
+
+/// The header a browser holding a web pass names its key in, in place of
+/// `X-User-Pubkey`, which it never sends. Every route that does not ask
+/// for a web pass therefore finds no signer and refuses: a pass reaches
+/// only the routes written to take one.
+pub(crate) const WEB_PASS_HEADER: &str = "X-Web-Pass";
+
+/// Whether the request is signed by a browser holding a web pass.
+pub(crate) fn has_web_pass_header(request: &Request) -> bool {
+    request.header(WEB_PASS_HEADER).is_some_and(|v| !v.is_empty())
+}
+
+/// Authenticate a browser holding a web pass for `scope`: signed headers
+/// as for a member, a pass in force for that key, the scope it was
+/// signed for, a member still enrolled, and the replay slot. Returns
+/// the pass, whose member is who the browser acts for.
+pub(crate) fn authenticate_web_pass(
+    state: &ApiState,
+    request: &Request,
+    scope: crate::webpass::Scope,
+    context: &str,
+) -> Result<crate::webpass::WebPass, Response> {
+    let refuse = |status: u16, reason: &str, message: &str| {
+        eprintln!("api web pass: refused {context}: {reason}");
+        Err(Response::json_error(status, message))
+    };
+    if request.header("X-User-Pubkey").is_some_and(|v| !v.is_empty()) {
+        return refuse(400, "signed both as a member and with a web pass", "Sign as a member or with a web pass, not both");
+    }
+    let now = now_epoch();
+    let signed = match verify_signed_headers(request, WEB_PASS_HEADER, now) {
+        Ok(s) => s,
+        Err(e) => return refuse(401, e.error_string(), e.error_string()),
+    };
+    let store = crate::mutex_hold::lock_store_site(&state.store, crate::mutex_hold::SITE_AUTH);
+    let pass = match store.web_pass_in_force(&signed.pubkey, now) {
+        Ok(Some(pass)) => pass,
+        Ok(None) => {
+            return refuse(
+                401,
+                &format!("browser {} holds no pass in force", enroll_key_prefix(&signed.pubkey)),
+                "This browser's sign-in has ended. Sign in again with your phone.",
+            )
+        }
+        Err(e) => return refuse(500, &format!("store error reading pass: {e}"), "Store error"),
+    };
+    if pass.scope != scope {
+        return refuse(403, &format!("pass is for {}, route needs {}", pass.scope.as_str(), scope.as_str()), "This browser's sign-in does not cover that");
+    }
+    match store.membership().is_enrolled(&pass.member_pubkey, now) {
+        Ok(true) => {}
+        Ok(false) => return refuse(403, "the member who signed the pass is not enrolled", "Not enrolled"),
+        Err(e) => return refuse(500, &format!("store error reading enrollment: {e}"), "Store error"),
+    }
+    if state.request_replay_cache.note_success_with_nonce(
+        &signed.pubkey,
+        signed.timestamp,
+        &signed.signature,
+        signed.nonce.as_ref(),
+        now,
+    ) {
+        return refuse(401, "replayed request", RequestAuthResult::ReplayDetected.error_string());
+    }
+    Ok(pass)
+}
+
+/// [`authenticate_enrolled`] on a route a browser with a web pass for
+/// `scope` may also use. Returns the member either way.
+pub(crate) fn authenticate_enrolled_or_web_pass(
+    state: &ApiState,
+    request: &Request,
+    scope: crate::webpass::Scope,
+    context: &str,
+) -> Result<[u8; PUBKEY_SIZE], Response> {
+    if has_web_pass_header(request) {
+        authenticate_web_pass(state, request, scope, context).map(|pass| pass.member_pubkey)
+    } else {
+        authenticate_enrolled(state, request, context)
+    }
 }
 
 /// Whether the request carries normal signed-auth headers.

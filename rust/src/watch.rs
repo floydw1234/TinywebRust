@@ -253,8 +253,9 @@ fn verify_item_inner(store: &Store, envelope: &Envelope, now: u64) -> Result<Wat
     check_envelope_common(envelope, CONTENT_WATCH_LIBRARY_ITEM, item.updated_at, &item.actor_device_pubkey)?;
     let digest = watch_item_digest(&item);
     verify_digest_signature(actor_device, &digest, &item.signature)?;
+    // A browser the member let in from their phone may add to the library.
     store
-        .check_actor(actor_member, actor_device, now)
+        .check_actor_for(actor_member, actor_device, CONTENT_WATCH_LIBRARY_ITEM, now)
         .map_err(|e| Error::ActorNotEnrolled(crate::store::actor_gate_message(e)))?;
     // Only the adder may issue versions of their item.
     crate::policy::family::edit_watch_item(actor_member, added_by)

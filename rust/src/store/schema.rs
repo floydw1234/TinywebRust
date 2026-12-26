@@ -23,6 +23,7 @@ static STEPS: &[Step] = &[
     invite_neighborhood_id,
     family_ids,
     invites_box_to_box,
+    web_passes,
 ];
 
 /// Step 2: the push module's notification tables (Wave 6):
@@ -117,6 +118,17 @@ fn invites_box_to_box(conn: &Connection) -> Result<()> {
     for column in ["transport", "verifier_hash", "sealed_payload", "failed_attempts"] {
         drop_column(conn, "frontdoor_invites", column)?;
     }
+    Ok(())
+}
+
+/// Step 11: browsers a member let in from their phone (`webpass`): the
+/// requests a browser made, waiting for a phone, and the passes phones
+/// signed. A pass is not a device: it is kept apart from `devices`.
+fn web_passes(conn: &Connection) -> Result<()> {
+    conn.execute_batch(
+        "CREATE TABLE IF NOT EXISTS web_signin_requests ( request_id BLOB PRIMARY KEY, browser_pubkey BLOB NOT NULL, label TEXT NOT NULL, created_at INTEGER NOT NULL, expires_at INTEGER NOT NULL, approved_at INTEGER);
+         CREATE TABLE IF NOT EXISTS web_passes ( browser_pubkey BLOB PRIMARY KEY, member_pubkey BLOB NOT NULL, scope TEXT NOT NULL, label TEXT NOT NULL, issued_at INTEGER NOT NULL, expires_at INTEGER NOT NULL, signature BLOB NOT NULL, revoked_at INTEGER);",
+    )?;
     Ok(())
 }
 

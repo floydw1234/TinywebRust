@@ -97,6 +97,13 @@ pub enum Route {
     Devices,
     /// `POST /devices/revoke` (Phase C1, DESIGN.md §5)
     RevokeDevice,
+    WebSigninBegin,
+    WebSigninStatus,
+    WebSigninApprove,
+    WebPasses,
+    WebPassRevoke,
+    WebMe,
+    WebSignout,
     /// `GET /household/devices` (Phase C4, DESIGN.md §5)
     HouseholdDevices,
     /// `POST /content/submit` (Phase C2, DESIGN.md §5)
@@ -282,6 +289,13 @@ pub fn route(path: &str) -> Route {
         "/content/recent" => Route::ContentRecent,
         "/devices" => Route::Devices,
         "/devices/revoke" => Route::RevokeDevice,
+        "/web/signin/begin" => Route::WebSigninBegin,
+        "/web/signin/status" => Route::WebSigninStatus,
+        "/web/signin/approve" => Route::WebSigninApprove,
+        "/web/passes" => Route::WebPasses,
+        "/web/passes/revoke" => Route::WebPassRevoke,
+        "/web/me" => Route::WebMe,
+        "/web/signout" => Route::WebSignout,
         "/household/devices" => Route::HouseholdDevices,
         "/events" => Route::Events,
         "/reactions" => Route::Reactions,
@@ -408,6 +422,7 @@ pub(crate) fn allowed_methods_for(path: &str) -> &'static str {
         "/messages/submit" | "/enroll/begin"
         | "/enroll/approve" | "/enroll/presence-challenge" | "/enroll/backup-approve"
         | "/setup/founder" | "/devices/revoke"
+        | "/web/signin/begin" | "/web/signin/approve" | "/web/passes/revoke" | "/web/signout"
         | "/content/submit" | "/push/register" | "/push/unregister" | "/push/notices" => {
             "POST, OPTIONS"
         }
@@ -475,6 +490,9 @@ pub(crate) fn allowed_methods_for(path: &str) -> &'static str {
         | "/users"
         | "/devices"
         | "/household/devices"
+        | "/web/signin/status"
+        | "/web/passes"
+        | "/web/me"
         | "/enroll/status"
         | "/enroll/pending"
         | "/setup/status" => "GET, OPTIONS",
@@ -580,5 +598,12 @@ pub(crate) fn neighborhood_refuses_route(r: &Route) -> bool {
             | Route::MembersBackupKey
             | Route::RevokeDevice
             | Route::FamilyRemove
+            | Route::WebSigninBegin
+            | Route::WebSigninStatus
+            | Route::WebSigninApprove
+            | Route::WebPasses
+            | Route::WebPassRevoke
+            | Route::WebMe
+            | Route::WebSignout
     )
 }

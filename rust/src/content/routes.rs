@@ -57,9 +57,23 @@ fn content_project_or_fail(
 /// that is not there, or that members do not make, is refused and
 /// logged.
 pub(crate) fn handle_content_submit(state: &ApiState, request: &Request) -> Response {
-    let requester = match authenticate(state, request) {
-        Ok(k) => k,
-        Err(r) => return r,
+    // A browser let in from a phone submits only what its pass covers;
+    // the record's own actor gate holds it to the same scope.
+    let (requester, web_scope) = if crate::api::auth::has_web_pass_header(request) {
+        match crate::api::auth::authenticate_web_pass(
+            state,
+            request,
+            crate::webpass::Scope::LivingRoomUploads,
+            "content submit",
+        ) {
+            Ok(pass) => (pass.member_pubkey, Some(pass.scope)),
+            Err(r) => return r,
+        }
+    } else {
+        match authenticate(state, request) {
+            Ok(k) => (k, None),
+            Err(r) => return r,
+        }
     };
     if request.body.is_empty() {
         content_reject("submit", "empty body");
@@ -76,6 +90,16 @@ pub(crate) fn handle_content_submit(state: &ApiState, request: &Request) -> Resp
             return Response::json_error(400, "Invalid protobuf");
         }
     };
+    if let Some(scope) = web_scope {
+        let content_type = envelope.header.as_ref().map(|h| h.content_type).unwrap_or_default();
+        if !scope.allows_content_type(content_type) {
+            content_reject(
+                "submit",
+                &format!("content type {content_type} is outside the browser's {} pass", scope.as_str()),
+            );
+            return Response::json_error(403, "This browser's sign-in does not cover that");
+        }
+    }
     match submit_envelope(state, &requester, &envelope) {
         Ok(Submitted::Accepted) => Response::json(202, "{\"status\":\"accepted\"}"),
         Ok(Submitted::Duplicate) => Response::json(202, "{\"status\":\"duplicate\"}"),

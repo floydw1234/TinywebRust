@@ -1033,6 +1033,11 @@ fn bench_twrequest_header_pass() {
         &[("x-user-pubkey", "aa"), ("x-signature", "bb")],
     );
     assert_eq!(router.handle(&req).status, 401);
+    // A browser signing with its web pass key passes the gate the same way.
+    let req = req_with("GET", "/api/health", "", &[("x-web-pass", "aa"), ("x-signature", "bb"), ("x-timestamp", "1")]);
+    assert_eq!(router.handle(&req).status, 200);
+    let req = req_with("GET", "/api/health", "", &[("x-web-pass", "aa"), ("x-signature", "bb")]);
+    assert_eq!(router.handle(&req).status, 401);
 }
 
 #[test]
@@ -18651,4 +18656,278 @@ fn relay_dispatch_routes_root_sync_by_box_node_key() {
     // No node key header is refused 404.
     let resp = relay_dispatch(&datasets, &bare_request("GET", "/sync/status"));
     assert_eq!(resp.status, 404);
+}
+
+// -- Web sign-in from a phone (web passes) -----------------------
+
+/// A browser: its own key, its request id, what it calls itself.
+struct TestBrowser {
+    key: SigningKey,
+    pk: [u8; 32],
+    request_id: [u8; 16],
+    label: String,
+}
+
+fn test_browser(seed: u8) -> TestBrowser {
+    let key = SigningKey::from_bytes(&[seed; 32]);
+    TestBrowser { pk: key.verifying_key().to_bytes(), key, request_id: [seed ^ 0x5A; 16], label: "Firefox on Linux".to_string() }
+}
+
+fn web_begin(state: &ApiState, browser: &TestBrowser) -> Response {
+    let ts = now_epoch();
+    let digest = crate::identity::web_signin_digest(&browser.pk, &browser.request_id, ts, &browser.label);
+    let body = serde_json::json!({
+        "request_id": hex_encode(&browser.request_id),
+        "browser_pubkey": hex_encode(&browser.pk),
+        "label": browser.label,
+        "timestamp": ts,
+        "signature": hex_encode(&browser.key.sign(&digest).to_bytes()),
+    });
+    let mut req = bare_request("POST", "/web/signin/begin");
+    req.body = body.to_string().into_bytes();
+    handle_request(state, &req)
+}
+
+fn web_status(state: &ApiState, browser: &TestBrowser) -> serde_json::Value {
+    let mut req = bare_request("GET", "/web/signin/status");
+    req.query = format!("request={}", hex_encode(&browser.request_id));
+    let resp = handle_request(state, &req);
+    assert_eq!(resp.status, 200);
+    serde_json::from_slice(&resp.body).unwrap()
+}
+
+/// What the member's phone sends: a pass it signed with the member key.
+fn web_pass_body(member: &GroupTestMember, browser: &TestBrowser, issued_at: u64, expires_at: u64) -> serde_json::Value {
+    let scope = crate::webpass::Scope::LivingRoomUploads.as_str();
+    let digest = crate::identity::web_pass_digest(&member.member_pk, &browser.pk, scope, &browser.label, issued_at, expires_at);
+    serde_json::json!({
+        "request_id": hex_encode(&browser.request_id),
+        "browser_pubkey": hex_encode(&browser.pk),
+        "scope": scope,
+        "label": browser.label,
+        "issued_at": issued_at,
+        "expires_at": expires_at,
+        "signature": hex_encode(&member.signing.sign(&digest).to_bytes()),
+    })
+}
+
+fn web_approve(state: &ApiState, member: &GroupTestMember, browser: &TestBrowser) -> Response {
+    let now = now_epoch();
+    let body = web_pass_body(member, browser, now, now + 30 * 24 * 60 * 60);
+    handle_request(state, &signed_json(member, "POST", "/web/signin/approve", body))
+}
+
+/// A request the browser signs with its own key, under `X-Web-Pass`.
+fn web_signed(browser: &TestBrowser, method: &str, path: &str, query: &str, body: &[u8]) -> Request {
+    let ts = test_sign_timestamp(now_epoch());
+    let digest = compute_request_digest(method, path, query, &ts.to_string(), &browser.pk, body);
+    let mut headers = HashMap::new();
+    headers.insert("x-web-pass".to_string(), hex_encode(&browser.pk));
+    headers.insert("x-signature".to_string(), hex_encode(&browser.key.sign(&digest).to_bytes()));
+    headers.insert("x-timestamp".to_string(), ts.to_string());
+    Request { method: method.to_string(), path: path.to_string(), query: query.to_string(), headers, body: body.to_vec() }
+}
+
+fn signed_in_browser(state: &ApiState, member: &GroupTestMember, seed: u8) -> TestBrowser {
+    let browser = test_browser(seed);
+    assert_eq!(web_begin(state, &browser).status, 200);
+    let resp = web_approve(state, member, &browser);
+    assert_eq!(resp.status, 200, "approve: {}", String::from_utf8_lossy(&resp.body));
+    browser
+}
+
+#[test]
+fn a_phone_lets_a_browser_in_and_the_browser_learns_who_it_is() {
+    let (state, parent, _child) = blob_state("web-signin-flow");
+    let browser = test_browser(0x41);
+    assert_eq!(web_begin(&state, &browser).status, 200);
+    assert_eq!(web_status(&state, &browser)["status"], "waiting");
+    // Not let in yet: the browser's key opens nothing.
+    assert_eq!(handle_request(&state, &web_signed(&browser, "GET", "/web/me", "", b"")).status, 401);
+
+    let resp = web_approve(&state, &parent, &browser);
+    assert_eq!(resp.status, 200, "{}", String::from_utf8_lossy(&resp.body));
+    let status = web_status(&state, &browser);
+    assert_eq!(status["status"], "approved");
+    assert_eq!(status["member_pubkey"], hex_encode(&parent.member_pk));
+
+    let me = handle_request(&state, &web_signed(&browser, "GET", "/web/me", "", b""));
+    assert_eq!(me.status, 200);
+    let me: serde_json::Value = serde_json::from_slice(&me.body).unwrap();
+    assert_eq!(me["username"], "Parent");
+    assert_eq!(me["scope"], "living-room-uploads");
+
+    // The phone sees it, and it is not one of the member's devices.
+    let passes = handle_request(&state, &signed_get(&parent, "/web/passes", ""));
+    let passes: serde_json::Value = serde_json::from_slice(&passes.body).unwrap();
+    assert_eq!(passes["passes"][0]["browser_pubkey"], hex_encode(&browser.pk));
+    let store = state.store.lock().unwrap();
+    assert!(!store.device_is_trusted(&parent.member_pk, &browser.pk, now_epoch()).unwrap());
+    assert!(store.device_list(&parent.member_pk).unwrap().iter().all(|d| d.device_pubkey != browser.pk));
+    drop(store);
+    let _ = std::fs::remove_dir_all(&state.blob_dir);
+}
+
+#[test]
+fn a_signed_in_browser_adds_a_movie_to_the_living_room() {
+    let (state, parent, _child) = blob_state("web-signin-upload");
+    let browser = signed_in_browser(&state, &parent, 0x42);
+    let now = now_epoch();
+    let file = b"an mp4, more or less".to_vec();
+    let mut rec = library_announcement(&parent, &file, now);
+    rec.sender_device_pubkey = browser.pk.to_vec();
+    let blob_hex = hex_encode(&rec.blob_id);
+    let announce = crate::blobs::build_blob_envelope_with_keys(&parent.member_pk, &browser.key, &rec).unwrap();
+    let resp = handle_request(&state, &web_signed(&browser, "POST", "/content/submit", "", &announce.encode_to_vec()));
+    assert_eq!(resp.status, 202, "announce: {}", String::from_utf8_lossy(&resp.body));
+    let path = format!("/blobs/{blob_hex}");
+    assert_eq!(handle_request(&state, &web_signed(&browser, "PUT", &path, "", &file)).status, 200);
+    let item = crate::watch::build_watch_item_envelope_with_keys(&parent.member_pk, &browser.key, &sample_watch_item(rec.blob_id.clone(), now)).unwrap();
+    let resp = handle_request(&state, &web_signed(&browser, "POST", "/content/submit", "", &item.encode_to_vec()));
+    assert_eq!(resp.status, 202, "item: {}", String::from_utf8_lossy(&resp.body));
+
+    // The family sees it on their phones, added by the member.
+    let listed = handle_request(&state, &signed_get(&parent, "/watch/items", ""));
+    let listed: serde_json::Value = serde_json::from_slice(&listed.body).unwrap();
+    assert_eq!(listed["items"][0]["title"], "Test Movie");
+    // And the browser can see the library too.
+    assert_eq!(handle_request(&state, &web_signed(&browser, "GET", "/watch/items", "", b"")).status, 200);
+    let _ = std::fs::remove_dir_all(&state.blob_dir);
+}
+
+#[test]
+fn a_browser_pass_reaches_only_living_room_uploads() {
+    let (state, parent, child) = blob_state("web-signin-scope");
+    let browser = signed_in_browser(&state, &parent, 0x43);
+    let now = now_epoch();
+    // Routes that do not take a pass find no signer.
+    for (method, path) in [("GET", "/users"), ("GET", "/messages/recent"), ("GET", "/household/devices"), ("GET", "/watch/progress"), ("GET", "/web/passes")] {
+        assert_eq!(handle_request(&state, &web_signed(&browser, method, path, "", b"")).status, 401, "{method} {path}");
+    }
+    // A record outside the scope, even one the browser signed itself.
+    let progress = crate::watch::build_watch_progress_envelope_with_keys(
+        &parent.member_pk,
+        &browser.key,
+        &crate::proto::WatchProgress { item_id: vec![7u8; 16], position_seconds: 10, watched: false, updated_at: now, ..Default::default() },
+    )
+    .unwrap();
+    assert_eq!(handle_request(&state, &web_signed(&browser, "POST", "/content/submit", "", &progress.encode_to_vec())).status, 403);
+    // A file that is not for the library (a chat photo) is refused.
+    let mut chat = library_announcement(&parent, b"a chat photo", now);
+    chat.library = false;
+    chat.sender_device_pubkey = browser.pk.to_vec();
+    let env = crate::blobs::build_blob_envelope_with_keys(&parent.member_pk, &browser.key, &chat).unwrap();
+    assert_ne!(handle_request(&state, &web_signed(&browser, "POST", "/content/submit", "", &env.encode_to_vec())).status, 202);
+    // Nor may it act for another member.
+    let rec = library_announcement(&child, b"someone else's", now);
+    let env = crate::blobs::build_blob_envelope_with_keys(&child.member_pk, &browser.key, &rec).unwrap();
+    assert_ne!(handle_request(&state, &web_signed(&browser, "POST", "/content/submit", "", &env.encode_to_vec())).status, 202);
+    // A member request may not carry a pass alongside.
+    let mut both = web_signed(&browser, "GET", "/web/me", "", b"");
+    both.headers.insert("x-user-pubkey".to_string(), hex_encode(&parent.member_pk));
+    assert_eq!(handle_request(&state, &both).status, 400);
+    let _ = std::fs::remove_dir_all(&state.blob_dir);
+}
+
+#[test]
+fn a_sign_in_is_answered_once_by_a_pass_that_matches_it() {
+    let (state, parent, child) = blob_state("web-signin-approve");
+    let now = now_epoch();
+    // Nobody started this one.
+    let stranger = test_browser(0x44);
+    assert_eq!(web_approve(&state, &parent, &stranger).status, 404);
+
+    let browser = test_browser(0x45);
+    assert_eq!(web_begin(&state, &browser).status, 200);
+    // The same request id cannot be started twice.
+    assert_eq!(web_begin(&state, &browser).status, 409);
+    // Longer than thirty days.
+    let long = web_pass_body(&parent, &browser, now, now + 31 * 24 * 60 * 60);
+    assert_eq!(handle_request(&state, &signed_json(&parent, "POST", "/web/signin/approve", long)).status, 400);
+    // A pass signed by someone other than the phone's member.
+    let mut forged = web_pass_body(&child, &browser, now, now + 3600);
+    forged["signature"] = web_pass_body(&child, &browser, now, now + 3600)["signature"].clone();
+    assert_eq!(handle_request(&state, &signed_json(&parent, "POST", "/web/signin/approve", forged)).status, 403);
+    // A pass for another key than the browser registered.
+    let other = TestBrowser { request_id: browser.request_id, ..test_browser(0x46) };
+    assert_eq!(handle_request(&state, &signed_json(&parent, "POST", "/web/signin/approve", web_pass_body(&parent, &other, now, now + 3600))).status, 409);
+    // A label other than the one the browser showed.
+    let relabelled = TestBrowser { label: "Your bank".to_string(), ..test_browser(0x45) };
+    assert_eq!(handle_request(&state, &signed_json(&parent, "POST", "/web/signin/approve", web_pass_body(&parent, &relabelled, now, now + 3600))).status, 409);
+
+    assert_eq!(web_approve(&state, &parent, &browser).status, 200);
+    // Answered: a second answer (a replayed or photographed QR) finds nothing.
+    assert_eq!(web_approve(&state, &child, &browser).status, 404);
+    let _ = std::fs::remove_dir_all(&state.blob_dir);
+}
+
+#[test]
+fn a_browser_sign_in_ends_when_the_phone_takes_it_back_or_the_browser_signs_out() {
+    let (state, parent, child) = blob_state("web-signin-revoke");
+    let first = signed_in_browser(&state, &parent, 0x47);
+    let second = signed_in_browser(&state, &parent, 0x48);
+    let revoke = |by: &GroupTestMember, browser: &TestBrowser| {
+        handle_request(&state, &signed_json(by, "POST", "/web/passes/revoke", serde_json::json!({ "browser_pubkey": hex_encode(&browser.pk) })))
+    };
+    // Only the member who let it in takes it back.
+    assert_eq!(revoke(&child, &first).status, 404);
+    assert_eq!(revoke(&parent, &first).status, 200);
+    assert_eq!(handle_request(&state, &web_signed(&first, "GET", "/web/me", "", b"")).status, 401);
+    assert_eq!(web_status(&state, &first)["status"], "gone");
+
+    assert_eq!(handle_request(&state, &web_signed(&second, "POST", "/web/signout", "", b"")).status, 200);
+    assert_eq!(handle_request(&state, &web_signed(&second, "GET", "/web/me", "", b"")).status, 401);
+    let passes = handle_request(&state, &signed_get(&parent, "/web/passes", ""));
+    let passes: serde_json::Value = serde_json::from_slice(&passes.body).unwrap();
+    assert_eq!(passes["passes"].as_array().unwrap().len(), 0);
+    let _ = std::fs::remove_dir_all(&state.blob_dir);
+}
+
+#[test]
+fn unanswered_sign_ins_expire_and_cannot_pile_up() {
+    let store = Store::open_in_memory().unwrap();
+    store.init_schema().unwrap();
+    let t0 = 1_800_000_000u64;
+    let key = [9u8; 32];
+    for i in 0..crate::webpass::MAX_WAITING_REQUESTS {
+        let id = [i as u8; 16];
+        assert!(matches!(store.web_signin_begin(&id, &key, "a", t0).unwrap(), crate::webpass::tables::Begun::Waiting { .. }));
+    }
+    assert_eq!(store.web_signin_begin(&[0xEE; 16], &key, "a", t0).unwrap(), crate::webpass::tables::Begun::Busy);
+    assert!(matches!(store.web_signin_state(&[0u8; 16], t0 + 10).unwrap(), crate::webpass::tables::SigninState::Waiting { .. }));
+    // Five minutes later nobody answered: gone, and there is room again.
+    let later = t0 + crate::webpass::SIGNIN_REQUEST_SECONDS;
+    assert_eq!(store.web_signin_state(&[0u8; 16], later).unwrap(), crate::webpass::tables::SigninState::Gone);
+    assert!(matches!(store.web_signin_begin(&[0xEE; 16], &key, "a", later).unwrap(), crate::webpass::tables::Begun::Waiting { .. }));
+}
+
+#[test]
+fn a_pass_lapses_on_its_date_and_never_lasts_past_thirty_days() {
+    let member = SigningKey::from_bytes(&[3u8; 32]);
+    let member_pk = member.verifying_key().to_bytes();
+    let browser = [4u8; 32];
+    let scope = crate::webpass::Scope::LivingRoomUploads;
+    let pass = |issued: u64, expires: u64| {
+        let digest = crate::identity::web_pass_digest(&member_pk, &browser, scope.as_str(), "x", issued, expires);
+        crate::webpass::WebPass {
+            browser_pubkey: browser, member_pubkey: member_pk, scope, label: "x".into(),
+            issued_at: issued, expires_at: expires, signature: member.sign(&digest).to_bytes().to_vec(), revoked_at: None,
+        }
+    };
+    let t = 1_800_000_000u64;
+    let p = pass(t, t + 100);
+    assert!(p.in_force(t + 99));
+    assert!(!p.in_force(t + 100));
+    assert!(!pass(t, t + crate::webpass::MAX_PASS_SECONDS + 1).in_force(t));
+    let mut edited = p.clone();
+    edited.expires_at += 1000;
+    assert!(!edited.in_force(t), "a pass with a changed date no longer verifies");
+}
+
+#[test]
+fn web_sign_in_routes_are_the_familys_alone() {
+    for path in ["/web/signin/begin", "/web/signin/status", "/web/signin/approve", "/web/passes", "/web/passes/revoke", "/web/me", "/web/signout"] {
+        assert!(crate::api::paths::neighborhood_refuses_route(&route(path)), "{path}");
+        assert!(!crate::api::paths::relay_allows_route(&route(path), "GET"), "{path}");
+    }
 }

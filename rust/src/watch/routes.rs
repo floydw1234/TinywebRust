@@ -127,7 +127,12 @@ fn watch_reject(context: &str, reason: &str) {
 /// `GET /watch/items` — current (non-tombstoned) library
 /// items with all metadata, for any enrolled member.
 pub(crate) fn handle_watch_items(state: &ApiState, request: &Request) -> Response {
-    let requester = match authenticate_enrolled(state, request, "watch items") {
+    let requester = match crate::api::auth::authenticate_enrolled_or_web_pass(
+        state,
+        request,
+        crate::webpass::Scope::LivingRoomUploads,
+        "watch items",
+    ) {
         Ok(k) => k,
         Err(r) => return r,
     };

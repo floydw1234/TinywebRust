@@ -49,6 +49,7 @@ pub mod validation;
 pub mod visibility;
 pub mod visits;
 pub mod watch;
+pub mod webpass;
 // TinyWeb (Rust port) — node library.
 //
 // Startup wiring mirroring the C node's `src/main.c`: argument

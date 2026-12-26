@@ -34,7 +34,14 @@ fn parse_blob_id(context: &str, blob_id_hex: &str) -> Result<[u8; 32], Response>
 /// identical bytes is idempotent. The node never inspects
 /// the bytes beyond hashing them.
 pub(crate) fn handle_blob_put(state: &ApiState, request: &Request, blob_id_hex: &str) -> Response {
-    let _requester = match authenticate_enrolled(state, request, "put") {
+    // A browser let in from a phone uploads Living Room files; the
+    // announcement it must match is held to that by the actor gate.
+    let _requester = match crate::api::auth::authenticate_enrolled_or_web_pass(
+        state,
+        request,
+        crate::webpass::Scope::LivingRoomUploads,
+        "put",
+    ) {
         Ok(k) => k,
         Err(r) => return r,
     };
