@@ -1,0 +1,59 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="light dark">
+<meta name="referrer" content="no-referrer">
+<title>Join a family on Tinyweb</title>
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24'%3E%3Crect width='24' height='24' rx='6' fill='%231D64D8'/%3E%3Cpath d='M6 12.2 12 7l6 5.2V18h-4v-3.5h-4V18H6z' fill='white'/%3E%3C/svg%3E">
+<style>
+/* The web app's look (webui/src/house.css), kept to what this page uses. */
+:root{color-scheme:light dark;
+--ground:light-dark(#F7F7F5,#121416);--card:light-dark(#FFFFFF,#1B1E21);--ink:light-dark(#17191C,#F1F2F3);--ink2:light-dark(#5B6068,#A9AFB7);--line:light-dark(#E3E3DF,#30353A);
+--act:light-dark(#1D64D8,#8AB8FF);--acthover:light-dark(#174FAB,#B0CFFF);--onact:light-dark(#FFFFFF,#07214C);--tint:light-dark(#E8F0FD,#1B2E4B);
+--r:14px;--r2:10px;--font:"Figtree Variable","Figtree",system-ui,-apple-system,"Segoe UI",Roboto,sans-serif}
+*{box-sizing:border-box}
+body{margin:0;min-height:100vh;display:grid;place-items:center;padding:24px;background:var(--ground);color:var(--ink);font:400 16px/1.5 var(--font);-webkit-font-smoothing:antialiased}
+main{width:min(440px,100%);display:grid;gap:20px;padding:32px 28px;border:1px solid var(--line);border-radius:var(--r);background:var(--card);text-align:center}
+.mark{justify-self:center;width:56px;height:56px}
+h1{margin:0;font-size:26px;font-weight:650;line-height:1.2;letter-spacing:-.012em;text-wrap:balance}
+p{margin:0;color:var(--ink2)}
+.btn{display:flex;align-items:center;justify-content:center;min-height:48px;padding:10px 18px;border-radius:var(--r2);background:var(--act);color:var(--onact);font-weight:600;text-decoration:none}
+.btn:hover{background:var(--acthover)}
+.btn:focus-visible{outline:2px solid var(--act);outline-offset:2px}
+.note{padding:12px 14px;border-radius:var(--r2);background:var(--tint);color:var(--ink);font-size:15px}
+[hidden]{display:none!important}
+</style>
+</head>
+<body>
+<main>
+  <svg class="mark" viewBox="0 0 24 24" aria-hidden="true"><rect width="24" height="24" rx="6" fill="#1D64D8"/><path d="M6 12.2 12 7l6 5.2V18h-4v-3.5h-4V18H6z" fill="#fff"/></svg>
+  <h1>You’re invited to join a family on Tinyweb</h1>
+  <div id="ready" hidden>
+    <p>Open the invite in the Tinyweb app. It’s ready for the three words the person who invited you gave you.</p>
+    <p style="margin-top:20px"><a id="open" class="btn" href="#">Open in Tinyweb</a></p>
+  </div>
+  <p id="broken" class="note" hidden>This link is missing part of the invite. Ask the person who invited you to send it again.</p>
+  <p class="note">Don’t have the Tinyweb app yet? Ask the person who invited you how to get it, then tap this link again.</p>
+</main>
+<script>
+// The invite id rides after the #, so the box never sees it. Old links
+// (#/remote/<id>/<sealed>) carry it first; the sealed part is not needed.
+(function () {
+  var hash = location.hash.replace(/^#/, '');
+  var old = /^\/remote\/([0-9a-fA-F]{32})(\/|$)/.exec(hash);
+  var id = old ? old[1] : hash;
+  if (!/^[0-9a-fA-F]{32}$/.test(id)) {
+    document.getElementById('broken').hidden = false;
+    return;
+  }
+  var box = location.protocol + '//' + location.host;
+  document.getElementById('open').href =
+    'tinyweb://join?box=' + encodeURIComponent(box) + '&invite=' + id.toLowerCase();
+  document.getElementById('ready').hidden = false;
+  if (old) history.replaceState(null, '', '/join#' + id.toLowerCase());
+})();
+</script>
+</body>
+</html>

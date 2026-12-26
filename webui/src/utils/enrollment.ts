@@ -521,7 +521,7 @@ export async function createRemoteInviteFor(args: {
     verifier_hash: verifierHash,
     sealed_payload: sealed,
   })
-  return { invite, link: buildRemoteInviteLink(inviteId, sealed), words }
+  return { invite, link: buildRemoteInviteLink(inviteId), words }
 }
 
 /** Make sure this browser holds a joining identity; returns its meta. */
@@ -540,7 +540,8 @@ export function setEnrollmentDisplayName(displayName: string): void {
 
 export interface RedeemRemoteInviteArgs {
   inviteId: string
-  sealed: string
+  /** Old links only; a new link carries no sealed payload and the box checks the words. */
+  sealed?: string
   words: string[]
   displayName: string
 }
@@ -560,7 +561,7 @@ export async function redeemRemoteInviteFor(args: RedeemRemoteInviteArgs): Promi
   const wordKey = wordKeyFor(args.inviteId, args.words)
   let payload: SealedInvitePayload | null = null
   try {
-    payload = await unsealInvitePayload(args.sealed, wordKey)
+    payload = args.sealed ? await unsealInvitePayload(args.sealed, wordKey) : null
   } catch {
     payload = null // wrong words: the box counts this attempt below
   }

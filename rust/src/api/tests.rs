@@ -1039,6 +1039,64 @@ fn the_home_page_opens_without_the_dev_key_and_nothing_else_does() {
     }
 }
 
+/// Will, Dec 26: an invite link opens the app on the join screen. Every
+/// box serves both apps' association files and the /join page, with no
+/// sign-in, developer key or redirect, and nothing about the family.
+#[test]
+fn invite_links_open_the_apps_from_every_box() {
+    for key in [Some("test-dev-key"), None] {
+        let (router, _dir) = bench_router(key);
+        let get = |path: &str| router.handle(&bare_request("GET", path));
+
+        let apple = get("/.well-known/apple-app-site-association");
+        assert_eq!(apple.status, 200, "{key:?}");
+        assert_eq!(apple.content_type.as_deref(), Some("application/json"));
+        assert!(!apple.extra_headers.iter().any(|(k, _)| k == "Location"));
+        let a: serde_json::Value = serde_json::from_slice(&apple.wire_body()).unwrap();
+        let details = &a["applinks"]["details"][0];
+        assert_eq!(details["appIDs"], json!(["RC44X9237L.win.tinyweb.tinyweb"]));
+        assert_eq!(details["appID"], json!("RC44X9237L.win.tinyweb.tinyweb"));
+        assert_eq!(details["components"], json!([{ "/": "/join", "comment": "Invite links" }]));
+        assert_eq!(details["paths"], json!(["/join"]));
+
+        let android = get("/.well-known/assetlinks.json");
+        assert_eq!(android.status, 200);
+        assert_eq!(android.content_type.as_deref(), Some("application/json"));
+        let l: serde_json::Value = serde_json::from_slice(&android.wire_body()).unwrap();
+        assert_eq!(l[0]["relation"], json!(["delegate_permission/common.handle_all_urls"]));
+        assert_eq!(l[0]["target"]["namespace"], json!("android_app"));
+        assert_eq!(l[0]["target"]["package_name"], json!("win.tinyweb.tinyweb"));
+        let prints = l[0]["target"]["sha256_cert_fingerprints"].as_array().unwrap();
+        assert!(!prints.is_empty());
+        for p in prints {
+            let p = p.as_str().unwrap();
+            assert_eq!(p.len(), 32 * 3 - 1, "{p}");
+            assert!(p.split(':').all(|b| b.len() == 2 && b.chars().all(|c| c.is_ascii_digit() || ('A'..='F').contains(&c))), "{p}");
+        }
+
+        let page = get("/join");
+        assert_eq!(page.status, 200);
+        assert_eq!(page.content_type.as_deref(), Some("text/html; charset=utf-8"));
+        let html = String::from_utf8(page.wire_body()).unwrap();
+        assert!(html.contains("You’re invited to join a family on Tinyweb"));
+        assert!(html.contains("Open in Tinyweb"));
+        assert!(html.contains("'tinyweb://join?box='"));
+        assert!(html.contains("Ask the person who invited you"));
+        // It never asks for the words, and loads nothing from anywhere.
+        assert!(!html.contains("<input"));
+        assert!(!html.contains("src=\"http") && !html.contains("href=\"http"));
+        let head = router.handle(&bare_request("HEAD", "/join"));
+        assert_eq!(head.status, 200);
+        assert!(head.suppress_body, "HEAD sends no body");
+        // Only reading them; and nearby paths are not opened by this.
+        assert_ne!(router.handle(&bare_request("POST", "/join")).status, 200);
+        if key.is_some() {
+            assert_eq!(get("/join.html").status, 401);
+            assert_eq!(get("/.well-known/other").status, 401);
+        }
+    }
+}
+
 #[test]
 fn bench_gate_fail_closed_without_key() {
     let (router, _dir) = bench_router(None);

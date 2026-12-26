@@ -894,6 +894,11 @@ impl DatasetRouter {
     /// of [`Self::handle_dispatch`]: `/api` strip, dev gate, then
     /// existing dispatch, then bench static / SPA fallback.
     pub fn handle(&self, request: &Request) -> Response {
+        // Invite links: the app association files and the /join page, on
+        // every box, with no sign-in, developer key or redirect.
+        if let Some(response) = crate::api::applinks::app_link_response(request) {
+            return response;
+        }
         let Some(bench) = &self.bench else {
             return self.handle_dispatch(request);
         };

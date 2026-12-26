@@ -14,6 +14,7 @@
 //! Messages go to the `user_messages` projection via the store
 //! module.
 
+pub(crate) mod applinks;
 pub(crate) mod bench;
 pub(crate) mod datasets;
 pub(crate) mod server;

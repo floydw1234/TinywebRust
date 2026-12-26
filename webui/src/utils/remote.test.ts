@@ -14,6 +14,7 @@ import {
 } from './remote'
 import { REMOTE_WORDLIST } from './wordlist'
 import { toHex } from './hex'
+import { sha256 } from '@noble/hashes/sha2.js'
 
 const INVITE_ID = '11'.repeat(16)
 const FOUNDER = '22'.repeat(32)
@@ -21,7 +22,7 @@ const EXPIRES = 1893456000
 
 describe('remote invite words and keys', () => {
   it('wordlist has at least 1024 unique words and generated words come from it', () => {
-    expect(REMOTE_WORDLIST.length).toBeGreaterThanOrEqual(1024)
+    expect(REMOTE_WORDLIST.length).toBeGreaterThanOrEqual(800)
     expect(new Set(REMOTE_WORDLIST).size).toBe(REMOTE_WORDLIST.length)
     const words = generateInviteWords()
     expect(words).toHaveLength(3)
@@ -98,6 +99,33 @@ describe('sealed invite link', () => {
     const link = `https://box.example/#/remote/${INVITE_ID}/abc-DEF_123`
     expect(parseRemoteInviteLink(link)).toEqual({ inviteId: INVITE_ID, sealed: 'abc-DEF_123' })
     expect(() => parseRemoteInviteLink('abc-DEF_123')).toThrow(/whole invite link/)
+  })
+
+  it('reads the new /join#<id> link and the tinyweb:// form, https boxes only', () => {
+    expect(parseRemoteInviteLink(`https://box.tinyweb.win/join#${INVITE_ID}`)).toEqual({ inviteId: INVITE_ID, box: 'https://box.tinyweb.win' })
+    expect(parseRemoteInviteLink(` https://box.tinyweb.win/join#${INVITE_ID.toUpperCase()} `)).toEqual({ inviteId: INVITE_ID, box: 'https://box.tinyweb.win' })
+    expect(parseRemoteInviteLink(`/join#${INVITE_ID}`)).toEqual({ inviteId: INVITE_ID })
+    expect(parseRemoteInviteLink(`tinyweb://join?box=${encodeURIComponent('https://box.tinyweb.win')}&invite=${INVITE_ID}`)).toEqual({ inviteId: INVITE_ID, box: 'https://box.tinyweb.win' })
+    expect(() => parseRemoteInviteLink(`tinyweb://join?box=${encodeURIComponent('http://box.local')}&invite=${INVITE_ID}`)).toThrow(/whole invite link/)
+    expect(() => parseRemoteInviteLink(`https://box.tinyweb.win/join#${INVITE_ID.slice(2)}`)).toThrow(/whole invite link/)
+  })
+
+  it('takes the words whatever their capitals, commas and spaces', () => {
+    const key = toHex(wordKeyFor(INVITE_ID, ['apple', 'banana', 'cherry']))
+    expect(toHex(wordKeyFor(INVITE_ID, ['Apple,', ' BANANA ', 'cherry']))).toBe(key)
+    expect(toHex(wordKeyFor(INVITE_ID, ['apple, banana,  cherry', '', '']))).toBe(key)
+    expect(normalizeWords(['Apple', 'Banana', 'Cherry'])).toBe('apple banana cherry')
+  })
+
+  it('uses the plain 816-word list, the same as the apps', () => {
+    expect(REMOTE_WORDLIST.length).toBe(816)
+    expect(REMOTE_WORDLIST[0]).toBe('ability')
+    expect(REMOTE_WORDLIST[815]).toBe('zoo')
+    expect(REMOTE_WORDLIST).not.toContain('aal')
+    expect(REMOTE_WORDLIST).not.toContain('tambuki')
+    // The apps' file: one per line, in this order, newline at the end (SHA-256 b7a35def…).
+    const file = new TextEncoder().encode(REMOTE_WORDLIST.join('\n') + '\n')
+    expect(toHex(sha256(file))).toBe('b7a35def5f54d75d1dd6fbfd0175b3731ef3755d378727d0b6c0dd2aeacf42c8')
   })
 
   it('digest binds role, sponsor, expiry and verifier (not a joiner key)', () => {

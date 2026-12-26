@@ -173,7 +173,7 @@ function FounderRemotePanel() {
   }
 
   const remaining = outstanding ? Math.max(0, outstanding.expires_at - nowSec) : 0
-  const waitingLink = outstanding ? buildRemoteInviteLink(outstanding.invite_id, outstanding.sealed_payload) : ''
+  const waitingLink = outstanding ? buildRemoteInviteLink(outstanding.invite_id) : ''
 
   return (
     <div className="card">
@@ -277,7 +277,7 @@ function FounderRemotePanel() {
 function JoinerRemotePanel({ onJoined }: { onJoined: () => void }) {
   const [linkText, setLinkText] = useState(() => {
     const fromUrl = remoteInviteFromLocation()
-    return fromUrl ? buildRemoteInviteLink(fromUrl.inviteId, fromUrl.sealed) : ''
+    return fromUrl ? buildRemoteInviteLink(fromUrl.inviteId) : ''
   })
   const [words, setWords] = useState<string[]>(['', '', ''])
   const [stage, setStage] = useState<'words' | 'name' | 'done'>('words')
@@ -296,7 +296,8 @@ function JoinerRemotePanel({ onJoined }: { onJoined: () => void }) {
     try {
       if (!parsed) throw new Error('Paste the whole invite link the founder sent you first.')
       const key = wordKeyFor(parsed.inviteId, words)
-      await unsealInvitePayload(parsed.sealed, key)
+      // An old link can be opened here; a new one only the box can check, at Join.
+      if (parsed.sealed) await unsealInvitePayload(parsed.sealed, key)
       setStage('name')
       setNote('Words accepted. Now the normal first-run step: choose how the family sees you.')
     } catch (e) {

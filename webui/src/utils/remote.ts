@@ -57,8 +57,9 @@ function concat(parts: Uint8Array[]): Uint8Array {
   return out
 }
 
+/** The 3 words as the word key takes them: capitals, commas and extra spaces don't count. */
 export function normalizeWords(words: string[]): string {
-  const clean = words.map((w) => w.trim().toLowerCase())
+  const clean = words.join(' ').toLowerCase().split(/[\s,]+/).filter((w) => w.length > 0)
   if (clean.length !== 3 || clean.some((w) => !/^[a-z]+$/.test(w))) {
     throw new Error('Enter the 3 invite words (letters only).')
   }
@@ -206,23 +207,41 @@ export async function unsealInvitePayload(sealed: string, wordKey: Uint8Array): 
   }
 }
 
-/** Build the invite link: `#/remote/<invite_id>/<sealed>` on this bench origin. */
-export function buildRemoteInviteLink(inviteId: string, sealed: string): string {
-  const base = `${window.location.origin}${window.location.pathname}`
-  return `${base}#/remote/${inviteId}/${sealed}`
+export interface RemoteInviteLink {
+  inviteId: string
+  /** Only in the old form (`#/remote/<id>/<sealed>`); new links carry the id alone. */
+  sealed?: string
+  /** The box the link names, when it names one. */
+  box?: string
 }
 
-/** Extract `{inviteId, sealed}` from a link, a `#/remote/...` fragment, or a bare sealed token. */
-export function parseRemoteInviteLink(text: string): { inviteId: string; sealed: string } {
+/** Build the invite link: `<box>/join#<invite_id>`; the box checks the words. */
+export function buildRemoteInviteLink(inviteId: string): string {
+  return `${window.location.origin}/join#${inviteId}`
+}
+
+/**
+ * Read an invite from what was pasted or opened: `https://<box>/join#<id>`,
+ * `tinyweb://join?box=<https box>&invite=<id>`, or the old
+ * `<box>#/remote/<id>/<sealed>`.
+ */
+export function parseRemoteInviteLink(text: string): RemoteInviteLink {
   const trimmed = text.trim()
-  const match = trimmed.match(/remote\/([0-9a-f]{32})\/([A-Za-z0-9_-]+)/)
-  if (match) return { inviteId: match[1], sealed: match[2] }
-  // A bare sealed token cannot name its invite without opening it; refuse plainly.
-  throw new Error('Paste the whole invite link the founder sent you (it starts with the bench address and contains /remote/).')
+  const join = trimmed.match(/^(https:\/\/[^/#?\s]+)?\/join\/?#([0-9a-fA-F]{32})$/)
+  if (join) return { inviteId: join[2].toLowerCase(), ...(join[1] ? { box: join[1] } : {}) }
+  if (trimmed.startsWith('tinyweb://join')) {
+    const q = new URLSearchParams(trimmed.slice(trimmed.indexOf('?') + 1))
+    const box = q.get('box') || ''
+    const invite = q.get('invite') || ''
+    if (/^https:\/\/[^/#?\s]+$/.test(box) && /^[0-9a-fA-F]{32}$/.test(invite)) return { inviteId: invite.toLowerCase(), box }
+  }
+  const old = trimmed.match(/remote\/([0-9a-f]{32})\/([A-Za-z0-9_-]+)/)
+  if (old) return { inviteId: old[1], sealed: old[2] }
+  throw new Error('Paste the whole invite link you were sent (it ends in /join# and a long code).')
 }
 
 /** Read a remote invite from the current URL fragment, if any. */
-export function remoteInviteFromLocation(): { inviteId: string; sealed: string } | null {
+export function remoteInviteFromLocation(): RemoteInviteLink | null {
   try {
     return parseRemoteInviteLink(window.location.hash || '')
   } catch {
