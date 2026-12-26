@@ -305,9 +305,14 @@ impl Store {
     }
 
     /// `message_store_fetch_conversation`, both directions,
-    /// including multi-recipient messages via the junction table
-    /// and sender-session group messages via their recipient
-    /// side table (Phase C1).
+    /// including multi-recipient messages via the junction table.
+    /// Private messages only, like the conversation list: a group
+    /// message (one with a group id or a sender session) is no part
+    /// of a chat between two of its members. Returning them made
+    /// every Group Chat post from either person show in their
+    /// one-to-one chat as "could not decrypt" on the iPhone and the
+    /// web app (Dec 26, 2026); group chats read them through
+    /// `/messages/recent`.
     pub fn message_store_fetch_conversation(
         &self,
         user1_pubkey: &[u8; PUBKEY_SIZE],
@@ -315,12 +320,8 @@ impl Store {
         limit: u32,
     ) -> Result<Vec<Message>> {
         let raw = self.query_message_rows(
-            "SELECT DISTINCT m.id, m.version, m.timestamp, m.sender_pubkey, m.recipient_pubkey, m.group_id, m.payload_nonce, m.ephemeral_pubkey, m.encrypted_payload, m.signature FROM user_messages m LEFT JOIN message_recipients mr ON m.id = mr.message_id LEFT JOIN message_session_recipients msr ON m.id = msr.message_id WHERE ((m.sender_pubkey = ? AND m.recipient_pubkey = ?) OR (m.sender_pubkey = ? AND m.recipient_pubkey = ?)) OR ((m.sender_pubkey = ? AND mr.recipient_pubkey = ?) OR (m.sender_pubkey = ? AND mr.recipient_pubkey = ?)) OR ((m.sender_pubkey = ? AND msr.recipient_pubkey = ?) OR (m.sender_pubkey = ? AND msr.recipient_pubkey = ?)) ORDER BY m.timestamp DESC LIMIT ?;",
+            "SELECT DISTINCT m.id, m.version, m.timestamp, m.sender_pubkey, m.recipient_pubkey, m.group_id, m.payload_nonce, m.ephemeral_pubkey, m.encrypted_payload, m.signature FROM user_messages m LEFT JOIN message_recipients mr ON m.id = mr.message_id WHERE (((m.sender_pubkey = ? AND m.recipient_pubkey = ?) OR (m.sender_pubkey = ? AND m.recipient_pubkey = ?)) OR ((m.sender_pubkey = ? AND mr.recipient_pubkey = ?) OR (m.sender_pubkey = ? AND mr.recipient_pubkey = ?))) AND (m.group_id IS NULL OR length(m.group_id) = 0) AND NOT EXISTS (SELECT 1 FROM message_sessions ms WHERE ms.message_id = m.id) ORDER BY m.timestamp DESC LIMIT ?;",
             &[
-                &user1_pubkey[..],
-                &user2_pubkey[..],
-                &user2_pubkey[..],
-                &user1_pubkey[..],
                 &user1_pubkey[..],
                 &user2_pubkey[..],
                 &user2_pubkey[..],

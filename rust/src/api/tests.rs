@@ -10779,7 +10779,9 @@ fn group_session_messages_end_to_end_via_api() {
     assert_eq!(decrypt_text(&state, &a, &msg_b).unwrap(), "hello from B");
     assert_eq!(decrypt_text(&state, &c, &msg_b).unwrap(), "hello from B");
 
-    // The pairwise conversation read carries them too.
+    // The one-to-one chat between two members never carries their
+    // group messages: an app opening it as a private chat cannot
+    // decrypt them (Dec 26: "Could not decrypt" in every chat).
     let query = format!(
         "user={}&with={}",
         hex_encode(&b.member_pk),
@@ -10788,10 +10790,8 @@ fn group_session_messages_end_to_end_via_api() {
     let resp = handle_request(&state, &signed_get(&b, "/messages/conversation", &query));
     assert_eq!(resp.status, 200);
     let conv = MessageList::decode(resp.body.as_slice()).unwrap();
-    assert!(conv
-        .messages
-        .iter()
-        .any(|m| m.session_id == session_a.to_vec()));
+    assert!(conv.messages.iter().all(|m| m.session_id.is_empty() && m.header.as_ref().map_or(true, |h| h.group_id.is_empty())));
+    assert!(!conv.messages.iter().any(|m| m.session_id == session_a.to_vec()));
 
     // Non-member D: the group messages never appear in their
     // reads, and there is no session state to decrypt with.

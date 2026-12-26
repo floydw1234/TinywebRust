@@ -2969,10 +2969,12 @@ fn group_records_and_session_retirement() {
     // The third recipient finds it too, via the side table.
     let third = [0xC3; PUBKEY_SIZE];
     assert_eq!(store.message_store_fetch_recent(&third, 10).unwrap().len(), 1);
+    // A group message is no part of a one-to-one chat between two of
+    // its members (Dec 26: it showed there as "could not decrypt").
     let conv = store
         .message_store_fetch_conversation(&member, &creator, 10)
         .unwrap();
-    assert_eq!(conv.len(), 1);
+    assert!(conv.is_empty());
 }
 
 #[test]
