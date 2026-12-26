@@ -74,4 +74,14 @@ describe('removing a library item from the web (rust/src/watch.rs verify_item_in
     const env = deserializeRawEnvelope(await buildWatchItemTombstone(listed, signer, 1_700_000_000))
     expect(env.header.timestamp).toBe(listed.updated_at + 1)
   })
+
+  it('removes an item added this very second a second later, never ahead of the clock', async () => {
+    await sodium.ready
+    const kp = sodium.crypto_sign_seed_keypair(seq(11, 32))
+    const signer = secretSigner(seq(32), kp.publicKey, kp.privateKey)
+    const justNow = Math.floor(Date.now() / 1000)
+    const env = deserializeRawEnvelope(await buildWatchItemTombstone({ ...listed, created_at: justNow, updated_at: justNow }, signer))
+    expect(env.header.timestamp).toBe(justNow + 1)
+    expect(env.header.timestamp).toBeLessThanOrEqual(Math.floor(Date.now() / 1000))
+  })
 })

@@ -263,6 +263,26 @@ export interface ListedWatchItem {
   updated_at: number
 }
 
+/** Longest this waits for the clock to pass a version just made. */
+const MAX_VERSION_WAIT_MS = 3000
+
+/**
+ * The current second, once it is past `heldAt`: a version is stamped in
+ * whole seconds and must be newer than the one held, and the box takes
+ * nothing a browser stamps ahead of its own clock. So an item changed this
+ * very second (added a moment ago) is removed a second later. A clock far
+ * behind the item's is not waited out: the box then says what is wrong.
+ */
+async function aSecondAfter(heldAt: number): Promise<number> {
+  const until = Date.now() + MAX_VERSION_WAIT_MS
+  let now = Math.floor(Date.now() / 1000)
+  while (now <= heldAt && Date.now() < until) {
+    await new Promise((resolve) => setTimeout(resolve, Math.max(50, (now + 1) * 1000 - Date.now())))
+    now = Math.floor(Date.now() / 1000)
+  }
+  return now
+}
+
 /**
  * Signed envelope removing one library item: the listed item issued
  * again with deleted = true, a newer updated_at and this device as the
@@ -273,11 +293,12 @@ export interface ListedWatchItem {
 export async function buildWatchItemTombstone(
   item: ListedWatchItem,
   signer?: RecordSigner,
-  nowSeconds: number = Math.floor(Date.now() / 1000),
+  nowSeconds?: number,
 ): Promise<Uint8Array> {
   const keys = signer ?? (await currentSigner())
+  const now = nowSeconds ?? (await aSecondAfter(item.updated_at))
   // A version at the held updated_at with other bytes is refused, so step past it.
-  const updatedAt = Math.max(nowSeconds, item.updated_at + 1, item.created_at)
+  const updatedAt = Math.max(now, item.updated_at + 1, item.created_at)
   const record: WatchLibraryItemData = {
     itemId: fromHex(item.item_id),
     title: item.title,
