@@ -11,7 +11,8 @@ fn intercom_reject(context: &str, reason: &str) {
 }
 
 /// `GET /announcements` — house intercom lines, newest first
-/// (cap 20). Any enrolled member may read.
+/// (cap 20), leaving out any whose time is up; each row says
+/// `show_until` (Unix seconds). Any enrolled member may read.
 pub(crate) fn handle_announcements(state: &ApiState, request: &Request) -> Response {
     let requester = match authenticate_enrolled(state, request, "announcements") {
         Ok(k) => k,
@@ -20,7 +21,7 @@ pub(crate) fn handle_announcements(state: &ApiState, request: &Request) -> Respo
     let loaded = {
         let store = crate::store::lock_store(&state.store);
         store
-            .house_announcements_list(crate::intercom::ANNOUNCEMENTS_LIST_CAP)
+            .house_announcements_list(crate::intercom::ANNOUNCEMENTS_LIST_CAP, crate::store::now_epoch())
             .and_then(|rows| Ok((rows, store.may_post_announcement(&requester)?)))
     };
     match loaded {
@@ -31,6 +32,7 @@ pub(crate) fn handle_announcements(state: &ApiState, request: &Request) -> Respo
                     json!({
                         "text": a.text,
                         "created_at": a.created_at,
+                        "show_until": a.show_until(),
                         "member_pubkey": hex_encode(&a.actor_member_pubkey),
                         "device_pubkey": hex_encode(&a.actor_device_pubkey),
                     })

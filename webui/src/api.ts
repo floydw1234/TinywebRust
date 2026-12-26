@@ -8,7 +8,9 @@ import {
   buildAnnouncementEnvelope,
   buildChoreDefinitionEnvelope,
   buildChoreUpdateEnvelope,
+  DEFAULT_SHOW_FOR,
   type ChoreRepeat,
+  type ShowFor,
 } from './utils/chores'
 import {
   CONTENT_BLOB_ANNOUNCEMENT,
@@ -1488,6 +1490,12 @@ export interface Announcement {
   created_at: number // unix seconds
   member_pubkey: string // hex author member pubkey
   device_pubkey: string // hex author device pubkey
+  show_until?: number // unix seconds; boxes before Dec 26 leave it out
+}
+
+/** Whether an announcement still shows at `now` (unix seconds). A box that sends no `show_until` filters for itself. */
+export function announcementShows(a: Announcement, now: number = Math.floor(Date.now() / 1000)): boolean {
+  return typeof a.show_until !== 'number' || now < a.show_until
 }
 
 /** Raw GET /announcements — status + body, never throws on HTTP errors. */
@@ -1499,7 +1507,7 @@ export async function getAnnouncementsRaw(): Promise<ApiResult> {
 export async function getAnnouncements(): Promise<Announcement[]> {
   const r = await getAnnouncementsRaw()
   throwIfError(r, 'Failed to list announcements')
-  return (r.json?.announcements || []) as Announcement[]
+  return ((r.json?.announcements || []) as Announcement[]).filter((a) => announcementShows(a))
 }
 
 /** GET /announcements with the box's answer to whether the caller may post one. */
@@ -1507,26 +1515,27 @@ export async function getAnnouncementsBoard(): Promise<{ announcements: Announce
   const r = await getAnnouncementsRaw()
   throwIfError(r, 'Failed to list announcements')
   return {
-    announcements: (r.json?.announcements || []) as Announcement[],
+    announcements: ((r.json?.announcements || []) as Announcement[]).filter((a) => announcementShows(a)),
     canPost: r.json?.capabilities?.can_post === true,
   }
 }
 
 /**
  * Raw announcement post: build the type-179 envelope (payload
- * exactly `{"text": text}`, see utils/chores.ts) and POST it via
+ * `{"text": text}`, plus `show_for_seconds` for 4 hours or 1 week,
+ * see utils/chores.ts) and POST it via
  * the content-submit path, signed as the current identity.
  * Posting is parents-only server-side; a member's refusal comes
  * back in this result, never hidden.
  */
-export async function submitAnnouncementRaw(text: string): Promise<ApiResult> {
-  const envelope = await buildAnnouncementEnvelope(text)
+export async function submitAnnouncementRaw(text: string, showFor: ShowFor = DEFAULT_SHOW_FOR): Promise<ApiResult> {
+  const envelope = await buildAnnouncementEnvelope(text, showFor)
   return submitContentRaw(envelope)
 }
 
 /** POST an announcement (type 179 via /content/submit). Throws with the server's reason. */
-export async function submitAnnouncement(text: string): Promise<unknown> {
-  const r = await submitAnnouncementRaw(text)
+export async function submitAnnouncement(text: string, showFor: ShowFor = DEFAULT_SHOW_FOR): Promise<unknown> {
+  const r = await submitAnnouncementRaw(text, showFor)
   throwIfError(r, 'Failed to post announcement')
   return r.json ?? r.text
 }

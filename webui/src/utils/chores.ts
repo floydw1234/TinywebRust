@@ -57,11 +57,24 @@ function utf8ByteLength(s: string): number {
 // ---- Payload builders (pure; the shapes above and nothing else) ----
 
 /** The type-179 payload: exactly `{"text": text}`. */
-export function announcementPayloadJson(text: string): Uint8Array {
+/** How long a poster may ask a message to show: 4 hours, 1 day, 1 week (seconds). */
+export const SHOW_FOR_CHOICES = [4 * 3600, 24 * 3600, 7 * 24 * 3600] as const
+export type ShowFor = (typeof SHOW_FOR_CHOICES)[number]
+/** Picked to start with; also what the box assumes when the field is left out. */
+export const DEFAULT_SHOW_FOR: ShowFor = 24 * 3600
+
+/**
+ * The type-179 payload. 1 day leaves `show_for_seconds` out (the box
+ * reads that as 1 day), so the Dec 20 iPhone app, which refuses any
+ * other field, still shows it; 4 hours and 1 week name it.
+ */
+export function announcementPayloadJson(text: string, showFor: ShowFor = DEFAULT_SHOW_FOR): Uint8Array {
   if (text.length === 0 || utf8ByteLength(text) > MAX_ANNOUNCEMENT_TEXT_BYTES) {
     throw new Error('announcement text is empty or too long')
   }
-  return new TextEncoder().encode(JSON.stringify({ text }))
+  if (!SHOW_FOR_CHOICES.includes(showFor)) throw new Error('show for must be 4 hours, 1 day or 1 week')
+  const body = showFor === DEFAULT_SHOW_FOR ? { text } : { text, show_for_seconds: showFor }
+  return new TextEncoder().encode(JSON.stringify(body))
 }
 
 /** The type-181 payload; `kidMemberPubkeyHex` is normalized to lowercase hex. */
@@ -142,11 +155,12 @@ export async function buildAnnouncementEnvelopeWithKeys(
   text: string,
   keys: HouseDeviceKeys,
   createdAt: number,
+  showFor: ShowFor = DEFAULT_SHOW_FOR,
 ): Promise<Uint8Array> {
   await sodium.ready
   return buildClearEnvelope(
     CONTENT_HOUSE_ANNOUNCEMENT,
-    announcementPayloadJson(text),
+    announcementPayloadJson(text, showFor),
     keys,
     createdAt,
   )
@@ -199,6 +213,7 @@ function nowSeconds(): number {
 /** Build a signed type-179 announcement envelope as the enrolled identity. */
 export async function buildAnnouncementEnvelope(
   text: string,
+  showFor: ShowFor = DEFAULT_SHOW_FOR,
   createdAt: number = nowSeconds(),
 ): Promise<Uint8Array> {
   await sodium.ready
@@ -207,6 +222,7 @@ export async function buildAnnouncementEnvelope(
     text,
     keys,
     createdAt,
+    showFor,
   )
 }
 

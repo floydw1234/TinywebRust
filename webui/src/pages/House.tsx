@@ -2,6 +2,7 @@ import { useCallback, useEffect, useState } from 'react'
 import {
   confirmChore,
   createChore,
+  announcementShows,
   getAnnouncementsBoard,
   getChoresBoard,
   getUsers,
@@ -13,7 +14,7 @@ import {
   type NodeUser,
 } from '../api'
 import { shortHex } from '../utils/hex'
-import { houseIdentityReady, type ChoreRepeat } from '../utils/chores'
+import { DEFAULT_SHOW_FOR, houseIdentityReady, type ChoreRepeat, type ShowFor } from '../utils/chores'
 import { Avatar, Bones, Btn, ErrLine, Field, Pick, Sheet, Who, errText, sameHex, since, type Person } from '../ui'
 
 interface Props {
@@ -100,6 +101,13 @@ export default function House({ identity, dev = false, tick = 0 }: Props) {
   const [postText, setPostText] = useState('')
   const [postStatus, setPostStatus] = useState('')
   const [posting, setPosting] = useState(false)
+  const [showFor, setShowFor] = useState<ShowFor>(DEFAULT_SHOW_FOR)
+  // Re-checked every minute so a message leaves when its time is up, page open or not.
+  const [nowSec, setNowSec] = useState(() => Math.floor(Date.now() / 1000))
+  useEffect(() => {
+    const t = setInterval(() => setNowSec(Math.floor(Date.now() / 1000)), 60_000)
+    return () => clearInterval(t)
+  }, [])
 
   const [chores, setChores] = useState<Chore[]>([])
   const [canManage, setCanManage] = useState(false)
@@ -165,9 +173,10 @@ export default function House({ identity, dev = false, tick = 0 }: Props) {
     setPosting(true)
     setPostStatus('')
     try {
-      const res = await submitAnnouncement(text)
+      const res = await submitAnnouncement(text, showFor)
       setPostStatus(dev ? `Posted: ${JSON.stringify(res)}` : '')
       setPostText('')
+      setShowFor(DEFAULT_SHOW_FOR)
     } catch (e) {
       setPostStatus(`It wasn’t posted: ${errText(e)}`)
     } finally {
@@ -212,6 +221,7 @@ export default function House({ identity, dev = false, tick = 0 }: Props) {
   }
 
   const me = identity
+  const showing = announcements.filter((a) => announcementShows(a, nowSec))
   const sorted = chores.slice().sort((a, b) => (RANK[a.state] ?? 3) - (RANK[b.state] ?? 3))
 
   return (
@@ -222,9 +232,9 @@ export default function House({ identity, dev = false, tick = 0 }: Props) {
         <ErrLine what="Announcements" error={annErr} onRetry={() => void loadAnnouncements()} dev={dev} />
         {!annLoaded ? (
           <Bones n={2} />
-        ) : announcements.length ? (
+        ) : showing.length ? (
           <ul className="notes">
-            {announcements.map((a, i) => {
+            {showing.map((a, i) => {
               const by = person(a.member_pubkey)
               return (
                 <li key={`${a.created_at}-${i}`}>
@@ -240,9 +250,10 @@ export default function House({ identity, dev = false, tick = 0 }: Props) {
             })}
           </ul>
         ) : (
-          !annErr && <p className="none">No announcements yet.</p>
+          !annErr && <p className="none">No announcements right now.</p>
         )}
         {(canPost || dev) && (
+          <>
           <form
             className="inline"
             onSubmit={(ev) => {
@@ -262,6 +273,18 @@ export default function House({ identity, dev = false, tick = 0 }: Props) {
               Announce
             </Btn>
           </form>
+          <Pick
+            label="Shows for"
+            value={String(showFor)}
+            on={(v) => setShowFor(Number(v) as ShowFor)}
+            disabled={posting}
+            opts={[
+              [String(4 * 3600), '4 hours'],
+              [String(24 * 3600), '1 day'],
+              [String(7 * 24 * 3600), '1 week'],
+            ]}
+          />
+          </>
         )}
         {postStatus && <p className={dev && postStatus.startsWith('Posted') ? 'devline' : 'bad'}>{postStatus}</p>}
       </section>

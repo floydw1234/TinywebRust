@@ -5,6 +5,9 @@ import { toHex } from './hex'
 import { deserializeRawEnvelope } from './protobuf'
 import {
   announcementPayloadJson,
+  DEFAULT_SHOW_FOR,
+  SHOW_FOR_CHOICES,
+  type ShowFor,
   buildAnnouncementEnvelopeWithKeys,
   buildChoreDefinitionEnvelopeWithKeys,
   buildChoreUpdateEnvelopeWithKeys,
@@ -93,6 +96,22 @@ describe('house envelopes (signed broadcast shape)', () => {
     const digest = computeEnvelopeDigest(env.header, env.payloadCiphertext)
     expect(sodium.crypto_sign_verify_detached(env.signature, digest, devicePubkey)).toBe(true)
   }
+
+  it('names how long an announcement shows, leaving 1 day out for the Dec 20 iPhone app', async () => {
+    const keys = await deviceKeys(seq(0))
+    await checkEnvelope(await buildAnnouncementEnvelopeWithKeys('Soon', keys, createdAt, 4 * 3600), 179, keys.devicePubkey, {
+      text: 'Soon',
+      show_for_seconds: 14400,
+    })
+    await checkEnvelope(await buildAnnouncementEnvelopeWithKeys('All week', keys, createdAt, 7 * 24 * 3600), 179, keys.devicePubkey, {
+      text: 'All week',
+      show_for_seconds: 604800,
+    })
+    await checkEnvelope(await buildAnnouncementEnvelopeWithKeys('Today', keys, createdAt, 24 * 3600), 179, keys.devicePubkey, { text: 'Today' })
+    expect(DEFAULT_SHOW_FOR).toBe(86400)
+    expect([...SHOW_FOR_CHOICES]).toEqual([14400, 86400, 604800])
+    expect(() => announcementPayloadJson('x', 3600 as ShowFor)).toThrow()
+  })
 
   it('builds a verifiable type-179 announcement envelope', async () => {
     const keys = await deviceKeys(seq(0))

@@ -488,11 +488,19 @@ pub(crate) fn handle_content_recent(state: &ApiState, request: &Request) -> Resp
             Err(_) => return Response::json_error(500, "Store error"),
         }
     };
+    let now = now_epoch();
     let envelopes: Vec<serde_json::Value> = stored
         .iter()
         // Call signals are transient relay traffic, never
         // content: they never appear in a content listing.
         .filter(|s| s.content_type == content_type && s.content_type != crate::calls::CONTENT_CALL_SIGNAL)
+        // An announcement whose time is up is hidden here as on
+        // GET /announcements (it stays stored and still syncs).
+        .filter(|s| {
+            s.content_type != crate::intercom::CONTENT_HOUSE_ANNOUNCEMENT
+                || Envelope::decode(&s.envelope[..])
+                    .is_ok_and(|e| crate::intercom::envelope_still_shows(&e, now))
+        })
         .take(limit as usize)
         .map(|s| {
             json!({

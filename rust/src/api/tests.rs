@@ -13691,6 +13691,82 @@ fn event_rsvps_submit_list_broadcast_and_flip() {
     let _ = std::fs::remove_dir_all(&state.blob_dir);
 }
 
+/// The poster picks 4 hours, 1 day or 1 week; a message that names no
+/// time (old ones, the Dec 20 iPhone app's) shows for a day. When its
+/// time is up it leaves GET /announcements and /content/recent alike,
+/// and stays stored.
+#[test]
+fn an_announcement_shows_only_for_the_time_its_poster_picked() {
+    let (state, parent, child) = blob_state("house-intercom-times");
+    let now = now_epoch();
+    let post = |text: &str, at: u64, show_for: Option<u64>| {
+        let env = crate::intercom::build_house_announcement_envelope_showing(&parent.ks, "phone", text, at, show_for).unwrap();
+        submit_content(&state, &parent, &env).status
+    };
+    // Still showing.
+    assert_eq!(post("four hours, fresh", now - 60, Some(14400)), 202);
+    assert_eq!(post("a week, two days in", now - 2 * 86400, Some(604800)), 202);
+    assert_eq!(post("no time, an hour in", now - 3600, None), 202);
+    // Time is up.
+    assert_eq!(post("four hours, five in", now - 5 * 3600, Some(14400)), 202);
+    assert_eq!(post("a day, 25 hours in", now - 25 * 3600, Some(86400)), 202);
+    assert_eq!(post("no time, 25 hours in", now - 25 * 3600 - 1, None), 202);
+    // A time nobody may pick is refused (403, as every bad record is).
+    let odd = crate::intercom::build_house_announcement_envelope_showing(&parent.ks, "phone", "an hour", now, Some(3600)).unwrap();
+    assert_eq!(submit_content(&state, &parent, &odd).status, 403);
+
+    let resp = handle_request(&state, &signed_get(&child, "/announcements", ""));
+    assert_eq!(resp.status, 200);
+    let body: serde_json::Value = serde_json::from_slice(&resp.body).unwrap();
+    let texts: Vec<&str> = body["announcements"].as_array().unwrap().iter().map(|a| a["text"].as_str().unwrap()).collect();
+    let mut sorted = texts.clone();
+    sorted.sort();
+    assert_eq!(sorted, vec!["a week, two days in", "four hours, fresh", "no time, an hour in"]);
+    assert_eq!(body["count"], 3);
+    for a in body["announcements"].as_array().unwrap() {
+        let until = a["show_until"].as_u64().unwrap();
+        let created = a["created_at"].as_u64().unwrap();
+        let want = match a["text"].as_str().unwrap() {
+            "four hours, fresh" => 14400,
+            "a week, two days in" => 604800,
+            _ => 86400,
+        };
+        assert_eq!(until, created + want);
+    }
+
+    let query = format!("for={}&content_type=179&limit=10", hex_encode(&child.member_pk));
+    let recent = handle_request(&state, &signed_get(&child, "/content/recent", &query));
+    assert_eq!(recent.status, 200);
+    let recent_body: serde_json::Value = serde_json::from_slice(&recent.body).unwrap();
+    assert_eq!(recent_body["count"], 3);
+
+    // Hidden, not deleted: all six are still stored.
+    let stored = state.store.lock().unwrap().gossip_store_fetch_recent_envelopes_by_type(179, 100).unwrap().len();
+    assert_eq!(stored, 6);
+    let _ = std::fs::remove_dir_all(&state.blob_dir);
+}
+
+/// Expired messages are left out before the cap of 20 is counted, so
+/// newer short messages never push out a live 1-week one.
+#[test]
+fn expired_announcements_never_push_a_live_one_off_the_list() {
+    let (state, parent, child) = blob_state("house-intercom-cap");
+    let now = now_epoch();
+    let week = crate::intercom::build_house_announcement_envelope_showing(&parent.ks, "phone", "all week", now - 3 * 86400, Some(604800)).unwrap();
+    assert_eq!(submit_content(&state, &parent, &week).status, 202);
+    for i in 0..25u64 {
+        let short = crate::intercom::build_house_announcement_envelope_showing(
+            &parent.ks, "phone", &format!("short {i}"), now - 2 * 86400 + i, Some(14400),
+        ).unwrap();
+        assert_eq!(submit_content(&state, &parent, &short).status, 202);
+    }
+    let resp = handle_request(&state, &signed_get(&child, "/announcements", ""));
+    let body: serde_json::Value = serde_json::from_slice(&resp.body).unwrap();
+    assert_eq!(body["count"], 1);
+    assert_eq!(body["announcements"][0]["text"], "all week");
+    let _ = std::fs::remove_dir_all(&state.blob_dir);
+}
+
 #[test]
 fn house_intercom_parent_posts_child_refused_and_lists() {
     assert_eq!(crate::intercom::CONTENT_HOUSE_ANNOUNCEMENT, 179);

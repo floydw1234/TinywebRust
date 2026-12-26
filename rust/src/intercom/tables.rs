@@ -14,6 +14,15 @@ pub struct HouseAnnouncementRow {
     pub envelope_id: i64,
     pub envelope_digest: [u8; GOSSIP_SEEN_DIGEST_SIZE],
     pub payload: Vec<u8>,
+    /// How long the poster asked it to show, read from the signed payload.
+    pub show_for_seconds: u64,
+}
+
+impl HouseAnnouncementRow {
+    /// The Unix second this message stops showing.
+    pub fn show_until(&self) -> u64 {
+        crate::intercom::show_until(self.created_at, self.show_for_seconds)
+    }
 }
 
 impl Store {
@@ -126,13 +135,18 @@ impl Store {
         Ok(true)
     }
 
-    pub fn house_announcements_list(&self, limit: usize) -> Result<Vec<HouseAnnouncementRow>> {
+    /// The newest messages that still show at `now`, at most `limit`
+    /// (never more than the list cap). Expired ones are left out before
+    /// the cap is counted, so short messages never push out a live
+    /// longer one; they stay stored.
+    pub fn house_announcements_list(&self, limit: usize, now: u64) -> Result<Vec<HouseAnnouncementRow>> {
         self.house_announcements_project_pending()?;
         let cap = limit.min(crate::intercom::ANNOUNCEMENTS_LIST_CAP);
+        let oldest_that_can_show = now.saturating_sub(crate::intercom::LONGEST_SHOW_FOR_SECONDS);
         let mut stmt = self.conn.prepare(
-            "SELECT text, created_at, actor_member_pubkey, actor_device_pubkey, envelope_id, envelope_digest, payload FROM house_announcements ORDER BY envelope_id DESC LIMIT ?",
+            "SELECT text, created_at, actor_member_pubkey, actor_device_pubkey, envelope_id, envelope_digest, payload FROM house_announcements WHERE created_at > ? ORDER BY envelope_id DESC",
         )?;
-        let rows = stmt.query_map(params![cap as i64], |row| {
+        let rows = stmt.query_map(params![oldest_that_can_show.min(i64::MAX as u64) as i64], |row| {
             let mut digest = [0u8; GOSSIP_SEEN_DIGEST_SIZE];
             let blob: Vec<u8> = row.get(5)?;
             digest.copy_from_slice(&blob);
@@ -144,11 +158,24 @@ impl Store {
                 envelope_id: row.get(4)?,
                 envelope_digest: digest,
                 payload: row.get(6)?,
+                show_for_seconds: 0,
             })
         })?;
         let mut out = Vec::new();
         for r in rows {
-            out.push(r?);
+            let mut row = r?;
+            // Every stored payload passed the same parse on arrival.
+            let Ok(payload) = crate::intercom::parse_house_announcement_payload(&row.payload) else {
+                continue;
+            };
+            row.show_for_seconds = payload.show_for_seconds;
+            if !crate::intercom::still_shows(row.created_at, row.show_for_seconds, now) {
+                continue;
+            }
+            out.push(row);
+            if out.len() >= cap {
+                break;
+            }
         }
         Ok(out)
     }

@@ -3,9 +3,14 @@
 //! A [`HouseAnnouncementRecord`] is signed JSON in the clear as
 //! the payload of a `CONTENT_HOUSE_ANNOUNCEMENT` envelope (179).
 //! The envelope header names the authoring device and carries
-//! `created_at`; the JSON body is `{"text": "..."}`. Append-only
-//! — every box converges on the same announcement stream via
-//! the `house_announcements` projection.
+//! `created_at`; the JSON body is `{"text": "..."}` or
+//! `{"text": "...", "show_for_seconds": N}`, N one of
+//! [`SHOW_FOR_CHOICES`] (4 hours, 1 day, 1 week). Left out, it
+//! shows for [`DEFAULT_SHOW_FOR_SECONDS`] (1 day). Append-only —
+//! every box converges on the same announcement stream via the
+//! `house_announcements` projection. When its time is up a message
+//! is hidden from `GET /announcements` and `/content/recent`, never
+//! deleted: box-to-box sync still carries it.
 
 pub(crate) mod routes;
 pub(crate) mod tables;
@@ -34,10 +39,46 @@ pub const CONTENT_HOUSE_ANNOUNCEMENT: u32 = 179;
 pub const TEXT: TextLimit = TextLimit { what: "announcement", longest: Length::Characters(500) };
 pub const ANNOUNCEMENTS_LIST_CAP: usize = 20;
 
+/// How long a poster may ask a message to show: 4 hours, 1 day, 1 week.
+pub const SHOW_FOR_CHOICES: [u64; 3] = [4 * 3600, 24 * 3600, 7 * 24 * 3600];
+/// A message that names no time (every one before Dec 26, and the
+/// Dec 20 iPhone app's) shows for 1 day.
+pub const DEFAULT_SHOW_FOR_SECONDS: u64 = 24 * 3600;
+/// The longest any message shows; nothing older can still show.
+pub const LONGEST_SHOW_FOR_SECONDS: u64 = 7 * 24 * 3600;
+
+/// The payload of one announcement, as signed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AnnouncementPayload {
+    pub text: String,
+    pub show_for_seconds: u64,
+}
+
+/// The Unix second a message posted at `created_at` stops showing.
+pub fn show_until(created_at: u64, show_for_seconds: u64) -> u64 {
+    created_at.saturating_add(show_for_seconds)
+}
+
+/// Whether a message still shows at `now`.
+pub fn still_shows(created_at: u64, show_for_seconds: u64, now: u64) -> bool {
+    now < show_until(created_at, show_for_seconds)
+}
+
+/// Whether a stored announcement envelope still shows at `now`. One
+/// whose payload cannot be read never shows (none is ever stored).
+pub fn envelope_still_shows(envelope: &Envelope, now: u64) -> bool {
+    let Some(header) = envelope.header.as_ref() else { return false };
+    match parse_house_announcement_payload(&envelope.payload_ciphertext) {
+        Ok(p) => still_shows(header.timestamp, p.show_for_seconds, now),
+        Err(_) => false,
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HouseAnnouncementRecord {
     pub text: String,
     pub created_at: u64,
+    pub show_for_seconds: u64,
     pub actor_member_pubkey: [u8; PUBKEY_SIZE],
     pub actor_device_pubkey: [u8; PUBKEY_SIZE],
 }
@@ -126,13 +167,35 @@ fn sign_digest_with(signing: &SigningKey, digest: &[u8; 32]) -> [u8; 64] {
 }
 
 #[cfg(test)]
-pub fn house_announcement_payload_json(text: &str) -> Vec<u8> {
-    json!({ "text": text }).to_string().into_bytes()
+pub fn house_announcement_payload_json(text: &str, show_for_seconds: Option<u64>) -> Vec<u8> {
+    match show_for_seconds {
+        None => json!({ "text": text }),
+        Some(n) => json!({ "text": text, "show_for_seconds": n }),
+    }
+    .to_string()
+    .into_bytes()
 }
 
-pub fn parse_house_announcement_payload(payload: &[u8]) -> Result<String> {
+pub fn parse_house_announcement_payload(payload: &[u8]) -> Result<AnnouncementPayload> {
     let v: Value = serde_json::from_slice(payload)
         .map_err(|e| malformed(&format!("announcement payload is not JSON: {e}")))?;
+    let object = v
+        .as_object()
+        .ok_or_else(|| malformed("announcement payload is not an object"))?;
+    if object.keys().any(|k| k != "text" && k != "show_for_seconds") {
+        return Err(malformed("announcement payload may hold only text and show_for_seconds"));
+    }
+    let show_for_seconds = match object.get("show_for_seconds") {
+        None => DEFAULT_SHOW_FOR_SECONDS,
+        Some(n) => match n.as_u64() {
+            Some(n) if SHOW_FOR_CHOICES.contains(&n) => n,
+            _ => {
+                return Err(malformed(
+                    "show_for_seconds must be 14400, 86400 or 604800",
+                ))
+            }
+        },
+    };
     let text = v
         .get("text")
         .and_then(|x| x.as_str())
@@ -141,10 +204,7 @@ pub fn parse_house_announcement_payload(payload: &[u8]) -> Result<String> {
         return Err(malformed("announcement text is empty"));
     }
     TEXT.check(text)?;
-    if v.as_object().map(|o| o.len()).unwrap_or(0) != 1 {
-        return Err(malformed("announcement payload must contain only text"));
-    }
-    Ok(text.to_string())
+    Ok(AnnouncementPayload { text: text.to_string(), show_for_seconds })
 }
 
 #[cfg(test)]
@@ -155,12 +215,25 @@ pub fn build_house_announcement_envelope(
     text: &str,
     created_at: u64,
 ) -> Result<Envelope> {
+    build_house_announcement_envelope_showing(actor, device_label, text, created_at, None)
+}
+
+#[cfg(test)]
+/// [`build_house_announcement_envelope`], naming how long it shows
+/// (`None` leaves the field out, as the Dec 20 iPhone app does).
+pub fn build_house_announcement_envelope_showing(
+    actor: &MemberKeystore,
+    device_label: &str,
+    text: &str,
+    created_at: u64,
+    show_for_seconds: Option<u64>,
+) -> Result<Envelope> {
     let actor_member_pubkey = actor.member_public_key()?;
     let device_signing = device_signing(actor, device_label)?;
-    build_house_announcement_envelope_with_keys(
+    build_house_announcement_envelope_with_payload(
         &actor_member_pubkey,
         &device_signing,
-        text,
+        house_announcement_payload_json(text, show_for_seconds),
         created_at,
     )
 }
@@ -176,8 +249,24 @@ pub fn build_house_announcement_envelope_with_keys(
         return Err(malformed("announcement text is empty"));
     }
     TEXT.check(text)?;
+    build_house_announcement_envelope_with_payload(
+        _actor_member_pubkey,
+        device_signing,
+        house_announcement_payload_json(text, None),
+        created_at,
+    )
+}
+
+#[cfg(test)]
+/// Signs any payload bytes as an announcement, so tests can send ones
+/// the box must refuse.
+pub fn build_house_announcement_envelope_with_payload(
+    _actor_member_pubkey: &[u8; PUBKEY_SIZE],
+    device_signing: &SigningKey,
+    payload: Vec<u8>,
+    created_at: u64,
+) -> Result<Envelope> {
     let actor_device_pubkey = device_signing.verifying_key().to_bytes();
-    let payload = house_announcement_payload_json(text);
     let mut envelope = Envelope {
         header: Some(EnvelopeHeader {
             version: 1,
@@ -256,7 +345,7 @@ fn verify_house_announcement_envelope_inner(
     if header.content_type != CONTENT_HOUSE_ANNOUNCEMENT {
         return Err(malformed("content type is not a house announcement"));
     }
-    let text = parse_house_announcement_payload(&envelope.payload_ciphertext)?;
+    let payload = parse_house_announcement_payload(&envelope.payload_ciphertext)?;
     let actor_device = <[u8; PUBKEY_SIZE]>::try_from(header.sender_pubkey.as_slice())
         .map_err(|_| malformed("header sender is not 32 bytes"))?;
     if !header.recipients_pubkey.is_empty() || !header.group_id.is_empty() {
@@ -305,8 +394,9 @@ fn verify_house_announcement_envelope_inner(
         )));
     }
     Ok(HouseAnnouncementRecord {
-        text,
+        text: payload.text,
         created_at: header.timestamp,
+        show_for_seconds: payload.show_for_seconds,
         actor_member_pubkey: actor_member,
         actor_device_pubkey: actor_device,
     })
@@ -382,6 +472,40 @@ mod tests {
     use super::*;
     use crate::keystore::MemberKeystore;
 
+    #[test]
+    fn a_payload_names_how_long_it_shows_or_shows_for_a_day() {
+        let p = |b: &str| parse_house_announcement_payload(b.as_bytes());
+        assert_eq!(p(r#"{"text":"hi"}"#).unwrap(), AnnouncementPayload { text: "hi".into(), show_for_seconds: 86400 });
+        for n in [14400u64, 86400, 604800] {
+            assert_eq!(p(&format!(r#"{{"text":"hi","show_for_seconds":{n}}}"#)).unwrap().show_for_seconds, n);
+            // Key order does not matter.
+            assert_eq!(p(&format!(r#"{{"show_for_seconds":{n},"text":"hi"}}"#)).unwrap().show_for_seconds, n);
+        }
+        for bad in [
+            r#"{"text":"hi","show_for_seconds":3600}"#,
+            r#"{"text":"hi","show_for_seconds":0}"#,
+            r#"{"text":"hi","show_for_seconds":-86400}"#,
+            r#"{"text":"hi","show_for_seconds":86400.5}"#,
+            r#"{"text":"hi","show_for_seconds":"86400"}"#,
+            r#"{"text":"hi","show_for_seconds":null}"#,
+            r#"{"text":"hi","show_for_seconds":1209600}"#,
+            r#"{"text":"hi","until":1}"#,
+            r#"{"show_for_seconds":86400}"#,
+            r#"{"text":"","show_for_seconds":86400}"#,
+            r#"["hi"]"#,
+        ] {
+            assert!(p(bad).is_err(), "must refuse {bad}");
+        }
+    }
+
+    #[test]
+    fn a_message_shows_until_its_time_is_up() {
+        assert!(still_shows(1000, 14400, 1000));
+        assert!(still_shows(1000, 14400, 1000 + 14399));
+        assert!(!still_shows(1000, 14400, 1000 + 14400));
+        assert_eq!(show_until(u64::MAX - 1, 604800), u64::MAX);
+    }
+
     fn make_parent(store: &Store, name: &str) -> MemberKeystore {
         let mut ks = MemberKeystore::new();
         ks.generate_member_key().unwrap();
@@ -437,7 +561,7 @@ mod tests {
         // member key (never the device key).
         hood.gossip_store_save_envelope(&env, 1_700_000_300).unwrap();
         let rows = hood
-            .house_announcements_list(ANNOUNCEMENTS_LIST_CAP)
+            .house_announcements_list(ANNOUNCEMENTS_LIST_CAP, 1_700_000_300)
             .unwrap();
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].text, "BBQ Sunday");
@@ -546,7 +670,7 @@ mod tests {
         let applied = store.house_announcements_project_pending().unwrap();
         assert_eq!(applied, 1);
         let rows = store
-            .house_announcements_list(ANNOUNCEMENTS_LIST_CAP)
+            .house_announcements_list(ANNOUNCEMENTS_LIST_CAP, 1_700_000_300)
             .unwrap();
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].text, "Quiet hour");

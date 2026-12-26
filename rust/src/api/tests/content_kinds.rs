@@ -615,7 +615,7 @@ fn simple_types(alice: &GroupTestMember, bob: &GroupTestMember) -> Vec<Simple> {
         Box::new(|m| with_payload(m, announcement(m), b"{}".to_vec())),
         broken("House announcement", "house announcement", "announcement missing text field"),
         "House announcement actor must be the requesting member",
-        Box::new(|s| s.house_announcements_list(10).unwrap().len()),
+        Box::new(|s| s.house_announcements_list(10, crate::store::now_epoch()).unwrap().len()),
     );
     let bob_phone = (bob.member_pk, bob.device_pk);
     let to_bob = move |kind: &str| crate::proto::CallSignal {
