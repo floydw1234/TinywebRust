@@ -12904,6 +12904,214 @@ fn inbound_body_byte_limit_pins() {
     assert_eq!(inbound_body_byte_limit("GET", "/health"), MAX_BODY_BYTES);
 }
 
+#[test]
+fn a_blob_through_the_test_ui_gets_the_blob_limit() {
+    // Will, Dec 25: a 5.2 MB movie on the upload page came back "Payload too
+    // large". The page sends /api/blobs/:id; the limit was picked before the
+    // /api was stripped, so it got the 1 MiB one.
+    let id = "ab".repeat(32);
+    for path in [
+        format!("/api/blobs/{id}"),
+        format!("/d/fam-1/blobs/{id}"),
+        format!("/api/d/fam-1/blobs/{id}"),
+    ] {
+        assert_eq!(
+            inbound_body_byte_limit("PUT", &path),
+            crate::blobs::MAX_BLOB_BYTES as usize,
+            "{path}"
+        );
+    }
+    assert_eq!(inbound_body_byte_limit("GET", &format!("/api/blobs/{id}")), MAX_BODY_BYTES);
+    assert_eq!(inbound_body_byte_limit("POST", "/api/content/submit"), MAX_BODY_BYTES);
+
+    // Off the wire: a 5 MiB body to /api/blobs/:id is read whole.
+    let body = vec![7u8; 5 * 1024 * 1024 + 3];
+    let mut raw = format!(
+        "PUT /api/blobs/{id}?offset=0 HTTP/1.1\r\nHost: x\r\nContent-Length: {}\r\n\r\n",
+        body.len()
+    )
+    .into_bytes();
+    raw.extend_from_slice(&body);
+    match crate::api::http::read_request(&mut std::io::Cursor::new(raw)) {
+        crate::api::http::ReadRequestResult::Ok(req) => {
+            assert_eq!(req.path, format!("/api/blobs/{id}"));
+            assert_eq!(req.query, "offset=0");
+            assert_eq!(req.body.len(), body.len());
+        }
+        crate::api::http::ReadRequestResult::PayloadTooLarge(r) => {
+            panic!("refused: {}", String::from_utf8_lossy(&r.body))
+        }
+        crate::api::http::ReadRequestResult::Malformed => panic!("malformed"),
+    }
+    // Anything else through /api keeps the 1 MiB limit.
+    let mut raw = format!(
+        "POST /api/content/submit HTTP/1.1\r\nHost: x\r\nContent-Length: {}\r\n\r\n",
+        body.len()
+    )
+    .into_bytes();
+    raw.extend_from_slice(&body);
+    assert!(matches!(
+        crate::api::http::read_request(&mut std::io::Cursor::new(raw)),
+        crate::api::http::ReadRequestResult::PayloadTooLarge(_)
+    ));
+}
+
+fn put_piece(
+    state: &ApiState,
+    member: &GroupTestMember,
+    blob_id_hex: &str,
+    offset: u64,
+    bytes: &[u8],
+) -> (u16, serde_json::Value) {
+    let req = signed_request_with_body(
+        &member.signing,
+        &member.member_pk,
+        "PUT",
+        &format!("/blobs/{blob_id_hex}"),
+        &format!("offset={offset}"),
+        now_epoch(),
+        bytes,
+    );
+    let resp = handle_request(state, &req);
+    let body = serde_json::from_slice(&resp.body).unwrap_or(serde_json::Value::Null);
+    (resp.status, body)
+}
+
+#[test]
+fn a_big_blob_goes_up_in_pieces_and_counts_only_when_whole() {
+    let (state, parent, _) = blob_state("pieces");
+    let ciphertext: Vec<u8> = (0..10_000u32).map(|i| (i * 7 % 251) as u8).collect();
+    let record = blob_announcement(&parent, &ciphertext, now_epoch(), false);
+    let id = hex_encode(&record.blob_id);
+    assert_eq!(submit_blob(&state, &parent, &record).status, 202);
+
+    // Asking where to start: an empty piece at 0.
+    let (status, body) = put_piece(&state, &parent, &id, 0, &[]);
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(body["status"], "partial");
+    assert_eq!(body["received"], 0);
+
+    let (status, body) = put_piece(&state, &parent, &id, 0, &ciphertext[..4000]);
+    assert_eq!((status, body["received"].clone()), (200, 4000.into()), "{body}");
+    // Not whole yet: nothing to download, nothing listed as a blob.
+    assert_eq!(get_blob(&state, &parent, &id).status, 404);
+    assert!(!crate::blobs::blob_has_bytes(&state.blob_dir, &record.blob_id));
+    assert!(crate::sync::DirBlobStore { dir: state.blob_dir.clone() }.ids().unwrap().is_empty());
+
+    // The connection dropped and the page asks again: carry on from 4000.
+    let (status, body) = put_piece(&state, &parent, &id, 0, &[]);
+    assert_eq!(status, 409, "{body}");
+    assert_eq!(body["received"], 4000);
+    // A piece sent twice (its answer was lost) is told where to carry on.
+    let (status, body) = put_piece(&state, &parent, &id, 0, &ciphertext[..4000]);
+    assert_eq!((status, body["received"].clone()), (409, 4000.into()));
+    // A piece running past the announced size is refused and changes nothing.
+    let mut long = ciphertext[4000..].to_vec();
+    long.push(0);
+    let (status, _) = put_piece(&state, &parent, &id, 4000, &long);
+    assert_eq!(status, 400);
+
+    let (status, body) = put_piece(&state, &parent, &id, 4000, &ciphertext[4000..8000]);
+    assert_eq!((status, body["received"].clone()), (200, 8000.into()));
+    let (status, body) = put_piece(&state, &parent, &id, 8000, &ciphertext[8000..]);
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(body["status"], "stored");
+
+    let got = get_blob(&state, &parent, &id);
+    assert_eq!(got.status, 200);
+    assert_eq!(got.body, ciphertext);
+    assert!(!crate::blobs::partial_path(&state.blob_dir, &record.blob_id).exists());
+    // The last piece again (its answer lost): still stored.
+    let (status, body) = put_piece(&state, &parent, &id, 8000, &ciphertext[8000..]);
+    assert_eq!((status, body["status"].clone()), (200, "stored".into()));
+    let _ = std::fs::remove_dir_all(&state.blob_dir);
+}
+
+#[test]
+fn pieces_that_do_not_hash_to_the_id_are_dropped() {
+    let (state, parent, child) = blob_state("pieces-bad");
+    let ciphertext = vec![5u8; 3000];
+    let record = blob_announcement(&parent, &ciphertext, now_epoch(), false);
+    let id = hex_encode(&record.blob_id);
+    assert_eq!(submit_blob(&state, &parent, &record).status, 202);
+    assert_eq!(put_piece(&state, &parent, &id, 0, &ciphertext[..1000]).0, 200);
+    let (status, _) = put_piece(&state, &parent, &id, 1000, &vec![6u8; 2000]);
+    assert_eq!(status, 400);
+    assert_eq!(get_blob(&state, &parent, &id).status, 404);
+    assert!(!crate::blobs::partial_path(&state.blob_dir, &record.blob_id).exists());
+    // It starts over cleanly.
+    let (status, body) = put_piece(&state, &parent, &id, 0, &ciphertext);
+    assert_eq!((status, body["status"].clone()), (200, "stored".into()));
+
+    // A piece needs the same sign-in as a whole upload.
+    let other = blob_announcement(&parent, &vec![9u8; 50], now_epoch(), false);
+    assert_eq!(submit_blob(&state, &parent, &other).status, 202);
+    let mut req = signed_request_with_body(
+        &child.signing,
+        &child.member_pk,
+        "PUT",
+        &format!("/blobs/{}", hex_encode(&other.blob_id)),
+        "offset=0",
+        now_epoch(),
+        &[9u8; 10],
+    );
+    req.headers.remove("x-signature");
+    assert_eq!(handle_request(&state, &req).status, 401);
+    // Unannounced, and a bad offset.
+    assert_eq!(put_piece(&state, &parent, &"cd".repeat(32), 0, b"x").0, 404);
+    let req = signed_request_with_body(
+        &parent.signing,
+        &parent.member_pk,
+        "PUT",
+        &format!("/blobs/{}", hex_encode(&other.blob_id)),
+        "offset=-1",
+        now_epoch(),
+        b"x",
+    );
+    assert_eq!(handle_request(&state, &req).status, 400);
+    let _ = std::fs::remove_dir_all(&state.blob_dir);
+}
+
+#[test]
+fn unfinished_uploads_are_cleaned_up() {
+    let (state, parent, _) = blob_state("pieces-stale");
+    let ciphertext = vec![3u8; 2000];
+    let record = blob_announcement(&parent, &ciphertext, now_epoch(), false);
+    let id = hex_encode(&record.blob_id);
+    assert_eq!(submit_blob(&state, &parent, &record).status, 202);
+    assert_eq!(put_piece(&state, &parent, &id, 0, &ciphertext[..500]).0, 200);
+    let partial = crate::blobs::partial_path(&state.blob_dir, &record.blob_id);
+    assert!(partial.exists());
+    // Fresh uploads stay.
+    assert_eq!(
+        crate::blobs::sweep_stale_partials(&state.blob_dir, crate::blobs::PARTIAL_UPLOAD_MAX_IDLE_SECS),
+        0
+    );
+    // Idle past the limit: dropped.
+    let old = std::time::SystemTime::now()
+        - std::time::Duration::from_secs(crate::blobs::PARTIAL_UPLOAD_MAX_IDLE_SECS + 60);
+    std::fs::File::options()
+        .write(true)
+        .open(&partial)
+        .unwrap()
+        .set_modified(old)
+        .unwrap();
+    assert_eq!(
+        crate::blobs::sweep_stale_partials(&state.blob_dir, crate::blobs::PARTIAL_UPLOAD_MAX_IDLE_SECS),
+        1
+    );
+    assert!(!partial.exists());
+
+    // A deleted blob takes its unfinished upload with it.
+    assert_eq!(put_piece(&state, &parent, &id, 0, &ciphertext[..500]).0, 200);
+    assert!(partial.exists());
+    let tomb = blob_announcement(&parent, &ciphertext, now_epoch() + 1, true);
+    assert_eq!(submit_blob(&state, &parent, &tomb).status, 202);
+    assert_eq!(put_piece(&state, &parent, &id, 500, &ciphertext[500..]).0, 404);
+    assert!(!partial.exists());
+    let _ = std::fs::remove_dir_all(&state.blob_dir);
+}
+
 /// Read exactly one HTTP response (head + Content-Length body)
 /// without waiting for the socket to close, so keep-alive
 /// responses can be asserted mid-connection.

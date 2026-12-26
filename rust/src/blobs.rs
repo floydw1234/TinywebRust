@@ -638,6 +638,157 @@ pub fn blob_store_bytes(dir: &Path, blob_id: &[u8; BLOB_ID_SIZE], bytes: &[u8]) 
     Ok(())
 }
 
+// ---------------------------------------------------------------------------
+// Uploads in pieces
+// ---------------------------------------------------------------------------
+//
+// A request through Cloudflare carries at most 100 MB, so a big movie goes up
+// in pieces (`PUT /blobs/:id?offset=N`). The pieces are appended, in order, to
+// one file under `<blob dir>/.partial/`; only when the last byte arrives is
+// the whole file hashed against the id and moved into place, so a half
+// upload never looks like a blob. `DirBlobStore::ids` skips the folder (its
+// name is not a hex id).
+
+/// Folder holding uploads still arriving in pieces.
+pub const PARTIAL_DIR: &str = ".partial";
+
+/// An upload left unfinished this long (since its last piece) is dropped.
+pub const PARTIAL_UPLOAD_MAX_IDLE_SECS: u64 = 24 * 60 * 60;
+
+/// Where an upload still arriving in pieces is kept.
+pub fn partial_path(dir: &Path, blob_id: &[u8]) -> PathBuf {
+    dir.join(PARTIAL_DIR).join(hex(blob_id))
+}
+
+/// How many bytes of `blob_id` have arrived so far (0 when none).
+pub fn partial_received(dir: &Path, blob_id: &[u8]) -> Result<u64> {
+    match std::fs::metadata(partial_path(dir, blob_id)) {
+        Ok(meta) => Ok(meta.len()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(0),
+        Err(e) => Err(Error::Io(format!(
+            "cannot read upload of {}: {e}",
+            hex(blob_id)
+        ))),
+    }
+}
+
+/// What one piece did.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PieceOutcome {
+    /// Appended; this many bytes have arrived so far.
+    Partial { received: u64 },
+    /// The piece did not start where the upload stands: send from `received`.
+    WrongOffset { received: u64 },
+    /// The last piece arrived and the whole file matched the id.
+    Stored,
+    /// The whole file did not hash to the id; the upload was dropped.
+    HashMismatch { got: [u8; BLOB_ID_SIZE] },
+}
+
+/// Append one piece of `blob_id` (announced as `size` bytes) starting at
+/// `offset`. A piece must start exactly where the upload stands, so pieces
+/// arrive in order and a retried piece after a lost answer is told where to
+/// carry on. A piece past `size` is refused by the caller before this.
+pub fn blob_append_piece(
+    dir: &Path,
+    blob_id: &[u8; BLOB_ID_SIZE],
+    size: u64,
+    offset: u64,
+    piece: &[u8],
+) -> Result<PieceOutcome> {
+    use std::io::Write as _;
+    let received = partial_received(dir, blob_id)?;
+    if offset != received {
+        return Ok(PieceOutcome::WrongOffset { received });
+    }
+    let partial_dir = dir.join(PARTIAL_DIR);
+    std::fs::create_dir_all(&partial_dir)
+        .map_err(|e| Error::Io(format!("cannot create {}: {e}", partial_dir.display())))?;
+    let path = partial_path(dir, blob_id);
+    {
+        let mut file = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&path)
+            .map_err(|e| Error::Io(format!("cannot open upload of {}: {e}", hex(blob_id))))?;
+        file.write_all(piece)
+            .map_err(|e| Error::Io(format!("cannot write upload of {}: {e}", hex(blob_id))))?;
+        file.sync_data()
+            .map_err(|e| Error::Io(format!("cannot flush upload of {}: {e}", hex(blob_id))))?;
+    }
+    let received = offset + piece.len() as u64;
+    if received < size {
+        return Ok(PieceOutcome::Partial { received });
+    }
+    // The last byte is in: hash the whole file before it may count.
+    let got = hash_file(&path)?;
+    if got != *blob_id {
+        let _ = std::fs::remove_file(&path);
+        return Ok(PieceOutcome::HashMismatch { got });
+    }
+    std::fs::create_dir_all(dir)
+        .map_err(|e| Error::Io(format!("cannot create blob dir {}: {e}", dir.display())))?;
+    let dest = blob_path(dir, blob_id);
+    if dest.exists() {
+        // Same id, same hash: the bytes are the same; keep the one held.
+        let _ = std::fs::remove_file(&path);
+        return Ok(PieceOutcome::Stored);
+    }
+    std::fs::rename(&path, &dest)
+        .map_err(|e| Error::Io(format!("cannot commit blob {}: {e}", hex(blob_id))))?;
+    Ok(PieceOutcome::Stored)
+}
+
+/// Drop the unfinished upload of `blob_id`, if any.
+pub fn blob_drop_partial(dir: &Path, blob_id: &[u8]) {
+    let _ = std::fs::remove_file(partial_path(dir, blob_id));
+}
+
+/// SHA-256 of a file, read in pieces (a movie may be 2 GiB).
+fn hash_file(path: &Path) -> Result<[u8; BLOB_ID_SIZE]> {
+    use std::io::Read as _;
+    let mut file = std::fs::File::open(path)
+        .map_err(|e| Error::Io(format!("cannot open {}: {e}", path.display())))?;
+    let mut hasher = Sha256::new();
+    let mut buf = vec![0u8; 1 << 20];
+    loop {
+        let n = file
+            .read(&mut buf)
+            .map_err(|e| Error::Io(format!("cannot read {}: {e}", path.display())))?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+    }
+    Ok(hasher.finalize().into())
+}
+
+/// Drop uploads that got no piece for `max_idle_secs`. Returns how many.
+pub fn sweep_stale_partials(dir: &Path, max_idle_secs: u64) -> usize {
+    let Ok(entries) = std::fs::read_dir(dir.join(PARTIAL_DIR)) else {
+        return 0;
+    };
+    let now = std::time::SystemTime::now();
+    let mut swept = 0usize;
+    for entry in entries.flatten() {
+        let Ok(meta) = entry.metadata() else { continue };
+        let idle = meta
+            .modified()
+            .ok()
+            .and_then(|m| now.duration_since(m).ok())
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        if idle >= max_idle_secs && std::fs::remove_file(entry.path()).is_ok() {
+            eprintln!(
+                "blobs: dropped unfinished upload {} (no piece for {idle} s)",
+                entry.file_name().to_string_lossy()
+            );
+            swept += 1;
+        }
+    }
+    swept
+}
+
 /// Read one blob's ciphertext bytes, `Ok(None)` when no file
 /// is held for the id.
 pub fn blob_read_bytes(dir: &Path, blob_id: &[u8]) -> Result<Option<Vec<u8>>> {
@@ -693,6 +844,9 @@ pub fn blob_delete_bytes(dir: &Path, blob_id: &[u8]) -> Result<bool> {
 pub fn sweep_tombstoned_blobs(store: &Store, dir: &Path) -> Result<usize> {
     let mut swept = 0usize;
     for record in store.blobs_list(true)? {
+        if record.deleted {
+            blob_drop_partial(dir, &record.blob_id);
+        }
         if record.deleted && blob_delete_bytes(dir, &record.blob_id)? {
             eprintln!("blobs: swept tombstoned blob {}", hex(&record.blob_id));
             swept += 1;

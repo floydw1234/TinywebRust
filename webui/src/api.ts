@@ -1,4 +1,5 @@
 import sodium from 'libsodium-wrappers'
+import { uploadInPieces, xhrPieceSender, type SendPiece } from './utils/pieceUpload'
 import { signRequest } from './utils/requestAuth'
 import { buildDeviceRevocationAuth, type DeviceRevocationAuth } from './utils/deviceCert'
 import { decryptPayload } from './utils/encryption'
@@ -1327,59 +1328,36 @@ export async function fetchBlobBytes(blobIdHex: string): Promise<Uint8Array> {
 }
 
 /**
- * PUT /blobs/:id with upload progress. XMLHttpRequest because
- * fetch cannot report upload progress; headers are the usual
- * TWREQUEST auth for the path the node sees.
+ * PUT /blobs/:id with upload progress, in pieces (`utils/pieceUpload.ts`:
+ * a request through Cloudflare carries at most 100 MB). XMLHttpRequest
+ * because fetch cannot report upload progress; headers are the usual
+ * TWREQUEST auth for the path and query the node sees.
  */
 export async function uploadBlob(
   blobIdHex: string,
   bytes: Uint8Array,
   onProgress: (percent: number) => void,
 ): Promise<unknown> {
-  // Node proof harnesses have no XMLHttpRequest: fall back to a
-  // plain signed fetch PUT (no progress events outside a browser).
-  if (typeof XMLHttpRequest === 'undefined') {
-    const r = await rawFetch('PUT', `/blobs/${blobIdHex}`, {
-      signed: true,
-      headers: { 'Content-Type': 'application/octet-stream' },
-      body: bytes as BodyInit,
-    })
-    throwIfError(r, 'Failed to upload blob')
-    onProgress(100)
-    return r.json ?? r.text
+  const path = `/blobs/${blobIdHex}`
+  // Node proof harnesses have no XMLHttpRequest: plain signed fetch PUTs
+  // (no progress events outside a browser).
+  const send: SendPiece =
+    typeof XMLHttpRequest === 'undefined'
+      ? async (offset, piece) => {
+          const r = await rawFetch('PUT', `${path}?offset=${offset}`, {
+            signed: true,
+            headers: { 'Content-Type': 'application/octet-stream' },
+            body: piece.slice() as BodyInit,
+          })
+          return { status: r.status, json: r.json, text: r.text }
+        }
+      : xhrPieceSender(`${getBaseUrl()}${path}`, (query, piece) => signRequest('PUT', path, query, piece))
+  try {
+    await uploadInPieces(bytes, send, onProgress)
+  } catch (e) {
+    throw new Error(`Blob upload failed: ${(e as Error).message}`)
   }
-  const base = getBaseUrl()
-  const url = `${base}/blobs/${blobIdHex}`
-  const auth = await signRequest('PUT', `/blobs/${blobIdHex}`, '', bytes)
-  return new Promise((resolve, reject) => {
-    const xhr = new XMLHttpRequest()
-    xhr.open('PUT', url)
-    xhr.setRequestHeader('X-User-Pubkey', auth['X-User-Pubkey'])
-    xhr.setRequestHeader('X-Signature', auth['X-Signature'])
-    xhr.setRequestHeader('X-Timestamp', auth['X-Timestamp'])
-    xhr.setRequestHeader('X-Nonce', auth['X-Nonce'])
-    xhr.setRequestHeader('Content-Type', 'application/octet-stream')
-    xhr.upload.onprogress = (e) => {
-      if (e.lengthComputable && e.total > 0) onProgress(Math.round((e.loaded / e.total) * 100))
-    }
-    xhr.onload = () => {
-      let json: { error?: string } | null = null
-      try {
-        json = JSON.parse(xhr.responseText)
-      } catch {
-        /* not JSON */
-      }
-      if (xhr.status >= 200 && xhr.status < 300) {
-        onProgress(100)
-        resolve(json ?? xhr.responseText)
-      } else {
-        reject(new Error(`Blob upload failed: ${json?.error || xhr.responseText || `HTTP ${xhr.status}`}`))
-      }
-    }
-    xhr.onerror = () => reject(new Error(`Blob upload failed: network error uploading to ${url}`))
-    const body = new Uint8Array(bytes)
-    xhr.send(body.buffer as ArrayBuffer)
-  })
+  return { status: 'stored', blob_id: blobIdHex, size: bytes.length }
 }
 
 // ---- Backup keys (BK1) ----

@@ -13,15 +13,27 @@ pub const MAX_BODY_BYTES: usize = 1024 * 1024;
 /// Maximum bytes to accept while reading an inbound HTTP body for
 /// this method and path (streaming cap; matches handler limits).
 pub fn inbound_body_byte_limit(method: &str, path: &str) -> usize {
-    if method.eq_ignore_ascii_case("PUT") && matches!(route(path), Route::Blob { .. }) {
+    if is_blob_put(method, path) {
         crate::blobs::MAX_BLOB_BYTES as usize
     } else {
         MAX_BODY_BYTES
     }
 }
 
+/// Whether this is a blob upload, judged on the path as it will be routed:
+/// the test UI sends `/api/blobs/:id` (the `/api` is stripped later) and a
+/// dataset's blob is `/d/<name>/blobs/:id`. Judging the raw path gave those
+/// the 1 MiB limit, so a 5 MB movie came back "Payload too large".
+fn is_blob_put(method: &str, path: &str) -> bool {
+    if !method.eq_ignore_ascii_case("PUT") {
+        return false;
+    }
+    let path = crate::api::bench::strip_api_prefix(path).unwrap_or_else(|| path.to_string());
+    matches!(route(&path), Route::Blob { .. }) || crate::api::bench::is_blob_path(&path)
+}
+
 fn payload_too_large_response(method: &str, path: &str) -> Response {
-    let msg = if method.eq_ignore_ascii_case("PUT") && matches!(route(path), Route::Blob { .. }) {
+    let msg = if is_blob_put(method, path) {
         "Blob too large"
     } else if method.eq_ignore_ascii_case("POST") && path == "/sync/pull" {
         "Body too large"

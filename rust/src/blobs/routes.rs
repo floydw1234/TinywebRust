@@ -49,6 +49,9 @@ pub(crate) fn handle_blob_put(state: &ApiState, request: &Request, blob_id_hex: 
         Ok(id) => id,
         Err(r) => return r,
     };
+    if let Some(offset) = request.query_var("offset") {
+        return put_piece(state, request, &blob_id, blob_id_hex, &offset);
+    }
     // Oversize: the declared length (when sent) and the
     // received length are both checked against the 2 GiB cap.
     if let Some(declared) = request
@@ -121,6 +124,117 @@ pub(crate) fn handle_blob_put(state: &ApiState, request: &Request, blob_id_hex: 
         }
         Err(e) => {
             blobs_reject("put", &format!("blob {blob_id_hex}: {e}"));
+            Response::json_error(500, "Blob storage failed")
+        }
+    }
+}
+
+/// `PUT /blobs/:id?offset=N` — one piece of a big upload (a request through
+/// Cloudflare carries at most 100 MB). The offset is in the signed query. A
+/// piece must start where the upload stands; any other offset is answered 409
+/// with `received`, which is also how a page finds where to carry on after a
+/// dropped connection (an empty piece at offset 0 asks). When the last byte
+/// arrives the whole file is hashed against the id, exactly as a one-shot
+/// upload is, and only then counts as the blob.
+fn put_piece(
+    state: &ApiState,
+    request: &Request,
+    blob_id: &[u8; 32],
+    blob_id_hex: &str,
+    offset: &str,
+) -> Response {
+    let Ok(offset) = offset.parse::<u64>() else {
+        blobs_reject("put piece", &format!("blob {blob_id_hex}: bad offset {offset}"));
+        return Response::json_error(400, "Invalid offset");
+    };
+    let announced = {
+        let store = crate::store::lock_store(&state.store);
+        let _ = crate::blobs::sweep_tombstoned_blobs(&store, &state.blob_dir);
+        match store.blob_get(blob_id) {
+            Ok(row) => row,
+            Err(_) => return Response::json_error(500, "Store error"),
+        }
+    };
+    let Some(announced) = announced else {
+        blobs_reject("put piece", &format!("blob {blob_id_hex} has no announcement"));
+        return Response::json_error(404, "Blob not announced");
+    };
+    if announced.deleted {
+        blobs_reject("put piece", &format!("blob {blob_id_hex} is tombstoned"));
+        return Response::json_error(404, "Blob not found");
+    }
+    crate::blobs::sweep_stale_partials(
+        &state.blob_dir,
+        crate::blobs::PARTIAL_UPLOAD_MAX_IDLE_SECS,
+    );
+    let stored = |size: u64| {
+        Response::json(
+            200,
+            json!({
+                "status": "stored",
+                "blob_id": blob_id_hex.to_ascii_lowercase(),
+                "size": size,
+                "received": size,
+            })
+            .to_string(),
+        )
+    };
+    if crate::blobs::blob_has_bytes(&state.blob_dir, blob_id) {
+        // Already whole (an earlier upload, or a retried last piece).
+        crate::blobs::blob_drop_partial(&state.blob_dir, blob_id);
+        return stored(announced.size);
+    }
+    let end = offset.saturating_add(request.body.len() as u64);
+    if end > announced.size {
+        blobs_reject(
+            "put piece",
+            &format!(
+                "blob {blob_id_hex}: piece {offset}..{end} runs past the announced {} bytes",
+                announced.size
+            ),
+        );
+        return Response::json_error(400, "Blob size does not match announcement");
+    }
+    match crate::blobs::blob_append_piece(
+        &state.blob_dir,
+        blob_id,
+        announced.size,
+        offset,
+        &request.body,
+    ) {
+        Ok(crate::blobs::PieceOutcome::Partial { received }) => Response::json(
+            200,
+            json!({
+                "status": "partial",
+                "blob_id": blob_id_hex.to_ascii_lowercase(),
+                "size": announced.size,
+                "received": received,
+            })
+            .to_string(),
+        ),
+        Ok(crate::blobs::PieceOutcome::WrongOffset { received }) => Response::json(
+            409,
+            json!({
+                "error": "Upload continues from another offset",
+                "blob_id": blob_id_hex.to_ascii_lowercase(),
+                "size": announced.size,
+                "received": received,
+            })
+            .to_string(),
+        ),
+        Ok(crate::blobs::PieceOutcome::Stored) => stored(announced.size),
+        Ok(crate::blobs::PieceOutcome::HashMismatch { got }) => {
+            blobs_reject(
+                "put piece",
+                &format!(
+                    "blob {blob_id_hex} hash mismatch: received bytes hash to {}; upload dropped",
+                    hex_encode(&got)
+                ),
+            );
+            Response::json_error(400, "Blob hash does not match id")
+        }
+        Err(e) => {
+            blobs_reject("put piece", &format!("blob {blob_id_hex}: {e}"));
             Response::json_error(500, "Blob storage failed")
         }
     }

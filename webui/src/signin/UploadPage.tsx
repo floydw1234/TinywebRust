@@ -24,6 +24,7 @@ import {
   sha256File,
   type PosterFrame,
 } from '../utils/watch'
+import { uploadInPieces, xhrPieceSender } from '../utils/pieceUpload'
 
 /**
  * Living Room uploads, signed in with your phone. Every visit asks the
@@ -44,31 +45,11 @@ function untilText(epoch: number): string {
   return new Date(epoch * 1000).toLocaleDateString(undefined, { month: 'long', day: 'numeric' })
 }
 
-/** PUT the file with progress, signed with this browser's key. */
+/** PUT the file in pieces with progress, signed with this browser's key. */
 async function uploadBytes(base: string, key: BrowserKey, blobIdHex: string, bytes: Uint8Array, onProgress: (pct: number) => void): Promise<void> {
   const path = `/blobs/${blobIdHex}`
-  const headers = await webPassHeaders(key, 'PUT', path, '', bytes)
-  await new Promise<void>((resolve, reject) => {
-    const xhr = new XMLHttpRequest()
-    xhr.open('PUT', `${base}${path}`)
-    for (const [k, v] of Object.entries(headers)) xhr.setRequestHeader(k, v)
-    xhr.setRequestHeader('Content-Type', 'application/octet-stream')
-    xhr.upload.onprogress = (e) => {
-      if (e.lengthComputable && e.total > 0) onProgress(Math.round((e.loaded / e.total) * 100))
-    }
-    xhr.onload = () => {
-      if (xhr.status >= 200 && xhr.status < 300) return resolve()
-      let reason = `The box answered ${xhr.status}`
-      try {
-        reason = JSON.parse(xhr.responseText).error || reason
-      } catch {
-        /* not JSON */
-      }
-      reject(new Error(reason))
-    }
-    xhr.onerror = () => reject(new Error('The upload could not reach the box.'))
-    xhr.send(bytes as XMLHttpRequestBodyInit)
-  })
+  const send = xhrPieceSender(`${base}${path}`, (query, piece) => webPassHeaders(key, 'PUT', path, query, piece))
+  await uploadInPieces(bytes, send, onProgress)
 }
 
 export default function UploadPage() {
@@ -85,17 +66,24 @@ export default function UploadPage() {
       const started = await beginSignin(base, boxOrigin(base, window.location.origin), key, browserLabel(navigator.userAgent))
       const qr = await QRCode.toDataURL(started.qrText, { width: 480, margin: 2 })
       setPhase({ kind: 'scan', qr, expiresAt: started.expiresAt })
-      // Ask until the phone answers or the request runs out.
+      // Ask until the phone answers or the request runs out. A check that
+      // fails (the box or the connection hiccuped) is said and asked again:
+      // one failure used to stop the page asking for good.
       const poll = async (): Promise<void> => {
-        const status = await signinStatus(base, started.requestId)
-        if (status.status === 'approved') {
-          const me = await whoAmI(base, key)
-          if (me) return setPhase({ kind: 'in', me, key })
+        try {
+          const status = await signinStatus(base, started.requestId)
+          setScanError('')
+          if (status.status === 'approved') {
+            const me = await whoAmI(base, key)
+            if (me) return setPhase({ kind: 'in', me, key })
+          }
+          if (status.status === 'gone') return void startScan()
+        } catch (e) {
+          setScanError(`Still waiting for your phone. The last check did not get through (${(e as Error).message}); trying again.`)
         }
-        if (status.status === 'gone') return startScan()
-        setTimeout(() => void poll().catch((e) => setScanError(String((e as Error).message))), POLL_MS)
+        setTimeout(() => void poll(), POLL_MS)
       }
-      setTimeout(() => void poll().catch((e) => setScanError(String((e as Error).message))), POLL_MS)
+      setTimeout(() => void poll(), POLL_MS)
     } catch (e) {
       setScanError((e as Error).message)
     }
