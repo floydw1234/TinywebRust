@@ -1,10 +1,5 @@
 import sodium from 'libsodium-wrappers'
-import {
-  getDeviceStore,
-  getEnrollmentMeta,
-  getMemberStore,
-  initEnrollmentStores,
-} from './enrollment'
+import { currentSigner, type RecordSigner } from './signer'
 import { computeEnvelopeDigest } from './envelope'
 import { fromHex, toHex } from './hex'
 import { serializeRawEnvelope } from './protobuf'
@@ -53,11 +48,8 @@ export function eventRsvpPayloadJson(eventId: Uint8Array, status: string): Uint8
   )
 }
 
-export interface RsvpKeys {
-  memberPubkey: Uint8Array
-  devicePubkey: Uint8Array
-  deviceSecret: Uint8Array
-}
+/** Who signs an RSVP: the enrolled device, or this tab's phone sign-in. */
+export type RsvpKeys = RecordSigner
 
 /** Build one signed type-180 RSVP envelope with explicit keys. */
 export async function buildEventRsvpEnvelopeWithKeys(
@@ -78,7 +70,7 @@ export async function buildEventRsvpEnvelopeWithKeys(
     groupId: null,
   }
   const envelopeDigest = computeEnvelopeDigest(header, payload)
-  const signature = sodium.crypto_sign_detached(envelopeDigest, keys.deviceSecret)
+  const signature = await keys.sign(envelopeDigest)
   return serializeRawEnvelope({
     header,
     payloadNonce: new Uint8Array(24),
@@ -87,28 +79,6 @@ export async function buildEventRsvpEnvelopeWithKeys(
     keywraps: [],
     signature,
   })
-}
-
-async function enrolledKeys(): Promise<RsvpKeys> {
-  await initEnrollmentStores()
-  const meta = getEnrollmentMeta()
-  if (!meta) {
-    throw new Error(
-      'Event RSVPs need the enrolled identity from the Enroll tab (member + device keys).',
-    )
-  }
-  const memberStore = getMemberStore()
-  const deviceStore = getDeviceStore()
-  if (!memberStore.isKeypairLoaded() || !deviceStore.isKeypairLoaded()) {
-    throw new Error(
-      'Enrollment keys are not loaded in this browser (storage was cleared?). Reset and re-enroll from the Enroll tab.',
-    )
-  }
-  return {
-    memberPubkey: memberStore.getPublicKey(),
-    devicePubkey: deviceStore.getPublicKey(),
-    deviceSecret: deviceStore._getPrivateKey(),
-  }
 }
 
 function nowSeconds(): number {
@@ -130,6 +100,6 @@ export async function buildEventRsvpEnvelope(
   }
   if (eventId.length !== EVENT_ID_SIZE) throw new Error('event is not 16 bytes of hex')
   if (!isRsvpStatus(status)) throw new Error('rsvp status is not yes or no')
-  const keys = await enrolledKeys()
+  const keys = await currentSigner()
   return buildEventRsvpEnvelopeWithKeys(eventId, status, keys, updatedAt)
 }

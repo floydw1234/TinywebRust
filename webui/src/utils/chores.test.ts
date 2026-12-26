@@ -14,6 +14,7 @@ import {
   CONTENT_CHORE_UPDATE,
   CONTENT_HOUSE_ANNOUNCEMENT,
 } from './chores'
+import { secretSigner } from './signer'
 
 function seq(start: number, len = 32): Uint8Array {
   const b = new Uint8Array(len)
@@ -28,7 +29,7 @@ function parse(bytes: Uint8Array): Record<string, unknown> {
 async function deviceKeys(seed: Uint8Array) {
   await sodium.ready
   const kp = sodium.crypto_sign_seed_keypair(seed)
-  return { devicePubkey: kp.publicKey, deviceSecret: kp.privateKey }
+  return secretSigner(new Uint8Array(32), kp.publicKey, kp.privateKey)
 }
 
 describe('house payload shapes (rust/src/intercom.rs, rust/src/chores.rs)', () => {

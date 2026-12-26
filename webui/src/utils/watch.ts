@@ -1,11 +1,5 @@
-import sodium from 'libsodium-wrappers'
 import { sha256 } from '@noble/hashes/sha2.js'
-import {
-  getDeviceStore,
-  getEnrollmentMeta,
-  getMemberStore,
-  initEnrollmentStores,
-} from './enrollment'
+import { currentSigner, signerReady, type RecordSigner } from './signer'
 import { computeEnvelopeDigest } from './envelope'
 import {
   CONTENT_BLOB_ANNOUNCEMENT,
@@ -33,60 +27,10 @@ import {
  * record actor to equal that authenticated member.
  */
 
-async function enrolledKeys(): Promise<{
-  memberPubkey: Uint8Array
-  devicePubkey: Uint8Array
-  deviceSecret: Uint8Array
-}> {
-  await initEnrollmentStores()
-  const meta = getEnrollmentMeta()
-  if (!meta) {
-    throw new Error('Watch needs the enrolled identity from the Enroll tab (member + device keys).')
-  }
-  const memberStore = getMemberStore()
-  const deviceStore = getDeviceStore()
-  if (!memberStore.isKeypairLoaded() || !deviceStore.isKeypairLoaded()) {
-    throw new Error(
-      'Enrollment keys are not loaded in this browser (storage was cleared?). Reset and re-enroll from the Enroll tab.',
-    )
-  }
-  return {
-    memberPubkey: memberStore.getPublicKey(),
-    devicePubkey: deviceStore.getPublicKey(),
-    deviceSecret: deviceStore._getPrivateKey(),
-  }
-}
-
-/**
- * Who signs a record: the acting member, the acting key, and the
- * signature over a digest. The full page signs with this browser's
- * enrolled device key; the phone sign-in page signs with a browser key
- * the member's phone let in (utils/webSignin.ts), whose private half
- * never leaves the browser's key store.
- */
-export interface RecordSigner {
-  memberPubkey: Uint8Array
-  devicePubkey: Uint8Array
-  sign(digest: Uint8Array): Promise<Uint8Array>
-}
-
-async function enrolledSigner(): Promise<RecordSigner> {
-  await sodium.ready
-  const keys = await enrolledKeys()
-  return {
-    memberPubkey: keys.memberPubkey,
-    devicePubkey: keys.devicePubkey,
-    sign: async (digest) => sodium.crypto_sign_detached(digest, keys.deviceSecret),
-  }
-}
+export type { RecordSigner } from './signer'
 
 export async function watchIdentityReady(): Promise<boolean> {
-  try {
-    await enrolledKeys()
-    return true
-  } catch {
-    return false
-  }
+  return signerReady()
 }
 
 function u32le(v: number): Uint8Array {
@@ -223,7 +167,7 @@ export async function buildLibraryBlobEnvelope(args: {
   filename: string
   kind?: string
 }, signer?: RecordSigner): Promise<Uint8Array> {
-  const keys = signer ?? (await enrolledSigner())
+  const keys = signer ?? (await currentSigner())
   const now = Math.floor(Date.now() / 1000)
   const record: BlobAnnouncementData = {
     blobId: args.blobId,
@@ -266,7 +210,7 @@ export async function buildWatchItemEnvelope(args: {
   mediaBlobId: Uint8Array
   posterBlobId?: Uint8Array
 }, signer?: RecordSigner): Promise<Uint8Array> {
-  const keys = signer ?? (await enrolledSigner())
+  const keys = signer ?? (await currentSigner())
   const now = Math.floor(Date.now() / 1000)
   const record: WatchLibraryItemData = {
     itemId: args.itemId,
@@ -305,7 +249,7 @@ export async function buildWatchProgressEnvelope(args: {
   positionSeconds: number
   watched: boolean
 }): Promise<Uint8Array> {
-  const keys = await enrolledSigner()
+  const keys = await currentSigner()
   const now = Math.floor(Date.now() / 1000)
   const record: WatchProgressData = {
     itemId: args.itemId,

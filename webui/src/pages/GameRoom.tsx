@@ -51,6 +51,12 @@ import {
 
 interface Props {
   identity: string | null
+  /**
+   * Whether to show the voice lobby. A tab signed in with a phone has no
+   * device for calls, and the box refuses it the lobby, so it shows the
+   * games alone.
+   */
+  voice?: boolean
 }
 
 function sameHex(a: string, b: string): boolean {
@@ -74,7 +80,7 @@ function randomGameIdHex(): string {
  * record chain and match chat under the board. Every server
  * answer, refusal included, is shown verbatim.
  */
-export default function GameRoom({ identity }: Props) {
+export default function GameRoom({ identity, voice = true }: Props) {
   const [users, setUsers] = useState<NodeUser[]>([])
   const [household, setHousehold] = useState<HouseholdMember[]>([])
   const [enrolled, setEnrolled] = useState<boolean | null>(null)
@@ -163,25 +169,28 @@ export default function GameRoom({ identity }: Props) {
   }, [])
 
   useEffect(() => {
-    void lobbyIdentityReady().then(setEnrolled)
     getUsers()
       .then(setUsers)
       .catch(() => {
         // names are decoration; short pubkeys still show
       })
+    if (!voice) return
+    void lobbyIdentityReady().then(setEnrolled)
     getHouseholdDevices()
       .then(setHousehold)
       .catch(() => {
         // device lookup falls back to presence rows
       })
-  }, [])
+  }, [voice])
 
   useEffect(() => {
     if (!identity) return
-    void loadPresence()
-    void loadSignals()
+    if (voice) {
+      void loadPresence()
+      void loadSignals()
+    }
     void loadGames()
-  }, [identity, loadPresence, loadSignals, loadGames])
+  }, [identity, voice, loadPresence, loadSignals, loadGames])
 
   useEffect(() => {
     if (selectedGameId) void loadChat(selectedGameId)
@@ -422,6 +431,7 @@ export default function GameRoom({ identity }: Props) {
 
   return (
     <div>
+      {voice && (
       <div className="card">
         <h2>Voice lobby — presence + signals — no audio in the bench</h2>
         {enrolled === false && (
@@ -522,6 +532,7 @@ export default function GameRoom({ identity }: Props) {
           </div>
         ))}
       </div>
+      )}
 
       <div className="card">
         <h2>Games — Connect Four + Yahtzee (types 174/175)</h2>

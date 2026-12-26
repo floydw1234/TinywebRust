@@ -1,10 +1,5 @@
 import sodium from 'libsodium-wrappers'
-import {
-  getDeviceStore,
-  getEnrollmentMeta,
-  getMemberStore,
-  initEnrollmentStores,
-} from './enrollment'
+import { currentSigner, signerReady, type RecordSigner } from './signer'
 import { computeEnvelopeDigest } from './envelope'
 import { fromHex, toHex } from './hex'
 import { serializeRawEnvelope } from './protobuf'
@@ -112,17 +107,15 @@ export function choreUpdatePayloadJson(
 
 // ---- Envelope construction (mirrors the Rust *_with_keys builders) ----
 
-export interface HouseDeviceKeys {
-  devicePubkey: Uint8Array
-  deviceSecret: Uint8Array
-}
+/** Who signs a house record: the enrolled device, or this tab's phone sign-in. */
+export type HouseDeviceKeys = Pick<RecordSigner, 'devicePubkey' | 'sign'>
 
-function buildClearEnvelope(
+async function buildClearEnvelope(
   contentType: number,
   payload: Uint8Array,
   keys: HouseDeviceKeys,
   createdAt: number,
-): Uint8Array {
+): Promise<Uint8Array> {
   const header = {
     version: 1,
     contentType,
@@ -133,7 +126,7 @@ function buildClearEnvelope(
     groupId: null,
   }
   const envelopeDigest = computeEnvelopeDigest(header, payload)
-  const signature = sodium.crypto_sign_detached(envelopeDigest, keys.deviceSecret)
+  const signature = await keys.sign(envelopeDigest)
   return serializeRawEnvelope({
     header,
     payloadNonce: new Uint8Array(24),
@@ -192,42 +185,11 @@ export async function buildChoreUpdateEnvelopeWithKeys(
   )
 }
 
-// ---- Enrolled-identity wrappers (events.ts enrolledKeys pattern) ----
+// ---- Wrappers that sign as this tab (utils/signer.ts) ----
 
-async function enrolledKeys(): Promise<{
-  memberPubkey: Uint8Array
-  devicePubkey: Uint8Array
-  deviceSecret: Uint8Array
-}> {
-  await initEnrollmentStores()
-  const meta = getEnrollmentMeta()
-  if (!meta) {
-    throw new Error(
-      'House actions need the enrolled identity from the Enroll tab (member + device keys).',
-    )
-  }
-  const memberStore = getMemberStore()
-  const deviceStore = getDeviceStore()
-  if (!memberStore.isKeypairLoaded() || !deviceStore.isKeypairLoaded()) {
-    throw new Error(
-      'Enrollment keys are not loaded in this browser (storage was cleared?). Reset and re-enroll from the Enroll tab.',
-    )
-  }
-  return {
-    memberPubkey: memberStore.getPublicKey(),
-    devicePubkey: deviceStore.getPublicKey(),
-    deviceSecret: deviceStore._getPrivateKey(),
-  }
-}
-
-/** Whether the enrolled member + device keys are available. */
+/** Whether this tab can sign house records. */
 export async function houseIdentityReady(): Promise<boolean> {
-  try {
-    await enrolledKeys()
-    return true
-  } catch {
-    return false
-  }
+  return signerReady()
 }
 
 function nowSeconds(): number {
@@ -240,10 +202,10 @@ export async function buildAnnouncementEnvelope(
   createdAt: number = nowSeconds(),
 ): Promise<Uint8Array> {
   await sodium.ready
-  const keys = await enrolledKeys()
+  const keys = await currentSigner()
   return buildAnnouncementEnvelopeWithKeys(
     text,
-    { devicePubkey: keys.devicePubkey, deviceSecret: keys.deviceSecret },
+    keys,
     createdAt,
   )
 }
@@ -256,12 +218,12 @@ export async function buildChoreDefinitionEnvelope(
   createdAt: number = nowSeconds(),
 ): Promise<Uint8Array> {
   await sodium.ready
-  const keys = await enrolledKeys()
+  const keys = await currentSigner()
   return buildChoreDefinitionEnvelopeWithKeys(
     title,
     kidMemberPubkeyHex,
     repeat,
-    { devicePubkey: keys.devicePubkey, deviceSecret: keys.deviceSecret },
+    keys,
     createdAt,
   )
 }
@@ -273,11 +235,11 @@ export async function buildChoreUpdateEnvelope(
   createdAt: number = nowSeconds(),
 ): Promise<Uint8Array> {
   await sodium.ready
-  const keys = await enrolledKeys()
+  const keys = await currentSigner()
   return buildChoreUpdateEnvelopeWithKeys(
     choreId,
     action,
-    { devicePubkey: keys.devicePubkey, deviceSecret: keys.deviceSecret },
+    keys,
     createdAt,
   )
 }

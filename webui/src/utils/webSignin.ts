@@ -1,7 +1,7 @@
 import { sha256 } from '@noble/hashes/sha2.js'
 import { fromHex, toHex } from './hex'
-import { computeRequestDigest, generateNonce } from './requestAuth'
-import type { RecordSigner } from './watch'
+import { generateNonce, signWebPassRequest } from './requestAuth'
+import type { RecordSigner } from './signer'
 
 /**
  * Sign in on a computer with your phone (rust/src/webpass.rs).
@@ -13,12 +13,20 @@ import type { RecordSigner } from './watch'
  * phone shows what is asking and, once the person approves, signs a web
  * pass for that key with the member key, which never leaves the phone.
  * From then on the browser signs its requests with its own key under the
- * X-Web-Pass header, and the box lets it do what the pass covers: add
- * movies to the Living Room. A photographed QR is no use to anyone else:
+ * X-Web-Pass header, and the box lets it do what the pass covers (see
+ * HOUSEHOLD_SCOPE), never what is encrypted and never letting anyone in.
+ * A photographed QR is no use to anyone else:
  * the pass is for this browser's key, which never leaves it.
  */
 
+/** The first pages' scope: adding to the Living Room only. */
 export const WEB_PASS_SCOPE = 'living-room-uploads'
+/**
+ * The whole house without what is encrypted: the Kitchen, the Game Room
+ * and the Living Room (rust/src/webpass.rs `Scope::Household`). The QR
+ * asks for it by name; the phone shows the person what it means.
+ */
+export const HOUSEHOLD_SCOPE = 'household'
 /** The QR names this scheme; the phones' scanners route it to sign-in. */
 export const SIGNIN_QR_PREFIX = 'tinyweb://web-signin?'
 
@@ -109,6 +117,16 @@ function inStore<T>(mode: IDBTransactionMode, run: (s: IDBObjectStore) => IDBReq
   )
 }
 
+/**
+ * Forget this browser's key, so the next sign-in makes a new one. The box
+ * ties a browser key to the member who first let it in for good, so a key
+ * is dropped at every sign-out: the next person at this computer starts
+ * fresh.
+ */
+export async function forgetBrowserKey(store: KeyPairStore = indexedDbKeyStore): Promise<void> {
+  await store.clear()
+}
+
 /** The browser's own IndexedDB: a CryptoKey is stored as itself, never as bytes. */
 export const indexedDbKeyStore: KeyPairStore = {
   load: async () => (await inStore<CryptoKeyPair | undefined>('readonly', (s) => s.get(DB_KEY))) ?? null,
@@ -181,9 +199,14 @@ export function browserLabel(userAgent: string): string {
   return os ? `${browser} on ${os}` : browser
 }
 
-/** The QR text: which box, which request, which key, and what it calls itself. */
-export function signinQrText(box: string, requestId: Uint8Array, browserPubkey: Uint8Array, label: string): string {
+/**
+ * The QR text: which box, which request, which key, what it calls itself,
+ * and what it asks to do. A code that names no scope asks for uploads, as
+ * the first pages' codes did.
+ */
+export function signinQrText(box: string, requestId: Uint8Array, browserPubkey: Uint8Array, label: string, scope: string = WEB_PASS_SCOPE): string {
   const q = new URLSearchParams({ box, request: toHex(requestId), browser: toHex(browserPubkey), label })
+  if (scope !== WEB_PASS_SCOPE) q.set('scope', scope)
   return SIGNIN_QR_PREFIX + q.toString()
 }
 
@@ -202,14 +225,7 @@ export async function webPassHeaders(
   now: number = Math.floor(Date.now() / 1000),
   nonce: Uint8Array = generateNonce(),
 ): Promise<Record<string, string>> {
-  const timestamp = now.toString()
-  const digest = computeRequestDigest(method, path, query, timestamp, key.publicKey, body, nonce)
-  return {
-    'X-Web-Pass': toHex(key.publicKey),
-    'X-Signature': toHex(await key.sign(digest)),
-    'X-Timestamp': timestamp,
-    'X-Nonce': toHex(nonce),
-  }
+  return signWebPassRequest(key, method, path, query, body, now, nonce)
 }
 
 /** The records this browser signs act for the member who let it in. */
@@ -237,7 +253,14 @@ function refused(res: Response, body: Record<string, unknown>): Error {
 }
 
 /** Register a fresh request with the box and make the QR for it. */
-export async function beginSignin(baseUrl: string, box: string, key: BrowserKey, label: string, fetchFn: typeof fetch = fetch): Promise<Started> {
+export async function beginSignin(
+  baseUrl: string,
+  box: string,
+  key: BrowserKey,
+  label: string,
+  fetchFn: typeof fetch = fetch,
+  scope: string = WEB_PASS_SCOPE,
+): Promise<Started> {
   const requestId = crypto.getRandomValues(new Uint8Array(16))
   const timestamp = Math.floor(Date.now() / 1000)
   const signature = await key.sign(webSigninDigest(key.publicKey, requestId, timestamp, label))
@@ -254,7 +277,7 @@ export async function beginSignin(baseUrl: string, box: string, key: BrowserKey,
   })
   const body = await json(res)
   if (!res.ok) throw refused(res, body)
-  return { requestId, qrText: signinQrText(box, requestId, key.publicKey, label), expiresAt: Number(body.expires_at) }
+  return { requestId, qrText: signinQrText(box, requestId, key.publicKey, label, scope), expiresAt: Number(body.expires_at) }
 }
 
 export type SigninStatus =
@@ -301,6 +324,8 @@ export async function webFetch(
 export interface Me {
   memberPubkey: string
   username: string
+  /** What the phone let this browser do (WEB_PASS_SCOPE or HOUSEHOLD_SCOPE). */
+  scope: string
   expiresAt: number
 }
 
@@ -308,7 +333,12 @@ export interface Me {
 export async function whoAmI(baseUrl: string, key: BrowserKey, fetchFn: typeof fetch = fetch): Promise<Me | null> {
   try {
     const { body } = await webFetch(baseUrl, key, 'GET', '/web/me', undefined, {}, fetchFn)
-    return { memberPubkey: String(body.member_pubkey), username: String(body.username), expiresAt: Number(body.expires_at) }
+    return {
+      memberPubkey: String(body.member_pubkey),
+      username: String(body.username),
+      scope: String(body.scope),
+      expiresAt: Number(body.expires_at),
+    }
   } catch (e) {
     if ((e as { status?: number }).status === 401) return null
     throw e

@@ -2,12 +2,7 @@ import sodium from 'libsodium-wrappers'
 // SHA-256 comes from @noble/hashes: the standard libsodium-wrappers build
 // does not export crypto_hash_sha256 (it exists only in the -sumo build).
 import { sha256 } from '@noble/hashes/sha2.js'
-import {
-  getDeviceStore,
-  getEnrollmentMeta,
-  getMemberStore,
-  initEnrollmentStores,
-} from './enrollment'
+import { currentSigner, signerReady } from './signer'
 import { computeEnvelopeDigest } from './envelope'
 import {
   CONTENT_CALENDAR_EVENT,
@@ -35,40 +30,9 @@ import {
  * per event id.
  */
 
-async function enrolledKeys(): Promise<{
-  memberPubkey: Uint8Array
-  devicePubkey: Uint8Array
-  deviceSecret: Uint8Array
-}> {
-  await initEnrollmentStores()
-  const meta = getEnrollmentMeta()
-  if (!meta) {
-    throw new Error(
-      'Events need the enrolled identity from the Enroll tab (member + device keys).',
-    )
-  }
-  const memberStore = getMemberStore()
-  const deviceStore = getDeviceStore()
-  if (!memberStore.isKeypairLoaded() || !deviceStore.isKeypairLoaded()) {
-    throw new Error(
-      'Enrollment keys are not loaded in this browser (storage was cleared?). Reset and re-enroll from the Enroll tab.',
-    )
-  }
-  return {
-    memberPubkey: memberStore.getPublicKey(),
-    devicePubkey: deviceStore.getPublicKey(),
-    deviceSecret: deviceStore._getPrivateKey(),
-  }
-}
-
 /** Whether the enrolled member + device keys are available. */
 export async function eventsIdentityReady(): Promise<boolean> {
-  try {
-    await enrolledKeys()
-    return true
-  } catch {
-    return false
-  }
+  return signerReady()
 }
 
 function u32le(v: number): Uint8Array {
@@ -157,7 +121,7 @@ export async function buildEventEnvelope(args: {
   deleted?: boolean
 }): Promise<Uint8Array> {
   await sodium.ready
-  const keys = await enrolledKeys()
+  const keys = await currentSigner()
   const now = Math.floor(Date.now() / 1000)
   const existing = args.existing
   const record: CalendarEventData = {
@@ -179,7 +143,7 @@ export async function buildEventEnvelope(args: {
     signature: new Uint8Array(0),
   }
   const digest = calendarEventDigest(record)
-  record.signature = sodium.crypto_sign_detached(digest, keys.deviceSecret)
+  record.signature = await keys.sign(digest)
   const payload = serializeCalendarEvent(record)
   const header = {
     version: 1,
@@ -191,7 +155,7 @@ export async function buildEventEnvelope(args: {
     groupId: null,
   }
   const envelopeDigest = computeEnvelopeDigest(header, payload)
-  const envelopeSignature = sodium.crypto_sign_detached(envelopeDigest, keys.deviceSecret)
+  const envelopeSignature = await keys.sign(envelopeDigest)
   return serializeRawEnvelope({
     header,
     payloadNonce: new Uint8Array(24),

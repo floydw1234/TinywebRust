@@ -2,6 +2,8 @@ import sodium from 'libsodium-wrappers'
 import { sha256 } from '@noble/hashes/sha2.js'
 import { toHex } from './hex'
 import keyStore from './keystore'
+import { getWebSession } from './webSession'
+import type { BrowserKey } from './webSignin'
 
 /**
  * Request authentication — ported from the C web-ui
@@ -75,11 +77,33 @@ export function computeRequestDigest(
   return sha256(combined)
 }
 
-export interface AuthHeaders {
-  'X-User-Pubkey': string
-  'X-Signature': string
-  'X-Timestamp': string
-  'X-Nonce': string
+/**
+ * Signed request headers: a member's (X-User-Pubkey) or, in a tab
+ * signed in with the member's phone, the browser's own (X-Web-Pass).
+ */
+export type AuthHeaders = Record<string, string>
+
+/**
+ * Headers for a request a browser signs with its own key under its web
+ * pass: the same digest a member signs, over the browser's key.
+ */
+export async function signWebPassRequest(
+  key: BrowserKey,
+  method: string,
+  uri: string,
+  query = '',
+  body: Uint8Array = new Uint8Array(0),
+  now: number = Math.floor(Date.now() / 1000),
+  nonce: Uint8Array = generateNonce(),
+): Promise<AuthHeaders> {
+  const timestamp = now.toString()
+  const digest = computeRequestDigest(method, uri, query, timestamp, key.publicKey, body, nonce)
+  return {
+    'X-Web-Pass': toHex(key.publicKey),
+    'X-Signature': toHex(await key.sign(digest)),
+    'X-Timestamp': timestamp,
+    'X-Nonce': toHex(nonce),
+  }
 }
 
 /**
@@ -94,6 +118,8 @@ export async function signRequest(
   query = '',
   body: Uint8Array = new Uint8Array(0),
 ): Promise<AuthHeaders> {
+  const session = getWebSession()
+  if (session) return signWebPassRequest(session.key, method, uri, query, body)
   await sodium.ready
   await keyStore.init()
   if (!keyStore.isKeypairLoaded()) {

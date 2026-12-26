@@ -1,11 +1,6 @@
 import sodium from 'libsodium-wrappers'
 import { sha256 } from '@noble/hashes/sha2.js'
-import {
-  getDeviceStore,
-  getEnrollmentMeta,
-  getMemberStore,
-  initEnrollmentStores,
-} from './enrollment'
+import { currentSigner, type RecordSigner } from './signer'
 import { computeEnvelopeDigest } from './envelope'
 import { fromHex, toHex } from './hex'
 import {
@@ -178,18 +173,15 @@ export function gameChatDigest(chat: GameChatData): Uint8Array {
 
 // ---- Envelope construction ----
 
-export interface GameKeys {
-  memberPubkey: Uint8Array
-  devicePubkey: Uint8Array
-  deviceSecret: Uint8Array
-}
+/** Who signs a game record: the enrolled device, or this tab's phone sign-in. */
+export type GameKeys = RecordSigner
 
-function buildEnvelope(
+async function buildEnvelope(
   payload: Uint8Array,
   contentType: number,
   createdAt: number,
   keys: GameKeys,
-): Uint8Array {
+): Promise<Uint8Array> {
   const header = {
     version: 1,
     contentType,
@@ -200,7 +192,7 @@ function buildEnvelope(
     groupId: null,
   }
   const envelopeDigest = computeEnvelopeDigest(header, payload)
-  const signature = sodium.crypto_sign_detached(envelopeDigest, keys.deviceSecret)
+  const signature = await keys.sign(envelopeDigest)
   return serializeRawEnvelope({
     header,
     payloadNonce: new Uint8Array(24),
@@ -258,7 +250,7 @@ export async function buildGameRecordEnvelopeWithKeys(
   } else if (record.seq === 0) {
     throw new Error('only the setout record has seq 0')
   }
-  record.signature = sodium.crypto_sign_detached(gameRecordDigest(record), keys.deviceSecret)
+  record.signature = await keys.sign(gameRecordDigest(record))
   const payload = serializeGameRecord(record)
   return buildEnvelope(payload, CONTENT_GAME_RECORD, record.createdAt, keys)
 }
@@ -290,32 +282,12 @@ export async function buildGameChatEnvelopeWithKeys(
     text: fields.text,
     signature: new Uint8Array(64),
   }
-  chat.signature = sodium.crypto_sign_detached(gameChatDigest(chat), keys.deviceSecret)
+  chat.signature = await keys.sign(gameChatDigest(chat))
   const payload = serializeGameChat(chat)
   return buildEnvelope(payload, CONTENT_GAME_CHAT, chat.createdAt, keys)
 }
 
 // ---- Enrolled-identity wrappers ----
-
-async function enrolledKeys(): Promise<GameKeys> {
-  await initEnrollmentStores()
-  const meta = getEnrollmentMeta()
-  if (!meta) {
-    throw new Error('Games need the enrolled identity from the Enroll tab (member + device keys).')
-  }
-  const memberStore = getMemberStore()
-  const deviceStore = getDeviceStore()
-  if (!memberStore.isKeypairLoaded() || !deviceStore.isKeypairLoaded()) {
-    throw new Error(
-      'Enrollment keys are not loaded in this browser (storage was cleared?). Reset and re-enroll from the Enroll tab.',
-    )
-  }
-  return {
-    memberPubkey: memberStore.getPublicKey(),
-    devicePubkey: deviceStore.getPublicKey(),
-    deviceSecret: deviceStore._getPrivateKey(),
-  }
-}
 
 function nowSeconds(): number {
   return Math.floor(Date.now() / 1000)
@@ -333,7 +305,7 @@ export interface GameRecordInput {
 
 /** Build a signed type-174 game-record envelope as the enrolled identity. */
 export async function buildGameRecordEnvelope(input: GameRecordInput): Promise<Uint8Array> {
-  const keys = await enrolledKeys()
+  const keys = await currentSigner()
   return buildGameRecordEnvelopeWithKeys(
     {
       gameId: hexBytes('game_id', input.gameIdHex, GAME_ID_SIZE),
@@ -356,7 +328,7 @@ export async function buildGameChatEnvelope(
   chatId: Uint8Array = sodium.randombytes_buf(CHAT_ID_SIZE),
 ): Promise<Uint8Array> {
   await sodium.ready
-  const keys = await enrolledKeys()
+  const keys = await currentSigner()
   return buildGameChatEnvelopeWithKeys(
     { gameId: hexBytes('game_id', gameIdHex, GAME_ID_SIZE), chatId, text, createdAt },
     keys,

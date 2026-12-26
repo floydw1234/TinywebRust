@@ -9,6 +9,7 @@ import {
   CONTENT_EVENT_RSVP,
   type RsvpKeys,
 } from './rsvp'
+import { secretSigner } from './signer'
 
 function seq(start: number, len = 32): Uint8Array {
   const b = new Uint8Array(len)
@@ -47,11 +48,7 @@ describe('event RSVP record (rust/src/rsvp.rs)', () => {
     await sodium.ready
     // Derive a real keypair so the signature verifies.
     const kp = sodium.crypto_sign_seed_keypair(seq(7, 32))
-    const keys: RsvpKeys = {
-      memberPubkey: seq(32),
-      devicePubkey: kp.publicKey,
-      deviceSecret: kp.privateKey,
-    }
+    const keys: RsvpKeys = secretSigner(seq(32), kp.publicKey, kp.privateKey)
     const eventId = seq(0, 16)
     const updatedAt = 1700000200
     const bytes = await buildEventRsvpEnvelopeWithKeys(eventId, 'yes', keys, updatedAt)

@@ -2,10 +2,14 @@ import { useCallback, useEffect, useRef, useState } from 'react'
 import QRCode from 'qrcode'
 import { getBaseUrl } from '../api'
 import { toHex } from '../utils/hex'
+import HouseApp from './HouseApp'
+import { setWebSession } from '../utils/webSession'
 import {
+  HOUSEHOLD_SCOPE,
   beginSignin,
   boxOrigin,
   browserLabel,
+  forgetBrowserKey,
   loadOrCreateBrowserKey,
   signinStatus,
   webFetch,
@@ -27,10 +31,12 @@ import {
 import { uploadInPieces, xhrPieceSender } from '../utils/pieceUpload'
 
 /**
- * Living Room uploads, signed in with your phone. Every visit asks the
- * box who this browser is; when the phone's pass has ended (or was never
- * given) the page shows a QR code for the phone to scan. Uploading is a
- * computer thing; reading messages is not here at all.
+ * The family's house on a computer, signed in with your phone. Every visit
+ * asks the box who this browser is; when the phone's pass has ended (or
+ * was never given) the page shows a QR code for the phone to scan, asking
+ * for the whole house (HouseApp). A computer the phone let in for Living
+ * Room uploads only, before there was more, keeps that until it signs in
+ * again. Reading messages is not here at all.
  */
 
 type Phase =
@@ -52,6 +58,20 @@ async function uploadBytes(base: string, key: BrowserKey, blobIdHex: string, byt
   await uploadInPieces(bytes, send, onProgress)
 }
 
+/**
+ * This tab acts as `me` from now on: with a household pass every page's
+ * request and record is signed with this browser's key; any other pass
+ * signs only what the upload form sends itself.
+ */
+function enter(me: Me, key: BrowserKey): Phase {
+  setWebSession(
+    me.scope === HOUSEHOLD_SCOPE
+      ? { key, memberPubkeyHex: me.memberPubkey, username: me.username, scope: me.scope, expiresAt: me.expiresAt }
+      : null,
+  )
+  return { kind: 'in', me, key }
+}
+
 export default function UploadPage() {
   const base = getBaseUrl()
   const [phase, setPhase] = useState<Phase>({ kind: 'loading' })
@@ -61,9 +81,17 @@ export default function UploadPage() {
   const startScan = useCallback(async () => {
     const key = keyRef.current
     if (!key) return
+    setWebSession(null)
     setScanError('')
     try {
-      const started = await beginSignin(base, boxOrigin(base, window.location.origin), key, browserLabel(navigator.userAgent))
+      const started = await beginSignin(
+        base,
+        boxOrigin(base, window.location.origin),
+        key,
+        browserLabel(navigator.userAgent),
+        fetch,
+        HOUSEHOLD_SCOPE,
+      )
       const qr = await QRCode.toDataURL(started.qrText, { width: 480, margin: 2 })
       setPhase({ kind: 'scan', qr, expiresAt: started.expiresAt })
       // Ask until the phone answers or the request runs out. A check that
@@ -75,7 +103,7 @@ export default function UploadPage() {
           setScanError('')
           if (status.status === 'approved') {
             const me = await whoAmI(base, key)
-            if (me) return setPhase({ kind: 'in', me, key })
+            if (me) return setPhase(enter(me, key))
           }
           if (status.status === 'gone') return void startScan()
         } catch (e) {
@@ -97,7 +125,7 @@ export default function UploadPage() {
         keyRef.current = key
         const me = await whoAmI(base, key)
         if (cancelled) return
-        if (me) setPhase({ kind: 'in', me, key })
+        if (me) setPhase(enter(me, key))
         else await startScan()
       } catch (e) {
         if (!cancelled) setPhase({ kind: 'cannot', message: (e as Error).message })
@@ -108,24 +136,42 @@ export default function UploadPage() {
     }
   }, [base, startScan])
 
+  // Signing out ends the pass and drops this browser's key: the box ties
+  // a key to the member who let it in, so the next person here starts
+  // with a new one.
   const signOut = async () => {
     const key = keyRef.current
     if (!key) return
+    setWebSession(null)
     try {
       await webFetch(base, key, 'POST', '/web/signout')
-    } finally {
-      await startScan()
+    } catch {
+      // ended already, or the box is unreachable: the key goes either way
     }
+    try {
+      await forgetBrowserKey()
+      keyRef.current = await loadOrCreateBrowserKey()
+      await startScan()
+    } catch (e) {
+      setPhase({ kind: 'cannot', message: (e as Error).message })
+    }
+  }
+
+  if (phase.kind === 'in' && phase.me.scope === HOUSEHOLD_SCOPE) {
+    return <HouseApp keyPair={phase.key} me={phase.me} onSignOut={() => void signOut()} onEnded={() => void startScan()} />
   }
 
   return (
     <main style={{ maxWidth: 640, margin: '40px auto', padding: '0 20px', fontFamily: 'system-ui, sans-serif' }}>
-      <h1>Living Room uploads</h1>
+      <h1>TinyWeb</h1>
       {phase.kind === 'loading' && <p>One moment…</p>}
       {phase.kind === 'cannot' && <p role="alert">{phase.message}</p>}
       {phase.kind === 'scan' && (
         <section>
-          <p>Open TinyWeb on your phone, tap Scan, and point it at this code. Your phone will ask you to confirm.</p>
+          <p>
+            Open TinyWeb on your phone, go to Settings, tap “Scan the computer's code”, and point it at this code. Your phone
+            will show what this computer can do and ask you to confirm.
+          </p>
           <img src={phase.qr} alt="Sign-in code for your phone" style={{ width: 320, height: 320, imageRendering: 'pixelated' }} />
           <p style={{ color: '#666' }}>This code works for five minutes, then a new one appears.</p>
           {scanError && <p role="alert">{scanError}</p>}
@@ -259,6 +305,10 @@ function SignedIn(props: { base: string; keyPair: BrowserKey; me: Me; onSignOut:
       <p>
         Signed in as <strong>{me.username || 'you'}</strong> until {untilText(me.expiresAt)}.{' '}
         <button onClick={onSignOut}>Sign out</button>
+      </p>
+      <p>
+        This computer was let in to add to the Living Room only. To use the Kitchen and the Game Room here too, sign out
+        and scan the new code with your phone.
       </p>
       <h2>Add a movie or show</h2>
       <div style={{ display: 'grid', gap: 8 }}>

@@ -26,6 +26,7 @@ import {
   CONTENT_GAME_RECORD,
   type GameRecordEntryLike,
 } from './games'
+import { secretSigner } from './signer'
 
 function seq(start: number, len = 32): Uint8Array {
   const b = new Uint8Array(len)
@@ -97,11 +98,7 @@ describe('game record/chat digests (rust/src/games.rs)', () => {
     await sodium.ready
     const deviceKp = sodium.crypto_sign_seed_keypair(seq(7))
     const memberKp = sodium.crypto_sign_seed_keypair(seq(77))
-    const keys = {
-      memberPubkey: memberKp.publicKey,
-      devicePubkey: deviceKp.publicKey,
-      deviceSecret: deviceKp.privateKey,
-    }
+    const keys = secretSigner(memberKp.publicKey, deviceKp.publicKey, deviceKp.privateKey)
     const gameId = seq(0, 16)
     const createdAt = 1_700_000_100
     const bytes = await buildGameRecordEnvelopeWithKeys(

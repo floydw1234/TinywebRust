@@ -1,11 +1,6 @@
 import sodium from 'libsodium-wrappers'
 import { sha256 } from '@noble/hashes/sha2.js'
-import {
-  getDeviceStore,
-  getEnrollmentMeta,
-  getMemberStore,
-  initEnrollmentStores,
-} from './enrollment'
+import { currentSigner, signerReady, type RecordSigner } from './signer'
 import { computeEnvelopeDigest } from './envelope'
 import {
   CONTENT_COUCH_CHAT,
@@ -37,45 +32,16 @@ import {
  * the caller has seen (noteStampSeen).
  */
 
-async function enrolledKeys(): Promise<{
-  memberPubkey: Uint8Array
-  devicePubkey: Uint8Array
-  deviceSecret: Uint8Array
-}> {
-  await initEnrollmentStores()
-  const meta = getEnrollmentMeta()
-  if (!meta) {
-    throw new Error('TV needs the enrolled identity from the Enroll tab (member + device keys).')
-  }
-  const memberStore = getMemberStore()
-  const deviceStore = getDeviceStore()
-  if (!memberStore.isKeypairLoaded() || !deviceStore.isKeypairLoaded()) {
-    throw new Error(
-      'Enrollment keys are not loaded in this browser (storage was cleared?). Reset and re-enroll from the Enroll tab.',
-    )
-  }
-  return {
-    memberPubkey: memberStore.getPublicKey(),
-    devicePubkey: deviceStore.getPublicKey(),
-    deviceSecret: deviceStore._getPrivateKey(),
-  }
-}
-
 export async function tvIdentityReady(): Promise<boolean> {
-  try {
-    await enrolledKeys()
-    return true
-  } catch {
-    return false
-  }
+  return signerReady()
 }
 
-/** This browser's enrolled member/device pubkeys. */
+/** This tab's member and signing key (its device, or its phone sign-in). */
 export async function ownTvIdentity(): Promise<{
   memberPubkey: Uint8Array
   devicePubkey: Uint8Array
 }> {
-  const keys = await enrolledKeys()
+  const keys = await currentSigner()
   return { memberPubkey: keys.memberPubkey, devicePubkey: keys.devicePubkey }
 }
 
@@ -199,13 +165,13 @@ export function couchChatDigest(c: CouchChatData): Uint8Array {
 
 // ---- Envelope builders ----
 
-function envelopeBytes(
+async function envelopeBytes(
   contentType: number,
   timestamp: number,
-  devicePubkey: Uint8Array,
-  deviceSecret: Uint8Array,
+  keys: RecordSigner,
   payload: Uint8Array,
-): Uint8Array {
+): Promise<Uint8Array> {
+  const devicePubkey = keys.devicePubkey
   const header = {
     version: 1,
     contentType,
@@ -216,7 +182,7 @@ function envelopeBytes(
     groupId: null,
   }
   const envelopeDigest = computeEnvelopeDigest(header, payload)
-  const envelopeSignature = sodium.crypto_sign_detached(envelopeDigest, deviceSecret)
+  const envelopeSignature = await keys.sign(envelopeDigest)
   return serializeRawEnvelope({
     header,
     payloadNonce: new Uint8Array(24),
@@ -246,7 +212,7 @@ export async function buildTvStateEnvelope(args: {
   playbackRate?: number
 }): Promise<Uint8Array> {
   await sodium.ready
-  const keys = await enrolledKeys()
+  const keys = await currentSigner()
   const updatedAt = stampOrNext(args.updatedAt)
   const playbackRate = tvPlaybackRateEffective(args.playbackRate)
   if (playbackRate < TV_PLAYBACK_RATE_MIN || playbackRate > TV_PLAYBACK_RATE_MAX) {
@@ -268,9 +234,9 @@ export async function buildTvStateEnvelope(args: {
     signature: new Uint8Array(0),
     playbackRate,
   }
-  record.signature = sodium.crypto_sign_detached(tvStateDigest(record), keys.deviceSecret)
+  record.signature = await keys.sign(tvStateDigest(record))
   const payload = serializeTvState(record)
-  return envelopeBytes(CONTENT_TV_STATE, record.updatedAt, keys.devicePubkey, keys.deviceSecret, payload)
+  return envelopeBytes(CONTENT_TV_STATE, record.updatedAt, keys, payload)
 }
 
 /** Signed CouchSeat envelope (seated=true sits / heartbeats, false leaves). */
@@ -280,7 +246,7 @@ export async function buildCouchSeatEnvelope(args: {
   updatedAt?: number
 }): Promise<Uint8Array> {
   await sodium.ready
-  const keys = await enrolledKeys()
+  const keys = await currentSigner()
   const record: CouchSeatData = {
     sessionId: args.sessionId,
     seated: args.seated,
@@ -289,9 +255,9 @@ export async function buildCouchSeatEnvelope(args: {
     actorDevicePubkey: keys.devicePubkey,
     signature: new Uint8Array(0),
   }
-  record.signature = sodium.crypto_sign_detached(couchSeatDigest(record), keys.deviceSecret)
+  record.signature = await keys.sign(couchSeatDigest(record))
   const payload = serializeCouchSeat(record)
-  return envelopeBytes(CONTENT_COUCH_SEAT, record.updatedAt, keys.devicePubkey, keys.deviceSecret, payload)
+  return envelopeBytes(CONTENT_COUCH_SEAT, record.updatedAt, keys, payload)
 }
 
 export type CouchChatKind = 'text' | 'remote_request'
@@ -304,7 +270,7 @@ export async function buildCouchChatEnvelope(args: {
   createdAt?: number
 }): Promise<Uint8Array> {
   await sodium.ready
-  const keys = await enrolledKeys()
+  const keys = await currentSigner()
   const record: CouchChatData = {
     sessionId: args.sessionId,
     messageId: sodium.randombytes_buf(16),
@@ -315,9 +281,9 @@ export async function buildCouchChatEnvelope(args: {
     actorDevicePubkey: keys.devicePubkey,
     signature: new Uint8Array(0),
   }
-  record.signature = sodium.crypto_sign_detached(couchChatDigest(record), keys.deviceSecret)
+  record.signature = await keys.sign(couchChatDigest(record))
   const payload = serializeCouchChat(record)
-  return envelopeBytes(CONTENT_COUCH_CHAT, record.createdAt, keys.devicePubkey, keys.deviceSecret, payload)
+  return envelopeBytes(CONTENT_COUCH_CHAT, record.createdAt, keys, payload)
 }
 
 /** Live position: position_seconds advanced by now-stamped_at while playing. */
