@@ -314,13 +314,7 @@ pub(crate) fn tell_neighbors(state: &ApiState) {
             let Some(own) = keep_own_box(state, &store, None)? else {
                 return Ok(None);
             };
-            let mut others = Vec::new();
-            for record in store.neighborhood_boxes_list()? {
-                if record.at.node_pubkey != node.0 && store.neighborhood_box_is_member(&record.at.node_pubkey)? {
-                    let pin = dial_pin(&store, &record.at)?;
-                    others.push((record.at, pin));
-                }
-            }
+            let others = other_member_boxes(&store, &node.0)?;
             let prefix = crate::sync::dataset_sync_prefix(&store, crate::STRUCTURAL_HOOD_DATASET)?;
             Ok(Some((own, others, prefix, store.own_box_note(TOLD)?)))
         })();
@@ -358,6 +352,19 @@ pub(crate) fn tell_neighbors(state: &ApiState) {
             eprintln!("neighborhood box: noting who was told: {e}");
         }
     }
+}
+
+/// The boxes of the other member families, each with the certificate to
+/// expect there.
+pub(crate) fn other_member_boxes(store: &Store, own: &[u8; PUBKEY_SIZE]) -> Result<Vec<(FamilyBox, Option<String>)>> {
+    let mut others = Vec::new();
+    for record in store.neighborhood_boxes_list()? {
+        if record.at.node_pubkey != *own && store.neighborhood_box_is_member(&record.at.node_pubkey)? {
+            let pin = dial_pin(store, &record.at)?;
+            others.push((record.at, pin));
+        }
+    }
+    Ok(others)
 }
 
 /// The certificate to expect at `at`: the one it signed for, else the one

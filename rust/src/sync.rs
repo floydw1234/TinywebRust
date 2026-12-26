@@ -2361,6 +2361,23 @@ pub fn run_dataset_sync_rounds_with_home_validator(
     path_prefix: &str,
     validator_enabled: bool,
 ) {
+    run_dataset_sync_rounds_from(store, hood_homes, pipeline, own_hostname, blob_dir, path_prefix, validator_enabled, None)
+}
+
+/// [`run_dataset_sync_rounds_with_home_validator`], pulling only from the
+/// boxes in `only` when given: the ones that just said they have something
+/// new ([`crate::neighborhood::news`]), so a box that is off holds up none.
+#[allow(clippy::too_many_arguments)]
+pub fn run_dataset_sync_rounds_from(
+    store: &std::sync::Arc<Mutex<Store>>,
+    hood_homes: crate::hood_homes::HoodHomeStores,
+    pipeline: &std::sync::Arc<crate::gossip::IngestPipeline>,
+    own_hostname: &str,
+    blob_dir: std::path::PathBuf,
+    path_prefix: &str,
+    validator_enabled: bool,
+    only: Option<&std::collections::BTreeSet<[u8; 32]>>,
+) {
     if !validator_enabled {
         eprintln!(
             "sync: dataset rounds skipped for {path_prefix} (validator opted out on this box)"
@@ -2386,6 +2403,9 @@ pub fn run_dataset_sync_rounds_with_home_validator(
             continue;
         }
         if peer.node_pubkey.iter().all(|b| *b == 0) {
+            continue;
+        }
+        if only.is_some_and(|only| !only.contains(&peer.node_pubkey)) {
             continue;
         }
         let trusted = {

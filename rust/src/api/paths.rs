@@ -235,6 +235,8 @@ pub enum Route {
     NeighborhoodFamily,
     /// `POST /neighborhood/box` — a member family's box says where it is now.
     NeighborhoodBox,
+    /// `POST /neighborhood/news` — another member box has something new.
+    NeighborhoodNews,
     /// `POST /neighborhood/notice` — another box says something happened for people of a family here (box-to-box).
     NeighborhoodNotice,
     /// `POST /neighborhood/visit/knock` — visitor knocks on a host family's home.
@@ -355,6 +357,7 @@ pub fn route(path: &str) -> Route {
         "/neighborhood/invite" => Route::NeighborhoodInvite,
         "/neighborhood/family" => Route::NeighborhoodFamily,
         "/neighborhood/box" => Route::NeighborhoodBox,
+        "/neighborhood/news" => Route::NeighborhoodNews,
         "/neighborhood/notice" => Route::NeighborhoodNotice,
         "/neighborhood/visit/knock" => Route::NeighborhoodVisitKnock,
         "/neighborhood/visit/admit" => Route::NeighborhoodVisitAdmit,
@@ -470,7 +473,7 @@ pub(crate) fn allowed_methods_for(path: &str) -> &'static str {
         "/neighborhood/admit" | "/neighborhood/accept" => "POST, OPTIONS",
         "/neighborhood/remove" | "/neighborhood/withdraw"
         | "/neighborhood/decline" | "/neighborhood/invite"
-        | "/neighborhood/box" | "/neighborhood/notice" => "POST, OPTIONS",
+        | "/neighborhood/box" | "/neighborhood/news" | "/neighborhood/notice" => "POST, OPTIONS",
         "/neighborhood/clan" => "GET, OPTIONS",
         "/neighborhood/visit/knock" | "/neighborhood/visit/admit" | "/neighborhood/visit/deny" => {
             "POST, OPTIONS"
@@ -544,6 +547,7 @@ pub(crate) fn asks_who_lives_here(r: &Route) -> bool {
             | Route::NodeInfo
             | Route::NeighborhoodFamily
             | Route::NeighborhoodBox
+            | Route::NeighborhoodNews
             | Route::NeighborhoodNotice
             | Route::NeighborhoodAccept
             | Route::SyncFingerprint

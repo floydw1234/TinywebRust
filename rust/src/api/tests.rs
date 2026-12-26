@@ -6920,6 +6920,56 @@ fn a_box_that_moves_tells_every_box_of_its_neighborhood() {
     assert_eq!(late.knows(&c).as_deref(), Some("127.0.0.23"));
 }
 
+/// Will, Dec 25: "build the system that updates immediately when something
+/// happens". A person's write on one box tells the other member boxes at once,
+/// and they pull from it; nobody else is listened to.
+#[test]
+fn news_of_a_write_reaches_every_other_member_box_at_once() {
+    let now = now_epoch();
+    let (a, b, c) = street("news", now);
+    let tell = |to: &StreetBox, key: &SigningKey| {
+        let body = json!({ "nonce": crate::neighborhood::boxes::fresh_nonce().unwrap() }).to_string().into_bytes();
+        to.router.handle(&prefixed(signed_node_request(key, "POST", "/neighborhood/news", body), "/d/hood")).status
+    };
+    // A stranger, even a paired one, is not listened to.
+    let stranger = SigningKey::from_bytes(&[0x98; 32]);
+    assert_eq!(tell(&b, &stranger), 401);
+    b.hood().store.lock().unwrap().node_trust_add(&stranger.verifying_key().to_bytes(), Some("x"), "pairing").unwrap();
+    assert_eq!(tell(&b, &stranger), 401);
+    assert!(b.hood().news.take_heard().is_empty());
+    // A member's box is, and only in the neighborhood.
+    assert_eq!(tell(&b, &a.key), 200);
+    assert_eq!(b.hood().news.take_heard().into_iter().collect::<Vec<_>>(), vec![a.node()]);
+    let at_home = signed_node_request(&a.key, "POST", "/neighborhood/news", b"{}".to_vec());
+    assert_eq!(b.router.handle(&at_home).status, 404, "a family's own dataset is no neighborhood");
+
+    // A person's write on A: B and C hear of it over the wire, without A
+    // waiting for them.
+    let person = signed_request_with_body(&a.founder.member, &a.founder.member_pk, "POST", "/events", "", now, b"{}");
+    let took = Response::json(202, "{}".to_string());
+    let started = std::time::Instant::now();
+    crate::neighborhood::news::after_request(&a.hood(), &person, &took);
+    assert!(started.elapsed() < std::time::Duration::from_millis(500), "the phone's request is not held up");
+    let heard = |at: &StreetBox| {
+        for _ in 0..100 {
+            let got = at.hood().news.take_heard();
+            if !got.is_empty() {
+                return got.into_iter().collect::<Vec<_>>();
+            }
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+        Vec::new()
+    };
+    assert_eq!(heard(&b), vec![a.node()]);
+    assert_eq!(heard(&c), vec![a.node()]);
+    // A refused write, or a box's own request, is no news.
+    crate::neighborhood::news::after_request(&a.hood(), &person, &Response::json_error(403, "no"));
+    let synced = signed_node_request(&b.key, "POST", "/sync/pull", b"{}".to_vec());
+    crate::neighborhood::news::after_request(&a.hood(), &synced, &took);
+    std::thread::sleep(std::time::Duration::from_millis(500));
+    assert!(b.hood().news.take_heard().is_empty() && c.hood().news.take_heard().is_empty());
+}
+
 /// The ways a box could claim what it was not given.
 #[test]
 fn a_box_is_believed_only_about_itself_and_only_while_proven() {

@@ -1238,7 +1238,9 @@ fn start_dataset_sync_loop(
             .and_then(|v| v.parse::<u64>().ok())
             .filter(|n| *n >= 5)
             .unwrap_or(300);
-        let mut waited = 0u64;
+        // A box that was off catches up as soon as it is back, not one
+        // interval later.
+        let mut waited = interval;
         while running.load(Ordering::SeqCst) && !state.is_retired() {
             std::thread::sleep(std::time::Duration::from_secs(1));
             // Retired while asleep: another loop may already have its place.
@@ -1246,19 +1248,22 @@ fn start_dataset_sync_loop(
                 break;
             }
             waited += 1;
-            if waited < interval && !state.take_due_sync() {
+            let mut full = waited >= interval || state.take_due_sync();
+            if !full {
                 // A neighborhood just joined comes with the founder's
                 // approval, which the other box cannot announce.
-                let expecting = waited % 30 == 0 && {
+                full = waited % 30 == 0 && {
                     let store = crate::store::lock_store(&state.store);
                     store.clan_config_get().is_none()
                         && store.neighborhood_join_get().is_ok_and(|joined| joined.is_some())
                 };
-                if !expecting {
-                    continue;
-                }
             }
-            waited = 0;
+            // Boxes that said they have something new: pulled from now. A
+            // full round pulls from them anyway.
+            let heard = state.news.take_heard();
+            if !full && heard.is_empty() {
+                continue;
+            }
             let prefix = {
                 let store = crate::store::lock_store(&state.store);
                 crate::sync::dataset_sync_prefix(&store, &name)
@@ -1270,6 +1275,20 @@ fn start_dataset_sync_loop(
                     continue;
                 }
             };
+            if !full {
+                crate::sync::run_dataset_sync_rounds_from(
+                    &state.store,
+                    state.hood_homes.clone(),
+                    &pipeline,
+                    &hostname,
+                    state.blob_dir.clone(),
+                    &prefix,
+                    true,
+                    Some(&heard),
+                );
+                continue;
+            }
+            waited = 0;
             crate::sync::run_dataset_sync_rounds_with_home_validator(
                 &state.store,
                 state.hood_homes.clone(),

@@ -256,6 +256,9 @@ pub struct ApiState {
     /// When this dataset should next sync ahead of its interval, in
     /// unix seconds; 0 when nothing asked for it.
     pub sync_due: Arc<AtomicU64>,
+    /// What this neighborhood dataset tells the other boxes and hears
+    /// from them ([`crate::neighborhood::news`]).
+    pub news: Arc<crate::neighborhood::news::News>,
 }
 
 impl ApiState {
@@ -288,6 +291,7 @@ impl ApiState {
             tls_cert_sha256: None,
             retired: Arc::new(AtomicBool::new(false)),
             sync_due: Arc::new(AtomicU64::new(0)),
+            news: Arc::new(crate::neighborhood::news::News::default()),
         }
     }
 
@@ -322,6 +326,7 @@ impl ApiState {
             tls_cert_sha256: None,
             retired: Arc::new(AtomicBool::new(false)),
             sync_due: Arc::new(AtomicU64::new(0)),
+            news: Arc::new(crate::neighborhood::news::News::default()),
         }
     }
 
@@ -1012,6 +1017,10 @@ fn handle_box_request(
         },
         Route::NeighborhoodBox => match request.method.as_str() {
             "POST" => crate::neighborhood::boxes::handle_neighborhood_box(state, request),
+            _ => Response::json_error(405, "Method Not Allowed"),
+        },
+        Route::NeighborhoodNews => match request.method.as_str() {
+            "POST" => crate::neighborhood::news::handle_neighborhood_news(state, request),
             _ => Response::json_error(405, "Method Not Allowed"),
         },
         Route::NeighborhoodNotice => match request.method.as_str() {

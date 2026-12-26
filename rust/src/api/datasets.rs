@@ -1027,6 +1027,7 @@ impl DatasetRouter {
                     let mut routed = request.clone();
                     routed.path = remainder;
                     let response = handle_box_request(&state, &routed, Some(self));
+                    crate::neighborhood::news::after_request(&state, &routed, &response);
                     if state.is_neighborhood
                         && response.status == 200
                         && is_remove_withdraw

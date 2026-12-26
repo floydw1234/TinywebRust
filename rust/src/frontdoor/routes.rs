@@ -160,11 +160,23 @@ pub(crate) fn founding_post_signed(
     pin: Option<&str>,
     node: &([u8; 32], ed25519_dalek::SigningKey),
 ) -> std::result::Result<(u16, serde_json::Value), String> {
+    box_post_signed(url, path, body, pin, node, std::time::Duration::from_secs(10))
+}
+
+/// [`founding_post_signed`] that gives up after `timeout`.
+pub(crate) fn box_post_signed(
+    url: &str,
+    path: &str,
+    body: &serde_json::Value,
+    pin: Option<&str>,
+    node: &([u8; 32], ed25519_dalek::SigningKey),
+    timeout: std::time::Duration,
+) -> std::result::Result<(u16, serde_json::Value), String> {
     let bytes = body.to_string().into_bytes();
     let now = now_epoch();
     let signature = crate::sync::node_auth_sign(&node.1, "POST", path, "", now, &bytes);
     founding_reply(
-        founding_agent(url, pin)?
+        crate::tls_ureq::agent_for_address(url, pin, timeout)?
             .post(url)
             .set("Content-Type", "application/json")
             .set("X-Node-Pubkey", &hex_encode(&node.0))
