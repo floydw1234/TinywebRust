@@ -10414,6 +10414,44 @@ fn family_bulletin_membership_cannot_be_written_by_phones() {
 }
 
 #[test]
+fn a_neighborhood_board_made_as_bulletin_board_becomes_the_group_chat() {
+    // Will, Dec 26: the room is the Bulletin Board, the chat in it the
+    // Group Chat. A box that made it under the old name renames it in
+    // place: same id (messages are kept by it), same members.
+    let mut ks = MemberKeystore::new();
+    ks.generate_member_key().unwrap();
+    let device_pk = ks.add_device_key("phone").unwrap();
+    let member_pk = ks.member_public_key().unwrap();
+    let signing = SigningKey::from_keypair_bytes(&ks.member_keystore().get_private_key().unwrap()).unwrap();
+    let fa = GroupTestMember { ks, member_pk, device_pk, signing };
+    let hood = empty_state().with_neighborhood(true);
+    let now = now_epoch();
+    let board_id = bulletin_group_id(&fa.member_pk);
+    {
+        let store = hood.store.lock().unwrap();
+        store
+            .clan_config_set(&crate::neighborhood::tables::ClanConfig {
+                neighborhood_name: "Maple".to_string(),
+                neighborhood_founder_pubkey: fa.member_pk,
+                neighborhood_id: nid("Maple Clan"),
+                founded_at: now,
+                signature: vec![7u8; 64],
+            })
+            .unwrap();
+        store.seed_active_member(&fa.member_pk, &fa.member_pk, now);
+        let cert = crate::identity::issue_device_certificate(&fa.ks, "phone", now, 0).unwrap();
+        store.family_says(&fa.member_pk, &[], &[&cert]);
+        store.group_create_bulletin(&board_id, "Bulletin Board", &fa.member_pk, now).unwrap();
+    }
+    let board = bulletin_of(&hood, &fa).expect("the board is listed");
+    assert_eq!(board["name"], "Group Chat");
+    assert_eq!(NEIGHBORHOOD_BULLETIN_NAME, "Group Chat");
+    assert_eq!(board["group_id"], hex_encode(&board_id));
+    assert!(member_set(&board).contains(&hex_encode(&fa.member_pk)));
+    assert_eq!(hood.store.lock().unwrap().group_bulletin_get().unwrap().unwrap().name, "Group Chat");
+}
+
+#[test]
 fn no_bulletin_before_the_family_has_a_founder() {
     let state = empty_state();
     let store = state.store.lock().unwrap();

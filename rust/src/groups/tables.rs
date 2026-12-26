@@ -153,6 +153,14 @@ impl Store {
         Ok(())
     }
 
+    /// Give the dataset's bulletin the name the box now uses for
+    /// it. Only the name changes: the group id, its members and its
+    /// messages stay as they are.
+    pub fn group_bulletin_rename(&self, name: &str) -> Result<()> {
+        self.conn.execute("UPDATE groups SET name = ? WHERE is_bulletin = 1", params![name])?;
+        Ok(())
+    }
+
     /// All groups a member belongs to, oldest first.
     pub fn groups_for_member(
         &self,

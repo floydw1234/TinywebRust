@@ -83,10 +83,20 @@ pub(crate) fn trigger_group_rotation(store: &Store, group_id: &[u8], now: u64) -
 
 /// Display names the box gives the dataset bulletin. Phones
 /// title the screen themselves (Living Room / Bulletin Board);
-/// the name is what a plain group list shows.
+/// the name is what a plain group list shows. In a neighborhood
+/// the Bulletin Board is the room and this is the chat in it, so
+/// it is the Group Chat (William, Dec 26); boxes that named it
+/// "Bulletin Board" before rename it in place.
 pub(crate) const FAMILY_BULLETIN_NAME: &str = "Living Room";
 
-pub(crate) const NEIGHBORHOOD_BULLETIN_NAME: &str = "Bulletin Board";
+pub(crate) const NEIGHBORHOOD_BULLETIN_NAME: &str = "Group Chat";
+
+fn bulletin_name(kind: DatasetKind) -> &'static str {
+    match kind {
+        DatasetKind::Home => FAMILY_BULLETIN_NAME,
+        DatasetKind::Neighborhood => NEIGHBORHOOD_BULLETIN_NAME,
+    }
+}
 
 /// The bulletin's conversation id, derived from the dataset's
 /// founder so every box holding the dataset names the same
@@ -121,14 +131,20 @@ pub(crate) fn reconcile_dataset_bulletin(
     store: &Store,
     now: u64,
 ) -> crate::store::Result<Option<crate::groups::tables::GroupRecord>> {
+    let name = bulletin_name(store.dataset_kind());
     let record = match store.group_bulletin_get()? {
-        Some(r) => r,
+        Some(r) if r.name == name => r,
+        Some(r) => {
+            store.group_bulletin_rename(name)?;
+            eprintln!(
+                "api groups: renamed dataset bulletin {} from {:?} to {name:?}",
+                hex_encode(&r.group_id),
+                r.name
+            );
+            crate::groups::tables::GroupRecord { name: name.to_string(), ..r }
+        }
         None => {
             let Some(founder) = store.membership().founder()? else { return Ok(None) };
-            let name = match store.dataset_kind() {
-                DatasetKind::Home => FAMILY_BULLETIN_NAME,
-                DatasetKind::Neighborhood => NEIGHBORHOOD_BULLETIN_NAME,
-            };
             store.group_create_bulletin(&bulletin_group_id(&founder), name, &founder, now)?;
             eprintln!(
                 "api groups: created dataset bulletin {} ({name})",
