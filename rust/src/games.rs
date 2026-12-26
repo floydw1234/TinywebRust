@@ -367,10 +367,13 @@ fn check_actor_enrolled(
     store: &Store,
     member: &[u8; PUBKEY_SIZE],
     device: &[u8; PUBKEY_SIZE],
+    content_type: u32,
+    signed_at: u64,
     now: u64,
 ) -> Result<()> {
     store
-        .check_actor(member, device, now)
+        .check_actor_for(member, device, content_type, signed_at, now)
+        .map(|_| ())
         .map_err(|e| Error::ActorNotEnrolled(crate::store::actor_gate_message(e)))
 }
 
@@ -451,7 +454,7 @@ fn verify_game_record_envelope_inner(
     check_header(envelope, CONTENT_GAME_RECORD, &record.actor_device_pubkey, record.created_at, "game record")?;
     let digest = game_record_digest(&record);
     verify_digest_signature(actor_device, &digest, &record.signature)?;
-    check_actor_enrolled(store, actor_member, actor_device, now)?;
+    check_actor_enrolled(store, actor_member, actor_device, CONTENT_GAME_RECORD, crate::webpass::signed_at(envelope), now)?;
     if record.kind == "setout" {
         if !record.players.iter().any(|p| p == &record.actor_member_pubkey) {
             return Err(malformed("the member setting out a game must be one of its players"));
@@ -518,7 +521,7 @@ fn verify_game_chat_envelope_inner(
     check_header(envelope, CONTENT_GAME_CHAT, &chat.actor_device_pubkey, chat.created_at, "game chat")?;
     let digest = game_chat_digest(&chat);
     verify_digest_signature(actor_device, &digest, &chat.signature)?;
-    check_actor_enrolled(store, actor_member, actor_device, now)?;
+    check_actor_enrolled(store, actor_member, actor_device, CONTENT_GAME_CHAT, crate::webpass::signed_at(envelope), now)?;
     Ok(chat)
 }
 

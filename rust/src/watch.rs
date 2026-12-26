@@ -255,7 +255,7 @@ fn verify_item_inner(store: &Store, envelope: &Envelope, now: u64) -> Result<Wat
     verify_digest_signature(actor_device, &digest, &item.signature)?;
     // A browser the member let in from their phone may add to the library.
     store
-        .check_actor_for(actor_member, actor_device, CONTENT_WATCH_LIBRARY_ITEM, now)
+        .check_actor_for(actor_member, actor_device, CONTENT_WATCH_LIBRARY_ITEM, crate::webpass::signed_at(envelope), now)
         .map_err(|e| Error::ActorNotEnrolled(crate::store::actor_gate_message(e)))?;
     // Only the adder may issue versions of their item.
     crate::policy::family::edit_watch_item(actor_member, added_by)
@@ -299,7 +299,7 @@ fn verify_progress_inner(store: &Store, envelope: &Envelope, now: u64) -> Result
     let digest = watch_progress_digest(&p);
     verify_digest_signature(actor_device, &digest, &p.signature)?;
     store
-        .check_actor(actor_member, actor_device, now)
+        .check_actor_for(actor_member, actor_device, CONTENT_WATCH_PROGRESS, crate::webpass::signed_at(envelope), now)
         .map_err(|e| Error::ActorNotEnrolled(crate::store::actor_gate_message(e)))?;
     store.watch_progress_project_pending()?;
     if let Some(current) = store.watch_progress_get(&p.actor_member_pubkey, &p.item_id)? {

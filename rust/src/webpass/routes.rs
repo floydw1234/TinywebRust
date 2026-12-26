@@ -119,6 +119,15 @@ pub(crate) fn handle_signin_status(state: &ApiState, request: &Request) -> Respo
     Response::json(200, answer.to_string())
 }
 
+/// Whether `member` may hold a pass for `browser`: no other member's
+/// pass ever named that key, and it is no one's device or member key.
+fn browser_key_is_free_for(store: &crate::store::Store, browser: &[u8; 32], member: &[u8; 32]) -> crate::store::Result<bool> {
+    if store.member_for_device_pubkey(browser)?.is_some() || store.membership().is_member(browser)? {
+        return Ok(false);
+    }
+    Ok(store.web_pass_get(browser)?.is_none_or(|held| held.member_pubkey == *member))
+}
+
 /// `POST /web/signin/approve` — the member's phone, having shown the
 /// person what is asking, answers a waiting request with a pass it signed
 /// with the member key: for exactly the key and label the browser
@@ -187,6 +196,20 @@ pub(crate) fn handle_signin_approve(state: &ApiState, request: &Request) -> Resp
         Ok(SigninState::Approved { .. }) | Ok(SigninState::Gone) => {
             reject("approve", "request is not waiting");
             return Response::json_error(404, "This sign-in has expired or was already used. Start again on the computer.");
+        }
+        Err(e) => {
+            reject("approve", &format!("store error: {e}"));
+            return Response::json_error(500, "Store error");
+        }
+    }
+    // A browser key is one member's for good, and never anyone's
+    // device or member key: a record it signed must always name the
+    // member who let it in.
+    match browser_key_is_free_for(&store, &browser, &member) {
+        Ok(true) => {}
+        Ok(false) => {
+            reject("approve", "browser key is already someone else's, or a device or member key");
+            return Response::json_error(409, "This computer was signed in by someone else. Start again on the computer.");
         }
         Err(e) => {
             reject("approve", &format!("store error: {e}"));

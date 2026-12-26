@@ -286,11 +286,11 @@ fn verify_event_rsvp_envelope_inner(
     let actor_member = match bound_member {
         Some(member) => {
             store
-                .check_actor(&member, &actor_device, now)
+                .check_actor_for(&member, &actor_device, CONTENT_EVENT_RSVP, header.timestamp, now)
                 .map_err(|e| Error::ActorNotEnrolled(crate::store::actor_gate_message(e)))?;
             member
         }
-        None => match store.actor_member_for_device(&actor_device, now) {
+        None => match store.actor_member_for_signer(&actor_device, CONTENT_EVENT_RSVP, header.timestamp, now) {
             Ok(Some(member)) => member,
             Ok(None) => {
                 return Err(Error::ActorNotEnrolled(format!(

@@ -383,7 +383,7 @@ fn verify_event_envelope_inner(
         .check_actor_member(created_by)
         .map_err(|e| Error::ActorNotEnrolled(crate::store::actor_gate_message(e)))?;
     store
-        .check_actor(actor_member, actor_device, now)
+        .check_actor_for(actor_member, actor_device, CONTENT_CALENDAR_EVENT, crate::webpass::signed_at(envelope), now)
         .map_err(|e| Error::ActorNotEnrolled(crate::store::actor_gate_message(e)))?;
 
     // Authorization + version rule, against the projection of

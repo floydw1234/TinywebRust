@@ -59,14 +59,14 @@ fn content_project_or_fail(
 pub(crate) fn handle_content_submit(state: &ApiState, request: &Request) -> Response {
     // A browser let in from a phone submits only what its pass covers;
     // the record's own actor gate holds it to the same scope.
-    let (requester, web_scope) = if crate::api::auth::has_web_pass_header(request) {
+    let (requester, web_pass) = if crate::api::auth::has_web_pass_header(request) {
         match crate::api::auth::authenticate_web_pass(
             state,
             request,
             crate::webpass::Scope::LivingRoomUploads,
             "content submit",
         ) {
-            Ok(pass) => (pass.member_pubkey, Some(pass.scope)),
+            Ok(pass) => (pass.member_pubkey, Some(pass)),
             Err(r) => return r,
         }
     } else {
@@ -90,8 +90,16 @@ pub(crate) fn handle_content_submit(state: &ApiState, request: &Request) -> Resp
             return Response::json_error(400, "Invalid protobuf");
         }
     };
-    if let Some(scope) = web_scope {
-        let content_type = envelope.header.as_ref().map(|h| h.content_type).unwrap_or_default();
+    if let Some(pass) = &web_pass {
+        let scope = pass.scope;
+        let header = envelope.header.as_ref();
+        // A browser hands in only what it signed itself, so a record
+        // always rides on a pass in force when it reaches the box.
+        if header.is_none_or(|h| h.sender_pubkey != pass.browser_pubkey) {
+            content_reject("submit", "a browser submitted a record it did not sign");
+            return Response::json_error(403, "This browser may only send what it signed");
+        }
+        let content_type = header.map(|h| h.content_type).unwrap_or_default();
         if !scope.allows_content_type(content_type) {
             content_reject(
                 "submit",

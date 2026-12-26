@@ -92,11 +92,12 @@ impl Store {
                 }
             };
             // Same actor resolution as the ingest gate (owned by
-            // the store): only a held device binding names the
-            // member. No binding held: the envelope is skipped, as
-            // before — no actor is invented for it.
+            // the store): a held device binding, or the pass of the
+            // browser that signed it, names the member. Neither held:
+            // the envelope is skipped — no actor is invented for it.
             let now = crate::store::now_epoch();
-            let actor_member = match self.actor_member_for_device(&actor_device, now) {
+            let signed_at = crate::webpass::signed_at(&envelope);
+            let actor_member = match self.actor_member_for_signer(&actor_device, crate::rsvp::CONTENT_EVENT_RSVP, signed_at, now) {
                 Ok(Some(member)) => member,
                 Ok(None) => {
                     eprintln!("rsvp: projection skipped envelope {id}: unknown device");

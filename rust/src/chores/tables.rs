@@ -303,7 +303,7 @@ impl Store {
         let actor_device = <[u8; PUBKEY_SIZE]>::try_from(sender.as_slice())
             .map_err(|_| invalid("stored chore definition sender is not 32 bytes"))?;
         let creator_member = self
-            .member_for_device_pubkey(&actor_device)?
+            .member_for_signer(&actor_device)?
             .unwrap_or(actor_device);
         let digest = location_store_compute_digest_envelope(&envelope);
         Ok(Some(ChoreDefinitionRow {

@@ -1064,9 +1064,11 @@ fn bench_twrequest_header_pass() {
         &[("x-user-pubkey", "aa"), ("x-signature", "bb")],
     );
     assert_eq!(router.handle(&req).status, 401);
-    // A browser signing with its web pass key passes the gate the same way.
+    // A browser signing with its web pass key passes the bench gate the same
+    // way; the box then refuses it, because no browser route covers /health
+    // (403 from the box, not the gate's 401).
     let req = req_with("GET", "/api/health", "", &[("x-web-pass", "aa"), ("x-signature", "bb"), ("x-timestamp", "1")]);
-    assert_eq!(router.handle(&req).status, 200);
+    assert_eq!(router.handle(&req).status, 403);
     let req = req_with("GET", "/api/health", "", &[("x-web-pass", "aa"), ("x-signature", "bb")]);
     assert_eq!(router.handle(&req).status, 401);
 }
@@ -18987,7 +18989,11 @@ fn web_status(state: &ApiState, browser: &TestBrowser) -> serde_json::Value {
 
 /// What the member's phone sends: a pass it signed with the member key.
 fn web_pass_body(member: &GroupTestMember, browser: &TestBrowser, issued_at: u64, expires_at: u64) -> serde_json::Value {
-    let scope = crate::webpass::Scope::LivingRoomUploads.as_str();
+    web_pass_body_for(crate::webpass::Scope::LivingRoomUploads, member, browser, issued_at, expires_at)
+}
+
+fn web_pass_body_for(scope: crate::webpass::Scope, member: &GroupTestMember, browser: &TestBrowser, issued_at: u64, expires_at: u64) -> serde_json::Value {
+    let scope = scope.as_str();
     let digest = crate::identity::web_pass_digest(&member.member_pk, &browser.pk, scope, &browser.label, issued_at, expires_at);
     serde_json::json!({
         "request_id": hex_encode(&browser.request_id),
@@ -19015,6 +19021,16 @@ fn web_signed(browser: &TestBrowser, method: &str, path: &str, query: &str, body
     headers.insert("x-signature".to_string(), hex_encode(&browser.key.sign(&digest).to_bytes()));
     headers.insert("x-timestamp".to_string(), ts.to_string());
     Request { method: method.to_string(), path: path.to_string(), query: query.to_string(), headers, body: body.to_vec() }
+}
+
+fn household_browser(state: &ApiState, member: &GroupTestMember, seed: u8) -> TestBrowser {
+    let browser = test_browser(seed);
+    assert_eq!(web_begin(state, &browser).status, 200);
+    let now = now_epoch();
+    let body = web_pass_body_for(crate::webpass::Scope::Household, member, &browser, now, now + 3600);
+    let resp = handle_request(state, &signed_json(member, "POST", "/web/signin/approve", body));
+    assert_eq!(resp.status, 200, "approve: {}", String::from_utf8_lossy(&resp.body));
+    browser
 }
 
 fn signed_in_browser(state: &ApiState, member: &GroupTestMember, seed: u8) -> TestBrowser {
@@ -19089,9 +19105,10 @@ fn a_browser_pass_reaches_only_living_room_uploads() {
     let (state, parent, child) = blob_state("web-signin-scope");
     let browser = signed_in_browser(&state, &parent, 0x43);
     let now = now_epoch();
-    // Routes that do not take a pass find no signer.
-    for (method, path) in [("GET", "/users"), ("GET", "/messages/recent"), ("GET", "/household/devices"), ("GET", "/watch/progress"), ("GET", "/web/passes")] {
-        assert_eq!(handle_request(&state, &web_signed(&browser, method, path, "", b"")).status, 401, "{method} {path}");
+    // Routes an uploads pass does not cover, whether or not a household
+    // pass would.
+    for (method, path) in [("GET", "/users"), ("GET", "/messages/recent"), ("GET", "/household/devices"), ("GET", "/watch/progress"), ("GET", "/web/passes"), ("GET", "/events"), ("GET", "/chores")] {
+        assert_eq!(handle_request(&state, &web_signed(&browser, method, path, "", b"")).status, 403, "{method} {path}");
     }
     // A record outside the scope, even one the browser signed itself.
     let progress = crate::watch::build_watch_progress_envelope_with_keys(
@@ -19213,6 +19230,227 @@ fn a_pass_lapses_on_its_date_and_never_lasts_past_thirty_days() {
     assert!(!edited.in_force(t), "a pass with a changed date no longer verifies");
 }
 
+/// Every route that lets a person, a device or a browser in, or hands
+/// out keys or a backup, or reads what is encrypted: no browser reaches
+/// any of them, whatever pass it holds.
+const NO_BROWSER_ROUTES: &[(&str, &str)] = &[
+    ("POST", "/enroll/begin"),
+    ("POST", "/enroll/approve"),
+    ("GET", "/enroll/pending"),
+    ("POST", "/enroll/presence-challenge"),
+    ("POST", "/enroll/backup-approve"),
+    ("GET", "/enroll/remote-invite"),
+    ("POST", "/enroll/remote-invite"),
+    ("POST", "/enroll/remote-invite/cancel"),
+    ("POST", "/enroll/remote-redeem"),
+    ("GET", "/family/remote-add"),
+    ("PUT", "/family/remote-add"),
+    ("GET", "/members/backup-key"),
+    ("POST", "/members/backup-key"),
+    ("DELETE", "/members/backup-key"),
+    ("POST", "/setup/founder"),
+    ("POST", "/web/signin/approve"),
+    ("GET", "/web/passes"),
+    ("POST", "/web/passes/revoke"),
+    ("GET", "/devices"),
+    ("POST", "/devices/revoke"),
+    ("POST", "/household/config"),
+    ("POST", "/family/roles"),
+    ("PUT", "/family/visibility"),
+    ("PUT", "/family/monitoring"),
+    ("POST", "/family/remove"),
+    ("POST", "/family/id"),
+    ("POST", "/groups"),
+    ("POST", "/neighborhood/invite"),
+    ("POST", "/neighborhood/admit"),
+    ("POST", "/neighborhood/accept"),
+    ("POST", "/neighborhood/remove"),
+    ("POST", "/neighborhood/withdraw"),
+    ("GET", "/messages/recent"),
+    ("POST", "/messages/submit"),
+    ("GET", "/messages/conversations"),
+    ("GET", "/photo-posts"),
+    ("GET", "/locations"),
+    ("GET", "/calls/signals"),
+    ("GET", "/monitoring/conversations"),
+    ("GET", "/sync/status"),
+    ("POST", "/push/register"),
+];
+
+#[test]
+fn no_pass_covers_letting_anyone_in() {
+    use crate::webpass::Scope;
+    for scope in [Scope::LivingRoomUploads, Scope::Household] {
+        for (method, path) in NO_BROWSER_ROUTES {
+            assert!(!scope.covers_route(&route(path), method), "{} covers {method} {path}", scope.as_str());
+        }
+    }
+    assert!(Scope::Household.includes(Scope::LivingRoomUploads));
+    assert!(!Scope::LivingRoomUploads.includes(Scope::Household));
+    assert_eq!(Scope::parse("household"), Some(Scope::Household));
+    // Nothing encrypted is a record a pass signs.
+    for ct in [
+        crate::sessions::CONTENT_GROUP_KEY_SHARE,
+        crate::sessions::CONTENT_CONVERSATION_METADATA,
+        crate::reactions::CONTENT_MESSAGE_REACTION,
+        crate::locations::CONTENT_MEMBER_LOCATION,
+        crate::calls::CONTENT_CALL_SIGNAL,
+        crate::photoposts::CONTENT_PHOTO_POST,
+        crate::photocomments::CONTENT_PHOTO_COMMENT,
+        crate::lobby::CONTENT_LOBBY_SIGNAL,
+        crate::scanner::CONTENT_MONITORING_FLAG,
+    ] {
+        assert!(!Scope::Household.allows_content_type(ct), "{ct}");
+    }
+}
+
+#[test]
+fn a_household_browser_lets_no_one_in() {
+    let (state, parent, _child) = blob_state("web-household-closed");
+    let browser = household_browser(&state, &parent, 0x51);
+    for (method, path) in NO_BROWSER_ROUTES {
+        let resp = handle_request(&state, &web_signed(&browser, method, path, "", b"{}"));
+        assert_eq!(resp.status, 403, "{method} {path}: {}", String::from_utf8_lossy(&resp.body));
+    }
+    // A record outside the house, signed by the browser itself.
+    let now = now_epoch();
+    let mut photo = library_announcement(&parent, b"a family photo", now);
+    photo.library = false;
+    photo.sender_device_pubkey = browser.pk.to_vec();
+    let env = crate::blobs::build_blob_envelope_with_keys(&parent.member_pk, &browser.key, &photo).unwrap();
+    assert_ne!(handle_request(&state, &web_signed(&browser, "POST", "/content/submit", "", &env.encode_to_vec())).status, 202);
+    let _ = std::fs::remove_dir_all(&state.blob_dir);
+}
+
+#[test]
+fn a_household_browser_does_the_house_as_its_member() {
+    let (state, parent, child) = blob_state("web-household-open");
+    let browser = household_browser(&state, &parent, 0x52);
+    let me = handle_request(&state, &web_signed(&browser, "GET", "/web/me", "", b""));
+    let me: serde_json::Value = serde_json::from_slice(&me.body).unwrap();
+    assert_eq!(me["scope"], "household");
+    for path in ["/users", "/events", "/chores", "/games", "/announcements", "/watch/items", "/watch/progress", "/watch/tv", "/household/config", "/household/devices", "/family/roles"] {
+        let resp = handle_request(&state, &web_signed(&browser, "GET", path, "", b""));
+        assert_eq!(resp.status, 200, "GET {path}: {}", String::from_utf8_lossy(&resp.body));
+    }
+    let submit = |env: Envelope| handle_request(&state, &web_signed(&browser, "POST", "/content/submit", "", &env.encode_to_vec()));
+    let now = now_epoch();
+
+    // Kitchen: a chore for the child, shown as the parent's.
+    let chore = crate::chores::build_chore_definition_envelope_with_keys("Feed the cat", &child.member_pk, crate::chores::ChoreRepeat::Daily, now, &browser.key).unwrap();
+    let resp = submit(chore);
+    assert_eq!(resp.status, 202, "chore: {}", String::from_utf8_lossy(&resp.body));
+    let chores = handle_request(&state, &signed_get(&parent, "/chores", ""));
+    let chores: serde_json::Value = serde_json::from_slice(&chores.body).unwrap();
+    let listed = chores.to_string();
+    assert!(listed.contains("Feed the cat"), "{listed}");
+    assert!(listed.contains(&hex_encode(&parent.member_pk)), "the chore is the parent's: {listed}");
+    assert!(!listed.contains(&format!("\"creator_pubkey\":\"{}\"", hex_encode(&browser.pk))), "{listed}");
+
+    // A house announcement, and watching: the member's own records.
+    let resp = submit(crate::intercom::build_house_announcement_envelope_with_keys(&parent.member_pk, &browser.key, "Dinner at six", now).unwrap());
+    assert_eq!(resp.status, 202, "announcement: {}", String::from_utf8_lossy(&resp.body));
+    let progress = crate::watch::build_watch_progress_envelope_with_keys(
+        &parent.member_pk,
+        &browser.key,
+        &crate::proto::WatchProgress { item_id: vec![7u8; 16], position_seconds: 10, watched: false, updated_at: now, ..Default::default() },
+    )
+    .unwrap();
+    let resp = submit(progress);
+    assert_eq!(resp.status, 202, "progress: {}", String::from_utf8_lossy(&resp.body));
+
+    // An event from the browser, and the browser's answer to it, both
+    // listed as the parent's.
+    let event = crate::proto::CalendarEvent {
+        event_id: vec![0xE7; 16],
+        title: "Web hike".to_string(), notes: String::new(), location: String::new(),
+        start_unix: now as i64 + 86_400, end_unix: now as i64 + 90_000, timezone: "UTC".to_string(), all_day: false, rrule: String::new(),
+        created_by: Vec::new(), actor_member_pubkey: Vec::new(), actor_device_pubkey: Vec::new(),
+        created_at: now, updated_at: now, deleted: false, signature: Vec::new(),
+    };
+    let env = crate::events::build_event_envelope_with_keys(&parent.member_pk, &browser.key, &event).unwrap();
+    let resp = handle_request(&state, &web_signed(&browser, "POST", "/events", "", &env.encode_to_vec()));
+    assert!(resp.status == 200 || resp.status == 201 || resp.status == 202, "event: {} {}", resp.status, String::from_utf8_lossy(&resp.body));
+    let rsvp = crate::rsvp::build_event_rsvp_envelope_with_keys(&parent.member_pk, &browser.key, [0xE7; 16], "yes", now).unwrap();
+    let resp = submit(rsvp);
+    assert_eq!(resp.status, 202, "rsvp: {}", String::from_utf8_lossy(&resp.body));
+    let events = handle_request(&state, &signed_get(&child, "/events", ""));
+    let events: serde_json::Value = serde_json::from_slice(&events.body).unwrap();
+    assert_eq!(events["events"][0]["created_by"], hex_encode(&parent.member_pk), "{events}");
+    let rsvps = handle_request(&state, &signed_get(&child, "/events/rsvps", &format!("event={}", hex_encode(&[0xE7u8; 16]))));
+    let rsvps: serde_json::Value = serde_json::from_slice(&rsvps.body).unwrap();
+    assert_eq!(rsvps["rsvps"][0]["member_pubkey"], hex_encode(&parent.member_pk), "{rsvps}");
+    assert_eq!(rsvps["rsvps"][0]["status"], "yes", "{rsvps}");
+
+    // Game Room: the browser sets out a game for the parent and child.
+    let setout = crate::proto::GameRecord {
+        game_id: vec![9u8; 16], seq: 0, kind: "setout".into(), game_kind: "chess".into(),
+        players: vec![parent.member_pk.to_vec(), child.member_pk.to_vec()], payload: Vec::new(), created_at: now,
+        ..Default::default()
+    };
+    let resp = submit(crate::games::build_game_record_envelope_with_keys(&parent.member_pk, &browser.key, &setout).unwrap());
+    assert_eq!(resp.status, 202, "game: {}", String::from_utf8_lossy(&resp.body));
+
+    // It may not act for anyone else in the house.
+    let as_child = crate::games::build_game_record_envelope_with_keys(&child.member_pk, &browser.key, &crate::proto::GameRecord { game_id: vec![8u8; 16], ..setout.clone() }).unwrap();
+    assert_ne!(submit(as_child).status, 202);
+    let _ = std::fs::remove_dir_all(&state.blob_dir);
+}
+
+#[test]
+fn a_browser_key_stays_with_the_member_who_let_it_in() {
+    let (state, parent, child) = blob_state("web-household-owner");
+    let browser = household_browser(&state, &parent, 0x53);
+    assert_eq!(handle_request(&state, &web_signed(&browser, "POST", "/web/signout", "", b"")).status, 200);
+    // The same browser key, offered to another member: refused, so the
+    // parent's records it signed can never become the child's.
+    let again = TestBrowser { request_id: [0x77; 16], ..test_browser(0x53) };
+    assert_eq!(web_begin(&state, &again).status, 200);
+    let now = now_epoch();
+    let body = web_pass_body_for(crate::webpass::Scope::Household, &child, &again, now, now + 3600);
+    assert_eq!(handle_request(&state, &signed_json(&child, "POST", "/web/signin/approve", body)).status, 409);
+    // The parent may let it in again.
+    let body = web_pass_body_for(crate::webpass::Scope::Household, &parent, &again, now, now + 3600);
+    assert_eq!(handle_request(&state, &signed_json(&parent, "POST", "/web/signin/approve", body)).status, 200);
+    // A member key is never a browser key.
+    let member_key = TestBrowser { key: child.signing.clone(), pk: child.member_pk, request_id: [0x78; 16], label: "x".into() };
+    assert_eq!(web_begin(&state, &member_key).status, 200);
+    let body = web_pass_body_for(crate::webpass::Scope::Household, &child, &member_key, now, now + 3600);
+    assert_eq!(handle_request(&state, &signed_json(&child, "POST", "/web/signin/approve", body)).status, 409);
+    let _ = std::fs::remove_dir_all(&state.blob_dir);
+}
+
+#[test]
+fn a_browser_record_is_judged_by_when_it_was_signed() {
+    let (state, parent, child) = blob_state("web-household-time");
+    let browser = household_browser(&state, &parent, 0x54);
+    let chore = crate::chores::CONTENT_CHORE_DEFINITION;
+    let now = now_epoch();
+    let gate = |signed_at: u64, at: u64| {
+        let store = state.store.lock().unwrap();
+        store.check_actor_for(&parent.member_pk, &browser.pk, chore, signed_at, at).ok()
+    };
+    // Rebuilding the lists looks from far ahead; a record signed while
+    // the pass was in force still counts.
+    let far = u64::MAX / 2;
+    assert_eq!(gate(now, far), Some(crate::webpass::tables::Actor::WebPass(crate::webpass::Scope::Household)));
+    // Not before the pass, not after it ends, never ahead of now.
+    assert_eq!(gate(now - 10, far), None);
+    assert_eq!(gate(now + 3600, far), None);
+    assert_eq!(gate(now + 60, now), None);
+    // Not for a record outside the house, nor as someone else.
+    assert!(state.store.lock().unwrap().check_actor_for(&parent.member_pk, &browser.pk, crate::photoposts::CONTENT_PHOTO_POST, now, far).is_err());
+    assert!(state.store.lock().unwrap().check_actor_for(&child.member_pk, &browser.pk, chore, now, far).is_err());
+    // Signing out stops new records, and keeps the ones made before.
+    std::thread::sleep(std::time::Duration::from_millis(1100));
+    assert_eq!(handle_request(&state, &web_signed(&browser, "POST", "/web/signout", "", b"")).status, 200);
+    let after = now_epoch();
+    assert!(gate(now, far).is_some(), "made before signing out");
+    assert_eq!(gate(after, far), None, "made after signing out");
+    assert_eq!(state.store.lock().unwrap().member_for_signer(&browser.pk).unwrap(), Some(parent.member_pk));
+    let _ = std::fs::remove_dir_all(&state.blob_dir);
+}
+
 #[test]
 fn web_sign_in_routes_are_the_familys_alone() {
     for path in ["/web/signin/begin", "/web/signin/status", "/web/signin/approve", "/web/passes", "/web/passes/revoke", "/web/me", "/web/signout"] {
@@ -19235,5 +19473,9 @@ fn web_sign_in_digests_match_the_pages() {
     assert_eq!(
         hex_encode(&crate::identity::web_pass_digest(&member, &browser, "living-room-uploads", "Firefox on Linux", 1_800_000_000, 1_802_592_000)),
         "68ff548c0681cb8d2194c90d120bf47a849abd21a87a8c8193a8cc2f57716d7d"
+    );
+    assert_eq!(
+        hex_encode(&crate::identity::web_pass_digest(&member, &browser, "household", "Firefox on Linux", 1_800_000_000, 1_802_592_000)),
+        "8680ad89f89ffa16f8f5c96997f2268575551847c27e6cb686f15e85a265ca31"
     );
 }

@@ -4,10 +4,7 @@ use serde_json::json;
 
 use crate::api::{ApiState, json_body, json_hex_32, query_pubkey};
 use crate::api::http::{Request, Response};
-use crate::api::auth::{
-    authenticate, load_person, REQUEST_FUTURE_SKEW, REQUEST_TIMESTAMP_WINDOW, RequestAuthResult,
-    validate_request_auth_at,
-};
+use crate::api::auth::{authenticate, load_person, REQUEST_FUTURE_SKEW, REQUEST_TIMESTAMP_WINDOW};
 use crate::{hex_encode, validation};
 use crate::store::now_epoch;
 use crate::sync::hex_decode;
@@ -96,26 +93,16 @@ pub(crate) fn handle_list_devices(state: &ApiState, request: &Request) -> Respon
 /// guessing. Unauthenticated and not-enrolled requesters are
 /// refused and logged.
 pub(crate) fn handle_household_devices(state: &ApiState, request: &Request) -> Response {
-    let now = now_epoch();
-    let store = crate::store::lock_store(&state.store);
-    let requester = match validate_request_auth_at(
-        request,
-        &store,
-        &state.request_replay_cache,
-        now,
-    ) {
+    // The one auth every member route shares: a member's phone, or a
+    // browser whose household pass covers this read.
+    let requester = match authenticate(state, request) {
         Ok(k) => k,
-        Err(e) => {
-            devices_reject(
-                "household",
-                &format!("unauthenticated overview request: {}", e.error_string()),
-            );
-            if matches!(e, RequestAuthResult::Error) {
-                return Response::json_error(500, "Store error");
-            }
-            return Response::json_error(401, e.error_string());
+        Err(r) => {
+            devices_reject("household", &format!("unauthenticated overview request: {}", String::from_utf8_lossy(&r.body)));
+            return r;
         }
     };
+    let store = crate::store::lock_store(&state.store);
     match store.membership().is_enrolled(&requester, now_epoch()) {
         Ok(true) => {}
         Ok(false) => {

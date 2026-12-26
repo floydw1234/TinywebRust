@@ -582,6 +582,20 @@ fn handle_box_request(
         return Response::json_error(403, "relay serves encrypted traffic only");
     }
 
+    // A browser let in from a phone reaches only the routes a pass can
+    // cover; every other route (letting people or devices in, keys,
+    // backup, approving browsers, messages) is refused here, before
+    // any handler, whatever pass it holds.
+    if crate::api::auth::has_web_pass_header(request)
+        && !crate::webpass::Scope::Household.covers_route(&route(&request.path), &request.method)
+    {
+        eprintln!(
+            "api web pass: refused {} {} (no browser reaches this route)",
+            request.method, request.path
+        );
+        return Response::json_error(403, "This browser's sign-in does not cover that");
+    }
+
     if state.is_neighborhood && asks_who_lives_here(&route(&request.path)) {
         state.ask_families();
     }

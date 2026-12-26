@@ -396,10 +396,16 @@ pub fn validate_request_auth_at(
 
 /// Run request auth against the shared store; on failure the
 /// 401 response the C handlers send (`{"error":"<reason>"}`).
+///
+/// A browser holding a web pass is the member who let it in, on the
+/// routes its pass covers and no others.
 pub(crate) fn authenticate(
     state: &ApiState,
     request: &Request,
 ) -> Result<[u8; PUBKEY_SIZE], Response> {
+    if has_web_pass_header(request) {
+        return web_pass_for_request(state, request, None, "request").map(|pass| pass.member_pubkey);
+    }
     let store = crate::mutex_hold::lock_store_site(&state.store, crate::mutex_hold::SITE_AUTH);
     validate_request_auth_at(
         request,
@@ -458,13 +464,26 @@ pub(crate) fn has_web_pass_header(request: &Request) -> bool {
 }
 
 /// Authenticate a browser holding a web pass for `scope`: signed headers
-/// as for a member, a pass in force for that key, the scope it was
-/// signed for, a member still enrolled, and the replay slot. Returns
-/// the pass, whose member is who the browser acts for.
+/// as for a member, a pass in force for that key that covers `scope`
+/// and this route, a member still enrolled, and the replay slot.
+/// Returns the pass, whose member is who the browser acts for.
 pub(crate) fn authenticate_web_pass(
     state: &ApiState,
     request: &Request,
     scope: crate::webpass::Scope,
+    context: &str,
+) -> Result<crate::webpass::WebPass, Response> {
+    web_pass_for_request(state, request, Some(scope), context)
+}
+
+/// The pass a browser's signed request carries, refused unless it is in
+/// force, covers `needed` (when a route names a scope) and covers this
+/// route and method ([`crate::webpass::Scope::covers_route`]), and its
+/// member is still enrolled.
+fn web_pass_for_request(
+    state: &ApiState,
+    request: &Request,
+    needed: Option<crate::webpass::Scope>,
     context: &str,
 ) -> Result<crate::webpass::WebPass, Response> {
     let refuse = |status: u16, reason: &str, message: &str| {
@@ -491,8 +510,15 @@ pub(crate) fn authenticate_web_pass(
         }
         Err(e) => return refuse(500, &format!("store error reading pass: {e}"), "Store error"),
     };
-    if pass.scope != scope {
-        return refuse(403, &format!("pass is for {}, route needs {}", pass.scope.as_str(), scope.as_str()), "This browser's sign-in does not cover that");
+    let route = crate::api::paths::route(&request.path);
+    let covered = needed.is_none_or(|scope| pass.scope.includes(scope))
+        && pass.scope.covers_route(&route, &request.method);
+    if !covered {
+        return refuse(
+            403,
+            &format!("{} pass does not cover {} {}", pass.scope.as_str(), request.method, request.path),
+            "This browser's sign-in does not cover that",
+        );
     }
     match store.membership().is_enrolled(&pass.member_pubkey, now) {
         Ok(true) => {}

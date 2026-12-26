@@ -512,7 +512,7 @@ fn verify_blob_envelope_inner(
     // library files (Living Room uploads); everything else needs one of
     // the member's devices.
     let actor = store
-        .check_actor_for(actor_member, actor_device, CONTENT_BLOB_ANNOUNCEMENT, now)
+        .check_actor_for(actor_member, actor_device, CONTENT_BLOB_ANNOUNCEMENT, crate::webpass::signed_at(envelope), now)
         .map_err(|e| Error::ActorNotEnrolled(crate::store::actor_gate_message(e)))?;
     if matches!(actor, crate::webpass::tables::Actor::WebPass(_)) && !record.library {
         return Err(Error::NotAuthorized(

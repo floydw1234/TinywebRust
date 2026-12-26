@@ -187,6 +187,43 @@ impl Store {
     }
 }
 
+impl Store {
+    /// Whose key `signer` is, for a record kept here: the member a
+    /// device belongs to, or the member a browser was let in by. A
+    /// browser key belongs to one member for good (a pass for it from
+    /// anyone else is refused), so a record it signed stays theirs
+    /// after the pass ends. None for a key nobody here names.
+    pub fn member_for_signer(&self, signer: &[u8; 32]) -> Result<Option<[u8; 32]>> {
+        if let Some(member) = self.member_for_device_pubkey(signer)? {
+            return Ok(Some(member));
+        }
+        Ok(self.web_pass_get(signer)?.map(|pass| pass.member_pubkey))
+    }
+
+    /// The member acting through `signer` on a record of
+    /// `content_type`, when nothing else names them: a trusted device's
+    /// member ([`Store::actor_member_for_device`]), or the member whose
+    /// pass in force for this browser covers that record. `Ok(None)`
+    /// when this box names the key for no one; `Err` when it names it
+    /// but refuses it, never a fallback.
+    pub fn actor_member_for_signer(
+        &self,
+        signer: &[u8; 32],
+        content_type: u32,
+        signed_at: u64,
+        now: u64,
+    ) -> Result<Option<[u8; 32]>> {
+        if let Some(member) = self.actor_member_for_device(signer, now)? {
+            return Ok(Some(member));
+        }
+        let Some(pass) = self.web_pass_get(signer)? else {
+            return Ok(None);
+        };
+        self.check_actor_for(&pass.member_pubkey, signer, content_type, signed_at, now)?;
+        Ok(Some(pass.member_pubkey))
+    }
+}
+
 /// Who signed a record, as the actor gate found them.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Actor {
@@ -198,15 +235,23 @@ pub enum Actor {
 }
 
 impl Store {
-    /// The actor gate for a record of `content_type`: a trusted device
-    /// of the member ([`Store::check_actor`]), or else a browser holding
-    /// a pass in force from that member, still enrolled, whose scope
-    /// covers this type. Anything else is the device gate's refusal.
+    /// The actor gate for a record of `content_type` signed at
+    /// `signed_at` (its envelope's time, [`crate::webpass::signed_at`]):
+    /// a trusted device of the member ([`Store::check_actor`] at `now`),
+    /// or else a browser whose pass from that member covers this type
+    /// and covered that moment ([`WebPass::covered_at`]), the member
+    /// still enrolled. A record is never signed after `now`. Anything
+    /// else is the device gate's refusal.
+    ///
+    /// A live request is held to a pass in force on its own: the
+    /// browser's request is refused unless its pass is in force now,
+    /// and a browser submits only records it signed itself.
     pub fn check_actor_for(
         &self,
         member_pubkey: &[u8; 32],
         device_pubkey: &[u8; 32],
         content_type: u32,
+        signed_at: u64,
         now: u64,
     ) -> Result<Actor> {
         let refusal = match self.check_actor(member_pubkey, device_pubkey, now) {
@@ -214,9 +259,11 @@ impl Store {
             Err(e @ crate::store::Error::InvalidArgument(_)) => e,
             Err(e) => return Err(e),
         };
-        if let Some(pass) = self.web_pass_in_force(device_pubkey, now)? {
+        if let Some(pass) = self.web_pass_get(device_pubkey)? {
             if pass.member_pubkey == *member_pubkey
                 && pass.scope.allows_content_type(content_type)
+                && signed_at <= now
+                && pass.covered_at(signed_at)
                 && self.membership().is_enrolled(member_pubkey, now)?
             {
                 return Ok(Actor::WebPass(pass.scope));

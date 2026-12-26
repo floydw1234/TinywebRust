@@ -332,7 +332,7 @@ fn verify_tv_state_inner(store: &Store, envelope: &Envelope, now: u64) -> Result
     let digest = tv_state_digest(&state);
     verify_digest_signature(actor_device, &digest, &state.signature)?;
     store
-        .check_actor(actor_member, actor_device, now)
+        .check_actor_for(actor_member, actor_device, CONTENT_TV_STATE, crate::webpass::signed_at(envelope), now)
         .map_err(|e| Error::ActorNotEnrolled(crate::store::actor_gate_message(e)))?;
 
     // Version rule + control authority, against the held
@@ -370,7 +370,7 @@ fn verify_tv_state_inner(store: &Store, envelope: &Envelope, now: u64) -> Result
     // actual device).
     if state.status != "off" {
         store
-            .check_actor(remote_member, remote_device, now)
+            .check_actor_for(remote_member, remote_device, CONTENT_TV_STATE, crate::webpass::signed_at(envelope), now)
             .map_err(|e| Error::NotAuthorized(crate::store::actor_gate_message(e)))?;
     }
     Ok(state)
@@ -437,7 +437,7 @@ fn verify_couch_seat_inner(store: &Store, envelope: &Envelope, now: u64) -> Resu
     let digest = couch_seat_digest(&seat);
     verify_digest_signature(actor_device, &digest, &seat.signature)?;
     store
-        .check_actor(actor_member, actor_device, now)
+        .check_actor_for(actor_member, actor_device, CONTENT_COUCH_SEAT, crate::webpass::signed_at(envelope), now)
         .map_err(|e| Error::ActorNotEnrolled(crate::store::actor_gate_message(e)))?;
     store.couch_seats_project_pending()?;
     if let Some(current) = store.couch_seat_get(&seat.actor_member_pubkey, &seat.session_id)? {
@@ -471,7 +471,7 @@ fn verify_couch_chat_inner(store: &Store, envelope: &Envelope, now: u64) -> Resu
     let digest = couch_chat_digest(&chat);
     verify_digest_signature(actor_device, &digest, &chat.signature)?;
     store
-        .check_actor(actor_member, actor_device, now)
+        .check_actor_for(actor_member, actor_device, CONTENT_COUCH_CHAT, crate::webpass::signed_at(envelope), now)
         .map_err(|e| Error::ActorNotEnrolled(crate::store::actor_gate_message(e)))?;
     Ok(chat)
 }

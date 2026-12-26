@@ -405,15 +405,18 @@ fn actor_from_envelope(
 ) -> Result<([u8; PUBKEY_SIZE], [u8; PUBKEY_SIZE])> {
     let actor_device = <[u8; PUBKEY_SIZE]>::try_from(header.sender_pubkey.as_slice())
         .map_err(|_| malformed("header sender is not 32 bytes"))?;
-    let Some(actor_member) = store.member_for_device_pubkey(&actor_device)? else {
-        return Err(Error::ActorNotEnrolled(format!(
-            "device={} is not enrolled",
-            hex(&actor_device)
-        )));
+    // A trusted device's member, or the member who let in the browser
+    // that signed it, for this kind of record.
+    let actor_member = match store.actor_member_for_signer(&actor_device, header.content_type, header.timestamp, now) {
+        Ok(Some(member)) => member,
+        Ok(None) => {
+            return Err(Error::ActorNotEnrolled(format!(
+                "device={} is not enrolled",
+                hex(&actor_device)
+            )))
+        }
+        Err(e) => return Err(Error::ActorNotEnrolled(crate::store::actor_gate_message(e))),
     };
-    store
-        .check_actor(&actor_member, &actor_device, now)
-        .map_err(|e| Error::ActorNotEnrolled(crate::store::actor_gate_message(e)))?;
     Ok((actor_member, actor_device))
 }
 
