@@ -869,7 +869,8 @@ fn bench_dir_fixture() -> std::path::PathBuf {
     ));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(dir.join("assets")).unwrap();
-    std::fs::write(dir.join("index.html"), b"<html>bench</html>").unwrap();
+    std::fs::write(dir.join("index.html"), b"<html>home</html>").unwrap();
+    std::fs::write(dir.join("dev.html"), b"<html>bench</html>").unwrap();
     std::fs::write(dir.join("assets/app-a1b2c3d4.js"), b"console.log(1)").unwrap();
     std::fs::write(dir.join("style.css"), b"body{}").unwrap();
     std::fs::write(dir.join(".secret"), b"nope").unwrap();
@@ -922,8 +923,9 @@ fn bench_strip_api_prefix_table() {
 #[test]
 fn bench_gate_matrix() {
     let (router, _dir) = bench_router(Some("test-dev-key"));
-    // No key: static and unsigned /api both 401 with Vite wording.
-    let resp = router.handle(&bare_request("GET", "/"));
+    // No key: the developer page and unsigned /api both 401 with Vite
+    // wording (the home page is the family's web app, open to all).
+    let resp = router.handle(&bare_request("GET", "/dev.html"));
     assert_eq!(resp.status, 401);
     assert_eq!(
         String::from_utf8_lossy(&resp.body),
@@ -931,21 +933,21 @@ fn bench_gate_matrix() {
     );
     assert_eq!(router.handle(&bare_request("GET", "/api/health")).status, 401);
     // Wrong key everywhere: 401, no cookie set.
-    let resp = router.handle(&req_with("GET", "/", "key=wrong", &[]));
+    let resp = router.handle(&req_with("GET", "/dev.html", "key=wrong", &[]));
     assert_eq!(resp.status, 401);
     assert!(resp.extra_headers.iter().all(|(k, _)| k != "Set-Cookie"));
     assert_eq!(
-        router.handle(&req_with("GET", "/", "", &[("x-api-key", "wrong")])).status,
+        router.handle(&req_with("GET", "/dev.html", "", &[("x-api-key", "wrong")])).status,
         401
     );
     assert_eq!(
         router
-            .handle(&req_with("GET", "/", "", &[("cookie", "tw_dev_key=wrong")]))
+            .handle(&req_with("GET", "/dev.html", "", &[("cookie", "tw_dev_key=wrong")]))
             .status,
         401
     );
-    // Header and cookie each pass; static index served no-cache.
-    let resp = router.handle(&req_with("GET", "/", "", &[("x-api-key", "test-dev-key")]));
+    // Header and cookie each pass; the developer page served no-cache.
+    let resp = router.handle(&req_with("GET", "/dev.html", "", &[("x-api-key", "test-dev-key")]));
     assert_eq!(resp.status, 200);
     assert_eq!(resp.body, b"<html>bench</html>");
     assert!(resp
@@ -954,17 +956,20 @@ fn bench_gate_matrix() {
         .any(|(k, v)| k == "Cache-Control" && v == "no-cache"));
     let resp = router.handle(&req_with(
         "GET",
-        "/",
+        "/dev.html",
         "",
         &[("cookie", "other=1; tw_dev_key=test-dev-key")],
     ));
     assert_eq!(resp.status, 200);
-    // Bootstrap: correct key -> 302 + exact cookie attributes.
-    let resp = router.handle(&req_with("GET", "/", "key=test-dev-key", &[]));
-    assert_eq!(resp.status, 302);
-    assert!(resp.extra_headers.iter().any(|(k, v)| k == "Location" && v == "/"));
-    assert!(resp.extra_headers.iter().any(|(k, v)| k == "Set-Cookie"
-        && v == "tw_dev_key=test-dev-key; Path=/; HttpOnly; Secure; SameSite=Lax"));
+    // Bootstrap: correct key at / (old bookmarks) or /dev.html -> 302 to
+    // the developer page + exact cookie attributes.
+    for path in ["/", "/dev.html"] {
+        let resp = router.handle(&req_with("GET", path, "key=test-dev-key", &[]));
+        assert_eq!(resp.status, 302, "{path}");
+        assert!(resp.extra_headers.iter().any(|(k, v)| k == "Location" && v == "/dev.html"), "{path}");
+        assert!(resp.extra_headers.iter().any(|(k, v)| k == "Set-Cookie"
+            && v == "tw_dev_key=test-dev-key; Path=/; HttpOnly; Secure; SameSite=Lax"));
+    }
     // Root node traffic is not gated.
     assert_eq!(router.handle(&bare_request("GET", "/health")).status, 200);
     // OPTIONS preflight is answered before the gate.
@@ -995,27 +1000,35 @@ fn bench_gate_matrix() {
     );
 }
 
-/// Will, Dec 25: open the Living Room upload page without the dev key; only
-/// that page, the other dev pages stay locked.
+/// Will, Dec 25: the family's web app is the home page (index.html), open
+/// without the dev key; only it and its files; the developer pages stay
+/// locked. Its first address, upload.html, leads home.
 #[test]
-fn the_upload_page_opens_without_the_dev_key_and_nothing_else_does() {
+fn the_home_page_opens_without_the_dev_key_and_nothing_else_does() {
     for key in [Some("test-dev-key"), None] {
         let (router, dir) = bench_router(key);
-        std::fs::write(dir.join("upload.html"), br#"<script type="module" src="/assets/upload-x1.js"></script><link rel="modulepreload" href="/assets/shared-y2.js"><link rel="stylesheet" href="/assets/shared-z3.css"><a href="https://elsewhere/assets/x.js">"#).unwrap();
-        for (name, body) in [("upload-x1.js", "u"), ("shared-y2.js", "s"), ("shared-z3.css", "c"), ("other-q9.js", "o")] {
+        std::fs::write(dir.join("index.html"), br#"<script type="module" src="/assets/main-x1.js"></script><link rel="modulepreload" href="/assets/shared-y2.js"><link rel="stylesheet" href="/assets/shared-z3.css"><a href="https://elsewhere/assets/x.js">"#).unwrap();
+        for (name, body) in [("main-x1.js", "u"), ("shared-y2.js", "s"), ("shared-z3.css", "c"), ("dev-q9.js", "o")] {
             std::fs::write(dir.join("assets").join(name), body).unwrap();
         }
         let status = |method: &str, path: &str| router.handle(&bare_request(method, path)).status;
-        assert_eq!(status("GET", "/upload.html"), 200, "{key:?}");
-        assert_eq!(router.handle(&bare_request("GET", "/upload.html")).body.starts_with(b"<script"), true);
-        for file in ["/assets/upload-x1.js", "/assets/shared-y2.js", "/assets/shared-z3.css"] {
+        for page in ["/", "/index.html"] {
+            assert_eq!(status("GET", page), 200, "{page} {key:?}");
+            assert!(router.handle(&bare_request("GET", page)).body.starts_with(b"<script"), "{page}");
+        }
+        for file in ["/assets/main-x1.js", "/assets/shared-y2.js", "/assets/shared-z3.css"] {
             assert_eq!(status("GET", file), 200, "{file}");
         }
-        // Everything else stays behind the key.
-        for path in ["/", "/index.html", "/assets/app-a1b2c3d4.js", "/assets/other-q9.js", "/style.css"] {
+        // The old address leads home, key or no key.
+        let old = router.handle(&bare_request("GET", "/upload.html"));
+        assert_eq!(old.status, 302);
+        assert!(old.extra_headers.iter().any(|(k, v)| k == "Location" && v == "/"));
+        // Everything else stays behind the key: the developer page, its
+        // files, its client routes, any other file.
+        for path in ["/dev.html", "/assets/app-a1b2c3d4.js", "/assets/dev-q9.js", "/style.css", "/setup", "/some/spa/route"] {
             assert_eq!(status("GET", path), 401, "{path}");
         }
-        assert_ne!(status("POST", "/upload.html"), 200, "only reading it");
+        assert_ne!(status("POST", "/index.html"), 200, "only reading it");
         // The two unsigned sign-in steps pass the gate (the box answers them
         // itself); no other unsigned API call does.
         assert_ne!(status("POST", "/api/web/signin/begin"), 401);
@@ -1029,14 +1042,17 @@ fn the_upload_page_opens_without_the_dev_key_and_nothing_else_does() {
 #[test]
 fn bench_gate_fail_closed_without_key() {
     let (router, _dir) = bench_router(None);
-    assert_eq!(router.handle(&bare_request("GET", "/")).status, 401);
+    assert_eq!(router.handle(&bare_request("GET", "/dev.html")).status, 401);
     assert_eq!(router.handle(&bare_request("GET", "/api/health")).status, 401);
     assert_eq!(
         router
-            .handle(&req_with("GET", "/", "key=anything", &[]))
+            .handle(&req_with("GET", "/dev.html", "key=anything", &[]))
             .status,
         401
     );
+    // With no key set, /?key= is just the home page, never the developer one.
+    let resp = router.handle(&req_with("GET", "/", "key=anything", &[]));
+    assert_eq!((resp.status, resp.body.as_slice()), (200, &b"<html>home</html>"[..]));
     // Root traffic still works fail-closed.
     assert_eq!(router.handle(&bare_request("GET", "/health")).status, 200);
 }
@@ -1087,7 +1103,7 @@ fn bench_static_serving_and_guards() {
     );
     assert!(resp.extra_headers.iter().any(|(k, v)| k == "Cache-Control"
         && v == "public, max-age=31536000, immutable"));
-    // SPA fallback serves index.html.
+    // Client-route fallback serves the developer page (behind the key).
     let resp = router.handle(&req_with("GET", "/some/spa/route", "", &auth));
     assert_eq!(resp.status, 200);
     assert_eq!(resp.body, b"<html>bench</html>");

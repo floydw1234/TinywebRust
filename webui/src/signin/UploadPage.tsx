@@ -306,10 +306,15 @@ function SignedIn(props: { base: string; keyPair: BrowserKey; me: Me; onSignOut:
         Signed in as <strong>{me.username || 'you'}</strong> until {untilText(me.expiresAt)}.{' '}
         <button onClick={onSignOut}>Sign out</button>
       </p>
-      <p>
-        This computer was let in to add to the Living Room only. To use the Kitchen and the Game Room here too, sign out
-        and scan the new code with your phone.
-      </p>
+      <div role="note" style={{ border: '2px solid #c58b00', background: '#fff6dd', borderRadius: 8, padding: '12px 16px', margin: '16px 0' }}>
+        <strong>This computer can only add movies and shows.</strong>
+        <p style={{ margin: '8px 0' }}>
+          Your phone let it in for Living Room uploads only. To use the Kitchen, the Game Room, the Living Room and the
+          photo wall here, sign in again and scan the new code. If your phone still offers uploads only, update the
+          TinyWeb app on that phone first.
+        </p>
+        <button onClick={onSignOut}>Sign in for the whole house</button>
+      </div>
       <h2>Add a movie or show</h2>
       <div style={{ display: 'grid', gap: 8 }}>
         <input type="file" accept="video/mp4,.mp4" onChange={(e) => setFile(e.target.files?.[0] ?? null)} disabled={busy} />

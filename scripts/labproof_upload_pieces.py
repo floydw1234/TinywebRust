@@ -92,7 +92,7 @@ def main():
 
         driver = subprocess.Popen(
             ["node", os.path.join(os.path.dirname(os.path.abspath(__file__)), "labproof_upload_pieces.mjs")],
-            env=dict(os.environ, PAGE=f"{BASE}/upload.html", MOVIE=movie),
+            env=dict(os.environ, PAGE=f"{BASE}/", MOVIE=movie),
             stdout=subprocess.PIPE, text=True)
         pieces = []
         for line in driver.stdout:

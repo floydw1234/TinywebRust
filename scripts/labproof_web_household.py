@@ -85,8 +85,11 @@ def main():
         check("family founded by the parent's phone", s == 200, f"-> {s}")
         s, v = h.enroll(BASE, "", KID, "Kid", PARENT, role="user")
         check("the kid's phone joins", s == 200, f"-> {s} {v}")
-        check("the page opens without a developer key", h.http("GET", BASE, "/upload.html")[0] == 200)
-        check("the developer pages stay locked", h.http("GET", BASE, "/")[0] == 401)
+        check("the home page opens without a developer key",
+              all(h.http("GET", BASE, p)[0] == 200 for p in ("/", "/index.html")))
+        old = h.http("GET", BASE, "/upload.html")
+        check("the old upload address leads home", old[0] == 200 and old[1] == h.http("GET", BASE, "/")[1], f"-> {old[0]}")
+        check("the developer pages stay locked", all(h.http("GET", BASE, p)[0] == 401 for p in ("/dev.html", "/setup")))
 
         movie = f"{ROOT}/movie.mp4"
         make_movie(movie)
@@ -94,7 +97,7 @@ def main():
         subprocess.run(["ffmpeg", "-loglevel", "error", "-y", "-f", "lavfi", "-i", "testsrc=size=320x240", "-frames:v", "1", photo], check=True)
         driver = subprocess.Popen(
             ["node", os.path.join(os.path.dirname(os.path.abspath(__file__)), "labproof_web_household.mjs")],
-            env=dict(os.environ, PAGE=f"{BASE}/upload.html", MOVIE=movie, PHOTO=photo, KID_NAME="Kid"),
+            env=dict(os.environ, PAGE=f"{BASE}/", MOVIE=movie, PHOTO=photo, KID_NAME="Kid"),
             stdout=subprocess.PIPE, text=True)
         begins = []
         for line in driver.stdout:

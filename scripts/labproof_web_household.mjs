@@ -147,10 +147,10 @@ try {
   })
   // Let in for uploads only (the phone's choice): the upload form, and how to get the rest.
   await attempt('an uploads-only sign-in keeps to the upload form', async () => {
-    await page.getByText('This computer was let in to add to the Living Room only').waitFor({ timeout: 20000 })
+    await page.getByText('This computer can only add movies and shows.').waitFor({ timeout: 20000 })
     await page.getByRole('button', { name: 'Add to the Living Room' }).waitFor({ timeout: 5000 })
     if (await page.getByRole('button', { name: 'Kitchen' }).count()) throw new Error('the house is shown')
-    await page.getByRole('button', { name: 'Sign out' }).click()
+    await page.getByRole('button', { name: 'Sign in for the whole house' }).click()
     await page.getByAltText('Sign-in code for your phone').waitFor({ timeout: 15000 })
   })
   await page.screenshot({ path: `${process.env.MOVIE}.png` }).catch(() => {})

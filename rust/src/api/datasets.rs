@@ -915,33 +915,33 @@ impl DatasetRouter {
                 && effective
                     .query_var("stream_token")
                     .is_some_and(|v| !v.is_empty());
-            let open_page = crate::api::bench::opens_without_dev_key(&bench.dir, &request.method, &effective.path, is_api);
-            if !blob_exempt && !open_page {
-                // First-visit bootstrap: GET /?key=<key> (bench root only).
-                if !is_api && request.method == "GET" && effective.path == "/" {
-                    if let (Some(key), Some(given)) =
-                        (&bench.dev_key, effective.query_var("key"))
-                    {
-                        if constant_time_eq(given.as_bytes(), key.as_bytes()) {
-                            return Response {
-                                status: 302,
-                                content_type: None,
-                                body: Vec::new(),
-                                extra_headers: vec![
-                                    ("Location".to_string(), "/".to_string()),
-                                    (
-                                        "Set-Cookie".to_string(),
-                                        format!(
-                                            "tw_dev_key={}; Path=/; HttpOnly; Secure; SameSite=Lax",
-                                            percent_encode_component(key)
-                                        ),
-                                    ),
-                                ],
-                                suppress_body: false,
-                            };
-                        }
+            // First-visit bootstrap: GET /?key=<key> or /dev.html?key=<key>
+            // sets the cookie and opens the developer page.
+            if !is_api
+                && request.method == "GET"
+                && (effective.path == "/" || effective.path == crate::api::bench::DEV_PAGE)
+            {
+                if let (Some(key), Some(given)) = (&bench.dev_key, effective.query_var("key")) {
+                    if constant_time_eq(given.as_bytes(), key.as_bytes()) {
+                        return crate::api::bench::see_other(
+                            crate::api::bench::DEV_PAGE,
+                            vec![(
+                                "Set-Cookie".to_string(),
+                                format!(
+                                    "tw_dev_key={}; Path=/; HttpOnly; Secure; SameSite=Lax",
+                                    percent_encode_component(key)
+                                ),
+                            )],
+                        );
                     }
                 }
+            }
+            // The web app's first address leads home.
+            if !is_api && effective.path == crate::api::bench::OLD_UPLOAD_PAGE {
+                return crate::api::bench::see_other("/", Vec::new());
+            }
+            let open_page = crate::api::bench::opens_without_dev_key(&bench.dir, &request.method, &effective.path, is_api);
+            if !blob_exempt && !open_page {
                 let key_pass = bench.dev_key.as_ref().is_some_and(|key| {
                     request
                         .header("x-api-key")
@@ -965,9 +965,11 @@ impl DatasetRouter {
                 BenchServe::Served(resp) => resp,
                 BenchServe::Reject => dispatched,
                 BenchServe::Fallback => {
+                    // Unknown paths are the developer page's own routes
+                    // (they reach here only with the dev key).
                     match bench_serve_file(
-                        &bench.dir.join("index.html"),
-                        "/index.html",
+                        &bench.dir.join("dev.html"),
+                        "/dev.html",
                         true,
                         &effective,
                     ) {

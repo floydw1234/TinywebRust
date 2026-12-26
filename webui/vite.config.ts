@@ -12,7 +12,7 @@ import react from '@vitejs/plugin-react'
 //   so EVERY request (page, assets, and the /api proxy) requires a private key:
 //     * an X-Api-Key header equal to the key, or
 //     * a tw_dev_key cookie equal to the key, or
-//     * a first visit to /?key=<key>, which sets the cookie and redirects to /
+//     * a first visit to /?key=<key>, which sets the cookie and redirects to /dev.html (the test UI; / is the family web app)
 //   The key is read from TW_DEV_KEY in webui/.env.local (gitignored) and is
 //   never committed. If no key is configured, the gate fails closed (401).
 
@@ -50,7 +50,7 @@ function apiKeyGate(key: string): Plugin {
             `tw_dev_key=${encodeURIComponent(key)}; Path=/; HttpOnly; Secure; SameSite=Lax`,
           )
           res.statusCode = 302
-          res.setHeader('Location', '/')
+          res.setHeader('Location', '/dev.html')
           res.end()
           return
         }
@@ -70,11 +70,12 @@ export default defineConfig(({ mode }) => {
   }
   return {
     plugins: [react(), apiKeyGate(devKey)],
-    // Two pages: the developer page, and the phone sign-in Living Room
-    // upload page (upload.html), which a box can serve from its bench dir.
+    // Two pages: the family's web app, signed in with a phone (index.html,
+    // the home page a box serves without the dev key), and the developer
+    // test UI (dev.html, behind the key).
     build: {
       rollupOptions: {
-        input: { main: 'index.html', upload: 'upload.html' },
+        input: { main: 'index.html', dev: 'dev.html' },
       },
     },
     test: {

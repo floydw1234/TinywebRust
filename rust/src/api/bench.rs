@@ -23,11 +23,13 @@ pub fn validate_dev_bench_dir(dir: &std::path::Path) -> Result<(), String> {
             dir.display()
         ));
     }
-    if !dir.join("index.html").is_file() {
-        return Err(format!(
-            "bench dir {} has no index.html (TINYWEB_BENCH_DIR)",
-            dir.display()
-        ));
+    for page in ["index.html", "dev.html"] {
+        if !dir.join(page).is_file() {
+            return Err(format!(
+                "bench dir {} has no {page} (TINYWEB_BENCH_DIR)",
+                dir.display()
+            ));
+        }
     }
     Ok(())
 }
@@ -111,17 +113,24 @@ pub(crate) fn is_static_candidate(path: &str) -> bool {
         && matches!(route(path), Route::NotFound)
 }
 
-/// The page a family member opens on a computer to add movies to the
-/// Living Room, signed in with their phone (Will, Dec 25: "open it"). It and
-/// the files it loads open without the dev key; every other bench page stays
+/// The family's web app, signed in with a phone (Will, Dec 25: "if that is
+/// now the home url then it should be changed to index.html"). It and the
+/// files it loads open without the dev key; every other bench page stays
 /// behind it.
-pub(crate) const UPLOAD_PAGE: &str = "/upload.html";
+pub(crate) const HOME_PAGE: &str = "/index.html";
 
-/// The files `upload.html` itself names (`src`/`href` under `/assets/`), as
+/// The developer test UI, behind the dev key.
+pub(crate) const DEV_PAGE: &str = "/dev.html";
+
+/// Where the web app first lived; it now leads home, so open tabs and saved
+/// links still work.
+pub(crate) const OLD_UPLOAD_PAGE: &str = "/upload.html";
+
+/// The files the home page itself names (`src`/`href` under `/assets/`), as
 /// built: exactly what the page loads, read from the page rather than
 /// guessed from a pattern.
-pub(crate) fn upload_page_files(bench_dir: &std::path::Path) -> Vec<String> {
-    let Ok(page) = std::fs::read_to_string(bench_dir.join(UPLOAD_PAGE.trim_start_matches('/'))) else {
+pub(crate) fn home_page_files(bench_dir: &std::path::Path) -> Vec<String> {
+    let Ok(page) = std::fs::read_to_string(bench_dir.join(HOME_PAGE.trim_start_matches('/'))) else {
         return Vec::new();
     };
     let mut files = Vec::new();
@@ -139,8 +148,9 @@ pub(crate) fn upload_page_files(bench_dir: &std::path::Path) -> Vec<String> {
     files
 }
 
-/// Whether the dev gate lets this through without the key: the upload page,
-/// the files it loads, and the two unsigned steps of signing in with a phone
+/// Whether the dev gate lets this through without the key: the home page
+/// (`/` or `/index.html`), the files it loads, the old upload address (which
+/// only leads home), and the two unsigned steps of signing in with a phone
 /// (everything after that is signed with the browser's web pass, which the
 /// API checks itself). `path` has `/api` already taken off.
 pub(crate) fn opens_without_dev_key(bench_dir: &std::path::Path, method: &str, path: &str, is_api: bool) -> bool {
@@ -148,7 +158,17 @@ pub(crate) fn opens_without_dev_key(bench_dir: &std::path::Path, method: &str, p
         return matches!((method, path), ("POST", "/web/signin/begin") | ("GET", "/web/signin/status"));
     }
     matches!(method, "GET" | "HEAD")
-        && (path == UPLOAD_PAGE || upload_page_files(bench_dir).iter().any(|file| file == path))
+        && (path == "/"
+            || path == HOME_PAGE
+            || path == OLD_UPLOAD_PAGE
+            || home_page_files(bench_dir).iter().any(|file| file == path))
+}
+
+/// A redirect to `location`.
+pub(crate) fn see_other(location: &str, extra: Vec<(String, String)>) -> Response {
+    let mut extra_headers = vec![("Location".to_string(), location.to_string())];
+    extra_headers.extend(extra);
+    Response { status: 302, content_type: None, body: Vec::new(), extra_headers, suppress_body: false }
 }
 
 /// Whether the request is signed, by a member key/// Whether the request is signed, by a member key (`X-User-Pubkey`) or by
