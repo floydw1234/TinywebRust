@@ -175,6 +175,8 @@ pub enum Route {
     MissedNotes,
     /// `GET /games` — every game record held (the game-room tables).
     Games,
+    /// `POST /world/ticket` — a one-time ticket to open the block world's socket.
+    WorldTicket,
     /// `GET /game-chat` — match-chat lines for one game.
     GameChat,
     /// `GET /photo-comments` — comments on one photo blob.
@@ -327,6 +329,7 @@ pub fn route(path: &str) -> Route {
         "/watch/chat" => Route::WatchChat,
         "/missed-notes" => Route::MissedNotes,
         "/games" => Route::Games,
+        "/world/ticket" => Route::WorldTicket,
         "/game-chat" => Route::GameChat,
         "/photo-comments" => Route::PhotoComments,
         "/photo-posts" => Route::PhotoPosts,
@@ -426,7 +429,8 @@ pub(crate) fn allowed_methods_for(path: &str) -> &'static str {
         | "/enroll/approve" | "/enroll/presence-challenge" | "/enroll/backup-approve"
         | "/setup/founder" | "/devices/revoke"
         | "/web/signin/begin" | "/web/signin/approve" | "/web/passes/revoke" | "/web/signout"
-        | "/content/submit" | "/push/register" | "/push/unregister" | "/push/notices" => {
+        | "/content/submit" | "/push/register" | "/push/unregister" | "/push/notices"
+        | "/world/ticket" => {
             "POST, OPTIONS"
         }
         "/groups" => "GET, POST, OPTIONS",
@@ -576,6 +580,7 @@ pub(crate) fn neighborhood_refuses_route(r: &Route) -> bool {
     matches!(
         r,
         Route::Chores
+            | Route::WorldTicket
             | Route::Locations
             | Route::HouseholdDevices
             | Route::MonitoringConversations

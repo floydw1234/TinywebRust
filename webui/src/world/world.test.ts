@@ -1,0 +1,143 @@
+import { describe, expect, it } from 'vitest'
+import { AIR, BEDROCK, GLASS, PLANKS, STONE, cell, decodeMap, parseMessage, type Size } from './protocol'
+import { buildSection } from './mesher'
+import { aim, blockInBody, overlaps, step, type Body } from './physics'
+import { worldSocketUrl } from '../api'
+
+const size: Size = { w: 32, d: 32, h: 16 }
+
+/** The box's coding: (kind, run as LEB128) pairs after a 1. */
+function encode(blocks: Uint8Array): Uint8Array {
+  const out = [1]
+  let i = 0
+  while (i < blocks.length) {
+    const kind = blocks[i]
+    let run = 1
+    while (i + run < blocks.length && blocks[i + run] === kind) run++
+    out.push(kind)
+    let n = run
+    for (;;) {
+      const byte = n & 0x7f
+      n = Math.floor(n / 128)
+      if (n === 0) {
+        out.push(byte)
+        break
+      }
+      out.push(byte | 0x80)
+    }
+    i += run
+  }
+  return new Uint8Array(out)
+}
+
+/** Flat ground: the bottom layer, stone up to y = 3, air above. */
+function flat(): Uint8Array {
+  const b = new Uint8Array(size.w * size.d * size.h)
+  for (let z = 0; z < size.d; z++) {
+    for (let x = 0; x < size.w; x++) {
+      b[cell(size, x, 0, z)] = BEDROCK
+      for (let y = 1; y <= 3; y++) b[cell(size, x, y, z)] = STONE
+    }
+  }
+  return b
+}
+
+describe('the map from the box', () => {
+  it('decodes exactly what the box coded', () => {
+    const b = flat()
+    b[cell(size, 5, 4, 5)] = PLANKS
+    expect(decodeMap(encode(b), size)).toEqual(b)
+  })
+  it('refuses a broken or wrong-sized map', () => {
+    const coded = encode(flat())
+    expect(() => decodeMap(coded.slice(0, -1), size)).toThrow()
+    expect(() => decodeMap(coded, { ...size, h: 17 })).toThrow()
+    expect(() => decodeMap(new Uint8Array([2, 1, 1]), size)).toThrow()
+  })
+  it('reads messages and ignores anything else', () => {
+    expect(parseMessage('{"t":"leave","id":3}')).toEqual({ t: 'leave', id: 3 })
+    expect(parseMessage('nope')).toBeNull()
+    expect(parseMessage('{"x":1}')).toBeNull()
+  })
+})
+
+describe('drawing a section', () => {
+  it('draws only the faces that show', () => {
+    const b = new Uint8Array(size.w * size.d * size.h)
+    b[cell(size, 4, 5, 4)] = STONE
+    expect(buildSection(b, size, 0, 0).opaque.faces).toBe(6)
+    b[cell(size, 5, 5, 4)] = STONE
+    expect(buildSection(b, size, 0, 0).opaque.faces).toBe(10)
+  })
+  it('keeps glass apart, and shows what is behind it', () => {
+    const b = new Uint8Array(size.w * size.d * size.h)
+    b[cell(size, 4, 5, 4)] = STONE
+    b[cell(size, 5, 5, 4)] = GLASS
+    const m = buildSection(b, size, 0, 0)
+    expect(m.opaque.faces).toBe(6)
+    expect(m.glass.faces).toBe(5)
+  })
+  it('draws flat ground as its top only, and each section on its own', () => {
+    const m = buildSection(flat(), size, 1, 0)
+    expect(m.opaque.faces).toBe(16 * 16)
+    expect(m.opaque.positions.length).toBe(16 * 16 * 4 * 3)
+    expect(Math.min(...Array.from(m.opaque.positions.filter((_, i) => i % 3 === 0)))).toBe(16)
+  })
+})
+
+describe('walking and aiming', () => {
+  const body = (): Body => ({ x: 10.5, y: 8, z: 10.5, vx: 0, vy: 0, vz: 0, onGround: false })
+  it('falls onto the ground and stands there', () => {
+    const b = flat()
+    const p = body()
+    for (let i = 0; i < 120; i++) step(b, size, p, 1 / 60)
+    expect(p.y).toBeCloseTo(4, 3)
+    expect(p.onGround).toBe(true)
+  })
+  it('stops at a wall and slides along it', () => {
+    const b = flat()
+    for (let y = 4; y < 8; y++) b[cell(size, 12, y, 10)] = STONE
+    const p = { ...body(), y: 4 }
+    for (let i = 0; i < 120; i++) {
+      p.vx = 4
+      p.vz = 0
+      step(b, size, p, 1 / 60)
+    }
+    expect(p.x).toBeLessThanOrEqual(12 - 0.3 + 1e-6)
+    expect(overlaps(b, size, p.x, p.y, p.z)).toBe(false)
+  })
+  it('never leaves the map', () => {
+    const p = { ...body(), x: 1, y: 4 }
+    for (let i = 0; i < 120; i++) {
+      p.vx = -5
+      step(flat(), size, p, 1 / 60)
+    }
+    expect(p.x).toBeGreaterThanOrEqual(0.3)
+  })
+  it('aims at the first block and the face it hit', () => {
+    const b = flat()
+    const down = aim(b, size, 10.5, 5.6, 10.5, 0, -1, 0, 6)
+    expect(down).toEqual({ x: 10, y: 3, z: 10, nx: 0, ny: 1, nz: 0 })
+    b[cell(size, 13, 5, 10)] = PLANKS
+    expect(aim(b, size, 10.5, 5.6, 10.5, 1, 0, 0, 6)).toEqual({ x: 13, y: 5, z: 10, nx: -1, ny: 0, nz: 0 })
+    expect(aim(b, size, 10.5, 5.6, 10.5, 0, 1, 0, 6)).toBeNull()
+    b[cell(size, 13, 5, 10)] = AIR
+    expect(aim(b, size, 10.5, 5.6, 10.5, 1, 0, 0, 2)).toBeNull()
+  })
+  it('will not place a block inside you', () => {
+    const p = { ...body(), y: 4 }
+    expect(blockInBody(p, 10, 4, 10)).toBe(true)
+    expect(blockInBody(p, 10, 5, 10)).toBe(true)
+    expect(blockInBody(p, 10, 6, 10)).toBe(false)
+    expect(blockInBody(p, 11, 4, 10)).toBe(false)
+  })
+})
+
+describe('the socket address', () => {
+  const page = (href: string) => new URL(href) as unknown as Location
+  it('sits beside the API, over TLS when the page is', () => {
+    expect(worldSocketUrl('ab12', '/api', page('https://box.example.test/#world'))).toBe('wss://box.example.test/api/world/ws?ticket=ab12')
+    expect(worldSocketUrl('ab12', 'https://127.0.0.1:8000', page('http://localhost:5173/'))).toBe('wss://127.0.0.1:8000/world/ws?ticket=ab12')
+    expect(worldSocketUrl('a b', '/api/', page('http://localhost:5173/'))).toBe('ws://localhost:5173/api/world/ws?ticket=a%20b')
+  })
+})

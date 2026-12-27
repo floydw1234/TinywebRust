@@ -120,7 +120,9 @@ impl ApiServer {
                         let Ok(mut tls) = crate::tls::accept_tls_connection(&cfg, stream) else {
                             return;
                         };
-                        let _ = handle_router_connection(&mut tls, &conn_router);
+                        if let Ok(Some(upgrade)) = handle_router_connection(&mut tls, &conn_router) {
+                            crate::world::serve_socket(tls, &upgrade);
+                        }
                     });
             });
         });
@@ -315,23 +317,27 @@ pub(crate) fn handle_io_connection(stream: &mut (impl Read + Write), state: &Api
     Ok(())
 }
 
+/// Serves requests on one connection until it closes. A request to open
+/// the block world's socket is handed back, so the caller gives that
+/// socket the whole connection.
 fn handle_router_connection(
     stream: &mut (impl Read + Write),
     router: &DatasetRouter,
-) -> std::io::Result<()> {
+) -> std::io::Result<Option<Request>> {
     for served in 0..100 {
         let (response, close) = match read_request(stream) {
+            ReadRequestResult::Ok(request) if crate::world::is_world_socket(&request) => return Ok(Some(request)),
             ReadRequestResult::Ok(request) => {
                 let close = request_wants_close(&request) || served == 99;
                 (router.handle(&request), close)
             }
             ReadRequestResult::PayloadTooLarge(response) => (response, true),
-            ReadRequestResult::Malformed => return Ok(()),
+            ReadRequestResult::Malformed => return Ok(None),
         };
         write_response(stream, &response, close)?;
         if close {
             break;
         }
     }
-    Ok(())
+    Ok(None)
 }

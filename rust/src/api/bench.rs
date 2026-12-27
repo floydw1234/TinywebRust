@@ -161,7 +161,16 @@ pub(crate) fn opens_without_dev_key(bench_dir: &std::path::Path, method: &str, p
         && (path == "/"
             || path == HOME_PAGE
             || path == OLD_UPLOAD_PAGE
-            || home_page_files(bench_dir).iter().any(|file| file == path))
+            || home_page_files(bench_dir).iter().any(|file| file == path)
+            || is_world_chunk(path))
+}
+
+/// The block world's code, loaded only when someone opens it (so the home
+/// page does not name it): `/assets/world-<hash>.js` as the build names it.
+pub(crate) fn is_world_chunk(path: &str) -> bool {
+    path.strip_prefix("/assets/world-")
+        .and_then(|rest| rest.strip_suffix(".js"))
+        .is_some_and(|hash| !hash.is_empty() && hash.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-'))
 }
 
 /// A redirect to `location`.
