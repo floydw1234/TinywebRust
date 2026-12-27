@@ -75,6 +75,30 @@ export function step(blocks: Uint8Array, size: Size, body: Body, dt: number): vo
   body.z = Math.min(Math.max(body.z, HALF_WIDTH), size.d - HALF_WIDTH)
 }
 
+/**
+ * Auto jump (touch controls): whether walking in direction (dx, dz) runs
+ * you into a step one block high that you could stand on. Only on the
+ * ground; a wall two high, a low ceiling above you or a wall you are only
+ * walking along gives no jump.
+ */
+export function shouldAutoJump(blocks: Uint8Array, size: Size, body: Body, dx: number, dz: number): boolean {
+  if (!body.onGround) return false
+  const len = Math.hypot(dx, dz)
+  if (len < 0.2) return false
+  // A little ahead, the way you are walking.
+  const ax = body.x + (dx / len) * AHEAD
+  const az = body.z + (dz / len) * AHEAD
+  // Something in the way at your feet...
+  if (!overlaps(blocks, size, ax, body.y, az)) return false
+  // ...room to stand one block up, there and on the way up (no ceiling, no second block).
+  if (overlaps(blocks, size, body.x, body.y + 1, body.z)) return false
+  if (overlaps(blocks, size, ax, body.y + 1, az)) return false
+  return true
+}
+
+/** How far ahead auto jump looks for a step (blocks). */
+const AHEAD = 0.12
+
 export interface Hit {
   x: number
   y: number

@@ -356,6 +356,82 @@ try {
     return `rose ${rose} blocks in ${took} s at ${fps} frames a second, none refused`
   })
 
+  await attempt('auto jump: the stick walks the iPhone-sized screen up a one-block step (on for touch, off for a mouse)', async () => {
+    if (await ann.page.evaluate(() => window.worldProbe.autoJump)) throw new Error('auto jump is on for a mouse')
+    if (!(await fay.page.evaluate(() => window.worldProbe.autoJump))) throw new Error('auto jump is off for touch')
+    // A flat lane four blocks long (toward -z) with room above, away from everyone.
+    const lane = await fay.page.evaluate(() => {
+      const v = window.worldProbe
+      const me = v.probe().me
+      const solid = (x, y, z) => v.blockAt(x, y, z) !== 0
+      for (let r = 3; r < 20; r++) {
+        for (let dx = -r; dx <= r; dx++) {
+          for (let dz = -r; dz <= r; dz++) {
+            if (Math.max(Math.abs(dx), Math.abs(dz)) !== r) continue
+            const x = Math.floor(me.x) + dx
+            const z = Math.floor(me.z) + dz
+            let g = 62
+            while (g > 1 && !solid(x, g, z)) g--
+            let ok = true
+            for (let k = 0; k < 5 && ok; k++) {
+              if (!solid(x, g, z - k) || v.blockAt(x, g, z - k) === 6) ok = false
+              for (let y = g + 1; y <= g + 4 && ok; y++) if (solid(x, y, z - k)) ok = false
+            }
+            if (ok && !v.probe().others.some((o) => Math.abs(o.x - (x + 0.5)) < 3 && Math.abs(o.z - (z - 2)) < 4)) return { x, z, g }
+          }
+        }
+      }
+      return null
+    })
+    if (!lane) throw new Error('no flat lane near Fay')
+    const { x, z, g } = lane
+    await fay.page.evaluate(([x, g, z]) => {
+      const v = window.worldProbe
+      v.standAt(x + 0.5, g + 1, z + 0.5)
+      v.look(v.probe().yaw, 0) // face -z
+      v.look(0, v.probe().pitch)
+    }, [x, g, z])
+    await until('Fay on the lane', async () => (await probe(fay)).me.onGround)
+    await sleep(300)
+    // One stone block two ahead, sent as the page sends a change.
+    await fay.page.evaluate(([x, g, z]) => {
+      const v = window.worldProbe
+      const me = v.probe().me
+      v.cb.sendEdit(x, g + 1, z - 2, 3, [me.x, me.y, me.z, 0, 0])
+    }, [x, g, z])
+    await until('the step in the world', async () => (await blockAt(fay, x, g + 1, z - 2)) === 3)
+    // The page watches every frame: the highest point, and stops the stick once on top of the step.
+    await fay.page.evaluate(([g, z]) => {
+      const v = window.worldProbe
+      window.__step = { top: -1, onIt: false, jumped: false }
+      const watch = () => {
+        const me = v.probe().me
+        if (me) {
+          window.__step.top = Math.max(window.__step.top, me.y)
+          if (me.y > g + 1.05) window.__step.jumped = true
+          if (me.onGround && me.y >= g + 2 - 0.01 && me.z < z - 1 && me.z > z - 2) {
+            window.__step.onIt = true
+            v.setStick(0, 0)
+            return
+          }
+        }
+        requestAnimationFrame(watch)
+      }
+      requestAnimationFrame(watch)
+    }, [g, z])
+    const cdp = await fay.page.context().newCDPSession(fay.page)
+    const pt = (dy) => [{ x: 80, y: 600 - dy, id: 1 }]
+    await cdp.send('Input.dispatchTouchEvent', { type: 'touchStart', touchPoints: pt(0) })
+    for (let i = 1; i <= 10; i++) await cdp.send('Input.dispatchTouchEvent', { type: 'touchMove', touchPoints: pt(i * 6) })
+    const t0 = Date.now()
+    const done = await until('Fay on top of the step', () => fay.page.evaluate(() => window.__step.onIt), 20000).catch(() => false)
+    await cdp.send('Input.dispatchTouchEvent', { type: 'touchEnd', touchPoints: [] })
+    const st = await fay.page.evaluate(() => window.__step)
+    const me = (await probe(fay)).me
+    if (!done) throw new Error(`not on the step: highest ${st.top.toFixed(2)} (step top ${g + 2}), now y ${me.y.toFixed(2)} z ${me.z.toFixed(2)} (step at z ${z - 2})`)
+    return `stood on it (y ${g + 1} to ${(g + 2).toFixed(2)}, highest ${st.top.toFixed(2)}) by walking, no Jump pressed, in ${((Date.now() - t0) / 1000).toFixed(1)} s`
+  })
+
   // All six walk and build for a while, measured.
   const s0 = await ask('STATS')
   for (const p of players) { p.framesIn = 0; p.bytesIn = 0; p.framesOut = 0; p.bytesOut = 0 }
@@ -493,13 +569,21 @@ try {
     if (how === 'kill') {
       const app = players.find((q) => q.name === 'Cal (app)')
       if (app) await app.page.evaluate(() => { window.__replyStyle = 'callback' })
-      // Glass somewhere Ann can reach (turning until there is a free spot).
-      for (let turn = 0; turn < 12 && !crashBlock; turn++) {
-        const at = await build(ann, 7, 0.6)
-        if (!at) continue
-        const landed = await until('glass in Ben\'s world', async () => (await blockAt(ben, at.x, at.y, at.z)) === 8, 3000).catch(() => false)
-        if (landed) crashBlock = at
-      }
+      // Glass in the air a few blocks over Ann's head (wherever she is, that is free and in reach).
+      const at = await ann.page.evaluate(() => {
+        const v = window.worldProbe
+        const me = v.probe().me
+        const x = Math.floor(me.x)
+        const z = Math.floor(me.z)
+        for (let y = Math.floor(me.y) + 3; y <= Math.floor(me.y) + 6 && y < 64; y++) {
+          if (v.blockAt(x, y, z) === 0) {
+            v.cb.sendEdit(x, y, z, 8, [me.x, me.y, me.z, 0, 0])
+            return { x, y, z }
+          }
+        }
+        return null
+      })
+      if (at && (await until('glass in Ben\'s world', async () => (await blockAt(ben, at.x, at.y, at.z)) === 8, 5000).catch(() => false))) crashBlock = at
       if (!crashBlock) {
         const why = await ann.page.locator('.world-notice').allInnerTexts()
         step('Ann builds glass before the kill', false, `nowhere to put it: ${JSON.stringify(await probe(ann))} notice ${why} status ${await shown(ann)}`)

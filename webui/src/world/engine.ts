@@ -8,7 +8,7 @@
 import * as THREE from 'three'
 import { AIR, BEDROCK, KINDS, cell, type Pos, type Size } from './protocol'
 import { SECTION, buildSection, type MeshData } from './mesher'
-import { EYES, JUMP_SPEED, WALK_SPEED, aim, blockInBody, overlaps, step, type Body, type Hit } from './physics'
+import { EYES, JUMP_SPEED, WALK_SPEED, aim, blockInBody, overlaps, shouldAutoJump, step, type Body, type Hit } from './physics'
 import { ATLAS_H, ATLAS_W, buildAtlas } from './textures'
 
 /** Something worth a sound (sounds.ts plays it). */
@@ -114,6 +114,8 @@ export class WorldView {
   private last = 0
   private running = false
   selected = 0
+  /** Walking into a one-block step jumps by itself (on for touch screens; the stick only). */
+  autoJump = typeof window !== 'undefined' && !!window.matchMedia?.('(pointer: coarse)').matches
   private cleanups: (() => void)[] = []
 
   private canvas: HTMLCanvasElement
@@ -549,6 +551,7 @@ export class WorldView {
     body.vx = (fx * cos + fz * sin) * WALK_SPEED
     body.vz = (-fx * sin + fz * cos) * WALK_SPEED
     if ((this.jumpHeld || this.keys.has('Space')) && body.onGround) body.vy = JUMP_SPEED
+    else if (this.autoJump && Math.hypot(this.stick.x, this.stick.y) > 0.3 && shouldAutoJump(this.blocks, this.size, body, body.vx, body.vz)) body.vy = JUMP_SPEED
     const wasOnGround = body.onGround
     const fallSpeed = -body.vy
     const fromX = body.x

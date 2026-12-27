@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest'
 import { AIR, BEDROCK, GLASS, PLANKS, STONE, cell, decodeMap, parseMessage, type Size } from './protocol'
 import { buildSection } from './mesher'
-import { aim, blockInBody, overlaps, step, type Body } from './physics'
+import { JUMP_SPEED, WALK_SPEED, aim, blockInBody, overlaps, shouldAutoJump, step, type Body } from './physics'
 import { worldSocketUrl } from '../api'
 import { ATLAS_H, ATLAS_W, ROWS, TILE, atlasUv, buildAtlas } from './textures'
 import { parseTicket } from './inapp'
@@ -212,5 +212,94 @@ describe('tickets from the iPhone app', () => {
     expect(() => parseTicket('not json')).toThrow('not a ticket')
     expect(() => parseTicket({ ticket: '../x' })).toThrow('no ticket')
     expect(() => parseTicket(null)).toThrow('no ticket')
+  })
+})
+
+describe('auto jump (touch controls)', () => {
+  /** Walks in direction (dx, dz) from (x, z) on the ground for some seconds, as the page does. */
+  function walk(b: Uint8Array, x: number, z: number, dx: number, dz: number, seconds: number, auto = true) {
+    const p: Body = { x, y: 4, z, vx: 0, vy: 0, vz: 0, onGround: false }
+    for (let i = 0; i < 30; i++) step(b, size, p, 1 / 60)
+    const len = Math.hypot(dx, dz)
+    let jumps = 0
+    let top = p.y
+    for (let i = 0; i < seconds * 60; i++) {
+      p.vx = (dx / len) * WALK_SPEED
+      p.vz = (dz / len) * WALK_SPEED
+      if (auto && shouldAutoJump(b, size, p, p.vx, p.vz)) {
+        p.vy = JUMP_SPEED
+        jumps++
+      }
+      step(b, size, p, 1 / 60)
+      top = Math.max(top, p.y)
+    }
+    return { p, jumps, top }
+  }
+  const put = (b: Uint8Array, x: number, y: number, z: number, k = STONE) => { b[cell(size, x, y, z)] = k }
+
+  it('steps up onto a block one high in the way', () => {
+    const b = flat()
+    put(b, 10, 4, 14)
+    const { p, jumps } = walk(b, 10.5, 10.5, 0, 1, 2)
+    expect(jumps).toBeGreaterThanOrEqual(1)
+    expect(p.z).toBeGreaterThan(14.5)
+  })
+
+  it('does not hop at a wall two high, and stays put against it', () => {
+    const b = flat()
+    for (let x = 5; x < 16; x++) { put(b, x, 4, 14); put(b, x, 5, 14) }
+    const { p, jumps, top } = walk(b, 10.5, 10.5, 0, 1, 2)
+    expect(jumps).toBe(0)
+    expect(top).toBeCloseTo(4, 3)
+    expect(p.z).toBeLessThan(14)
+  })
+
+  it('does not hop under a low ceiling', () => {
+    const b = flat()
+    put(b, 10, 4, 14)
+    // A roof two blocks over your head where you stand and beyond.
+    for (let z = 9; z < 16; z++) put(b, 10, 6, z)
+    const { jumps, top } = walk(b, 10.5, 10.5, 0, 1, 2)
+    expect(jumps).toBe(0)
+    expect(top).toBeCloseTo(4, 3)
+  })
+
+  it('does not hop walking along a wall', () => {
+    const b = flat()
+    for (let z = 5; z < 20; z++) put(b, 12, 4, z)
+    const { p, jumps } = walk(b, 11.69, 6.5, 0, 1, 2)
+    expect(jumps).toBe(0)
+    expect(p.z).toBeGreaterThan(14)
+  })
+
+  it('steps up walking at an angle into it', () => {
+    const b = flat()
+    // A raised floor from z = 14 on, crossed at 45 degrees.
+    for (let x = 5; x < 32; x++) for (let z = 14; z < 32; z++) put(b, x, 4, z)
+    const { p, jumps } = walk(b, 8.5, 10.5, 1, 1, 1.5)
+    expect(jumps).toBe(1)
+    expect(p.y).toBeCloseTo(5, 3)
+    expect(p.z).toBeGreaterThan(14)
+  })
+
+  it('climbs a stair one step after another, without extra hops', () => {
+    const b = flat()
+    // Five steps up along +z, each one higher and one block deep, landing on top.
+    for (let k = 0; k < 5; k++) {
+      for (let y = 4; y <= 4 + k; y++) put(b, 10, y, 13 + k)
+    }
+    for (let z = 18; z < 32; z++) for (let y = 4; y <= 8; y++) put(b, 10, y, z)
+    const { p, jumps } = walk(b, 10.5, 10.5, 0, 1, 5)
+    expect(p.y).toBeCloseTo(9, 3)
+    expect(p.z).toBeGreaterThan(20)
+    expect(jumps).toBe(5)
+  })
+
+  it('stays off for keyboard and mouse', () => {
+    const b = flat()
+    put(b, 10, 4, 14)
+    const { jumps, top } = walk(b, 10.5, 10.5, 0, 1, 2, false)
+    expect(jumps).toBe(0)
+    expect(top).toBeCloseTo(4, 3)
   })
 })
