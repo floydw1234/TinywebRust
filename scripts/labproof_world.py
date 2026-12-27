@@ -33,7 +33,7 @@ BOX = {"proc": None}
 
 def check(name, ok, detail=""):
     RESULTS.append(bool(ok))
-    print(f"{'PASS' if ok else 'FAIL'}  {name}  {'' if ok else detail}", flush=True)
+    print(f"{'PASS' if ok else 'FAIL'}  {name}  {detail}", flush=True)
 
 
 def start():
@@ -149,6 +149,18 @@ def main():
                     reply = proc_stats()
                 elif cmd[0] == "RESTART":
                     reply = {"up": restart(cmd[1])}
+                elif cmd[0] == "TICKET":
+                    # What the iPhone app does: its member signs POST /world/ticket.
+                    try:
+                        s, t = h.req(PEOPLE[int(cmd[1])], "POST", BASE, "/world/ticket", {})
+                        reply = t if s == 200 else {"status": s, "error": str(t)}
+                    except Exception as e:  # the box is restarting
+                        reply = {"status": 0, "error": f"box not answering: {type(e).__name__}"}
+                elif cmd[0] == "HASGAME":
+                    who = PEOPLE[int(cmd[1])]
+                    s1, info = h.req(who, "GET", BASE, "/world", None)
+                    s2, _ = h.req(who, "GET", BASE, "/world/ticket", None)
+                    reply = {"info": s1, "game": (info or {}).get("game") if isinstance(info, dict) else None, "ticket_get": s2}
                 elif cmd[0] == "WORLDFILE":
                     path = f"{ROOT}/box/state/world/world.bin"
                     reply = {"bytes": os.path.getsize(path) if os.path.exists(path) else -1}

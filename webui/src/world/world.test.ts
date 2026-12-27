@@ -4,6 +4,7 @@ import { buildSection } from './mesher'
 import { aim, blockInBody, overlaps, step, type Body } from './physics'
 import { worldSocketUrl } from '../api'
 import { ATLAS_H, ATLAS_W, ROWS, TILE, atlasUv, buildAtlas } from './textures'
+import { parseTicket } from './inapp'
 
 const size: Size = { w: 32, d: 32, h: 16 }
 
@@ -197,5 +198,19 @@ describe('block patterns, made in code', () => {
     // Tops use the second column, sides the first.
     expect(atlasUv(PLANKS, true, 0.5, 0.5)[0]).toBeGreaterThan(0.5)
     expect(atlasUv(PLANKS, false, 0.5, 0.5)[0]).toBeLessThan(0.5)
+  })
+})
+
+describe('tickets from the iPhone app', () => {
+  const t = 'ab'.repeat(16)
+  it('takes the box\'s answer as text or as an object', () => {
+    expect(parseTicket(JSON.stringify({ ticket: t, name: 'Cal', expires_in: 30 }))).toEqual({ ticket: t, name: 'Cal' })
+    expect(parseTicket({ ticket: t })).toEqual({ ticket: t, name: '' })
+  })
+  it('says why when there is no ticket, keeping a refusal recognisable', () => {
+    expect(() => parseTicket({ status: 401, error: 'Not enrolled' })).toThrow('401 Not enrolled')
+    expect(() => parseTicket('not json')).toThrow('not a ticket')
+    expect(() => parseTicket({ ticket: '../x' })).toThrow('no ticket')
+    expect(() => parseTicket(null)).toThrow('no ticket')
   })
 })

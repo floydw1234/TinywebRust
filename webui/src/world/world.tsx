@@ -10,6 +10,7 @@ import { getWorldTicket, worldSocketUrl } from '../api'
 import { KINDS, decodeMap, parseMessage, type Pos, type Size } from './protocol'
 import { WorldView } from './engine'
 import { Sounds, storedMute } from './sounds'
+import { appCanClose, ticketFromApp } from './inapp'
 
 type Status = 'opening' | 'drawing' | 'playing' | 'reconnecting' | 'full' | 'refused'
 
@@ -19,7 +20,13 @@ function hex(c: number) {
   return `#${c.toString(16).padStart(6, '0')}`
 }
 
-export default function World({ onLeave }: { onLeave: () => void }) {
+/**
+ * `inApp`: inside the iPhone app (inapp.ts). The ticket comes from the app,
+ * and the only way out is the app's own (or its Close handler).
+ */
+export default function World({ onLeave, inApp = false }: { onLeave: () => void; inApp?: boolean }) {
+  const canLeave = !inApp || appCanClose()
+  const leaveLabel = inApp ? 'Close' : '← House'
   const canvas = useRef<HTMLCanvasElement | null>(null)
   const view = useRef<WorldView | null>(null)
   const [status, setStatus] = useState<Status>('opening')
@@ -115,7 +122,7 @@ export default function World({ onLeave }: { onLeave: () => void }) {
       if (leaving) return
       let ticket: string
       try {
-        ticket = (await getWorldTicket()).ticket
+        ticket = (await (inApp ? ticketFromApp() : getWorldTicket())).ticket
       } catch (e) {
         const text = e instanceof Error ? e.message : String(e)
         // Signed out, or a sign-in that does not cover the world: say so and stop.
@@ -217,7 +224,7 @@ export default function World({ onLeave }: { onLeave: () => void }) {
       v.dispose()
       view.current = null
     }
-  }, [])
+  }, [inApp])
 
   // Drawn all the way: playing.
   const shown: Status = status === 'drawing' && progress >= 1 ? 'playing' : status
@@ -244,9 +251,11 @@ export default function World({ onLeave }: { onLeave: () => void }) {
       <canvas ref={canvas} className="world-canvas" />
       <div className="world-cross" aria-hidden="true" />
       <div className="world-bar">
-        <button type="button" className="world-btn" onClick={onLeave}>
-          ← House
-        </button>
+        {canLeave && (
+          <button type="button" className="world-btn" onClick={onLeave}>
+            {leaveLabel}
+          </button>
+        )}
         <button
           type="button"
           className="world-btn"
@@ -274,10 +283,14 @@ export default function World({ onLeave }: { onLeave: () => void }) {
           {shown === 'refused' && (
             <>
               {why || 'This sign-in does not open Block Builder.'}
-              <br />
-              <button type="button" className="world-btn" onClick={onLeave}>
-                Back to the house
-              </button>
+              {canLeave && (
+                <>
+                  <br />
+                  <button type="button" className="world-btn" onClick={onLeave}>
+                    {inApp ? 'Close' : 'Back to the house'}
+                  </button>
+                </>
+              )}
             </>
           )}
         </div>

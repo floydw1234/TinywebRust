@@ -91,6 +91,29 @@ async function join(name, i, phone) {
   return p
 }
 
+/** An open column near p (nothing above its top block, nobody within 2.5): where to climb. */
+const openColumn = (p) => p.page.evaluate(() => {
+  const v = window.worldProbe
+  const me = v.probe().me
+  const H = 64
+  for (let r = 3; r < 16; r++) {
+    for (let dx = -r; dx <= r; dx++) {
+      for (let dz = -r; dz <= r; dz++) {
+        if (Math.max(Math.abs(dx), Math.abs(dz)) !== r) continue
+        const x = Math.floor(me.x) + dx
+        const z = Math.floor(me.z) + dz
+        let g = H - 1
+        while (g > 0 && v.blockAt(x, g, z) === 0) g--
+        if (g > 48 || v.blockAt(x, g, z) === 6) continue
+        // Clear of everyone else: the box will not place a block inside anyone.
+        if (v.probe().others.some((o) => Math.abs(o.x - (x + 0.5)) < 2.5 && Math.abs(o.z - (z + 0.5)) < 2.5)) continue
+        return { x, z, g }
+      }
+    }
+  }
+  return null
+})
+
 const probe = (p) => p.page.evaluate(() => window.worldProbe.probe())
 const blockAt = (p, x, y, z) => p.page.evaluate(([x, y, z]) => window.worldProbe.blockAt(x, y, z), [x, y, z])
 const shown = (p) => p.page.evaluate(() => document.querySelector('.world-status')?.textContent ?? '')
@@ -105,11 +128,10 @@ async function build(p, kindIndex, turn = 0) {
     v.look(0, s0.pitch + 0.9)
     await new Promise((r) => setTimeout(r, 150))
     const t = v.probe().target
-    if (!t) return null
-    v.placeBlock()
-    const at = { x: t.x + t.nx, y: t.y + t.ny, z: t.z + t.nz }
+    // Only a block the page really placed counts (not one with you or nothing in the way).
+    const done = t ? v.placeBlock() : 'none'
     v.look(0, -0.9)
-    return at
+    return done === 'done' ? { x: t.x + t.nx, y: t.y + t.ny, z: t.z + t.nz } : null
   }, [kindIndex, turn])
 }
 
@@ -136,9 +158,10 @@ try {
   })
   let planks = null
   await attempt('Ann places a block and Ben sees it', async () => {
-    planks = await build(ann, 6)
-    if (!planks) throw new Error('Ann had nothing to aim at')
+    for (let turn = 0; turn < 8 && !planks; turn++) planks = await build(ann, 6, turn ? 0.8 : 0)
+    if (!planks) throw new Error('Ann had nowhere to place it')
     await until("the block in Ben's world", async () => (await blockAt(ben, planks.x, planks.y, planks.z)) === 7)
+      .catch((e) => { throw new Error(`${e.message}; the box said: ${ann.why.join(' | ') || 'nothing'}`) })
     return JSON.stringify(planks)
   })
   await attempt('Ben breaks it and Ann sees it go', async () => {
@@ -182,27 +205,7 @@ try {
   // with 120 ms added to everything Ann sends (as over a slow connection).
   const climb = { column: null, start: 0 }
   await attempt('towering up by tapping Place during jumps, 120 ms behind', async () => {
-    const found = await ann.page.evaluate(() => {
-      const v = window.worldProbe
-      const me = v.probe().me
-      const H = 64
-      for (let r = 3; r < 16; r++) {
-        for (let dx = -r; dx <= r; dx++) {
-          for (let dz = -r; dz <= r; dz++) {
-            if (Math.max(Math.abs(dx), Math.abs(dz)) !== r) continue
-            const x = Math.floor(me.x) + dx
-            const z = Math.floor(me.z) + dz
-            let g = H - 1
-            while (g > 0 && v.blockAt(x, g, z) === 0) g--
-            if (g > 48 || v.blockAt(x, g, z) === 6) continue
-            // Clear of everyone else: the box will not place a block inside anyone.
-            if (v.probe().others.some((o) => Math.abs(o.x - (x + 0.5)) < 2.5 && Math.abs(o.z - (z + 0.5)) < 2.5)) continue
-            return { x, z, g }
-          }
-        }
-      }
-      return null
-    })
+    const found = await openColumn(ann)
     if (!found) throw new Error('no open column near Ann')
     climb.column = found
     await ann.page.evaluate(([x, g, z]) => {
@@ -308,6 +311,51 @@ try {
     return `moved ${moved.toFixed(1)} blocks`
   })
 
+  await attempt('the iPhone-sized screen towers up with two fingers on Jump and Place', async () => {
+    const col = await openColumn(fay)
+    if (!col) throw new Error('no open column near Fay')
+    await fay.page.evaluate(([x, g, z]) => {
+      const v = window.worldProbe
+      v.select(6)
+      v.standAt(x + 0.5, g + 1, z + 0.5)
+      v.look(0, 5)
+    }, [col.x, col.g, col.z])
+    await until('Fay standing on the column', async () => {
+      const me = (await probe(fay)).me
+      return me.onGround && Math.abs(me.y - (col.g + 1)) < 0.01
+    })
+    await sleep(400)
+    const before = fay.refusals
+    const start = (await probe(fay)).me.y
+    const centre = async (label) => {
+      const b = await fay.page.getByRole('button', { name: label, exact: true }).boundingBox()
+      return { x: Math.round(b.x + b.width / 2), y: Math.round(b.y + b.height / 2) }
+    }
+    const fps = await fay.page.evaluate(() => new Promise((r) => {
+      let n = 0
+      const t0 = performance.now()
+      const tick = () => { n++; if (performance.now() - t0 < 1000) requestAnimationFrame(tick); else r(n) }
+      requestAnimationFrame(tick)
+    }))
+    const jump = await centre('Jump')
+    const place = await centre('Place')
+    const cdp = await fay.page.context().newCDPSession(fay.page)
+    // Thumb on Jump, then a second finger on Place; both held.
+    await cdp.send('Input.dispatchTouchEvent', { type: 'touchStart', touchPoints: [{ ...jump, id: 1 }] })
+    await cdp.send('Input.dispatchTouchEvent', { type: 'touchStart', touchPoints: [{ ...jump, id: 1 }, { ...place, id: 2 }] })
+    const t0 = Date.now()
+    while ((await probe(fay)).me.y < start + 8 && Date.now() - t0 < 40000) await sleep(200)
+    await cdp.send('Input.dispatchTouchEvent', { type: 'touchEnd', touchPoints: [] })
+    await sleep(800)
+    const rose = Math.round((await probe(fay)).me.y - start)
+    const took = ((Date.now() - t0) / 1000).toFixed(1)
+    if (rose < 8) throw new Error(`rose only ${rose} blocks in ${took} s at ${fps} frames a second`)
+    if (fay.refusals !== before) throw new Error(`${fay.refusals - before} refused: ${fay.why.join(' | ')}`)
+    // Back down to the ground beside the column for the rest of the run.
+    await fay.page.evaluate(([x, z]) => { window.worldProbe.standAt(x + 3.5, 64, z + 0.5); window.worldProbe.look(0, -5) }, [col.x, col.z])
+    return `rose ${rose} blocks in ${took} s at ${fps} frames a second, none refused`
+  })
+
   // All six walk and build for a while, measured.
   const s0 = await ask('STATS')
   for (const p of players) { p.framesIn = 0; p.bytesIn = 0; p.framesOut = 0; p.bytesOut = 0 }
@@ -379,6 +427,63 @@ try {
     return JSON.stringify(result)
   })
 
+  // Inside the iPhone app: no sign-in, tickets from the app's handler
+  // (here a stand-in that asks the harness for one signed by Cal's phone).
+  await attempt('inside the app: the game alone, with tickets from the app', async () => {
+    const context = await browser.newContext({ ...devices['iPhone 13'], ignoreHTTPSErrors: true })
+    await context.exposeFunction('__appTicket', async () => JSON.stringify(await ask('TICKET 2')))
+    await context.addInitScript(() => {
+      window.__asked = 0
+      window.__closed = 0
+      window.__replyStyle = 'promise'
+      window.webkit = {
+        messageHandlers: {
+          blockBuilderTicket: {
+            postMessage: () => {
+              window.__asked++
+              const answer = window.__appTicket()
+              if (window.__replyStyle === 'promise') return answer
+              // The other way an app may answer: call the page back later.
+              answer.then((json) => setTimeout(() => window.blockBuilderTicketReply(json), 50))
+              return undefined
+            },
+          },
+          blockBuilderClose: { postMessage: () => { window.__closed++ } },
+        },
+      }
+    })
+    const page = await context.newPage()
+    const p = { name: 'Cal (app)', page, phone: true, framesIn: 0, bytesIn: 0, framesOut: 0, bytesOut: 0, sockets: 0, refusals: 0, why: [] }
+    let signins = 0
+    page.on('request', (r) => { if (r.url().includes('/web/signin/')) signins++ })
+    page.on('console', (m) => { if (m.type() === 'error') errors.push(`${p.name}: ${m.text()}`) })
+    page.on('pageerror', (e) => errors.push(`${p.name}: page error: ${e.message}`))
+    page.on('websocket', (ws) => {
+      p.sockets++
+      ws.on('framereceived', (f) => { p.framesIn++; if (typeof f.payload === 'string' && f.payload.includes('"no":')) { p.refusals++; if (p.why.length < 5) p.why.push(f.payload) } })
+    })
+    // The app opens the box's front page.
+    await page.goto(PAGE.replace(/#.*$/, ''))
+    await until('the app page in the world', () => page.evaluate(() => {
+      const s = window.worldProbe && window.worldProbe.probe()
+      return !!(s && s.drawn && s.me && s.me.onGround)
+    }), 60000)
+    if (signins) throw new Error(`the page tried to sign in (${signins})`)
+    if ((await page.evaluate(() => window.__asked)) < 1) throw new Error('the app was not asked for a ticket')
+    if (await page.getByRole('button', { name: '← House' }).count()) throw new Error('a House link inside the app')
+    await page.getByRole('button', { name: 'Close', exact: true }).tap()
+    if ((await page.evaluate(() => window.__closed)) !== 1) throw new Error('Close did not reach the app')
+    players.push(p)
+    for (const q of players) await until(`${q.name} sees ${players.length - 1}`, async () => (await probe(q)).others.filter((o) => o.seen).length === players.length - 1, 30000)
+    const title = await page.title()
+    return `${players.length} in, title "${title}", no sign-in, Close posted to the app`
+  })
+  await attempt('the app can tell this box has the game', async () => {
+    const r = await ask('HASGAME 2')
+    if (r.info !== 200 || r.game !== 'block-builder' || r.ticket_get !== 405) throw new Error(JSON.stringify(r))
+    return JSON.stringify(r)
+  })
+
   // The box restarts: the world is kept and everyone is back on their own.
   const kept = builtBy.length ? builtBy[builtBy.length - 1] : null
   const expectAfter = kept ? await blockAt(ann, kept.at.x, kept.at.y, kept.at.z) : null
@@ -386,6 +491,8 @@ try {
   for (const how of ['term', 'kill']) {
     let crashBlock = null
     if (how === 'kill') {
+      const app = players.find((q) => q.name === 'Cal (app)')
+      if (app) await app.page.evaluate(() => { window.__replyStyle = 'callback' })
       // Glass somewhere Ann can reach (turning until there is a free spot).
       for (let turn = 0; turn < 12 && !crashBlock; turn++) {
         const at = await build(ann, 7, 0.6)
@@ -410,8 +517,10 @@ try {
       }
       if (kept && (await blockAt(fay, kept.at.x, kept.at.y, kept.at.z)) !== expectAfter) throw new Error('a block built before the restart is gone')
       if (crashBlock && (await blockAt(fay, crashBlock.x, crashBlock.y, crashBlock.z)) !== 8) throw new Error('the block built 1.5 s before the kill is gone')
-      for (const p of players) await until(`${p.name} sees five again`, async () => (await probe(p)).others.filter((o) => o.seen).length === 5, 30000)
-      return `all six back${crashBlock ? ', block from 1.5 s before the kill kept' : ''}`
+      for (const p of players) await until(`${p.name} sees everyone again`, async () => (await probe(p)).others.filter((o) => o.seen).length === players.length - 1, 30000)
+      const app = players.find((q) => q.name === 'Cal (app)')
+      const asked = app ? await app.page.evaluate(() => window.__asked) : 0
+      return `all ${players.length} back (the app asked for ${asked} tickets so far)${crashBlock ? ', block from 1.5 s before the kill kept' : ''}`
     })
   }
   const file = await ask('WORLDFILE')

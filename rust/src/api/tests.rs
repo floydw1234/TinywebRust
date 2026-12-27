@@ -19905,6 +19905,9 @@ fn a_member_can_ask_whether_the_box_has_block_builder() {
         assert_eq!(info["protocol"], crate::world::PROTOCOL);
         assert_eq!(info["size"], serde_json::json!([256, 256, 64]));
     }
+    // The iPhone app's own check: a signed GET of the ticket route answers
+    // 405 on a box with the game (boxes without it answer 404).
+    assert_eq!(handle_request(&state, &signed_json(&child, "GET", "/world/ticket", serde_json::json!({}))).status, 405);
     // Asking makes no world: only a ticket does.
     assert!(!crate::world::world_dir(&state).join("world.bin").exists());
     assert_eq!(handle_request(&state, &bare_request("GET", "/world")).status, 401);
