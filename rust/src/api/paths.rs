@@ -177,6 +177,8 @@ pub enum Route {
     Games,
     /// `POST /world/ticket` — a one-time ticket to open the block world's socket.
     WorldTicket,
+    /// `GET /world` — whether this box has Block Builder (boxes without it answer 404).
+    WorldInfo,
     /// `GET /game-chat` — match-chat lines for one game.
     GameChat,
     /// `GET /photo-comments` — comments on one photo blob.
@@ -330,6 +332,7 @@ pub fn route(path: &str) -> Route {
         "/missed-notes" => Route::MissedNotes,
         "/games" => Route::Games,
         "/world/ticket" => Route::WorldTicket,
+        "/world" => Route::WorldInfo,
         "/game-chat" => Route::GameChat,
         "/photo-comments" => Route::PhotoComments,
         "/photo-posts" => Route::PhotoPosts,
@@ -581,6 +584,7 @@ pub(crate) fn neighborhood_refuses_route(r: &Route) -> bool {
         r,
         Route::Chores
             | Route::WorldTicket
+            | Route::WorldInfo
             | Route::Locations
             | Route::HouseholdDevices
             | Route::MonitoringConversations

@@ -132,6 +132,68 @@ fn edits_are_checked_before_they_are_kept() {
 }
 
 #[test]
+fn towering_up_checks_where_you_are_as_you_place() {
+    // Look straight down, jump, and place under your feet: mid-jump your
+    // feet are a block up for only about 0.3 s, while the last position
+    // you sent may be 0.1 s old. A change that says where you are is
+    // checked against that; one that does not, against the old position.
+    let dir = scratch("tower");
+    let world = World::open(&dir);
+    let (a, _rx_a, _) = world.join("Ann").unwrap();
+    let (b, rx_b, _) = world.join("Ben").unwrap();
+    let (x, z) = (120usize, 120usize);
+    let floor = 30usize;
+    {
+        let mut inner = world.lock();
+        for y in floor + 1..HEIGHT {
+            for zz in z - 3..z + 3 {
+                for xx in x - 3..x + 3 {
+                    inner.blocks[index(xx, y, zz)] = AIR;
+                }
+            }
+        }
+        inner.blocks[index(x, floor, z)] = STONE;
+    }
+    let (fx, fz) = (x as f32 + 0.5, z as f32 + 0.5);
+    let mut feet = floor as f32 + 1.0;
+    // Standing on the floor, as last sent.
+    world.handle(a, &json!({ "t": "pos", "p": [fx, feet, fz, 0, -1.55] }).to_string());
+    let set = |y: usize, p: Option<f32>| {
+        let mut m = json!({ "t": "set", "x": x, "y": y, "z": z, "b": PLANKS });
+        if let Some(py) = p {
+            m["p"] = json!([fx, py, fz, 0, -1.55]);
+        }
+        world.handle(a, &m.to_string()).map(|m| text(&m)["no"].as_str().unwrap_or("").to_string())
+    };
+    // Without a position: checked against the old one, so refused.
+    assert_eq!(set(floor + 1, None).as_deref(), Some("Someone is standing there."));
+    // Still refused when the position sent says the feet are in that block.
+    assert_eq!(set(floor + 1, Some(feet + 0.6)).as_deref(), Some("Someone is standing there."));
+    // Climb to the top of the map: each block placed mid-jump, 1.1 up.
+    let mut placed = 0;
+    for y in floor + 1..HEIGHT {
+        assert_eq!(set(y, Some(feet + 1.1)), None, "block at height {y}");
+        feet += 1.0;
+        placed += 1;
+        // Land on it (the next ordinary position), as the page does.
+        world.handle(a, &json!({ "t": "pos", "p": [fx, feet, fz, 0, -1.55] }).to_string());
+        // Let the edit allowance refill as a person's would (about 5 a second).
+        let mut inner = world.lock();
+        inner.players.get_mut(&a).unwrap().edits = Bucket::new(EDITS_PER_SECOND, EDIT_BURST);
+    }
+    assert!(placed >= 10, "climbed {placed}");
+    for y in floor + 1..HEIGHT {
+        assert_eq!(world.block(x, y, z), PLANKS);
+    }
+    // Ben saw Ann move up with each block.
+    let ups = rx_b.try_iter().map(|m| text(&m)).filter(|v| v["t"] == "pos" && v["id"] == a).count();
+    assert!(ups >= placed, "{ups} positions seen for {placed} blocks");
+    world.leave(a);
+    world.leave(b);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn the_world_is_saved_and_opened_again() {
     let dir = scratch("reopen");
     let world = World::open(&dir);

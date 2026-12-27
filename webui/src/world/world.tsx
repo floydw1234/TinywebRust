@@ -33,12 +33,18 @@ export default function World({ onLeave }: { onLeave: () => void }) {
   const [muted, setMuted] = useState(storedMute)
   const touch = typeof window !== 'undefined' && matchMedia('(pointer: coarse)').matches
 
-  // The tab says where you are while you play.
+  // The tab says where you are while you play, and the game fills the
+  // whole screen: on iPhones the page then reaches under the notch and the
+  // home bar, and the controls keep clear of them (house.css, safe-area).
   useEffect(() => {
     const before = document.title
     document.title = 'Block Builder · TinyWeb'
+    const meta = document.querySelector<HTMLMetaElement>('meta[name="viewport"]')
+    const viewport = meta?.content
+    if (meta && viewport && !/viewport-fit/.test(viewport)) meta.content = `${viewport}, viewport-fit=cover`
     return () => {
       document.title = before
+      if (meta && viewport !== undefined) meta.content = viewport
     }
   }, [])
 
@@ -71,9 +77,9 @@ export default function World({ onLeave }: { onLeave: () => void }) {
     }
     const v = new WorldView(el, {
       sendPosition: (p: Pos) => send({ t: 'pos', p }),
-      sendEdit: (x, y, z, b) => {
+      sendEdit: (x, y, z, b, p) => {
         if (ws?.readyState !== WebSocket.OPEN) setNotice('Not connected: that change was not kept.')
-        send({ t: 'set', x, y, z, b })
+        send({ t: 'set', x, y, z, b, p })
       },
       onProgress: (d) => setProgress(d),
       onSelect: (i) => setSelected(i),
@@ -216,6 +222,18 @@ export default function World({ onLeave }: { onLeave: () => void }) {
   // Drawn all the way: playing.
   const shown: Status = status === 'drawing' && progress >= 1 ? 'playing' : status
 
+  // Pressing a button keeps it (so holding repeats, and a finger sliding off lets go).
+  const press = (what: 'place' | 'break') => (e: React.PointerEvent) => {
+    e.preventDefault()
+    ;(e.currentTarget as HTMLElement).releasePointerCapture?.(e.pointerId)
+    if (what === 'place') view.current?.pressPlace()
+    else view.current?.pressBreak()
+  }
+  const letGo = (what: 'place' | 'break') => () => {
+    if (what === 'place') view.current?.releasePlace()
+    else view.current?.releaseBreak()
+  }
+
   const hold = (on: boolean) => (e: React.PointerEvent) => {
     e.preventDefault()
     view.current?.setJump(on)
@@ -296,10 +314,10 @@ export default function World({ onLeave }: { onLeave: () => void }) {
             Move
           </div>
           <div className="world-touch">
-            <button type="button" className="world-btn" onPointerDown={() => view.current?.breakBlock()}>
+            <button type="button" className="world-btn" onPointerDown={press('break')} onPointerUp={letGo('break')} onPointerCancel={letGo('break')} onPointerLeave={letGo('break')}>
               Break
             </button>
-            <button type="button" className="world-btn" onPointerDown={() => view.current?.placeBlock()}>
+            <button type="button" className="world-btn" onPointerDown={press('place')} onPointerUp={letGo('place')} onPointerCancel={letGo('place')} onPointerLeave={letGo('place')}>
               Place
             </button>
             <button type="button" className="world-btn" onPointerDown={hold(true)} onPointerUp={hold(false)} onPointerCancel={hold(false)} onPointerLeave={hold(false)}>

@@ -19892,6 +19892,29 @@ fn a_household_browser_or_a_phone_gets_a_world_ticket_and_no_one_else() {
 }
 
 #[test]
+fn a_member_can_ask_whether_the_box_has_block_builder() {
+    let (state, parent, child) = blob_state("world-info");
+    let browser = household_browser(&state, &parent, 0x63);
+    for resp in [
+        handle_request(&state, &signed_json(&child, "GET", "/world", serde_json::json!({}))),
+        handle_request(&state, &web_signed(&browser, "GET", "/world", "", b"")),
+    ] {
+        assert_eq!(resp.status, 200, "{}", String::from_utf8_lossy(&resp.body));
+        let info: serde_json::Value = serde_json::from_slice(&resp.body).unwrap();
+        assert_eq!(info["game"], "block-builder");
+        assert_eq!(info["protocol"], crate::world::PROTOCOL);
+        assert_eq!(info["size"], serde_json::json!([256, 256, 64]));
+    }
+    // Asking makes no world: only a ticket does.
+    assert!(!crate::world::world_dir(&state).join("world.bin").exists());
+    assert_eq!(handle_request(&state, &bare_request("GET", "/world")).status, 401);
+    assert_eq!(handle_request(&state, &signed_json(&child, "POST", "/world", serde_json::json!({}))).status, 405);
+    let uploads = signed_in_browser(&state, &parent, 0x64);
+    assert_eq!(handle_request(&state, &web_signed(&uploads, "GET", "/world", "", b"")).status, 403);
+    let _ = std::fs::remove_dir_all(&state.blob_dir);
+}
+
+#[test]
 fn only_the_world_code_opens_beside_the_home_page() {
     use crate::api::bench::is_world_chunk;
     assert!(is_world_chunk("/assets/world-B1x_9-z.js"));

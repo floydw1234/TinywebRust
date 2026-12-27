@@ -63,7 +63,7 @@ async function join(name, i, phone) {
     phone ? { ...devices['iPhone 13'], ignoreHTTPSErrors: true } : { ignoreHTTPSErrors: true, viewport: { width: 1280, height: 800 } },
   )
   const page = await context.newPage()
-  const p = { name, page, phone, framesIn: 0, bytesIn: 0, framesOut: 0, bytesOut: 0, sockets: 0 }
+  const p = { name, page, phone, framesIn: 0, bytesIn: 0, framesOut: 0, bytesOut: 0, sockets: 0, refusals: 0, why: [] }
   page.on('console', (m) => { if (m.type() === 'error') errors.push(`${name}: ${m.text()}`) })
   page.on('pageerror', (e) => errors.push(`${name}: page error: ${e.message}`))
   page.on('request', (r) => {
@@ -71,7 +71,14 @@ async function join(name, i, phone) {
   })
   page.on('websocket', (ws) => {
     p.sockets++
-    ws.on('framereceived', (f) => { p.framesIn++; p.bytesIn += typeof f.payload === 'string' ? Buffer.byteLength(f.payload) : f.payload.length })
+    ws.on('framereceived', (f) => {
+      p.framesIn++
+      p.bytesIn += typeof f.payload === 'string' ? Buffer.byteLength(f.payload) : f.payload.length
+      if (typeof f.payload === 'string' && f.payload.includes('"no":')) {
+        p.refusals++
+        if (p.why.length < 5) p.why.push(f.payload)
+      }
+    })
     ws.on('framesent', (f) => { p.framesOut++; p.bytesOut += typeof f.payload === 'string' ? Buffer.byteLength(f.payload) : f.payload.length })
   })
   await page.goto(PAGE)
@@ -171,6 +178,93 @@ try {
     return await ann.page.locator('.world-notice').innerText()
   })
 
+  // Towering up: look straight down, hold Jump, and place under your feet,
+  // with 120 ms added to everything Ann sends (as over a slow connection).
+  const climb = { column: null, start: 0 }
+  await attempt('towering up by tapping Place during jumps, 120 ms behind', async () => {
+    const found = await ann.page.evaluate(() => {
+      const v = window.worldProbe
+      const me = v.probe().me
+      const H = 64
+      for (let r = 3; r < 16; r++) {
+        for (let dx = -r; dx <= r; dx++) {
+          for (let dz = -r; dz <= r; dz++) {
+            if (Math.max(Math.abs(dx), Math.abs(dz)) !== r) continue
+            const x = Math.floor(me.x) + dx
+            const z = Math.floor(me.z) + dz
+            let g = H - 1
+            while (g > 0 && v.blockAt(x, g, z) === 0) g--
+            if (g > 48 || v.blockAt(x, g, z) === 6) continue
+            // Clear of everyone else: the box will not place a block inside anyone.
+            if (v.probe().others.some((o) => Math.abs(o.x - (x + 0.5)) < 2.5 && Math.abs(o.z - (z + 0.5)) < 2.5)) continue
+            return { x, z, g }
+          }
+        }
+      }
+      return null
+    })
+    if (!found) throw new Error('no open column near Ann')
+    climb.column = found
+    await ann.page.evaluate(([x, g, z]) => {
+      const send = WebSocket.prototype.send
+      WebSocket.prototype.send = function (data) { setTimeout(() => send.call(this, data), 120) }
+      const v = window.worldProbe
+      v.select(6) // planks
+      v.standAt(x + 0.5, g + 1, z + 0.5)
+      v.look(0, 5) // straight down
+    }, [found.x, found.g, found.z])
+    await until('Ann standing on the column', async () => {
+      const me = (await probe(ann)).me
+      return me.onGround && Math.abs(me.y - (found.g + 1)) < 0.01
+    })
+    await sleep(400)
+    const before = ann.refusals
+    climb.start = (await probe(ann)).me.y
+    await ann.page.evaluate(() => window.worldProbe.setJump(true))
+    const t0 = Date.now()
+    while ((await probe(ann)).me.y < climb.start + 10 && Date.now() - t0 < 20000) {
+      await ann.page.evaluate(() => window.worldProbe.pressPlace())
+      await sleep(40)
+      await ann.page.evaluate(() => window.worldProbe.releasePlace())
+      await sleep(110)
+    }
+    await ann.page.evaluate(() => window.worldProbe.setJump(false))
+    await sleep(800)
+    const me = (await probe(ann)).me
+    const rose = Math.round(me.y - climb.start)
+    if (rose < 10) throw new Error(`rose only ${rose} blocks in 20 s`)
+    if (ann.refusals !== before) throw new Error(`${ann.refusals - before} placements refused by the box: ${ann.why.join(' | ')}`)
+    return `rose ${rose} blocks, none refused`
+  })
+  await attempt('towering up to the top of the map by holding Place and Jump, 120 ms behind', async () => {
+    const before = ann.refusals
+    const from = (await probe(ann)).me.y
+    await ann.page.evaluate(() => { window.worldProbe.setJump(true); window.worldProbe.pressPlace() })
+    const t0 = Date.now()
+    let last = from
+    let still = Date.now()
+    while (Date.now() - t0 < 30000) {
+      await sleep(250)
+      const y = (await probe(ann)).me.y
+      if (y > last + 0.5) { last = y; still = Date.now() }
+      if (Date.now() - still > 2500) break
+    }
+    await ann.page.evaluate(() => { window.worldProbe.releasePlace(); window.worldProbe.setJump(false) })
+    await sleep(1000)
+    const { x, z, g } = climb.column
+    // Ben sees the whole column, every block of it kept by the box.
+    let top = g
+    while (top + 1 < 64 && (await blockAt(ben, x, top + 1, z)) === 7) top++
+    if (top !== 63) throw new Error(`the column stops at ${top} (Ann at ${(await probe(ann)).me.y.toFixed(2)})`)
+    for (let y = g + 1; y <= 63; y++) {
+      if ((await blockAt(ann, x, y, z)) !== 7) throw new Error(`Ann's copy is missing the block at ${y}`)
+    }
+    if (ann.refusals !== before) throw new Error(`${ann.refusals - before} placements refused by the box: ${ann.why.join(' | ')}`)
+    await ann.page.evaluate(() => { window.worldProbe.standAt(window.worldProbe.probe().me.x + 3, 64, window.worldProbe.probe().me.z) })
+    return `held from ${Math.round(from)} to the top: column ${g + 1}..63, ${63 - g} blocks, none refused`
+  })
+
+  if (process.env.CLIMB_ONLY) throw new Error('CLIMB_ONLY: stopping after the climb')
   // Four more, the last on an iPhone-sized screen with touch.
   const rest = []
   for (let i = 2; i < NAMES.length; i++) rest.push(await join(NAMES[i], i, i === NAMES.length - 1))

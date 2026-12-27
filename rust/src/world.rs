@@ -15,6 +15,22 @@
 //! inside anyone) before it keeps it and passes it on. Where people are
 //! is passed on about ten times a second and never stored.
 //!
+//! Messages (JSON text; the map is the one binary message). Another
+//! program (the native iPhone app) speaks these too, so they only grow:
+//! new fields are optional and old ones keep their meaning.
+//! - From a person: `{"t":"pos","p":[x,y,z,yaw,pitch]}` about ten times
+//!   a second; `{"t":"set","x","y","z","b","p"}` to place kind `b` (1..8)
+//!   or break (`b` 0). `p`, where they are at that moment, is optional
+//!   but should be sent: the "not inside anyone" and reach checks use it.
+//! - From the box: `hello` {you, name, spawn, players, size, reach}, then
+//!   the map (binary: a 1, then (kind, run as LEB128) pairs, x fastest,
+//!   then z, then y), then `join`, `leave`, `pos` {id, p}, `set`
+//!   {x, y, z, b, by} or, refused, `set` {x, y, z, b: what is really
+//!   there, no: why}, and `full` {why}.
+//! - `GET /world` (signed like any request) says whether this box has
+//!   Block Builder: 200 `{"game":"block-builder","protocol":1,...}`.
+//!   Boxes without it answer 404.
+//!
 //! The map is saved at most once a second, to a checksummed file written
 //! beside the old one and renamed over it, so a crash or a restart leaves
 //! the last save whole (and the one before it as a fallback).
@@ -65,6 +81,9 @@ pub const TICKET_SECONDS: u64 = 30;
 /// How far from someone's eyes they may place or break, in blocks (the
 /// page lets them reach 6; this allows for where they were a moment ago).
 pub const REACH: f32 = 8.0;
+/// The socket's message set (see the top of this file). Raised only if an
+/// old program could no longer play; new optional fields keep it.
+pub const PROTOCOL: u32 = 1;
 /// Block changes a second one person may make, and how many at once.
 const EDITS_PER_SECOND: f32 = 12.0;
 const EDIT_BURST: f32 = 24.0;
@@ -476,21 +495,7 @@ impl World {
         let msg: Value = serde_json::from_str(text).ok()?;
         match msg.get("t")?.as_str()? {
             "pos" => {
-                let p = msg.get("p")?.as_array()?;
-                if p.len() != 5 {
-                    return None;
-                }
-                let mut v = [0f32; 5];
-                for (slot, n) in v.iter_mut().zip(p) {
-                    let f = n.as_f64()? as f32;
-                    if !f.is_finite() {
-                        return None;
-                    }
-                    *slot = f;
-                }
-                v[0] = v[0].clamp(0.0, WIDTH as f32);
-                v[1] = v[1].clamp(-8.0, HEIGHT as f32 + 16.0);
-                v[2] = v[2].clamp(0.0, DEPTH as f32);
+                let v = parse_pos(msg.get("p")?)?;
                 let mut inner = self.lock();
                 let player = inner.players.get_mut(&id)?;
                 if !player.moves.take() {
@@ -505,7 +510,18 @@ impl World {
                 let coord = |k: &str| msg.get(k).and_then(Value::as_i64);
                 let (x, y, z) = (coord("x")?, coord("y")?, coord("z")?);
                 let kind = msg.get("b")?.as_u64()?;
+                // Where they are as they make the change (optional, so older
+                // pages still work): checked against that, not a position
+                // up to a tenth of a second old. Mid-jump that is a block.
+                let at = msg.get("p").and_then(parse_pos);
                 let mut inner = self.lock();
+                if let Some(v) = at {
+                    if let Some(player) = inner.players.get_mut(&id) {
+                        player.pos = Some(v);
+                    }
+                    let moved = Message::text(json!({ "t": "pos", "id": id, "p": round(v) }).to_string());
+                    broadcast(&mut inner, Some(id), &moved);
+                }
                 match check_edit(&mut inner, id, x, y, z, kind) {
                     Ok(()) => {
                         let (ux, uy, uz) = (x as usize, y as usize, z as usize);
@@ -526,6 +542,27 @@ impl World {
             _ => None,
         }
     }
+}
+
+/// A position as people send it, `[x, y, z, yaw, pitch]`, kept to the map
+/// (a little above and below it, for jumps and falls).
+fn parse_pos(p: &Value) -> Option<[f32; 5]> {
+    let p = p.as_array()?;
+    if p.len() != 5 {
+        return None;
+    }
+    let mut v = [0f32; 5];
+    for (slot, n) in v.iter_mut().zip(p) {
+        let f = n.as_f64()? as f32;
+        if !f.is_finite() {
+            return None;
+        }
+        *slot = f;
+    }
+    v[0] = v[0].clamp(0.0, WIDTH as f32);
+    v[1] = v[1].clamp(-8.0, HEIGHT as f32 + 16.0);
+    v[2] = v[2].clamp(0.0, DEPTH as f32);
+    Some(v)
 }
 
 fn round(p: [f32; 5]) -> [f32; 5] {
@@ -605,6 +642,33 @@ fn tickets() -> std::sync::MutexGuard<'static, HashMap<String, Ticket>> {
 
 /// `POST /world/ticket`: a member, or a browser signed in for the
 /// household, gets a ticket to open the world's socket once.
+/// `GET /world`: whether this box has Block Builder, for the apps to show
+/// its tile or not. Signed like any request; a box without the game has
+/// no such route and answers 404, as a neighborhood does here.
+pub fn handle_info(state: &ApiState, request: &Request) -> Response {
+    if request.method != "GET" {
+        return Response::json_error(405, "Method Not Allowed");
+    }
+    if state.is_neighborhood {
+        return Response::json_error(404, "Not Found in the neighborhood");
+    }
+    if let Err(r) = crate::api::auth::authenticate_enrolled_or_web_pass(state, request, crate::webpass::Scope::Household, "world info") {
+        return r;
+    }
+    Response::json(
+        200,
+        json!({
+            "game": "block-builder",
+            "name": "Block Builder",
+            "protocol": PROTOCOL,
+            "size": [WIDTH, DEPTH, HEIGHT],
+            "reach": REACH,
+            "kinds": [*PLACEABLE.start(), *PLACEABLE.end()],
+        })
+        .to_string(),
+    )
+}
+
 pub fn handle_ticket(state: &ApiState, request: &Request) -> Response {
     if request.method != "POST" {
         return Response::json_error(405, "Method Not Allowed");

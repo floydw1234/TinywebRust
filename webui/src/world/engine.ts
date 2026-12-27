@@ -21,8 +21,8 @@ export type SoundEvent =
 export interface Callbacks {
   /** Where you are now, about ten times a second while you move. */
   sendPosition(p: Pos): void
-  /** A block you placed (kind) or broke (0). */
-  sendEdit(x: number, y: number, z: number, b: number): void
+  /** A block you placed (kind) or broke (0), with where you are at that moment. */
+  sendEdit(x: number, y: number, z: number, b: number, p: Pos): void
   /** How much of the world is drawn, 0 to 1. */
   onProgress(done: number): void
   /** The kind in your hand changed. */
@@ -44,6 +44,10 @@ interface Other {
 const SKY = 0x9fd4f5
 const REACH = 6
 const SEND_EVERY = 0.1
+/** Held Place or Break goes again this often (seconds). */
+const REPEAT_EVERY = 0.2
+/** After a quick tap, how long a blocked Place keeps trying (seconds): a tap a moment early in a jump still lands. */
+const TAP_GRACE = 0.35
 
 function personColour(id: number): number {
   const hues = [0.0, 0.08, 0.15, 0.55, 0.62, 0.75, 0.85, 0.33]
@@ -89,6 +93,12 @@ export class WorldView {
   // The glass pattern carries its own see-through: clear panes, firmer frame.
   private glassMaterial = new THREE.MeshBasicMaterial({ vertexColors: true, map: this.atlas, transparent: true, opacity: 0.9, depthWrite: false })
   private walked = 0
+  // Holding Place or Break repeats; a quick tap keeps trying briefly if you are in the way.
+  private placeHeld = false
+  private breakHeld = false
+  private placeGrace = 0
+  private breakGrace = 0
+  private actionWait = 0
   private outline: THREE.LineSegments
   private others = new Map<number, Other>()
   private body: Body | null = null
@@ -288,28 +298,93 @@ export class WorldView {
     this.cb.onSelect(this.selected)
   }
 
-  breakBlock() {
+  /** Breaks the block under the crosshair, if there is one. */
+  breakBlock(): 'done' | 'none' {
     const t = this.target
-    if (!t) return
+    if (!t || !this.body) return 'none'
     const b = this.blockAt(t.x, t.y, t.z)
-    if (b === AIR || b === BEDROCK) return
+    if (b === AIR || b === BEDROCK) return 'none'
     this.setBlock(t.x, t.y, t.z, AIR)
-    this.cb.sendEdit(t.x, t.y, t.z, AIR)
+    this.cb.sendEdit(t.x, t.y, t.z, AIR, this.positionNow(this.body))
     this.cb.onSound?.({ kind: 'break', block: b })
+    return 'done'
   }
 
-  placeBlock() {
+  /** Places the block in hand against the one under the crosshair; 'blocked' when you are in the way. */
+  placeBlock(): 'done' | 'blocked' | 'none' {
     const t = this.target
-    if (!t || !this.body) return
+    if (!t || !this.body) return 'none'
     const x = t.x + t.nx
     const y = t.y + t.ny
     const z = t.z + t.nz
-    if (y < 1 || y >= this.size.h || this.blockAt(x, y, z) !== AIR) return
-    if (blockInBody(this.body, x, y, z)) return
+    if (y < 1 || y >= this.size.h || this.blockAt(x, y, z) !== AIR) return 'none'
+    if (blockInBody(this.body, x, y, z)) return 'blocked'
     const kind = KINDS[this.selected].id
     this.setBlock(x, y, z, kind)
-    this.cb.sendEdit(x, y, z, kind)
+    // The box checks the block against where you are right now, not where
+    // you last said you were: mid-jump that differs by a block.
+    this.cb.sendEdit(x, y, z, kind, this.positionNow(this.body))
     this.cb.onSound?.({ kind: 'place', block: kind })
+    return 'done'
+  }
+
+  /** Place pressed (mouse, touch button or test): tries now, then again while held. */
+  pressPlace() {
+    this.placeHeld = true
+    this.placeGrace = TAP_GRACE
+    this.actionWait = 0
+    this.tryHeld()
+  }
+
+  releasePlace() {
+    this.placeHeld = false
+  }
+
+  pressBreak() {
+    this.breakHeld = true
+    this.breakGrace = TAP_GRACE
+    this.actionWait = 0
+    this.tryHeld()
+  }
+
+  releaseBreak() {
+    this.breakHeld = false
+  }
+
+  private releaseAll() {
+    this.placeHeld = false
+    this.breakHeld = false
+    this.placeGrace = 0
+    this.breakGrace = 0
+  }
+
+  /** One go at a held (or just tapped) Place or Break, if it is time. */
+  private tryHeld() {
+    if (this.actionWait > 0) return
+    if (this.placeHeld || this.placeGrace > 0) {
+      if (this.placeBlock() === 'done') {
+        this.actionWait = REPEAT_EVERY
+        this.placeGrace = 0
+      }
+      // Blocked (you are still in the way) or nothing in reach: try again next frame.
+      return
+    }
+    if (this.breakHeld || this.breakGrace > 0) {
+      if (this.breakBlock() === 'done') {
+        this.actionWait = REPEAT_EVERY
+        this.breakGrace = 0
+      }
+    }
+  }
+
+  /** For the live test only (scripts/labproof_world.mjs): stand at a spot. */
+  standAt(x: number, y: number, z: number) {
+    if (!this.body) return
+    Object.assign(this.body, { x, y, z, vx: 0, vy: 0, vz: 0 })
+  }
+
+  private positionNow(body: Body): Pos {
+    return [body.x, body.y, body.z, this.yaw, this.pitch].map((v) => Math.round(v * 100) / 100) as Pos
   }
 
   setStick(x: number, y: number) {
@@ -342,20 +417,30 @@ export class WorldView {
       if (n >= 1 && n <= KINDS.length) this.select(n - 1)
     })
     on(window, 'keyup', (e: KeyboardEvent) => this.keys.delete(e.code))
-    on(window, 'blur', () => this.keys.clear())
+    on(window, 'blur', () => {
+      this.keys.clear()
+      this.releaseAll()
+    })
     on(this.canvas, 'click', () => {
       if (matchMedia('(pointer: fine)').matches && document.pointerLockElement !== this.canvas) {
         void this.canvas.requestPointerLock?.()
       }
     })
-    on(document, 'pointerlockchange', () => this.cb.onLock(document.pointerLockElement === this.canvas))
+    on(document, 'pointerlockchange', () => {
+      if (document.pointerLockElement !== this.canvas) this.releaseAll()
+      this.cb.onLock(document.pointerLockElement === this.canvas)
+    })
     on(document, 'mousemove', (e: MouseEvent) => {
       if (document.pointerLockElement === this.canvas) this.look(e.movementX * 0.0025, e.movementY * 0.0025)
     })
     on(this.canvas, 'mousedown', (e: MouseEvent) => {
       if (document.pointerLockElement !== this.canvas) return
-      if (e.button === 0) this.breakBlock()
-      if (e.button === 2) this.placeBlock()
+      if (e.button === 0) this.pressBreak()
+      if (e.button === 2) this.pressPlace()
+    })
+    on(document, 'mouseup', (e: MouseEvent) => {
+      if (e.button === 0) this.releaseBreak()
+      if (e.button === 2) this.releasePlace()
     })
     on(this.canvas, 'contextmenu', (e: Event) => e.preventDefault())
     on(this.canvas, 'wheel', (e: WheelEvent) => {
@@ -485,6 +570,11 @@ export class WorldView {
     this.target = aim(this.blocks, this.size, body.x, body.y + EYES, body.z, dir.x, dir.y, dir.z, REACH)
     this.outline.visible = !!this.target
     if (this.target) this.outline.position.set(this.target.x + 0.5, this.target.y + 0.5, this.target.z + 0.5)
+    // Held or just-tapped Place and Break, now that you and the crosshair are where they are.
+    this.actionWait = Math.max(0, this.actionWait - dt)
+    this.placeGrace = Math.max(0, this.placeGrace - dt)
+    this.breakGrace = Math.max(0, this.breakGrace - dt)
+    this.tryHeld()
     // Everyone else glides to where they last said they were.
     const k = 1 - Math.exp(-dt * 12)
     for (const o of this.others.values()) {

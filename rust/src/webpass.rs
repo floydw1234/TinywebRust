@@ -138,6 +138,7 @@ impl Scope {
             R::Games | R::GameChat => method == "GET",
             // The block world: a ticket to open its socket.
             R::WorldTicket => method == "POST",
+            R::WorldInfo => method == "GET",
             // Living Room.
             R::Blob { .. } => method == "GET" || method == "HEAD",
             R::WatchItem { .. } => method == "DELETE",
