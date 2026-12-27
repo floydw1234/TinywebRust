@@ -141,9 +141,22 @@ textarea{width:100%;min-height:88px;padding:8px 12px;border:1px solid var(--edge
 .world-hotbar button{width:44px;height:44px;padding:5px;border:2px solid transparent;border-radius:9px;background:none;cursor:pointer;touch-action:manipulation}
 .world-hotbar button.on{border-color:#fff}
 .world-hotbar span{display:block;width:100%;height:100%;border-radius:4px;box-shadow:inset 0 0 0 1px #0003}
-.world-stick{position:absolute;left:max(24px,env(safe-area-inset-left));bottom:max(84px,calc(env(safe-area-inset-bottom) + 72px));width:110px;height:110px;border-radius:50%;border:2px dashed #fff8;display:grid;place-items:center;color:#fffc;font-size:13px;pointer-events:none}
-.world-touch{position:absolute;right:max(14px,env(safe-area-inset-right));bottom:max(84px,calc(env(safe-area-inset-bottom) + 72px));display:grid;grid-template-columns:auto auto;gap:10px}
-.world-touch .world-btn{min-width:76px;min-height:56px}
-.world-touch .world-btn:last-child{grid-column:1/-1}
 .world-loading{padding:24px}
+/* Touch: Move (bottom left) and Jump (bottom right) are the only thumb controls; the screen itself taps, holds and drags. */
+.world-icon{width:44px;min-width:44px;padding:0;display:grid;place-items:center}
+.world--app .world-bar{padding-right:calc(max(10px,env(safe-area-inset-right)) + 56px)}
+.world-stick{position:absolute;left:max(20px,calc(env(safe-area-inset-left) + 8px));bottom:calc(max(12px,env(safe-area-inset-bottom)) + 66px);width:100px;height:100px;border-radius:50%;border:2px dashed #fff8;background:#0002;display:grid;place-items:center;color:#fffc;font-size:12px;pointer-events:none}
+.world-jump{position:absolute;right:max(20px,calc(env(safe-area-inset-right) + 8px));bottom:calc(max(12px,env(safe-area-inset-bottom)) + 80px);width:68px;height:68px;padding:0;border-radius:50%;background:#0005}
+.world-hint{position:absolute;left:50%;top:max(64px,calc(env(safe-area-inset-top) + 56px));transform:translateX(-50%);padding:6px 12px;border-radius:10px;background:#0007;font-size:13px;white-space:nowrap;pointer-events:none;animation:world-hint 6s forwards}
+@keyframes world-hint{0%,75%{opacity:1}100%{opacity:0}}
+/* A phone held sideways: smaller controls in the bottom corners, beside the block bar, clear of the notch and the home bar. */
+@media (orientation:landscape) and (max-height:500px){
+.world-stick{left:max(16px,calc(env(safe-area-inset-left) + 4px));bottom:max(10px,env(safe-area-inset-bottom));width:84px;height:84px}
+.world-jump{right:max(16px,calc(env(safe-area-inset-right) + 4px));bottom:max(14px,calc(env(safe-area-inset-bottom) + 2px));width:58px;height:58px;background:#0004}
+.world-hotbar{bottom:max(6px,env(safe-area-inset-bottom));padding:3px;gap:2px;background:#0005}
+.world-hotbar button{width:40px;height:40px;padding:5px}
+.world-bar{padding-top:max(6px,env(safe-area-inset-top))}
+.world-bar .world-btn{min-height:40px}
+.world-bar .world-icon{width:40px;min-width:40px}
+}
 @media (max-width:520px){.world-hotbar button{width:38px;height:38px;padding:4px}.world-people li{font-size:12px}}

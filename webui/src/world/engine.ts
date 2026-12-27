@@ -31,7 +31,31 @@ export interface Callbacks {
   onLock(locked: boolean): void
   /** You placed, broke, stepped or landed. */
   onSound?(e: SoundEvent): void
+  /** Where the Move stick is on screen (touch): only touches starting there walk. */
+  stickZone?(): DOMRect | null
 }
+
+/** A finger on the screen (not on a button). */
+interface Finger {
+  kind: 'stick' | 'screen'
+  x0: number
+  y0: number
+  x: number
+  y: number
+  /** When it went down (performance.now(), ms). */
+  t0: number
+  /** Moved far enough to be a drag: it only looks from then on. */
+  moved: boolean
+  /** Held still long enough: it breaks what is under it. */
+  holding: boolean
+}
+
+/** Touch gestures: a tap is short and still; a hold is still and long; anything that moves is a drag. */
+const TAP_MS = 250
+const HOLD_MS = 350
+/** The held block shows a moment before it goes. */
+const PREVIEW_MS = 120
+const STILL_PX = 10
 
 interface Other {
   name: string
@@ -114,8 +138,16 @@ export class WorldView {
   private last = 0
   private running = false
   selected = 0
-  /** Walking into a one-block step jumps by itself (on for touch screens; the stick only). */
-  autoJump = typeof window !== 'undefined' && !!window.matchMedia?.('(pointer: coarse)').matches
+  /** Touch controls in use (tap, hold, drag), not a mouse: set by the page from the last input. */
+  touchMode = typeof window !== 'undefined' && !!window.matchMedia?.('(pointer: coarse)').matches
+  /** Walking into a one-block step jumps by itself (on for touch; the stick only). */
+  autoJump = this.touchMode
+  private fingers = new Map<number, Finger>()
+  /** Where a tap asked for a block (screen point), while its retry lasts. */
+  private placeAim: { x: number; y: number } | null = null
+  /** The finger held down to break (screen point). */
+  private breakAim: { x: number; y: number } | null = null
+  private holdBox: THREE.Mesh
   private cleanups: (() => void)[] = []
 
   private canvas: HTMLCanvasElement
@@ -133,6 +165,14 @@ export class WorldView {
     this.outline = new THREE.LineSegments(box, new THREE.LineBasicMaterial({ color: 0x111111, transparent: true, opacity: 0.6 }))
     this.outline.visible = false
     this.scene.add(this.outline)
+    // The block a finger is holding: a light box over it, so people see what will go.
+    this.holdBox = new THREE.Mesh(
+      new THREE.BoxGeometry(1.02, 1.02, 1.02),
+      new THREE.MeshBasicMaterial({ color: 0xffffff, transparent: true, opacity: 0.35, depthWrite: false }),
+    )
+    this.holdBox.visible = false
+    this.holdBox.renderOrder = 2
+    this.scene.add(this.holdBox)
     this.listen()
   }
 
@@ -301,8 +341,7 @@ export class WorldView {
   }
 
   /** Breaks the block under the crosshair, if there is one. */
-  breakBlock(): 'done' | 'none' {
-    const t = this.target
+  breakBlock(t: Hit | null = this.target): 'done' | 'none' {
     if (!t || !this.body) return 'none'
     const b = this.blockAt(t.x, t.y, t.z)
     if (b === AIR || b === BEDROCK) return 'none'
@@ -313,8 +352,7 @@ export class WorldView {
   }
 
   /** Places the block in hand against the one under the crosshair; 'blocked' when you are in the way. */
-  placeBlock(): 'done' | 'blocked' | 'none' {
-    const t = this.target
+  placeBlock(t: Hit | null = this.target): 'done' | 'blocked' | 'none' {
     if (!t || !this.body) return 'none'
     const x = t.x + t.nx
     const y = t.y + t.ny
@@ -358,25 +396,54 @@ export class WorldView {
     this.breakHeld = false
     this.placeGrace = 0
     this.breakGrace = 0
+    this.placeAim = null
+    this.breakAim = null
   }
 
   /** One go at a held (or just tapped) Place or Break, if it is time. */
   private tryHeld() {
     if (this.actionWait > 0) return
     if (this.placeHeld || this.placeGrace > 0) {
-      if (this.placeBlock() === 'done') {
+      const t = this.placeAim ? this.aimAt(this.placeAim.x, this.placeAim.y) : this.target
+      if (this.placeBlock(t) === 'done') {
         this.actionWait = REPEAT_EVERY
         this.placeGrace = 0
+        this.placeAim = null
       }
       // Blocked (you are still in the way) or nothing in reach: try again next frame.
       return
     }
     if (this.breakHeld || this.breakGrace > 0) {
-      if (this.breakBlock() === 'done') {
+      const t = this.breakAim ? this.aimAt(this.breakAim.x, this.breakAim.y) : this.target
+      if (this.breakBlock(t) === 'done') {
         this.actionWait = REPEAT_EVERY
         this.breakGrace = 0
       }
     }
+  }
+
+  /** The block under a point on the screen (client pixels), and the face there. */
+  aimAt(px: number, py: number): Hit | null {
+    if (!this.body) return null
+    const r = this.canvas.getBoundingClientRect()
+    if (r.width === 0 || r.height === 0) return null
+    // The camera as you look now, not as the last frame drew it: a tap
+    // can come between frames, right after a turn.
+    this.camera.position.set(this.body.x, this.body.y + EYES, this.body.z)
+    this.camera.rotation.set(this.pitch, this.yaw, 0, 'YXZ')
+    this.camera.updateMatrixWorld()
+    const ndc = new THREE.Vector3(((px - r.left) / r.width) * 2 - 1, -((py - r.top) / r.height) * 2 + 1, 0.5)
+    const dir = ndc.unproject(this.camera).sub(this.camera.position).normalize()
+    const b = this.body
+    return aim(this.blocks, this.size, b.x, b.y + EYES, b.z, dir.x, dir.y, dir.z, REACH)
+  }
+
+  /** A tap at a screen point: place a block on the face tapped (retrying briefly if you are in the way). */
+  tapAt(px: number, py: number) {
+    this.placeAim = { x: px, y: py }
+    this.placeGrace = TAP_GRACE
+    this.actionWait = 0
+    this.tryHeld()
   }
 
   /** For the live test only (scripts/labproof_world.mjs): stand at a spot. */
@@ -396,6 +463,12 @@ export class WorldView {
 
   setJump(held: boolean) {
     this.jumpHeld = held
+  }
+
+  /** Draw at one pixel per point (the live test, where drawing is done in software and slow). */
+  lowRes() {
+    this.renderer.setPixelRatio(1)
+    this.resize()
   }
 
   look(dx: number, dy: number) {
@@ -424,7 +497,7 @@ export class WorldView {
       this.releaseAll()
     })
     on(this.canvas, 'click', () => {
-      if (matchMedia('(pointer: fine)').matches && document.pointerLockElement !== this.canvas) {
+      if (!this.touchMode && matchMedia('(pointer: fine)').matches && document.pointerLockElement !== this.canvas) {
         void this.canvas.requestPointerLock?.()
       }
     })
@@ -448,37 +521,60 @@ export class WorldView {
     on(this.canvas, 'wheel', (e: WheelEvent) => {
       if (document.pointerLockElement === this.canvas) this.select(this.selected + Math.sign(e.deltaY))
     }, { passive: true })
-    // Touch: the left part of the screen is a stick, the rest drags to look.
-    const touches = new Map<number, { kind: 'stick' | 'look'; x0: number; y0: number; x: number; y: number }>()
+    // Touch: the Move stick walks (only touches that start on it); anywhere
+    // else a tap places a block where the finger is, a still hold breaks
+    // what is under the finger (and the next, while held), and a drag looks.
     on(this.canvas, 'touchstart', (e: TouchEvent) => {
       e.preventDefault()
+      const zone = this.cb.stickZone?.() ?? null
       for (const t of Array.from(e.changedTouches)) {
-        const kind = t.clientX < window.innerWidth * 0.4 ? 'stick' : 'look'
-        if (kind === 'stick' && [...touches.values()].some((v) => v.kind === 'stick')) continue
-        touches.set(t.identifier, { kind, x0: t.clientX, y0: t.clientY, x: t.clientX, y: t.clientY })
+        const onStick = !!zone && t.clientX >= zone.left && t.clientX <= zone.right && t.clientY >= zone.top && t.clientY <= zone.bottom
+        const kind = onStick && ![...this.fingers.values()].some((v) => v.kind === 'stick') ? 'stick' : 'screen'
+        this.fingers.set(t.identifier, { kind, x0: t.clientX, y0: t.clientY, x: t.clientX, y: t.clientY, t0: performance.now(), moved: false, holding: false })
       }
     }, { passive: false })
     on(this.canvas, 'touchmove', (e: TouchEvent) => {
       e.preventDefault()
       for (const t of Array.from(e.changedTouches)) {
-        const v = touches.get(t.identifier)
+        const v = this.fingers.get(t.identifier)
         if (!v) continue
-        if (v.kind === 'look') this.look((t.clientX - v.x) * 0.006, (t.clientY - v.y) * 0.006)
-        v.x = t.clientX
-        v.y = t.clientY
         if (v.kind === 'stick') {
+          v.x = t.clientX
+          v.y = t.clientY
           const dx = (v.x - v.x0) / 50
           const dy = (v.y - v.y0) / 50
           const len = Math.hypot(dx, dy)
           this.setStick(len > 1 ? dx / len : dx, len > 1 ? dy / len : dy)
+          continue
         }
+        if (v.holding) {
+          // Breaking: the finger picks what goes next.
+          v.x = t.clientX
+          v.y = t.clientY
+          this.breakAim = { x: v.x, y: v.y }
+          continue
+        }
+        if (!v.moved && Math.hypot(t.clientX - v.x0, t.clientY - v.y0) > STILL_PX) v.moved = true
+        if (v.moved) this.look((t.clientX - v.x) * 0.006, (t.clientY - v.y) * 0.006)
+        v.x = t.clientX
+        v.y = t.clientY
       }
     }, { passive: false })
     const end = (e: TouchEvent) => {
       for (const t of Array.from(e.changedTouches)) {
-        const v = touches.get(t.identifier)
-        if (v?.kind === 'stick') this.setStick(0, 0)
-        touches.delete(t.identifier)
+        const v = this.fingers.get(t.identifier)
+        this.fingers.delete(t.identifier)
+        if (!v) continue
+        if (v.kind === 'stick') {
+          this.setStick(0, 0)
+          continue
+        }
+        if (v.holding) {
+          this.breakHeld = false
+          this.breakAim = null
+          continue
+        }
+        if (e.type === 'touchend' && !v.moved && performance.now() - v.t0 < TAP_MS) this.tapAt(v.x, v.y)
       }
     }
     on(this.canvas, 'touchend', end)
@@ -571,11 +667,30 @@ export class WorldView {
     // What the crosshair is on.
     const dir = new THREE.Vector3(0, 0, -1).applyEuler(this.camera.rotation)
     this.target = aim(this.blocks, this.size, body.x, body.y + EYES, body.z, dir.x, dir.y, dir.z, REACH)
-    this.outline.visible = !!this.target
+    // A finger held still turns into breaking; the block it holds is shown first.
+    const now = performance.now()
+    let held: { x: number; y: number } | null = null
+    for (const f of this.fingers.values()) {
+      if (f.kind !== 'screen' || f.moved) continue
+      if (!f.holding && now - f.t0 >= HOLD_MS) {
+        f.holding = true
+        this.breakAim = { x: f.x, y: f.y }
+        this.breakHeld = true
+        this.breakGrace = 0
+        this.actionWait = 0
+      }
+      if (f.holding || now - f.t0 >= PREVIEW_MS) held = { x: f.x, y: f.y }
+    }
+    // Mouse: the crosshair's block is outlined. Touch: only a held block, lit up.
+    const heldHit = held ? this.aimAt(held.x, held.y) : null
+    this.outline.visible = !this.touchMode && !!this.target
     if (this.target) this.outline.position.set(this.target.x + 0.5, this.target.y + 0.5, this.target.z + 0.5)
+    this.holdBox.visible = !!heldHit
+    if (heldHit) this.holdBox.position.set(heldHit.x + 0.5, heldHit.y + 0.5, heldHit.z + 0.5)
     // Held or just-tapped Place and Break, now that you and the crosshair are where they are.
     this.actionWait = Math.max(0, this.actionWait - dt)
     this.placeGrace = Math.max(0, this.placeGrace - dt)
+    if (!this.placeHeld && this.placeGrace === 0) this.placeAim = null
     this.breakGrace = Math.max(0, this.breakGrace - dt)
     this.tryHeld()
     // Everyone else glides to where they last said they were.
@@ -607,6 +722,10 @@ export class WorldView {
       pitch: this.pitch,
       drawn: this.sections.length > 0 && this.toBuild.length === 0,
       target: this.target,
+      held: this.holdBox.visible,
+      touchMode: this.touchMode,
+      fingers: [...this.fingers.values()].map((f) => ({ ...f })),
+      jumpHeld: this.jumpHeld,
       others: [...this.others].map(([id, o]) => ({ id, name: o.name, x: o.group.position.x, y: o.group.position.y, z: o.group.position.z, seen: o.seen })),
     }
   }
@@ -632,6 +751,8 @@ export class WorldView {
     this.solidMaterial.dispose()
     this.glassMaterial.dispose()
     this.atlas.dispose()
+    this.holdBox.geometry.dispose()
+    ;(this.holdBox.material as THREE.Material).dispose()
     this.renderer.dispose()
     if (document.pointerLockElement === this.canvas) document.exitPointerLock()
   }

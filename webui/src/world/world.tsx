@@ -38,7 +38,26 @@ export default function World({ onLeave, inApp = false }: { onLeave: () => void;
   const [notice, setNotice] = useState('')
   const sounds = useRef<Sounds | null>(null)
   const [muted, setMuted] = useState(storedMute)
-  const touch = typeof window !== 'undefined' && matchMedia('(pointer: coarse)').matches
+  // Touch controls or mouse and keyboard: by what was used last (a laptop
+  // with a touch screen switches as people switch).
+  const [touch, setTouch] = useState(() => typeof window !== 'undefined' && matchMedia('(pointer: coarse)').matches)
+  const stickEl = useRef<HTMLDivElement | null>(null)
+
+  useEffect(() => {
+    const seen = (e: PointerEvent) => {
+      if (e.pointerType === 'touch') setTouch(true)
+      else if (e.pointerType === 'mouse') setTouch(false)
+    }
+    window.addEventListener('pointerdown', seen, true)
+    return () => window.removeEventListener('pointerdown', seen, true)
+  }, [])
+
+  useEffect(() => {
+    const v = view.current
+    if (!v) return
+    v.touchMode = touch
+    v.autoJump = touch
+  }, [touch])
 
   // The tab says where you are while you play, and the game fills the
   // whole screen: on iPhones the page then reaches under the notch and the
@@ -91,6 +110,11 @@ export default function World({ onLeave, inApp = false }: { onLeave: () => void;
       onProgress: (d) => setProgress(d),
       onSelect: (i) => setSelected(i),
       onLock: (l) => setLocked(l),
+      stickZone: () => {
+        // The stick and a margin round it: a thumb need not land exactly.
+        const r = stickEl.current?.getBoundingClientRect()
+        return r ? new DOMRect(r.left - 16, r.top - 16, r.width + 32, r.height + 32) : null
+      },
       onSound: (e) => {
         if (e.kind === 'place') snd.place(e.block)
         else if (e.kind === 'break') snd.breakBlock(e.block)
@@ -102,6 +126,7 @@ export default function World({ onLeave, inApp = false }: { onLeave: () => void;
     // The live test drives the view directly (scripts/labproof_world.mjs).
     if (new URLSearchParams(window.location.search).has('worldprobe')) {
       ;(window as unknown as { worldProbe?: WorldView }).worldProbe = v
+      v.lowRes()
     }
     v.resize()
     v.start()
@@ -229,27 +254,15 @@ export default function World({ onLeave, inApp = false }: { onLeave: () => void;
   // Drawn all the way: playing.
   const shown: Status = status === 'drawing' && progress >= 1 ? 'playing' : status
 
-  // Pressing a button keeps it (so holding repeats, and a finger sliding off lets go).
-  const press = (what: 'place' | 'break') => (e: React.PointerEvent) => {
-    e.preventDefault()
-    ;(e.currentTarget as HTMLElement).releasePointerCapture?.(e.pointerId)
-    if (what === 'place') view.current?.pressPlace()
-    else view.current?.pressBreak()
-  }
-  const letGo = (what: 'place' | 'break') => () => {
-    if (what === 'place') view.current?.releasePlace()
-    else view.current?.releaseBreak()
-  }
-
   const hold = (on: boolean) => (e: React.PointerEvent) => {
     e.preventDefault()
     view.current?.setJump(on)
   }
 
   return (
-    <div className="world" role="application" aria-label="Block Builder">
+    <div className={`world${touch ? ' world--touch' : ''}${inApp ? ' world--app' : ''}`} role="application" aria-label="Block Builder">
       <canvas ref={canvas} className="world-canvas" />
-      <div className="world-cross" aria-hidden="true" />
+      {!touch && <div className="world-cross" aria-hidden="true" />}
       <div className="world-bar">
         {canLeave && (
           <button type="button" className="world-btn" onClick={onLeave}>
@@ -258,7 +271,9 @@ export default function World({ onLeave, inApp = false }: { onLeave: () => void;
         )}
         <button
           type="button"
-          className="world-btn"
+          className="world-btn world-icon"
+          aria-label={muted ? 'Sound off' : 'Sound on'}
+          title={muted ? 'Sound off' : 'Sound on'}
           aria-pressed={muted}
           onClick={() => {
             const m = !muted
@@ -266,7 +281,14 @@ export default function World({ onLeave, inApp = false }: { onLeave: () => void;
             setMuted(m)
           }}
         >
-          {muted ? 'Sound off' : 'Sound on'}
+          <svg viewBox="0 0 24 24" width="20" height="20" aria-hidden="true">
+            <path d="M4 9h4l5-4v14l-5-4H4z" fill="currentColor" />
+            {muted ? (
+              <path d="M16 9l5 6M21 9l-5 6" stroke="currentColor" strokeWidth="2" strokeLinecap="round" />
+            ) : (
+              <path d="M16 8.5a5 5 0 0 1 0 7M18.5 6a8.5 8.5 0 0 1 0 12" stroke="currentColor" strokeWidth="2" fill="none" strokeLinecap="round" />
+            )}
+          </svg>
         </button>
         <ul className="world-people" aria-label="Who is here">
           {people.map((p) => (
@@ -321,22 +343,26 @@ export default function World({ onLeave, inApp = false }: { onLeave: () => void;
           </button>
         ))}
       </div>
+      {touch && shown === 'playing' && (
+        <div className="world-hint" aria-hidden="true">
+          Tap to place · Hold to break · Drag to look
+        </div>
+      )}
       {touch && (
         <>
-          <div className="world-stick" aria-hidden="true">
+          <div ref={stickEl} className="world-stick" aria-hidden="true">
             Move
           </div>
-          <div className="world-touch">
-            <button type="button" className="world-btn" onPointerDown={press('break')} onPointerUp={letGo('break')} onPointerCancel={letGo('break')} onPointerLeave={letGo('break')}>
-              Break
-            </button>
-            <button type="button" className="world-btn" onPointerDown={press('place')} onPointerUp={letGo('place')} onPointerCancel={letGo('place')} onPointerLeave={letGo('place')}>
-              Place
-            </button>
-            <button type="button" className="world-btn" onPointerDown={hold(true)} onPointerUp={hold(false)} onPointerCancel={hold(false)} onPointerLeave={hold(false)}>
-              Jump
-            </button>
-          </div>
+          <button
+            type="button"
+            className="world-btn world-jump"
+            onPointerDown={hold(true)}
+            onPointerUp={hold(false)}
+            onPointerCancel={hold(false)}
+            onPointerLeave={hold(false)}
+          >
+            Jump
+          </button>
         </>
       )}
     </div>

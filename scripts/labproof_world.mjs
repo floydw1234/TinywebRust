@@ -63,7 +63,7 @@ async function join(name, i, phone) {
     phone ? { ...devices['iPhone 13'], ignoreHTTPSErrors: true } : { ignoreHTTPSErrors: true, viewport: { width: 1280, height: 800 } },
   )
   const page = await context.newPage()
-  const p = { name, page, phone, framesIn: 0, bytesIn: 0, framesOut: 0, bytesOut: 0, sockets: 0, refusals: 0, why: [] }
+  const p = { name, page, phone, framesIn: 0, bytesIn: 0, framesOut: 0, bytesOut: 0, sockets: 0, refusals: 0, why: [], setsOut: 0, breaksOut: 0 }
   page.on('console', (m) => { if (m.type() === 'error') errors.push(`${name}: ${m.text()}`) })
   page.on('pageerror', (e) => errors.push(`${name}: page error: ${e.message}`))
   page.on('request', (r) => {
@@ -79,7 +79,12 @@ async function join(name, i, phone) {
         if (p.why.length < 5) p.why.push(f.payload)
       }
     })
-    ws.on('framesent', (f) => { p.framesOut++; p.bytesOut += typeof f.payload === 'string' ? Buffer.byteLength(f.payload) : f.payload.length })
+    ws.on('framesent', (f) => {
+      p.framesOut++
+      p.bytesOut += typeof f.payload === 'string' ? Buffer.byteLength(f.payload) : f.payload.length
+      if (typeof f.payload === 'string' && f.payload.startsWith('{"t":"set"')) p.setsOut++
+      if (typeof f.payload === 'string' && f.payload.startsWith('{"t":"set"') && /"b":0[,}]/.test(f.payload)) p.breaksOut++
+    })
   })
   await page.goto(PAGE)
   await until(`${name} in the world`, () => page.evaluate(() => {
@@ -115,6 +120,22 @@ const openColumn = (p) => p.page.evaluate(() => {
 })
 
 const probe = (p) => p.page.evaluate(() => window.worldProbe.probe())
+/** The middle of an element on a page, in screen points. */
+async function middleOf(locator) {
+  const b = await locator.boundingBox()
+  return { x: Math.round(b.x + b.width / 2), y: Math.round(b.y + b.height / 2) }
+}
+/** Touches on a page, as a finger does them (Chrome's own touch input). */
+async function fingers(p) {
+  const cdp = await p.page.context().newCDPSession(p.page)
+  const send = (type, points) => cdp.send('Input.dispatchTouchEvent', { type, touchPoints: points })
+  return {
+    down: (points) => send('touchStart', points),
+    move: (points) => send('touchMove', points),
+    up: () => send('touchEnd', []),
+    async tap(x, y, ms = 60) { await send('touchStart', [{ x, y, id: 9 }]); await sleep(ms); await send('touchEnd', []) },
+  }
+}
 const blockAt = (p, x, y, z) => p.page.evaluate(([x, y, z]) => window.worldProbe.blockAt(x, y, z), [x, y, z])
 const shown = (p) => p.page.evaluate(() => document.querySelector('.world-status')?.textContent ?? '')
 
@@ -278,9 +299,12 @@ try {
     }
     return `${players.length} in`
   })
-  await attempt('the iPhone-sized screen has the stick and the buttons', async () => {
-    for (const label of ['Break', 'Place', 'Jump']) await fay.page.getByRole('button', { name: label }).waitFor()
+  await attempt('the iPhone-sized screen has only Move and Jump for the thumbs, and no crosshair', async () => {
+    await fay.page.getByRole('button', { name: 'Jump', exact: true }).waitFor()
     await fay.page.locator('.world-stick').waitFor()
+    for (const label of ['Break', 'Place']) if (await fay.page.getByRole('button', { name: label, exact: true }).count()) throw new Error(`a ${label} button on touch`)
+    if (await fay.page.locator('.world-cross').count()) throw new Error('a crosshair on touch')
+    if (!(await ann.page.locator('.world-cross').count())) throw new Error('no crosshair for the mouse')
     await fay.page.getByRole('radio', { name: 'Glass' }).tap()
     if ((await probe(fay)) && !(await fay.page.getByRole('radio', { name: 'Glass' }).getAttribute('aria-checked')).includes('true')) throw new Error('tapping a block did not pick it')
     await fay.page.screenshot({ path: `${SHOTS}/iphone-world.png` })
@@ -289,29 +313,124 @@ try {
     const title = await fay.page.title()
     if (title !== 'Block Builder · TinyWeb') throw new Error(`tab title is ${title}`)
     const sound = fay.page.getByRole('button', { name: /^Sound (on|off)$/ })
-    if ((await sound.innerText()) !== 'Sound on') throw new Error('sound did not start on')
+    if ((await sound.getAttribute('aria-label')) !== 'Sound on') throw new Error('sound did not start on')
     await sound.tap()
     const off = await fay.page.evaluate(() => localStorage.getItem('tinyweb.blockbuilder.muted'))
-    if ((await sound.innerText()) !== 'Sound off' || off !== '1') throw new Error('mute did not stick')
+    if ((await sound.getAttribute('aria-label')) !== 'Sound off' || off !== '1') throw new Error('mute did not stick')
     await sound.tap()
-    if ((await sound.innerText()) !== 'Sound on') throw new Error('sound did not come back')
+    if ((await sound.getAttribute('aria-label')) !== 'Sound on') throw new Error('sound did not come back')
     return title
   })
   await attempt('the iPhone-sized screen walks with the stick (a real drag)', async () => {
     const before = (await probe(fay)).me
-    const cdp = await fay.page.context().newCDPSession(fay.page)
-    const point = (x, y) => [{ x, y, id: 1 }]
-    await cdp.send('Input.dispatchTouchEvent', { type: 'touchStart', touchPoints: point(80, 600) })
-    for (let i = 1; i <= 10; i++) await cdp.send('Input.dispatchTouchEvent', { type: 'touchMove', touchPoints: point(80, 600 - i * 6) })
+    const f = await fingers(fay)
+    const c = await middleOf(fay.page.locator('.world-stick'))
+    await f.down([{ ...c, id: 1 }])
+    for (let i = 1; i <= 10; i++) await f.move([{ x: c.x, y: c.y - i * 6, id: 1 }])
     await sleep(1200)
-    await cdp.send('Input.dispatchTouchEvent', { type: 'touchEnd', touchPoints: [] })
+    await f.up()
     const after = (await probe(fay)).me
     const moved = Math.hypot(after.x - before.x, after.z - before.z)
     if (moved < 2) throw new Error(`moved only ${moved.toFixed(2)}`)
     return `moved ${moved.toFixed(1)} blocks`
   })
 
-  await attempt('the iPhone-sized screen towers up with two fingers on Jump and Place', async () => {
+  // Tap, hold and drag on the screen itself (touch), with Ben watching.
+  // The others stop drawing meanwhile: here every window draws in software
+  // on one machine, and touch timing needs Fay's frames to come quickly.
+  const frameRate = (p) => p.page.evaluate(() => new Promise((r) => {
+    let n = 0
+    const t0 = performance.now()
+    const tick = () => { n++; if (performance.now() - t0 < 1000) requestAnimationFrame(tick); else r(n) }
+    requestAnimationFrame(tick)
+  }))
+  const fpsBusy = await frameRate(fay)
+  for (const q of players) if (q !== fay) await q.page.evaluate(() => window.worldProbe.stop())
+  const fpsAlone = await frameRate(fay)
+  console.log(`MEASURE Fay's frames a second: ${fpsBusy} with everyone drawing, ${fpsAlone} with the others paused`)
+  await fay.page.evaluate(() => {
+    window.__tl = []
+    for (const type of ['touchstart', 'touchmove', 'touchend', 'touchcancel']) {
+      document.addEventListener(type, (e) => { if (window.__tl.length < 40) window.__tl.push(`${type}:${e.target.tagName}.${e.target.className}:${[...e.changedTouches].map((t) => `${t.identifier}@${Math.round(t.clientX)},${Math.round(t.clientY)}`).join('|')}`) }, true)
+    }
+  })
+  const tapped = { at: null, point: null }
+  await attempt('touch: a tap places a block where the finger is, on the face tapped', async () => {
+    const vp = fay.page.viewportSize()
+    const sets = fay.setsOut
+    const pick = await fay.page.evaluate(([w, h]) => {
+      const v = window.worldProbe
+      v.look(0, v.probe().pitch + 0.55) // a little down
+      for (const [fx, fy] of [[0.3, 0.6], [0.7, 0.6], [0.3, 0.5], [0.7, 0.5], [0.5, 0.62]]) {
+        const t = v.aimAt(w * fx, h * fy)
+        if (!t) continue
+        const at = { x: t.x + t.nx, y: t.y + t.ny, z: t.z + t.nz }
+        const me = v.probe().me
+        if (Math.abs(at.x + 0.5 - me.x) < 1.2 && Math.abs(at.z + 0.5 - me.z) < 1.2) continue
+        if (v.blockAt(at.x, at.y, at.z) !== 0) continue
+        return { point: { x: Math.round(w * fx), y: Math.round(h * fy) }, at }
+      }
+      return null
+    }, [vp.width, vp.height])
+    if (!pick) throw new Error('nothing to tap near Fay')
+    const kind = Number(await fay.page.evaluate(() => window.worldProbe.selected)) + 1
+    const f = await fingers(fay)
+    await f.tap(pick.point.x, pick.point.y)
+    await until("the tapped block in Ben's world", async () => (await blockAt(ben, pick.at.x, pick.at.y, pick.at.z)) === kind, 8000)
+    if (fay.setsOut !== sets + 1) throw new Error(`${fay.setsOut - sets} changes sent for one tap`)
+    Object.assign(tapped, pick)
+    return `tap at ${pick.point.x},${pick.point.y} placed ${JSON.stringify(pick.at)}`
+  })
+  await attempt('touch: holding a block shows it, then breaks it', async () => {
+    if (!tapped.at) throw new Error('no tapped block to hold')
+    const aimed = await fay.page.evaluate(([x, y]) => window.worldProbe.aimAt(x, y), [tapped.point.x, tapped.point.y])
+    if (!aimed || aimed.x !== tapped.at.x || aimed.y !== tapped.at.y || aimed.z !== tapped.at.z) throw new Error(`the finger is not on the block: ${JSON.stringify(aimed)}`)
+    const f = await fingers(fay)
+    await f.down([{ ...tapped.point, id: 3 }])
+    const shownFirst = await until('the held block lit up', async () => (await probe(fay)).held, 3000).catch(() => false)
+    await until("the held block gone in Ben's world", async () => (await blockAt(ben, tapped.at.x, tapped.at.y, tapped.at.z)) === 0, 8000)
+    await f.up()
+    await sleep(300)
+    if (!shownFirst) throw new Error('the held block was not shown')
+    if ((await probe(fay)).held) throw new Error('still lit after letting go')
+    return 'lit up, then broken'
+  })
+  await attempt('touch: a drag only looks, and nothing is placed or broken', async () => {
+    const vp = fay.page.viewportSize()
+    const s0 = await probe(fay)
+    const sets = fay.setsOut
+    const f = await fingers(fay)
+    const y = Math.round(vp.height * 0.4)
+    await f.down([{ x: Math.round(vp.width * 0.75), y, id: 4 }])
+    for (let i = 1; i <= 8; i++) { await f.move([{ x: Math.round(vp.width * (0.75 - i * 0.05)), y: y + i * 2, id: 4 }]); await sleep(60) }
+    await sleep(500)
+    await f.up()
+    await sleep(500)
+    const s1 = await probe(fay)
+    const turned = Math.abs(s1.yaw - s0.yaw)
+    if (turned < 0.3) throw new Error(`turned only ${turned.toFixed(2)}; touch events on the canvas: ${await fay.page.evaluate(() => JSON.stringify(window.__tl || []).slice(0, 400))}; fingers now ${JSON.stringify(s1.fingers)}`)
+    if (fay.setsOut !== sets) throw new Error(`${fay.setsOut - sets} changes sent while dragging`)
+    if (Math.hypot(s1.me.x - s0.me.x, s1.me.z - s0.me.z) > 0.2) throw new Error('walked while dragging')
+    return `turned ${turned.toFixed(2)} rad, no changes sent`
+  })
+  await attempt('touch: a finger on the left side away from Move looks, it does not walk', async () => {
+    const vp = fay.page.viewportSize()
+    const s0 = await probe(fay)
+    const sets = fay.setsOut
+    const f = await fingers(fay)
+    const y = Math.round(vp.height * 0.3)
+    await f.down([{ x: 30, y, id: 5 }])
+    for (let i = 1; i <= 8; i++) { await f.move([{ x: 30 + i * 12, y, id: 5 }]); await sleep(60) }
+    await f.up()
+    await sleep(500)
+    const s1 = await probe(fay)
+    if (Math.hypot(s1.me.x - s0.me.x, s1.me.z - s0.me.z) > 0.2) throw new Error('walked')
+    if (Math.abs(s1.yaw - s0.yaw) < 0.2) throw new Error('did not look')
+    if (fay.setsOut !== sets) throw new Error('a change was sent')
+    return 'looked, stayed put'
+  })
+
+  await attempt('touch: towering up with a thumb on Jump and another finger tapping', async () => {
     const col = await openColumn(fay)
     if (!col) throw new Error('no open column near Fay')
     await fay.page.evaluate(([x, g, z]) => {
@@ -327,6 +446,7 @@ try {
     await sleep(400)
     const before = fay.refusals
     const start = (await probe(fay)).me.y
+    const breaksBefore = fay.breaksOut
     const centre = async (label) => {
       const b = await fay.page.getByRole('button', { name: label, exact: true }).boundingBox()
       return { x: Math.round(b.x + b.width / 2), y: Math.round(b.y + b.height / 2) }
@@ -338,24 +458,37 @@ try {
       requestAnimationFrame(tick)
     }))
     const jump = await centre('Jump')
-    const place = await centre('Place')
-    const cdp = await fay.page.context().newCDPSession(fay.page)
-    // Thumb on Jump, then a second finger on Place; both held.
-    await cdp.send('Input.dispatchTouchEvent', { type: 'touchStart', touchPoints: [{ ...jump, id: 1 }] })
-    await cdp.send('Input.dispatchTouchEvent', { type: 'touchStart', touchPoints: [{ ...jump, id: 1 }, { ...place, id: 2 }] })
+    const vp = fay.page.viewportSize()
+    // Looking straight down, the middle of the screen is the block under your feet.
+    const below = { x: Math.round(vp.width / 2), y: Math.round(vp.height / 2) }
+    const f = await fingers(fay)
+    // Thumb held on Jump; another finger taps the screen again and again.
+    await f.down([{ ...jump, id: 1 }])
     const t0 = Date.now()
-    while ((await probe(fay)).me.y < start + 8 && Date.now() - t0 < 40000) await sleep(200)
-    await cdp.send('Input.dispatchTouchEvent', { type: 'touchEnd', touchPoints: [] })
+    let taps = 0
+    while ((await probe(fay)).me.y < start + 8 && Date.now() - t0 < 40000) {
+      await f.down([{ ...jump, id: 1 }, { ...below, id: 2 }])
+      await sleep(60)
+      // Chrome's test touches cannot lift one finger and keep another, so
+      // both lift and the thumb goes straight back on Jump (a few ms off).
+      await f.up()
+      await f.down([{ ...jump, id: 1 }])
+      taps++
+      await sleep(140)
+    }
+    await f.up()
     await sleep(800)
     const rose = Math.round((await probe(fay)).me.y - start)
     const took = ((Date.now() - t0) / 1000).toFixed(1)
-    if (rose < 8) throw new Error(`rose only ${rose} blocks in ${took} s at ${fps} frames a second`)
+    if (rose < 8) throw new Error(`rose only ${rose} blocks in ${took} s (${taps} taps) at ${fps} frames a second`)
     if (fay.refusals !== before) throw new Error(`${fay.refusals - before} refused: ${fay.why.join(' | ')}`)
+    if (fay.breaksOut !== breaksBefore) throw new Error(`${fay.breaksOut - breaksBefore} blocks broken while towering`)
     // Back down to the ground beside the column for the rest of the run.
     await fay.page.evaluate(([x, z]) => { window.worldProbe.standAt(x + 3.5, 64, z + 0.5); window.worldProbe.look(0, -5) }, [col.x, col.z])
-    return `rose ${rose} blocks in ${took} s at ${fps} frames a second, none refused`
+    return `rose ${rose} blocks in ${took} s with ${taps} taps at ${fps} frames a second, none refused`
   })
 
+  if (process.env.TOUCH_ONLY) throw new Error('TOUCH_ONLY: stopping after the touch checks')
   await attempt('auto jump: the stick walks the iPhone-sized screen up a one-block step (on for touch, off for a mouse)', async () => {
     if (await ann.page.evaluate(() => window.worldProbe.autoJump)) throw new Error('auto jump is on for a mouse')
     if (!(await fay.page.evaluate(() => window.worldProbe.autoJump))) throw new Error('auto jump is off for touch')
@@ -420,7 +553,8 @@ try {
       requestAnimationFrame(watch)
     }, [g, z])
     const cdp = await fay.page.context().newCDPSession(fay.page)
-    const pt = (dy) => [{ x: 80, y: 600 - dy, id: 1 }]
+    const sc = await middleOf(fay.page.locator('.world-stick'))
+    const pt = (dy) => [{ x: sc.x, y: sc.y - dy, id: 1 }]
     await cdp.send('Input.dispatchTouchEvent', { type: 'touchStart', touchPoints: pt(0) })
     for (let i = 1; i <= 10; i++) await cdp.send('Input.dispatchTouchEvent', { type: 'touchMove', touchPoints: pt(i * 6) })
     const t0 = Date.now()
@@ -430,6 +564,34 @@ try {
     const me = (await probe(fay)).me
     if (!done) throw new Error(`not on the step: highest ${st.top.toFixed(2)} (step top ${g + 2}), now y ${me.y.toFixed(2)} z ${me.z.toFixed(2)} (step at z ${z - 2})`)
     return `stood on it (y ${g + 1} to ${(g + 2).toFixed(2)}, highest ${st.top.toFixed(2)}) by walking, no Jump pressed, in ${((Date.now() - t0) / 1000).toFixed(1)} s`
+  })
+
+  for (const q of players) if (q !== fay) await q.page.evaluate(() => window.worldProbe.start())
+  await attempt('sideways phones: Move and Jump sit in the bottom corners beside the block bar', async () => {
+    const before = fay.page.viewportSize()
+    const out = []
+    for (const [w, h] of [[812, 375], [667, 375], [932, 430]]) {
+      await fay.page.setViewportSize({ width: w, height: h })
+      await sleep(600)
+      const box = async (sel) => fay.page.locator(sel).boundingBox()
+      const stick = await box('.world-stick')
+      const jump = await box('.world-jump')
+      const bar = await box('.world-hotbar')
+      const top = await box('.world-bar')
+      const overlap = (a, b) => a.x < b.x + b.width && b.x < a.x + a.width && a.y < b.y + b.height && b.y < a.y + a.height
+      if (overlap(stick, bar) || overlap(jump, bar)) throw new Error(`${w}x${h}: a thumb control covers the block bar`)
+      if (stick.x > 40 || stick.y + stick.height < h - 30) throw new Error(`${w}x${h}: Move is not in the bottom left (${JSON.stringify(stick)})`)
+      if (jump.x + jump.width < w - 40 || jump.y + jump.height < h - 40) throw new Error(`${w}x${h}: Jump is not in the bottom right (${JSON.stringify(jump)})`)
+      if (stick.width > 90 || jump.width > 64) throw new Error(`${w}x${h}: controls too big`)
+      if (top.y + top.height > h * 0.4) throw new Error(`${w}x${h}: the top bar takes too much`)
+      await fay.page.screenshot({ path: `${SHOTS}/sideways-${w}x${h}.png` })
+      const share = ((stick.width * stick.height + jump.width * jump.height) / (w * h) * 100).toFixed(1)
+      out.push(`${w}x${h}: Move ${Math.round(stick.width)}, Jump ${Math.round(jump.width)}, ${share}% of the screen`)
+    }
+    await fay.page.setViewportSize(before)
+    await sleep(400)
+    await fay.page.screenshot({ path: `${SHOTS}/iphone-upright.png` })
+    return out.join('; ')
   })
 
   // All six walk and build for a while, measured.
