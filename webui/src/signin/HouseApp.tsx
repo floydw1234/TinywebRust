@@ -26,7 +26,7 @@ type Room = 'kitchen' | 'games' | 'world' | 'living' | 'photos'
 const ROOMS: [Room, string, IconName][] = [
   ['kitchen', 'Kitchen', 'kitchen'],
   ['games', 'Game Room', 'games'],
-  ['world', 'World', 'world'],
+  ['world', 'Block Builder', 'world'],
   ['living', 'Living Room', 'living'],
   ['photos', 'Photos', 'photos'],
 ]
@@ -194,7 +194,7 @@ export default function HouseApp(props: { keyPair: BrowserKey; me: Me; onSignOut
             </div>
           )}
           {room === 'world' && (
-            <Suspense fallback={<p className="world-loading">Opening the world…</p>}>
+            <Suspense fallback={<p className="world-loading">Opening Block Builder…</p>}>
               <World onLeave={() => { window.location.hash = '#games' }} />
             </Suspense>
           )}

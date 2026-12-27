@@ -1,9 +1,9 @@
 //! The family's block world: one shared map everyone in the family walks
 //! and builds in at the same time, from a browser.
 //!
-//! Will, Dec 27 2026: a game "like minecraft" where "everyone in the family
-//! share[s] the same world", "a simple version with a fixed size map so we
-//! dont deal with storage issues", with a limited set of blocks.
+//! Block Builder (Will, Dec 27 2026): everyone in the family shares one
+//! world, fully multiplayer, on a fixed size map so there are no storage
+//! worries, with a limited set of blocks. Our own look and sounds only.
 //!
 //! The box owns the world. A browser signed in for the household asks for
 //! a one-time ticket (`POST /world/ticket`, signed as every request is),
@@ -427,7 +427,7 @@ impl World {
         let (tx, rx) = sync_channel(QUEUE);
         let mut inner = self.lock();
         if inner.players.len() >= MAX_PLAYERS {
-            return Err("The world is full right now.");
+            return Err("Block Builder is full right now.");
         }
         let id = inner.next_id;
         inner.next_id += 1;
@@ -535,7 +535,7 @@ fn round(p: [f32; 5]) -> [f32; 5] {
 /// Whether one person may make this change now. The world's lock is held.
 fn check_edit(inner: &mut Inner, id: u32, x: i64, y: i64, z: i64, kind: u64) -> Result<(), &'static str> {
     if !(0..WIDTH as i64).contains(&x) || !(0..HEIGHT as i64).contains(&y) || !(0..DEPTH as i64).contains(&z) {
-        return Err("That is past the edge of the world.");
+        return Err("That is past the edge of the map.");
     }
     if kind != AIR as u64 && !PLACEABLE.contains(&(kind as u8)) {
         return Err("That kind of block can't be placed.");
@@ -560,7 +560,7 @@ fn check_edit(inner: &mut Inner, id: u32, x: i64, y: i64, z: i64, kind: u64) -> 
             return Err("Someone is standing there.");
         }
     }
-    let player = inner.players.get_mut(&id).ok_or("You are not in the world.")?;
+    let player = inner.players.get_mut(&id).ok_or("You are not in Block Builder.")?;
     let Some(p) = player.pos else {
         return Err("Wait a moment, then try again.");
     };
@@ -698,7 +698,7 @@ pub fn serve_socket<S: Waitable>(mut stream: S, request: &Request) {
     };
     let Some(ticket) = request.query_var("ticket").and_then(|t| take_ticket(&t)) else {
         eprintln!("world: refused a socket without a ticket in force");
-        refuse(&mut stream, 401, "Sign in first, then open the world.");
+        refuse(&mut stream, 401, "Sign in first, then open Block Builder.");
         return;
     };
     let accept = tungstenite::handshake::derive_accept_key(key.as_bytes());

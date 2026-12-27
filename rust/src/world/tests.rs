@@ -104,8 +104,8 @@ fn edits_are_checked_before_they_are_kept() {
     assert_eq!(why(set(a, px, 0, pz, AIR)).as_deref(), Some("The bottom layer can't be broken."));
     assert_eq!(why(set(a, px, py + 1, pz, BEDROCK)).as_deref(), Some("That kind of block can't be placed."));
     assert_eq!(why(set(a, px, py + 1, pz, 42)).as_deref(), Some("That kind of block can't be placed."));
-    assert_eq!(why(set(a, -1, py, pz, PLANKS)).as_deref(), Some("That is past the edge of the world."));
-    assert_eq!(why(set(a, px, HEIGHT as i64, pz, PLANKS)).as_deref(), Some("That is past the edge of the world."));
+    assert_eq!(why(set(a, -1, py, pz, PLANKS)).as_deref(), Some("That is past the edge of the map."));
+    assert_eq!(why(set(a, px, HEIGHT as i64, pz, PLANKS)).as_deref(), Some("That is past the edge of the map."));
     assert_eq!(why(set(a, px + 40, py, pz, PLANKS)).as_deref(), Some("That is too far away."));
     assert_eq!(why(set(a, px + 2, py, pz, PLANKS)).as_deref(), Some("Someone is standing there."));
     assert_eq!(why(set(a, px, py + 5, pz, AIR)).as_deref(), Some("There is nothing there to break."));

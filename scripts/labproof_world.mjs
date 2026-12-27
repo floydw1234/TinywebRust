@@ -188,6 +188,18 @@ try {
     if ((await probe(fay)) && !(await fay.page.getByRole('radio', { name: 'Glass' }).getAttribute('aria-checked')).includes('true')) throw new Error('tapping a block did not pick it')
     await fay.page.screenshot({ path: `${SHOTS}/iphone-world.png` })
   })
+  await attempt('it is called Block Builder, and the sound can be muted', async () => {
+    const title = await fay.page.title()
+    if (title !== 'Block Builder · TinyWeb') throw new Error(`tab title is ${title}`)
+    const sound = fay.page.getByRole('button', { name: /^Sound (on|off)$/ })
+    if ((await sound.innerText()) !== 'Sound on') throw new Error('sound did not start on')
+    await sound.tap()
+    const off = await fay.page.evaluate(() => localStorage.getItem('tinyweb.blockbuilder.muted'))
+    if ((await sound.innerText()) !== 'Sound off' || off !== '1') throw new Error('mute did not stick')
+    await sound.tap()
+    if ((await sound.innerText()) !== 'Sound on') throw new Error('sound did not come back')
+    return title
+  })
   await attempt('the iPhone-sized screen walks with the stick (a real drag)', async () => {
     const before = (await probe(fay)).me
     const cdp = await fay.page.context().newCDPSession(fay.page)

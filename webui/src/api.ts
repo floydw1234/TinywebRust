@@ -2139,10 +2139,10 @@ export async function getGames(): Promise<GameRecordEntry[]> {
   return (r.json?.records || []) as GameRecordEntry[]
 }
 
-/** POST /world/ticket — a one-time ticket to open the family block world's socket. */
+/** POST /world/ticket — a one-time ticket to open Block Builder's socket. */
 export async function getWorldTicket(): Promise<{ ticket: string; name: string }> {
   const r = await rawFetch('POST', '/world/ticket', { signed: true })
-  throwIfError(r, 'Could not open the world')
+  throwIfError(r, 'Could not open Block Builder')
   return r.json as { ticket: string; name: string }
 }
 

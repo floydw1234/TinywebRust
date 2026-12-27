@@ -1,6 +1,6 @@
 /**
- * The family's block world, full screen: everyone in the family in the
- * same world at once, walking, placing and breaking blocks. The box owns
+ * Block Builder, full screen: everyone in the family in the same world at
+ * once, walking, placing and breaking blocks. The box owns
  * the world (rust/src/world.rs); this page asks it for a ticket, opens the
  * world's socket, draws what it sends and sends what you do. If the
  * connection drops it opens it again and takes the whole map afresh.
@@ -9,6 +9,7 @@ import { useEffect, useRef, useState } from 'react'
 import { getWorldTicket, worldSocketUrl } from '../api'
 import { KINDS, decodeMap, parseMessage, type Pos, type Size } from './protocol'
 import { WorldView } from './engine'
+import { Sounds, storedMute } from './sounds'
 
 type Status = 'opening' | 'drawing' | 'playing' | 'reconnecting' | 'full' | 'refused'
 
@@ -28,7 +29,18 @@ export default function World({ onLeave }: { onLeave: () => void }) {
   const [selected, setSelected] = useState(0)
   const [locked, setLocked] = useState(false)
   const [notice, setNotice] = useState('')
+  const sounds = useRef<Sounds | null>(null)
+  const [muted, setMuted] = useState(storedMute)
   const touch = typeof window !== 'undefined' && matchMedia('(pointer: coarse)').matches
+
+  // The tab says where you are while you play.
+  useEffect(() => {
+    const before = document.title
+    document.title = 'Block Builder · TinyWeb'
+    return () => {
+      document.title = before
+    }
+  }, [])
 
   useEffect(() => {
     if (!notice) return
@@ -47,6 +59,12 @@ export default function World({ onLeave }: { onLeave: () => void }) {
     let size: Size = { w: 0, d: 0, h: 0 }
     let spawn: [number, number, number] = [0, 0, 0]
     const names = new Map<number, string>()
+    const snd = new Sounds()
+    sounds.current = snd
+    // Phones play sound only after a touch: start it on the first one.
+    const wake = () => snd.unlock()
+    window.addEventListener('pointerdown', wake, true)
+    window.addEventListener('keydown', wake, true)
     const showPeople = () => setPeople([...names].map(([id, name]) => ({ id, name, you: id === you })))
     const send = (m: object) => {
       if (ws?.readyState === WebSocket.OPEN) ws.send(JSON.stringify(m))
@@ -60,6 +78,12 @@ export default function World({ onLeave }: { onLeave: () => void }) {
       onProgress: (d) => setProgress(d),
       onSelect: (i) => setSelected(i),
       onLock: (l) => setLocked(l),
+      onSound: (e) => {
+        if (e.kind === 'place') snd.place(e.block)
+        else if (e.kind === 'break') snd.breakBlock(e.block)
+        else if (e.kind === 'step') snd.step(e.block)
+        else snd.land(e.speed)
+      },
     })
     view.current = v
     // The live test drives the view directly (scripts/labproof_world.mjs).
@@ -90,7 +114,7 @@ export default function World({ onLeave }: { onLeave: () => void }) {
         const text = e instanceof Error ? e.message : String(e)
         // Signed out, or a sign-in that does not cover the world: say so and stop.
         if (/401|403|sign-in|Sign in|not cover|Not enrolled/i.test(text)) {
-          setWhy(text.replace(/^Could not open the world: /, ''))
+          setWhy(text.replace(/^Could not open Block Builder: /, ''))
           setStatus('refused')
           return
         }
@@ -146,10 +170,21 @@ export default function World({ onLeave }: { onLeave: () => void }) {
           case 'pos':
             if (m.id !== you) v.movePlayer(m.id, m.p)
             break
-          case 'set':
+          case 'set': {
+            // Someone else's change close by: heard, quieter with distance.
+            const me = v.probe().me
+            if (me && m.by !== undefined && m.by !== you && !m.no) {
+              const far = Math.hypot(m.x + 0.5 - me.x, m.y + 0.5 - me.y, m.z + 0.5 - me.z)
+              if (far < 24) {
+                const was = v.blockAt(m.x, m.y, m.z)
+                if (m.b) snd.place(m.b, 0.7 * (1 - far / 24))
+                else snd.breakBlock(was, 0.7 * (1 - far / 24))
+              }
+            }
             v.setBlock(m.x, m.y, m.z, m.b)
             if (m.no) setNotice(m.no)
             break
+          }
           case 'full':
             setWhy(m.why)
             setStatus('full')
@@ -167,6 +202,10 @@ export default function World({ onLeave }: { onLeave: () => void }) {
       leaving = true
       window.clearTimeout(retry)
       window.removeEventListener('resize', onResize)
+      window.removeEventListener('pointerdown', wake, true)
+      window.removeEventListener('keydown', wake, true)
+      snd.dispose()
+      sounds.current = null
       ro.disconnect()
       ws?.close()
       v.dispose()
@@ -183,12 +222,24 @@ export default function World({ onLeave }: { onLeave: () => void }) {
   }
 
   return (
-    <div className="world" role="application" aria-label="The family world">
+    <div className="world" role="application" aria-label="Block Builder">
       <canvas ref={canvas} className="world-canvas" />
       <div className="world-cross" aria-hidden="true" />
       <div className="world-bar">
         <button type="button" className="world-btn" onClick={onLeave}>
           ← House
+        </button>
+        <button
+          type="button"
+          className="world-btn"
+          aria-pressed={muted}
+          onClick={() => {
+            const m = !muted
+            sounds.current?.setMuted(m)
+            setMuted(m)
+          }}
+        >
+          {muted ? 'Sound off' : 'Sound on'}
         </button>
         <ul className="world-people" aria-label="Who is here">
           {people.map((p) => (
@@ -198,13 +249,13 @@ export default function World({ onLeave }: { onLeave: () => void }) {
       </div>
       {shown !== 'playing' && (
         <div className="world-status" role="status">
-          {shown === 'opening' && 'Opening the world…'}
-          {shown === 'drawing' && `Drawing the world… ${Math.round(progress * 100)}%`}
+          {shown === 'opening' && 'Opening Block Builder…'}
+          {shown === 'drawing' && `Drawing the blocks… ${Math.round(progress * 100)}%`}
           {shown === 'reconnecting' && 'Connection lost. Joining again…'}
           {shown === 'full' && why}
           {shown === 'refused' && (
             <>
-              {why || 'This sign-in does not open the world.'}
+              {why || 'This sign-in does not open Block Builder.'}
               <br />
               <button type="button" className="world-btn" onClick={onLeave}>
                 Back to the house
@@ -235,7 +286,7 @@ export default function World({ onLeave }: { onLeave: () => void }) {
             className={selected === i ? 'on' : ''}
             onClick={() => view.current?.select(i)}
           >
-            <span style={{ background: `linear-gradient(${hex(k.top)} 0 40%, ${hex(k.side)} 40%)`, opacity: k.name === 'Glass' ? 0.6 : 1 }} />
+            <span style={{ background: hex(k.top), opacity: k.name === 'Glass' ? 0.6 : 1 }} />
           </button>
         ))}
       </div>

@@ -9,6 +9,14 @@ import * as THREE from 'three'
 import { AIR, BEDROCK, KINDS, cell, type Pos, type Size } from './protocol'
 import { SECTION, buildSection, type MeshData } from './mesher'
 import { EYES, JUMP_SPEED, WALK_SPEED, aim, blockInBody, overlaps, step, type Body, type Hit } from './physics'
+import { ATLAS_H, ATLAS_W, buildAtlas } from './textures'
+
+/** Something worth a sound (sounds.ts plays it). */
+export type SoundEvent =
+  | { kind: 'place'; block: number }
+  | { kind: 'break'; block: number }
+  | { kind: 'step'; block: number }
+  | { kind: 'land'; speed: number }
 
 export interface Callbacks {
   /** Where you are now, about ten times a second while you move. */
@@ -21,6 +29,8 @@ export interface Callbacks {
   onSelect(index: number): void
   /** Whether the mouse is held by the game (a computer only). */
   onLock(locked: boolean): void
+  /** You placed, broke, stepped or landed. */
+  onSound?(e: SoundEvent): void
 }
 
 interface Other {
@@ -74,8 +84,11 @@ export class WorldView {
   private dirty = new Set<number>()
   private toBuild: number[] = []
   private builtCount = 0
-  private solidMaterial = new THREE.MeshBasicMaterial({ vertexColors: true })
-  private glassMaterial = new THREE.MeshBasicMaterial({ vertexColors: true, transparent: true, opacity: 0.45, depthWrite: false })
+  private atlas = patternAtlas()
+  private solidMaterial = new THREE.MeshBasicMaterial({ vertexColors: true, map: this.atlas })
+  // The glass pattern carries its own see-through: clear panes, firmer frame.
+  private glassMaterial = new THREE.MeshBasicMaterial({ vertexColors: true, map: this.atlas, transparent: true, opacity: 0.9, depthWrite: false })
+  private walked = 0
   private outline: THREE.LineSegments
   private others = new Map<number, Other>()
   private body: Body | null = null
@@ -174,6 +187,7 @@ export class WorldView {
     const g = new THREE.BufferGeometry()
     g.setAttribute('position', new THREE.BufferAttribute(data.positions, 3))
     g.setAttribute('color', new THREE.BufferAttribute(data.colors, 3))
+    g.setAttribute('uv', new THREE.BufferAttribute(data.uvs, 2))
     g.setIndex(new THREE.BufferAttribute(data.indices, 1))
     g.computeBoundingSphere()
     const m = new THREE.Mesh(g, material)
@@ -206,17 +220,24 @@ export class WorldView {
     this.removePlayer(id)
     const colour = personColour(id)
     const group = new THREE.Group()
-    const bodyMesh = new THREE.Mesh(new THREE.BoxGeometry(0.6, 1.1, 0.35), new THREE.MeshBasicMaterial({ color: colour }))
-    bodyMesh.position.y = 0.55 + 0.25
-    const head = new THREE.Mesh(new THREE.BoxGeometry(0.48, 0.48, 0.48), new THREE.MeshBasicMaterial({ color: 0xf0c8a0 }))
-    head.position.y = 1.56
-    const eyes = new THREE.Mesh(new THREE.BoxGeometry(0.3, 0.07, 0.02), new THREE.MeshBasicMaterial({ color: 0x222222 }))
-    eyes.position.set(0, 1.62, -0.25)
-    const legs = new THREE.Mesh(new THREE.BoxGeometry(0.5, 0.3, 0.3), new THREE.MeshBasicMaterial({ color: 0x3a4a6a }))
-    legs.position.y = 0.15
+    // Our own figure: a rounded bean in the person's colour with two big
+    // eyes, facing the way they look (-z).
+    const bodyMesh = new THREE.Mesh(new THREE.CapsuleGeometry(0.34, 0.95, 6, 14), new THREE.MeshBasicMaterial({ color: colour }))
+    bodyMesh.position.y = 0.34 + 0.95 / 2
+    const belly = new THREE.Mesh(new THREE.SphereGeometry(0.24, 14, 10), new THREE.MeshBasicMaterial({ color: new THREE.Color(colour).lerp(new THREE.Color(0xffffff), 0.45) }))
+    belly.scale.set(1, 1.3, 0.5)
+    belly.position.set(0, 0.72, -0.2)
+    group.add(bodyMesh, belly)
+    for (const side of [-1, 1]) {
+      const white = new THREE.Mesh(new THREE.SphereGeometry(0.1, 12, 8), new THREE.MeshBasicMaterial({ color: 0xffffff }))
+      white.position.set(side * 0.13, 1.34, -0.27)
+      const pupil = new THREE.Mesh(new THREE.SphereGeometry(0.05, 10, 6), new THREE.MeshBasicMaterial({ color: 0x1d1d24 }))
+      pupil.position.set(side * 0.13, 1.34, -0.355)
+      group.add(white, pupil)
+    }
     const tag = nameTag(name)
-    tag.position.y = 2.2
-    group.add(bodyMesh, head, eyes, legs, tag)
+    tag.position.y = 2.15
+    group.add(tag)
     const target = new THREE.Vector3()
     const seen = !!p
     if (p) {
@@ -274,6 +295,7 @@ export class WorldView {
     if (b === AIR || b === BEDROCK) return
     this.setBlock(t.x, t.y, t.z, AIR)
     this.cb.sendEdit(t.x, t.y, t.z, AIR)
+    this.cb.onSound?.({ kind: 'break', block: b })
   }
 
   placeBlock() {
@@ -287,6 +309,7 @@ export class WorldView {
     const kind = KINDS[this.selected].id
     this.setBlock(x, y, z, kind)
     this.cb.sendEdit(x, y, z, kind)
+    this.cb.onSound?.({ kind: 'place', block: kind })
   }
 
   setStick(x: number, y: number) {
@@ -441,7 +464,20 @@ export class WorldView {
     body.vx = (fx * cos + fz * sin) * WALK_SPEED
     body.vz = (-fx * sin + fz * cos) * WALK_SPEED
     if ((this.jumpHeld || this.keys.has('Space')) && body.onGround) body.vy = JUMP_SPEED
+    const wasOnGround = body.onGround
+    const fallSpeed = -body.vy
+    const fromX = body.x
+    const fromZ = body.z
     step(this.blocks, this.size, body, dt)
+    if (body.onGround && !wasOnGround && fallSpeed > 6) this.cb.onSound?.({ kind: 'land', speed: fallSpeed })
+    if (body.onGround) {
+      // A footstep every block and a half walked on the ground.
+      this.walked += Math.hypot(body.x - fromX, body.z - fromZ)
+      if (this.walked >= 1.5) {
+        this.walked = 0
+        this.cb.onSound?.({ kind: 'step', block: this.blockAt(Math.floor(body.x), Math.floor(body.y - 0.05), Math.floor(body.z)) })
+      }
+    }
     this.camera.position.set(body.x, body.y + EYES, body.z)
     this.camera.rotation.set(this.pitch, this.yaw, 0, 'YXZ')
     // What the crosshair is on.
@@ -502,8 +538,20 @@ export class WorldView {
     }
     this.solidMaterial.dispose()
     this.glassMaterial.dispose()
+    this.atlas.dispose()
     this.renderer.dispose()
     if (document.pointerLockElement === this.canvas) document.exitPointerLock()
   }
 }
 
+
+/** The block patterns (textures.ts) as a texture: sharp up close, smoothed far away. */
+function patternAtlas(): THREE.DataTexture {
+  const t = new THREE.DataTexture(buildAtlas(), ATLAS_W, ATLAS_H, THREE.RGBAFormat)
+  t.magFilter = THREE.NearestFilter
+  t.minFilter = THREE.LinearMipmapLinearFilter
+  t.generateMipmaps = true
+  t.colorSpace = THREE.NoColorSpace
+  t.needsUpdate = true
+  return t
+}

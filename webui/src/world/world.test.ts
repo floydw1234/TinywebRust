@@ -3,6 +3,7 @@ import { AIR, BEDROCK, GLASS, PLANKS, STONE, cell, decodeMap, parseMessage, type
 import { buildSection } from './mesher'
 import { aim, blockInBody, overlaps, step, type Body } from './physics'
 import { worldSocketUrl } from '../api'
+import { ATLAS_H, ATLAS_W, ROWS, TILE, atlasUv, buildAtlas } from './textures'
 
 const size: Size = { w: 32, d: 32, h: 16 }
 
@@ -139,5 +140,62 @@ describe('the socket address', () => {
     expect(worldSocketUrl('ab12', '/api', page('https://box.example.test/#world'))).toBe('wss://box.example.test/api/world/ws?ticket=ab12')
     expect(worldSocketUrl('ab12', 'https://127.0.0.1:8000', page('http://localhost:5173/'))).toBe('wss://127.0.0.1:8000/world/ws?ticket=ab12')
     expect(worldSocketUrl('a b', '/api/', page('http://localhost:5173/'))).toBe('ws://localhost:5173/api/world/ws?ticket=a%20b')
+  })
+})
+
+describe('block patterns, made in code', () => {
+  const atlas = buildAtlas()
+  const at = (kind: number, top: boolean, x: number, y: number) => {
+    const i = ((kind * TILE + y) * ATLAS_W + (top ? TILE : 0) + x) * 4
+    return { light: atlas[i], alpha: atlas[i + 3], grey: atlas[i] === atlas[i + 1] && atlas[i + 1] === atlas[i + 2] }
+  }
+
+  it('is greyscale near white, so the block colours stay ours', () => {
+    expect(atlas.length).toBe(ATLAS_W * ATLAS_H * 4)
+    for (let kind = 1; kind < ROWS; kind++) {
+      for (const top of [false, true]) {
+        let sum = 0
+        for (let y = 0; y < TILE; y++) {
+          for (let x = 0; x < TILE; x++) {
+            const p = at(kind, top, x, y)
+            expect(p.grey).toBe(true)
+            expect(p.light).toBeGreaterThanOrEqual(170)
+            sum += p.light
+          }
+        }
+        // Each tile averages bright, so far-away blurring changes little.
+        expect(sum / (TILE * TILE)).toBeGreaterThan(205)
+      }
+    }
+  })
+
+  it('gives planks seams, stone specks and glass a firm frame with clear panes', () => {
+    expect(at(PLANKS, false, 5, 3).light).toBeLessThan(at(PLANKS, false, 5, 1).light)
+    const stone = new Set<number>()
+    for (let x = 0; x < TILE; x++) stone.add(at(STONE, false, x, 1).light)
+    expect(stone.size).toBeGreaterThan(2)
+    expect(at(GLASS, false, 0, 8).alpha).toBe(255)
+    expect(at(GLASS, false, 10, 1).alpha).toBeLessThan(140)
+    for (let y = 0; y < TILE; y++) expect(at(STONE, false, 3, y).alpha).toBe(255)
+  })
+
+  it('puts every face corner inside its own kind\'s tile', () => {
+    const blocks = new Uint8Array(size.w * size.d * size.h)
+    blocks[cell(size, 3, 4, 5)] = PLANKS
+    blocks[cell(size, 8, 4, 5)] = GLASS
+    const { opaque, glass } = buildSection(blocks, size, 0, 0)
+    for (const [mesh, kind] of [[opaque, PLANKS], [glass, GLASS]] as const) {
+      expect(mesh.uvs.length).toBe((mesh.positions.length / 3) * 2)
+      for (let i = 0; i < mesh.uvs.length; i += 2) {
+        const v = mesh.uvs[i + 1] * ROWS
+        expect(v).toBeGreaterThan(kind)
+        expect(v).toBeLessThan(kind + 1)
+        expect(mesh.uvs[i]).toBeGreaterThan(0)
+        expect(mesh.uvs[i]).toBeLessThan(1)
+      }
+    }
+    // Tops use the second column, sides the first.
+    expect(atlasUv(PLANKS, true, 0.5, 0.5)[0]).toBeGreaterThan(0.5)
+    expect(atlasUv(PLANKS, false, 0.5, 0.5)[0]).toBeLessThan(0.5)
   })
 })

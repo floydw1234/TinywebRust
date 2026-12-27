@@ -1,9 +1,8 @@
 #!/usr/bin/env python3
 """Six people in the family block world at once, in real browsers.
 
-Will, Dec 27 2026: a game "like minecraft" with "everyone in the family
-share the same world", "fully multiplayer", "a simple version with a fixed
-size map", built on dev.
+Block Builder (Will, Dec 27 2026): everyone in the family shares one
+world, fully multiplayer, on a fixed size map, built on dev.
 
 Starts one scratch box of its own (127.0.0.1:19381, serving the built
 webui/dist with a developer key set, as the real boxes do) and stops only
