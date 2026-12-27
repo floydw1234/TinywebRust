@@ -19860,3 +19860,68 @@ fn a_blob_is_served_from_its_file_even_past_four_gib() {
     assert!(crate::blobs::blob_file_capped(&dir, &[0x5bu8; 32], 100).unwrap().is_none());
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// The block world: a member's phone or a browser let in for the house
+/// gets a one-time ticket for the world's socket; nobody else does.
+#[test]
+fn a_household_browser_or_a_phone_gets_a_world_ticket_and_no_one_else() {
+    let (state, parent, child) = blob_state("world-ticket");
+    let ticket_of = |resp: &Response| -> serde_json::Value { serde_json::from_slice(&resp.body).unwrap() };
+    let browser = household_browser(&state, &parent, 0x61);
+    let resp = handle_request(&state, &web_signed(&browser, "POST", "/world/ticket", "", b""));
+    assert_eq!(resp.status, 200, "{}", String::from_utf8_lossy(&resp.body));
+    let t = ticket_of(&resp);
+    assert_eq!(t["ticket"].as_str().map(str::len), Some(32));
+    assert_eq!(t["expires_in"], crate::world::TICKET_SECONDS);
+    assert!(!t["name"].as_str().unwrap_or("").is_empty());
+    // A second ask is a different ticket.
+    let again = ticket_of(&handle_request(&state, &web_signed(&browser, "POST", "/world/ticket", "", b"")));
+    assert_ne!(again["ticket"], t["ticket"]);
+    // The kid's phone, signed as a member.
+    let resp = handle_request(&state, &signed_json(&child, "POST", "/world/ticket", serde_json::json!({})));
+    assert_eq!(resp.status, 200, "{}", String::from_utf8_lossy(&resp.body));
+    // Nobody signed in, the wrong method, and a browser let in for uploads only.
+    assert_eq!(handle_request(&state, &bare_request("POST", "/world/ticket")).status, 401);
+    let uploads = signed_in_browser(&state, &parent, 0x62);
+    assert_eq!(handle_request(&state, &web_signed(&uploads, "POST", "/world/ticket", "", b"")).status, 403);
+    assert_eq!(handle_request(&state, &web_signed(&browser, "GET", "/world/ticket", "", b"")).status, 403);
+    // The world is kept beside the family's files.
+    assert!(crate::world::world_dir(&state).join("world.bin").exists());
+    let _ = std::fs::remove_dir_all(crate::world::world_dir(&state));
+    let _ = std::fs::remove_dir_all(&state.blob_dir);
+}
+
+#[test]
+fn a_member_can_ask_whether_the_box_has_block_builder() {
+    let (state, parent, child) = blob_state("world-info");
+    let browser = household_browser(&state, &parent, 0x63);
+    for resp in [
+        handle_request(&state, &signed_json(&child, "GET", "/world", serde_json::json!({}))),
+        handle_request(&state, &web_signed(&browser, "GET", "/world", "", b"")),
+    ] {
+        assert_eq!(resp.status, 200, "{}", String::from_utf8_lossy(&resp.body));
+        let info: serde_json::Value = serde_json::from_slice(&resp.body).unwrap();
+        assert_eq!(info["game"], "block-builder");
+        assert_eq!(info["protocol"], crate::world::PROTOCOL);
+        assert_eq!(info["size"], serde_json::json!([256, 256, 64]));
+    }
+    // The iPhone app's own check: a signed GET of the ticket route answers
+    // 405 on a box with the game (boxes without it answer 404).
+    assert_eq!(handle_request(&state, &signed_json(&child, "GET", "/world/ticket", serde_json::json!({}))).status, 405);
+    // Asking makes no world: only a ticket does.
+    assert!(!crate::world::world_dir(&state).join("world.bin").exists());
+    assert_eq!(handle_request(&state, &bare_request("GET", "/world")).status, 401);
+    assert_eq!(handle_request(&state, &signed_json(&child, "POST", "/world", serde_json::json!({}))).status, 405);
+    let uploads = signed_in_browser(&state, &parent, 0x64);
+    assert_eq!(handle_request(&state, &web_signed(&uploads, "GET", "/world", "", b"")).status, 403);
+    let _ = std::fs::remove_dir_all(&state.blob_dir);
+}
+
+#[test]
+fn only_the_world_code_opens_beside_the_home_page() {
+    use crate::api::bench::is_world_chunk;
+    assert!(is_world_chunk("/assets/world-B1x_9-z.js"));
+    for path in ["/assets/world-.js", "/assets/world-a/../dev.js", "/assets/world-a.js.map", "/assets/worlds-a.js", "/assets/dev-a.js", "/world-a.js"] {
+        assert!(!is_world_chunk(path), "{path}");
+    }
+}

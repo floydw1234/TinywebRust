@@ -910,6 +910,8 @@ fn handle_box_request(
             "GET" => handle_missed_notes(state, request),
             _ => Response::json_error(405, "Method Not Allowed"),
         },
+        Route::WorldTicket => crate::world::handle_ticket(state, request),
+        Route::WorldInfo => crate::world::handle_info(state, request),
         Route::Games => match request.method.as_str() {
             "GET" => crate::games::routes::list(state, request),
             _ => Response::json_error(405, "Method Not Allowed"),

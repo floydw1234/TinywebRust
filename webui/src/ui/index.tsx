@@ -32,6 +32,7 @@ const ICONS = {
   send: 'M5 12h13M12.5 6l6 6-6 6',
   full: 'M5 9.5V5h4.5M14.5 5H19v4.5M19 14.5V19h-4.5M9.5 19H5v-4.5',
   bin: 'M5 7h14M9.5 7V4.5h5V7M7 7l1 13h8l1-13',
+  world: 'M12 3.5l7.5 4.2v8.6L12 20.5l-7.5-4.2V7.7zM4.5 7.7L12 12l7.5-4.3M12 12v8.5',
 } as const
 
 export type IconName = keyof typeof ICONS

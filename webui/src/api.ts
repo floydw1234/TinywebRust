@@ -2139,6 +2139,22 @@ export async function getGames(): Promise<GameRecordEntry[]> {
   return (r.json?.records || []) as GameRecordEntry[]
 }
 
+/** POST /world/ticket — a one-time ticket to open Block Builder's socket. */
+export async function getWorldTicket(): Promise<{ ticket: string; name: string }> {
+  const r = await rawFetch('POST', '/world/ticket', { signed: true })
+  throwIfError(r, 'Could not open Block Builder')
+  return r.json as { ticket: string; name: string }
+}
+
+/** The address of the block world's socket for a ticket, beside the API. */
+export function worldSocketUrl(ticket: string, base = getBaseUrl(), page: Location = window.location): string {
+  const api = new URL(base, page.href)
+  api.protocol = api.protocol === 'https:' ? 'wss:' : 'ws:'
+  api.pathname = api.pathname.replace(/\/$/, '') + '/world/ws'
+  api.search = `?ticket=${encodeURIComponent(ticket)}`
+  return api.toString()
+}
+
 /** Raw GET /game-chat?game=...&since=... — status + body, never throws on HTTP errors. */
 export async function getGameChatRaw(gameIdHex: string, since = 0): Promise<ApiResult> {
   return rawFetch(

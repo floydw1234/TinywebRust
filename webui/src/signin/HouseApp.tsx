@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState, type ReactNode } from 'react'
+import { Suspense, lazy, useEffect, useRef, useState, type ReactNode } from 'react'
 import Kitchen from '../pages/Kitchen'
 import GameRoom from '../pages/GameRoom'
 import Watch from '../pages/Watch'
@@ -7,9 +7,13 @@ import { getBaseUrl, getHouseholdConfig } from '../api'
 import { whoAmI, type BrowserKey, type Me } from '../utils/webSignin'
 import { Avatar, Btn, Icon, type IconName } from '../ui'
 
+// The block world and its drawing code load only when someone opens it
+// (the box serves that file as /assets/world-<hash>.js).
+const World = lazy(() => import('../world/world'))
+
 /**
  * The family's house on a computer, signed in with a phone: the Kitchen,
- * Game Room, Living Room and Photos, signing every request and record with
+ * Game Room, the World, Living Room and Photos, signing every request and record with
  * this browser's own key (utils/webSession.ts, set by the sign-in page
  * before this one appears). The box holds it to the household pass:
  * nothing encrypted (messages, group chats, calls) and nothing that lets
@@ -17,11 +21,12 @@ import { Avatar, Btn, Icon, type IconName } from '../ui'
  * Photos and their comments travel in the clear, so they are here.
  */
 
-type Room = 'kitchen' | 'games' | 'living' | 'photos'
+type Room = 'kitchen' | 'games' | 'world' | 'living' | 'photos'
 
 const ROOMS: [Room, string, IconName][] = [
   ['kitchen', 'Kitchen', 'kitchen'],
   ['games', 'Game Room', 'games'],
+  ['world', 'Block Builder', 'world'],
   ['living', 'Living Room', 'living'],
   ['photos', 'Photos', 'photos'],
 ]
@@ -187,6 +192,11 @@ export default function HouseApp(props: { keyPair: BrowserKey; me: Me; onSignOut
             <div className="room">
               <GameRoom identity={identity} voice={false} />
             </div>
+          )}
+          {room === 'world' && (
+            <Suspense fallback={<p className="world-loading">Opening Block Builder…</p>}>
+              <World onLeave={() => { window.location.hash = '#games' }} />
+            </Suspense>
           )}
           {livingOpened && (
             <div className="room" hidden={room !== 'living'}>
