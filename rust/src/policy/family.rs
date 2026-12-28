@@ -99,6 +99,11 @@ pub fn edit_house_config(actor: &Person) -> Verdict {
     parent_only(actor, "Only a household admin may update the household config")
 }
 
+/// Where the family's phones find the box.
+pub fn change_address(actor: &Person) -> Verdict {
+    founder_only(actor, "Only the founder may change the family's address")
+}
+
 /// Let someone new join, whatever role they get.
 pub fn approve_newcomer(actor: &Person) -> Verdict {
     parent_only(actor, "Only household admins may let someone join")

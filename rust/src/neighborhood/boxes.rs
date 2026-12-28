@@ -178,7 +178,7 @@ impl Store {
     }
 
     /// This box's own notes in this dataset. Never replicated.
-    fn own_box_note(&self, key: &str) -> Result<serde_json::Value> {
+    pub(crate) fn own_box_note(&self, key: &str) -> Result<serde_json::Value> {
         let mut stmt = self.conn.prepare("SELECT value FROM household_config WHERE key = ?")?;
         let mut rows = stmt.query(params![key])?;
         Ok(match rows.next()? {
@@ -187,7 +187,7 @@ impl Store {
         })
     }
 
-    fn own_box_note_set(&self, key: &str, value: &serde_json::Value) -> Result<()> {
+    pub(crate) fn own_box_note_set(&self, key: &str, value: &serde_json::Value) -> Result<()> {
         self.conn.execute(
             "INSERT INTO household_config (key, value, updated_by, updated_at) VALUES (?, ?, X'', ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at",
             params![key, value.to_string(), now_epoch() as i64],
@@ -264,19 +264,20 @@ pub(crate) fn keep_own_box(
     let Some((node, key)) = state.node_key() else {
         return Ok(None);
     };
-    let now_configured = json!({ "address": state.node_address, "api_port": state.node_api_port });
+    let (place, place_port) = state.place();
+    let now_configured = json!({ "address": place, "api_port": place_port });
     let configured_before = store.own_box_note(CONFIGURED)?;
     let current = store.neighborhood_box_get(&node)?;
-    let usable = is_a_place(&state.node_address) && state.node_api_port != 0;
+    let usable = is_a_place(&place) && place_port != 0;
     let (address, port) = match (reached_at, &current) {
         (Some(reached), _) => reached,
         (None, Some(current)) if !usable || configured_before.is_null() || configured_before == now_configured => {
             // Reached at its own port, not a proxy's: that port moves with it.
             let own_port = configured_before["api_port"].as_u64() == Some(current.at.api_port.into());
-            let port = if own_port && state.node_api_port != 0 { state.node_api_port } else { current.at.api_port };
+            let port = if own_port && place_port != 0 { place_port } else { current.at.api_port };
             (current.at.address.clone(), port)
         }
-        _ if usable => (state.node_address.clone(), state.node_api_port),
+        _ if usable => (place, place_port),
         _ => return Ok(None),
     };
     let at = own_box(state, node, &address, port);

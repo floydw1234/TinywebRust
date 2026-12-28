@@ -48,6 +48,7 @@ webpki-roots = "1"
 # links it statically, so the node stays one native program.
 ort = { version = "2.0.0-rc.15", default-features = false, features = ["std", "ndarray", "download-binaries", "tls-native"], optional = true }
 tokenizers = { version = "0.22", optional = true }
+mdns-sd = { version = "0.23.1", default-features = false }
 
 [build-dependencies]
 prost-build = "0.13"

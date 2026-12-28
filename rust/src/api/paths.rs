@@ -124,6 +124,8 @@ pub enum Route {
     Blob { blob_id: String },
     /// `GET|POST /household/config` — enabled Apps (Phase D1).
     HouseholdConfig,
+    /// `GET|POST /box/address`: where phones find this box.
+    BoxAddress,
     /// `GET|POST /family/roles` — flat household member roles.
     FamilyRoles,
     /// `GET|PUT /family/visibility` — parental visibility per child.
@@ -307,6 +309,7 @@ pub fn route(path: &str) -> Route {
         "/reactions" => Route::Reactions,
         "/locations" => Route::Locations,
         "/household/config" => Route::HouseholdConfig,
+        "/box/address" => Route::BoxAddress,
         "/family/roles" => Route::FamilyRoles,
         "/family/visibility" => Route::FamilyVisibility,
         "/monitoring/conversations" => Route::MonitoringConversations,
@@ -441,7 +444,7 @@ pub(crate) fn allowed_methods_for(path: &str) -> &'static str {
         "/events" => "GET, POST, OPTIONS",
         "/reactions" => "GET, OPTIONS",
         "/locations" => "GET, OPTIONS",
-        "/household/config" => "GET, POST, OPTIONS",
+        "/household/config" | "/box/address" => "GET, POST, OPTIONS",
         "/family/roles" => "GET, POST, OPTIONS",
         "/family/visibility" => "GET, PUT, OPTIONS",
         "/monitoring/conversations" | "/monitoring/thread" | "/monitoring/messages"
@@ -585,6 +588,7 @@ pub(crate) fn neighborhood_refuses_route(r: &Route) -> bool {
         Route::Chores
             | Route::WorldTicket
             | Route::WorldInfo
+            | Route::BoxAddress
             | Route::Locations
             | Route::HouseholdDevices
             | Route::MonitoringConversations

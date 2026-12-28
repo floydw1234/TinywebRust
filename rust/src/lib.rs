@@ -1,6 +1,7 @@
 pub mod api;
 pub mod backupkeys;
 pub mod blobs;
+pub mod boxaddress;
 pub mod boxpairing;
 pub mod calls;
 pub mod chores;
@@ -144,6 +145,9 @@ pub struct NodeConfig {
     /// Dev bench dir (`TINYWEB_BENCH_DIR`, `--bench-dir`);
     /// `None` disables bench serving + the dev gate entirely.
     pub bench_dir: Option<PathBuf>,
+    /// Whether the box answers to a name on the home network
+    /// (`TINYWEB_LOCAL_NAME`); off for a rented server, which has none.
+    pub local_name: bool,
     /// Dev gate key (`TINYWEB_DEV_KEY`, env only — never a flag);
     /// `None` with a bench dir fails closed.
     pub dev_key: Option<String>,
@@ -178,6 +182,7 @@ impl Default for NodeConfig {
             datasets_rejected: Vec::new(),
             bench_dir: None,
             dev_key: None,
+            local_name: true,
         }
     }
 }
@@ -345,7 +350,8 @@ fn ensure_structural_hood_dataset(config: &mut NodeConfig) {
 }
 
 /// Pure parse of an on/off setting that is on unless told otherwise
-/// (`TINYWEB_CLASSIFIER`, `TINYWEB_SETUP_CODE`): `off`, `0`, and
+/// (`TINYWEB_CLASSIFIER`, `TINYWEB_SETUP_CODE`,
+/// `TINYWEB_LOCAL_NAME`): `off`, `0`, and
 /// `false` (ASCII case-insensitive, trimmed) turn it off; unset and
 /// every other value leave it on.
 fn setting_enabled(value: Option<&str>) -> bool {
@@ -427,6 +433,9 @@ pub fn apply_env_overrides(config: &mut NodeConfig) {
     }
     if let Ok(v) = std::env::var("TINYWEB_SETUP_CODE") {
         config.setup_code_enabled = setting_enabled(Some(&v));
+    }
+    if let Ok(v) = std::env::var("TINYWEB_LOCAL_NAME") {
+        config.local_name = setting_enabled(Some(&v));
     }
     if let Ok(v) = std::env::var("TINYWEB_LIGHT_DATASETS") {
         config.light_datasets = parse_light_datasets(Some(&v));
@@ -1106,6 +1115,7 @@ struct SharedApiServices {
     setup_code: Option<Arc<enroll::setup_code::SetupCode>>,
     wake_service: Option<Arc<push::WakeService>>,
     turn_service: Option<Arc<turn::TurnService>>,
+    box_address: boxaddress::BoxAddress,
     primary_reader_pubkey: Option<[u8; 32]>,
     node_address: String,
     api_port: u16,
@@ -1192,6 +1202,7 @@ fn build_dataset_router(
             shared.gossip_port,
             shared.node_pubkey,
         )
+        .with_box_address(shared.box_address.clone())
         .with_tls_cert_sha256(tls_pin.clone())
         .with_setup_code(shared.setup_code.clone())
         .with_scanner(primary_scanner)
@@ -1206,6 +1217,7 @@ fn build_dataset_router(
         node_pubkey: shared.node_pubkey,
         wake_service: shared.wake_service.clone(),
         turn_service: shared.turn_service.clone(),
+        box_address: shared.box_address.clone(),
     };
     let dataset_policy = api::DatasetBuildPolicy {
         classifier_enabled: config.classifier_enabled,
@@ -1443,13 +1455,6 @@ pub fn run() -> i32 {
         eprintln!("error: failed to create state directories: {e}");
         return 1;
     }
-    let tls_identity = match tls::ensure_node_tls_identity(std::path::Path::new("state/keys")) {
-        Ok(id) => id,
-        Err(e) => {
-            eprintln!("error: failed to load or create TLS identity: {e}");
-            return 1;
-        }
-    };
     let db_path = database_path();
     let store = match Store::open(&db_path) {
         Ok(s) => match s.init_schema() {
@@ -1571,6 +1576,19 @@ pub fn run() -> i32 {
                 key_path.display()
             );
             false
+        }
+    };
+
+    // The box's name on the home network, made from its key.
+    let local_host = keystore::keystore_get_public_key()
+        .ok()
+        .filter(|_| config.local_name)
+        .map(|key| boxaddress::localname::local_host(&key));
+    let tls_identity = match tls::ensure_node_tls_identity_for(std::path::Path::new("state/keys"), local_host.as_deref()) {
+        Ok(id) => id,
+        Err(e) => {
+            eprintln!("error: failed to load or create TLS identity: {e}");
+            return 1;
         }
     };
 
@@ -1766,10 +1784,19 @@ pub fn run() -> i32 {
             return 1;
         }
     };
+    let local_url = local_host.as_ref().map(|host| format!("https://{host}:{}", config.api_port));
+    let box_address = match boxaddress::BoxAddress::load(store.clone(), local_url) {
+        Ok(address) => address,
+        Err(e) => {
+            eprintln!("error: failed to read the box's address: {e}");
+            return 1;
+        }
+    };
     let shared_api = SharedApiServices {
         setup_code: setup_code.clone(),
         wake_service,
         turn_service,
+        box_address,
         primary_reader_pubkey: reader_pubkey,
         node_address: if !config.hostname.is_empty() {
             config.hostname.clone()
@@ -1944,6 +1971,18 @@ pub fn run() -> i32 {
         }
     };
 
+    // The local name is a way to reach a box that is already serving, so
+    // a network without multicast costs only that way.
+    let local_name = local_host.as_ref().and_then(|host| {
+        match boxaddress::localname::LocalName::announce(host, config.api_port) {
+            Ok(name) => Some(name),
+            Err(e) => {
+                eprintln!("local name: {host} is not answered on this network: {e}");
+                None
+            }
+        }
+    });
+
     // STUN is optional: a bind failure (e.g. a sibling node on the
     // same host already holds 3478) warns and continues without
     // it rather than killing the node.
@@ -1960,6 +1999,10 @@ pub fn run() -> i32 {
         Some(server) => println!("  STUN UDP Port:     {}", server.port()),
         None => println!("  STUN UDP Port:     disabled (unavailable)"),
     }
+    match (&local_name, &local_host) {
+        (Some(_), Some(host)) => println!("  Home network:      https://{host}:{}", config.api_port),
+        _ => println!("  Home network:      no local name"),
+    }
     println!("  Storage Path:      {}", db_path.display());
     if let Some(code) = &setup_code {
         println!("  Setup code:        {} (the phone that sets up this family asks for it)", code.shown());
@@ -1972,6 +2015,7 @@ pub fn run() -> i32 {
     }
 
     println!("\nReceived shutdown signal. Stopping services...");
+    drop(local_name);
     if let Some(server) = &mut stun_server {
         server.stop();
     }
@@ -2288,6 +2332,7 @@ mod tests {
             setup_code: None,
             wake_service: None,
             turn_service: None,
+            box_address: Default::default(),
             primary_reader_pubkey: None,
             node_address: String::new(),
             api_port: 8000,

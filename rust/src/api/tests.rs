@@ -1,3 +1,4 @@
+mod box_address;
 mod content_kinds;
 mod event_routes;
 mod game_routes;
@@ -3799,6 +3800,7 @@ fn phone_invite_end_to_end(accept_first: bool, target_path: &str) {
             node_pubkey: Some(node_b_pk),
             wake_service: None,
             turn_service: None,
+            box_address: Default::default(),
         },
     );
 
@@ -7454,6 +7456,7 @@ fn build_dataset_state_one_builder_for_startup_and_runtime_hoods() {
             node_pubkey: Some(node_pk),
             wake_service: None,
             turn_service: None,
+            box_address: Default::default(),
         })
         .with_dataset_policy(DatasetBuildPolicy {
             classifier_enabled: true,
@@ -7711,6 +7714,7 @@ fn build_dataset_state_persistent_reader_keypair_owned_by_dataset() {
             node_pubkey: Some(node_pk),
             wake_service: None,
             turn_service: None,
+            box_address: Default::default(),
         })
         .with_dataset_policy(DatasetBuildPolicy {
             classifier_enabled: true,

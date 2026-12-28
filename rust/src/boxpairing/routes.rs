@@ -219,15 +219,12 @@ pub(crate) fn handle_sync_pair_status(state: &ApiState, request: &Request) -> Re
                     sync_pair_reject("status", "node identity not configured");
                     return Response::json_error(500, "Node key unavailable");
                 };
-                let address = if state.node_address.is_empty() {
-                    "unknown".to_string()
-                } else {
-                    state.node_address.clone()
-                };
+                let (address, api_port) = state.place();
+                let address = if address.is_empty() { "unknown".to_string() } else { address };
                 out["peer"] = json!({
                     "node_pubkey": hex_encode(&home_pubkey),
                     "address": address,
-                    "api_port": state.node_api_port,
+                    "api_port": api_port,
                     "gossip_port": state.node_gossip_port,
                     "tls_cert_sha256": tls_pin_field(state),
                 });

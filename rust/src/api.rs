@@ -94,6 +94,7 @@ use crate::groups::routes::{
 };
 use crate::devices::routes::{handle_household_devices, handle_list_devices, handle_revoke_device};
 use crate::content::routes::{handle_content_recent, handle_content_submit};
+use crate::boxaddress::routes::{handle_box_address_get, handle_box_address_set};
 use crate::household::routes::{
     handle_household_config_get, handle_household_config_set,
 };
@@ -266,6 +267,8 @@ pub struct ApiState {
     /// What this neighborhood dataset tells the other boxes and hears
     /// from them ([`crate::neighborhood::news`]).
     pub news: Arc<crate::neighborhood::news::News>,
+    /// Where phones find this box, one record for every dataset on it.
+    pub box_address: crate::boxaddress::BoxAddress,
 }
 
 impl ApiState {
@@ -301,6 +304,7 @@ impl ApiState {
             retired: Arc::new(AtomicBool::new(false)),
             sync_due: Arc::new(AtomicU64::new(0)),
             news: Arc::new(crate::neighborhood::news::News::default()),
+            box_address: crate::boxaddress::BoxAddress::default(),
         }
     }
 
@@ -338,6 +342,7 @@ impl ApiState {
             retired: Arc::new(AtomicBool::new(false)),
             sync_due: Arc::new(AtomicU64::new(0)),
             news: Arc::new(crate::neighborhood::news::News::default()),
+            box_address: crate::boxaddress::BoxAddress::default(),
         }
     }
 
@@ -446,6 +451,21 @@ impl ApiState {
         self.node_gossip_port = gossip_port;
         self.node_pubkey = node_pubkey;
         self
+    }
+
+    /// The record of where this box is, shared by its datasets.
+    pub fn with_box_address(mut self, address: crate::boxaddress::BoxAddress) -> Self {
+        self.box_address = address;
+        self
+    }
+
+    /// Where other boxes find this one, and at which port: the family's
+    /// address when its founder set one, else as the box was configured.
+    pub(crate) fn place(&self) -> (String, u16) {
+        self.box_address
+            .family_address()
+            .and_then(|address| crate::frontdoor::routes::box_url_endpoint(&address))
+            .unwrap_or_else(|| (self.node_address.clone(), self.node_api_port))
     }
 
     /// Sign with this key instead of the one loaded for the process.
@@ -822,6 +842,11 @@ fn handle_box_request(
                 response.suppress_body = true;
                 response
             }
+            _ => Response::json_error(405, "Method Not Allowed"),
+        },
+        Route::BoxAddress => match request.method.as_str() {
+            "GET" => handle_box_address_get(state),
+            "POST" => handle_box_address_set(state, request),
             _ => Response::json_error(405, "Method Not Allowed"),
         },
         Route::HouseholdConfig => match request.method.as_str() {

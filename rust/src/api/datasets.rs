@@ -164,6 +164,7 @@ pub struct BoxIdentity {
     pub node_pubkey: Option<[u8; PUBKEY_SIZE]>,
     pub wake_service: Option<Arc<crate::push::WakeService>>,
     pub turn_service: Option<Arc<crate::turn::TurnService>>,
+    pub box_address: crate::boxaddress::BoxAddress,
 }
 
 /// Box dataset policy: the posture inputs every dataset state built
@@ -428,6 +429,7 @@ impl DatasetRouter {
             self.box_identity.node_pubkey,
         )
         .with_node_signing_key(self.primary.node_signing_key.clone())
+        .with_box_address(self.box_identity.box_address.clone())
         .with_tls_cert_sha256(self.box_identity.tls_cert_sha256.clone())
         .with_scanner(scanner)
         .with_dataset_light(posture == DatasetPosture::Light)
@@ -894,6 +896,14 @@ impl DatasetRouter {
     /// of [`Self::handle_dispatch`]: `/api` strip, dev gate, then
     /// existing dispatch, then bench static / SPA fallback.
     pub fn handle(&self, request: &Request) -> Response {
+        let mut response = self.answer(request);
+        if let Some(key) = &self.primary.node_pubkey {
+            response.extra_headers.push((crate::boxaddress::BOX_HEADER.to_string(), hex_encode(key)));
+        }
+        response
+    }
+
+    fn answer(&self, request: &Request) -> Response {
         // Invite links: the app association files and the /join page, on
         // every box, with no sign-in, developer key or redirect.
         if let Some(response) = crate::api::applinks::app_link_response(request) {

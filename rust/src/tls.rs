@@ -34,6 +34,13 @@ impl NodeTlsIdentity {
 /// Load existing TLS files or create a self-signed certificate on
 /// first run. The key file is written mode `600` on Unix.
 pub fn ensure_node_tls_identity(keys_dir: &Path) -> std::io::Result<NodeTlsIdentity> {
+    ensure_node_tls_identity_for(keys_dir, None)
+}
+
+/// [`ensure_node_tls_identity`]; a certificate made now also names the box
+/// as it is called on the home network. One already here is never changed:
+/// phones and other boxes know it.
+pub fn ensure_node_tls_identity_for(keys_dir: &Path, local_host: Option<&str>) -> std::io::Result<NodeTlsIdentity> {
     let cert_path = keys_dir.join(TLS_CERT_FILENAME);
     let key_path = keys_dir.join(TLS_KEY_FILENAME);
     // Guard before touching the filesystem: when either file is
@@ -56,7 +63,7 @@ pub fn ensure_node_tls_identity(keys_dir: &Path) -> std::io::Result<NodeTlsIdent
             fs::read(&key_path)?,
         )
     } else {
-        let (cert_pem, key_pem) = generate_self_signed_pem()?;
+        let (cert_pem, key_pem) = generate_self_signed_pem(local_host)?;
         write_secret_file(&cert_path, &cert_pem, 0o644)?;
         write_secret_file(&key_path, &key_pem, 0o600)?;
         (cert_pem.into_bytes(), key_pem.into_bytes())
@@ -70,7 +77,7 @@ pub fn ensure_node_tls_identity(keys_dir: &Path) -> std::io::Result<NodeTlsIdent
     })
 }
 
-fn generate_self_signed_pem() -> std::io::Result<(String, String)> {
+fn generate_self_signed_pem(local_host: Option<&str>) -> std::io::Result<(String, String)> {
     let key_pair = KeyPair::generate().map_err(|e| std::io::Error::other(e.to_string()))?;
     let mut params = CertificateParams::default();
     params.distinguished_name = DistinguishedName::new();
@@ -83,6 +90,10 @@ fn generate_self_signed_pem() -> std::io::Result<(String, String)> {
     params
         .subject_alt_names
         .push(rcgen::SanType::DnsName("tinyweb".try_into().unwrap()));
+    if let Some(host) = local_host {
+        let name = host.try_into().map_err(|e: rcgen::Error| std::io::Error::other(e.to_string()))?;
+        params.subject_alt_names.push(rcgen::SanType::DnsName(name));
+    }
     let cert = params
         .self_signed(&key_pair)
         .map_err(|e| std::io::Error::other(e.to_string()))?;
