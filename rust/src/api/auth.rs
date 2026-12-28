@@ -7,6 +7,7 @@ use sha2::{Digest, Sha256};
 use crate::api::{ApiState, hex_decode, hex_decode_32, hex_encode, now_epoch};
 use crate::enroll::routes::enroll_key_prefix;
 use crate::api::http::{Request, Response};
+use crate::devices::proof::PhoneStanding;
 use crate::store::{DatasetKind, PUBKEY_SIZE, Store};
 use crate::validation;
 use crate::api::paths::{guest_shared_route, route, Route, withdrawn_readable_route};
@@ -51,6 +52,14 @@ pub enum RequestAuthResult {
     InvalidNonce,
     /// `X-Timestamp` was present but not a canonical unsigned decimal.
     InvalidTimestamp,
+    /// The phone's own proof ([`crate::devices::proof`]) was present and
+    /// does not hold.
+    InvalidPhoneProof,
+    /// The phone the request came from was taken off.
+    PhoneRevoked,
+    /// The request does not say which phone sent it, and this person's
+    /// phones all do.
+    PhoneProofNeeded,
 }
 
 impl RequestAuthResult {
@@ -72,6 +81,11 @@ impl RequestAuthResult {
             RequestAuthResult::ReplayDetected => "Replayed request",
             RequestAuthResult::InvalidNonce => "Invalid nonce format",
             RequestAuthResult::InvalidTimestamp => "Invalid X-Timestamp header",
+            RequestAuthResult::InvalidPhoneProof => "Invalid phone signature",
+            RequestAuthResult::PhoneRevoked => "This phone's access was taken away",
+            RequestAuthResult::PhoneProofNeeded => {
+                "Update Tinyweb on this phone to keep using it"
+            }
         }
     }
 }
@@ -246,6 +260,35 @@ struct SignedHeaders {
     timestamp: u64,
     signature: [u8; 64],
     nonce: Option<[u8; 16]>,
+    /// What `signature` signs.
+    digest: [u8; 32],
+}
+
+/// The phone's own key, on a request it also signs as itself.
+pub(crate) const PHONE_KEY_HEADER: &str = "X-Device-Pubkey";
+/// That signature, over [`crate::devices::proof::phone_proof_digest`].
+pub(crate) const PHONE_SIGNATURE_HEADER: &str = "X-Device-Signature";
+
+/// The phone a signed request proves it came from: `None` when it does
+/// not say (an app from before the proof). A proof that is there and does
+/// not hold is refused, never ignored.
+fn proven_phone(
+    request: &Request,
+    signed: &SignedHeaders,
+) -> Result<Option<[u8; PUBKEY_SIZE]>, RequestAuthResult> {
+    let present = |name: &str| request.header(name).filter(|v| !v.is_empty());
+    let (key, signature) = (present(PHONE_KEY_HEADER), present(PHONE_SIGNATURE_HEADER));
+    if key.is_none() && signature.is_none() {
+        return Ok(None);
+    }
+    let invalid = RequestAuthResult::InvalidPhoneProof;
+    let phone = key.and_then(hex_decode_32).ok_or(invalid)?;
+    let signature = signature.and_then(hex_decode).filter(|s| s.len() == 64).ok_or(invalid)?;
+    let digest = crate::devices::proof::phone_proof_digest(&signed.digest, &phone, request.dataset_prefix());
+    if !validation::verify_signature(&signature, &digest, &phone) {
+        return Err(invalid);
+    }
+    Ok(Some(phone))
 }
 
 /// Steps 1-5 of request auth, for the key named in `key_header`: the key,
@@ -315,7 +358,7 @@ fn verify_signed_headers(
         return Err(RequestAuthResult::InvalidSignature);
     }
 
-    Ok(SignedHeaders { pubkey, timestamp, signature, nonce })
+    Ok(SignedHeaders { pubkey, timestamp, signature, nonce, digest })
 }
 
 /// [`validate_request_auth`] as of `now` (deterministic core for
@@ -331,8 +374,9 @@ pub fn validate_request_auth_at(
     replay: &RequestReplayCache,
     now: u64,
 ) -> Result<[u8; PUBKEY_SIZE], RequestAuthResult> {
-    let SignedHeaders { pubkey, timestamp, signature, nonce } =
-        verify_signed_headers(request, "X-User-Pubkey", now)?;
+    let signed = verify_signed_headers(request, "X-User-Pubkey", now)?;
+    let phone = proven_phone(request, &signed)?;
+    let SignedHeaders { pubkey, timestamp, signature, nonce, .. } = signed;
 
     // 6. Membership must hold before a replay slot is recorded
     // (unregistered keys cannot grow the cache). Replay state
@@ -381,6 +425,27 @@ pub fn validate_request_auth_at(
         } else {
             RequestAuthResult::UserNotRegistered
         });
+    }
+
+    // 7. Which phone it is from: one that was taken off gets nothing,
+    // though it holds the person's key.
+    let standing = store.phone_standing(&pubkey, phone.as_ref(), now).map_err(|e| {
+        eprintln!("request_auth: phone read failed for {}: {e}", hex_encode(&pubkey));
+        RequestAuthResult::Error
+    })?;
+    let refused = match standing {
+        PhoneStanding::Accepted => None,
+        PhoneStanding::Revoked => Some(RequestAuthResult::PhoneRevoked),
+        PhoneStanding::ProofNeeded => Some(RequestAuthResult::PhoneProofNeeded),
+    };
+    if let Some(reason) = refused {
+        eprintln!(
+            "request_auth: refused {} from phone {}: {}",
+            enroll_key_prefix(&pubkey),
+            phone.map_or("unknown".to_string(), |p| enroll_key_prefix(&p)),
+            reason.error_string()
+        );
+        return Err(reason);
     }
 
     if replay.note_success_with_nonce(&pubkey, timestamp, &signature, nonce.as_ref(), now) {

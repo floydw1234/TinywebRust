@@ -81,6 +81,14 @@ pub struct DeviceEntry {
     pub backup_pubkey: Option<[u8; PUBKEY_SIZE]>,
 }
 
+impl DeviceEntry {
+    /// When this phone was taken off, or `None` while it was not. One whose
+    /// row lost the time counts as taken off when the row last changed.
+    pub fn taken_off_at(&self) -> Option<u64> {
+        (self.status == DeviceStatus::Revoked).then(|| self.revoked_at.unwrap_or(self.updated_at))
+    }
+}
+
 /// Insert (or refresh) a device row from an already-verified
 /// certificate: the write half of [`Store::device_add`], shared
 /// with the enrollment completion transaction so both paths
@@ -141,14 +149,35 @@ impl Store {
             params![revoked_at as i64, revoked_at as i64, &member_pubkey[..]],
         )?;
         for key in &device_keys {
-            if self.node_trust_remove(key)? {
-                eprintln!(
-                    "store: removed node_trust for revoked device {}",
-                    hex_encode_pubkey(key)
-                );
-            }
+            self.phone_was_taken_off(member_pubkey, key, revoked_at)?;
         }
         Ok(changed)
+    }
+
+    /// End everything a phone could still reach once it was taken off its
+    /// person: what this box trusts it for, the notices sent to it, the
+    /// films it may be playing, and the computers the person signed in
+    /// (that sign-in is made with the person's key, so nothing says which
+    /// phone made it).
+    pub(crate) fn phone_was_taken_off(
+        &self,
+        member_pubkey: &[u8; PUBKEY_SIZE],
+        device_pubkey: &[u8; PUBKEY_SIZE],
+        at: u64,
+    ) -> Result<()> {
+        if self.node_trust_remove(device_pubkey)? {
+            eprintln!(
+                "store: removed node_trust for revoked device {}",
+                hex_encode_pubkey(device_pubkey)
+            );
+        }
+        self.conn.execute("DELETE FROM push_tokens WHERE device_pubkey = ?", params![&device_pubkey[..]])?;
+        self.conn.execute("DELETE FROM stream_tokens WHERE member_pubkey = ?", params![&member_pubkey[..]])?;
+        self.conn.execute(
+            "UPDATE web_passes SET revoked_at = ? WHERE member_pubkey = ? AND revoked_at IS NULL",
+            params![at as i64, &member_pubkey[..]],
+        )?;
+        Ok(())
     }
 
     #[cfg(test)]
@@ -254,11 +283,8 @@ impl Store {
                 &device_pubkey[..]
             ],
         )?;
-        if changed > 0 && self.node_trust_remove(device_pubkey)? {
-            eprintln!(
-                "store: removed node_trust for revoked device {}",
-                hex_encode_pubkey(device_pubkey)
-            );
+        if changed > 0 {
+            self.phone_was_taken_off(member_pubkey, device_pubkey, revoked_at)?;
         }
         Ok(changed > 0)
     }

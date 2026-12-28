@@ -445,6 +445,9 @@ pub(crate) fn signed_answer(
                 "name": p.name,
                 "role": p.role.as_str(),
                 "devices": p.devices.iter().map(crate::sync::roster_device_json).collect::<Vec<_>>(),
+                "taken_off": p.taken_off.iter().map(|(phone, at)| {
+                    json!({ "device_pubkey": hex_encode(phone), "revoked_at": at })
+                }).collect::<Vec<_>>(),
             })
         })
         .collect();
@@ -481,6 +484,20 @@ fn read_answer(
                 name: read_name(p.get("name")?, crate::enroll::routes::ENROLL_BEGIN_DISPLAY_NAME_MAX_LEN)?,
                 role: HouseholdMemberRole::from_db(p.get("role")?.as_str()?)?,
                 devices: crate::sync::parse_roster_devices(p.get("devices")?)?,
+                // A box from before phones proved themselves does not say.
+                taken_off: match p.get("taken_off") {
+                    None => Vec::new(),
+                    Some(list) => list
+                        .as_array()?
+                        .iter()
+                        .map(|t| {
+                            Some((
+                                hex_decode_32(t.get("device_pubkey")?.as_str()?)?,
+                                t.get("revoked_at")?.as_u64()?,
+                            ))
+                        })
+                        .collect::<Option<_>>()?,
+                },
             })
         })
         .collect::<Option<_>>()?;

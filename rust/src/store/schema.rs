@@ -25,6 +25,7 @@ static STEPS: &[Step] = &[
     invites_box_to_box,
     web_passes,
     message_oversight,
+    phone_proofs,
 ];
 
 /// Step 2: the push module's notification tables (Wave 6):
@@ -138,6 +139,18 @@ fn web_passes(conn: &Connection) -> Result<()> {
 fn message_oversight(conn: &Connection) -> Result<()> {
     conn.execute_batch(
         "CREATE TABLE IF NOT EXISTS message_oversight ( message_id INTEGER NOT NULL, reader_pubkey BLOB NOT NULL, key_nonce BLOB NOT NULL, wrapped_key BLOB NOT NULL, PRIMARY KEY (message_id, reader_pubkey), FOREIGN KEY (message_id) REFERENCES user_messages(id) ON DELETE CASCADE);",
+    )?;
+    Ok(())
+}
+
+/// Step 13: which phones have shown their own key on a request
+/// (`devices::proof`), and since when this box asks for it. A phone taken
+/// off before then does not lock out a person whose app is too old to
+/// show one; a phone taken off after does.
+fn phone_proofs(conn: &Connection) -> Result<()> {
+    conn.execute_batch(
+        "CREATE TABLE IF NOT EXISTS phone_proofs ( member_pubkey BLOB NOT NULL, device_pubkey BLOB NOT NULL, first_proven_at INTEGER NOT NULL, PRIMARY KEY (member_pubkey, device_pubkey));
+         INSERT OR IGNORE INTO household_settings (key, value, set_by, updated_at) VALUES ('phone_proof_since', CAST(strftime('%s','now') AS TEXT), NULL, CAST(strftime('%s','now') AS INTEGER));",
     )?;
     Ok(())
 }

@@ -1008,6 +1008,7 @@ impl DatasetRouter {
             if name.is_empty() {
                 return Response::json_error(404, "Not Found");
             }
+            let asked_for = name;
             return match self.addressed_dataset(name) {
                 Some((name, state)) => {
                     let name = name.as_str();
@@ -1032,8 +1033,7 @@ impl DatasetRouter {
                     }
                     // Query lives in its own field (see Request),
                     // so only the path is rewritten.
-                    let mut routed = request.clone();
-                    routed.path = remainder;
+                    let routed = request.for_dataset(asked_for, remainder);
                     let response = handle_box_request(&state, &routed, Some(self));
                     crate::neighborhood::news::after_request(&state, &routed, &response);
                     if state.is_neighborhood

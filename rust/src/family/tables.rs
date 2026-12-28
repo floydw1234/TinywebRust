@@ -217,6 +217,8 @@ pub struct FamilyPerson {
     pub role: HouseholdMemberRole,
     /// The devices that act for them now.
     pub devices: Vec<crate::devices::tables::DeviceEntry>,
+    /// The phones that were taken off them, and when.
+    pub taken_off: Vec<([u8; PUBKEY_SIZE], u64)>,
 }
 
 /// What a family tells its neighborhoods about itself when they ask.
@@ -238,12 +240,14 @@ impl Store {
         let mut people = Vec::new();
         for resident in self.active_users_list(false)? {
             let mut devices = self.device_list(&resident.pubkey)?;
+            let taken_off = devices.iter().filter_map(|d| Some((d.device_pubkey, d.taken_off_at()?))).collect();
             devices.retain(|d| d.status == crate::devices::tables::DeviceStatus::Active);
             people.push(FamilyPerson {
                 member_pubkey: resident.pubkey,
                 role: self.member_role_get(&resident.pubkey)?,
                 name: resident.username,
                 devices,
+                taken_off,
             });
         }
         Ok(people)

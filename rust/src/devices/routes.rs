@@ -163,13 +163,17 @@ pub(crate) fn handle_household_devices(state: &ApiState, request: &Request) -> R
 /// `/enroll/approve`, the authorization rides in the body rather
 /// than the request headers). There is no self-revocation: a
 /// request without valid founder authorization is refused 403,
-/// including a member revoking their own device. The founder is
-/// never a valid target and is refused 403 before other checks.
-/// A `parent_links` row grants nothing: a non-founder signer is
-/// refused even if recorded as a parent. The founder may target
-/// any non-founder member's device. The revocation itself is the
-/// B2 store operation; revoked devices are excluded from future
-/// B4 distributions by the distribution machinery's trust check.
+/// including a member revoking their own device. The founder may
+/// take a lost phone of their own off as well, from another of
+/// their phones, but never the one that signs. A `parent_links`
+/// row grants nothing: a non-founder signer is refused even if
+/// recorded as a parent.
+///
+/// From then on the phone is refused on every route
+/// ([`crate::devices::proof`]), and it is left out of later key
+/// distributions by their trust check. A backup file can still
+/// bring the person back on a new phone, so the reply says when
+/// the last one was made (`backup_key_updated_at`, null for none).
 pub(crate) fn handle_revoke_device(state: &ApiState, request: &Request) -> Response {
     let Some(body) = json_body(request) else {
         devices_reject("revoke", "body is not valid JSON");
@@ -189,20 +193,6 @@ pub(crate) fn handle_revoke_device(state: &ApiState, request: &Request) -> Respo
         .unwrap_or("")
         .to_string();
     let now = now_epoch();
-
-    // The founder is never a valid target, refused before any
-    // authorization or device-existence check.
-    {
-        let store = crate::store::lock_store(&state.store);
-        let verdict = match load_person(&store, &member) {
-            Ok(target) => crate::policy::family::devices_can_be_revoked(&target),
-            Err(r) => return r,
-        };
-        if let Err(refusal) = verdict {
-            devices_reject("revoke", &format!("target member {}: {}", hex_encode(&member), refusal.message));
-            return Response::refused(&refusal);
-        }
-    }
 
     // Founder mode is the only authorization: the household
     // founder's trusted device key signs the revocation digest
@@ -232,7 +222,9 @@ pub(crate) fn handle_revoke_device(state: &ApiState, request: &Request) -> Respo
         };
         let store = crate::store::lock_store(&state.store);
         let verdict = match (load_person(&store, &founder_member), load_person(&store, &member)) {
-            (Ok(actor), Ok(target)) => crate::policy::family::revoke_devices(&actor, &target),
+            (Ok(actor), Ok(target)) => {
+                crate::policy::family::revoke_phone(&actor, &founder_device, &target, &device)
+            }
             (Err(r), _) | (_, Err(r)) => return r,
         };
         if let Err(refusal) = verdict {
@@ -308,12 +300,17 @@ pub(crate) fn handle_revoke_device(state: &ApiState, request: &Request) -> Respo
         Ok(c) => c,
         Err(_) => return Response::json_error(500, "Store error"),
     };
+    let backup = match store.backup_key_get(&member) {
+        Ok(b) => b,
+        Err(_) => return Response::json_error(500, "Store error"),
+    };
     Response::json(
         200,
         json!({
             "status": if changed { "revoked" } else { "already_revoked" },
             "member_pubkey": hex_encode(&member),
             "device_pubkey": hex_encode(&device),
+            "backup_key_updated_at": backup.map(|b| b.updated_at),
         })
         .to_string(),
     )

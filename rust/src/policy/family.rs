@@ -277,17 +277,23 @@ pub fn remove(actor: &Person, target: &Person) -> Verdict {
     founder_only(actor, "Only the founder may remove this member")
 }
 
-/// The founder's own devices can never be revoked, whoever asks.
-pub fn devices_can_be_revoked(target: &Person) -> Verdict {
-    if target.is_founder() {
-        return Err(Refusal::forbidden("founder_fixed", "Founder cannot be revoked"));
-    }
-    Ok(())
+/// Take a phone off anyone in the family, the founder's own other phones
+/// included.
+pub fn revoke_devices(actor: &Person, _target: &Person) -> Verdict {
+    founder_only(actor, "Not the household founder")
 }
 
-pub fn revoke_devices(actor: &Person, target: &Person) -> Verdict {
-    devices_can_be_revoked(target)?;
-    founder_only(actor, "Not the household founder")
+/// The founder signs with `actor_phone` to take `phone` off someone. Not
+/// the one in their hand: that would leave a family nobody can run.
+pub fn revoke_phone(actor: &Person, actor_phone: &MemberKey, target: &Person, phone: &MemberKey) -> Verdict {
+    revoke_devices(actor, target)?;
+    if actor_phone == phone {
+        return Err(Refusal::forbidden(
+            "phone_in_hand",
+            "This is the phone you are using. Take it off from another of your phones",
+        ));
+    }
+    Ok(())
 }
 
 /// Change what is shared about `target`, or read it. Kids only.

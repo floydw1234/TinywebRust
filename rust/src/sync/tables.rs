@@ -388,6 +388,7 @@ impl Store {
         // A removed member's devices stay dropped: a stale
         // active device row never re-trusts them.
         let member_removed = self.member_is_removed(&entry.member_pubkey)?;
+        let mut acted_until_now = false;
         if let Some(local) = self.device_get(&entry.member_pubkey, &entry.device_pubkey)? {
             if entry.updated_at <= local.updated_at && !member_removed {
                 return Ok(false);
@@ -395,6 +396,7 @@ impl Store {
             if member_removed && local.status == DeviceStatus::Revoked {
                 return Ok(false);
             }
+            acted_until_now = local.status == DeviceStatus::Active;
         }
         let (status, revoked_at) = if member_removed {
             (
@@ -421,6 +423,9 @@ impl Store {
                 entry.backup_pubkey.as_ref().map(|k| &k[..]),
             ],
         )?;
+        if acted_until_now && status == DeviceStatus::Revoked.as_str() {
+            self.phone_was_taken_off(&entry.member_pubkey, &entry.device_pubkey, now)?;
+        }
         Ok(true)
     }
 

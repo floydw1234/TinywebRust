@@ -191,14 +191,7 @@ pub(crate) fn relay_dispatch(datasets: &[(String, ApiState)], request: &Request)
             None => (rest, "/".to_string()),
         };
         if let Some((_, state)) = datasets.iter().find(|(ds_id, _)| ds_id == id) {
-            let routed = Request {
-                method: request.method.clone(),
-                path: sub,
-                query: request.query.clone(),
-                headers: request.headers.clone(),
-                body: request.body.clone(),
-            };
-            return handle_request(state, &routed);
+            return handle_request(state, &request.for_dataset(id, sub));
         }
         eprintln!("relay: unknown dataset {id}");
         return Response::json_error(404, "Unknown dataset");

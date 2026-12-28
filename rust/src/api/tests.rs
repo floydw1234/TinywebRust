@@ -2,6 +2,7 @@ mod content_kinds;
 mod event_routes;
 mod game_routes;
 mod parent_chats;
+mod phone_proof;
 mod watch_routes;
 
 use super::*;
@@ -832,6 +833,25 @@ fn make_identity(member_seed: u8, device_seed: u8, label: &str, issued_at: u64) 
         device_pk,
         cert,
     }
+}
+
+/// The same request, also signed by the phone it is sent from, to
+/// `dataset`: empty for the family's own, `/d/<name>` for another.
+fn from_phone(mut request: Request, member: &[u8; 32], phone: &SigningKey, dataset: &str) -> Request {
+    let digest = compute_request_digest(
+        &request.method,
+        &request.path,
+        &request.query,
+        request.header("X-Timestamp").unwrap(),
+        member,
+        &request.body,
+    );
+    let key = phone.verifying_key().to_bytes();
+    let proof = crate::devices::proof::phone_proof_digest(&digest, &key, dataset);
+    let headers = &mut request.headers;
+    headers.insert("x-device-pubkey".to_string(), hex_encode(&key));
+    headers.insert("x-device-signature".to_string(), hex_encode(&phone.sign(&proof).to_bytes()));
+    request
 }
 
 fn empty_state() -> ApiState {
@@ -1844,6 +1864,7 @@ fn seed_hood_family(
             name: "Member".to_string(),
             role: store.member_role_get(key).unwrap(),
             devices: store.device_list(key).unwrap(),
+            taken_off: Vec::new(),
         })
         .collect();
     store.set_dataset_kind(kind);
@@ -4861,7 +4882,7 @@ fn founding_bootstrap_family_membership_on_empty_hood() {
         store.member_role_set(&mb2.member_pk, crate::family::tables::HouseholdMemberRole::SuperUser, None, now).unwrap();
         store.device_revoke(&mb2.member_pk, &mb2.device_pk, now).unwrap();
     });
-    assert_eq!(status(&mb2), 200);
+    assert_eq!(status(&mb2), 401, "their one phone was taken off");
     let hood = hood_store_handle.lock().unwrap();
     assert!(!hood.device_is_trusted(&mb2.member_pk, &mb2.device_pk, now).unwrap(), "a lost phone");
     assert!(hood.membership().is_parent_class(&mb2.member_pk).unwrap(), "made a parent");
@@ -4870,7 +4891,16 @@ fn founding_bootstrap_family_membership_on_empty_hood() {
         store.member_remove(&mb.member_pk, &hb.member_pk, now).unwrap();
     });
     assert_eq!(status(&mb), 401, "moved out");
-    assert_eq!(status(&mb2), 200);
+    // The same person with a new phone.
+    let mb2_again = make_identity(71, 73, "new phone", now);
+    home(&|store| store.device_add(&mb2_again.cert, now).unwrap());
+    let from_new_phone = from_phone(
+        signed_request(&mb2.member, &mb2.member_pk, "GET", "/neighborhood/clan", "", now_epoch()),
+        &mb2.member_pk,
+        &mb2_again.device,
+        "/d/hood",
+    );
+    assert_eq!(router.handle(&prefixed(from_new_phone, "/d/hood")).status, 200);
     // The neighborhood wrote none of it down.
     let hood = hood_store_handle.lock().unwrap();
     for table in ["users", "devices"] {
@@ -6689,7 +6719,8 @@ fn a_family_changes_at_home_and_every_box_of_the_neighborhood_knows() {
     let now = now_epoch();
     let (a, b, c) = street("people", now);
     let get = |at: &StreetBox, who: &TestIdentity, path: &str| {
-        at.router.handle(&prefixed(signed_request(&who.member, &who.member_pk, "GET", path, "", now_epoch()), "/d/hood"))
+        let request = signed_request(&who.member, &who.member_pk, "GET", path, "", now_epoch());
+        at.router.handle(&prefixed(from_phone(request, &who.member_pk, &who.device, "/d/hood"), "/d/hood"))
     };
     let status = |at: &StreetBox, who: &TestIdentity| get(at, who, "/neighborhood/clan").status;
     // Answers count for a few seconds; this is after that.
@@ -6728,9 +6759,13 @@ fn a_family_changes_at_home_and_every_box_of_the_neighborhood_knows() {
         home.device_revoke(&child.member_pk, &child.device_pk, now).unwrap();
     }
     later(11);
-    assert_eq!(status(&b, &child), 200);
+    assert_eq!(status(&b, &child), 401, "that phone is out of the neighborhood too");
     assert_eq!(role(&b), Some(SuperUser), "made a parent");
     assert!(!b.hood().store.lock().unwrap().device_is_trusted(&child.member_pk, &child.device_pk, now).unwrap(), "a lost phone");
+    let child = make_identity(201, 207, "new phone", now);
+    home.lock().unwrap().device_add(&child.cert, now).unwrap();
+    later(11);
+    assert_eq!([status(&a, &child), status(&b, &child)], [200, 200], "the same person on a new phone");
 
     // The family's box is off. For a minute its last word stands; after
     // that nobody can say, which is not the same as no.
@@ -16816,6 +16851,9 @@ fn member_capability_flags_match_what_the_box_allows() {
                         signed_json(actor, "PUT", "/family/visibility",
                             json!({"member_pubkey": target_hex, "level": "full"})),
                     ),
+                    // The flag is about the person; the one phone a
+                    // founder cannot take off is the one that signs.
+                    "revoke" if actor_i == target_i => continue,
                     "revoke" => {
                         let ts = now_epoch();
                         let digest = crate::identity::device_revocation_digest(
@@ -16864,7 +16902,7 @@ fn member_capability_flags_match_what_the_box_allows() {
             }
         }
     }
-    assert_eq!(checked, 7 * 7 * 6);
+    assert_eq!(checked, 7 * 7 * 6 - 7);
 }
 
 /// The same promise for the house-wide switches and announcements.
@@ -18604,12 +18642,12 @@ fn b1_device_revoke_role_read_failure_is_store_error_not_denial() {
         .into_bytes();
         handle_request(&state, &req)
     };
-    // Genuine: the founder is never a revocable target, and
-    // a non-founder signer is refused. Both denials stay
+    // Genuine: the phone the founder signs with is not one they
+    // can take off, and a non-founder signer is refused. Both denials stay
     // byte-identical on the healthy store.
     let resp = founder_revoke(&founder, &founder.member_pk, &founder.device_pk, now_epoch());
     assert_eq!(resp.status, 403, "founder target: {}", b1_body(&resp));
-    assert!(b1_body(&resp).contains("Founder cannot be revoked"));
+    assert!(b1_body(&resp).contains("This is the phone you are using"));
     let resp = founder_revoke(&child, &child.member_pk, &child.device_pk, now_epoch());
     assert_eq!(resp.status, 403, "non-founder signer: {}", b1_body(&resp));
     assert!(b1_body(&resp).contains("Not the household founder"));
@@ -18884,9 +18922,10 @@ fn backup_blessing_restores_founder_device_and_founder_auth() {
         assert!(store.device_revoke(&founder.member_pk, &founder.device_pk, now_epoch()).unwrap());
     }
     let resp = handle_request(&state, &signed_get(&founder, "/family/monitoring", ""));
-    assert_eq!(resp.status, 403, "before blessing: {}", String::from_utf8_lossy(&resp.body));
+    assert_eq!(resp.status, 401, "before blessing: {}", String::from_utf8_lossy(&resp.body));
     // (g) the founder's backup blessing restores a device.
-    let new_device_pk = SigningKey::from_bytes(&[0xD6; 32]).verifying_key().to_bytes();
+    let new_device = SigningKey::from_bytes(&[0xD6; 32]);
+    let new_device_pk = new_device.verifying_key().to_bytes();
     let resp = backup_bless(
         &state, &founder.member_pk, &new_device_pk, "replacement phone", &backup, now_epoch(),
     );
@@ -18899,13 +18938,14 @@ fn backup_blessing_restores_founder_device_and_founder_auth() {
             crate::family::tables::HouseholdMemberRole::Founder
         );
     }
+    let on_new = |request| from_phone(request, &founder.member_pk, &new_device, "");
     // Founder-gated auth passes again (monitoring GET probe,
     // and the founder-only PUT confirms the role standing).
-    let resp = handle_request(&state, &signed_get(&founder, "/family/monitoring", ""));
+    let resp = handle_request(&state, &on_new(signed_get(&founder, "/family/monitoring", "")));
     assert_eq!(resp.status, 200, "monitoring get: {}", String::from_utf8_lossy(&resp.body));
     let resp = handle_request(
         &state,
-        &signed_json(&founder, "PUT", "/family/monitoring", json!({"enabled": true})),
+        &on_new(signed_json(&founder, "PUT", "/family/monitoring", json!({"enabled": true}))),
     );
     assert_eq!(resp.status, 200, "monitoring put: {}", String::from_utf8_lossy(&resp.body));
 }

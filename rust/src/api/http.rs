@@ -55,7 +55,25 @@ pub struct Request {
     pub body: Vec<u8>,
 }
 
+/// Where the router notes which dataset a request was addressed to. It is
+/// the box's own note: one that arrives from outside is dropped.
+const DATASET_PREFIX_HEADER: &str = "x-dataset-prefix";
+
 impl Request {
+    /// The part of the address before `path`: `/d/<name>`, or nothing for
+    /// the dataset at the root.
+    pub fn dataset_prefix(&self) -> &str {
+        self.headers.get(DATASET_PREFIX_HEADER).map_or("", |v| v.as_str())
+    }
+
+    /// The same request as the dataset `name` sees it.
+    pub(crate) fn for_dataset(&self, name: &str, path: String) -> Request {
+        let mut routed = self.clone();
+        routed.path = path;
+        routed.headers.insert(DATASET_PREFIX_HEADER.to_string(), format!("/d/{name}"));
+        routed
+    }
+
     /// Case-insensitive header lookup (C `mg_http_get_header`).
     pub fn header(&self, name: &str) -> Option<&str> {
         self.headers
@@ -361,7 +379,9 @@ pub(crate) fn read_request(stream: &mut impl Read) -> ReadRequestResult {
             if name == "transfer-encoding" && value.eq_ignore_ascii_case("chunked") {
                 chunked = true;
             }
-            headers.insert(name, value);
+            if name != DATASET_PREFIX_HEADER {
+                headers.insert(name, value);
+            }
         }
     }
     if !chunked && content_length > limit {

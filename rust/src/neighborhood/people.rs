@@ -200,6 +200,20 @@ impl Store {
         Ok(devices)
     }
 
+    /// The phones taken off `key`, as their families say. One that still
+    /// acts for them in another of their families is not among them.
+    pub(crate) fn neighbor_phones_taken_off(&self, key: &Key) -> Result<Vec<(Key, u64)>> {
+        let still_theirs = self.neighbor_devices(key)?;
+        let families = self.families_of(key)?;
+        let answers = self.answers.by_family.borrow();
+        Ok(families
+            .iter()
+            .filter_map(|family| answers.get(family).filter(|a| a.usable())?.person(key))
+            .flat_map(|person| person.taken_off.iter().copied())
+            .filter(|(phone, _)| !still_theirs.iter().any(|d| d.device_pubkey == *phone))
+            .collect())
+    }
+
     /// Whose device this is, among the people of the member families.
     pub(crate) fn neighbor_with_device(&self, device: &Key) -> Result<Option<Key>> {
         let mut people: Vec<Key> = Vec::new();
@@ -353,7 +367,7 @@ mod tests {
     fn a_family_speaks_only_for_its_own() {
         let (one, two, shared) = ([1; PUBKEY_SIZE], [2; PUBKEY_SIZE], [3; PUBKEY_SIZE]);
         let hood = hood_of(&[one, two]);
-        let person = |key: Key, role, devices| FamilyPerson { member_pubkey: key, name: "Someone".to_string(), role, devices };
+        let person = |key: Key, role, devices| FamilyPerson { member_pubkey: key, name: "Someone".to_string(), role, devices, taken_off: Vec::new() };
         let says = |people| FamilyAnswer { name: "Family".to_string(), people };
         let user = HouseholdMemberRole::User;
         hood.family_answered(&one, says(vec![
@@ -393,6 +407,7 @@ mod tests {
             name: name.to_string(),
             role: HouseholdMemberRole::User,
             devices: Vec::new(),
+            taken_off: Vec::new(),
         };
         let says = |name: &str, people| FamilyAnswer { name: name.to_string(), people };
         let neighbors = || -> Vec<(u8, String)> {
