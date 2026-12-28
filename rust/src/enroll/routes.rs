@@ -339,6 +339,9 @@ pub(crate) fn is_valid_invite_id(s: &str) -> bool {
 /// Nothing is enrolled until a parent approves with a valid
 /// Bluetooth presence proof (see [`handle_enroll_approve`]).
 pub(crate) fn handle_enroll_begin(state: &ApiState, request: &Request) -> Response {
+    if let Err(r) = state.open_doors.enter(crate::api::intake::OpenDoor::Enroll, request, now_epoch()) {
+        return r;
+    }
     let now = now_epoch();
     let Some(body) = json_body(request) else {
         enroll_reject("begin", "body is not valid JSON");

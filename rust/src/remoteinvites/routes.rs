@@ -337,6 +337,9 @@ pub(crate) fn handle_remote_invite_cancel(state: &ApiState, request: &Request) -
 /// word key counts toward burning the invite after
 /// [`REMOTE_INVITE_MAX_FAILED_ATTEMPTS`] failures.
 pub(crate) fn handle_remote_redeem(state: &ApiState, request: &Request) -> Response {
+    if let Err(r) = state.open_doors.enter(crate::api::intake::OpenDoor::InviteWords, request, now_epoch()) {
+        return r;
+    }
     let now = now_epoch();
     let Some(body) = json_body(request) else {
         remote_reject("redeem", "body is not valid JSON");

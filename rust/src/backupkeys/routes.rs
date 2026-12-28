@@ -213,6 +213,9 @@ pub(crate) fn handle_backup_key_get(state: &ApiState, request: &Request) -> Resp
 /// check), the member's existing role/standing is untouched,
 /// and old devices are NOT auto-revoked.
 pub(crate) fn handle_enroll_backup_approve(state: &ApiState, request: &Request) -> Response {
+    if let Err(r) = state.open_doors.enter(crate::api::intake::OpenDoor::Backup, request, now_epoch()) {
+        return r;
+    }
     let now = now_epoch();
     let Some(body) = json_body(request) else {
         backup_key_reject("backup-approve", "body is not valid JSON");

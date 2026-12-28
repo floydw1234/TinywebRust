@@ -21,6 +21,7 @@ pub(crate) mod server;
 pub(crate) mod paths;
 pub(crate) mod auth;
 pub(crate) mod http;
+pub(crate) mod intake;
 
 pub use self::auth::{RequestReplayCache, validate_request_auth_at};
 #[cfg(test)]
@@ -239,6 +240,8 @@ pub struct ApiState {
     pub request_replay_cache: Arc<RequestReplayCache>,
     /// Short-lived replay cache for node-authenticated sync HTTP.
     pub node_auth_replay_cache: Arc<crate::sync::NodeAuthReplayCache>,
+    /// How often each address used the routes open to strangers.
+    pub open_doors: Arc<crate::api::intake::OpenDoors>,
     /// Throttle rapid unauthenticated `/enroll/begin` from the same pair.
     pub enroll_begin_throttle: Arc<EnrollBeginThrottle>,
     /// SHA-256 fingerprint (hex) of the box TLS certificate for
@@ -288,6 +291,7 @@ impl ApiState {
             relay_mode: false,
             request_replay_cache: Arc::new(RequestReplayCache::new()),
             node_auth_replay_cache: Arc::new(crate::sync::NodeAuthReplayCache::new()),
+            open_doors: Arc::default(),
             enroll_begin_throttle: Arc::new(EnrollBeginThrottle::new()),
             tls_cert_sha256: None,
             retired: Arc::new(AtomicBool::new(false)),
@@ -323,6 +327,7 @@ impl ApiState {
             relay_mode: false,
             request_replay_cache: Arc::new(RequestReplayCache::new()),
             node_auth_replay_cache: Arc::new(crate::sync::NodeAuthReplayCache::new()),
+            open_doors: Arc::default(),
             enroll_begin_throttle: Arc::new(EnrollBeginThrottle::new()),
             tls_cert_sha256: None,
             retired: Arc::new(AtomicBool::new(false)),
@@ -549,7 +554,7 @@ fn handle_box_request(
             ),
             (
                 "Access-Control-Allow-Headers".to_string(),
-                "Content-Type, X-User-Pubkey, X-Signature, X-Timestamp, X-Nonce, X-Web-Pass".to_string(),
+                "Content-Type, X-User-Pubkey, X-Signature, X-Timestamp, X-Nonce, X-Web-Pass, X-Body-SHA256".to_string(),
             ),
             ("Access-Control-Max-Age".to_string(), "86400".to_string()),
         ];

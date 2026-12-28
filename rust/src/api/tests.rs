@@ -3,6 +3,7 @@ mod event_routes;
 mod game_routes;
 mod parent_chats;
 mod phone_proof;
+mod uploads_from_strangers;
 mod watch_routes;
 
 use super::*;
@@ -13089,7 +13090,7 @@ fn a_blob_through_the_test_ui_gets_the_blob_limit() {
             assert_eq!(req.query, "offset=0");
             assert_eq!(req.body.len(), body.len());
         }
-        crate::api::http::ReadRequestResult::PayloadTooLarge(r) => {
+        crate::api::http::ReadRequestResult::Refused(r) => {
             panic!("refused: {}", String::from_utf8_lossy(&r.body))
         }
         crate::api::http::ReadRequestResult::Malformed => panic!("malformed"),
@@ -13103,7 +13104,7 @@ fn a_blob_through_the_test_ui_gets_the_blob_limit() {
     raw.extend_from_slice(&body);
     assert!(matches!(
         crate::api::http::read_request(&mut std::io::Cursor::new(raw)),
-        crate::api::http::ReadRequestResult::PayloadTooLarge(_)
+        crate::api::http::ReadRequestResult::Refused(_)
     ));
 }
 

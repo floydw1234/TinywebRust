@@ -10,8 +10,12 @@ use std::io::{Read, Write};
 use crate::api::{ApiState, handle_request, hex_decode_32, node_info_body};
 use crate::api::datasets::DatasetRouter;
 use crate::api::http::{
-    read_request, ReadRequestResult, Request, request_wants_close, Response, write_response,
+    read_request_for, ReadRequestResult, Reading, Request, request_wants_close, Response, write_response,
+    MAX_BODY_BYTES,
 };
+#[cfg(test)]
+use crate::api::http::read_request;
+use crate::api::intake::{client_address, Intake, UnderWay};
 
 /// How long the accept loop waits when no connection is queued.
 const ACCEPT_IDLE_WAIT: std::time::Duration = std::time::Duration::from_millis(10);
@@ -66,6 +70,54 @@ pub(crate) fn run_accept_loop<C>(
     }
 }
 
+/// One request of a listener's connection, from its headers to its answer.
+struct Arrival<'a> {
+    intake: &'a Arc<Intake>,
+    peer: Option<std::net::SocketAddr>,
+    /// Whether the sender of a body bigger than [`MAX_BODY_BYTES`] may send
+    /// it at all: true when they proved it, false when that can only be
+    /// known once it is in.
+    may_send_big: &'a dyn Fn(&Request) -> Result<bool, Response>,
+    under_way: Option<UnderWay>,
+    big_checked: bool,
+}
+
+impl<'a> Arrival<'a> {
+    fn new(
+        intake: &'a Arc<Intake>,
+        peer: Option<std::net::SocketAddr>,
+        may_send_big: &'a dyn Fn(&Request) -> Result<bool, Response>,
+    ) -> Self {
+        Arrival { intake, peer, may_send_big, under_way: None, big_checked: false }
+    }
+}
+
+impl Reading for Arrival<'_> {
+    fn head(&mut self, head: &mut Request) -> Result<(), Response> {
+        let under_way = self.intake.begin(client_address(self.peer, head))?;
+        if let Some(client) = under_way.client() {
+            *head = std::mem::replace(head, Request::default()).from_client(client);
+        }
+        self.under_way = Some(under_way);
+        let declared = head.header("Content-Length").and_then(|v| v.parse::<usize>().ok()).unwrap_or(0);
+        self.body_grew(head, declared.min(MAX_BODY_BYTES + 1))
+    }
+
+    fn body_grew(&mut self, head: &Request, bytes: usize) -> Result<(), Response> {
+        if bytes <= MAX_BODY_BYTES {
+            return Ok(());
+        }
+        let under_way = self.under_way.as_mut().expect("the headers came first");
+        if !self.big_checked {
+            if !(self.may_send_big)(head)? {
+                under_way.unproven()?;
+            }
+            self.big_checked = true;
+        }
+        under_way.hold(bytes)
+    }
+}
+
 /// The HTTP API server.
 pub struct ApiServer {
     port: u16,
@@ -107,11 +159,17 @@ impl ApiServer {
         listener.set_nonblocking(true)?;
         let running = Arc::new(AtomicBool::new(true));
         let thread_running = running.clone();
+        let intake = Arc::new(Intake::default());
         let thread = std::thread::spawn(move || {
-            run_accept_loop(&thread_running, "api", || listener.accept(), |(stream, _addr)| {
+            run_accept_loop(&thread_running, "api", || listener.accept(), |(stream, peer)| {
+                    let Some(connection) = intake.connect() else {
+                        return;
+                    };
+                    let conn_intake = intake.clone();
                     let conn_router = router.clone();
                     let cfg = std::sync::Arc::clone(&tls_config);
                     std::thread::spawn(move || {
+                        let _connection = connection;
                         let _ = stream.set_nonblocking(false);
                         let _ = stream
                             .set_read_timeout(Some(std::time::Duration::from_secs(30)));
@@ -120,7 +178,7 @@ impl ApiServer {
                         let Ok(mut tls) = crate::tls::accept_tls_connection(&cfg, stream) else {
                             return;
                         };
-                        if let Ok(Some(upgrade)) = handle_router_connection(&mut tls, &conn_router) {
+                        if let Ok(Some(upgrade)) = handle_router_connection(&mut tls, &conn_router, &conn_intake, Some(peer)) {
                             crate::world::serve_socket(tls, &upgrade);
                         }
                     });
@@ -243,11 +301,17 @@ impl RelayServer {
         let running = Arc::new(AtomicBool::new(true));
         let thread_running = running.clone();
         let datasets = Arc::new(datasets);
+        let intake = Arc::new(Intake::default());
         let thread = std::thread::spawn(move || {
-            run_accept_loop(&thread_running, "relay", || listener.accept(), |(stream, _addr)| {
+            run_accept_loop(&thread_running, "relay", || listener.accept(), |(stream, peer)| {
+                    let Some(connection) = intake.connect() else {
+                        return;
+                    };
+                    let conn_intake = intake.clone();
                     let conn_datasets = datasets.clone();
                     let cfg = std::sync::Arc::clone(&tls_config);
                     std::thread::spawn(move || {
+                        let _connection = connection;
                         let _ = stream.set_nonblocking(false);
                         let _ = stream
                             .set_read_timeout(Some(std::time::Duration::from_secs(30)));
@@ -256,11 +320,15 @@ impl RelayServer {
                         let Ok(mut tls) = crate::tls::accept_tls_connection(&cfg, stream) else {
                             return;
                         };
-                        let response = match read_request(&mut tls) {
+                        // The relay takes no uploads; what passes through
+                        // it is small.
+                        let nothing_big = |_: &Request| Err(Response::json_error(413, "Payload too large"));
+                        let mut arrival = Arrival::new(&conn_intake, Some(peer), &nothing_big);
+                        let response = match read_request_for(&mut tls, &mut arrival) {
                             ReadRequestResult::Ok(request) => {
                                 relay_dispatch(&conn_datasets, &request)
                             }
-                            ReadRequestResult::PayloadTooLarge(response) => response,
+                            ReadRequestResult::Refused(response) => response,
                             ReadRequestResult::Malformed => return,
                         };
                         let _ = write_response(&mut tls, &response, true);
@@ -299,7 +367,7 @@ pub(crate) fn handle_io_connection(stream: &mut (impl Read + Write), state: &Api
                 let close = request_wants_close(&request) || served == 99;
                 (handle_request(state, &request), close)
             }
-            ReadRequestResult::PayloadTooLarge(response) => (response, true),
+            ReadRequestResult::Refused(response) => (response, true),
             ReadRequestResult::Malformed => return Ok(()),
         };
         write_response(stream, &response, close)?;
@@ -313,18 +381,23 @@ pub(crate) fn handle_io_connection(stream: &mut (impl Read + Write), state: &Api
 /// Serves requests on one connection until it closes. A request to open
 /// the block world's socket is handed back, so the caller gives that
 /// socket the whole connection.
-fn handle_router_connection(
+pub(crate) fn handle_router_connection(
     stream: &mut (impl Read + Write),
     router: &DatasetRouter,
+    intake: &Arc<Intake>,
+    peer: Option<std::net::SocketAddr>,
 ) -> std::io::Result<Option<Request>> {
+    let may_send_big = |head: &Request| router.check_upload_head(head);
     for served in 0..100 {
-        let (response, close) = match read_request(stream) {
+        // Kept until the answer is written.
+        let mut arrival = Arrival::new(intake, peer, &may_send_big);
+        let (response, close) = match read_request_for(stream, &mut arrival) {
             ReadRequestResult::Ok(request) if crate::world::is_world_socket(&request) => return Ok(Some(request)),
             ReadRequestResult::Ok(request) => {
                 let close = request_wants_close(&request) || served == 99;
                 (router.handle(&request), close)
             }
-            ReadRequestResult::PayloadTooLarge(response) => (response, true),
+            ReadRequestResult::Refused(response) => (response, true),
             ReadRequestResult::Malformed => return Ok(None),
         };
         write_response(stream, &response, close)?;

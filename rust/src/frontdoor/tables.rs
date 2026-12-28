@@ -94,6 +94,21 @@ impl Store {
         Ok(())
     }
 
+    /// When each invitation still waiting for the family's answer arrived.
+    /// Ones that ran out unanswered are dropped first: any box can bring
+    /// them, and they can no longer be answered.
+    pub fn founding_invites_waiting(&self, now: u64) -> Result<Vec<u64>> {
+        self.conn.execute(
+            "DELETE FROM frontdoor_invites WHERE direction = 'incoming' AND status = 'delivered' AND expires_at <= ?",
+            params![now as i64],
+        )?;
+        let mut stmt = self.conn.prepare(
+            "SELECT created_at FROM frontdoor_invites WHERE direction = 'incoming' AND status = 'delivered'",
+        )?;
+        let rows = stmt.query_map([], |row| Ok(row.get::<_, i64>(0)? as u64))?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
     pub fn founding_invite_get(&self, invite_id: &str) -> Result<Option<FoundingInvite>> {
         let mut stmt = self.conn.prepare(
             "SELECT * FROM frontdoor_invites WHERE invite_id = ?",

@@ -92,6 +92,9 @@ pub(crate) fn handle_setup_founder(state: &ApiState, request: &Request) -> Respo
             "Founder setup is not available on a neighborhood dataset",
         );
     }
+    if let Err(r) = state.open_doors.enter(crate::api::intake::OpenDoor::Setup, request, now_epoch()) {
+        return r;
+    }
     let now = now_epoch();
     let Some(body) = json_body(request) else {
         setup_reject("body is not valid JSON");

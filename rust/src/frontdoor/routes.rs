@@ -7,7 +7,7 @@ use crate::enroll::routes::is_valid_invite_id;
 use crate::api::{ApiState, json_body, json_hex_32};
 use crate::api::http::{Request, Response};
 use crate::store::{now_epoch, PUBKEY_SIZE};
-use crate::api::auth::{authenticate_enrolled, enforce, load_person};
+use crate::api::auth::{authenticate_enrolled, enforce, load_person, REQUEST_FUTURE_SKEW};
 use crate::api::datasets::{dataset_founder_pubkey, DatasetRouter};
 use crate::neighborhood::routes::founding_reject;
 use crate::boxpairing::routes::family_box_from_json;
@@ -494,6 +494,13 @@ fn frontdoor_home_state(
     state.clone()
 }
 
+/// Largest invitation a box may bring: names, addresses and keys.
+const MAX_DELIVERED_BYTES: usize = 64 * 1024;
+/// Invitations that may wait for an answer at once.
+const MAX_WAITING_INVITES: usize = 20;
+/// How long after one arrives another brings no notice of its own.
+const QUIET_AFTER_INVITE: u64 = 10 * 60;
+
 /// `POST /frontdoor/inbox/deliver` — box-to-box delivery of a
 /// founding invitation into this box's founder inbox.
 /// Unauthenticated: the payload is self-verifying (issuer
@@ -510,6 +517,13 @@ pub(crate) fn handle_frontdoor_deliver(
     if let Some(r) = frontdoor_refuse_neighborhood(state) {
         return r;
     }
+    if let Err(r) = state.open_doors.enter(crate::api::intake::OpenDoor::FrontDoor, request, now_epoch()) {
+        return r;
+    }
+    if request.body.len() > MAX_DELIVERED_BYTES {
+        founding_reject("deliver body too large");
+        return Response::json_error(413, "Payload too large");
+    }
     let Some(body) = json_body(request) else {
         founding_reject("deliver body is not valid JSON");
         return Response::json_error(400, "Invalid JSON body");
@@ -522,6 +536,10 @@ pub(crate) fn handle_frontdoor_deliver(
     if invite.expires_at <= now {
         founding_reject("deliver of an expired invite");
         return Response::json_error(400, "Invite expired");
+    }
+    if invite.expires_at > now + REMOTE_INVITE_TTL_SECONDS + REQUEST_FUTURE_SKEW {
+        founding_reject("deliver of an invite that lasts longer than any box makes one");
+        return Response::json_error(400, "Invite expires too late");
     }
     if !verify_founding_invite(&invite) {
         founding_reject("deliver signature rejected");
@@ -540,15 +558,30 @@ pub(crate) fn handle_frontdoor_deliver(
             founding_reject("deliver over a resolved invite");
             Response::json_error(409, "Invite already resolved")
         }
-        Ok(None) => match store.founding_invite_create(&mut invite) {
+        Ok(None) => {
+            let waiting = match store.founding_invites_waiting(now) {
+                Ok(w) => w,
+                Err(_) => return Response::json_error(500, "Store error"),
+            };
+            if waiting.len() >= MAX_WAITING_INVITES {
+                founding_reject("the inbox is full of invites nobody has answered");
+                return Response::json_error(429, "Too many invites are waiting there");
+            }
+            // One buzz tells the family to look; more invites right after
+            // it are in the same inbox.
+            let just_buzzed = waiting.iter().any(|created_at| created_at + QUIET_AFTER_INVITE > now);
+            match store.founding_invite_create(&mut invite) {
             Ok(()) => {
                 let body = founding_invite_json(&invite).to_string();
                 drop(store);
-                notify_frontdoor_arrival(&target.store, target.wake_service.as_ref(), &invite.neighborhood_founder_pubkey);
+                if !just_buzzed {
+                    notify_frontdoor_arrival(&target.store, target.wake_service.as_ref(), &invite.neighborhood_founder_pubkey);
+                }
                 Response::json(200, body)
             }
             Err(_) => Response::json_error(500, "Store error"),
-        },
+            }
+        }
         Err(_) => Response::json_error(500, "Store error"),
     }
 }

@@ -987,6 +987,28 @@ impl DatasetRouter {
         self.handle_dispatch(&effective)
     }
 
+    /// Whether to read a body too big for an ordinary request, judged by
+    /// its headers as the dataset it is for would: true when the sender is
+    /// proven. Only blob uploads are ever this big.
+    pub(crate) fn check_upload_head(&self, head: &Request) -> Result<bool, Response> {
+        let mut head = head.clone();
+        if let Some(stripped) = strip_api_prefix(&head.path) {
+            head.path = stripped;
+        }
+        let mut state = self.primary.clone();
+        if let Some((name, tail)) = head.path.strip_prefix("/d/").and_then(|rest| rest.split_once('/')) {
+            let (name, path) = (name.to_string(), format!("/{tail}"));
+            state = self.addressed_dataset(&name).ok_or_else(|| Response::json_error(404, "Not Found"))?.1;
+            head = head.for_dataset(&name, path);
+        }
+        let Route::Blob { blob_id } = route(&head.path) else {
+            return Err(Response::json_error(413, "Payload too large"));
+        };
+        // A whole file hashes to its own id; a piece of one does not.
+        let whole = if head.query_var("offset").is_none() { crate::api::hex_decode_32(&blob_id) } else { None };
+        Ok(crate::api::auth::check_upload_head(&state, &head, whole)? == crate::api::auth::UploadHead::Proven)
+    }
+
     /// Dispatch one parsed request to the dataset that owns it.
     fn handle_dispatch(&self, request: &Request) -> Response {
         // Node-level listing; non-GET falls through to the

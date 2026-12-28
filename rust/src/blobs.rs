@@ -96,10 +96,11 @@ pub const BLOB_ID_SIZE: usize = 32;
 /// Hard cap on one blob's ciphertext size (10 GiB): a whole movie.
 pub const MAX_BLOB_BYTES: u64 = 10 * 1024 * 1024 * 1024;
 
-/// The most one upload request may carry. A blob sent in one request is
-/// held in memory while it is checked, so anything bigger goes up in
-/// pieces (`PUT /blobs/:id?offset=N`), which are written straight to disk.
-pub const MAX_ONE_REQUEST_BLOB_BYTES: u64 = 2 * 1024 * 1024 * 1024;
+/// The most one upload request may carry. What one request carries is held
+/// in memory while it is checked, so a bigger file goes up in pieces
+/// (`PUT /blobs/:id?offset=N`), each written to disk before the next. No
+/// app sends more at once: a request through Cloudflare carries 100 MB.
+pub const MAX_ONE_REQUEST_BLOB_BYTES: u64 = 256 * 1024 * 1024;
 
 /// Chat-media ciphertext cap for `photo` announcements that name
 /// a conversation (`docs/chat-media-design.md` §5): 10 MiB.
@@ -1262,7 +1263,7 @@ mod tests {
             assert_eq!(got.is_ok(), ok, "size {size}: {got:?}");
         }
         assert_eq!(MAX_BLOB_BYTES, 10 * 1024 * 1024 * 1024);
-        assert_eq!(MAX_ONE_REQUEST_BLOB_BYTES, 2 * 1024 * 1024 * 1024);
+        assert_eq!(MAX_ONE_REQUEST_BLOB_BYTES, 256 * 1024 * 1024);
         // The chat caps are unchanged.
         assert_eq!(MAX_CHAT_PHOTO_BYTES, 10 * 1024 * 1024);
         assert_eq!(MAX_CHAT_VIDEO_BYTES, 50 * 1024 * 1024);

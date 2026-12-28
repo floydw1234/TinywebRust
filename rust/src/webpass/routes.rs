@@ -43,6 +43,9 @@ fn clean_label(raw: &str) -> Option<String> {
 /// (`identity::web_signin_digest`). Nothing is granted: the request waits
 /// five minutes for the member's phone, then is gone.
 pub(crate) fn handle_signin_begin(state: &ApiState, request: &Request) -> Response {
+    if let Err(r) = state.open_doors.enter(crate::api::intake::OpenDoor::ComputerSignin, request, now_epoch()) {
+        return r;
+    }
     let Some(body) = json_body(request) else {
         reject("begin", "body is not valid JSON");
         return Response::json_error(400, "Invalid JSON body");

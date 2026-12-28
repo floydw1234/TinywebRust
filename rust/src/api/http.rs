@@ -4,6 +4,7 @@
 use serde_json::json;
 use std::collections::HashMap;
 use std::io::{Read, Write};
+use std::time::{Duration, Instant};
 
 use crate::api::paths::{route, Route};
 
@@ -46,7 +47,7 @@ fn payload_too_large_response(method: &str, path: &str) -> Response {
 /// One parsed HTTP request. `path` is the URI without the query
 /// string (Mongoose `hm->uri`), `query` the raw query without `?`
 /// (Mongoose `hm->query`).
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct Request {
     pub method: String,
     pub path: String,
@@ -55,23 +56,36 @@ pub struct Request {
     pub body: Vec<u8>,
 }
 
-/// Where the router notes which dataset a request was addressed to. It is
-/// the box's own note: one that arrives from outside is dropped.
-const DATASET_PREFIX_HEADER: &str = "x-dataset-prefix";
+/// The box's own notes on a request: which dataset it was addressed to
+/// (the router's) and which address it came from (the listener's). One
+/// that arrives from outside is dropped.
+const DATASET_PREFIX_NOTE: &str = "x-dataset-prefix";
+const CLIENT_NOTE: &str = "x-client-address";
 
 impl Request {
     /// The part of the address before `path`: `/d/<name>`, or nothing for
     /// the dataset at the root.
     pub fn dataset_prefix(&self) -> &str {
-        self.headers.get(DATASET_PREFIX_HEADER).map_or("", |v| v.as_str())
+        self.headers.get(DATASET_PREFIX_NOTE).map_or("", |v| v.as_str())
     }
 
     /// The same request as the dataset `name` sees it.
     pub(crate) fn for_dataset(&self, name: &str, path: String) -> Request {
         let mut routed = self.clone();
         routed.path = path;
-        routed.headers.insert(DATASET_PREFIX_HEADER.to_string(), format!("/d/{name}"));
+        routed.headers.insert(DATASET_PREFIX_NOTE.to_string(), format!("/d/{name}"));
         routed
+    }
+
+    /// The address this came from (`api::intake::client_address`), when it
+    /// came through a listener.
+    pub(crate) fn client(&self) -> Option<&str> {
+        self.headers.get(CLIENT_NOTE).map(|v| v.as_str())
+    }
+
+    pub(crate) fn from_client(mut self, client: &str) -> Request {
+        self.headers.insert(CLIENT_NOTE.to_string(), client.to_string());
+        self
     }
 
     /// Case-insensitive header lookup (C `mg_http_get_header`).
@@ -256,6 +270,7 @@ fn reason_phrase(status: u16) -> &'static str {
         404 => "Not Found",
         405 => "Method Not Allowed",
         413 => "Payload Too Large",
+        429 => "Too Many Requests",
         409 => "Conflict",
         422 => "Unprocessable Entity",
         500 => "Internal Server Error",
@@ -322,22 +337,40 @@ fn write_file_body(stream: &mut impl Write, file: &FileBody) -> std::io::Result<
 #[derive(Debug)]
 pub(crate) enum ReadRequestResult {
     Ok(Request),
-    PayloadTooLarge(Response),
+    /// Refused before it was read in full. The connection is no good after.
+    Refused(Response),
     Malformed,
 }
 
+/// How long the headers of a request may take from their first byte.
+const HEAD_WITHIN: Duration = Duration::from_secs(15);
+/// The slowest a body may come in, on average, after a first grace period:
+/// slower than any phone's uplink, faster than a sender who only wants to
+/// hold the connection.
+const BODY_GRACE: Duration = Duration::from_secs(30);
+const BODY_BYTES_PER_SECOND: u64 = 16 * 1024;
+
+/// What a listener asks of a request while it is being read.
+pub(crate) trait Reading {
+    /// The headers are in: whether to go on, and for a body that may be
+    /// large, whether from this sender.
+    fn head(&mut self, head: &mut Request) -> Result<(), Response>;
+    /// The body has grown to `bytes`.
+    fn body_grew(&mut self, head: &Request, bytes: usize) -> Result<(), Response>;
+}
+
 /// Read and parse one HTTP request (headers + Content-Length or
-/// chunked body), enforcing the per-route body size limit while
-/// reading. Oversize bodies stop reading and yield
-/// [`ReadRequestResult::PayloadTooLarge`].
-pub(crate) fn read_request(stream: &mut impl Read) -> ReadRequestResult {
+/// chunked body), enforcing the per-route body size limit and what `at`
+/// allows while reading.
+pub(crate) fn read_request_for(stream: &mut impl Read, at: &mut dyn Reading) -> ReadRequestResult {
     let mut buf: Vec<u8> = Vec::new();
     let mut chunk = [0u8; 8192];
+    let mut began: Option<Instant> = None;
     let header_end = loop {
         if let Some(pos) = find_subslice(&buf, b"\r\n\r\n") {
             break pos + 4;
         }
-        if buf.len() > 64 * 1024 {
+        if buf.len() > 64 * 1024 || began.is_some_and(|at| at.elapsed() > HEAD_WITHIN) {
             return ReadRequestResult::Malformed;
         }
         match stream.read(&mut chunk) {
@@ -345,6 +378,7 @@ pub(crate) fn read_request(stream: &mut impl Read) -> ReadRequestResult {
             Ok(n) => buf.extend_from_slice(&chunk[..n]),
             Err(_) => return ReadRequestResult::Malformed,
         }
+        began.get_or_insert_with(Instant::now);
     };
     let head = String::from_utf8_lossy(&buf[..header_end]).into_owned();
     let mut lines = head.lines();
@@ -379,62 +413,78 @@ pub(crate) fn read_request(stream: &mut impl Read) -> ReadRequestResult {
             if name == "transfer-encoding" && value.eq_ignore_ascii_case("chunked") {
                 chunked = true;
             }
-            if name != DATASET_PREFIX_HEADER {
+            if name != DATASET_PREFIX_NOTE && name != CLIENT_NOTE {
                 headers.insert(name, value);
             }
         }
     }
+    let mut request = Request { method, path, query, headers, body: Vec::new() };
     if !chunked && content_length > limit {
-        return ReadRequestResult::PayloadTooLarge(payload_too_large_response(&method, &path));
+        return ReadRequestResult::Refused(payload_too_large_response(&request.method, &request.path));
     }
-    let mut body = buf.split_off(header_end);
-    if chunked {
-        loop {
-            match decode_chunked(&body, limit) {
-                ChunkedDecode::Complete { body: decoded } => {
-                    body = decoded;
+    if let Err(refusal) = at.head(&mut request) {
+        return ReadRequestResult::Refused(refusal);
+    }
+    let began = Instant::now();
+    let too_slow = |bytes: usize| {
+        began.elapsed() > BODY_GRACE + Duration::from_secs(bytes as u64 / BODY_BYTES_PER_SECOND)
+    };
+    let mut fresh = buf.split_off(header_end);
+    let mut decoder = chunked.then(ChunkedDecoder::default);
+    let mut body: Vec<u8> = Vec::new();
+    loop {
+        match &mut decoder {
+            Some(decoder) => match decoder.take(&fresh, &mut body, limit) {
+                Chunked::Complete => break,
+                Chunked::NeedMore => {}
+                Chunked::TooLarge => {
+                    return ReadRequestResult::Refused(payload_too_large_response(&request.method, &request.path));
+                }
+                Chunked::Malformed => return ReadRequestResult::Malformed,
+            },
+            None => {
+                let take = fresh.len().min(content_length - body.len());
+                body.extend_from_slice(&fresh[..take]);
+                if body.len() == content_length {
                     break;
                 }
-                ChunkedDecode::NeedMore => match stream.read(&mut chunk) {
-                    Ok(0) => return ReadRequestResult::Malformed,
-                    Ok(n) => body.extend_from_slice(&chunk[..n]),
-                    Err(_) => return ReadRequestResult::Malformed,
-                },
-                ChunkedDecode::TooLarge => {
-                    return ReadRequestResult::PayloadTooLarge(payload_too_large_response(
-                        &method, &path,
-                    ));
-                }
             }
         }
-    } else {
-        while body.len() < content_length {
-            match stream.read(&mut chunk) {
-                Ok(0) => break,
-                Ok(n) => {
-                    let take = n.min(content_length - body.len());
-                    body.extend_from_slice(&chunk[..take]);
-                    if body.len() > limit {
-                        return ReadRequestResult::PayloadTooLarge(payload_too_large_response(
-                            &method, &path,
-                        ));
-                    }
-                }
-                Err(_) => break,
+        if let Err(refusal) = at.body_grew(&request, body.len()) {
+            return ReadRequestResult::Refused(refusal);
+        }
+        if too_slow(body.len()) {
+            return ReadRequestResult::Malformed;
+        }
+        fresh.clear();
+        match stream.read(&mut chunk) {
+            Ok(n) if n > 0 => fresh.extend_from_slice(&chunk[..n]),
+            // A chunked body that stops has no end to it. One with a length
+            // is handed on short, for its handler to refuse by name.
+            _ if chunked && !decoder.as_ref().is_some_and(|d| d.last_chunk_seen()) => {
+                return ReadRequestResult::Malformed;
             }
+            _ => break,
         }
-        if body.len() > limit {
-            return ReadRequestResult::PayloadTooLarge(payload_too_large_response(&method, &path));
-        }
-        body.truncate(content_length);
     }
-    ReadRequestResult::Ok(Request {
-        method,
-        path,
-        query,
-        headers,
-        body,
-    })
+    request.body = body;
+    ReadRequestResult::Ok(request)
+}
+
+/// [`read_request_for`] with nothing asked but the size limits: tests, and
+/// nothing that listens to the internet.
+#[cfg(test)]
+pub(crate) fn read_request(stream: &mut impl Read) -> ReadRequestResult {
+    struct Anyone;
+    impl Reading for Anyone {
+        fn head(&mut self, _: &mut Request) -> Result<(), Response> {
+            Ok(())
+        }
+        fn body_grew(&mut self, _: &Request, _: usize) -> Result<(), Response> {
+            Ok(())
+        }
+    }
+    read_request_for(stream, &mut Anyone)
 }
 
 pub(crate) fn find_subslice(haystack: &[u8], needle: &[u8]) -> Option<usize> {
@@ -443,41 +493,80 @@ pub(crate) fn find_subslice(haystack: &[u8], needle: &[u8]) -> Option<usize> {
         .position(|w| w == needle)
 }
 
-enum ChunkedDecode {
-    Complete { body: Vec<u8> },
+enum Chunked {
+    Complete,
     NeedMore,
     TooLarge,
+    Malformed,
 }
 
-/// Decode a complete chunked body up to `limit` bytes of payload.
-fn decode_chunked(data: &[u8], limit: usize) -> ChunkedDecode {
-    let mut out = Vec::new();
-    let mut pos = 0;
-    loop {
-        let Some(rel) = find_subslice(&data[pos..], b"\r\n") else {
-            return ChunkedDecode::NeedMore;
-        };
-        let line_end = rel + pos;
-        let size_str = match std::str::from_utf8(&data[pos..line_end]) {
-            Ok(s) => s.trim(),
-            Err(_) => return ChunkedDecode::NeedMore,
-        };
-        let size = match usize::from_str_radix(size_str.split(';').next().unwrap_or(""), 16) {
-            Ok(s) => s,
-            Err(_) => return ChunkedDecode::NeedMore,
-        };
-        pos = line_end + 2;
-        if size == 0 {
-            return ChunkedDecode::Complete { body: out };
+/// Longest line between two chunks (a size, or a trailer).
+const MAX_CHUNK_LINE: usize = 1024;
+
+/// Takes a chunked body apart as it arrives, each byte once.
+#[derive(Default)]
+struct ChunkedDecoder {
+    /// Bytes of the current chunk still to come.
+    left: usize,
+    /// The line being read between chunks.
+    line: Vec<u8>,
+    /// The line being read ends a chunk's data, so it must be empty.
+    after_data: bool,
+    /// The zero-size chunk came; only trailers and an empty line follow.
+    last: bool,
+}
+
+impl ChunkedDecoder {
+    fn last_chunk_seen(&self) -> bool {
+        self.last
+    }
+
+    fn take(&mut self, mut fresh: &[u8], body: &mut Vec<u8>, limit: usize) -> Chunked {
+        while !fresh.is_empty() {
+            if self.left > 0 {
+                let n = self.left.min(fresh.len());
+                body.extend_from_slice(&fresh[..n]);
+                fresh = &fresh[n..];
+                self.left -= n;
+                self.after_data = self.left == 0;
+                continue;
+            }
+            let byte = fresh[0];
+            fresh = &fresh[1..];
+            if byte != b'\n' {
+                self.line.push(byte);
+                if self.line.len() > MAX_CHUNK_LINE {
+                    return Chunked::Malformed;
+                }
+                continue;
+            }
+            if self.line.pop() != Some(b'\r') {
+                return Chunked::Malformed;
+            }
+            let line = std::mem::take(&mut self.line);
+            if self.last {
+                if line.is_empty() {
+                    return Chunked::Complete;
+                }
+                continue;
+            }
+            if std::mem::take(&mut self.after_data) {
+                if !line.is_empty() {
+                    return Chunked::Malformed;
+                }
+                continue;
+            }
+            let size = std::str::from_utf8(&line).unwrap_or("").split(';').next().unwrap_or("").trim();
+            let Ok(size) = usize::from_str_radix(size, 16) else {
+                return Chunked::Malformed;
+            };
+            if body.len().saturating_add(size) > limit {
+                return Chunked::TooLarge;
+            }
+            self.last = size == 0;
+            self.left = size;
         }
-        if out.len().saturating_add(size) > limit {
-            return ChunkedDecode::TooLarge;
-        }
-        if data.len() < pos + size + 2 {
-            return ChunkedDecode::NeedMore;
-        }
-        out.extend_from_slice(&data[pos..pos + size]);
-        pos += size + 2; // chunk + trailing CRLF
+        Chunked::NeedMore
     }
 }
 

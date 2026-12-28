@@ -36,6 +36,11 @@ pub struct FamilyBox {
 /// a family's box says no such port.
 const NO_GOSSIP_PORT: u16 = 0;
 
+/// How long a new box's request waits for an answer.
+const PAIR_REQUEST_WAITS: u64 = 7 * 24 * 60 * 60;
+/// Boxes waiting to be paired at once.
+const MAX_WAITING_PAIR_REQUESTS: i64 = 50;
+
 impl Store {
     /// Open or refresh a pending box-pair request for `node_pubkey`.
     /// A duplicate from the same key while `pending` updates
@@ -79,6 +84,19 @@ impl Store {
                 ],
             )?;
             return Ok(existing.id);
+        }
+        // Anyone may ask, so what nobody answered does not pile up.
+        self.conn.execute(
+            "DELETE FROM box_pair_requests WHERE status = 'pending' AND requested_at <= ?",
+            params![now.saturating_sub(PAIR_REQUEST_WAITS) as i64],
+        )?;
+        let waiting: i64 = self.conn.query_row(
+            "SELECT count(*) FROM box_pair_requests WHERE status = 'pending'",
+            [],
+            |row| row.get(0),
+        )?;
+        if waiting >= MAX_WAITING_PAIR_REQUESTS {
+            return Err(invalid("too many boxes are waiting to be paired"));
         }
         self.conn.execute(
             "INSERT INTO box_pair_requests (node_pubkey, address, gossip_port, api_port, tls_cert_sha256, status, requested_at, resolved_at) VALUES (?, ?, ?, ?, ?, 'pending', ?, NULL)",

@@ -109,6 +109,9 @@ fn valid_box_port(port: u64) -> bool {
 /// node-signed auth (key not trusted yet). Body: node_pubkey,
 /// address, api_port, gossip_port.
 pub(crate) fn handle_sync_pair_request(state: &ApiState, request: &Request) -> Response {
+    if let Err(r) = state.open_doors.enter(crate::api::intake::OpenDoor::BoxPairing, request, crate::sync::now_unix()) {
+        return r;
+    }
     let header_pubkey = match authenticate_untrusted_node(request, "request") {
         Ok(k) => k,
         Err(r) => return r,

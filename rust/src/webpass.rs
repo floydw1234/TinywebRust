@@ -21,8 +21,9 @@ pub const MAX_PASS_SECONDS: u64 = 30 * 24 * 60 * 60;
 /// How long a browser's request waits for a phone before it is gone.
 pub const SIGNIN_REQUEST_SECONDS: u64 = 5 * 60;
 /// Requests waiting at once on one box; past this a new one is refused
-/// until older ones expire.
-pub const MAX_WAITING_REQUESTS: u64 = 32;
+/// until older ones expire. One address may add only a few
+/// (`api::intake`), so a stranger cannot fill it alone.
+pub const MAX_WAITING_REQUESTS: u64 = 256;
 /// Longest label a browser may give itself.
 pub const MAX_LABEL_BYTES: usize = 80;
 

@@ -159,6 +159,20 @@ pub fn compute_request_digest_with_nonce(
     nonce: Option<&[u8; 16]>,
     body: &[u8],
 ) -> [u8; 32] {
+    request_digest_of_hash(method, uri, query, timestamp, pubkey, nonce, &Sha256::digest(body).into())
+}
+
+/// The same digest from the body's hash alone, which is known before the
+/// body is when the request says what it will hash to.
+fn request_digest_of_hash(
+    method: &str,
+    uri: &str,
+    query: &str,
+    timestamp: &str,
+    pubkey: &[u8; 32],
+    nonce: Option<&[u8; 16]>,
+    body_hash: &[u8; 32],
+) -> [u8; 32] {
     let mut hasher = Sha256::new();
     hasher.update(b"TWREQUEST\0");
     hasher.update(method.as_bytes());
@@ -171,7 +185,6 @@ pub fn compute_request_digest_with_nonce(
     if let Some(nonce) = nonce {
         hasher.update(nonce);
     }
-    let body_hash: [u8; 32] = Sha256::digest(body).into();
     hasher.update(body_hash);
     hasher.finalize().into()
 }
@@ -301,6 +314,16 @@ fn verify_signed_headers(
     key_header: &str,
     now: u64,
 ) -> Result<SignedHeaders, RequestAuthResult> {
+    verify_signed_head(request, key_header, &Sha256::digest(&request.body).into(), now)
+}
+
+/// [`verify_signed_headers`] for a body that hashes to `body_hash`.
+fn verify_signed_head(
+    request: &Request,
+    key_header: &str,
+    body_hash: &[u8; 32],
+    now: u64,
+) -> Result<SignedHeaders, RequestAuthResult> {
     // 1. Public key header.
     let pubkey_hex = match request.header(key_header) {
         Some(v) if !v.is_empty() => v,
@@ -345,14 +368,14 @@ fn verify_signed_headers(
     };
 
     // 4+5. Digest and Ed25519 verification (body-bound).
-    let digest = compute_request_digest_with_nonce(
+    let digest = request_digest_of_hash(
         &request.method,
         &request.path,
         &request.query,
         &timestamp_str,
         &pubkey,
         nonce.as_ref(),
-        &request.body,
+        body_hash,
     );
     if !validation::verify_signature(&signature, &digest, &pubkey) {
         return Err(RequestAuthResult::InvalidSignature);
@@ -600,6 +623,73 @@ fn web_pass_for_request(
         return refuse(401, "replayed request", RequestAuthResult::ReplayDetected.error_string());
     }
     Ok(pass)
+}
+
+/// The sender's own word for what the body hashes to, so that who they are
+/// can be checked before a big body is read. It is only ever used for that:
+/// the request is judged again on the bytes that came.
+pub(crate) const BODY_HASH_HEADER: &str = "X-Body-SHA256";
+
+/// How far a big upload could be checked from its headers alone.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum UploadHead {
+    /// Signed by someone who may upload here, for exactly this body.
+    Proven,
+    /// Names someone who may, but cannot be checked until the body is in.
+    Claimed,
+}
+
+/// Whether to read a big upload at all. `body_hash` is what the body will
+/// hash to, when the request says so: the blob's id for a whole file, else
+/// [`BODY_HASH_HEADER`].
+pub(crate) fn check_upload_head(
+    state: &ApiState,
+    head: &Request,
+    blob_id: Option<[u8; 32]>,
+) -> Result<UploadHead, Response> {
+    let now = now_epoch();
+    let refuse = |e: RequestAuthResult| {
+        eprintln!("api uploads: refused before reading: {}", e.error_string());
+        match e {
+            RequestAuthResult::Error => Response::json_error(500, "Store error"),
+            _ => Response::json_error(401, e.error_string()),
+        }
+    };
+    let store_error = |_| refuse(RequestAuthResult::Error);
+    let (key_header, browser) =
+        if has_web_pass_header(head) { (WEB_PASS_HEADER, true) } else { ("X-User-Pubkey", false) };
+    let body_hash = match head.header(BODY_HASH_HEADER) {
+        Some(hex) => Some(hex_decode_32(hex).ok_or_else(|| Response::json_error(400, "Invalid X-Body-SHA256"))?),
+        None => blob_id,
+    };
+    let signed = match &body_hash {
+        Some(hash) => Some(verify_signed_head(head, key_header, hash, now).map_err(refuse)?),
+        None => None,
+    };
+    let key = match &signed {
+        Some(signed) => signed.pubkey,
+        None => head
+            .header(key_header)
+            .and_then(hex_decode_32)
+            .ok_or_else(|| refuse(RequestAuthResult::MissingPubkey))?,
+    };
+    let phone = match (&signed, browser) {
+        (Some(signed), false) => proven_phone(head, signed).map_err(refuse)?,
+        _ => None,
+    };
+    let store = crate::mutex_hold::lock_store_site(&state.store, crate::mutex_hold::SITE_AUTH);
+    let theirs = if browser {
+        store.web_pass_in_force(&key, now).map_err(store_error)?.is_some()
+    } else {
+        store.membership().is_enrolled(&key, now).map_err(store_error)?
+            && (signed.is_none()
+                || store.phone_standing(&key, phone.as_ref(), now).map_err(store_error)?
+                    == PhoneStanding::Accepted)
+    };
+    if !theirs {
+        return Err(refuse(RequestAuthResult::UserNotRegistered));
+    }
+    Ok(if signed.is_some() { UploadHead::Proven } else { UploadHead::Claimed })
 }
 
 /// [`authenticate_enrolled`] on a route a browser with a web pass for
