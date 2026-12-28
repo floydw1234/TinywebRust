@@ -229,11 +229,19 @@ fn socket_box() -> u16 {
     port
 }
 
+/// A family of one, whose tickets these are.
+fn family() -> Arc<Mutex<Store>> {
+    let store = Store::open_in_memory().unwrap();
+    store.init_schema().unwrap();
+    store.user_register(&[7; 32], "Someone").unwrap();
+    Arc::new(Mutex::new(store))
+}
+
 fn ticket_for(dir: &Path, name: &str) -> String {
     let mut raw = [0u8; 16];
     getrandom::getrandom(&mut raw).unwrap();
     let t = hex_encode(&raw);
-    tickets().insert(t.clone(), Ticket { dir: dir.to_path_buf(), name: name.into(), member: [7; 32], expires: Instant::now() + Duration::from_secs(5) });
+    tickets().insert(t.clone(), Ticket { dir: dir.to_path_buf(), name: name.into(), member: [7; 32], expires: Instant::now() + Duration::from_secs(5), store: family(), since: 100 });
     t
 }
 
@@ -295,4 +303,27 @@ fn two_people_share_the_world_over_the_socket_and_a_ticket_is_needed() {
     drop(ann);
     assert_eq!(until(&mut ben, |v| v["t"] == "leave")["id"], hello["you"]);
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A socket is open for hours: taking a phone off its person ends theirs,
+/// and so does taking the person out of the family.
+#[test]
+fn the_world_closes_for_someone_who_was_taken_off() {
+    let mut keys = crate::keystore::MemberKeystore::new();
+    keys.generate_member_key().unwrap();
+    let phone = keys.add_device_key("phone").unwrap();
+    let cert = crate::identity::issue_device_certificate(&keys, "phone", 1000, 0).unwrap();
+    let person = keys.member_public_key().unwrap();
+    let store = family();
+    let ticket = |since: u64| Ticket {
+        dir: PathBuf::new(), name: "x".into(), member: person,
+        expires: Instant::now(), store: Arc::clone(&store), since,
+    };
+    assert!(!ticket(100).still_holds(), "not in the family");
+    store.lock().unwrap().user_register(&person, "Kid").unwrap();
+    store.lock().unwrap().device_add(&cert, 1000).unwrap();
+    assert!(ticket(2000).still_holds());
+    store.lock().unwrap().device_revoke(&person, &phone, 2500).unwrap();
+    assert!(!ticket(2000).still_holds());
+    assert!(ticket(3000).still_holds(), "their other phone asked again");
 }

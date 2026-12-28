@@ -53,6 +53,7 @@ use tungstenite::{Message, WebSocket};
 
 use crate::api::http::{Request, Response};
 use crate::api::{hex_encode, ApiState};
+use crate::store::Store;
 
 /// Blocks east to west.
 pub const WIDTH: usize = 256;
@@ -632,6 +633,24 @@ struct Ticket {
     name: String,
     member: [u8; 32],
     expires: Instant,
+    store: Arc<Mutex<Store>>,
+    /// When it was given out, unix seconds.
+    since: u64,
+}
+
+impl Ticket {
+    /// Whether whoever holds it may still be in the world: they are in the
+    /// family, and no phone was taken off them meanwhile. After that their
+    /// other phones ask for a new ticket, and the one taken off gets none.
+    fn still_holds(&self) -> bool {
+        let store = crate::store::lock_store(&self.store);
+        let here = store
+            .active_users_list(true)
+            .is_ok_and(|people| people.iter().any(|person| person.pubkey == self.member));
+        here && store
+            .device_list(&self.member)
+            .is_ok_and(|phones| phones.iter().all(|phone| phone.taken_off_at().is_none_or(|at| at < self.since)))
+    }
 }
 
 static TICKETS: OnceLock<Mutex<HashMap<String, Ticket>>> = OnceLock::new();
@@ -705,7 +724,7 @@ pub fn handle_ticket(state: &ApiState, request: &Request) -> Response {
         let mut all = tickets();
         let now = Instant::now();
         all.retain(|_, t| t.expires > now);
-        all.insert(ticket.clone(), Ticket { dir, name: name.clone(), member, expires: now + Duration::from_secs(TICKET_SECONDS) });
+        all.insert(ticket.clone(), Ticket { dir, name: name.clone(), member, expires: now + Duration::from_secs(TICKET_SECONDS), store: Arc::clone(&state.store), since: crate::store::now_epoch() });
     }
     Response::json(200, json!({ "ticket": ticket, "expires_in": TICKET_SECONDS, "name": name }).to_string())
 }
@@ -826,6 +845,9 @@ pub fn serve_socket<S: Waitable>(mut stream: S, request: &Request) {
         }
         if last_ping.elapsed() >= PING_EVERY {
             last_ping = Instant::now();
+            if !ticket.still_holds() {
+                break "no longer theirs";
+            }
             if ws.write(Message::Ping(Vec::new().into())).is_err() {
                 break "could not ping";
             }
