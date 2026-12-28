@@ -530,7 +530,17 @@ pub(crate) fn handle_remote_redeem(state: &ApiState, request: &Request) -> Respo
     match store.pairing_complete_remote(&code_hash, &approval, enroll_role, now, &invite.invite_id) {
         Ok(crate::enroll::tables::PairingCompleteOutcome::Completed) => {
             enroll_info(&format!("remote redeem enrolled member={} device={} invite={} role={}", enroll_key_prefix(&member_pubkey), enroll_key_prefix(&device_pubkey), enroll_prefix(&invite_id), invite.role.as_str()));
+            // They are in, whatever this read answers: a failure here must
+            // not make the used-up invite look refused.
+            let parents_read_chats = match crate::visibility::oversight::newcomer_is_told(&store, &member_pubkey) {
+                Ok(told) => json!(told),
+                Err(e) => {
+                    enroll_info(&format!("remote redeem could not read monitoring: {e}"));
+                    serde_json::Value::Null
+                }
+            };
             Response::json(200, json!({
+                "parents_read_chats": parents_read_chats,
                 "status": "enrolled",
                 "member_pubkey": hex_encode(&member_pubkey),
                 "device_pubkey": hex_encode(&device_pubkey),

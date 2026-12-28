@@ -1144,16 +1144,22 @@ pub(crate) fn handle_enroll_status(state: &ApiState, request: &Request) -> Respo
         enroll_key_prefix(&record.member_pubkey),
         record.expires_at
     ));
-    Response::json(
-        200,
-        json!({
-            "status": status,
-            "member_pubkey": hex_encode(&record.member_pubkey),
-            "device_pubkey": hex_encode(&record.device_pubkey),
-            "expires_at": record.expires_at,
-        })
-        .to_string(),
-    )
+    let mut answer = json!({
+        "status": status,
+        "member_pubkey": hex_encode(&record.member_pubkey),
+        "device_pubkey": hex_encode(&record.device_pubkey),
+        "expires_at": record.expires_at,
+    });
+    if status == "approved" {
+        match crate::visibility::oversight::newcomer_is_told(&store, &record.member_pubkey) {
+            Ok(told) => answer["parents_read_chats"] = json!(told),
+            Err(e) => {
+                enroll_reject("status", &format!("store error reading monitoring: {e}"));
+                return Response::json_error(500, "Internal error");
+            }
+        }
+    }
+    Response::json(200, answer.to_string())
 }
 
 /// The joiner-details object for one still-pending pairing:

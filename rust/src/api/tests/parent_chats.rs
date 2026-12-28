@@ -332,3 +332,85 @@ fn a_group_key_is_retired_when_monitoring_changes() {
     assert_retired(try_with(&watched, "7"));
     assert_eq!(try_with(&start(), "8").status, 202);
 }
+
+/// A kid's friend who joins as a fledgling is told that parents can read
+/// chats, by either way in, and only while one does (Will, Dec 28).
+#[test]
+fn a_fledgling_is_told_on_joining_that_parents_can_read_chats() {
+    let (state, founder, _recovery) = founder_and_state();
+    assert_eq!(remote_switch(&state, &founder, true).status, 200);
+    let kid = group_test_member(&state, "Emma");
+    let monitor = |level, on, household| {
+        let store = state.store.lock().unwrap();
+        store.monitoring_set(household, &founder.member_pk, now_epoch()).unwrap();
+        store.visibility_set(&kid.member_pk, level, on, &founder.member_pk, now_epoch()).unwrap();
+    };
+    // Let in by a parent nearby.
+    let nearby = |seed: u8, role: &str| {
+        let friend = make_identity(seed, seed + 1, "phone", now_epoch());
+        let (_, begin) = enroll_begin(&state, &friend, "Friend");
+        let code = begin["code"].as_str().unwrap().to_string();
+        let ask = || {
+            let mut req = bare_request("GET", "/enroll/status");
+            req.query = format!("code={code}");
+            serde_json::from_slice::<serde_json::Value>(&handle_request(&state, &req).body).unwrap()
+        };
+        assert!(ask().get("parents_read_chats").is_none(), "nothing before they are let in");
+        let sponsor = (role == "fledgling").then_some(&founder.member_pk);
+        assert_eq!(approve_v2_as_parent(&state, &code, &founder, &friend, now_epoch(), role, sponsor).status, 200);
+        ask()["parents_read_chats"].clone()
+    };
+    // Let in by a link and three words.
+    let by_link = |seed: u8, role: &str| {
+        let (status, invite) = issue_invite_as(
+            &state, &founder, seed, now_epoch() + REMOTE_INVITE_TTL_SECONDS, role, (role == "fledgling").then_some(&founder));
+        assert_eq!(status, 200, "{invite}");
+        let friend = make_identity(seed, seed + 1, "phone", now_epoch());
+        let id = invite["invite_id"].as_str().unwrap().to_string();
+        let (status, joined) = redeem_remote(&state, &friend, "Friend", &id, &test_word_key(seed, TEST_WORDS));
+        assert_eq!(status, 200, "{joined}");
+        joined["parents_read_chats"].clone()
+    };
+
+    monitor(VisibilityLevel::Full, true, true);
+    assert_eq!(nearby(0x21, "fledgling"), true);
+    assert_eq!(by_link(0x31, "fledgling"), true);
+    assert_eq!(nearby(0x23, "user"), false, "only a fledgling is told");
+    assert_eq!(by_link(0x33, "user"), false);
+
+    // Any of the switches off, or less than full access: nobody reads.
+    monitor(VisibilityLevel::Full, true, false);
+    assert_eq!(nearby(0x25, "fledgling"), false);
+    monitor(VisibilityLevel::Full, false, true);
+    assert_eq!(by_link(0x35, "fledgling"), false);
+    monitor(VisibilityLevel::RecipientsAndTimes, true, true);
+    assert_eq!(nearby(0x27, "fledgling"), false);
+}
+
+/// A fledgling is not monitored, but what they write to a monitored kid
+/// is read, and the chat tells them so. Between themselves it is not.
+#[test]
+fn a_fledglings_chat_with_a_monitored_kid_is_read_and_says_so() {
+    let f = family();
+    for friend in [&f.leo, &f.aunt] {
+        f.state.store.lock().unwrap()
+            .member_role_set(&friend.member_pk, HouseholdMemberRole::Fledgling, Some(f.dad.member_pk), now_epoch()).unwrap();
+    }
+    f.write(&f.leo, &f.emma, "before");
+    assert!(f.readers(&f.leo, &f.emma).readers.is_empty());
+
+    // Switched on after the friend joined: the chat says it from now on,
+    // and a message sealed without knowing is not taken.
+    f.monitor(&f.emma, VisibilityLevel::Full, true);
+    let stale = sealed(&f.leo, &f.emma, "unaware", Some(&ChatReaders::default()));
+    assert_eq!(submit(&f.state, &f.leo, &stale).status, 409);
+    assert_eq!(f.readers(&f.leo, &f.emma).readers.len(), 2);
+    f.write(&f.leo, &f.emma, "from Leo");
+    f.write(&f.emma, &f.leo, "from Emma");
+    for parent in [&f.dad, &f.mom] {
+        let read: Vec<_> = f.reads(parent, &f.emma, &f.leo).into_iter().flatten().collect();
+        assert_eq!(read.len(), 2, "{read:?}");
+        assert!(read.contains(&"from Leo".to_string()) && read.contains(&"from Emma".to_string()));
+    }
+    assert!(f.readers(&f.leo, &f.aunt).readers.is_empty(), "no kid in it");
+}

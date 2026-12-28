@@ -110,3 +110,14 @@ pub fn people_in(message: &Message) -> Vec<Key> {
     }
     out
 }
+
+/// Whether someone who joins is told that parents in this family can read
+/// chats (Will, Dec 28): a kid's friend, let in as a fledgling, while a
+/// parent does read some kid's chats. The chats themselves say who.
+pub fn newcomer_is_told(store: &Store, newcomer: &Key) -> Result<bool> {
+    if !store.member_is_fledgling(newcomer)? {
+        return Ok(false);
+    }
+    let everyone: Vec<Key> = store.member_roles_list()?.into_iter().map(|row| row.0).collect();
+    Ok(!Oversight::of(store, &everyone)?.monitored.is_empty())
+}
