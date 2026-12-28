@@ -415,7 +415,7 @@ impl ContentKind for LocationKind {
             guests_may_submit: false,
             guests_may_read: false,
             relayed: false,
-            members_read_all: true,
+            members_read_all: false,
         }
     }
 

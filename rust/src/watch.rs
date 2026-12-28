@@ -329,7 +329,7 @@ impl ContentKind for ProgressKind {
             guests_may_submit: false,
             guests_may_read: false,
             relayed: false,
-            members_read_all: true,
+            members_read_all: false,
         }
     }
 

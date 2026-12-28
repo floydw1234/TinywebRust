@@ -1,6 +1,7 @@
 mod content_kinds;
 mod event_routes;
 mod game_routes;
+mod for_whom;
 mod parent_chats;
 mod phone_proof;
 mod uploads_from_strangers;

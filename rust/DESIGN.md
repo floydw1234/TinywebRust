@@ -35,7 +35,7 @@ build the rest natively instead of bolting on other people's servers.
 | **Location** — OwnTracks Recorder; app publishes OwnTracks JSON; parent-only web map | Native. `LocationUpdate` payloads (already in `content.proto`), stored in the `location_updates` projection. Visibility is a permission check on read, enforced by the node (see §3), not a separate app's ACL. |
 | **Calendar** — Nextcloud CalDAV; app syncs via DAV | Native event content (§2): `EventCreate` extended with recurrence, stored as envelopes, projected to an events table. The app reads via our API (§5). **Open question:** do we also expose a CalDAV facade so stock calendar apps work, or app-only? (§8) |
 | **Events (social)** — Mobilizon instance, federation via ActivityPub | Native. Same event content as calendar; "public to linked families" is a recipient/scope choice on the envelope. No ActivityPub — cross-household sharing rides gossip between linked nodes (§3). |
-| **Files & photos** — Nextcloud file sync + sharing | Native blob layer (§6): files/photos are content-addressed encrypted blobs referenced by envelopes (`SharedAlbumCreate`, `MediaAddToAlbumRequest`, `CreationUpload` already gesture at this). No file ever travels inside a gossip payload. |
+| **Files & photos** — Nextcloud file sync + sharing | Native blob layer (§6): files/photos are content-addressed blobs (which ones are sealed: §6.2) referenced by envelopes (`SharedAlbumCreate`, `MediaAddToAlbumRequest`, `CreationUpload` already gesture at this). No file ever travels inside a gossip payload. |
 | **Media server** — Jellyfin (optional, separate login, LDAP not SSO) | **Out of scope to rebuild.** A Jellyfin-class streaming server is a product unto itself. Family photos/videos are covered by the blob layer + app playback. If a household wants Jellyfin, it runs beside TinyWebC as today. Revisit only if William directs otherwise. |
 | **Family accounts & roles** — YunoHost LDAP users/groups (`parents`, `kids`), per-app permissions | Native identity (§3): members are Ed25519 keypairs, roles/permissions live in the existing `users` / `roles` / `permissions` / `transaction_permissions` tables and are *created by signed content* (`UserRegistration`, `RoleAssignment`, `PermissionEdit`), so every node in the family converges on the same member list via gossip. |
 | **Parental controls** — custom Synapse module: per-kid contact allowlists, quiet hours, 3PID-invite block; metadata-only because E2EE | Native policy, enforced at envelope ingest on the kid's home node: the same checks the Synapse module does (allowlist, quiet hours) become node-side validation rules keyed on content type via `transaction_permissions`, driven by `ParentalControl` / `UsagePolicyUpdate` / `ContentFilter` content. Advantage over tinywebStack: policy is data in the same store, set from the same app, not a Python module reading a JSON file. Parent *content* oversight of E2EE chats stays deferred — same open problem as tinywebStack (§8). |
@@ -376,17 +376,20 @@ blow the 30-day store on a Pi-class box. Design:
    blob's symmetric key wrapped per recipient (same `RecipientKeyWrap`
    mechanism as envelopes). The envelope that *announces* a photo is
    a few hundred bytes and gossips normally.
-2. **Blobs are content-addressed and encrypted at rest in transit.**
-   The blob bytes are encrypted with a per-blob random key before
-   they leave the originating device; the hash is over the
-   *ciphertext*, so any node can store/serve blobs without being able
-   to read them, and integrity is verified by hash before decrypt.
+2. **Blobs are content-addressed; only a chat's files are sealed.**
+   A file sent into a group chat is encrypted with a per-blob random
+   key before it leaves the device, so the box stores and serves it
+   without being able to read it. Wall photos, drawings, voice
+   messages and Living Room films are stored as they are, and so are
+   locations: whoever runs the box can open them, and so can a browser
+   signed in for the household. The hash is over the stored bytes
+   either way.
 3. **Transfer is out-of-band, peer-to-peer, over HTTP.** A node (or
    the app) that wants a blob asks: home node first, then any linked
    node that announced availability. `GET /blobs/:hash` (§5) serves
-   ciphertext to any requester — safe because it's encrypted and
-   hash-checked; authorization lives in who holds a key wrap, not in
-   the transfer. (Rate-limit and size caps still apply.)
+   the bytes to enrolled members only, and a voice message only to the
+   two people of the call. For a sealed file, who can read it is decided
+   by who holds a key wrap. (Rate-limit and size caps still apply.)
 4. **Availability & pinning.** The originating device uploads the blob
    to its home node at send time (that's the one required copy).
    Nodes pin blobs referenced by unexpired content addressed to their

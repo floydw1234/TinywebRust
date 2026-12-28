@@ -141,6 +141,20 @@ impl Store {
         Ok(out)
     }
 
+    /// Whether `member` may hear `blob_id`. A voice message is for the two
+    /// people of the call; any other file is not this table's to refuse.
+    /// Only a note from the person who uploaded the file (`uploader`) makes
+    /// it one, or anybody could hide a picture by naming it in a note.
+    pub fn may_hear(&self, blob_id: &[u8], uploader: &[u8], member: &[u8]) -> Result<bool> {
+        self.missed_notes_project_pending()?;
+        let mut stmt = self.conn.prepare(
+            "SELECT callee_member_pubkey FROM missed_notes WHERE voice_blob_id = ? AND caller_member_pubkey = ?",
+        )?;
+        let called: Vec<Vec<u8>> =
+            stmt.query_map(params![blob_id, uploader], |row| row.get(0))?.collect::<rusqlite::Result<_>>()?;
+        Ok(called.is_empty() || member == uploader || called.iter().any(|callee| callee == member))
+    }
+
     /// Whether any missed note references `voice_blob_id`
     /// (pending envelopes are projected first, as in
     /// [`Self::missed_notes_for_callee`]). Callers deciding

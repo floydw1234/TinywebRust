@@ -25,7 +25,7 @@
 //! against the announced size. So the record rides in the
 //! clear, signed by the sender's device key — exactly the
 //! events/reactions/locations envelope style. The blob bytes
-//! themselves stay encrypted per blob on the sending device
+//! of a file sent into a chat stay encrypted on the sending device
 //! under a fresh key; only wraps of that key travel, here.
 //! This is reversible: wrapping announcement payloads under
 //! group sessions later changes the transport, not the

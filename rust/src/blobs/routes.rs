@@ -261,7 +261,7 @@ pub(crate) fn handle_blob_get(state: &ApiState, request: &Request, blob_id_hex: 
     // present, `?stream_token=` authenticates as the issuing
     // member for this blob only. Any token failure is 401.
     // A token never authorizes any other endpoint or blob.
-    let (_requester, blob_id) = if !has_auth_headers(request)
+    let (requester, blob_id) = if !has_auth_headers(request)
         && request.query_var("stream_token").is_some()
     {
         let blob_id = match parse_blob_id("get", blob_id_hex) {
@@ -284,14 +284,25 @@ pub(crate) fn handle_blob_get(state: &ApiState, request: &Request, blob_id_hex: 
         };
         (requester, blob_id)
     };
-    let announced = {
+    let (announced, theirs) = {
         let store = crate::store::lock_store(&state.store);
         let _ = crate::blobs::sweep_tombstoned_blobs(&store, &state.blob_dir);
-        match store.blob_get(&blob_id) {
+        let row = match store.blob_get(&blob_id) {
             Ok(row) => row,
+            Err(_) => return Response::json_error(500, "Store error"),
+        };
+        let theirs = row.as_ref().map_or(Ok(true), |row| {
+            store.may_hear(&blob_id, &row.sender_member_pubkey, &requester)
+        });
+        match theirs {
+            Ok(theirs) => (row, theirs),
             Err(_) => return Response::json_error(500, "Store error"),
         }
     };
+    if !theirs {
+        blobs_reject("get", &format!("blob {blob_id_hex} is a voice message for someone else"));
+        return Response::json_error(404, "Blob not found");
+    }
     let announced_size = match announced {
         Some(row) if !row.deleted => row.size,
         Some(_) => {

@@ -87,7 +87,9 @@ pub struct Rules {
     pub guests_may_read: bool,
     /// The relay, which carries only sealed content, accepts it.
     pub relayed: bool,
-    /// Every member may read every record, whoever sent it.
+    /// Every member may read every stored record, older versions included,
+    /// whoever sent it. Not for a type whose own endpoint shows a member
+    /// less than that (where people were, what they watched, who called).
     pub members_read_all: bool,
 }
 

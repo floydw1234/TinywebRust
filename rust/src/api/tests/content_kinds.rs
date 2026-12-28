@@ -30,8 +30,7 @@ fn every_gate_admits_the_same_types() {
     assert_eq!(
         types_where(is_broadcast_content_type),
         [
-            162, 163, 164, 165, 166, 167, 169, 170, 171, 172, 173, 174, 175, 176, 179, 180, 181,
-            182, 184
+            162, 163, 165, 166, 169, 170, 171, 173, 174, 175, 176, 179, 180, 181, 182, 184
         ]
     );
     let synced = [
