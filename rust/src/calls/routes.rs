@@ -58,6 +58,24 @@ pub(crate) fn handle_call_signals(state: &ApiState, request: &Request) -> Respon
             }
         }
     }
+    let mut vouchers = std::collections::HashMap::new();
+    {
+        let store = crate::store::lock_store(&state.store);
+        for s in &records {
+            let (Ok(member), Ok(device)) = (
+                <[u8; PUBKEY_SIZE]>::try_from(s.from_member_pubkey.as_slice()),
+                <[u8; PUBKEY_SIZE]>::try_from(s.from_device_pubkey.as_slice()),
+            ) else {
+                continue;
+            };
+            if let std::collections::hash_map::Entry::Vacant(slot) = vouchers.entry((member.to_vec(), device.to_vec())) {
+                match store.device_voucher(&member, &device) {
+                    Ok(voucher) => slot.insert(voucher),
+                    Err(_) => return Response::json_error(500, "Store error"),
+                };
+            }
+        }
+    }
     records.sort_by(|a, b| {
         a.created_at
             .cmp(&b.created_at)
@@ -74,6 +92,10 @@ pub(crate) fn handle_call_signals(state: &ApiState, request: &Request) -> Respon
                 "media_fingerprint": s.media_fingerprint,
                 "payload": s.payload,
                 "created_at": s.created_at,
+                // The CallSignal as the caller's phone signed it, and what
+                // shows that phone is the caller's.
+                "record": hex_encode(&s.payload_bytes),
+                "from_voucher": vouchers.get(&(s.from_member_pubkey.clone(), s.from_device_pubkey.clone())),
             })
         })
         .collect();

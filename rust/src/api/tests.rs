@@ -4,6 +4,7 @@ mod game_routes;
 mod parent_chats;
 mod phone_proof;
 mod uploads_from_strangers;
+mod vouchers;
 mod watch_routes;
 
 use super::*;

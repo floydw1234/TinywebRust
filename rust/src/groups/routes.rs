@@ -601,16 +601,20 @@ pub(crate) fn handle_group_share_recipients(
             return Response::json_error(500, "Distribution failed");
         }
     };
-    let devices: Vec<serde_json::Value> = distribution
+    let devices = distribution
         .devices
         .iter()
         .map(|(member, device)| {
-            json!({
+            Ok(json!({
                 "member_pubkey": hex_encode(member),
                 "device_pubkey": hex_encode(device),
-            })
+                "voucher": store.device_voucher(member, device)?,
+            }))
         })
-        .collect();
+        .collect::<crate::store::Result<Vec<_>>>();
+    let Ok(devices) = devices else {
+        return Response::json_error(500, "Store error");
+    };
     Response::json(
         200,
         json!({
