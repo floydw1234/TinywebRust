@@ -40,7 +40,7 @@ def start():
     home = f"{ROOT}/box"
     os.makedirs(home, exist_ok=True)
     env = dict(os.environ, TINYWEB_DEV_KEY="world-proof-" + os.urandom(8).hex())
-    env.update(TINYWEB_CLASSIFIER="off", TINYWEB_API_PORT=str(PORT), TINYWEB_GOSSIP_PORT=str(PORT + 1), TINYWEB_BENCH_DIR=DIST)
+    env.update(TINYWEB_CLASSIFIER="off", TINYWEB_SETUP_CODE="off", TINYWEB_API_PORT=str(PORT), TINYWEB_GOSSIP_PORT=str(PORT + 1), TINYWEB_BENCH_DIR=DIST)
     BOX["proc"] = subprocess.Popen([BIN], cwd=home, env=env, stdout=open(f"{home}/node.log", "a"), stderr=subprocess.STDOUT)
     return until(lambda: h.jhttp("GET", BASE, "/health")[0] == 200, 30)
 

@@ -81,3 +81,49 @@ fn a_call_comes_with_what_the_callers_phone_signed() {
         .unwrap();
     assert_eq!(signed_for(&a.member_pk, &a.device_pk, &signal["from_voucher"]), "member");
 }
+
+/// The app shows a message only when its sender's signature holds for what
+/// the box returned, so everything that was signed, the order of the
+/// recipients included, has to come back as it was sent.
+#[test]
+fn a_stored_message_still_carries_its_senders_signature() {
+    let state = empty_state();
+    let mut people: Vec<GroupTestMember> =
+        ["A", "B", "C", "D"].iter().map(|name| group_test_member(&state, name)).collect();
+    // Not the order that a table sorted by key would give.
+    people.sort_by(|x, y| y.member_pk.cmp(&x.member_pk));
+    let [a, b, c, d] = &people[..] else { unreachable!() };
+    let genuine = |msg: &Message| {
+        let sender: [u8; 32] = msg.header.as_ref().unwrap().sender_pubkey.as_slice().try_into().unwrap();
+        let digest = crate::validation::compute_message_signing_digest(msg).unwrap();
+        let signature = ed25519_dalek::Signature::from_slice(&msg.signature).unwrap();
+        ed25519_dalek::VerifyingKey::from_bytes(&sender).unwrap().verify_strict(&digest, &signature).is_ok()
+    };
+
+    let (_, created) = create_group(&state, a, "chat", &[b, c, d]);
+    let group_id: [u8; 16] = bytes(&created["group_id"]).try_into().unwrap();
+    let session = start_and_accept(&state, a, &group_id, &[b, c, d]);
+    let everyone = [d, a, c, b];
+    let sent = encrypt_group_msg(&state, a, &session, &group_id, &everyone, "to the group");
+    assert_eq!(submit(&state, a, &sent).status, 202);
+
+    let mut direct = relay_plain_message(a, &b.member_pk, &[], &[], "to you");
+    direct.header.as_mut().unwrap().recipients_pubkey = vec![b.member_pk.to_vec(), a.member_pk.to_vec()];
+    crate::encryption::encrypt_message_payload(b"to you", &[b.member_pk, a.member_pk], &mut direct, a.ks.member_keystore()).unwrap();
+    let digest = crate::validation::compute_message_signing_digest(&direct).unwrap();
+    direct.signature = a.signing.sign(&digest).to_bytes().to_vec();
+    assert_eq!(submit(&state, a, &direct).status, 202);
+
+    let got = fetch_recent(&state, b);
+    assert_eq!(got.len(), 2);
+    assert!(got.iter().all(genuine));
+    let query = format!("user={}&with={}", hex_encode(&b.member_pk), hex_encode(&a.member_pk));
+    let answer = handle_request(&state, &signed_get(b, "/messages/conversation", &query));
+    let thread = MessageList::decode(answer.body.as_slice()).unwrap().messages;
+    assert_eq!(thread.len(), 1);
+    assert!(thread.iter().all(genuine));
+
+    let mut forged = thread[0].clone();
+    forged.header.as_mut().unwrap().sender_pubkey = c.member_pk.to_vec();
+    assert!(!genuine(&forged), "the check above can fail");
+}

@@ -41,7 +41,7 @@ def start():
     # A developer key is set, as on the real boxes: the family's page and
     # everything it names have to open without it.
     env = dict(os.environ, TINYWEB_DEV_KEY=os.urandom(16).hex())
-    env.update(TINYWEB_CLASSIFIER="off", TINYWEB_API_PORT="19371", TINYWEB_GOSSIP_PORT="19372",
+    env.update(TINYWEB_CLASSIFIER="off", TINYWEB_SETUP_CODE="off", TINYWEB_API_PORT="19371", TINYWEB_GOSSIP_PORT="19372",
                TINYWEB_BENCH_DIR=DIST)
     return subprocess.Popen([BIN], cwd=home, env=env, stdout=open(f"{home}/node.log", "a"), stderr=subprocess.STDOUT)
 

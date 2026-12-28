@@ -41,7 +41,7 @@ def start():
     home = f"{ROOT}/box"
     os.makedirs(home, exist_ok=True)
     env = {k: v for k, v in os.environ.items() if k != "TINYWEB_DEV_KEY"}
-    env.update(TINYWEB_CLASSIFIER="off", TINYWEB_API_PORT=str(PORT), TINYWEB_GOSSIP_PORT=str(PORT + 1),
+    env.update(TINYWEB_CLASSIFIER="off", TINYWEB_SETUP_CODE="off", TINYWEB_API_PORT=str(PORT), TINYWEB_GOSSIP_PORT=str(PORT + 1),
                TINYWEB_BENCH_DIR=DIST)
     return subprocess.Popen([BIN], cwd=home, env=env, stdout=open(f"{home}/node.log", "a"), stderr=subprocess.STDOUT)
 

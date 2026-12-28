@@ -30,7 +30,7 @@ def check(name, ok, detail=""):
 def start(name, api, gossip):
     home = f"{ROOT}/{name}"
     os.makedirs(home)
-    env = dict(os.environ, TINYWEB_CLASSIFIER="off", TINYWEB_API_PORT=str(api),
+    env = dict(os.environ, TINYWEB_CLASSIFIER="off", TINYWEB_SETUP_CODE="off", TINYWEB_API_PORT=str(api),
                TINYWEB_GOSSIP_PORT=str(gossip), TINYWEB_SYNC_INTERVAL_SECONDS=str(INTERVAL))
     return subprocess.Popen([BIN], cwd=home, env=env, stdout=open(f"{home}/node.log", "w"),
                             stderr=subprocess.STDOUT)
