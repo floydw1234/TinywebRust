@@ -5,14 +5,27 @@ use prost::Message as _;
 
 use crate::proto::{
     ConversationList, ConversationSummary, Message, MessageHeader, MessageRecipientKeyWrap,
+    OversightCopies,
 };
 use crate::store::{GOSSIP_SEEN_DIGEST_SIZE, invalid, PUBKEY_SIZE, Result, Store};
 use crate::validation::sha256;
 
-/// `message_store_compute_digest`: SHA-256 of the serialized message.
+/// `message_store_compute_digest`: SHA-256 of the serialized message,
+/// without its oversight copies. They are no part of what was said, and
+/// only some boxes and apps know of them, so the same message has the
+/// same digest everywhere.
 pub fn message_store_compute_digest(message: &Message) -> [u8; GOSSIP_SEEN_DIGEST_SIZE] {
-    sha256(&message.encode_to_vec())
+    if message.oversight.is_none() {
+        return sha256(&message.encode_to_vec());
+    }
+    let mut said = message.clone();
+    said.oversight = None;
+    sha256(&said.encode_to_vec())
 }
+
+/// SQL: whether `user_messages` row `m` is one person writing to another,
+/// not a group's post or one under a sender session.
+pub(crate) const IS_DIRECT: &str = "(m.group_id IS NULL OR length(m.group_id) = 0) AND NOT EXISTS (SELECT 1 FROM message_sessions ms WHERE ms.message_id = m.id)";
 
 #[allow(dead_code)]
 pub(crate) struct RawMessageRow {
@@ -147,6 +160,14 @@ impl Store {
                 ],
             );
         }
+        // Kept apart from the recipients: a parent who may read a
+        // message is not someone it was sent to.
+        for wrap in message.oversight.iter().flat_map(|copies| &copies.keywraps) {
+            tx.execute(
+                "INSERT INTO message_oversight(message_id, reader_pubkey, key_nonce, wrapped_key) VALUES (?, ?, ?, ?);",
+                params![message_id, &wrap.recipient_pubkey[..], &wrap.key_nonce[..], &wrap.wrapped_key[..]],
+            )?;
+        }
         tx.commit()?;
         Ok(())
     }
@@ -275,7 +296,24 @@ impl Store {
             signature: raw.signature.clone(),
             session_id,
             message_index,
+            // Never handed out with the message itself.
+            oversight: None,
         }))
+    }
+
+    /// The copies of one stored message's key, for its readers.
+    pub(crate) fn message_oversight(&self, message_id: i64) -> Result<Vec<MessageRecipientKeyWrap>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT reader_pubkey, key_nonce, wrapped_key FROM message_oversight WHERE message_id = ? ORDER BY reader_pubkey",
+        )?;
+        let rows = stmt.query_map(params![message_id], |row| {
+            Ok(MessageRecipientKeyWrap {
+                recipient_pubkey: row.get(0)?,
+                key_nonce: row.get(1)?,
+                wrapped_key: row.get(2)?,
+            })
+        })?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
 
     fn messages_from_rows(&self, raw: &[RawMessageRow]) -> Result<Vec<Message>> {
@@ -326,7 +364,7 @@ impl Store {
         limit: u32,
     ) -> Result<Vec<Message>> {
         let raw = self.query_message_rows(
-            "SELECT DISTINCT m.id, m.version, m.timestamp, m.sender_pubkey, m.recipient_pubkey, m.group_id, m.payload_nonce, m.ephemeral_pubkey, m.encrypted_payload, m.signature FROM user_messages m LEFT JOIN message_recipients mr ON m.id = mr.message_id WHERE (((m.sender_pubkey = ? AND m.recipient_pubkey = ?) OR (m.sender_pubkey = ? AND m.recipient_pubkey = ?)) OR ((m.sender_pubkey = ? AND mr.recipient_pubkey = ?) OR (m.sender_pubkey = ? AND mr.recipient_pubkey = ?))) AND (m.group_id IS NULL OR length(m.group_id) = 0) AND NOT EXISTS (SELECT 1 FROM message_sessions ms WHERE ms.message_id = m.id) ORDER BY m.timestamp DESC LIMIT ?;",
+            &format!("SELECT DISTINCT m.id, m.version, m.timestamp, m.sender_pubkey, m.recipient_pubkey, m.group_id, m.payload_nonce, m.ephemeral_pubkey, m.encrypted_payload, m.signature FROM user_messages m LEFT JOIN message_recipients mr ON m.id = mr.message_id WHERE (((m.sender_pubkey = ? AND m.recipient_pubkey = ?) OR (m.sender_pubkey = ? AND m.recipient_pubkey = ?)) OR ((m.sender_pubkey = ? AND mr.recipient_pubkey = ?) OR (m.sender_pubkey = ? AND mr.recipient_pubkey = ?))) AND {IS_DIRECT} ORDER BY m.timestamp DESC LIMIT ?;"),
             &[
                 &user1_pubkey[..],
                 &user2_pubkey[..],
@@ -387,14 +425,26 @@ impl Store {
         })
     }
 
-    /// Every stored message, oldest first (message sync).
+    /// Every stored message, oldest first, whole: with its oversight
+    /// copies, so another of the family's boxes keeps them too
+    /// (message sync).
     pub(crate) fn message_store_all_messages(&self) -> Result<Vec<Message>> {
         let raw = self.query_message_rows(
             "SELECT id, version, timestamp, sender_pubkey, recipient_pubkey, group_id, payload_nonce, ephemeral_pubkey, encrypted_payload, signature FROM user_messages ORDER BY id ASC LIMIT ?;",
             &[],
             u32::MAX,
         )?;
-        self.messages_from_rows(&raw)
+        let mut out = Vec::new();
+        for r in &raw {
+            if let Some(mut message) = self.reconstruct_message(r)? {
+                let keywraps = self.message_oversight(r.id)?;
+                if !keywraps.is_empty() {
+                    message.oversight = Some(OversightCopies { keywraps });
+                }
+                out.push(message);
+            }
+        }
+        Ok(out)
     }
 
     /// Every stored message's digest (`message_store_compute_digest`

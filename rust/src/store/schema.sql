@@ -58,6 +58,7 @@ CREATE INDEX idx_lobby_signals_to ON lobby_signals(to_member_pubkey, to_device_p
 CREATE TABLE lobby_signals_meta ( key TEXT PRIMARY KEY, value INTEGER NOT NULL);
 CREATE TABLE member_locations ( actor_member_pubkey BLOB PRIMARY KEY, latitude REAL NOT NULL DEFAULT 0, longitude REAL NOT NULL DEFAULT 0, accuracy REAL NOT NULL DEFAULT 0, sharing_off INTEGER NOT NULL DEFAULT 0, updated_at INTEGER NOT NULL DEFAULT 0, envelope_digest BLOB NOT NULL, payload BLOB NOT NULL);
 CREATE TABLE member_locations_meta ( key TEXT PRIMARY KEY, value INTEGER NOT NULL);
+CREATE TABLE message_oversight ( message_id INTEGER NOT NULL, reader_pubkey BLOB NOT NULL, key_nonce BLOB NOT NULL, wrapped_key BLOB NOT NULL, PRIMARY KEY (message_id, reader_pubkey), FOREIGN KEY (message_id) REFERENCES user_messages(id) ON DELETE CASCADE);
 CREATE TABLE message_recipients (message_id INTEGER NOT NULL,recipient_pubkey BLOB NOT NULL,key_nonce BLOB NOT NULL,wrapped_key BLOB NOT NULL,ord INTEGER,PRIMARY KEY (message_id, recipient_pubkey),FOREIGN KEY (message_id) REFERENCES user_messages(id) ON DELETE CASCADE);
 CREATE INDEX idx_message_recipients_recipient ON message_recipients(recipient_pubkey);
 CREATE TABLE message_session_recipients ( id INTEGER PRIMARY KEY AUTOINCREMENT, message_id INTEGER NOT NULL, recipient_pubkey BLOB NOT NULL, FOREIGN KEY (message_id) REFERENCES user_messages(id) ON DELETE CASCADE);

@@ -73,6 +73,14 @@ fn monitoring_reject(endpoint: &str, reason: &str) {
     eprintln!("api monitoring: rejected {endpoint}: {reason}");
 }
 
+/// What the gate below let through.
+struct Granted {
+    /// The parent asking.
+    reader: [u8; PUBKEY_SIZE],
+    kid: [u8; PUBKEY_SIZE],
+    level: crate::visibility::tables::VisibilityLevel,
+}
+
 /// Shared Brief S4 gate, fails closed: TWREQUEST-enrolled
 /// admin caller (founder or super user), target enrolled with
 /// role `user` (kid), and effective visibility (master ON +
@@ -83,7 +91,7 @@ fn monitoring_authorize(
     request: &Request,
     endpoint: &str,
     need_full: bool,
-) -> Result<([u8; PUBKEY_SIZE], crate::visibility::tables::VisibilityLevel), Response> {
+) -> Result<Granted, Response> {
     use crate::visibility::tables::VisibilityLevel;
     let requester = authenticate_enrolled(state, request, "monitoring")?;
     let store = crate::store::lock_store(&state.store);
@@ -121,15 +129,23 @@ fn monitoring_authorize(
         monitoring_reject(endpoint, "endpoint requires full visibility");
         return Err(Response::json_error(403, "Full visibility is required"));
     }
-    Ok((target, effective))
+    Ok(Granted { reader: requester, kid: target, level: effective })
 }
 
 /// One stored message record as JSON (Brief S4): the envelope
 /// is ciphertext + keywraps exactly as stored — the server
 /// never decrypts it. `sender_device_pubkey` is the session
 /// sender's device (the stored ephemeral field of a session
-/// message); `null` for legacy keywrap messages.
-fn monitoring_message_json(record: &crate::monitoring::tables::MonitoringMessageRecord) -> serde_json::Value {
+/// message); `null` for legacy keywrap messages. `with` is the other
+/// person when the kid's message is one on one, and `reader_copy` the
+/// message key sealed for the parent asking: `null` when there is none
+/// for them (a group message, a message of their own, one from before
+/// monitoring was on, or one from an app too old to seal copies).
+fn monitoring_message_json(
+    record: &crate::monitoring::tables::MonitoringMessageRecord,
+    kid: &[u8; PUBKEY_SIZE],
+    reader: &[u8; PUBKEY_SIZE],
+) -> serde_json::Value {
     let msg = &record.message;
     let header = msg.header.as_ref();
     let sender_member: Vec<u8> = header.map(|h| h.sender_pubkey.clone()).unwrap_or_default();
@@ -140,8 +156,16 @@ fn monitoring_message_json(record: &crate::monitoring::tables::MonitoringMessage
     let timestamp = header.map(|h| h.timestamp).unwrap_or(0);
     let version = header.map(|h| h.version).unwrap_or(0);
     let message_id = crate::messages::tables::message_store_compute_digest(msg);
+    let with = (group_id.is_empty() && msg.session_id.is_empty())
+        .then(|| crate::visibility::oversight::people_in(msg).into_iter().find(|key| key != kid))
+        .flatten();
+    let reader_copy = record.copies.iter().find(|copy| copy.recipient_pubkey == reader).map(|copy| {
+        json!({ "key_nonce": hex_encode(&copy.key_nonce), "wrapped_key": hex_encode(&copy.wrapped_key) })
+    });
     json!({
         "id": record.id,
+        "with": with.map(|key| hex_encode(&key)),
+        "reader_copy": reader_copy,
         "message_id": hex_encode(&message_id),
         "group_id": if group_id.is_empty() { serde_json::Value::Null } else { json!(hex_encode(&group_id)) },
         "sender_member_pubkey": hex_encode(&sender_member),
@@ -180,12 +204,16 @@ fn monitoring_flag_ref_json(value: &Option<crate::monitoring::tables::Monitoring
 
 /// `GET /monitoring/conversations?member=<kid hex>` — metadata level and up.
 pub(crate) fn handle_monitoring_conversations(state: &ApiState, request: &Request) -> Response {
-    let (target, level) = match monitoring_authorize(state, request, "conversations", false) {
+    let Granted { kid: target, level, .. } = match monitoring_authorize(state, request, "conversations", false) {
         Ok(v) => v,
         Err(r) => return r,
     };
     let store = crate::store::lock_store(&state.store);
     let conversations = match store.monitoring_conversations(&target) {
+        Ok(v) => v,
+        Err(_) => return Response::json_error(500, "Store error"),
+    };
+    let direct = match store.monitoring_direct_chats(&target) {
         Ok(v) => v,
         Err(_) => return Response::json_error(500, "Store error"),
     };
@@ -207,25 +235,40 @@ pub(crate) fn handle_monitoring_conversations(state: &ApiState, request: &Reques
             "member_pubkey": hex_encode(&target),
             "level": level.as_str(),
             "conversations": list,
+            // Apart from the list above: a one-on-one chat has no group
+            // id, and apps from before it was shown expect one.
+            "direct": direct.iter().map(|c| json!({
+                "with": hex_encode(&c.with),
+                "last_activity": c.last_activity,
+                "message_count": c.message_count,
+            })).collect::<Vec<_>>(),
         })
         .to_string(),
     )
 }
 
 /// `GET /monitoring/thread?member=<kid hex>&group=<hex>&limit=<n>&before=<id>` — Full only.
+/// `with=<member hex>` in place of `group` is the kid's one-on-one chat with them.
 pub(crate) fn handle_monitoring_thread(state: &ApiState, request: &Request) -> Response {
-    let (target, level) = match monitoring_authorize(state, request, "thread", true) {
+    let Granted { reader, kid: target, level } = match monitoring_authorize(state, request, "thread", true) {
         Ok(v) => v,
         Err(r) => return r,
     };
-    let Some(group_id) = request
-        .query_var("group")
-        .and_then(|v| hex_decode(&v))
-        .filter(|b| !b.is_empty())
-    else {
-        monitoring_reject("thread", "missing or invalid group query");
-        return Response::json_error(400, "Missing or invalid group");
+    let with = match request.query_var("with") {
+        None => None,
+        Some(_) => match query_pubkey(request, "with") {
+            Some(key) => Some(key),
+            None => {
+                monitoring_reject("thread", "invalid with query");
+                return Response::json_error(400, "Invalid with");
+            }
+        },
     };
+    let group_id = request.query_var("group").and_then(|v| hex_decode(&v)).unwrap_or_default();
+    if with.is_some() != group_id.is_empty() {
+        monitoring_reject("thread", "needs either a group or a person");
+        return Response::json_error(400, "Missing or invalid group");
+    }
     let before: Option<i64> = match request.query_var("before") {
         None => None,
         Some(v) => match v.parse::<i64>() {
@@ -238,15 +281,20 @@ pub(crate) fn handle_monitoring_thread(state: &ApiState, request: &Request) -> R
     };
     let limit = query_limit(request, 100);
     let store = crate::store::lock_store(&state.store);
-    match store.monitoring_child_in_conversation(&target, &group_id) {
-        Ok(true) => {}
-        Ok(false) => {
-            monitoring_reject("thread", "member is not in that conversation");
-            return Response::json_error(403, "Member is not in that conversation");
+    let records = if let Some(with) = &with {
+        store.monitoring_direct_thread(&target, with, limit, before)
+    } else {
+        match store.monitoring_child_in_conversation(&target, &group_id) {
+            Ok(true) => {}
+            Ok(false) => {
+                monitoring_reject("thread", "member is not in that conversation");
+                return Response::json_error(403, "Member is not in that conversation");
+            }
+            Err(_) => return Response::json_error(500, "Store error"),
         }
-        Err(_) => return Response::json_error(500, "Store error"),
-    }
-    let records = match store.monitoring_thread(&group_id, limit, before) {
+        store.monitoring_thread(&group_id, limit, before)
+    };
+    let records = match records {
         Ok(v) => v,
         Err(_) => return Response::json_error(500, "Store error"),
     };
@@ -254,9 +302,10 @@ pub(crate) fn handle_monitoring_thread(state: &ApiState, request: &Request) -> R
         200,
         json!({
             "member_pubkey": hex_encode(&target),
-            "group_id": hex_encode(&group_id),
+            "group_id": with.is_none().then(|| hex_encode(&group_id)),
+            "with": with.map(|key| hex_encode(&key)),
             "level": level.as_str(),
-            "messages": records.iter().map(monitoring_message_json).collect::<Vec<_>>(),
+            "messages": records.iter().map(|r| monitoring_message_json(r, &target, &reader)).collect::<Vec<_>>(),
         })
         .to_string(),
     )
@@ -266,7 +315,7 @@ pub(crate) fn handle_monitoring_thread(state: &ApiState, request: &Request) -> R
 /// Recent records across all the kid's conversations; the app
 /// builds its search index client-side (the box holds no plaintext).
 pub(crate) fn handle_monitoring_messages(state: &ApiState, request: &Request) -> Response {
-    let (target, level) = match monitoring_authorize(state, request, "messages", true) {
+    let Granted { reader, kid: target, level } = match monitoring_authorize(state, request, "messages", true) {
         Ok(v) => v,
         Err(r) => return r,
     };
@@ -281,7 +330,7 @@ pub(crate) fn handle_monitoring_messages(state: &ApiState, request: &Request) ->
         json!({
             "member_pubkey": hex_encode(&target),
             "level": level.as_str(),
-            "messages": records.iter().map(monitoring_message_json).collect::<Vec<_>>(),
+            "messages": records.iter().map(|r| monitoring_message_json(r, &target, &reader)).collect::<Vec<_>>(),
         })
         .to_string(),
     )
@@ -289,7 +338,7 @@ pub(crate) fn handle_monitoring_messages(state: &ApiState, request: &Request) ->
 
 /// `GET /monitoring/flags?member=<kid hex>` — metadata level and up.
 pub(crate) fn handle_monitoring_flags(state: &ApiState, request: &Request) -> Response {
-    let (target, level) = match monitoring_authorize(state, request, "flags", false) {
+    let Granted { kid: target, level, .. } = match monitoring_authorize(state, request, "flags", false) {
         Ok(v) => v,
         Err(r) => return r,
     };
@@ -304,7 +353,8 @@ pub(crate) fn handle_monitoring_flags(state: &ApiState, request: &Request) -> Re
             json!({
                 "flag_id": monitoring_flag_ref_json(&f.flag_id),
                 "child_member": hex_encode(&f.child_member),
-                "group_id": f.group_id.as_ref().map(|g| hex_encode(g)),
+                // A flag on a one-on-one message has no group.
+                "group_id": f.group_id.as_ref().filter(|g| !g.is_empty()).map(|g| hex_encode(g)),
                 "message_id": monitoring_flag_ref_json(&f.message_id),
                 "sender_member": f.sender_member.as_ref().map(|s| hex_encode(s)),
                 "category": f.category,

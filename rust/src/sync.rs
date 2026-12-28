@@ -3033,6 +3033,7 @@ mod tests {
             signature: Vec::new(),
             session_id: Vec::new(),
             message_index: 0,
+            oversight: None,
         };
         let digest = crate::validation::compute_message_signing_digest(&msg).unwrap();
         msg.signature = signing.sign(&digest).to_bytes().to_vec();

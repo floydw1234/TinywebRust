@@ -1,6 +1,7 @@
 mod content_kinds;
 mod event_routes;
 mod game_routes;
+mod parent_chats;
 mod watch_routes;
 
 use super::*;
@@ -7926,6 +7927,7 @@ fn enroll_happy_path_new_member_can_immediately_use_the_api() {
         signature: Vec::new(),
         session_id: Vec::new(),
         message_index: 0,
+        oversight: None,
     };
     let digest = validation::compute_message_signing_digest(&msg).unwrap();
     msg.signature = newcomer.member.sign(&digest).to_bytes().to_vec();
@@ -12283,17 +12285,16 @@ fn light_refuses_box_share_with_and_without_scanner() {
 #[test]
 fn light_never_scans_but_stores_message() {
     // Armed monitored kid at Full (box_share_state arms
-    // monitoring + Full and seeds the kid's own session via
-    // box_share_for); the submitted text flags on a full box.
-    let (state, _founder, kid, reader_pk, _node_pk) = box_share_state(Some(true));
+    // monitoring + Full), whose session reaches the parent; the
+    // submitted text flags on a full box.
+    let (state, _founder, kid, _reader_pk, _node_pk) = box_share_state(Some(true));
     let group_id = [0x6Au8; 16];
-    let session_id = [0x5Du8; 16];
-    let _share = box_share_for(&state, &kid, &reader_pk, &group_id, &session_id, &[0x42u8; 32]);
-    {
+    let session_id = {
         let store = state.store.lock().unwrap();
         store.group_create(&group_id, "friends", &kid.member_pk, now_epoch()).unwrap();
         store.conversation_member_add(&group_id, &kid.member_pk, now_epoch()).unwrap();
-    }
+        crate::sessions::start_session(&store, &kid.ks, "phone", &group_id, now_epoch()).unwrap().session_id
+    };
     let mut state = state;
     state.scanner = None;
     let state = state.with_dataset_light(true);
@@ -15163,6 +15164,7 @@ fn push_dm_end_to_end_wakes_recipient_only() {
         signature: Vec::new(),
         session_id: Vec::new(),
         message_index: 0,
+        oversight: None,
     };
     let digest = validation::compute_message_signing_digest(&msg).unwrap();
     msg.signature = a.signing.sign(&digest).to_bytes().to_vec();
@@ -16402,6 +16404,7 @@ fn monitoring_full_thread_decrypts_for_parent_and_flags_jump() {
     let env = &rec["envelope"];
     let hexf = |val: &serde_json::Value| -> Vec<u8> { val.as_str().and_then(hex_decode).unwrap_or_default() };
     let rebuilt = Message {
+        oversight: None,
         header: Some(MessageHeader {
             version: env["version"].as_u64().unwrap() as u32,
             timestamp: rec["timestamp"].as_u64().unwrap(),
@@ -16665,6 +16668,7 @@ fn family_remove_founder_removes_user_full_effect() {
         signature: Vec::new(),
         session_id: Vec::new(),
         message_index: 0,
+        oversight: None,
     };
     let digest = validation::compute_message_signing_digest(&msg).unwrap();
     msg.signature = victim.signing.sign(&digest).to_bytes().to_vec();
@@ -18831,6 +18835,7 @@ fn b1_carry_home_read_failures_skip_copy_and_genuine_copy_lands() {
         signature: vec![6u8; 64],
         session_id: Vec::new(),
         message_index: 0,
+        oversight: None,
     };
     let home_count = |home: &ApiState| -> i64 {
         let store = home.store.lock().unwrap();
@@ -19044,6 +19049,7 @@ fn relay_plain_message(
         signature: Vec::new(),
         session_id: session_id.to_vec(),
         message_index: 0,
+        oversight: None,
     };
     let digest = validation::compute_message_signing_digest(&msg).unwrap();
     msg.signature = sender.signing.sign(&digest).to_bytes().to_vec();

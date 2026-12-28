@@ -398,6 +398,7 @@ pub fn decrypt_message_payload(message: &Message, keystore: &Keystore) -> Result
         message
             .keywraps
             .iter()
+            .chain(message.oversight.iter().flat_map(|copies| &copies.keywraps))
             .map(|w| (w.recipient_pubkey.as_slice(), w.key_nonce.as_slice(), w.wrapped_key.as_slice())),
         keystore,
     )

@@ -87,6 +87,7 @@ use crate::proto::{Envelope, GroupKeyShare, Message};
 #[cfg(test)]
 use crate::proto::{ConversationMetadata, EnvelopeHeader, MessageHeader};
 use crate::store::{Store, PUBKEY_SIZE};
+use crate::visibility::oversight::Oversight;
 use crate::visibility::tables::VisibilityLevel;
 use crate::family::tables::HouseholdMemberRole;
 use crate::validation;
@@ -750,22 +751,15 @@ fn push_device(
     }
 }
 
-/// Compute the share distribution for a session sent by
-/// (`sender_member`, `sender_device`) in `group_id`, at
-/// `now`: conversation membership from the store, only
-/// enrolled + currently trusted devices, and the parental
-/// visibility rule for children in the conversation whose
-/// parents are not themselves members.
-/// The trusted devices of the group's other members that a sender
-/// session cannot reach: none of its shares came through this box to
-/// them. A message under such a session is one they could never read
-/// (Dec 25: an iPhone kept sending under a session the Android in the
-/// same neighborhood never held, so its posts showed "[could not
-/// decrypt]"), so the submit path refuses it as retired and the sender
-/// rotates to a session shared with every device. Only the group's
-/// members count, the people the message is addressed to: the sender's
-/// own other devices and the parents a kid's visibility adds are not
-/// what this guards, and their shares are left as they were.
+/// The trusted devices a sender session has to reach and does not: none
+/// of its shares came through this box to them. A message under such a
+/// session is one they could never read (Dec 25: an iPhone kept sending
+/// under a session the Android in the same neighborhood never held, so
+/// its posts showed "[could not decrypt]"), so the submit path refuses it
+/// as retired and the sender rotates to a session shared with every
+/// device. Counted are the group's members, the people the message is
+/// addressed to, and the parents who read it because a kid in the group
+/// is monitored at full access; the sender's own other devices are not.
 pub fn session_misses_devices(
     store: &Store,
     group_id: &[u8],
@@ -774,16 +768,55 @@ pub fn session_misses_devices(
     now: u64,
 ) -> Result<Vec<([u8; PUBKEY_SIZE], [u8; PUBKEY_SIZE])>> {
     let reach = store.session_share_reach(session_id)?;
-    let sender_device = reach.first().map(|(device, _)| *device).unwrap_or([0u8; PUBKEY_SIZE]);
-    let reached: std::collections::BTreeSet<[u8; PUBKEY_SIZE]> = reach.iter().map(|(_, device)| *device).collect();
+    let sender_device = reach.first().map(|share| share.sender_device).unwrap_or([0u8; PUBKEY_SIZE]);
+    let reached: std::collections::BTreeSet<[u8; PUBKEY_SIZE]> =
+        reach.iter().map(|share| share.recipient_device).collect();
     let members = store.conversation_members(group_id)?;
-    Ok(compute_distribution(store, group_id, sender_member, &sender_device, now)?
+    let distribution = compute_distribution(store, group_id, sender_member, &sender_device, now)?;
+    Ok(distribution
         .devices
-        .into_iter()
-        .filter(|(member, device)| member != sender_member && members.contains(member) && !reached.contains(device))
+        .iter()
+        .filter(|(member, device)| {
+            member != sender_member
+                && (members.contains(member) || distribution.full_parents.contains(member))
+                && !reached.contains(device)
+        })
+        .copied()
         .collect())
 }
 
+/// The devices and boxes that hold a sender session and may no longer
+/// read the group: they are not in it, and no monitored kid's setting
+/// lets them read it now. Monitoring was switched off or down, or a
+/// parent is a parent no more. The submit path refuses the session as
+/// retired, so the next message is out of their reach.
+pub fn session_reaches_outsiders(
+    store: &Store,
+    group_id: &[u8],
+    sender_member: &[u8; PUBKEY_SIZE],
+    session_id: &[u8],
+    now: u64,
+) -> Result<Vec<([u8; PUBKEY_SIZE], [u8; PUBKEY_SIZE])>> {
+    let reach = store.session_share_reach(session_id)?;
+    let sender_device = reach.first().map(|share| share.sender_device).unwrap_or([0u8; PUBKEY_SIZE]);
+    let members = store.conversation_members(group_id)?;
+    let distribution = compute_distribution(store, group_id, sender_member, &sender_device, now)?;
+    Ok(reach
+        .into_iter()
+        .map(|share| (share.recipient_member, share.recipient_device))
+        .filter(|(member, device)| {
+            !members.contains(member)
+                && !distribution.devices.contains(&(*member, *device))
+                && !distribution.box_reader_pubkeys.contains(device)
+        })
+        .collect())
+}
+
+/// Compute the share distribution for a session sent by
+/// (`sender_member`, `sender_device`) in `group_id`, at
+/// `now`: conversation membership from the store, only
+/// enrolled + currently trusted devices, and whoever else
+/// reads the conversation ([`Oversight`]).
 pub fn compute_distribution(
     store: &Store,
     group_id: &[u8],
@@ -795,9 +828,6 @@ pub fn compute_distribution(
     if !members.contains(sender_member) {
         members.push(*sender_member);
     }
-    let member_set: std::collections::BTreeSet<[u8; PUBKEY_SIZE]> =
-        members.iter().copied().collect();
-
     let mut distribution = ShareDistribution::default();
 
     // Members' trusted devices (the sending device already
@@ -812,53 +842,18 @@ pub fn compute_distribution(
         }
     }
 
-    // Admin visibility for kids (role `user`) in the
-    // conversation: admins as a class, never `parents_of` links.
-    let admins = store.admin_member_pubkeys()?;
-    let mut any_full = false;
-    for child in &members {
-        if store.member_role_get(child)? != crate::family::tables::HouseholdMemberRole::User {
-            continue;
-        }
-        match store.visibility_effective_get(child)? {
-            VisibilityLevel::Full => {
-                any_full = true;
-                for admin in &admins {
-                    if member_set.contains(admin) {
-                        continue; // a member admin is an ordinary member
-                    }
-                    if !distribution.full_parents.contains(admin) {
-                        distribution.full_parents.push(*admin);
-                    }
-                    for entry in store.device_list(admin)? {
-                        if store.device_is_trusted(admin, &entry.device_pubkey, now)? {
-                            push_device(&mut distribution, *admin, entry.device_pubkey);
-                        }
-                    }
-                }
+    // Parents and boxes that read the conversation without being in it.
+    let oversight = Oversight::of(store, &members)?;
+    for parent in &oversight.full_parents {
+        for entry in store.device_list(parent)? {
+            if store.device_is_trusted(parent, &entry.device_pubkey, now)? {
+                push_device(&mut distribution, *parent, entry.device_pubkey);
             }
-            VisibilityLevel::RecipientsAndTimes => {
-                for admin in &admins {
-                    if member_set.contains(admin) {
-                        continue;
-                    }
-                    if !distribution.metadata_parents.contains(admin) {
-                        distribution.metadata_parents.push(*admin);
-                    }
-                }
-            }
-            VisibilityLevel::None => {}
         }
     }
-    if any_full {
-        distribution.box_reader_pubkeys = store.household_box_reader_pubkeys()?;
-    }
-
-    // An admin who receives the key at `full` for any kid
-    // needs no metadata records.
-    distribution
-        .metadata_parents
-        .retain(|p| !distribution.full_parents.contains(p));
+    distribution.full_parents = oversight.full_parents;
+    distribution.metadata_parents = oversight.metadata_parents;
+    distribution.box_reader_pubkeys = oversight.box_readers;
     Ok(distribution)
 }
 
@@ -1056,6 +1051,7 @@ pub fn encrypt_session_message(
         signature: Vec::new(),
         session_id: session_id.to_vec(),
         message_index: index,
+        oversight: None,
     };
     let digest = validation::compute_message_signing_digest(&message)
         .ok_or_else(|| malformed("session message signing digest cannot be computed"))?;

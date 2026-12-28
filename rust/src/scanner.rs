@@ -1636,6 +1636,7 @@ mod tests {
             signature: vec![0u8; 64],
             session_id: Vec::new(),
             message_index: 0,
+            oversight: None,
         };
         let direct = DirectMessage {
             text: "this is fucking shit, damn it".to_string(),
@@ -1666,6 +1667,7 @@ mod tests {
             signature: vec![0u8; 64],
             session_id: Vec::new(),
             message_index: 0,
+            oversight: None,
         };
         crate::encryption::encrypt_message_payload(
             &direct.encode_to_vec(),

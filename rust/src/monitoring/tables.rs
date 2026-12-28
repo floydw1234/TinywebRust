@@ -5,8 +5,8 @@ use rusqlite::params;
 use crate::store::{
     GOSSIP_SEEN_DIGEST_SIZE, location_store_compute_digest_envelope, PUBKEY_SIZE, Result, Store,
 };
-use crate::proto::Message;
-use crate::messages::tables::RawMessageRow;
+use crate::proto::{Message, MessageRecipientKeyWrap};
+use crate::messages::tables::{RawMessageRow, IS_DIRECT};
 
 /// One conversation of a monitored kid (Brief S4): metadata
 /// only — membership and message headers, never a body.
@@ -22,6 +22,15 @@ pub struct MonitoringConversation {
     pub message_count: u64,
 }
 
+/// One person a monitored kid writes with one on one: metadata only.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MonitoringDirectChat {
+    pub with: [u8; PUBKEY_SIZE],
+    /// Newest message timestamp (unix secs).
+    pub last_activity: u64,
+    pub message_count: u64,
+}
+
 /// One stored message record for the monitoring thread/recent
 /// reads (Brief S4): the `user_messages` row id plus the
 /// message exactly as stored (ciphertext + keywraps).
@@ -29,6 +38,8 @@ pub struct MonitoringConversation {
 pub struct MonitoringMessageRecord {
     pub id: i64,
     pub message: Message,
+    /// The key copies sealed for its readers, if it is one on one.
+    pub copies: Vec<MessageRecipientKeyWrap>,
 }
 
 /// A `flag_id` / `message_id` value from `monitoring_flags`,
@@ -258,7 +269,8 @@ impl Store {
         let mut out = Vec::new();
         for r in raw {
             if let Some(message) = self.reconstruct_message(r)? {
-                out.push(MonitoringMessageRecord { id: r.id, message });
+                let copies = self.message_oversight(r.id)?;
+                out.push(MonitoringMessageRecord { id: r.id, message, copies });
             }
         }
         Ok(out)
@@ -300,6 +312,67 @@ impl Store {
                 v.push(r?);
             }
             v
+        };
+        let mut records = self.monitoring_records(&rows)?;
+        records.reverse();
+        Ok(records)
+    }
+
+    /// Who the kid writes with one on one, newest activity first.
+    pub fn monitoring_direct_chats(
+        &self,
+        child: &[u8; PUBKEY_SIZE],
+    ) -> Result<Vec<MonitoringDirectChat>> {
+        let mut stmt = self.conn.prepare(&format!(
+            "SELECT partner, MAX(timestamp), COUNT(*) FROM (
+                SELECT m.id, m.timestamp, m.recipient_pubkey AS partner FROM user_messages m WHERE m.sender_pubkey = ?1 AND {IS_DIRECT}
+                UNION SELECT m.id, m.timestamp, mr.recipient_pubkey FROM user_messages m JOIN message_recipients mr ON mr.message_id = m.id WHERE m.sender_pubkey = ?1 AND {IS_DIRECT}
+                UNION SELECT m.id, m.timestamp, m.sender_pubkey FROM user_messages m WHERE (m.recipient_pubkey = ?1 OR m.id IN (SELECT message_id FROM message_recipients WHERE recipient_pubkey = ?1)) AND {IS_DIRECT}
+             ) WHERE partner != ?1 GROUP BY partner ORDER BY MAX(timestamp) DESC, partner",
+        ))?;
+        let rows = stmt.query_map(params![&child[..]], |row| {
+            Ok(MonitoringDirectChat {
+                with: row.get(0)?,
+                last_activity: row.get::<_, i64>(1)? as u64,
+                message_count: row.get::<_, i64>(2)? as u64,
+            })
+        })?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// The one-on-one messages between the kid and one person, in
+    /// chronological order, paged like [`Store::monitoring_thread`].
+    pub fn monitoring_direct_thread(
+        &self,
+        child: &[u8; PUBKEY_SIZE],
+        with: &[u8; PUBKEY_SIZE],
+        limit: u32,
+        before: Option<i64>,
+    ) -> Result<Vec<MonitoringMessageRecord>> {
+        let rows: Vec<RawMessageRow> = {
+            let to = |key: &str| {
+                format!("(m.recipient_pubkey = {key} OR m.id IN (SELECT message_id FROM message_recipients WHERE recipient_pubkey = {key}))")
+            };
+            let mut stmt = self.conn.prepare(&format!(
+                "SELECT m.id, m.version, m.timestamp, m.sender_pubkey, m.recipient_pubkey, m.group_id, m.payload_nonce, m.ephemeral_pubkey, m.encrypted_payload, m.signature FROM user_messages m WHERE ((m.sender_pubkey = ?1 AND {}) OR (m.sender_pubkey = ?2 AND {})) AND {IS_DIRECT} AND (?3 IS NULL OR m.id < ?3) ORDER BY m.timestamp DESC, m.id DESC LIMIT ?4",
+                to("?2"),
+                to("?1"),
+            ))?;
+            let mapped = stmt.query_map(params![&child[..], &with[..], before, limit as i64], |row| {
+                Ok(RawMessageRow {
+                    id: row.get(0)?,
+                    version: row.get::<_, i64>(1)? as u32,
+                    timestamp: row.get::<_, i64>(2)? as u64,
+                    sender: row.get(3)?,
+                    recipient: row.get(4)?,
+                    group_id: row.get(5)?,
+                    payload_nonce: row.get(6)?,
+                    ephemeral_pubkey: row.get(7)?,
+                    encrypted_payload: row.get(8)?,
+                    signature: row.get(9)?,
+                })
+            })?;
+            mapped.collect::<rusqlite::Result<_>>()?
         };
         let mut records = self.monitoring_records(&rows)?;
         records.reverse();

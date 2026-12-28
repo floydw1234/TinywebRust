@@ -19,6 +19,14 @@ message MessageRecipientKeyWrap {
   bytes wrapped_key = 3;           // Encrypted symmetric key + MAC
 }
 
+// OversightCopies carries the message key for the people the family's
+// monitoring setting lets read a one-on-one message without being part
+// of it. They are not recipients: the header names only the two people
+// talking, and only the /monitoring/* routes hand a copy to its reader.
+message OversightCopies {
+  repeated MessageRecipientKeyWrap keywraps = 1; // Sealed under the message's own ephemeral key
+}
+
 // Message is the complete user-to-user message structure
 // Supports multi-recipient encryption via keywraps array
 // Structure is compatible with encryption functions (same field layout as Envelope)
@@ -36,12 +44,30 @@ message Message {
                                                // messages keywraps is empty and ephemeral_pubkey
                                                // carries the sender's device pubkey.
   uint64 message_index = 8;                    // Sender-session ratchet index (session messages only)
+  OversightCopies oversight = 9;               // One-on-one messages only. Set, even when empty, by
+                                               // an app that asked who may read the chat; absent
+                                               // from an app that does not know to ask. No part of
+                                               // the message's digest or signature.
+}
+
+// ChatReader is one key that reads a one-on-one chat without being in it
+message ChatReader {
+  bytes pubkey = 1;                            // 32 bytes Ed25519 public key
+  bool is_box = 2;                             // A family box's safety scanner, not a person
+}
+
+// ChatReaders says who reads a one-on-one chat besides the two in it,
+// and because of whom
+message ChatReaders {
+  repeated ChatReader readers = 1;
+  repeated bytes monitored = 2;                // Who of the two is monitored at full access
 }
 
 // MessageList contains a list of messages for API responses
 message MessageList {
   repeated Message messages = 1;
   uint32 total_count = 2;
+  ChatReaders readers = 3;                     // /messages/conversation only
 }
 
 

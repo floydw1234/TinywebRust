@@ -4,6 +4,15 @@ use rusqlite::params;
 
 use crate::store::{PUBKEY_SIZE, Result, Store};
 
+/// One share of a sender session that went through this box.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ShareReach {
+    pub sender_device: [u8; PUBKEY_SIZE],
+    /// A key-holder box's reader is named as both member and device.
+    pub recipient_member: [u8; PUBKEY_SIZE],
+    pub recipient_device: [u8; PUBKEY_SIZE],
+}
+
 /// One row of the `sessions` table (Phase B4, DESIGN.md §9):
 /// one device's ratchet state for one sender session. The row
 /// is keyed by (session, owning device) because every device
@@ -234,24 +243,25 @@ impl Store {
         Ok(())
     }
 
-    /// Where one session's shares went through this box: the
-    /// sending device and each recipient device, from the share
-    /// log. Empty when none of its shares came through here.
+    /// Where one session's shares went through this box, from the
+    /// share log. Empty when none of its shares came through here.
     pub fn session_share_reach(
         &self,
         session_id: &[u8],
-    ) -> Result<Vec<([u8; PUBKEY_SIZE], [u8; PUBKEY_SIZE])>> {
+    ) -> Result<Vec<ShareReach>> {
         let mut stmt = self.conn.prepare(
-            "SELECT sender_device_pubkey, recipient_device_pubkey FROM group_key_shares WHERE session_id = ?",
+            "SELECT sender_device_pubkey, recipient_member_pubkey, recipient_device_pubkey FROM group_key_shares WHERE session_id = ?",
         )?;
         let rows = stmt.query_map(params![session_id], |row| {
-            Ok((row.get::<_, Vec<u8>>(0)?, row.get::<_, Vec<u8>>(1)?))
+            Ok((row.get::<_, Vec<u8>>(0)?, row.get::<_, Vec<u8>>(1)?, row.get::<_, Vec<u8>>(2)?))
         })?;
         let mut out = Vec::new();
         for r in rows {
-            let (sender, recipient) = r?;
-            if let (Ok(s), Ok(d)) = (<[u8; PUBKEY_SIZE]>::try_from(sender.as_slice()), <[u8; PUBKEY_SIZE]>::try_from(recipient.as_slice())) {
-                out.push((s, d));
+            let (sender, member, device) = r?;
+            if let (Ok(sender_device), Ok(recipient_member), Ok(recipient_device)) =
+                (sender.try_into(), member.try_into(), device.try_into())
+            {
+                out.push(ShareReach { sender_device, recipient_member, recipient_device });
             }
         }
         Ok(out)

@@ -10,6 +10,7 @@ use crate::{hex_encode, validation};
 use crate::api::http::{MAX_BODY_BYTES, Request, Response};
 use crate::api::auth::authenticate;
 use crate::groups::routes::reconcile_if_bulletin;
+use crate::visibility::oversight::{people_in, Oversight};
 
 /// P5 carry-over: copy a neighborhood group message into the kid's
 /// HOME store (and scan it there) only when the sender is a kid of
@@ -145,6 +146,37 @@ fn scan_stored_message(state: &ApiState, msg: &Message) {
         Ok(_) => {}
         Err(e) => {
             eprintln!("api: box scan failed for stored message: {e}");
+        }
+    }
+}
+
+/// What an app is told when it sealed a one-on-one message for other
+/// readers than the chat has now. It reads the chat again, tells the
+/// person who reads it, and seals the message for them.
+const CHAT_READERS_CHANGED: &str = "Who can read this chat has changed";
+
+/// Whether a one-on-one message is sealed for exactly the people who may
+/// read it besides the two in it. An app from before chats had other
+/// readers does not say; its message is taken, and the parent sees that
+/// there is a message they can't open.
+fn check_chat_readers(store: &crate::store::Store, msg: &Message) -> Result<(), Response> {
+    let oversight = Oversight::of(store, &people_in(msg))
+        .map_err(|_| Response::json_error(500, "Store error"))?;
+    match &msg.oversight {
+        Some(copies) if !oversight.matches(copies) => {
+            eprintln!(
+                "api messages: refused a one-on-one message: sealed for {} reader(s), the chat has {}",
+                copies.keywraps.len(),
+                oversight.chat_readers().readers.len()
+            );
+            Err(Response::json_error(409, CHAT_READERS_CHANGED))
+        }
+        Some(_) => Ok(()),
+        None => {
+            if !oversight.chat_readers().readers.is_empty() {
+                eprintln!("api messages: a one-on-one message came without copies for the chat's readers: its app is older");
+            }
+            Ok(())
         }
     }
 }
@@ -318,6 +350,27 @@ pub(crate) fn handle_submit_message(state: &ApiState, request: &Request) -> Resp
                 }
                 Err(_) => return Response::json_error(500, "Store error"),
             }
+            // Someone who may no longer read the group still holds this
+            // key: monitoring was switched off or down.
+            match crate::sessions::session_reaches_outsiders(&store, &header.group_id, &sender, &msg.session_id, now_epoch()) {
+                Ok(outside) if outside.is_empty() => {}
+                Ok(outside) => {
+                    eprintln!(
+                        "api groups: rejected group message from {}: session {} is held by {} device(s) that may not read group {} (first {} of member {}); the sender must rotate",
+                        hex_encode(&sender),
+                        hex_encode(&msg.session_id),
+                        outside.len(),
+                        hex_encode(&header.group_id),
+                        hex_encode(&outside[0].1[..4]),
+                        hex_encode(&outside[0].0[..4]),
+                    );
+                    return Response::json_error(
+                        403,
+                        "Session retired: who may read the group has changed; rotate the session",
+                    );
+                }
+                Err(_) => return Response::json_error(500, "Store error"),
+            }
         }
         }
     } else if !msg.session_id.is_empty() {
@@ -326,6 +379,13 @@ pub(crate) fn handle_submit_message(state: &ApiState, request: &Request) -> Resp
             hex_encode(&sender)
         );
         return Response::json_error(400, "Session message without a group id");
+    }
+    if msg.oversight.is_some() && !header.group_id.is_empty() {
+        eprintln!(
+            "api messages: rejected message from {}: oversight copies on a group message",
+            hex_encode(&sender)
+        );
+        return Response::json_error(400, "Only a one-on-one message carries copies");
     }
     // C `message_permissions_check` currently allows all messaging
     // between registered users (checked above), so no further gate.
@@ -337,6 +397,13 @@ pub(crate) fn handle_submit_message(state: &ApiState, request: &Request) -> Resp
             Ok(true) => return Response::json(202, "{\"status\":\"duplicate\"}"),
             Ok(false) => {}
             Err(_) => return Response::json_error(500, "Internal error"),
+        }
+        // After the duplicate check: a message this box already took
+        // stays taken, whatever the settings say by now.
+        if header.group_id.is_empty() {
+            if let Err(refusal) = check_chat_readers(&store, &msg) {
+                return refusal;
+            }
         }
         if store.message_store_save(&msg, expires_at).is_err() {
             return Response::json_error(500, "Storage failed");
@@ -376,10 +443,13 @@ pub(crate) fn handle_get_recent(state: &ApiState, request: &Request) -> Response
     let list = MessageList {
         messages,
         total_count,
+        readers: None,
     };
     Response::protobuf(200, list.encode_to_vec())
 }
 
+/// `GET /messages/conversation`: the messages between two people, and who
+/// reads them besides those two, for the app to show and to seal for.
 pub(crate) fn handle_get_conversation(state: &ApiState, request: &Request) -> Response {
     let requester = match authenticate(state, request) {
         Ok(k) => k,
@@ -416,18 +486,21 @@ pub(crate) fn handle_get_conversation(state: &ApiState, request: &Request) -> Re
             Err(_) => return Response::json_error(500, "Store error"),
         }
     }
-    let messages = {
+    let (messages, oversight) = {
         let store = crate::store::lock_store(&state.store);
-        store.message_store_fetch_conversation(&user, &with, limit)
+        (
+            store.message_store_fetch_conversation(&user, &with, limit),
+            Oversight::of(&store, &[user, with]),
+        )
     };
-    let messages = match messages {
-        Ok(m) => m,
-        Err(_) => return Response::json_error(500, "Store error"),
+    let (Ok(messages), Ok(oversight)) = (messages, oversight) else {
+        return Response::json_error(500, "Store error");
     };
     let total_count = messages.len() as u32;
     let list = MessageList {
         messages,
         total_count,
+        readers: Some(oversight.chat_readers()),
     };
     Response::protobuf(200, list.encode_to_vec())
 }

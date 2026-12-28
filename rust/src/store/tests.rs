@@ -252,6 +252,7 @@ fn make_message(sender: &[u8; 32], recipient: &[u8; 32], timestamp: u64) -> Mess
         signature: vec![0x06; 64],
         session_id: Vec::new(),
         message_index: 0,
+        oversight: None,
     }
 }
 
@@ -870,6 +871,7 @@ fn signed_multi_recipient_message(recipients: &[[u8; 32]]) -> Message {
         signature: Vec::new(),
         session_id: Vec::new(),
         message_index: 0,
+        oversight: None,
     };
     let digest = crate::validation::compute_message_signing_digest(&msg).unwrap();
     msg.signature = key.sign(&digest).to_bytes().to_vec();
@@ -2952,6 +2954,7 @@ fn group_records_and_session_retirement() {
         signature: vec![3u8; 64],
         session_id: session_id.clone(),
         message_index: 0,
+        oversight: None,
     };
     store.message_store_save(&msg, NOW + 1000).unwrap();
     let recent = store.message_store_fetch_recent(&member, 10).unwrap();

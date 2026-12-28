@@ -24,6 +24,7 @@ static STEPS: &[Step] = &[
     family_ids,
     invites_box_to_box,
     web_passes,
+    message_oversight,
 ];
 
 /// Step 2: the push module's notification tables (Wave 6):
@@ -128,6 +129,15 @@ fn web_passes(conn: &Connection) -> Result<()> {
     conn.execute_batch(
         "CREATE TABLE IF NOT EXISTS web_signin_requests ( request_id BLOB PRIMARY KEY, browser_pubkey BLOB NOT NULL, label TEXT NOT NULL, created_at INTEGER NOT NULL, expires_at INTEGER NOT NULL, approved_at INTEGER);
          CREATE TABLE IF NOT EXISTS web_passes ( browser_pubkey BLOB PRIMARY KEY, member_pubkey BLOB NOT NULL, scope TEXT NOT NULL, label TEXT NOT NULL, issued_at INTEGER NOT NULL, expires_at INTEGER NOT NULL, signature BLOB NOT NULL, revoked_at INTEGER);",
+    )?;
+    Ok(())
+}
+
+/// Step 12: a one-on-one message's key, sealed for the parents (and
+/// key-holder boxes) that a kid's monitoring setting lets read it.
+fn message_oversight(conn: &Connection) -> Result<()> {
+    conn.execute_batch(
+        "CREATE TABLE IF NOT EXISTS message_oversight ( message_id INTEGER NOT NULL, reader_pubkey BLOB NOT NULL, key_nonce BLOB NOT NULL, wrapped_key BLOB NOT NULL, PRIMARY KEY (message_id, reader_pubkey), FOREIGN KEY (message_id) REFERENCES user_messages(id) ON DELETE CASCADE);",
     )?;
     Ok(())
 }
