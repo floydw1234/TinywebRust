@@ -191,3 +191,47 @@ fn strangers_cannot_flood_the_front_door_or_the_queue() {
     big.body = vec![b' '; 70 * 1024];
     assert_eq!(handle_request(&state, &big).status, 413);
 }
+
+/// A box that nobody has founded yet: the first one to reach it needs
+/// the code it shows, and it tells a stranger nothing else.
+#[test]
+fn a_new_box_is_founded_only_with_its_setup_code() {
+    let now = now_epoch();
+    let person = make_identity(51, 52, "phone", now);
+    let founder = json!({
+        "display_name": "Founder",
+        "device_label": "phone",
+        "member_pubkey": hex_encode(&person.member_pk),
+        "device_pubkey": hex_encode(&person.device_pk),
+        "device_cert": hex_encode(&person.cert.encode_to_vec()),
+    });
+    let dir = std::env::temp_dir().join(format!("tinyweb-founding-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let file = dir.join("setup-code");
+    let code = Arc::new(crate::enroll::setup_code::SetupCode::at(&file).unwrap());
+    let state = empty_state().with_setup_code(Some(Arc::clone(&code)));
+    let status = |state: &ApiState| -> serde_json::Value {
+        serde_json::from_slice(&handle_request(state, &bare_request("GET", "/setup/status")).body).unwrap()
+    };
+    assert_eq!(status(&state)["needs_setup_code"], json!(true));
+    let found = |state: &ApiState, code: Option<&str>| {
+        let mut body = founder.clone();
+        if let Some(code) = code {
+            body["setup_code"] = json!(code);
+        }
+        let mut request = bare_request("POST", "/setup/founder");
+        request.body = body.to_string().into_bytes();
+        handle_request(state, &request)
+    };
+    for wrong in [None, Some(""), Some("AAAA-AAAA")] {
+        let answer = found(&state, wrong);
+        assert_eq!(answer.status, 403);
+        assert!(String::from_utf8_lossy(&answer.body).contains("setup_code_needed"));
+    }
+    assert_eq!(found(&state, Some(&code.shown().to_lowercase())).status, 200);
+    assert!(!file.exists());
+    assert_eq!(found(&state, None).status, 409, "founded once");
+    let after = status(&state);
+    assert_eq!((&after["fresh"], &after["needs_setup_code"], &after["member_count"]), (&json!(false), &json!(false), &json!(1)));
+    let _ = std::fs::remove_dir_all(&dir);
+}

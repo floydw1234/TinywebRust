@@ -201,6 +201,39 @@ pub(crate) fn cookie_value(request: &Request, name: &str) -> Option<String> {
     None
 }
 
+/// What a web page of the box may run and who may show it: its own
+/// scripts only (protobufjs makes some of its code as it runs), and no
+/// other site around it to steal a tap.
+const PAGE_POLICY: &str = "script-src 'self' 'unsafe-eval'; object-src 'none'; base-uri 'none'; \
+     form-action 'self'; frame-ancestors 'none'";
+
+/// Asks for the developer key: typed, so it is never part of an address
+/// that a browser or a server on the way writes down.
+const DEV_KEY_PAGE: &str = "<!doctype html><html lang=\"en\"><meta charset=\"utf-8\">\
+<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\"><title>Developer page</title>\
+<form method=\"post\" action=\"/dev.html\"><label>Developer key \
+<input type=\"password\" name=\"key\" autofocus></label> <button>Open</button></form></html>";
+
+/// [`dev_gate_unauthorized`] for someone at the developer page itself.
+pub(crate) fn dev_key_page() -> Response {
+    Response {
+        content_type: Some("text/html; charset=utf-8".to_string()),
+        body: DEV_KEY_PAGE.as_bytes().to_vec(),
+        extra_headers: vec![
+            ("Cache-Control".to_string(), "no-store".to_string()),
+            ("Content-Security-Policy".to_string(), PAGE_POLICY.to_string()),
+        ],
+        ..dev_gate_unauthorized()
+    }
+}
+
+/// The key typed into [`dev_key_page`].
+pub(crate) fn typed_dev_key(request: &Request) -> Option<String> {
+    let body = std::str::from_utf8(&request.body).ok()?;
+    let value = body.split('&').find_map(|field| field.strip_prefix("key="))?;
+    Some(url_decode(&value.replace('+', " ")))
+}
+
 pub(crate) fn dev_gate_unauthorized() -> Response {
     Response {
         status: 401,
@@ -367,15 +400,21 @@ pub(crate) fn bench_serve_file(
             file_body: None,
         });
     }
+    let content_type = bench_content_type(file_path);
+    let mut extra_headers = vec![
+        ("Cache-Control".to_string(), cache.to_string()),
+        ("ETag".to_string(), etag),
+        ("Last-Modified".to_string(), format_http_date(mtime)),
+    ];
+    if content_type.starts_with("text/html") {
+        extra_headers.push(("Content-Security-Policy".to_string(), PAGE_POLICY.to_string()));
+        extra_headers.push(("Referrer-Policy".to_string(), "same-origin".to_string()));
+    }
     BenchServe::Served(Response {
         status: 200,
-        content_type: Some(bench_content_type(file_path).to_string()),
+        content_type: Some(content_type.to_string()),
         body,
-        extra_headers: vec![
-            ("Cache-Control".to_string(), cache.to_string()),
-            ("ETag".to_string(), etag),
-            ("Last-Modified".to_string(), format_http_date(mtime)),
-        ],
+        extra_headers,
         suppress_body: request.method == "HEAD",
         file_body: None,
     })

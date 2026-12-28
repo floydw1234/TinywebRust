@@ -148,77 +148,6 @@ pub fn ensure_rustls_crypto_provider() {
     });
 }
 
-#[cfg(test)]
-/// Refuse the handshake unless the peer certificate DER matches `expected`.
-#[derive(Debug)]
-pub struct PinnedServerCertVerifier {
-    pub expected: String,
-}
-
-#[cfg(test)]
-impl rustls::client::danger::ServerCertVerifier for PinnedServerCertVerifier {
-    fn verify_server_cert(
-        &self,
-        end_entity: &CertificateDer<'_>,
-        _intermediates: &[CertificateDer<'_>],
-        _server_name: &rustls::pki_types::ServerName<'_>,
-        _ocsp_response: &[u8],
-        _now: rustls::pki_types::UnixTime,
-    ) -> Result<rustls::client::danger::ServerCertVerified, rustls::Error> {
-        let hash = hex_lower(&Sha256::digest(end_entity.as_ref()));
-        if hash == self.expected {
-            Ok(rustls::client::danger::ServerCertVerified::assertion())
-        } else {
-            Err(rustls::Error::General("certificate pin mismatch".into()))
-        }
-    }
-
-    fn verify_tls12_signature(
-        &self,
-        _message: &[u8],
-        _cert: &CertificateDer<'_>,
-        _dss: &rustls::DigitallySignedStruct,
-    ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
-        Ok(rustls::client::danger::HandshakeSignatureValid::assertion())
-    }
-
-    fn verify_tls13_signature(
-        &self,
-        _message: &[u8],
-        _cert: &CertificateDer<'_>,
-        _dss: &rustls::DigitallySignedStruct,
-    ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
-        Ok(rustls::client::danger::HandshakeSignatureValid::assertion())
-    }
-
-    fn supported_verify_schemes(&self) -> Vec<rustls::SignatureScheme> {
-        rustls::crypto::ring::default_provider()
-            .signature_verification_algorithms
-            .supported_schemes()
-    }
-}
-
-#[cfg(test)]
-fn client_config_with_verifier(
-    verifier: Arc<dyn rustls::client::danger::ServerCertVerifier>,
-) -> Arc<rustls::ClientConfig> {
-    ensure_rustls_crypto_provider();
-    Arc::new(
-        rustls::ClientConfig::builder()
-            .dangerous()
-            .with_custom_certificate_verifier(verifier)
-            .with_no_client_auth(),
-    )
-}
-
-#[cfg(test)]
-/// TLS client config that pins a single peer box certificate.
-pub fn pinned_client_config(expected_sha256: &str) -> Arc<rustls::ClientConfig> {
-    client_config_with_verifier(Arc::new(PinnedServerCertVerifier {
-        expected: expected_sha256.to_string(),
-    }))
-}
-
 fn build_server_config(cert_pem: &[u8], key_pem: &[u8]) -> std::io::Result<Arc<ServerConfig>> {
     let mut cert_reader = cert_pem;
     let cert_chain: Vec<CertificateDer<'static>> = certs(&mut cert_reader)
@@ -266,9 +195,9 @@ pub(crate) mod tests {
         cert_sha256: Option<&str>,
     ) -> rustls::StreamOwned<rustls::ClientConnection, std::net::TcpStream> {
         let config = if let Some(expected) = cert_sha256 {
-            pinned_client_config(expected)
+            crate::tls_ureq::pinned_client_config(expected)
         } else {
-            client_config_with_verifier(Arc::new(AcceptAnyVerifier))
+            crate::tls_ureq::observed_client_config(Default::default())
         };
         let server_name = rustls::pki_types::ServerName::try_from("localhost".to_string())
             .expect("server name");
@@ -316,46 +245,6 @@ pub(crate) mod tests {
             .unwrap();
         let body_start = text.find("\r\n\r\n").unwrap() + 4;
         (status, text[body_start..].to_string())
-    }
-
-    #[derive(Debug)]
-    struct AcceptAnyVerifier;
-
-    impl rustls::client::danger::ServerCertVerifier for AcceptAnyVerifier {
-        fn verify_server_cert(
-            &self,
-            _end_entity: &CertificateDer<'_>,
-            _intermediates: &[CertificateDer<'_>],
-            _server_name: &rustls::pki_types::ServerName<'_>,
-            _ocsp_response: &[u8],
-            _now: rustls::pki_types::UnixTime,
-        ) -> Result<rustls::client::danger::ServerCertVerified, rustls::Error> {
-            Ok(rustls::client::danger::ServerCertVerified::assertion())
-        }
-
-        fn verify_tls12_signature(
-            &self,
-            _message: &[u8],
-            _cert: &CertificateDer<'_>,
-            _dss: &rustls::DigitallySignedStruct,
-        ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
-            Ok(rustls::client::danger::HandshakeSignatureValid::assertion())
-        }
-
-        fn verify_tls13_signature(
-            &self,
-            _message: &[u8],
-            _cert: &CertificateDer<'_>,
-            _dss: &rustls::DigitallySignedStruct,
-        ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
-            Ok(rustls::client::danger::HandshakeSignatureValid::assertion())
-        }
-
-        fn supported_verify_schemes(&self) -> Vec<rustls::SignatureScheme> {
-            rustls::crypto::ring::default_provider()
-                .signature_verification_algorithms
-                .supported_schemes()
-        }
     }
 
     #[test]

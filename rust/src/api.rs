@@ -242,6 +242,9 @@ pub struct ApiState {
     pub node_auth_replay_cache: Arc<crate::sync::NodeAuthReplayCache>,
     /// How often each address used the routes open to strangers.
     pub open_doors: Arc<crate::api::intake::OpenDoors>,
+    /// What a phone must send to found this box; `None` once it is
+    /// founded, on neighborhoods, and where the operator turned it off.
+    pub setup_code: Option<Arc<crate::enroll::setup_code::SetupCode>>,
     /// Throttle rapid unauthenticated `/enroll/begin` from the same pair.
     pub enroll_begin_throttle: Arc<EnrollBeginThrottle>,
     /// SHA-256 fingerprint (hex) of the box TLS certificate for
@@ -292,6 +295,7 @@ impl ApiState {
             request_replay_cache: Arc::new(RequestReplayCache::new()),
             node_auth_replay_cache: Arc::new(crate::sync::NodeAuthReplayCache::new()),
             open_doors: Arc::default(),
+            setup_code: None,
             enroll_begin_throttle: Arc::new(EnrollBeginThrottle::new()),
             tls_cert_sha256: None,
             retired: Arc::new(AtomicBool::new(false)),
@@ -328,12 +332,22 @@ impl ApiState {
             request_replay_cache: Arc::new(RequestReplayCache::new()),
             node_auth_replay_cache: Arc::new(crate::sync::NodeAuthReplayCache::new()),
             open_doors: Arc::default(),
+            setup_code: None,
             enroll_begin_throttle: Arc::new(EnrollBeginThrottle::new()),
             tls_cert_sha256: None,
             retired: Arc::new(AtomicBool::new(false)),
             sync_due: Arc::new(AtomicU64::new(0)),
             news: Arc::new(crate::neighborhood::news::News::default()),
         }
+    }
+
+    /// This state asking for `setup_code` before it is founded.
+    pub fn with_setup_code(
+        mut self,
+        setup_code: Option<Arc<crate::enroll::setup_code::SetupCode>>,
+    ) -> Self {
+        self.setup_code = setup_code;
+        self
     }
 
     /// [`ApiState::new`] with a push wake service (the node

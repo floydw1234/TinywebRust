@@ -3,4 +3,5 @@
 
 pub(crate) mod tables;
 pub(crate) mod setup;
+pub mod setup_code;
 pub(crate) mod routes;

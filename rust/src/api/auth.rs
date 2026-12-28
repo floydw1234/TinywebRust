@@ -150,6 +150,7 @@ pub fn compute_request_digest(
 /// when `nonce` is present, the 16 raw nonce bytes are inserted
 /// after the pubkey and before `SHA256(body)`; when absent the
 /// digest is exactly [`compute_request_digest`].
+#[cfg(test)]
 pub fn compute_request_digest_with_nonce(
     method: &str,
     uri: &str,

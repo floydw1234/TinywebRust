@@ -1,56 +1,44 @@
-//! rustls 0.21 client configs for `ureq` (the sync HTTP client). The
-//! API listener uses rustls 0.23; `ureq` 2.x is pinned to 0.21.
+//! Whom the box trusts when it calls out over `ureq` (the sync HTTP
+//! client): other boxes and the hosted services.
 
 use std::sync::{Arc, Mutex};
-use std::time::SystemTime;
 
-use rustls21::{
-    client::{ClientConfig, ServerCertVerified, ServerCertVerifier, HandshakeSignatureValid},
-    Certificate, Error, ServerName, SignatureScheme,
-};
+use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
+use rustls::crypto::{ring, verify_tls12_signature, verify_tls13_signature};
+use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
+use rustls::{ClientConfig, DigitallySignedStruct, Error, RootCertStore, SignatureScheme};
 use sha2::{Digest, Sha256};
 
 use crate::tls;
 
-/// TLS client that pins a peer box certificate (used by `ureq`).
+fn config_builder() -> rustls::ConfigBuilder<ClientConfig, rustls::WantsVerifier> {
+    ClientConfig::builder_with_provider(Arc::new(ring::default_provider()))
+        .with_safe_default_protocol_versions()
+        .expect("ring speaks the default TLS versions")
+}
+
+fn config_with(verifier: OneCertificate) -> Arc<ClientConfig> {
+    Arc::new(
+        config_builder()
+            .dangerous()
+            .with_custom_certificate_verifier(Arc::new(verifier))
+            .with_no_client_auth(),
+    )
+}
+
+/// TLS client that pins a peer box certificate.
 pub fn pinned_client_config(expected_sha256: &str) -> Arc<ClientConfig> {
-    Arc::new(
-        ClientConfig::builder()
-            .with_safe_defaults()
-            .with_custom_certificate_verifier(Arc::new(PinnedVerifier {
-                expected: expected_sha256.to_string(),
-            }))
-            .with_no_client_auth(),
-    )
+    config_with(OneCertificate::Pinned(expected_sha256.to_string()))
 }
 
-#[cfg(test)]
-/// CA-trusting client: normal web trust against the Mozilla
-/// (webpki) roots, verified for the dialed hostname. The same
-/// construction `ureq` uses by default for the box's hosted
-/// control-plane calls (push wake-ups, TURN credentials).
-pub fn ca_client_config() -> Arc<ClientConfig> {
-    ca_client_config_with_test_root(None)
-}
-
-fn ca_client_config_with_test_root(test_root_der: Option<&[u8]>) -> Arc<ClientConfig> {
-    let mut roots = rustls21::RootCertStore::empty();
-    roots.add_trust_anchors(webpki_roots::TLS_SERVER_ROOTS.iter().map(|ta| {
-        rustls21::OwnedTrustAnchor::from_subject_spki_name_constraints(
-            ta.subject,
-            ta.spki,
-            ta.name_constraints,
-        )
-    }));
+/// Web trust: the Mozilla (webpki) roots, verified for the dialed
+/// hostname, with a test's own root beside them.
+fn ca_client_config(test_root_der: Option<&[u8]>) -> Arc<ClientConfig> {
+    let mut roots = RootCertStore { roots: webpki_roots::TLS_SERVER_ROOTS.to_vec() };
     if let Some(der) = test_root_der {
-        let _ = roots.add(&Certificate(der.to_vec()));
+        let _ = roots.add(CertificateDer::from(der.to_vec()));
     }
-    Arc::new(
-        ClientConfig::builder()
-            .with_safe_defaults()
-            .with_root_certificates(roots)
-            .with_no_client_auth(),
-    )
+    Arc::new(config_builder().with_root_certificates(roots).with_no_client_auth())
 }
 
 /// Host of a dial address, without port or brackets; `None`
@@ -142,7 +130,7 @@ fn client_config_for_address_inner(
     test_root_der: Option<&[u8]>,
 ) -> std::result::Result<Arc<ClientConfig>, String> {
     if is_public_hostname(address) {
-        return Ok(ca_client_config_with_test_root(test_root_der));
+        return Ok(ca_client_config(test_root_der));
     }
     match pin.filter(|p| crate::tls::is_tls_pin_hex(p)) {
         Some(p) => Ok(pinned_client_config(&p.to_ascii_lowercase())),
@@ -255,111 +243,64 @@ fn test_trust_agent(
 
 /// Bootstrap-only client that records the peer cert pin in `observed`.
 pub fn observed_client_config(observed: Arc<Mutex<Option<String>>>) -> Arc<ClientConfig> {
-    Arc::new(
-        ClientConfig::builder()
-            .with_safe_defaults()
-            .with_custom_certificate_verifier(Arc::new(ObservedVerifier { observed }))
-            .with_no_client_auth(),
-    )
+    config_with(OneCertificate::Observed(observed))
 }
 
+/// A box known by its certificate alone, with no authority behind it.
+/// Certificates are public, so the box at the other end must also show
+/// it holds this one's key: the handshake's signature is always checked.
 #[derive(Debug)]
-struct PinnedVerifier {
-    expected: String,
+enum OneCertificate {
+    /// Only the certificate with this hash.
+    Pinned(String),
+    /// Whatever certificate it is, its hash noted here.
+    Observed(Arc<Mutex<Option<String>>>),
 }
 
-impl ServerCertVerifier for PinnedVerifier {
+impl ServerCertVerifier for OneCertificate {
     fn verify_server_cert(
         &self,
-        end_entity: &Certificate,
-        _intermediates: &[Certificate],
-        _server_name: &ServerName,
-        _scts: &mut dyn Iterator<Item = &[u8]>,
+        end_entity: &CertificateDer<'_>,
+        _intermediates: &[CertificateDer<'_>],
+        _server_name: &ServerName<'_>,
         _ocsp_response: &[u8],
-        _now: SystemTime,
+        _now: UnixTime,
     ) -> Result<ServerCertVerified, Error> {
-        let hash = tls::hex_lower(&Sha256::digest(end_entity.0.as_slice()));
-        if hash == self.expected {
-            Ok(ServerCertVerified::assertion())
-        } else {
-            Err(Error::General("certificate pin mismatch".into()))
-        }
-    }
-
-    fn verify_tls12_signature(
-        &self,
-        _message: &[u8],
-        _cert: &Certificate,
-        _dss: &rustls21::DigitallySignedStruct,
-    ) -> Result<HandshakeSignatureValid, Error> {
-        Ok(HandshakeSignatureValid::assertion())
-    }
-
-    fn verify_tls13_signature(
-        &self,
-        _message: &[u8],
-        _cert: &Certificate,
-        _dss: &rustls21::DigitallySignedStruct,
-    ) -> Result<HandshakeSignatureValid, Error> {
-        Ok(HandshakeSignatureValid::assertion())
-    }
-
-    fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
-        vec![
-            SignatureScheme::RSA_PKCS1_SHA256,
-            SignatureScheme::ECDSA_NISTP256_SHA256,
-            SignatureScheme::ECDSA_NISTP384_SHA384,
-            SignatureScheme::ED25519,
-            SignatureScheme::RSA_PSS_SHA256,
-        ]
-    }
-}
-
-#[derive(Debug)]
-struct ObservedVerifier {
-    observed: Arc<Mutex<Option<String>>>,
-}
-
-impl ServerCertVerifier for ObservedVerifier {
-    fn verify_server_cert(
-        &self,
-        end_entity: &Certificate,
-        _intermediates: &[Certificate],
-        _server_name: &ServerName,
-        _scts: &mut dyn Iterator<Item = &[u8]>,
-        _ocsp_response: &[u8],
-        _now: SystemTime,
-    ) -> Result<ServerCertVerified, Error> {
-        let hash = tls::hex_lower(&Sha256::digest(end_entity.0.as_slice()));
-        if let Ok(mut slot) = self.observed.lock() {
-            *slot = Some(hash);
+        let hash = tls::hex_lower(&Sha256::digest(end_entity.as_ref()));
+        match self {
+            OneCertificate::Pinned(expected) if hash != *expected => {
+                return Err(Error::General("certificate pin mismatch".into()));
+            }
+            OneCertificate::Pinned(_) => {}
+            OneCertificate::Observed(observed) => {
+                if let Ok(mut slot) = observed.lock() {
+                    *slot = Some(hash);
+                }
+            }
         }
         Ok(ServerCertVerified::assertion())
     }
 
     fn verify_tls12_signature(
         &self,
-        _message: &[u8],
-        _cert: &Certificate,
-        _dss: &rustls21::DigitallySignedStruct,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &DigitallySignedStruct,
     ) -> Result<HandshakeSignatureValid, Error> {
-        Ok(HandshakeSignatureValid::assertion())
+        verify_tls12_signature(message, cert, dss, &ring::default_provider().signature_verification_algorithms)
     }
 
     fn verify_tls13_signature(
         &self,
-        _message: &[u8],
-        _cert: &Certificate,
-        _dss: &rustls21::DigitallySignedStruct,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &DigitallySignedStruct,
     ) -> Result<HandshakeSignatureValid, Error> {
-        Ok(HandshakeSignatureValid::assertion())
+        verify_tls13_signature(message, cert, dss, &ring::default_provider().signature_verification_algorithms)
     }
 
     fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
-        PinnedVerifier {
-            expected: String::new(),
-        }
-        .supported_verify_schemes()
+        ring::default_provider().signature_verification_algorithms.supported_schemes()
     }
 }
 
@@ -390,25 +331,76 @@ mod tests {
     #[test]
     fn ca_trust_builds_from_the_webpki_roots() {
         assert!(!webpki_roots::TLS_SERVER_ROOTS.is_empty());
-        let _config = ca_client_config();
+        let _config = ca_client_config(None);
     }
 
+    /// A box answering with `cert` while holding `key`; its address.
+    fn box_with(cert: &CertificateDer<'static>, key: Vec<u8>) -> std::net::SocketAddr {
+        #[derive(Debug)]
+        struct Whatever(Arc<rustls::sign::CertifiedKey>);
+        impl rustls::server::ResolvesServerCert for Whatever {
+            fn resolve(&self, _: rustls::server::ClientHello<'_>) -> Option<Arc<rustls::sign::CertifiedKey>> {
+                Some(Arc::clone(&self.0))
+            }
+        }
+        let key = rustls::pki_types::PrivateKeyDer::try_from(key).unwrap();
+        let signer = ring::sign::any_supported_type(&key).unwrap();
+        let certified = rustls::sign::CertifiedKey::new(vec![cert.clone()], signer);
+        let config = Arc::new(
+            rustls::ServerConfig::builder_with_provider(Arc::new(ring::default_provider()))
+                .with_safe_default_protocol_versions()
+                .unwrap()
+                .with_no_client_auth()
+                .with_cert_resolver(Arc::new(Whatever(Arc::new(certified)))),
+        );
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        std::thread::spawn(move || {
+            use std::io::{Read, Write};
+            for stream in listener.incoming().flatten() {
+                let Ok(mut tls) = tls::accept_tls_connection(&config, stream) else { continue };
+                let _ = tls.read(&mut [0u8; 1024]);
+                let _ = tls.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok");
+                tls.conn.send_close_notify();
+                let _ = tls.conn.complete_io(&mut tls.sock);
+            }
+        });
+        addr
+    }
+
+    /// Anyone can fetch a box's certificate and present it; only the
+    /// box can sign with it.
     #[test]
-    fn the_pinned_verifier_accepts_only_the_stored_hash() {
-        let cert = Certificate(vec![1, 2, 3, 4]);
-        let name = ServerName::try_from("box.example").unwrap();
-        let verify = |expected: String| {
-            PinnedVerifier { expected }.verify_server_cert(
-                &cert,
-                &[],
-                &name,
-                &mut std::iter::empty(),
-                &[],
-                SystemTime::now(),
-            )
+    fn a_pinned_box_must_hold_its_certificates_key() {
+        let mine = rcgen::generate_simple_self_signed(vec!["localhost".to_string()]).unwrap();
+        let theirs = rcgen::KeyPair::generate().unwrap();
+        let cert = mine.cert.der().clone();
+        let pin = tls::hex_lower(&Sha256::digest(cert.as_ref()));
+        let call = |addr: std::net::SocketAddr, pin: &str| {
+            let url = format!("https://{addr}/");
+            agent_for_address(&url, Some(pin), std::time::Duration::from_secs(5))
+                .unwrap()
+                .get(&url)
+                .call()
+                .is_ok()
         };
-        let stored = tls::hex_lower(&Sha256::digest(cert.0.as_slice()));
-        assert!(verify(stored).is_ok());
-        assert!(verify("00".repeat(32)).is_err());
+        let real = box_with(&cert, mine.signing_key.serialize_der());
+        assert!(call(real, &pin));
+        assert!(!call(real, &"00".repeat(32)));
+        let copy = box_with(&cert, theirs.serialize_der());
+        assert!(!call(copy, &pin), "a copied certificate is not the box");
+
+        let seen = Arc::new(Mutex::new(None));
+        let look = |addr: std::net::SocketAddr| {
+            ureq::AgentBuilder::new()
+                .tls_config(observed_client_config(Arc::clone(&seen)))
+                .build()
+                .get(&format!("https://{addr}/"))
+                .call()
+                .is_ok()
+        };
+        assert!(look(real));
+        assert_eq!(seen.lock().unwrap().as_deref(), Some(pin.as_str()));
+        assert!(!look(copy));
     }
 }

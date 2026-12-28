@@ -41,8 +41,11 @@ fn founding_family_id(
 }
 
 /// `GET /setup/status` — unauthenticated first-run probe.
-/// Replies `{"fresh": bool, "member_count": number}`; `fresh`
-/// is true iff the household has zero members.
+/// Replies `{"fresh": bool, "member_count": 0|1,
+/// "needs_setup_code": bool}`; `fresh` is true iff the household has
+/// zero members, and only then is a code needed. How many there are is
+/// nobody else's business: `member_count` says none or some, for the
+/// apps that read it.
 pub(crate) fn handle_setup_status(state: &ApiState) -> Response {
     let store = crate::store::lock_store(&state.store);
     match store.user_count() {
@@ -50,7 +53,8 @@ pub(crate) fn handle_setup_status(state: &ApiState) -> Response {
             200,
             json!({
                 "fresh": count == 0,
-                "member_count": count,
+                "member_count": count.min(1),
+                "needs_setup_code": count == 0 && state.setup_code.is_some(),
                 "tls_cert_sha256": tls_pin_field(state),
             })
             .to_string(),
@@ -62,10 +66,26 @@ pub(crate) fn handle_setup_status(state: &ApiState) -> Response {
     }
 }
 
+/// Whether whoever is founding the box may: they have the code it
+/// showed when it started ([`crate::enroll::setup_code`]).
+fn enforce_setup_code(state: &ApiState, body: &serde_json::Value) -> Result<(), Response> {
+    let Some(code) = &state.setup_code else {
+        return Ok(());
+    };
+    let why = match body.get("setup_code").and_then(|v| v.as_str()) {
+        Some(typed) if code.is(typed) => return Ok(()),
+        Some(_) => "That is not this box's setup code. The box shows it when it starts.",
+        None => "This box needs its setup code, which it shows when it starts. Update Tinyweb if it does not ask for one.",
+    };
+    setup_reject("no or wrong setup code");
+    Err(Response::json(403, json!({ "error": why, "code": "setup_code_needed" }).to_string()))
+}
+
 /// `POST /setup/founder` — phone-driven first-run setup, the
 /// HTTP counterpart of the `bootstrap-founder` CLI. Unauthenticated:
 /// it only runs while the household has no member at all, and
-/// refuses with 409 once any member exists. Body (JSON):
+/// refuses with 409 once any member exists; until then the box's
+/// `setup_code` is what lets a phone in. Body (JSON): that,
 /// `display_name`, `device_label`, `member_pubkey` (hex),
 /// `device_pubkey` (hex), `device_cert` (hex of the serialized
 /// member-signed `DeviceCertificate`, exactly the bytes the node
@@ -101,6 +121,12 @@ pub(crate) fn handle_setup_founder(state: &ApiState, request: &Request) -> Respo
         return Response::json_error(400, "Invalid JSON body");
     };
     let store = crate::store::lock_store(&state.store);
+    // A box that has its founder says so (409, from the store), code or not.
+    if store.user_count().is_ok_and(|count| count == 0) {
+        if let Err(r) = enforce_setup_code(state, &body) {
+            return r;
+        }
+    }
     let Some(display_name) = body.get("display_name").and_then(|v| v.as_str()) else {
         setup_reject("missing or invalid display_name");
         return Response::json_error(400, "Missing or invalid display_name");
@@ -212,6 +238,9 @@ pub(crate) fn handle_setup_founder(state: &ApiState, request: &Request) -> Respo
         }
         setup_reject(&format!("{context}: founder setup failed: {e}"));
         return Response::json_error(500, "Internal error");
+    }
+    if let Some(code) = &state.setup_code {
+        code.used();
     }
     Response::json(
         200,

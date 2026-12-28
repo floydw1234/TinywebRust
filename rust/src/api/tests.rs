@@ -945,19 +945,34 @@ fn bench_strip_api_prefix_table() {
 #[test]
 fn bench_gate_matrix() {
     let (router, _dir) = bench_router(Some("test-dev-key"));
-    // No key: the developer page and unsigned /api both 401 with Vite
-    // wording (the home page is the family's web app, open to all).
+    // No key: the developer page asks for it, and unsigned /api and its
+    // other files 401 with Vite wording (the home page is the family's
+    // web app, open to all).
     let resp = router.handle(&bare_request("GET", "/dev.html"));
+    assert_eq!(resp.status, 401);
+    assert!(String::from_utf8_lossy(&resp.body).contains("type=\"password\""));
+    let resp = router.handle(&bare_request("GET", "/style.css"));
     assert_eq!(resp.status, 401);
     assert_eq!(
         String::from_utf8_lossy(&resp.body),
         "Unauthorized: a valid API key is required."
     );
     assert_eq!(router.handle(&bare_request("GET", "/api/health")).status, 401);
-    // Wrong key everywhere: 401, no cookie set.
-    let resp = router.handle(&req_with("GET", "/dev.html", "key=wrong", &[]));
-    assert_eq!(resp.status, 401);
-    assert!(resp.extra_headers.iter().all(|(k, _)| k != "Set-Cookie"));
+    // Wrong key everywhere: 401, no cookie set. The right one in the
+    // address is no key at all: addresses are written down on the way.
+    let typed = |key: &str| {
+        let mut request = bare_request("POST", "/dev.html");
+        request.body = format!("key={key}").into_bytes();
+        router.handle(&request)
+    };
+    for resp in [
+        typed("wrong"),
+        typed(""),
+        router.handle(&req_with("GET", "/dev.html", "key=test-dev-key", &[])),
+    ] {
+        assert_eq!(resp.status, 401);
+        assert!(resp.extra_headers.iter().all(|(k, _)| k != "Set-Cookie"));
+    }
     assert_eq!(
         router.handle(&req_with("GET", "/dev.html", "", &[("x-api-key", "wrong")])).status,
         401
@@ -983,14 +998,18 @@ fn bench_gate_matrix() {
         &[("cookie", "other=1; tw_dev_key=test-dev-key")],
     ));
     assert_eq!(resp.status, 200);
-    // Bootstrap: correct key at / (old bookmarks) or /dev.html -> 302 to
-    // the developer page + exact cookie attributes.
-    for path in ["/", "/dev.html"] {
-        let resp = router.handle(&req_with("GET", path, "key=test-dev-key", &[]));
-        assert_eq!(resp.status, 302, "{path}");
-        assert!(resp.extra_headers.iter().any(|(k, v)| k == "Location" && v == "/dev.html"), "{path}");
-        assert!(resp.extra_headers.iter().any(|(k, v)| k == "Set-Cookie"
-            && v == "tw_dev_key=test-dev-key; Path=/; HttpOnly; Secure; SameSite=Lax"));
+    // The right key typed -> 302 to the developer page + exact cookie
+    // attributes.
+    let resp = typed("test%2Ddev-key");
+    assert_eq!(resp.status, 302);
+    assert!(resp.extra_headers.iter().any(|(k, v)| k == "Location" && v == "/dev.html"));
+    assert!(resp.extra_headers.iter().any(|(k, v)| k == "Set-Cookie"
+        && v == "tw_dev_key=test-dev-key; Path=/; HttpOnly; Secure; SameSite=Lax"));
+    // No other site may show the box's pages inside its own.
+    for (path, key) in [("/", ""), ("/dev.html", ""), ("/dev.html", "test-dev-key"), ("/join", "")] {
+        let resp = router.handle(&req_with("GET", path, "", &[("x-api-key", key)]));
+        assert!(resp.extra_headers.iter().any(|(k, v)| k == "Content-Security-Policy"
+            && v.contains("frame-ancestors 'none'")), "{path}");
     }
     // Root node traffic is not gated.
     assert_eq!(router.handle(&bare_request("GET", "/health")).status, 200);

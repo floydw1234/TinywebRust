@@ -286,7 +286,7 @@ pub(crate) fn write_response(
 ) -> std::io::Result<()> {
     let connection = if close { "close" } else { "keep-alive" };
     let mut head = format!(
-        "HTTP/1.1 {} {}\r\nAccess-Control-Allow-Origin: *\r\nContent-Length: {}\r\nConnection: {}\r\n",
+        "HTTP/1.1 {} {}\r\nAccess-Control-Allow-Origin: *\r\nX-Content-Type-Options: nosniff\r\nContent-Length: {}\r\nConnection: {}\r\n",
         response.status,
         reason_phrase(response.status),
         response.body_len(),

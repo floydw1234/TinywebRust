@@ -13,7 +13,9 @@ const phone = (...args) => execFileSync(W + '/node_modules/.bin/vite-node', [W +
   const page = await (await browser.newContext({ ignoreHTTPSErrors: true })).newPage();
   const begins = [];
   page.on('request', r => { if (r.url().includes('/web/signin/begin')) begins.push(JSON.parse(r.postData())); });
-  await page.goto(BOX + '/?key=smoke-key');
+  await page.goto(BOX + '/dev.html');
+  await page.getByLabel('Developer key').fill('smoke-key');
+  await page.getByRole('button', { name: 'Open' }).click();
   await page.goto(BOX + '/upload.html');
   await page.getByAltText('Sign-in code for your phone').waitFor({ timeout: 15000 });
   console.log(phone('approve', JSON.stringify(begins[begins.length - 1])));

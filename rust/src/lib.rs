@@ -62,7 +62,7 @@ pub mod world;
 // Configuration is defaults, then environment, then command-line
 // flags.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -106,6 +106,9 @@ pub struct NodeConfig {
     /// Box classifier / auto-scan switch (`TINYWEB_CLASSIFIER`);
     /// `false` skips scanner construction entirely (no ONNX init).
     pub classifier_enabled: bool,
+    /// Whether a new box asks for its setup code before a phone can
+    /// found it (`TINYWEB_SETUP_CODE`); off only for test boxes.
+    pub setup_code_enabled: bool,
     /// Datasets (founder member pubkeys, lowercase hex) this box
     /// serves LIGHT (`TINYWEB_LIGHT_DATASETS`): no box-share
     /// reading keys held and no classification for them.
@@ -165,6 +168,7 @@ impl Default for NodeConfig {
             wake_secret: None,
             turn_url: turn::DEFAULT_TURN_URL.to_string(),
             classifier_enabled: true,
+            setup_code_enabled: true,
             light_datasets: Vec::new(),
             full_datasets: Vec::new(),
             datasets: Vec::new(),
@@ -340,10 +344,11 @@ fn ensure_structural_hood_dataset(config: &mut NodeConfig) {
     }
 }
 
-/// Pure parse of the `TINYWEB_CLASSIFIER` value: `off`, `0`,
-/// and `false` (ASCII case-insensitive, trimmed) disable the
-/// classifier; unset and every other value leave it enabled.
-fn classifier_setting_enabled(value: Option<&str>) -> bool {
+/// Pure parse of an on/off setting that is on unless told otherwise
+/// (`TINYWEB_CLASSIFIER`, `TINYWEB_SETUP_CODE`): `off`, `0`, and
+/// `false` (ASCII case-insensitive, trimmed) turn it off; unset and
+/// every other value leave it on.
+fn setting_enabled(value: Option<&str>) -> bool {
     match value {
         None => true,
         Some(v) => {
@@ -418,7 +423,10 @@ pub fn apply_env_overrides(config: &mut NodeConfig) {
         }
     }
     if let Ok(v) = std::env::var("TINYWEB_CLASSIFIER") {
-        config.classifier_enabled = classifier_setting_enabled(Some(&v));
+        config.classifier_enabled = setting_enabled(Some(&v));
+    }
+    if let Ok(v) = std::env::var("TINYWEB_SETUP_CODE") {
+        config.setup_code_enabled = setting_enabled(Some(&v));
     }
     if let Ok(v) = std::env::var("TINYWEB_LIGHT_DATASETS") {
         config.light_datasets = parse_light_datasets(Some(&v));
@@ -1095,6 +1103,7 @@ struct ExtraDataset {
 /// pubkey. Extra datasets never read that field: the one builder
 /// derives each extra's own reader identity (shim-pin-lifecycle).
 struct SharedApiServices {
+    setup_code: Option<Arc<enroll::setup_code::SetupCode>>,
     wake_service: Option<Arc<push::WakeService>>,
     turn_service: Option<Arc<turn::TurnService>>,
     primary_reader_pubkey: Option<[u8; 32]>,
@@ -1120,6 +1129,23 @@ fn log_dataset_line(name: &str, db_path: &std::path::Path, founder_id: Option<&s
         founder_id.unwrap_or("not set up"),
         posture_label(posture),
     );
+}
+
+/// The setup code a family's dataset shows while it has no founder,
+/// kept in `file` beside its data.
+fn setup_code_for(
+    config: &NodeConfig,
+    store: &Mutex<Store>,
+    file: &Path,
+) -> Result<Option<Arc<enroll::setup_code::SetupCode>>, String> {
+    let members = crate::store::lock_store(store).user_count().map_err(|e| e.to_string())?;
+    if members > 0 || !config.setup_code_enabled {
+        enroll::setup_code::remove(file);
+        return Ok(None);
+    }
+    enroll::setup_code::SetupCode::at(file)
+        .map(|code| Some(Arc::new(code)))
+        .map_err(|e| format!("could not keep a setup code in {}: {e}", file.display()))
 }
 
 /// Build the router `run()` serves: the primary dataset plus one
@@ -1167,6 +1193,7 @@ fn build_dataset_router(
             shared.node_pubkey,
         )
         .with_tls_cert_sha256(tls_pin.clone())
+        .with_setup_code(shared.setup_code.clone())
         .with_scanner(primary_scanner)
         .with_dataset_light(primary_posture == DatasetPosture::Light)
         .with_neighborhood(false)
@@ -1198,13 +1225,20 @@ fn build_dataset_router(
             .neighborhood_datasets
             .iter()
             .any(|n| n == &extra.name);
-        let extra_state = router.build_dataset_state(
+        let mut extra_state = router.build_dataset_state(
             &extra.name,
             extra.store,
             extra.blob_dir,
             is_neighborhood,
             None,
         )?;
+        if !is_neighborhood {
+            let code = setup_code_for(config, &extra_state.store, &dataset_root(&extra.name).join("setup-code"))?;
+            if let Some(code) = &code {
+                println!("dataset \"{}\": setup code {}", extra.name, code.shown());
+            }
+            extra_state = extra_state.with_setup_code(code);
+        }
         router = router.with_dataset(extra.name, extra_state);
     }
     Ok(router
@@ -1725,7 +1759,15 @@ pub fn run() -> i32 {
     // the sync loops below so each extra dataset's ingest pipeline
     // takes that dataset's own scanner from its built state
     // (`build_dataset_state` derives it).
+    let setup_code = match setup_code_for(&config, &store, Path::new(enroll::setup_code::SETUP_CODE_FILE)) {
+        Ok(code) => code,
+        Err(e) => {
+            eprintln!("error: {e}");
+            return 1;
+        }
+    };
     let shared_api = SharedApiServices {
+        setup_code: setup_code.clone(),
         wake_service,
         turn_service,
         primary_reader_pubkey: reader_pubkey,
@@ -1919,6 +1961,9 @@ pub fn run() -> i32 {
         None => println!("  STUN UDP Port:     disabled (unavailable)"),
     }
     println!("  Storage Path:      {}", db_path.display());
+    if let Some(code) = &setup_code {
+        println!("  Setup code:        {} (the phone that sets up this family asks for it)", code.shown());
+    }
     println!("-----------------------------------------------------------------");
     println!("Press Ctrl+C to exit.");
 
@@ -2158,17 +2203,17 @@ mod tests {
     #[test]
     fn classifier_setting_enabled_parses_off_values() {
         // Unset leaves the classifier enabled.
-        assert!(classifier_setting_enabled(None));
+        assert!(setting_enabled(None));
         // Disabling values, ASCII case-insensitive and trimmed.
-        assert!(!classifier_setting_enabled(Some("off")));
-        assert!(!classifier_setting_enabled(Some("OFF")));
-        assert!(!classifier_setting_enabled(Some("0")));
-        assert!(!classifier_setting_enabled(Some("false")));
-        assert!(!classifier_setting_enabled(Some(" False ")));
+        assert!(!setting_enabled(Some("off")));
+        assert!(!setting_enabled(Some("OFF")));
+        assert!(!setting_enabled(Some("0")));
+        assert!(!setting_enabled(Some("false")));
+        assert!(!setting_enabled(Some(" False ")));
         // Any other value leaves it enabled.
-        assert!(classifier_setting_enabled(Some("on")));
-        assert!(classifier_setting_enabled(Some("")));
-        assert!(classifier_setting_enabled(Some("anything-else")));
+        assert!(setting_enabled(Some("on")));
+        assert!(setting_enabled(Some("")));
+        assert!(setting_enabled(Some("anything-else")));
         // Default config keeps the classifier enabled.
         assert!(NodeConfig::default().classifier_enabled);
     }
@@ -2240,6 +2285,7 @@ mod tests {
     /// in-memory stores (one per dataset in `config.datasets`).
     fn built_router(config: &NodeConfig) -> api::DatasetRouter {
         let shared = SharedApiServices {
+            setup_code: None,
             wake_service: None,
             turn_service: None,
             primary_reader_pubkey: None,
@@ -2263,6 +2309,8 @@ mod tests {
                 blob_dir: dataset_blob_dir(name),
             })
             .collect();
+        // No file of a real box's is touched here.
+        let config = &NodeConfig { setup_code_enabled: false, ..config.clone() };
         build_dataset_router(
             &shared,
             config,

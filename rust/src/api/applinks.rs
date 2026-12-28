@@ -89,8 +89,15 @@ pub(crate) fn app_link_response(request: &Request) -> Option<Response> {
         body: body.into_bytes(),
         extra_headers: vec![
             ("Cache-Control".to_string(), "no-cache".to_string()),
-            // The page names nothing outside this box.
+            // The page names nothing outside this box, and nothing
+            // outside it may show the page as its own.
             ("Referrer-Policy".to_string(), "no-referrer".to_string()),
+            (
+                "Content-Security-Policy".to_string(),
+                "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; \
+                 base-uri 'none'; form-action 'none'; frame-ancestors 'none'"
+                    .to_string(),
+            ),
         ],
         suppress_body: request.method == "HEAD",
         file_body: None,

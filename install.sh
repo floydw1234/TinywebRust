@@ -282,6 +282,7 @@ write_start_script() {
 # paths and TINYWEB_* config always resolve the same way. Callers
 # never hand-roll env passing on the command line.
 set -euo pipefail
+umask 077
 cd "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 if [ -f .node-environ ]; then
     set -a
@@ -382,7 +383,8 @@ write_environ() {
         # Nothing in the repo reads them; both names reach the node
         # via `bootstrap-founder`, their one real path.
     } > "$f"
-    chmod 644 "$f"
+    # Wake secrets and keys end up in here: for this user alone.
+    chmod 600 "$f"
 }
 
 port_in_use() {
@@ -516,6 +518,9 @@ main() {
     fi
     FOUNDER="${FOUNDER:-Founder}"
 
+    # The box directory holds a family's data, its keys and its log:
+    # nothing in it is for other people on this machine.
+    umask 077
     mkdir -p "$PREFIX"
     install -m 755 "$bin" "$PREFIX/tinyweb"
     # Verify what actually landed, not just what was handed over.
@@ -572,6 +577,9 @@ main() {
         echo "  Health:    https://127.0.0.1:${API_PORT}/health"
         echo "  Log:       $PREFIX/node.log"
         echo "  Scanner:   $(scanner_report "$PREFIX/node.log" "$log_lines")"
+        if [ -f "$PREFIX/state/setup-code" ]; then
+            echo "  Setup code: $(cat "$PREFIX/state/setup-code") (the phone that sets up this family asks for it)"
+        fi
         echo "  Stop it:   $PREFIX/stop.sh"
         echo "  Start it:  $PREFIX/start.sh"
     else

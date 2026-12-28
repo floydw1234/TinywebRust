@@ -1,3 +1,4 @@
+import { sha256 } from '@noble/hashes/sha2.js'
 import sodium from 'libsodium-wrappers'
 import { sourceSize, uploadInPieces, xhrPieceSender, type SendPiece, type UploadSource } from './utils/pieceUpload'
 import { signRequest } from './utils/requestAuth'
@@ -1341,6 +1342,11 @@ export async function fetchBlobBytes(blobIdHex: string): Promise<Uint8Array> {
   return r.bytes
 }
 
+/** What a piece hashes to, so the box can check who sent it before reading it. */
+function pieceHash(piece: Uint8Array): Record<string, string> {
+  return { 'X-Body-SHA256': toHex(sha256(piece)) }
+}
+
 /**
  * PUT /blobs/:id with upload progress, in pieces (`utils/pieceUpload.ts`:
  * a request through Cloudflare carries at most 100 MB). XMLHttpRequest
@@ -1360,12 +1366,15 @@ export async function uploadBlob(
       ? async (offset, piece) => {
           const r = await rawFetch('PUT', `${path}?offset=${offset}`, {
             signed: true,
-            headers: { 'Content-Type': 'application/octet-stream' },
+            headers: { 'Content-Type': 'application/octet-stream', ...pieceHash(piece) },
             body: piece.slice() as BodyInit,
           })
           return { status: r.status, json: r.json, text: r.text }
         }
-      : xhrPieceSender(`${getBaseUrl()}${path}`, (query, piece) => signRequest('PUT', path, query, piece))
+      : xhrPieceSender(`${getBaseUrl()}${path}`, async (query, piece) => ({
+          ...(await signRequest('PUT', path, query, piece)),
+          ...pieceHash(piece),
+        }))
   try {
     await uploadInPieces(source, send, onProgress)
   } catch (e) {
