@@ -151,6 +151,12 @@ impl Store {
         Ok(())
     }
 
+    /// Lift the end date of every stored message. Returns how many had one.
+    pub fn messages_keep_for_good(&self) -> Result<usize> {
+        let never = crate::validation::NEVER_EXPIRES as i64;
+        Ok(self.conn.execute("UPDATE user_messages SET expires_at = ?1 WHERE expires_at < ?1", params![never])?)
+    }
+
     fn query_message_rows(
         &self,
         sql: &str,

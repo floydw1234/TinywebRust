@@ -1760,6 +1760,13 @@ pub fn run() -> i32 {
         }
     };
 
+    // Messages from before they were kept for good still carry the week
+    // they were given. Before the first sweep, never after it.
+    if let Err(e) = crate::store::lock_store(&store).messages_keep_for_good() {
+        eprintln!("error: could not keep the stored messages: {e}");
+        return 1;
+    }
+
     // Expired-row cleanup loop (C `cleanup_loop`, every 60s).
     let cleanup_running = Arc::new(AtomicBool::new(true));
     let cleanup_thread = {

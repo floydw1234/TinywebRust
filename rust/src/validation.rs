@@ -51,6 +51,9 @@ pub const CLOCK_SKEW_WINDOW_SECONDS: u64 = 60;
 /// Default message TTL: 7 days (`MESSAGE_TTL`).
 pub const MESSAGE_TTL_SECONDS: u64 = 7 * 24 * 60 * 60;
 
+/// A row that the sweep never takes: the largest time SQLite can hold.
+pub const NEVER_EXPIRES: u64 = i64::MAX as u64;
+
 /// Maximum `group_id` length accepted by the message signing
 /// digest (C sanity check; the envelope
 /// digest has no such cap).
@@ -416,15 +419,10 @@ fn message_validate_inner(
     Ok(())
 }
 
-/// Expiration epoch for storage/deduplication (C
-/// `message_validation_get_expiration`): header timestamp plus
-/// the 7-day TTL, or 0 when the message has no header. The
-/// addition wraps on overflow, as in C.
+/// Until when a message is stored: for good, or 0
+/// when it has no header.
 pub fn message_validation_get_expiration(message: &Message) -> u64 {
-    let Some(header) = message.header.as_ref() else {
-        return 0;
-    };
-    header.timestamp.wrapping_add(MESSAGE_TTL_SECONDS)
+    if message.header.is_some() { NEVER_EXPIRES } else { 0 }
 }
 
 /// Human-readable string for a message validation result (C
@@ -735,7 +733,7 @@ mod tests {
         let message = signed_message(NOW);
         assert_eq!(
             message_validation_get_expiration(&message),
-            NOW + MESSAGE_TTL_SECONDS
+            NEVER_EXPIRES
         );
         assert_eq!(message_validation_result_to_string(&Ok(())), "OK");
         assert_eq!(
