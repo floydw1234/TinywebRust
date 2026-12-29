@@ -61,6 +61,7 @@
 //! IS a member is an ordinary member. [`compute_distribution`]
 //! is where the rule is applied.
 
+pub(crate) mod saved;
 pub(crate) mod tables;
 
 use std::fmt;

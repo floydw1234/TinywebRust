@@ -4,8 +4,7 @@ use rusqlite::params;
 use prost::Message as _;
 
 use crate::proto::{
-    ConversationList, ConversationSummary, Message, MessageHeader, MessageRecipientKeyWrap,
-    OversightCopies,
+    Message, MessageHeader, MessageRecipientKeyWrap,
 };
 use crate::store::{GOSSIP_SEEN_DIGEST_SIZE, invalid, PUBKEY_SIZE, Result, Store};
 use crate::validation::sha256;
@@ -47,7 +46,7 @@ impl Store {
         &self,
         digest: &[u8; GOSSIP_SEEN_DIGEST_SIZE],
     ) -> Result<bool> {
-        self.gossip_store_has_seen(digest)
+        Ok(self.gossip_store_has_seen(digest)? || self.message_with_digest_exists(digest)?)
     }
 
     /// `message_store_mark_seen`: delegates to the gossip seen table.
@@ -169,6 +168,11 @@ impl Store {
             )?;
         }
         tx.commit()?;
+        let one_to_one = |w: &MessageRecipientKeyWrap| w.recipient_pubkey == header.recipients_pubkey[0] || w.recipient_pubkey == header.sender_pubkey;
+        if group_id.is_none() && !message.keywraps.iter().all(one_to_one) {
+            self.shared_directs.set(None);
+        }
+        self.message_digests_fill()?;
         Ok(())
     }
 
@@ -176,40 +180,6 @@ impl Store {
     pub fn messages_keep_for_good(&self) -> Result<usize> {
         let never = crate::validation::NEVER_EXPIRES as i64;
         Ok(self.conn.execute("UPDATE user_messages SET expires_at = ?1 WHERE expires_at < ?1", params![never])?)
-    }
-
-    fn query_message_rows(
-        &self,
-        sql: &str,
-        args: &[&[u8]],
-        limit: u32,
-    ) -> Result<Vec<RawMessageRow>> {
-        let mut stmt = self.conn.prepare(sql)?;
-        let mut all: Vec<&dyn rusqlite::ToSql> = Vec::new();
-        for a in args {
-            all.push(a as &dyn rusqlite::ToSql);
-        }
-        let limit_val = limit as i64;
-        all.push(&limit_val as &dyn rusqlite::ToSql);
-        let rows = stmt.query_map(all.as_slice(), |row| {
-            Ok(RawMessageRow {
-                id: row.get(0)?,
-                version: row.get::<_, i64>(1)? as u32,
-                timestamp: row.get::<_, i64>(2)? as u64,
-                sender: row.get(3)?,
-                recipient: row.get(4)?,
-                group_id: row.get(5)?,
-                payload_nonce: row.get(6)?,
-                ephemeral_pubkey: row.get(7)?,
-                encrypted_payload: row.get(8)?,
-                signature: row.get(9)?,
-            })
-        })?;
-        let mut out = Vec::new();
-        for r in rows {
-            out.push(r?);
-        }
-        Ok(out)
     }
 
     pub(crate) fn reconstruct_message(&self, raw: &RawMessageRow) -> Result<Option<Message>> {
@@ -316,7 +286,7 @@ impl Store {
         Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
 
-    fn messages_from_rows(&self, raw: &[RawMessageRow]) -> Result<Vec<Message>> {
+    pub(crate) fn messages_from_rows(&self, raw: &[RawMessageRow]) -> Result<Vec<Message>> {
         let mut out = Vec::new();
         for r in raw {
             if let Some(m) = self.reconstruct_message(r)? {
@@ -324,149 +294,5 @@ impl Store {
             }
         }
         Ok(out)
-    }
-
-    /// `message_store_fetch_recent`: messages the user sent, is the
-    /// primary recipient of, is a keywrap recipient of, or is a
-    /// recorded recipient of (sender-session group messages,
-    /// Phase C1).
-    pub fn message_store_fetch_recent(
-        &self,
-        user_pubkey: &[u8; PUBKEY_SIZE],
-        limit: u32,
-    ) -> Result<Vec<Message>> {
-        let raw = self.query_message_rows(
-            "SELECT id, version, timestamp, sender_pubkey, recipient_pubkey, group_id, payload_nonce, ephemeral_pubkey, encrypted_payload, signature FROM user_messages WHERE sender_pubkey = ? OR recipient_pubkey = ? OR id IN (SELECT message_id FROM message_recipients WHERE recipient_pubkey = ?) OR id IN (SELECT message_id FROM message_session_recipients WHERE recipient_pubkey = ?) ORDER BY timestamp DESC LIMIT ?;",
-            &[
-                &user_pubkey[..],
-                &user_pubkey[..],
-                &user_pubkey[..],
-                &user_pubkey[..],
-            ],
-            limit,
-        )?;
-        self.messages_from_rows(&raw)
-    }
-
-    /// `message_store_fetch_conversation`, both directions,
-    /// including multi-recipient messages via the junction table.
-    /// Private messages only, like the conversation list: a group
-    /// message (one with a group id or a sender session) is no part
-    /// of a chat between two of its members. Returning them made
-    /// every Group Chat post from either person show in their
-    /// one-to-one chat as "could not decrypt" on the iPhone and the
-    /// web app (Dec 26, 2026); group chats read them through
-    /// `/messages/recent`.
-    pub fn message_store_fetch_conversation(
-        &self,
-        user1_pubkey: &[u8; PUBKEY_SIZE],
-        user2_pubkey: &[u8; PUBKEY_SIZE],
-        limit: u32,
-    ) -> Result<Vec<Message>> {
-        let raw = self.query_message_rows(
-            &format!("SELECT DISTINCT m.id, m.version, m.timestamp, m.sender_pubkey, m.recipient_pubkey, m.group_id, m.payload_nonce, m.ephemeral_pubkey, m.encrypted_payload, m.signature FROM user_messages m LEFT JOIN message_recipients mr ON m.id = mr.message_id WHERE (((m.sender_pubkey = ? AND m.recipient_pubkey = ?) OR (m.sender_pubkey = ? AND m.recipient_pubkey = ?)) OR ((m.sender_pubkey = ? AND mr.recipient_pubkey = ?) OR (m.sender_pubkey = ? AND mr.recipient_pubkey = ?))) AND {IS_DIRECT} ORDER BY m.timestamp DESC LIMIT ?;"),
-            &[
-                &user1_pubkey[..],
-                &user2_pubkey[..],
-                &user2_pubkey[..],
-                &user1_pubkey[..],
-                &user1_pubkey[..],
-                &user2_pubkey[..],
-                &user2_pubkey[..],
-                &user1_pubkey[..],
-            ],
-            limit,
-        )?;
-        self.messages_from_rows(&raw)
-    }
-
-    /// `message_store_fetch_conversations`: conversation partners
-    /// with last-message timestamps (`unread_count` always 0, as
-    /// in C: "Future use"). Private chats only: a group post (one
-    /// with a group id, such as the Bulletin Board's) is no chat
-    /// with its sender, nor with the poster's own key.
-    pub fn message_store_fetch_conversations(
-        &self,
-        user_pubkey: &[u8; PUBKEY_SIZE],
-        limit: u32,
-    ) -> Result<ConversationList> {
-        let mut stmt = self.conn.prepare(
-            "SELECT partner, MAX(timestamp) as last_ts FROM (  SELECT * FROM (SELECT recipient_pubkey as partner, timestamp FROM user_messages WHERE sender_pubkey = ? AND group_id IS NULL ORDER BY timestamp DESC LIMIT 1000)  UNION ALL  SELECT * FROM (SELECT sender_pubkey as partner, timestamp FROM user_messages WHERE recipient_pubkey = ? AND group_id IS NULL ORDER BY timestamp DESC LIMIT 1000)  UNION ALL  SELECT * FROM (SELECT sender_pubkey as partner, timestamp FROM user_messages WHERE id IN (SELECT message_id FROM message_recipients WHERE recipient_pubkey = ?) AND group_id IS NULL ORDER BY timestamp DESC LIMIT 1000)  UNION ALL  SELECT * FROM (SELECT sender_pubkey as partner, timestamp FROM user_messages WHERE id IN (SELECT message_id FROM message_session_recipients WHERE recipient_pubkey = ?) AND group_id IS NULL ORDER BY timestamp DESC LIMIT 1000)) GROUP BY partner ORDER BY last_ts DESC LIMIT ?;",
-        )?;
-        let rows = stmt.query_map(
-            params![
-                &user_pubkey[..],
-                &user_pubkey[..],
-                &user_pubkey[..],
-                &user_pubkey[..],
-                limit as i64
-            ],
-            |row| {
-                Ok((
-                    row.get::<_, Vec<u8>>(0)?,
-                    row.get::<_, i64>(1)? as u64,
-                ))
-            },
-        )?;
-        let mut conversations = Vec::new();
-        for r in rows {
-            let (partner, last_ts) = r?;
-            conversations.push(ConversationSummary {
-                partner_pubkey: partner,
-                last_message_timestamp: last_ts,
-                unread_count: 0,
-                last_message_preview: Vec::new(),
-            });
-        }
-        let total_count = conversations.len() as u32;
-        Ok(ConversationList {
-            conversations,
-            total_count,
-        })
-    }
-
-    /// Every stored message, oldest first, whole: with its oversight
-    /// copies, so another of the family's boxes keeps them too
-    /// (message sync).
-    pub(crate) fn message_store_all_messages(&self) -> Result<Vec<Message>> {
-        let raw = self.query_message_rows(
-            "SELECT id, version, timestamp, sender_pubkey, recipient_pubkey, group_id, payload_nonce, ephemeral_pubkey, encrypted_payload, signature FROM user_messages ORDER BY id ASC LIMIT ?;",
-            &[],
-            u32::MAX,
-        )?;
-        let mut out = Vec::new();
-        for r in &raw {
-            if let Some(mut message) = self.reconstruct_message(r)? {
-                let keywraps = self.message_oversight(r.id)?;
-                if !keywraps.is_empty() {
-                    message.oversight = Some(OversightCopies { keywraps });
-                }
-                out.push(message);
-            }
-        }
-        Ok(out)
-    }
-
-    /// Every stored message's digest (`message_store_compute_digest`
-    /// over the reconstructed message), oldest first.
-    pub fn message_store_all_digests(&self) -> Result<Vec<[u8; 32]>> {
-        Ok(self
-            .message_store_all_messages()?
-            .iter()
-            .map(message_store_compute_digest)
-            .collect())
-    }
-
-    /// The stored messages whose digest is in `wanted`, oldest first.
-    pub fn message_store_fetch_by_digests(
-        &self,
-        wanted: &[[u8; 32]],
-    ) -> Result<Vec<Message>> {
-        let wanted: std::collections::BTreeSet<&[u8; 32]> = wanted.iter().collect();
-        Ok(self
-            .message_store_all_messages()?
-            .into_iter()
-            .filter(|m| wanted.contains(&message_store_compute_digest(m)))
-            .collect())
     }
 }

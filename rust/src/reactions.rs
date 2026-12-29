@@ -501,7 +501,7 @@ mod tests {
                 .unwrap();
             store.gossip_store_save_envelope(&env, u64::MAX / 2).unwrap();
         }
-        let current = store.reactions_for_context("group-1", false).unwrap();
+        let current = store.reactions_for_context("group-1", false, 0).unwrap();
         assert_eq!(current.len(), 2);
         let alice_row = current
             .iter()
@@ -522,14 +522,14 @@ mod tests {
         )
         .unwrap();
         store.gossip_store_save_envelope(&removed_env, u64::MAX / 2).unwrap();
-        assert_eq!(store.reactions_for_context("group-1", false).unwrap().len(), 1);
-        assert_eq!(store.reactions_for_context("group-1", true).unwrap().len(), 2);
+        assert_eq!(store.reactions_for_context("group-1", false, 0).unwrap().len(), 1);
+        assert_eq!(store.reactions_for_context("group-1", true, 0).unwrap().len(), 2);
         // Rebuild from the envelope store alone.
         store
             .connection()
             .execute_batch("DELETE FROM reactions; DELETE FROM reactions_meta;")
             .unwrap();
-        assert_eq!(store.reactions_for_context("group-1", false).unwrap().len(), 1);
+        assert_eq!(store.reactions_for_context("group-1", false, 0).unwrap().len(), 1);
     }
 
     #[test]

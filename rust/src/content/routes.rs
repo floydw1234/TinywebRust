@@ -478,7 +478,23 @@ pub(crate) fn handle_content_recent(state: &ApiState, request: &Request) -> Resp
         // may read them, so their listing is household-wide.
         // Addressed content (key shares and the like) keeps
         // the sender/recipient filter.
-        let fetched = if is_broadcast_content_type(content_type) {
+        let fetched = if content_type == crate::sessions::CONTENT_GROUP_KEY_SHARE {
+            let sessions = match crate::sessions::saved::asked_sessions(request) {
+                Ok(sessions) => sessions,
+                Err(refused) => return refused,
+            };
+            store.shares_for_phone(&for_key, sessions.as_deref(), limit).map(|shares| {
+                shares
+                    .iter()
+                    .map(|envelope| crate::proto::StoredEnvelope {
+                        content_type,
+                        timestamp: envelope.header.as_ref().map(|h| h.timestamp).unwrap_or(0),
+                        envelope: envelope.encode_to_vec(),
+                        ..Default::default()
+                    })
+                    .collect()
+            })
+        } else if is_broadcast_content_type(content_type) {
             store.gossip_store_fetch_recent_envelopes_by_type(content_type, 1000)
         } else {
             store.gossip_store_fetch_recent_envelopes_for_user(&for_key, 1000)

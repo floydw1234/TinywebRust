@@ -68,6 +68,8 @@ message MessageList {
   repeated Message messages = 1;
   uint32 total_count = 2;
   ChatReaders readers = 3;                     // /messages/conversation only
+  string older = 4;                            // Give this back as `before` for the page before this one.
+                                               // Empty when there is none: this is where the chat begins.
 }
 
 

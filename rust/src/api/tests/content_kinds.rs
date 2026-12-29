@@ -20,11 +20,11 @@ fn every_gate_admits_the_same_types() {
     assert_eq!(types_where(house_only_content_type), [164, 181, 182]);
     assert_eq!(
         types_where(guest_shared_submit_content_type),
-        [25, 35, 162, 163, 165, 176, 180, 184]
+        [25, 35, 162, 163, 165, 176, 180, 184, 186]
     );
     assert_eq!(
         types_where(guest_shared_read_content_type),
-        [25, 35, 162, 163, 165, 176, 179, 180, 184]
+        [25, 35, 162, 163, 165, 176, 179, 180, 184, 186]
     );
     assert_eq!(types_where(relay_allows_content_type), [25, 165, 168]);
     assert_eq!(
@@ -35,7 +35,7 @@ fn every_gate_admits_the_same_types() {
     );
     let synced = [
         162, 163, 164, 165, 166, 167, 168, 169, 170, 171, 172, 174, 175, 176, 177, 178, 179, 180,
-        181, 182, 184,
+        181, 182, 184, 186,
     ];
     assert_eq!(types_where(Store::gossip_store_uses_projection_for_sync), synced);
 
@@ -545,7 +545,7 @@ fn simple_types(alice: &GroupTestMember, bob: &GroupTestMember) -> Vec<Simple> {
         Box::new(|m| reaction(m, "")),
         broken("Message reaction", "message reaction", "reaction target_id is empty"),
         "Reaction actor must be the requesting member",
-        Box::new(|s| s.reactions_for_context("group-1", false).unwrap().len()),
+        Box::new(|s| s.reactions_for_context("group-1", false, 0).unwrap().len()),
     );
     add(
         "member location",
@@ -957,12 +957,13 @@ fn key_shares_between_members() {
     assert_eq!(answer(&home, &alice, &sound), refused(202, ""));
     assert_eq!(logged_shares(&home, &SESSION), 1);
 
-    // Passed on by another box: checked the same, not logged.
+    // Passed on by another box: checked the same, and logged too, since
+    // phones are given their keys from the log.
     let pipeline = crate::gossip::IngestPipeline::new(home.store.clone(), home.validation_config.clone(), None);
     let error = pipeline.ingest_envelope(&garbled).unwrap_err().to_string();
     assert!(error.contains("group key share rejected: "), "{error}");
     pipeline.ingest_envelope(&share(&alice, &bob, &[0x54; 16])).unwrap();
-    assert_eq!(logged_shares(&home, &[0x54; 16]), 0);
+    assert_eq!(logged_shares(&home, &[0x54; 16]), 1);
     assert_eq!(stored_envelopes(&home), 2);
 }
 

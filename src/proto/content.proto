@@ -68,6 +68,21 @@ message GroupKeyShare {
   bytes signature = 9;             // 64 bytes Ed25519, by the sender device key
 }
 
+// A group's key that a person saves on the box for their next phone
+// (CONTENT_SAVED_GROUP_KEY). The key itself is the envelope's one key
+// wrap, sealed to the person's own key like a one-on-one message, so
+// whoever holds that key (their phones, their backup file) can open
+// it and the box can't. The envelope is signed by the person's key.
+message SavedGroupKey {
+  bytes group_id = 1;              // 16 bytes conversation id
+  bytes session_id = 2;            // 16 bytes session identifier
+  bytes sender_member_pubkey = 3;  // 32 bytes, whose session it is
+  bytes sender_device_pubkey = 4;  // 32 bytes, the phone that writes under it
+  uint64 start_index = 5;          // The wrapped key opens this message and every later one
+  bytes earlier = 6;               // Sealed keys of the messages before start_index, or empty
+  bytes wrapped_key_hash = 7;      // SHA-256 of the envelope's wrapped_key
+}
+
 // Conversation metadata (parental visibility, middle level):
 // a content-free record addressed to a parent who may see who
 // talked and when, but not what was said. It carries no message

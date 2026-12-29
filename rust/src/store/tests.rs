@@ -1213,8 +1213,8 @@ fn ttl_cleanup_removes_expired_keeps_fresh() {
     assert_eq!(envelopes.len(), 1);
     assert_eq!(envelopes[0].timestamp, 200);
     let messages = store.message_store_fetch_recent(&bob, 10).unwrap();
-    assert_eq!(messages.len(), 1);
-    assert_eq!(messages[0].header.as_ref().unwrap().timestamp, 200);
+    // Messages have no end, whatever an older program wrote beside them.
+    assert_eq!(messages.len(), 2);
     assert!(!store.gossip_store_has_seen(&expired_digest).unwrap());
     assert!(store.gossip_store_has_seen(&fresh_digest).unwrap());
     // Default-TTL helper: 30 days, as configured in config.c.
@@ -3014,6 +3014,47 @@ fn message_session_fields_round_trip() {
     assert_eq!(session_back.message_index, 42);
 }
 
+/// A box from before step 14 with messages in it, and with the rule
+/// that kept them until now: after the upgrade the rule is gone, no
+/// message has an end, and each can be compared with another box.
+#[test]
+fn upgrading_keeps_every_message_and_takes_the_stopgap_away() {
+    let path = std::env::temp_dir().join(format!("tinyweb-keep-upgrade-{}.db", std::process::id()));
+    let _ = std::fs::remove_file(&path);
+    let (alice, bob) = ([0x11u8; 32], [0x22u8; 32]);
+    let digests = {
+        let mut store = Store::open(&path).unwrap();
+        store.init_schema().unwrap();
+        for at in [100, 200, 300] {
+            store.message_store_save(&make_message(&alice, &bob, at), 500).unwrap();
+        }
+        let digests = store.message_store_all_digests().unwrap();
+        store.conn.execute_batch(
+            "DROP INDEX idx_user_messages_digest; DROP INDEX idx_user_messages_month;
+             ALTER TABLE user_messages DROP COLUMN digest;
+             DROP TABLE saved_group_keys; DROP TABLE saved_group_keys_meta;
+             UPDATE user_messages SET expires_at = 500 WHERE timestamp < 300;
+             CREATE TRIGGER keep_messages_forever AFTER INSERT ON user_messages BEGIN UPDATE user_messages SET expires_at = 4102444800 WHERE id = NEW.id; END;
+             PRAGMA user_version = 13;",
+        ).unwrap();
+        digests
+    };
+    assert_eq!(digests.len(), 3);
+    for _ in 0..2 {
+        let mut store = Store::open(&path).unwrap();
+        store.init_schema().unwrap();
+        store.gossip_store_cleanup(10_000_000_000).unwrap();
+        assert_eq!(store.message_store_all_digests().unwrap(), digests);
+        let rules: i64 = store.conn.query_row("SELECT COUNT(*) FROM sqlite_master WHERE type = 'trigger' AND name = 'keep_messages_forever'", [], |r| r.get(0)).unwrap();
+        assert_eq!(rules, 0);
+        let ending: i64 = store.conn.query_row("SELECT COUNT(*) FROM user_messages WHERE expires_at < 4102444800", [], |r| r.get(0)).unwrap();
+        assert_eq!(ending, 0);
+    }
+    for end in ["", "-wal", "-shm"] {
+        let _ = std::fs::remove_file(format!("{}{end}", path.display()));
+    }
+}
+
 #[test]
 fn message_digests_are_stable_and_fetchable_by_digest() {
     let mut store = test_store();
@@ -3051,8 +3092,9 @@ fn message_digests_are_stable_and_fetchable_by_digest() {
     store.message_store_save(&plain, 1_700_100_000).unwrap();
     store.message_store_save(&session_msg, 1_700_100_000).unwrap();
 
-    // Listed digests equal the save-time digests, oldest first.
-    let listed = store.message_store_all_digests().unwrap();
+    // Listed digests equal the save-time digests.
+    let mut listed = store.message_store_all_digests().unwrap();
+    listed.sort_by_key(|d| *d != plain_digest);
     assert_eq!(listed, vec![plain_digest, session_digest]);
 
     // Fetch by digest round-trips the exact messages.

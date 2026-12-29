@@ -11,17 +11,13 @@ use crate::proto::{Envelope, EnvelopeHeader, RecipientKeyWrap, StoredEnvelope};
 
 impl Store {
     /// `gossip_store_cleanup`: delete rows with
-    /// `expires_at <= now_epoch` from gossip_envelopes and
-    /// user_messages (missing tables ignored, as in C) and
-    /// gossip_seen (error if missing, as in C).
+    /// `expires_at <= now_epoch` from gossip_envelopes (a missing table
+    /// ignored, as in C) and gossip_seen (error if missing, as in C).
+    /// Messages have no end: nothing deletes one for its age.
     pub fn gossip_store_cleanup(&self, now_epoch: u64) -> Result<()> {
         let now = now_epoch as i64;
         let _ = self.conn.execute(
             "DELETE FROM gossip_envelopes WHERE expires_at <= ?;",
-            params![now],
-        );
-        let _ = self.conn.execute(
-            "DELETE FROM user_messages WHERE expires_at <= ?;",
             params![now],
         );
         self.conn.execute(
@@ -599,6 +595,24 @@ impl Store {
         Ok(out)
     }
 
+    /// Stored envelopes of one type addressed to this key, newest first.
+    pub(crate) fn gossip_store_fetch_addressed(&self, to: &[u8; PUBKEY_SIZE], content_type: u32, limit: u32) -> Result<Vec<Vec<u8>>> {
+        let mut stmt = self.conn.prepare_cached(
+            "SELECT e.id, e.version, e.schema_version, e.timestamp, e.sender, e.group_id, e.payload_nonce, e.ephemeral_pubkey, e.encrypted_payload, e.signature FROM gossip_envelope_recipients r JOIN gossip_envelopes e ON e.id = r.envelope_id WHERE r.recipient_pubkey = ?1 AND e.content_type = ?2 ORDER BY e.timestamp DESC LIMIT ?3",
+        )?;
+        let mut rows = stmt.query(params![&to[..], content_type as i64, limit as i64])?;
+        let mut out = Vec::new();
+        while let Some(row) = rows.next()? {
+            let bytes = |i: usize| row.get::<_, Vec<u8>>(i);
+            let envelope = self.reconstruct_envelope(
+                row.get(0)?, row.get::<_, i64>(1)? as u32, content_type, row.get::<_, i64>(2)? as u32, row.get::<_, i64>(3)? as u64,
+                &bytes(4)?, row.get::<_, Option<Vec<u8>>>(5)?.as_deref(), &bytes(6)?, &bytes(7)?, &bytes(8)?, &bytes(9)?,
+            )?;
+            out.extend(envelope.map(|e| e.encode_to_vec()));
+        }
+        Ok(out)
+    }
+
     /// Hand `apply` every stored envelope of this type that `meta_table`
     /// has not seen yet. Returns how many it kept.
     pub(crate) fn project_new_envelopes(
@@ -606,6 +620,16 @@ impl Store {
         content_type: u32,
         meta_table: &str,
         apply: &dyn Fn(&[u8], &[u8; GOSSIP_SEEN_DIGEST_SIZE]) -> Result<bool>,
+    ) -> Result<usize> {
+        self.project_new_whole_envelopes(content_type, meta_table, &|envelope, digest| apply(&envelope.payload_ciphertext, digest))
+    }
+
+    /// The same, for records that are more than their payload.
+    pub(crate) fn project_new_whole_envelopes(
+        &self,
+        content_type: u32,
+        meta_table: &str,
+        apply: &dyn Fn(&Envelope, &[u8; GOSSIP_SEEN_DIGEST_SIZE]) -> Result<bool>,
     ) -> Result<usize> {
         // meta_table is a fixed internal name, never user input.
         let watermark: i64 = {
@@ -629,7 +653,7 @@ impl Store {
             let envelope = self.reconstruct_envelope(*id, *v as u32, *ct as u32, *sv as u32, *ts as u64, sender, gid.as_deref(), nonce, eph, payload, sig)?;
             let Some(envelope) = envelope else { eprintln!("{meta_table}: projection skipped envelope {id}: cannot reconstruct"); continue; };
             let digest = location_store_compute_digest_envelope(&envelope);
-            if apply(&envelope.payload_ciphertext, &digest)? { applied += 1; }
+            if apply(&envelope, &digest)? { applied += 1; }
         }
         if max_id > watermark {
             self.conn.execute(&format!("INSERT INTO {meta_table} (key, value) VALUES ('last_envelope_id', ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value"), params![max_id])?;

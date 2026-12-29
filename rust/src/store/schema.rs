@@ -26,6 +26,7 @@ static STEPS: &[Step] = &[
     web_passes,
     message_oversight,
     phone_proofs,
+    chats_for_good,
 ];
 
 /// Step 2: the push module's notification tables (Wave 6):
@@ -151,6 +152,32 @@ fn phone_proofs(conn: &Connection) -> Result<()> {
     conn.execute_batch(
         "CREATE TABLE IF NOT EXISTS phone_proofs ( member_pubkey BLOB NOT NULL, device_pubkey BLOB NOT NULL, first_proven_at INTEGER NOT NULL, PRIMARY KEY (member_pubkey, device_pubkey));
          INSERT OR IGNORE INTO household_settings (key, value, set_by, updated_at) VALUES ('phone_proof_since', CAST(strftime('%s','now') AS TEXT), NULL, CAST(strftime('%s','now') AS INTEGER));",
+    )?;
+    Ok(())
+}
+
+/// Step 14: messages stay for good. What keeps years of them quick to
+/// read, each one's digest for boxes to compare, and the group keys each
+/// person saved for their next phone.
+///
+/// The trigger did the same for a box that could not be updated yet: it
+/// took the end date off each new message.
+fn chats_for_good(conn: &Connection) -> Result<()> {
+    conn.execute_batch("DROP TRIGGER IF EXISTS keep_messages_forever;")?;
+    add_column(conn, "user_messages", "digest", "BLOB")?;
+    conn.execute_batch(
+        "CREATE INDEX IF NOT EXISTS idx_user_messages_digest ON user_messages(digest);
+         CREATE INDEX IF NOT EXISTS idx_user_messages_month ON user_messages(timestamp, digest);
+         CREATE INDEX IF NOT EXISTS idx_user_messages_received ON user_messages(recipient_pubkey, sender_pubkey, timestamp DESC);
+         CREATE INDEX IF NOT EXISTS idx_message_recipients_for ON message_recipients(recipient_pubkey, message_id);
+         DROP INDEX IF EXISTS idx_message_recipients_recipient;
+         CREATE INDEX IF NOT EXISTS idx_message_session_recipients_message ON message_session_recipients(message_id, recipient_pubkey);
+         CREATE INDEX IF NOT EXISTS idx_message_session_recipients_for ON message_session_recipients(recipient_pubkey, message_id);
+         CREATE INDEX IF NOT EXISTS idx_group_key_shares_device ON group_key_shares(recipient_device_pubkey, session_id);
+         CREATE INDEX IF NOT EXISTS idx_group_key_shares_session ON group_key_shares(session_id);
+         CREATE INDEX IF NOT EXISTS idx_reactions_changed ON reactions(context, updated_at);
+         CREATE TABLE IF NOT EXISTS saved_group_keys ( member_pubkey BLOB NOT NULL, session_id BLOB NOT NULL, group_id BLOB NOT NULL, start_index INTEGER NOT NULL, envelope_digest BLOB NOT NULL, envelope BLOB NOT NULL, PRIMARY KEY (member_pubkey, session_id));
+         CREATE TABLE IF NOT EXISTS saved_group_keys_meta ( key TEXT PRIMARY KEY, value INTEGER NOT NULL);",
     )?;
     Ok(())
 }

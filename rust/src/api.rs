@@ -76,6 +76,7 @@ use crate::enroll::routes::{
     handle_enroll_presence_challenge, handle_enroll_status,
 };
 use crate::messages::routes::{
+    handle_get_group,
     handle_get_conversation, handle_get_conversations, handle_get_recent, handle_get_users,
     handle_submit_message,
 };
@@ -108,6 +109,7 @@ use crate::monitoring::routes::{
     handle_monitoring_flags, handle_monitoring_messages, handle_monitoring_thread,
 };
 use crate::sync::routes::{
+    handle_sync_message_months,
     handle_sync_blob, handle_sync_blob_fingerprint, handle_sync_blob_ids,
     handle_sync_digests, handle_sync_fingerprint, handle_sync_message_digests,
     handle_sync_message_pull, handle_sync_pull, handle_sync_roster,
@@ -666,6 +668,14 @@ fn handle_box_request(
                 Response::json_error(404, "Not Found")
             }
         }
+        Route::GroupMessages => match request.method.as_str() {
+            "GET" => handle_get_group(state, request),
+            _ => Response::json_error(405, "Method Not Allowed"),
+        },
+        Route::SavedGroupKeys => match request.method.as_str() {
+            "GET" => crate::sessions::saved::handle_saved_group_keys(state, request),
+            _ => Response::json_error(405, "Method Not Allowed"),
+        },
         Route::Conversation => {
             if request.method == "GET" {
                 handle_get_conversation(state, request)
@@ -1030,6 +1040,10 @@ fn handle_box_request(
         },
         Route::SyncPairStatus => match request.method.as_str() {
             "GET" => handle_sync_pair_status(state, request),
+            _ => Response::json_error(405, "Method Not Allowed"),
+        },
+        Route::SyncMessageMonths => match request.method.as_str() {
+            "GET" => handle_sync_message_months(state, request),
             _ => Response::json_error(405, "Method Not Allowed"),
         },
         Route::SyncMessageDigests => match request.method.as_str() {

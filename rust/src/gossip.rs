@@ -413,16 +413,16 @@ impl IngestPipeline {
         // still gates which *nodes* may relay them.)
         // The check also says how long its type is kept, the same
         // answer the submit path uses; unknown types keep the usual time.
-        let keep = match crate::content::kind(header.content_type) {
+        let (keep, then) = match crate::content::kind(header.content_type) {
             Some(kind) => {
                 let store = crate::store::lock_store(&self.store);
-                kind.check_record(&store, envelope, now_epoch())
+                let sound = kind.check_record(&store, envelope, now_epoch())
                     .map_err(|e| {
                         Error::Validation(format!("{} rejected: {e}", kind.rules().name))
-                    })?
-                    .keep
+                    })?;
+                (sound.keep, sound.then)
             }
-            None => crate::content::Keep::Usual,
+            None => (crate::content::Keep::Usual, None),
         };
 
         // 3. Deduplication: SHA-256 of the serialized envelope.
@@ -453,6 +453,13 @@ impl IngestPipeline {
             // 4. Store envelope + recipients, then mark seen.
             store.gossip_store_save_envelope(envelope, expires_at)?;
             store.gossip_store_mark_seen(&digest, expires_at)?;
+            // Phones fetch their group keys from the log, and the box
+            // asks it which phones a group's key reached.
+            if let Some(crate::content::Then::LogShare(share)) = &then {
+                if let Err(e) = crate::sessions::log_share(&store, share, envelope) {
+                    eprintln!("gossip ingest: logging a group key share failed: {e}");
+                }
+            }
         }
 
         // 5. Fold into read-table projections (the API submit

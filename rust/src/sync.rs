@@ -34,6 +34,7 @@ use ed25519_dalek::{Signature, Signer, SigningKey, Verifier, VerifyingKey};
 use prost::Message as _;
 use sha2::{Digest, Sha256};
 
+use crate::messages::history::Month;
 use crate::proto::{Envelope, Message};
 use crate::store::{Result, Store};
 
@@ -389,6 +390,63 @@ pub fn parse_pull_response(value: &serde_json::Value) -> Option<Vec<Envelope>> {
         out.push(Envelope::decode(bytes.as_slice()).ok()?);
     }
     Some(out)
+}
+
+/// The `GET /sync/message-months` reply body.
+pub fn message_months_response_json(months: &[Month]) -> serde_json::Value {
+    let months: Vec<serde_json::Value> = months
+        .iter()
+        .map(|m| serde_json::json!({ "month": m.month, "count": m.count, "hash": hex_encode(&m.hash) }))
+        .collect();
+    serde_json::json!({ "months": months })
+}
+
+fn parse_message_months_response(value: &serde_json::Value) -> Option<Vec<Month>> {
+    value
+        .get("months")?
+        .as_array()?
+        .iter()
+        .map(|m| {
+            Some(Month {
+                month: m.get("month")?.as_u64()?,
+                count: m.get("count")?.as_u64()? as usize,
+                hash: m.get("hash")?.as_str().and_then(hex_decode_32)?,
+            })
+        })
+        .collect()
+}
+
+/// The chat messages the peer holds and this box does not. Only the
+/// months that differ are listed, so years of messages cost two boxes
+/// that agree one short answer. An older peer knows no months and lists
+/// all it has.
+fn messages_wanted<T: SyncTransport>(store: &Mutex<Store>, transport: &T) -> std::result::Result<Vec<[u8; 32]>, String> {
+    let failed = |e: crate::store::Error| format!("store error: {e:?}");
+    let mut theirs: Vec<[u8; 32]> = Vec::new();
+    let months = transport.get_json("/sync/message-months").ok().and_then(|v| parse_message_months_response(&v));
+    match months {
+        Some(months) => {
+            let ours = lock_store(store).message_months().map_err(failed)?;
+            for month in months.iter().filter(|m| !ours.contains(m)) {
+                let path = format!("/sync/message-digests?month={}", month.month);
+                theirs.extend(transport.get_json(&path).ok().and_then(|v| parse_message_digests_response(&v)).unwrap_or_default());
+            }
+        }
+        // One that is older still serves neither: nothing to do.
+        None => theirs.extend(
+            transport.get_json("/sync/message-digests").ok().and_then(|v| parse_message_digests_response(&v)).unwrap_or_default(),
+        ),
+    }
+    theirs.sort_unstable();
+    theirs.dedup();
+    let store = lock_store(store);
+    let mut wanted = Vec::new();
+    for digest in theirs {
+        if !store.message_with_digest_exists(&digest).map_err(failed)? {
+            wanted.push(digest);
+        }
+    }
+    Ok(wanted)
 }
 
 /// The `GET /sync/message-digests` reply body.
@@ -1840,40 +1898,25 @@ pub fn sync_with_peer_and_home_validator<T: SyncTransport, I: FnMut(&Envelope) -
     // Older peers don't serve it — skip silently on error.
     let mut messages_pulled = 0usize;
     let mut messages_failed = 0usize;
-    if let Ok(value) = transport.get_json("/sync/message-digests") {
-        if let Some(remote_digests) = parse_message_digests_response(&value) {
-            let local_digests = {
-                let store = lock_store(store);
-                store.message_store_all_digests().unwrap_or_default()
-            };
-            let held: std::collections::BTreeSet<&[u8; 32]> = local_digests.iter().collect();
-            let mut want: Vec<[u8; 32]> = remote_digests
-                .iter()
-                .filter(|d| !held.contains(d))
-                .copied()
-                .collect();
-            want.sort_unstable();
-            want.dedup();
-            for batch in want.chunks(PULL_BATCH) {
-                let body = serde_json::json!({
-                    "digests": batch.iter().map(|d| hex_encode(d)).collect::<Vec<_>>(),
-                });
-                match transport.post_json("/sync/message-pull", &body) {
-                    Ok(reply) => match parse_message_pull_response(&reply) {
-                        Some(messages) => {
-                            ask_families();
-                            for message in &messages {
-                                match ingest_pulled_message(store, message) {
-                                    Ok(()) => messages_pulled += 1,
-                                    Err(_) => messages_failed += 1,
-                                }
-                            }
+    let want = messages_wanted(store, transport)?;
+    for batch in want.chunks(PULL_BATCH) {
+        let body = serde_json::json!({
+            "digests": batch.iter().map(|d| hex_encode(d)).collect::<Vec<_>>(),
+        });
+        match transport.post_json("/sync/message-pull", &body) {
+            Ok(reply) => match parse_message_pull_response(&reply) {
+                Some(messages) => {
+                    ask_families();
+                    for message in &messages {
+                        match ingest_pulled_message(store, message) {
+                            Ok(()) => messages_pulled += 1,
+                            Err(_) => messages_failed += 1,
                         }
-                        None => messages_failed += batch.len(),
-                    },
-                    Err(_) => messages_failed += batch.len(),
+                    }
                 }
-            }
+                None => messages_failed += batch.len(),
+            },
+            Err(_) => messages_failed += batch.len(),
         }
     }
     let local_after = {
@@ -2885,6 +2928,15 @@ mod tests {
                         .message_store_all_digests()
                         .map_err(|e| format!("{e:?}"))?,
                 )),
+                "/sync/message-months" => Ok(message_months_response_json(
+                    &store.message_months().map_err(|e| format!("{e:?}"))?,
+                )),
+                month if month.starts_with("/sync/message-digests?month=") => {
+                    let month = month.rsplit('=').next().and_then(|m| m.parse().ok()).unwrap();
+                    Ok(message_digests_response_json(
+                        &store.message_digests_of_month(month).map_err(|e| format!("{e:?}"))?,
+                    ))
+                }
                 "/sync/blob-fingerprint" => {
                     let ids: Vec<[u8; 32]> = self
                         .peer_blobs
@@ -3215,6 +3267,65 @@ mod tests {
         assert_eq!(again.messages_pulled, 0, "again: {again:?}");
         let store = local.lock().unwrap();
         assert_eq!(store.message_store_all_digests().unwrap().len(), 1);
+    }
+
+    /// A peer box that counts the lists of messages it gives, and can be
+    /// one from before months: it lists all it has instead.
+    struct Peer {
+        inner: FakeTransport,
+        knows_months: bool,
+        lists: std::cell::Cell<usize>,
+    }
+
+    impl SyncTransport for Peer {
+        fn get_json(&self, path: &str) -> std::result::Result<serde_json::Value, String> {
+            if !self.knows_months && path.contains("month") {
+                return Err("404".into());
+            }
+            if path.starts_with("/sync/message-digests") {
+                self.lists.set(self.lists.get() + 1);
+            }
+            self.inner.get_json(path)
+        }
+        fn post_json(&self, path: &str, body: &serde_json::Value) -> std::result::Result<serde_json::Value, String> {
+            self.inner.post_json(path, body)
+        }
+        fn get_bytes(&self, path: &str) -> std::result::Result<Vec<u8>, String> {
+            self.inner.get_bytes(path)
+        }
+    }
+
+    /// A second box ends up with every message of all the years, and two
+    /// boxes that agree look at no list at all.
+    #[test]
+    fn boxes_pass_on_messages_of_any_age_and_then_compare_only_months() {
+        for knows_months in [true, false] {
+            let mut store = test_store();
+            let (alice, _) = enroll_member(&store, "Alice");
+            let (bob, _) = enroll_member(&store, "Bob");
+            let (alice_pk, bob_pk) = (alice.member_public_key().unwrap(), bob.member_public_key().unwrap());
+            let signing = SigningKey::from_keypair_bytes(&alice.member_keystore().get_private_key().unwrap()).unwrap();
+            for i in 0..50u64 {
+                let at = now_unix() - i * 40 * 86_400;
+                store.message_store_save(&signed_chat_message(&signing, &alice_pk, &bob_pk, at, &format!("m{i}")), at).unwrap();
+            }
+            let peer = Peer {
+                inner: FakeTransport { peer: Mutex::new(store), peer_blobs: Default::default(), peer_node_key: SigningKey::from_bytes(&[0xAB; 32]) },
+                knows_months,
+                lists: Default::default(),
+            };
+            let local = Mutex::new(test_store());
+            for (key, name) in [(&alice_pk, "Alice"), (&bob_pk, "Bob")] {
+                local.lock().unwrap().user_register(key, name).unwrap();
+            }
+            let mut ingest = |_: &Envelope| Err("no envelopes here".to_string());
+            let first = sync_with_peer(&local, &peer, &mut ingest, &MemBlobStore::default()).unwrap();
+            assert_eq!((first.messages_pulled, first.messages_failed), (50, 0), "knows months: {knows_months}");
+            peer.lists.set(0);
+            let again = sync_with_peer(&local, &peer, &mut ingest, &MemBlobStore::default()).unwrap();
+            assert_eq!(again.messages_pulled, 0);
+            assert_eq!(peer.lists.get(), usize::from(!knows_months));
+        }
     }
 
     #[test]

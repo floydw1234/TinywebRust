@@ -157,6 +157,10 @@ enum ContentType {
   // body fields are flag_id, child_member, group_id, message_id,
   // sender_member, category, score, created_at (all ids hex).
   CONTENT_MONITORING_FLAG = 183;
+
+  // A group's key that a person saves for their next phone, sealed to
+  // that person's own key (SavedGroupKey in content.proto).
+  CONTENT_SAVED_GROUP_KEY = 186;
 }
 
 message EnvelopeHeader {

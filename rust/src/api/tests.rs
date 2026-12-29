@@ -2,6 +2,7 @@ mod box_address;
 mod content_kinds;
 mod event_routes;
 mod game_routes;
+mod kept_chats;
 mod for_whom;
 mod parent_chats;
 mod phone_proof;

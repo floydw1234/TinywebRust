@@ -5,6 +5,7 @@ use crate::api::ApiState;
 use crate::api::http::{MAX_BODY_BYTES, Request, Response};
 use crate::api::auth::authenticate_enrolled;
 use crate::sync::{hex_decode, hex_decode_32};
+use crate::store::now_epoch;
 use crate::blobs::routes::blob_file_response;
 
 fn sync_reject(context: &str, reason: &str) {
@@ -336,15 +337,38 @@ pub(crate) fn handle_sync_pull(state: &ApiState, request: &Request) -> Response 
     }
 }
 
-/// `GET /sync/message-digests` — every chat message digest
-/// this box holds (the message catch-up exchange).
+/// `GET /sync/message-months` — what each month of chat messages adds
+/// up to, so boxes list only the months that differ.
+pub(crate) fn handle_sync_message_months(state: &ApiState, request: &Request) -> Response {
+    if let Err(r) = authenticate_sync(state, request) {
+        return r;
+    }
+    let months = crate::store::lock_store(&state.store).message_months();
+    match months {
+        Ok(months) => Response::json(200, crate::sync::message_months_response_json(&months).to_string()),
+        Err(_) => Response::json_error(500, "Store error"),
+    }
+}
+
+/// `GET /sync/message-digests?month=<n>` — the digests of one month's
+/// chat messages. An older box names no month: it gets the last seven
+/// days, since it refuses anything older and would ask for it again
+/// every round.
 pub(crate) fn handle_sync_message_digests(state: &ApiState, request: &Request) -> Response {
     if let Err(r) = authenticate_sync(state, request) {
         return r;
     }
+    let month = match request.query_var("month").map(|m| m.parse::<u64>()) {
+        Some(Ok(month)) => Some(month),
+        None => None,
+        Some(Err(_)) => return Response::json_error(400, "Invalid month"),
+    };
     let digests = {
         let store = crate::store::lock_store(&state.store);
-        store.message_store_all_digests()
+        match month {
+            Some(month) => store.message_digests_of_month(month),
+            None => store.message_digests_between(now_epoch().saturating_sub(crate::validation::MESSAGE_TTL_SECONDS), i64::MAX as u64),
+        }
     };
     match digests {
         Ok(mut digests) => {

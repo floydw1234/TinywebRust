@@ -6,6 +6,8 @@ use prost::Message as _;
 use crate::api::{ApiState, query_limit, query_pubkey};
 use crate::proto::{ConversationList, Message, MessageList};
 use crate::store::{now_epoch, PUBKEY_SIZE};
+use crate::messages::history::{Page, Place};
+use crate::sync::hex_decode;
 use crate::{hex_encode, validation};
 use crate::api::http::{MAX_BODY_BYTES, Request, Response};
 use crate::api::auth::authenticate;
@@ -416,6 +418,59 @@ pub(crate) fn handle_submit_message(state: &ApiState, request: &Request) -> Resp
     Response::json(202, "{\"status\":\"accepted\"}")
 }
 
+/// The most messages one page holds.
+const MOST_ON_A_PAGE: u32 = 200;
+
+/// Which page of a chat a request asks for: where it ends, `None` for
+/// the newest, and how many messages.
+fn asked_page(request: &Request) -> Result<(Option<Place>, u32), Response> {
+    let before = match request.query_var("before").filter(|b| !b.is_empty()) {
+        Some(text) => Some(Place::parse(&text).ok_or_else(|| Response::json_error(400, "Invalid before"))?),
+        None => None,
+    };
+    Ok((before, query_limit(request, 100).min(MOST_ON_A_PAGE)))
+}
+
+fn page_response(page: Page, readers: Option<crate::proto::ChatReaders>) -> Response {
+    let list = MessageList {
+        total_count: page.messages.len() as u32,
+        messages: page.messages,
+        readers,
+        older: page.older.map(|place| place.to_string()).unwrap_or_default(),
+    };
+    Response::protobuf(200, list.encode_to_vec())
+}
+
+/// `GET /messages/group?user=&group=[&before=][&limit=]`: a page of one
+/// group's messages, newest first, as this person may have them.
+pub(crate) fn handle_get_group(state: &ApiState, request: &Request) -> Response {
+    let requester = match authenticate(state, request) {
+        Ok(k) => k,
+        Err(r) => return r,
+    };
+    let Some(user) = query_pubkey(request, "user") else {
+        return Response::json_error(400, "Missing user");
+    };
+    let Some(group) = request.query_var("group").and_then(|g| hex_decode(&g)).filter(|g| g.len() == crate::sessions::GROUP_ID_SIZE) else {
+        return Response::json_error(400, "Invalid group");
+    };
+    if requester != user {
+        return Response::json_error(403, "Unauthorized: can only access own messages");
+    }
+    let (before, limit) = match asked_page(request) {
+        Ok(asked) => asked,
+        Err(refused) => return refused,
+    };
+    let page = crate::store::lock_store(&state.store).group_page(&user, &group, before, limit);
+    match page {
+        Ok(page) => page_response(page, None),
+        Err(_) => Response::json_error(500, "Store error"),
+    }
+}
+
+/// `GET /messages/recent?user=&limit=[&each_chat=1]`: the newest messages
+/// over all chats. With `each_chat`, also the newest of every chat that
+/// has none among them.
 pub(crate) fn handle_get_recent(state: &ApiState, request: &Request) -> Response {
     let requester = match authenticate(state, request) {
         Ok(k) => k,
@@ -433,7 +488,14 @@ pub(crate) fn handle_get_recent(state: &ApiState, request: &Request) -> Response
     }
     let messages = {
         let store = crate::store::lock_store(&state.store);
-        store.message_store_fetch_recent(&user, limit)
+        let each_chat = request.query_var("each_chat").as_deref() == Some("1");
+        store.message_store_fetch_recent(&user, limit).and_then(|mut messages| {
+            if each_chat {
+                let there: std::collections::BTreeSet<Vec<u8>> = messages.iter().map(|m| m.signature.clone()).collect();
+                messages.extend(store.newest_of_each_chat(&user)?.into_iter().filter(|m| !there.contains(&m.signature)));
+            }
+            Ok(messages)
+        })
     };
     let messages = match messages {
         Ok(m) => m,
@@ -444,6 +506,7 @@ pub(crate) fn handle_get_recent(state: &ApiState, request: &Request) -> Response
         messages,
         total_count,
         readers: None,
+        older: String::new(),
     };
     Response::protobuf(200, list.encode_to_vec())
 }
@@ -461,8 +524,10 @@ pub(crate) fn handle_get_conversation(state: &ApiState, request: &Request) -> Re
     ) else {
         return Response::json_error(400, "Missing params");
     };
-    // C fixes this endpoint's limit at 100 (never parses `limit`).
-    let limit = 100;
+    let (before, limit) = match asked_page(request) {
+        Ok(asked) => asked,
+        Err(refused) => return refused,
+    };
     if requester != user && requester != with {
         return Response::json_error(
             403,
@@ -486,23 +551,17 @@ pub(crate) fn handle_get_conversation(state: &ApiState, request: &Request) -> Re
             Err(_) => return Response::json_error(500, "Store error"),
         }
     }
-    let (messages, oversight) = {
+    let (page, oversight) = {
         let store = crate::store::lock_store(&state.store);
         (
-            store.message_store_fetch_conversation(&user, &with, limit),
+            store.direct_page(&user, &with, before, limit),
             Oversight::of(&store, &[user, with]),
         )
     };
-    let (Ok(messages), Ok(oversight)) = (messages, oversight) else {
+    let (Ok(page), Ok(oversight)) = (page, oversight) else {
         return Response::json_error(500, "Store error");
     };
-    let total_count = messages.len() as u32;
-    let list = MessageList {
-        messages,
-        total_count,
-        readers: Some(oversight.chat_readers()),
-    };
-    Response::protobuf(200, list.encode_to_vec())
+    page_response(page, Some(oversight.chat_readers()))
 }
 
 pub(crate) fn handle_get_conversations(state: &ApiState, request: &Request) -> Response {

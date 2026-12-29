@@ -340,6 +340,8 @@ pub struct Store {
     /// What a neighborhood's member families last said about who lives in
     /// them. In memory only.
     pub(crate) answers: crate::neighborhood::people::Answers,
+    /// See `has_shared_directs`. Forgotten when that may have changed.
+    pub(crate) shared_directs: std::cell::Cell<Option<bool>>,
 }
 
 impl Store {
@@ -362,10 +364,12 @@ impl Store {
         // C: `PRAGMA journal_mode=WAL;` via sqlite3_exec, fatal on error.
         let _: String = conn.query_row("PRAGMA journal_mode=WAL;", [], |row| row.get(0))?;
         conn.execute_batch("PRAGMA foreign_keys=ON; PRAGMA busy_timeout=5000;")?;
+        conn.set_prepared_statement_cache_capacity(64);
         Ok(Store {
             conn,
             dataset_kind: DatasetKind::Home,
             answers: Default::default(),
+            shared_directs: Default::default(),
         })
     }
 
@@ -374,10 +378,12 @@ impl Store {
     pub fn open_in_memory() -> Result<Self> {
         let conn = Connection::open_in_memory()?;
         conn.execute_batch("PRAGMA foreign_keys=ON; PRAGMA busy_timeout=5000;")?;
+        conn.set_prepared_statement_cache_capacity(64);
         Ok(Store {
             conn,
             dataset_kind: DatasetKind::Home,
             answers: Default::default(),
+            shared_directs: Default::default(),
         })
     }
 
@@ -408,6 +414,8 @@ impl Store {
         self.node_trust_drop_pairing_without_peer()?;
         self.users_member_role_bootstrap()?;
         self.heal_blob_pubkeys()?;
+        self.messages_keep_for_good()?;
+        self.message_digests_fill()?;
         Ok(())
     }
 

@@ -209,12 +209,13 @@ impl Store {
         &self,
         context: &str,
         include_removed: bool,
+        since: u64,
     ) -> Result<Vec<ReactionRecord>> {
         self.reactions_project_pending()?;
         let mut stmt = self.conn.prepare(
-            "SELECT target_id, context, emoji, removed, actor_member_pubkey, updated_at, envelope_digest, payload FROM reactions WHERE context = ? AND (removed = 0 OR ?) ORDER BY target_id ASC, actor_member_pubkey ASC",
+            "SELECT target_id, context, emoji, removed, actor_member_pubkey, updated_at, envelope_digest, payload FROM reactions WHERE context = ? AND (removed = 0 OR ?) AND updated_at >= ? ORDER BY target_id ASC, actor_member_pubkey ASC",
         )?;
-        let rows = stmt.query_map(params![context, include_removed as i64], reaction_from_row)?;
+        let rows = stmt.query_map(params![context, include_removed as i64, since as i64], reaction_from_row)?;
         let mut out = Vec::new();
         for r in rows {
             out.push(r?);

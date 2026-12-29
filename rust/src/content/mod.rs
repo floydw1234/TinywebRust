@@ -23,6 +23,7 @@ use crate::store::{Store, PUBKEY_SIZE};
 static KINDS: &[&dyn ContentKind] = &[
     &crate::sessions::ShareKind,
     &crate::sessions::MetadataKind,
+    &crate::sessions::saved::SavedKeyKind,
     &crate::events::EventKind,
     &crate::reactions::ReactionKind,
     &crate::locations::LocationKind,

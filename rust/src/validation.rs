@@ -48,7 +48,8 @@ pub const MAX_PAYLOAD_BYTES: usize = 1024 * 1024;
 /// (`CLOCK_SKEW_WINDOW`).
 pub const CLOCK_SKEW_WINDOW_SECONDS: u64 = 60;
 
-/// Default message TTL: 7 days (`MESSAGE_TTL`).
+/// How far back boxes from before messages were kept for good take one
+/// from another box: 7 days (`MESSAGE_TTL`).
 pub const MESSAGE_TTL_SECONDS: u64 = 7 * 24 * 60 * 60;
 
 /// A row that the sweep never takes: the largest time SQLite can hold.
@@ -369,18 +370,13 @@ pub fn message_validate_stored(message: &Message) -> MessageValidationResult {
 
 /// Validate a stored message as of `now_epoch` seconds.
 ///
-/// Identical to [`message_validate_at`] except for the age
-/// check: the future check is unchanged (`FutureTimestamp`
-/// when `ts > now + CLOCK_SKEW_WINDOW_SECONDS`), but `Expired`
-/// is returned only once the message is past its storage TTL
-/// (`ts + MESSAGE_TTL_SECONDS < now`, 7 days), not after the
-/// 60 s live-submission window. This is the validator for
-/// store-and-forward catch-up (sync ingest), where a message
-/// may legitimately have waited on a peer for hours or days.
-/// Payload size, signing digest, signature length, and Ed25519
-/// verification are identical to the live validator.
+/// Identical to [`message_validate_at`] but for the age: messages are
+/// kept for good, so one that another box passes on may be from any time
+/// in the past. The future check is unchanged (`FutureTimestamp` when
+/// `ts > now + CLOCK_SKEW_WINDOW_SECONDS`), and so are payload size,
+/// signing digest, signature length and the signature itself.
 pub fn message_validate_stored_at(message: &Message, now_epoch: u64) -> MessageValidationResult {
-    message_validate_inner(message, now_epoch, MESSAGE_TTL_SECONDS)
+    message_validate_inner(message, now_epoch, u64::MAX)
 }
 
 fn message_validate_inner(
@@ -614,7 +610,7 @@ mod tests {
     }
 
     #[test]
-    fn stored_message_validator_uses_ttl_window_not_live_window() {
+    fn stored_message_validator_takes_any_age() {
         // An hour old: stored passes, live rejects as expired.
         let hour_old = signed_message(NOW - 3600);
         assert_eq!(message_validate_stored_at(&hour_old, NOW), Ok(()));
@@ -622,16 +618,9 @@ mod tests {
             message_validate_at(&hour_old, NOW),
             Err(MessageValidationError::Expired)
         );
-        // Exactly at the TTL boundary is still accepted; 8 days is past it.
-        assert_eq!(
-            message_validate_stored_at(&signed_message(NOW - MESSAGE_TTL_SECONDS), NOW),
-            Ok(())
-        );
-        let eight_days_old = signed_message(NOW - 8 * 24 * 60 * 60);
-        assert_eq!(
-            message_validate_stored_at(&eight_days_old, NOW),
-            Err(MessageValidationError::Expired)
-        );
+        // Messages are kept for good: ten years is no different.
+        let ten_years_old = signed_message(NOW - 10 * 365 * 24 * 60 * 60);
+        assert_eq!(message_validate_stored_at(&ten_years_old, NOW), Ok(()));
         // A future timestamp fails both validators.
         let future = signed_message(NOW + CLOCK_SKEW_WINDOW_SECONDS + 1);
         assert_eq!(

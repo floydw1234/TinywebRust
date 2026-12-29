@@ -14,6 +14,8 @@ pub(crate) fn guest_shared_route(r: &Route, method: &str) -> bool {
         | Route::ContentRecent
         | Route::SubmitMessage
         | Route::RecentMessages
+        | Route::GroupMessages
+        | Route::SavedGroupKeys
         | Route::Conversation
         | Route::Conversations
         | Route::PhotoPosts
@@ -110,6 +112,12 @@ pub enum Route {
     ContentSubmit,
     /// `GET /content/recent` (Phase C2, DESIGN.md §5)
     ContentRecent,
+    /// `GET /groups/keys`: the group keys this person saved.
+    SavedGroupKeys,
+    /// `GET /messages/group`: a page of a group's messages.
+    GroupMessages,
+    /// `GET /sync/message-months`: what each month's messages add up to.
+    SyncMessageMonths,
     /// `GET /groups/:id/share-recipients` (Phase C2)
     GroupShareRecipients { group_id: String },
     /// `GET|POST /events` (Phase C3, DESIGN.md §5)
@@ -275,6 +283,8 @@ pub fn route(path: &str) -> Route {
         "/node/info" => Route::NodeInfo,
         "/messages/submit" => Route::SubmitMessage,
         "/messages/recent" => Route::RecentMessages,
+        "/messages/group" => Route::GroupMessages,
+        "/groups/keys" => Route::SavedGroupKeys,
         "/messages/conversation" => Route::Conversation,
         "/messages/conversations" => Route::Conversations,
         "/users" => Route::Users,
@@ -354,6 +364,7 @@ pub fn route(path: &str) -> Route {
         "/sync/roster" => Route::SyncRoster,
         "/sync/pair/request" => Route::SyncPairRequest,
         "/sync/pair/status" => Route::SyncPairStatus,
+        "/sync/message-months" => Route::SyncMessageMonths,
         "/sync/message-digests" => Route::SyncMessageDigests,
         "/sync/message-pull" => Route::SyncMessagePull,
         "/neighborhood/members" => Route::NeighborhoodMembers,
@@ -477,7 +488,7 @@ pub(crate) fn allowed_methods_for(path: &str) -> &'static str {
         "/sync/roster" => "GET, OPTIONS",
         "/sync/pair/request" => "POST, OPTIONS",
         "/sync/pair/status" => "GET, OPTIONS",
-        "/sync/message-digests" => "GET, OPTIONS",
+        "/sync/message-months" | "/sync/message-digests" => "GET, OPTIONS",
         "/sync/message-pull" => "POST, OPTIONS",
         "/neighborhood/members" | "/neighborhood/family" => "GET, OPTIONS",
         "/neighborhood/admit" | "/neighborhood/accept" => "POST, OPTIONS",
@@ -498,6 +509,8 @@ pub(crate) fn allowed_methods_for(path: &str) -> &'static str {
         "/health"
         | "/node/info"
         | "/messages/recent"
+        | "/messages/group"
+        | "/groups/keys"
         | "/messages/conversation"
         | "/messages/conversations"
         | "/users"
@@ -538,6 +551,7 @@ pub(crate) fn relay_allows_route(route: &Route, method: &str) -> bool {
         | Route::SyncStatus
         | Route::SyncPairRequest
         | Route::SyncPairStatus
+        | Route::SyncMessageMonths
         | Route::SyncMessageDigests
         | Route::SyncMessagePull => true,
         // Group definitions live on the family box; the relay
@@ -569,6 +583,7 @@ pub(crate) fn asks_who_lives_here(r: &Route) -> bool {
             | Route::SyncRoster
             | Route::SyncPairRequest
             | Route::SyncPairStatus
+            | Route::SyncMessageMonths
             | Route::SyncMessageDigests
             | Route::SyncMessagePull
     )
